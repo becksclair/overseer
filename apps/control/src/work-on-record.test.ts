@@ -5,6 +5,7 @@ import { ApprovedCardStore } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
+import { type OwnerCard, ownerCardBrief } from "./plugin-approvals.ts";
 import { helperSource, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 import { haveWorkersWritten, workOnRecord } from "./work-on-record.ts";
@@ -133,6 +134,30 @@ test("a card for a tool of Overseer's own is there for other devices, and its wo
 
   recordSources(ledger.database, MAC, TASK, "unknown");
   expect(read(true).text).toContain('approved the message through "phone".');
+});
+
+test("a message the owner asked for that a stop held back does not count as sent off", () => {
+  const asked: Omit<OwnerCard, "state"> = {
+    approvalId: "own",
+    sessionId: MAC,
+    threadGeneration: 1,
+    taskId: TASK,
+    plugin: "post",
+    tool: "send",
+    sendsMessage: true,
+    isAsked: true,
+    to: "Ada",
+    at: Date.now(),
+    since: Date.now(),
+    cutOff: "cancel",
+    matches: [],
+  };
+  expect(ownerCardBrief({ ...asked, state: "done" })).toContain(
+    'the message to "Ada" through "post" was sent off without a card',
+  );
+  expect(ownerCardBrief({ ...asked, state: "not_run" })).toBe(
+    'At 2026-11-20T14:00:00.000Z the message to "Ada" through "post" needed no card, as the owner had asked for exactly it. It came to nothing before it reached the plugin. Another try needs their answer on a card. They have not been shown that.',
+  );
 });
 
 test("another device is told what was to be bought, and that its one click is used up", () => {

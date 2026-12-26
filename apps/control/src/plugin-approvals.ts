@@ -355,7 +355,9 @@ export function ownerCardBrief(card: OwnerCard): string {
         : state === "done" && cutOff
           ? ANSWERED
           : BECAME[state];
-    return `At ${time} ${what} was sent off without a card, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
+    // Held back by a stop, for example, so nothing was sent.
+    const went = state === "not_run" ? "needed no card" : "was sent off without a card";
+    return `At ${time} ${what} ${went}, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
   }
   const unseen = cameToNothing(state)
     ? " The card closed and did not show them that. If they say that they tapped it, it may be this same tap and not another try."

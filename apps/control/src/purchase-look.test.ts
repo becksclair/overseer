@@ -168,7 +168,7 @@ function handsOf(binding: OperatorToolBinding, url: string) {
         currency: "EUR",
       }),
     uses,
-    click: () => uses("click", { target: `${url}/order` }),
+    click: () => uses("submit", { target: `${url}/order` }),
     opens: (path: string, tab_id = "tab-1") => uses("open_page", { url: url + path, tab_id }),
     waits: (minutes = 0.0001) => invoke(waitToLookTool.name, { minutes }),
   };

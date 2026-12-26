@@ -286,6 +286,11 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   authorize?: PortableMcpCallAuthorization;
   /** Its job only looks at what became of a purchase. This is what it may open again for that. */
   look?: { mayOpen: () => readonly Reopening[] } | undefined;
+  /**
+   * Asked as a call to a plugin starts, for whether the turn that makes it was stopped since, by
+   * itself or with its job, so that it may begin nothing more.
+   */
+  noteStop?: () => () => boolean;
   /** Files the worker may pass to a tool by reference. */
   files?: readonly HandedFile[];
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
@@ -855,6 +860,7 @@ export async function createPluginSubagentRuntime(
               options.draftsChanged?.();
             }
             const noteUse = options.noteUse?.();
+            const isStopped = options.noteStop?.();
             const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
@@ -980,6 +986,7 @@ export async function createPluginSubagentRuntime(
                   ...(options.look &&
                     matched.annotations?.readOnlyHint === true && { readOnlyOnly: true }),
                   onDraft,
+                  isStopped,
                   ...(options.files && { files: options.files }),
                 },
               );

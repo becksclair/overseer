@@ -12,6 +12,7 @@ import {
 import { join } from "node:path";
 import { GIVE_UP_MS } from "@overseer/test-support";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
+import { makeCall } from "./portable-mcp-call.ts";
 import { createMcpEventsFetch } from "./portable-mcp-events.ts";
 
 const unixTest = test.skipIf(process.platform !== "darwin" && process.platform !== "linux");
@@ -128,6 +129,32 @@ unixTest("a cancelled call leaves the socket to the others", async () => {
     },
   );
 });
+
+unixTest(
+  "the camera does not move once the job was stopped while its socket is looked up",
+  async () => {
+    const local = mock(() => new Response("local"));
+    await withSocket(local, async (home) => {
+      const remote = mock(async () => new Response("remote"));
+      const route = preferLocalCamKontrol(id, target, remote, home);
+      let isStopped = false;
+      const moving = makeCall(
+        async () => {
+          const answer = route(target.url, move);
+          isStopped = true;
+          return answer;
+        },
+        undefined,
+        () => isStopped,
+      );
+      await expect(moving).rejects.toThrow("stopped first");
+      expect(local).not.toHaveBeenCalled();
+      // That says nothing about the socket, which other calls still use.
+      expect(await (await route(target.url, move)).text()).toBe("local");
+      expect(remote).not.toHaveBeenCalled();
+    });
+  },
+);
 
 unixTest("only the exact OAuth camera MCP endpoint uses the socket", async () => {
   const local = mock(() => new Response("local"));

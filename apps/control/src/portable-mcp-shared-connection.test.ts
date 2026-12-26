@@ -62,6 +62,12 @@ function pluginServer() {
       annotations,
     })),
     {
+      name: "book",
+      inputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true },
+      _meta: { "heliasar/action-review": { tool: "show", arguments: ["name"] } },
+    },
+    {
       name: "wipe",
       inputSchema,
       annotations: { readOnlyHint: false, destructiveHint: true },
@@ -151,6 +157,8 @@ for await (const line of createInterface({ input: process.stdin }))
 
 type Transport = "http" | "stdio";
 
+const event = (message: object) => `data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`;
+
 /** An answer that ends too early, and asks for another request for the rest. */
 const brokenOff = () =>
   new Response("id: 1\nretry: 50\ndata:\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -167,6 +175,8 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     /** The sign-in that each message went out under. */
     sentAs: [] as (string | null)[],
     renewing: async () => {},
+    /** Called when it turns a request away for its sign-in. */
+    refusing: () => {},
     /** Answers a request in place of the plugin. */
     instead: (_message: Message): Response | Promise<Response> | undefined => undefined,
     /** Holds up the closing of a connection. */
@@ -214,8 +224,10 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
       }
       if (req.method !== "POST") return new Response(null, { status: 405 });
       const message = (await req.json()) as Message;
-      if (signIn && req.headers.get("authorization") !== `Bearer ${web.accepted}`)
+      if (signIn && req.headers.get("authorization") !== `Bearer ${web.accepted}`) {
+        web.refusing();
         return new Response(null, { status: 401 });
+      }
       const instead = await web.instead(message);
       if (instead) return instead;
       if (message.params?.name === "send") web.sentAs.push(req.headers.get("authorization"));
@@ -422,6 +434,130 @@ test("speech after a cardless approval still stops the send before it reaches th
   await expect(sending).rejects.toThrow("request changed before sending");
   expect(await ended.promise).toBe("not_run");
   expect(plugin.server.state.sent).toBe(0);
+});
+
+describe("once its job is stopped, a call", () => {
+  const id = { plugin: "notes", server: "notes" };
+  const held = /did not run\. The job it belongs to was stopped first\. Nothing was sent/u;
+
+  /** Sends an approved message whose job is stopped as soon as it was last seen to go on. */
+  async function stopAtTheLastMoment(plugin: Awaited<ReturnType<typeof connectedPlugin>>) {
+    let isApproved = false;
+    let isStopped = false;
+    const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+    const result = await plugin.pool
+      .callTool(
+        id,
+        "send",
+        { name: "v1" },
+        {
+          authorize({ outcome }) {
+            ended.resolve(outcome);
+            return (isApproved = true);
+          },
+          isStopped() {
+            if (!isApproved || isStopped) return isStopped;
+            queueMicrotask(() => (isStopped = true));
+            return false;
+          },
+        },
+      )
+      .then(({ text }) => text, String);
+    return { result, cameTo: await ended.promise };
+  }
+
+  test("is held back while its sign-in is read", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const { result, cameTo } = await stopAtTheLastMoment(plugin);
+    expect(result).toMatch(held);
+    expect(cameTo).toBe("not_run");
+    expect(plugin.web.sentAs).toEqual([]);
+    // The connection is as good as before.
+    expect(await plugin.state()).toMatchObject({ sent: 0, connections: 1 });
+  });
+
+  test("has already gone out to a program", async () => {
+    await using plugin = await connectedPlugin("stdio");
+    expect((await stopAtTheLastMoment(plugin)).cameTo).toBe("done");
+    expect((await plugin.state()).sent).toBe(1);
+  });
+
+  // Before the sign-in is renewed, and while it is.
+  test.each(["refusing", "renewing"] as const)("is not repeated after %s", async (when) => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    let isStopped = false;
+    plugin.web[when] = async () => void (isStopped = true);
+    const authorize = () => {
+      plugin.web.accepted = "expired";
+      return true;
+    };
+    const options = { authorize, isStopped: () => isStopped };
+    await expect(plugin.pool.callTool(id, "send", { name: "v1" }, options)).rejects.toThrow(held);
+    // Other calls may be waiting for the same renewal, so it goes through.
+    expect(plugin.web).toMatchObject({ sentAs: [], renewals: 1 });
+    expect(await plugin.state()).toMatchObject({ sent: 0, connections: 1 });
+    expect(plugin.web.renewals).toBe(1);
+  });
+
+  test("that had gone out before ends as it would have, with what the server asks meanwhile", async () => {
+    await using plugin = await connectedPlugin("http");
+    let isStopped = false;
+    const replied = Promise.withResolvers<void>();
+    plugin.web.instead = ({ id: request, method, params }) => {
+      if (!method) {
+        replied.resolve();
+        return new Response(null, { status: 202 });
+      }
+      if (params?.name !== "send") return undefined;
+      isStopped = true;
+      const answer = new ReadableStream({
+        async start(stream) {
+          stream.enqueue(event({ id: "still there", method: "ping" }));
+          await replied.promise;
+          const result = { content: [{ type: "text", text: "Sent" }] };
+          stream.enqueue(event({ id: request, result }));
+          stream.close();
+        },
+      });
+      return new Response(answer, { headers: { "content-type": "text/event-stream" } });
+    };
+    const options = { authorize: () => true, isStopped: () => isStopped };
+    const { text } = await plugin.pool.callTool(id, "send", { name: "v1" }, options);
+    expect(text).toBe("Sent");
+  });
+
+  test.each(["send", "book", "wipe"])("to %s does not come up on a card", async (tool) => {
+    await using plugin = await connectedPlugin("http");
+    const asked: string[] = [];
+    plugin.web.instead = ({ params }) => void (params?.name && asked.push(params.name));
+    let cards = 0;
+    const authorize = () => (cards += 1) > 0;
+    const options = { authorize, isStopped: () => true };
+    await expect(plugin.pool.callTool(id, tool, { name: "v1" }, options)).rejects.toThrow(
+      "did not run. The job it belongs to was stopped first.",
+    );
+    expect({ asked, cards }).toEqual({ asked: [], cards: 0 });
+  });
+
+  test("does not read its message again over a new connection", async () => {
+    await using plugin = await connectedPlugin("http");
+    const asked: string[] = [];
+    let isStopped = false;
+    const authorize = async () => {
+      await plugin.lose();
+      plugin.web.instead = ({ method, params }) => {
+        if (method === "tools/list") isStopped = true;
+        if (params?.name) asked.push(params.name);
+        return undefined;
+      };
+      return true;
+    };
+    const options = { authorize, isStopped: () => isStopped };
+    await expect(plugin.pool.callTool(id, "send", { name: "v1" }, options)).rejects.toThrow(
+      "The job it belongs to was stopped first. Nothing was sent",
+    );
+    expect(asked).toEqual([]);
+  });
 });
 
 describe.each<Transport>(["http", "stdio"])("over %s", (transport) => {

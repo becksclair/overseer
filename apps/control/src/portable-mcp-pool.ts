@@ -41,7 +41,14 @@ import type {
   PluginPermissionTier,
   PluginStateStore,
 } from "./plugin-state-store.ts";
-import { answerBehind, CallHttpTransport, makeCall, noteAnswers } from "./portable-mcp-call.ts";
+import {
+  answerBehind,
+  CallHttpTransport,
+  holdBackIfStopped,
+  JobStoppedError,
+  makeCall,
+  noteAnswers,
+} from "./portable-mcp-call.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   attachStdioEventsCapabilitySniffer,
@@ -265,6 +272,9 @@ export type {
   PortableMcpUnsubscribeEventParams,
 };
 export { PortableMcpEventError };
+
+/** What ends a call: `signal` at any time, a stop of its job only before it has gone out. */
+type CallLimits = { signal?: AbortSignal | undefined; isStopped?: (() => boolean) | undefined };
 
 type PooledConnection = {
   key: string;
@@ -1186,6 +1196,8 @@ export class PortableMcpPool {
       onDraft?: (key: string, state: "saved" | "requested") => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
       files?: readonly HandedFile[];
+      /** Whether the job that this call belongs to was stopped, so that it may begin nothing more. */
+      isStopped?: (() => boolean) | undefined;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     return this.#admitWork(id.plugin, options.signal, () =>
@@ -1199,7 +1211,7 @@ export class PortableMcpPool {
     conn: PooledConnection,
     tool: Tool,
     args: Record<string, unknown>,
-    signal: AbortSignal | undefined,
+    limits: CallLimits,
   ): Promise<
     (ReturnType<typeof outgoingMessage> & { subject: unknown[] | undefined }) | undefined
   > {
@@ -1209,7 +1221,7 @@ export class PortableMcpPool {
       throw new MessageReviewError(
         `It sends without a saved draft, so the owner cannot be shown the exact message first. Use "${review.instead}" with a saved draft instead.`,
       );
-    const shown = await this.#readReview(id, conn, review, args, signal, REVIEW_WITH_FILES);
+    const shown = await this.#readReview(id, conn, review, args, limits, REVIEW_WITH_FILES);
     if (!canSendMessage(shown["_meta"]))
       throw new MessageReviewError(
         `The plugin has no message to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
@@ -1226,7 +1238,7 @@ export class PortableMcpPool {
     conn: PooledConnection,
     review: { tool: string; arguments: string[] },
     args: Record<string, unknown>,
-    signal: AbortSignal | undefined,
+    limits: CallLimits,
     meta?: Record<string, unknown>,
   ) {
     if (!onlyReads(conn.rawTools.get(review.tool)?.annotations))
@@ -1241,7 +1253,7 @@ export class PortableMcpPool {
           ...(meta && { _meta: meta }),
         },
         this.#defaultCallTimeoutMs,
-        signal,
+        limits,
       );
     } catch (error) {
       const unauthorized = signInNeeded(id, error);
@@ -1356,13 +1368,14 @@ export class PortableMcpPool {
     /** What the plugin has for the owner to read before this call. */
     const readCard = async (over: PooledConnection) => {
       if (!needsApproval) return {};
+      if (options.isStopped?.()) throw new MessageReviewError(new JobStoppedError().message);
       const reviewed = otherHints
         ? undefined
-        : await this.#outgoingMessage(id, over, rawTool, args.sent, options.signal);
+        : await this.#outgoingMessage(id, over, rawTool, args.sent, options);
       if (reviewed) return { reviewed };
       const action = actionReviewOf(rawTool["_meta"]);
       if (!action) return {};
-      const shown = await this.#readReview(id, over, action, args.sent, options.signal);
+      const shown = await this.#readReview(id, over, action, args.sent, options);
       return {
         details: actionDetails(shown["_meta"], action.arguments),
         subject: subjectOf(id.server, action, args.sent),
@@ -1510,6 +1523,10 @@ export class PortableMcpPool {
       );
     }
 
+    // Whatever its permission. A program gets the call without another wait. For a server on the
+    // web this is asked again directly before each request.
+    if (options.isStopped?.()) throw new PortableMcpError(notRun(new JobStoppedError().message));
+
     // A reconnect or a slow check of the connection can outlast the owner's instruction.
     if (requestChanged && (isAsked || (requestChanged === "message" && !card.reviewed)))
       throw new PortableMcpError(notRun("The owner's request changed before sending."));
@@ -1542,7 +1559,7 @@ export class PortableMcpPool {
         conn,
         { name: rawTool.name, arguments: args.sent },
         timeoutMs,
-        signal,
+        { signal, isStopped: options.isStopped },
       );
       const durationMs = Math.round(performance.now() - started);
       if (
@@ -1600,6 +1617,10 @@ export class PortableMcpPool {
           ? new PortableMcpAuthRequiredError(id, notRun(unauthorized.message))
           : unauthorized;
       }
+      if (error instanceof JobStoppedError) {
+        cameTo = "not_run";
+        throw new PortableMcpError(notRun(error.message));
+      }
       if (error instanceof PortableMcpSignInChangedError) {
         cameTo = "not_run";
         // Its connection is closed now, and the next one uses the new sign-in.
@@ -1655,11 +1676,11 @@ export class PortableMcpPool {
   #call<T>(
     conn: PooledConnection,
     send: () => Promise<T>,
-    signal: AbortSignal | undefined,
+    { signal, isStopped }: CallLimits,
   ): Promise<T> {
     return this.#use(conn, "calls", async () => {
       try {
-        const answer = await makeCall(send, signal);
+        const answer = await makeCall(send, signal, isStopped);
         this.#trust(conn);
         return answer;
       } catch (error) {
@@ -1678,12 +1699,13 @@ export class PortableMcpPool {
     conn: PooledConnection,
     params: Parameters<Client["callTool"]>[0],
     timeout: number,
-    signal: AbortSignal | undefined,
+    limits: CallLimits,
   ) {
+    const { signal } = limits;
     const send = () =>
       conn.client.callTool(params, undefined, { timeout, ...(signal && { signal }) });
     try {
-      return await this.#call(conn, send, signal);
+      return await this.#call(conn, send, limits);
     } catch (error) {
       // A server that passes calls on may answer like this for ever once it has lost the other one.
       if (error instanceof McpError && !signal?.aborted) conn.doubt ??= Promise.withResolvers();
@@ -1964,8 +1986,14 @@ export class PortableMcpPool {
           throw new PortableMcpAuthRequiredError(id);
         }
         actsAs = fingerprint([authProvider?.usedSignIn ?? null, resolvedHeaders]);
+        const serverUrl = new URL(target.url);
+        const fetchUnlessStopped: FetchLike = (resource, init) => {
+          // A sign-in is renewed through here too, and other calls need that.
+          if (String(resource) === serverUrl.href) holdBackIfStopped(init);
+          return this.#fetch(resource, init);
+        };
         const eventsFetch = createMcpEventsFetch({
-          baseFetch: preferLocalCamKontrol(id, target, this.#fetch),
+          baseFetch: preferLocalCamKontrol(id, target, fetchUnlessStopped),
           timeoutMs: this.#defaultCallTimeoutMs,
           eventRpcMaxTimeoutMs: MAX_CALL_TIMEOUT_MS,
           onEventsCapability: (supported) => {
@@ -1973,7 +2001,7 @@ export class PortableMcpPool {
             if (supported) sniffedSupportsEvents = true;
           },
         });
-        transport = new CallHttpTransport(new URL(target.url), {
+        transport = new CallHttpTransport(serverUrl, {
           requestInit: { headers: resolvedHeaders },
           ...(authProvider && { authProvider }),
           fetch: authProvider
@@ -2139,7 +2167,7 @@ export class PortableMcpPool {
     options: { signal?: AbortSignal; secret?: string } = {},
   ): Promise<T> {
     try {
-      return await this.#call(conn, work, options.signal);
+      return await this.#call(conn, work, options);
     } catch (error) {
       if (options.signal?.aborted) {
         throw new PortableMcpError(`MCP ${label} was aborted.`);

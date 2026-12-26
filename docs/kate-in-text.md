@@ -46,6 +46,8 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **Helpers.** A helper belongs to the task that gave its present instruction, because `send_input` reuses it, and a Cancel stops only those of its task, and none of the other thread. `brain_worker_runs` has that `task_id`, but only for helpers that file results, so the live helper keeps it too. One whose task has ended is a job of its own. Its ID names the present instruction and not the helper, so a late stop never hits what the helper was given since. A task that only waited for the helper of an earlier one leaves it and its card alone when it is cancelled.
 
+**Nothing new begins after a stop.** From the moment it is accepted, no call of the job or its helpers goes out, whatever its permission. The plugin pool asks for that before it reads what a card is to show, and again right before each request to the plugin goes out, also when that one repeats a request after a sign-in was renewed. It reads the recorded state of the task, so it holds after a restart too. A message that is already on its way finishes, and what became of it is recorded and told. A job that only outlives its call goes on, because hanging up is no stop. Built.
+
 **Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across. Built.
 
 ## What else depends on the single slot
