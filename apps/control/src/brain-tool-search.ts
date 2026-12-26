@@ -2,6 +2,7 @@ import {
   learnFromPreviousToolName,
   markCorrectionToolName,
 } from "./learning/brain-learning-tools.ts";
+import { getCallWeather } from "./daemon-tool-policy.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import {
@@ -96,6 +97,8 @@ const toolSearchArgsSchema = z.strictObject({
 const PER_REQUEST_TOOLS: ReadonlySet<string> = new Set([
   learnFromPreviousToolName,
   markCorrectionToolName,
+  // Gone after a reconnect during the call, while the tools for the call stay.
+  getCallWeather.name,
 ]);
 
 /**

@@ -2640,6 +2640,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
    * one gets in, so it is the app that has the call. A daemon that starts has no calls.
    */
   const holders = new Map<string, string>();
+  /** What the app of each device has said that it can do. Unknown after a restart. */
+  const deviceSupport = new Map<string, "none" | "actions" | "intents">();
   /** Refuses a connection that would take a session from an app that is still using it. */
   function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
     if (socket.data.principal.kind !== "admin") return;
@@ -5862,6 +5864,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.actionProvider = init.provider;
               data.intentActions = init.owner === "android" && value.intentActions === 1;
             }
+            if (data.principal.kind === "device") {
+              const { deviceId } = data.principal;
+              if (data.intentActions) deviceSupport.set(deviceId, "intents");
+              else if (data.actionProvider) deviceSupport.set(deviceId, "actions");
+              // Its call or its watch can connect without them, which says nothing about the app.
+              else if (!voiceCallId && !deviceSupport.has(deviceId))
+                deviceSupport.set(deviceId, "none");
+            }
             data.callLocality =
               value.callLocality === 1 &&
               (!!data.actionProvider ||
@@ -7325,12 +7335,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerToolsAllowed && ledger.operatorGeneration(sessionId)?.driver === "brain"
           ? targetFor(ledger.actionSession(sessionId))
           : undefined;
-      // What the phone supports is not known while it is away. It is checked when a tool is used.
-      const deviceAway = !!device?.session.deviceId && ownerAway(sessionId, dispatchId);
+      // While the phone is away, it is taken to support what it did when it was here, or everything
+      // if that is not known. It is checked when a tool is used.
+      const awayId = device?.session.deviceId;
+      const deviceAway =
+        !!awayId && ownerAway(sessionId, dispatchId) && deviceSupport.get(awayId) !== "none";
+      const intents = deviceAway
+        ? deviceSupport.get(awayId) !== "actions"
+        : !!device?.socket?.data.intentActions;
       const actions: OperatorToolBinding = {
         tools:
           device?.session && (device.socket || deviceAway)
-            ? deviceTools(device.session.owner, deviceAway || !!device.socket?.data.intentActions)
+            ? deviceTools(device.session.owner, intents)
             : [],
         async invoke(name, args, call) {
           if (!device?.session || !(device.socket || deviceAway) || !(await admissionAccepted))
@@ -7345,7 +7361,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const result = await deviceAction(
             sessionId,
             device.session.owner,
-            deviceAway || !!device.socket?.data.intentActions,
+            intents,
             name,
             args,
             call.signal,

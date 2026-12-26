@@ -132,13 +132,17 @@ export async function startTypedWork(
     ledger.close();
   });
 
-  /** Every request the model got, and the tools it was offered. */
-  const requests: { text: string; tools: string[] }[] = [];
+  /** Every request the model got, and the tools it was offered, by name and as they were sent. */
+  const requests: { text: string; tools: string[]; sentTools: string }[] = [];
   let script: Step[] = [];
   model.answer(() => "");
   model.inspect((messages, tools) => {
     const text = JSON.stringify(messages);
-    requests.push({ text, tools: tools.map((t) => t.function.name) });
+    requests.push({
+      text,
+      tools: tools.map((t) => t.function.name),
+      sentTools: JSON.stringify(tools),
+    });
     const step = script.shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
     const next = typeof step === "function" ? step(text) : step === "answers" ? undefined : step;
