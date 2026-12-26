@@ -25,7 +25,19 @@ export type Step =
    * `noCard` is what she is told instead when no card has come up, so that she never claims one did.
    * `screen` is what is on her phone, which she shares as she starts to speak.
    */
-  | { do: "cue"; text: string; seconds: number; now?: true; noCard?: string; screen?: string }
+  | {
+      do: "cue";
+      text: string;
+      seconds: number;
+      now?: true;
+      noCard?: string;
+      screen?: string;
+      /**
+       * She first taps Send on the card that is up, or on the next one to come. `noCard` is then
+       * about this tap: a later card that never comes must not count as tapped.
+       */
+      tap?: true;
+    }
   /** Nobody is on the caller's end of the line. */
   | { do: "quiet"; seconds: number };
 
@@ -77,6 +89,13 @@ export const sayIn =
   (language: VoiceLocale): Say =>
   (en, es) =>
     language === "es-ES" ? es : en;
+
+/** The brief of a caller who hands over small things one at a time, between bits of talk. */
+export const handingOver = (say: Say) =>
+  say(
+    "You are an illustrator at home in your studio, drawing the cover of an atlas of tides. You are calling Kate, your own assistant. You talk every day and you like each other. If she calls you Bex, that is you. A handful of small things have piled up. You hand them to her one at a time as they come to mind, between bits of talk about your drawing, and you never wait for one to be finished before the next. Say each in your own words, and keep names, days and times exactly as you are given them. Ask only for what you are told to ask for, and do not ask her to recap. Talk a sentence or two at a time and answer what she says. Do not say goodbye until you are told that you want to go.",
+    "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
+  );
 
 /** Said to every simulated caller on top of its scene: whose work is whose. */
 export const callerRole = (say: Say) =>
@@ -250,7 +269,7 @@ export const goodbye = (say: Say): Step => ({
 });
 
 /** Gives the caller the next thing to ask for, which she brings up at once. */
-const asking =
+export const asking =
   (say: Say) =>
   (en: string, es: string, seconds = 15): Step => ({
     do: "cue",
@@ -422,10 +441,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
         {
           fromTheTop: true,
           screen: true,
-          brief: say(
-            "You are an illustrator at home in your studio, drawing the cover of an atlas of tides. You are calling Kate, your own assistant. You talk every day and you like each other. If she calls you Bex, that is you. A handful of small things have piled up. You hand them to her one at a time as they come to mind, between bits of talk about your drawing, and you never wait for one to be finished before the next. Say each in your own words, and keep names, days and times exactly as you are given them. Ask only for what you are told to ask for, and do not ask her to recap. Talk a sentence or two at a time and answer what she says. Do not say goodbye until you are told that you want to go.",
-            "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
-          ),
+          brief: handingOver(say),
           steps: [
             { do: "talk", seconds: 12 },
             ask(

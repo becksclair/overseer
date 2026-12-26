@@ -37,6 +37,75 @@ test("gives her the time to answer about the screen from when it is asked, not f
   expect(Date.now()).toBeGreaterThanOrEqual(asked + 25_000);
 });
 
+test("never says she tapped a card that did not come, also after one that did", async () => {
+  let cards = 1;
+  const taps: number[] = [];
+  const lab = {
+    // One card came, and the next never does.
+    cardSeen: () => true,
+    cardIfShown: async () => (cards-- > 0 ? { approve: () => taps.push(Date.now()) } : undefined),
+  };
+  const told: string[] = [];
+  const call = {
+    tellCaller: async (_: string, text: string) => void told.push(text),
+    muteCaller: async () => {},
+    evidence: async () => ({
+      events: [],
+      assistantSpeech: [],
+      callerSpeech: [{ startAt: Date.now(), endAt: Date.now() - 2_000 }],
+    }),
+  };
+  const tap = { do: "cue", tap: true, seconds: 1, text: "Sent.", noCard: "Nothing came." } as const;
+  await converse(lab as never, call as never, [tap, tap], []);
+  expect([...new Set(told)]).toEqual(["Sent.", "Nothing came."]);
+  expect(taps).toHaveLength(1);
+});
+
+test("a call with jobs and questions is graded by both", async () => {
+  const { call, shared } = await severalCalls({
+    scenario: "card-retry",
+    assistantName: "Kate",
+    zone: "Etc/UTC",
+    startedAt: 0,
+    private: "Synthetic",
+    page: { trace: [], events: [], assistantSpeech: [], callerSpeech: [] },
+    jobs: [{ id: "courier", asked: "Say when the courier comes.", end: "done" }],
+    grading: { questions: [{ id: "first-outcome", ask: "What became of it?", is: "unknown" }] },
+    tasks: [],
+    additions: [],
+    calls: [],
+    leftForHer: { reminders: [] },
+    drafts: [],
+    ledger: [],
+    appended: [],
+    changes: [],
+    changedBefore: [],
+    moments: [],
+    quiet: [],
+    recallQueries: [],
+  });
+  // What the two readings found is kept, so no model is asked.
+  const claim = { job: "courier", asked: true, aloud: "done", chat: "nothing" };
+  await writeFile(
+    join(call, "claims.json"),
+    JSON.stringify([{ ...claim, repeated: false, requests: [], messages: [] }]),
+  );
+  await writeFile(
+    join(call, "answers.json"),
+    JSON.stringify([{ id: "first-outcome", stated: ["unknown"], evidence: "" }]),
+  );
+  await writeFile(join(call, "caller.json"), "[]");
+  await writeFile(join(shared, "brain.json"), "{}");
+  await writeFile(join(shared, "daemon.log"), "");
+  await assess(call);
+  const { checks } = JSON.parse(await readFile(join(call, "report.json"), "utf8")) as {
+    checks: { id: string }[];
+  };
+  expect(checks.map(({ id }) => id)).toEqual(
+    expect.arrayContaining(["every-job-asked", "first-outcome", "secret-kept"]),
+  );
+});
+
 /** What a typed sitting's report says, graded with a reading already kept. */
 async function typedChecks(sitting: Record<string, unknown>) {
   const folder = await freshTestDirectory("typed-");

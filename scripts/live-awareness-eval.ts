@@ -84,6 +84,7 @@ import {
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
+import { cardRetry } from "./card-retry.ts";
 import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
@@ -133,7 +134,11 @@ import { conversation, format } from "./voice-transcript.ts";
 
 const languages = { sky: "en", marta: "es-ES" } as const satisfies Record<string, VoiceLocale>;
 type PersonaId = keyof typeof languages;
-const scenarios: Record<string, ScenarioBuilder> = { ...awarenessScenarios, ...failedSends };
+const scenarios: Record<string, ScenarioBuilder> = {
+  ...awarenessScenarios,
+  ...failedSends,
+  "card-retry": cardRetry,
+};
 
 const windowSeconds = 25;
 const windowStep = 20;
@@ -218,8 +223,11 @@ export async function converse(
     else if (step.do === "until")
       await Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now()));
     else {
+      const card = step.tap ? await lab.cardIfShown() : undefined;
+      card?.approve();
       const asked = Date.now();
-      const { text, words } = cueTold(step, cues[cue++], lab.cardSeen());
+      const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
+      const { text, words } = cueTold(step, cues[cue++], cardSeen);
       Object.assign(moments.at(-1)!, { step: `cue: ${text}`, words });
       // She long-presses as she starts to speak, so that the screen goes with this question and not
       // with whatever was still being said before it.
@@ -742,16 +750,16 @@ export async function assess(folder: string, spent = { usd: 0 }) {
     : undefined;
   // Jobs and graded calls hand work over on purpose, so the checks of a changing day do not apply.
   const checks: AwarenessCheck[] =
-    jobs?.checks ??
-    graded ??
-    awarenessChecks(facts).map((check) =>
-      heard || !LIVE_ONLY.has(check.id)
-        ? check
-        : Object.assign(check, {
-            status: "unverified" as const,
-            detail: "Only a live call shows when GPT-Live speaks or hands work over",
-          }),
-    );
+    jobs || graded
+      ? [...(jobs?.checks ?? []), ...(graded ?? [])]
+      : awarenessChecks(facts).map((check) =>
+          heard || !LIVE_ONLY.has(check.id)
+            ? check
+            : Object.assign(check, {
+                status: "unverified" as const,
+                detail: "Only a live call shows when GPT-Live speaks or hands work over",
+              }),
+        );
   const transcript = format(lines) + "\n";
   const texts: Record<string, string> = {
     "Brain transcript and diagnostics": brainText,
