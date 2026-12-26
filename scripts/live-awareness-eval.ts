@@ -690,12 +690,12 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
 }
 
 /**
- * The folder of a run that the daemon wrote, found by the run's own layout: `<run>/private`, where a
- * call's folder is that one or `<run>/call-<n>/private`.
+ * The folder of a run that the daemon wrote, found by the run's own layout. A call of a sitting of
+ * several is in `<run>/call-<n>/private`, and that folder is `<run>/private`. Any other call is in it.
  */
 function sharedFolder(call: string) {
   const own = dirname(resolve(call));
-  return join(basename(own).startsWith("call-") ? dirname(own) : own, "private");
+  return basename(own).startsWith("call-") ? join(dirname(own), "private") : resolve(call);
 }
 
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
