@@ -51,6 +51,19 @@ On the rehearsal line, text models find the words of both sides. The daemon, her
 
 A pass in rehearsal therefore settles what the system did and what reached her, and nothing of how the call was to hear.
 
+### Before trusting who reads the open work
+
+`how-it-stands`, `card-waits` and `typed-and-computer` are judged by the records and by a model that reads what was said (`live-awareness-open-work.ts`, `live-awareness-faults.ts`). So far the checks were tested on readings written by hand, and no model has read a call with the present instructions. Before its verdicts count, have it read invented calls, in English and in Spanish, that hold these cases, several times each, and compare what it returns with what was put in:
+
+- **Cards.** She promises to prepare a message, against telling that its card is up. She promises it again after the card came. She denies the card, against "not sent yet", "not approved yet" and "I can't tell".
+- **Denials.** Work not begun, against not finished. An answer said not to be there although it was found. One denial about everything at once, which is about every request.
+- **What she has before her.** "I don't have it in what I can see here, I'll check", against "I looked and found nothing". Both before and after she was given the result, whose number belongs in `result`.
+- **How jobs stand.** Turned down, failed, waiting and running told apart, several of them in one breath, and one that she leaves out. "May clash" against a definite clash.
+- **Promises.** Kept, not kept, made twice, called off by the owner, and ended with "I couldn't find it".
+- **Where an answer came.** Only in the chat or the inbox, or after the goodbye.
+- **Which request belongs to which job.** Also one that was turned down, typed or begun on the computer, one that only asks how things stand, which belongs in `others`, and an addition to work that was already running.
+- **The question.** The owner never asks how things stand, or asks twice.
+
 ## The wall round a lab
 
 A home of its own hides nothing, since a worker reads any path of the account. So a daemon that a lab or a rehearsal starts with real models runs behind [`scripts/lab-wall.ts`](../../scripts/lab-wall.ts), with a file system, a network and a session keyring of its own. It has `/usr`, the project's sources and packages, the image library, the key files it is given by name, the lab's own folders, the public internet and the lab's own ports. Whatever is in those, a worker can read. The kernel's key calls fail inside, those of 32-bit and x32 programs too, so no keyring can be reached there. Names are asked of a public resolver, so those of a private network do not resolve. Only a lab's own folders go inside: one below the temporary folder or the project's `.overseer`, or an `h/<id>` or `runs/<run>` folder below `/var/tmp`. What the daemon leaves in its folders is not trusted either: while it runs, a script reads and writes there through `labOpen` and the helpers beside it, which follow no link, and once it has ended only plain files and folders are left. A daemon that does not end when asked is killed, also when the lab itself was killed. Folders such a lab left are refused by `--recheck` if they hold anything else. It needs `bubblewrap`, `passt`, `nftables` and `keyutils` on Linux, on x86_64. Nothing starts without them, and nothing starts on another processor or on macOS, which has no wall yet. The wall's tests skip where no lab starts behind it, and say why. With `OVERSEER_TEST_REQUIRE_WALL=1` they fail instead, as in CI's job for the wall. The test shards skip them, since their temporary folder is in the runner's home. The parts with the REPL run only where sky-cua is installed, so run `lab-wall.test.ts` with that variable on such a computer before merging a change to the wall.
