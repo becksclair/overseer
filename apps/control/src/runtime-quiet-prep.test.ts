@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import type { Claim } from "./hindsight-recall.ts";
 import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -141,7 +142,7 @@ async function quietPrepCall(
     decisions?: { config: string; fetch: typeof fetch; pickTimeoutMs?: number };
     whatsappRead?: Parameters<typeof createOperatorRuntime>[0]["whatsappRead"];
     /** What memory answers to a question for the call. */
-    recall?: (query: string) => Promise<string[]>;
+    recall?: (query: string) => Promise<(string | Claim)[]>;
   } = {},
 ) {
   const fixture = startCodexSseFixture();
@@ -275,7 +276,12 @@ async function quietPrepCall(
         bind: () => ({ tools: [], invoke: async () => ({ kind: "unavailable", reason: "test" }) }),
         spoke() {},
         recallBackground: async (query) =>
-          (await options.recall!(query)).map((text) => ({ text, domain: "relationship:kate" })),
+          (await options.recall!(query)).map((found) =>
+            Object.assign(
+              { domain: "relationship:kate" },
+              typeof found === "string" ? { text: found } : found,
+            ),
+          ),
       },
     }),
     ...(options.backgroundChecksEnabled !== undefined && {
@@ -688,6 +694,12 @@ const quoted = (call: Awaited<ReturnType<typeof quietPrepCall>>) =>
     text.includes("kayak") ? '"The surprise is a kayak."' : '"Order the tulips."',
   );
 
+const said = (text: string, minute: number): Claim => ({
+  text,
+  sourceRole: "user",
+  eventTime: `2026-03-01T10:0${minute}:00.000Z`,
+});
+
 describe("background notes and a Reset", () => {
   test("the new thread gets what was found since, and what still waits outside the conversation", async () => {
     const call = await quietPrepCall({
@@ -779,6 +791,30 @@ describe("background notes and a Reset", () => {
       const briefs = () => call.openAiRealtime.backgrounds.map(({ brief }) => brief).join("\n");
       await until(() => briefs().includes("Tulips need sun."));
       expect(briefs()).not.toContain("kayak");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a memory that holds again is told again, so that the last one she has is right", async () => {
+    const [onTime, delayed] = ["The ferry is on time.", "The ferry is delayed."];
+    const bank: Claim[] = [];
+    const call = await quietPrepCall({ recall: async () => bank });
+    const told = () =>
+      call.openAiRealtime.backgrounds.flatMap(
+        ({ brief }) => brief.match(/The ferry is [^.]+\./gu) ?? [],
+      );
+    try {
+      bank.push(said(onTime, 0));
+      await call.prepare("Her: Is the ferry running?");
+      await until(() => told().length === 1);
+      bank.push(said(delayed, 1));
+      await call.prepare("Her: And how is the ferry now?");
+      await until(() => told().length === 2);
+      bank.push(said(onTime, 2));
+      await call.prepare("Her: What about the ferry by now?");
+      await until(() => told().length === 3);
+      expect(told()).toEqual([onTime, delayed, onTime]);
     } finally {
       await call.close();
     }
