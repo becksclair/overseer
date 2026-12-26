@@ -3789,6 +3789,10 @@ describe("OpenAiLiveGateway", () => {
           expect(cue).toContain(told);
           // An approval holds up one thing in it, an answer all of it.
           expect(cue.includes("timetable")).toBe(waitsFor === "approval");
+          // The latest step can be the very one that is held up.
+          expect(/can be the one that waits|puede ser el que espera/.test(cue)).toBe(
+            waitsFor === "approval",
+          );
           expect(cue).not.toMatch(/already given|ya lo recibiste/);
           expect(await call.cueSaid()).toMatch(/already given|ya lo recibiste/);
         } finally {
