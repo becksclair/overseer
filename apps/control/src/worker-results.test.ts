@@ -1082,7 +1082,7 @@ test("a worker that finishes and is told by a tool call while news is on its way
 });
 
 /** News of the first answer is under way, and the worker has filed another since. */
-async function overtaken(sources: Sources = []) {
+async function overtaken(sources: Sources = [], decision = "Pay €349.60") {
   let now = Date.now();
   const pass = () => setSystemTime((now += 1_000));
   cleanups.push(() => setSystemTime());
@@ -1092,7 +1092,7 @@ async function overtaken(sources: Sources = []) {
     await report(tools, answered);
     isFiled.resolve();
     await isTaken.promise;
-    await report(tools, { ...answered, decision: "Pay €349.60" }, sources);
+    await report(tools, { ...answered, decision }, sources);
     return "filed";
   });
   const { coordinator, call } = made;
@@ -1125,6 +1125,12 @@ describe("an answer filed while news of the one before it is on its way", () => 
     const { coordinator, news, toldAt } = await overtaken();
     news.accepted();
     coordinator.forgetTold(`${SESSION}/1`);
+    expect(toldAt()).toBeUndefined();
+  });
+
+  test("is not told to its job if it says the same again", async () => {
+    const { news, toldAt } = await overtaken([], answered.decision);
+    news.accepted();
     expect(toldAt()).toBeUndefined();
   });
 

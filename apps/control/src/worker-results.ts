@@ -512,8 +512,8 @@ export class WorkerResultStore {
   /**
    * Counts one worker's item as told. It is kept on the worker's first run. The same filing in other
    * words was told when it was told first. A line without the words tells nothing of the answer.
-   * `at` is when the item was put together. What was told after that is newer. What the worker filed
-   * after that was not told, so the time must not cover it.
+   * `at` is when the item was put together. What was told after that is newer. If the worker filed
+   * again after that, the item is out of date, even if it says the same, so it tells nothing.
    */
   tell(item: ResultItem, at = new Date().toISOString()) {
     const isLine = item.isHidden && !item.whole;
@@ -525,7 +525,7 @@ export class WorkerResultStore {
              THEN json_set($told, '$.whole', ${TOLD_WHOLE}) ELSE $told END,
            told_at = CASE WHEN $isLine OR ${TOLD_SAME} THEN told_at
              WHEN EXISTS (SELECT 1 FROM brain_worker_runs AS run
-               WHERE run.agent_id = $agent AND run.finished_at > $at) THEN $at
+               WHERE run.agent_id = $agent AND run.finished_at > $at) THEN NULL
              ELSE $now END
          WHERE told_json IS NOT $told AND (told_at IS NULL OR told_at <= $at)
            AND seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = $agent)`,
