@@ -393,6 +393,7 @@ describe("a worker that finishes while the owner is away", () => {
 
   test("an owner interruption stops the final request and gets the next turn", async () => {
     const { work, desk, finish, posts, open, turns } = await asked();
+    fileReport(work.ledger);
     const held = Promise.withResolvers<() => void>();
     work.follow([
       "answers",
@@ -411,7 +412,13 @@ describe("a worker that finishes while the owner is away", () => {
     goOn();
     await until(() => work.state("next") === "completed" && open().length === 0);
     expect(posts()).toEqual([]);
+    const reply = work.requests.find(({ text }) => text.includes("What did the bakery say?"))!;
+    expect(reply.tools).not.toContain("write_to_owner");
+    expect(reply.text).toContain("Q77K23");
+    expect(reply.text).not.toContain("write_to_owner");
+    expect(reply.text).not.toContain("This turn is only for telling them");
     expect(turns()[2]!.toolChoice).not.toBe("required");
+    expect(turns()[2]!.text).toContain("This turn is only for telling them");
   });
 
   test.each<[string, Step[]]>([
