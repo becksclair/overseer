@@ -21,6 +21,8 @@ type WorkerRun = {
   /** When the worker was next asked for something. */
   until: string | null;
   isRunning: number;
+  /** Nobody wrote down how it ended: it is at it, or a restart cut it off. */
+  isOpen: number;
 };
 type WorkerEvent =
   | { type: "owner_card"; at: string; detail: WorkerCard }
@@ -45,6 +47,8 @@ function doneByWorkers(
     stated: [] as string[],
     /** What the workers that are still at it drew on. */
     atWork: [] as Sources[],
+    /** Whether a turn of one has no end on record, so a call of it may have gone out unrecorded. */
+    hasOpenRun: false,
     /** How each card stands, also one that nobody has answered. */
     states: [] as WorkerCard["state"][],
   };
@@ -53,13 +57,15 @@ function doneByWorkers(
     .query<WorkerRun, [string, string]>(`
       SELECT r.agent_id AS agentId, r.started_at AS startedAt,
         r.finished_at IS NULL AND s.status = 'running' AS isRunning,
+        r.finished_at IS NULL AS isOpen,
         (SELECT min(later.started_at) FROM brain_worker_runs later
           WHERE later.agent_id = r.agent_id AND later.seq > r.seq) AS until
       FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
       WHERE r.voice_session_id = ? AND r.task_id = ? ORDER BY r.seq
     `)
     .all(sessionId, taskId);
-  for (const { agentId, startedAt, until, isRunning } of runs) {
+  for (const { agentId, startedAt, until, isRunning, isOpen } of runs) {
+    if (isOpen) found.hasOpenRun = true;
     if (isRunning) found.atWork.push(helperWorkSources(database, sessionId, agentId));
     const events = database
       .query<{ type: string; at: string; detail: string }, [string, string]>(`
@@ -342,7 +348,8 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
     ...ownCardsOf(database, sessionId, taskId),
   ];
   return (
-    workers.atWork.length > 0 ||
+    // A call is written down only once it has answered.
+    workers.hasOpenRun ||
     workers.calls.length > 0 ||
     workers.states.some((state) => !NEVER_CAME.has(state)) ||
     cards.some(({ state }) => !NEVER_CAME.has(state)) ||
