@@ -939,6 +939,32 @@ test("what an objective works out stays in its own leg", () => {
   expect(legs()).toEqual(new Set(["desk-one"]));
 });
 
+test("a scene follows its message when part of a leg is withheld or the leg is deleted", () => {
+  startLegs(ledger);
+  const sessionId = "desk-one";
+  const reply = (id: string) => {
+    const { eventId } = append(ledger, sessionId, {
+      type: "AssistantTurnFinal",
+      payload: { turnId: crypto.randomUUID(), text: `Here. [[apparition:${id}]]` },
+    });
+    return { eventId, id };
+  };
+  const shared = reply(crypto.randomUUID());
+  const hidden = reply(crypto.randomUUID());
+  recordSources(ledger.database, sessionId, shared.eventId, []);
+  recordSources(ledger.database, sessionId, hidden.eventId, "kept-out");
+  ledger.conversation.withhold(sessionId);
+  const conversation = conversationReader(ledger);
+  const sees = ({ eventId, id }: typeof shared, who = PHONE_READER) =>
+    conversation.showsScene(who, sessionId, eventId, id);
+  expect(sees(shared)).toBe(true);
+  expect(sees(hidden)).toBe(false);
+  expect(sees({ ...shared, id: hidden.id })).toBe(false);
+  expect(sees(hidden, DESKTOP)).toBe(true);
+  beginDeletion(ledger, "desk-two", sessionId);
+  expect(sees(shared)).toBe(false);
+});
+
 test("a file opens where the shared history shows it", () => {
   startLegs(ledger);
   startSession(ledger, "outside", { persona: "sky", phoneCall: true });

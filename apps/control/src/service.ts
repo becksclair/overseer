@@ -2062,13 +2062,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   function deviceSceneScope(
     socket: ServerWebSocket<SocketData>,
-    principal: AuthPrincipal,
+    auth: AuthPrincipal,
     { sessionId, connectionEpoch, source, input }: DeviceSceneRequest,
   ) {
-    const context = daemonToolContext(sessionId, socket, principal);
-    const reader = readerOf(principal);
+    const context = daemonToolContext(sessionId, socket, auth);
+    const reader = readerOf(auth);
     if (
-      principal.kind !== "device" ||
+      auth.kind !== "device" ||
       context?.connectionEpoch !== connectionEpoch ||
       socket.data.owner !== "android" ||
       socket.data.sessionChannel === "phone_call" ||

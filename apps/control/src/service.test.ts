@@ -3937,13 +3937,13 @@ test("a device opens and interacts only through a scene marker in its visible co
       }),
     );
     const { connectionEpoch } = await inbox.next("session");
-    const show = (sessionId: string, text = marker) => {
-      const { eventId } = append(ledger, sessionId, {
+    const show = (leg: string, text = marker) => {
+      const { eventId } = append(ledger, leg, {
         type: "TaskDisplay",
         payload: { text, assets: [] },
         taskId: crypto.randomUUID(),
       });
-      return { sessionId, eventId };
+      return { sessionId: leg, eventId };
     };
     const source = show(sessionId);
     const post = (input: unknown, changes = {}, device = "phone") =>
