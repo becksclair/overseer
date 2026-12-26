@@ -2,17 +2,20 @@ import type { Database } from "bun:sqlite";
 import { voiceTurnLeg, type EventEnvelope } from "@overseer/protocol";
 import { tableExists } from "./main-conversation.ts";
 
+type Recorded = Pick<EventEnvelope, "eventId" | "sequence" | "createdAt">;
 type Leg = {
   began: string;
   /** At the end of its call, or once the next leg was up. */
   ended: string;
   /** For each of its turns, the first event that holds something it said later. */
   firstLater: Map<string, number>;
+  /** When the clock that its turns are counted on was at zero, at the latest. */
+  zeroMs: number;
 };
-type Spoken = { event: EventEnvelope; leg: Leg; startMs: number; firstLater: number };
+type Spoken<Event> = { event: Event; leg: Leg; startMs: number; firstLater: number };
 
 const startOf = (eventId: string) => Number(eventId.slice(eventId.lastIndexOf(":") + 1));
-const inOrder = (a: Spoken, b: Spoken) =>
+const inOrder = (a: Spoken<Recorded>, b: Spoken<Recorded>) =>
   a.leg.began.localeCompare(b.leg.began) ||
   a.startMs - b.startMs ||
   a.event.sequence - b.event.sequence;
@@ -35,8 +38,8 @@ function readLeg(database: Database, sessionId: string, id: string): Leg | null 
     .get(sessionId, id);
   if (!times) return null;
   const turns = database
-    .query<{ eventId: string; sequence: number }, [string, string, string]>(`
-      SELECT event_id AS eventId, sequence FROM session_events
+    .query<Recorded, [string, string, string]>(`
+      SELECT event_id AS eventId, sequence, created_at AS createdAt FROM session_events
       WHERE +session_id = ? AND event_id >= ? AND event_id < ?
     `)
     .all(sessionId, `voice:${id}:`, `voice:${id};`)
@@ -47,7 +50,10 @@ function readLeg(database: Database, sessionId: string, id: string): Leg | null 
     firstLater.set(eventId, first);
     first = Math.min(first, sequence);
   }
-  return { ...times, firstLater };
+  const zeroMs = Math.min(
+    ...turns.map(({ eventId, createdAt }) => Date.parse(createdAt) - startOf(eventId)),
+  );
+  return { ...times, firstLater, zeroMs };
 }
 
 /**
@@ -55,17 +61,18 @@ function readLeg(database: Database, sessionId: string, id: string): Leg | null 
  * are recorded late, after what was said since, or even when another call is up. They go back to
  * their place in their own call. What was not spoken keeps its place in the timeline.
  *
- * The provider counts the start of a turn on a clock of its own, which can be seconds off. So that
- * start only orders the turns of one leg. Against the time of a written message it is an estimate,
- * which can never put spoken words in another order.
+ * The provider counts the start of a turn on a clock of its own, which can be seconds off. No turn
+ * is recorded before it is said, so the turns of a leg tell when that clock was at zero at the
+ * latest. Against the time of a written message that is an estimate, which can never put spoken
+ * words in another order.
  */
-export function* inSpokenOrder(
+export function* inSpokenOrder<Event extends Recorded>(
   database: Database,
   sessionId: string,
-  newestFirst: Iterable<EventEnvelope>,
-): Generator<EventEnvelope> {
+  newestFirst: Iterable<Event>,
+): Generator<Event> {
   const legs = new Map<string, Leg | null>();
-  const legOf = ({ eventId }: EventEnvelope) => {
+  const legOf = ({ eventId }: Event) => {
     const id = voiceTurnLeg(eventId);
     if (id === undefined) return null;
     if (!legs.has(id)) legs.set(id, readLeg(database, sessionId, id));
@@ -73,7 +80,7 @@ export function* inSpokenOrder(
   };
 
   /** Turns that were recorded late, the one said last first, until what came before them is met. */
-  let late: Spoken[] = [];
+  let late: Spoken<Event>[] = [];
   for (const event of newestFirst) {
     const leg = legOf(event);
     const turn = leg && {
@@ -86,12 +93,13 @@ export function* inSpokenOrder(
       late = [...late, turn].toSorted((a, b) => inOrder(b, a));
       continue;
     }
-    const cameBefore = (words: Spoken) =>
+    const cameBefore = (words: Spoken<Event>) =>
       turn
         ? inOrder(turn, words) < 0
         : event.sequence < words.firstLater &&
           event.createdAt <= words.leg.ended &&
-          Date.parse(event.createdAt) <= Date.parse(words.leg.began) + words.startMs;
+          Date.parse(event.createdAt) <=
+            Math.max(Date.parse(words.leg.began), words.leg.zeroMs + words.startMs);
     const after = late.slice(0, late.findLastIndex(cameBefore) + 1);
     late = late.slice(after.length);
     yield* after.map((words) => words.event);
