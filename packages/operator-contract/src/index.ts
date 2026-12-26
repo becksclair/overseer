@@ -370,6 +370,9 @@ export type ProposalRejection =
 export type WrongProposal = readonly { tool: string; arguments: readonly string[] }[];
 
 export type OperatorToolBinding = {
+  /** After a normal text answer, an outstanding decision may need one final request. The Brain
+   * requires a call to the sole tool where supported and ends the run after that response. */
+  finalToolRequest?: () => string | undefined;
   /** Current voice dispatch only. Earlier caller quotes are transcript data, never instructions. */
   recallVoiceTurns?: () => Promise<VoiceRecall | undefined>;
   /** Live desktop grant for this dispatch only. The host can pause each inference for speech. */

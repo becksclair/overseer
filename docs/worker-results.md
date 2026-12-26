@@ -344,6 +344,12 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   If no pause comes within two minutes, it alerts them as it is. So does a coding job, at once, if no
   call can be told: in standby, on the phone line, or if the outcome or its request may not be known
   there. An errand that ends during any call of the owner's still alerts them as it is.
+- **One last request.** If the model finishes normally with work still undecided, the same turn
+  gets one more request naming only those open IDs. The Brain requires a tool call on Fireworks
+  and OpenAI Codex. Claude Sonnet and Opus 5.6 get the same reminder without a forced call. She
+  still decides what to post, what the owner knows and what can wait quietly. The request ends
+  after that response, even if it called the tool. A worker alert starts with the new result and
+  keeps the earlier answer after it.
 - **It never tries forever.** If her turn fails, takes longer than two minutes or ends without a
   decision, or if three of her messages are refused, the owner gets the outcome as it is, with an
   alert. `own_post.failed` in the diagnostics log has the reason. The same happens if the switch is

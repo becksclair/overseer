@@ -14,7 +14,7 @@ import { messageText as text } from "./message-text.ts";
 
 type Message = { role?: string; content?: unknown };
 type Tool = { function: { name: string; description: string } };
-type Inspect = (messages: Message[], tools: Tool[]) => Response | void;
+type Inspect = (messages: Message[], tools: Tool[], toolChoice?: unknown) => Response | void;
 
 export type CompletionsRequest = {
   model: string | undefined;
@@ -106,7 +106,7 @@ export function startCompletionsFixture() {
         maxTokens: body.max_tokens,
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
-      const response = inspect?.(messages, body.tools ?? []);
+      const response = inspect?.(messages, body.tools ?? [], body.tool_choice);
       const { promise: released } = held ?? {};
       // A held answer waits, with nothing sent, until it is released or the fixture stops. So does
       // a refusal, or what the test does meanwhile would race with what follows it.

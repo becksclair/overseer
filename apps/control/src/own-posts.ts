@@ -403,6 +403,12 @@ export class OwnPosts {
 
   #tools(turn: Turn, isCurrent: () => boolean): OperatorToolBinding {
     return {
+      finalToolRequest: () => {
+        if (!isCurrent() || this.options.mayWrite(turn.sessionId) !== "yes") return;
+        const ids = turn.works?.filter((work) => work.isUntold()).map(({ id }) => id);
+        if (ids?.length)
+          return `IDs still open for ${WRITE}: ${JSON.stringify(ids)}. Text outside the tool reaches nobody.`;
+      },
       tools: [
         {
           name: WRITE,

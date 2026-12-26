@@ -135,6 +135,22 @@ function fileReport(ledger: Ledger) {
   return store;
 }
 
+async function bothReady() {
+  const both = await asked({}, [NOTE, "Note the market is closed"]);
+  const { work, leaves, finish } = both;
+  const pocket = await work.owner("pocket", "phone");
+  const goOn = work.keepBusy();
+  pocket.socket.send({
+    ...task("pocket", pocket.socket.epoch, "busy", "Hello"),
+    source: "android",
+  });
+  await until(() => work.state("busy") === "active");
+  await leaves();
+  finish();
+  await until(() => ended(work) === 2);
+  return { ...both, goOn };
+}
+
 describe("a worker that finishes while the owner is away", () => {
   test("reaches the chat once in her own words, with an alert", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
@@ -279,20 +295,7 @@ describe("a worker that finishes while the owner is away", () => {
   });
 
   test("shares one turn and one message with others that ended by then", async () => {
-    const { work, finish, leaves, posts, items, open, turns } = await asked({}, [
-      NOTE,
-      "Note the market is closed",
-    ]);
-    const pocket = await work.owner("pocket", "phone");
-    const goOn = work.keepBusy();
-    pocket.socket.send({
-      ...task("pocket", pocket.socket.epoch, "busy", "Hello"),
-      source: "android",
-    });
-    await until(() => work.state("busy") === "active");
-    await leaves();
-    finish();
-    await until(() => ended(work) === 2);
+    const { work, posts, items, open, turns, goOn } = await bothReady();
     work.follow([writes("Bakery at nine, and no market.")]);
     // She is still at work for the owner, who comes first.
     expect(turns()).toEqual([]);
@@ -352,14 +355,76 @@ describe("a worker that finishes while the owner is away", () => {
     expect(items()).toMatchObject([{ state: "read", priority: "normal" }]);
   });
 
-  test.each<[string, Step]>([
-    ["the provider fails", "fails"],
-    ["she says nothing of it", "answers"],
-    ["she writes outside of the tool", { says: "The bakery opens at nine." }],
-  ])("reaches the inbox as it is if %s, and no second turn is tried", async (_why, step) => {
+  test("one final request settles the result in the same run without a narration request", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
     await leaves();
-    work.follow([step]);
+    work.follow(["answers", writes("The bakery opens at nine.")]);
+    finish();
+    await until(() => open().length === 0);
+    const again = await work.owner("mac");
+    const [next] = await again.say("next", "And the market?", [], []);
+    expect(turns()).toHaveLength(2);
+    expect(turns()[0]!.toolChoice).not.toBe("required");
+    expect(turns()[1]!.toolChoice).toBe("required");
+    expect(turns()[1]!.text).toContain("IDs still open for write_to_owner");
+    expect(turns()[1]!.text).toContain("Text outside the tool reaches nobody.");
+    expect(next!.text).not.toContain("IDs still open for write_to_owner");
+    expect(next!.toolChoice).not.toBe("required");
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    expect(items()).toHaveLength(1);
+  });
+
+  test("only the unposted ID is open on the final request", async () => {
+    const { work, posts, items, open, turns, goOn } = await bothReady();
+    work.follow([
+      ["write_to_owner", { message: "The bakery opens at nine.", covers: ["task-ask-0"] }],
+      "answers",
+      ["write_to_owner", { already_known: ["task-ask-1"] }],
+    ]);
+    goOn();
+    await until(() => open().length === 0);
+    expect(turns()).toHaveLength(3);
+    const final = turns().at(-1)!;
+    expect(final.toolChoice).toBe("required");
+    expect(JSON.parse(final.text).at(-1).content).toContain('["task-ask-1"]');
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    expect(items()).toHaveLength(1);
+  });
+
+  test("an owner interruption stops the final request and gets the next turn", async () => {
+    const { work, desk, finish, posts, open, turns } = await asked();
+    const held = Promise.withResolvers<() => void>();
+    work.follow([
+      "answers",
+      (request) => {
+        held.resolve(work.keepBusy());
+        return ["write_to_owner", { message: "Too late.", covers: given(request) }];
+      },
+    ]);
+    finish();
+    await until(() => turns().length === 2);
+    const goOn = await held.promise;
+    expect(turns()[1]!.toolChoice).toBe("required");
+    work.follow(["answers", (request) => ["write_to_owner", { already_known: given(request) }]]);
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "What did the bakery say?"));
+    await until(() => work.state("next") !== undefined);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual([]);
+    expect(turns()[2]!.toolChoice).not.toBe("required");
+  });
+
+  test.each<[string, Step[]]>([
+    ["the provider fails at once", ["fails"]],
+    ["the final request fails", ["answers", "fails"]],
+    ["she says nothing of it twice", ["answers", "answers"]],
+    ["she writes outside of the tool", [{ says: "The bakery opens at nine." }, "answers"]],
+    ["the final call is refused", ["answers", ["write_to_owner", { already_known: ["other"] }]]],
+  ])("reaches the inbox once if %s, and no second turn is tried", async (_why, steps) => {
+    const { work, finish, leaves, posts, items, open, turns } = await asked();
+    await leaves();
+    const count = steps.length;
+    work.follow(steps);
     finish();
     await until(() => open().length === 0);
     expect(posts()).toEqual([]);
@@ -372,7 +437,8 @@ describe("a worker that finishes while the owner is away", () => {
     ]);
     work.runtime.workerResultsChanged("mac");
     await quiet();
-    expect(turns()).toHaveLength(1);
+    expect(turns()).toHaveLength(count);
+    if (count === 2) expect(turns()[1]!.toolChoice).toBe("required");
     expect(items()).toHaveLength(1);
   });
 
