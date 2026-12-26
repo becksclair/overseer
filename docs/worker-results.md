@@ -354,8 +354,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   other devices. A Reset does not release the results of an earlier request, even if they reach
   the inbox afterward. A call checks the sources again at the pause when it can say the result.
 - **The switch** is one row in `own_writing`, read and changed through `GET` and
-  `PUT /v1/settings/own-writing`. A change made on another device in the meantime is refused with the
-  current value.
+  `PUT /v1/settings/own-writing`. It governs unasked messages in chat. She can still tell the
+  owner on a call when it is off. If they hang up before hearing the result, it alerts them as it is.
+  A change made on another device in the meantime is refused with the current value.
 
 **Adding a cause.** Something else that ends, such as a watch, needs no path of its own. If its outcome
 is an inbox item, save it with normal priority and call `JobAlerts.tellItem` with its key in the

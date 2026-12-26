@@ -6139,12 +6139,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Whether she may write to the owner unasked in this session now. */
   const mayWriteUnasked = (sessionId: string): MayWrite => {
     if (closing) return "wait";
-    if (!ledger.ownWriting().enabled) return { no: "The owner has turned this off" };
     if (ledger.operatorGeneration(sessionId)?.driver !== "brain")
       return { no: "The Brain does not hold this conversation" };
     if (!isPrivateConversation(sessionId)) return { no: "It is not the owner's own conversation" };
-    // Many calls are short, and she writes once they have hung up. They do not wait longer for it.
-    return isOwnerOnCall() ? "wait" : "yes";
+    // The switch governs messages in chat. An eligible call can still take the result in a pause.
+    if (isOwnerOnCall()) return "wait";
+    return ledger.ownWriting().enabled ? "yes" : { no: "The owner has turned this off" };
   };
 
   /** What she writes to the owner by herself once work has ended. */

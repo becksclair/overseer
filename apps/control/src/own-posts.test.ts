@@ -1043,18 +1043,40 @@ describe("during a call on another device", () => {
     expect(line.nudges).toEqual([]);
   });
 
-  test("a coding job that ends is said there as well, instead of an alert", async () => {
+  test.each([true, false])(
+    "a coding job that ends is said on the call with writing enabled: %s",
+    async (enabled) => {
+      const line = new Speaking();
+      const { work, ends, item, open, turns, posts } = await codingJob({ openAiRealtime: line });
+      if (!enabled) await turnOff(work);
+      const pocket = await work.owner("pocket", "phone");
+      await openCall(work.runtime, "pocket", pocket.socket.epoch);
+      await ends();
+      await until(() => line.nudges.length > 0 || item()?.priority === "high");
+      expect(line.nudges).toHaveLength(1);
+      expect(line.pause()).toMatch(/^Have the parser fixed: .*Two tests were wrong\./su);
+      expect(item()).toMatchObject({ state: "unread", priority: "normal" });
+      line.followed[0]!.onTold!();
+      expect(item()).toMatchObject({ state: "read" });
+      expect(open().filter(({ task_id: id }) => id.startsWith("item:"))).toEqual([]);
+      expect([turns(), posts()]).toEqual([[], []]);
+    },
+  );
+
+  test("if the owner hangs up before hearing it and writing is off, the coding result alerts them", async () => {
     const line = new Speaking();
-    const { work, ends, item, open } = await codingJob({ openAiRealtime: line });
+    const { work, ends, item, turns, posts } = await codingJob({ openAiRealtime: line });
+    await turnOff(work);
     const pocket = await work.owner("pocket", "phone");
-    await openCall(work.runtime, "pocket", pocket.socket.epoch);
+    const connectionEpoch = pocket.socket.epoch;
+    await openCall(work.runtime, "pocket", connectionEpoch);
     await ends();
-    await until(() => line.nudges.length > 0);
-    expect(line.pause()).toMatch(/^Have the parser fixed: .*Two tests were wrong\./su);
-    expect(item()).toMatchObject({ state: "unread" });
-    line.followed[0]!.onTold!();
-    expect(item()).toMatchObject({ state: "read" });
-    expect(open().filter(({ task_id: id }) => id.startsWith("item:"))).toEqual([]);
+    await until(() => line.nudges.length > 0 || item()?.priority === "high");
+    expect(line.nudges).toHaveLength(1);
+    await openAiCall(work.runtime, "DELETE", { sessionId: "pocket", connectionEpoch });
+    await until(() => item()?.priority === "high" || turns().length > 0);
+    expect(item()).toMatchObject({ state: "unread", priority: "high" });
+    expect([turns(), posts()]).toEqual([[], []]);
   });
 
   test("what ended just before the call is said once the line is up", async () => {
