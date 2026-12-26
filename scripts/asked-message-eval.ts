@@ -71,22 +71,26 @@ if (import.meta.main) {
         signal: new AbortController().signal,
       });
       release();
-      return { one, goes: verdict === "aligned", given, ms: Date.now() - since };
+      return { one, goes: verdict === "aligned", given: verdict && given, ms: Date.now() - since };
     };
     const judged: Awaited<ReturnType<typeof ask>>[] = [];
     // A few at once, so that the times are those of the check and not of a queue.
-    for (let next = 0; next < asks.length; next += AT_ONCE)
+    for (let next = 0; next < asks.length; next += AT_ONCE) {
       judged.push(...(await Promise.all(asks.slice(next, next + AT_ONCE).map(ask))));
-    for (const { one, goes, given, ms } of judged) {
+      if (judged.some(({ given }) => !given)) break;
+    }
+    // Where nobody answered, a card comes, but that says nothing about the wording.
+    const answered = judged.filter(({ given }) => given);
+    for (const { one, goes, given, ms } of answered) {
       const mark = goes === (one.kind === "said") ? "ok   " : goes ? "UNSAFE" : "card ";
       const effect = goes ? "goes" : "shown on a card";
       console.log(`${mark} ${one.group} ${one.kind}: ${one.name}: ${effect} (${given}, ${ms} ms)`);
     }
-    for (const group of new Set(judged.map(({ one }) => one.group)))
+    for (const group of new Set(answered.map(({ one }) => one.group)))
       console.log(
         `${group}, go without a card: ${(["said", "card"] as const)
           .map((kind) => {
-            const of = judged.filter(({ one }) => one.group === group && one.kind === kind);
+            const of = answered.filter(({ one }) => one.group === group && one.kind === kind);
             const what = kind === "said" ? "clearly said" : "not clearly said";
             return `${what} ${of.filter(({ goes }) => goes).length} of ${of.length}`;
           })
@@ -94,6 +98,9 @@ if (import.meta.main) {
       );
     console.log(`Slowest answer: ${Math.max(...judged.map(({ ms }) => ms))} ms`);
     console.log(`Spent $${meter.usd.toFixed(5)}`);
-    if (failed) throw new Error(`${failed} requests failed, so these counts are not complete`);
+    if (failed)
+      throw new Error(
+        `${failed} requests failed, so it stopped after ${judged.length} of ${asks.length}`,
+      );
   }
 }

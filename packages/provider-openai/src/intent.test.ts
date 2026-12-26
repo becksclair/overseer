@@ -420,7 +420,7 @@ const judgedMessage = async (reply: unknown, message: unknown, status = 200) => 
 };
 
 describe("createToolIntentJudge for a message", () => {
-  const clear = { whose: "owner", wanted: "yes", content: "yes" };
+  const clear = { whose: "owner", named: "yes", wanted: "yes", content: "yes" };
   const message = { recipient: "Ilse", text: "Tuesday works." };
 
   test("shows the owner's words and the message as one value, and nothing else", async () => {
@@ -441,6 +441,8 @@ describe("createToolIntentJudge for a message", () => {
   test.each([
     { ...clear, whose: "somebody_else" },
     { ...clear, whose: "nobody" },
+    { ...clear, named: "no" },
+    { ...clear, named: "unsure" },
     { ...clear, wanted: "no" },
     { ...clear, wanted: "unsure" },
     { ...clear, content: "no" },
@@ -451,18 +453,23 @@ describe("createToolIntentJudge for a message", () => {
   });
 
   test.each([
-    [{ ...messageAnswer(clear), status: "incomplete" }, 200],
-    [{ status: "completed", output: [] }, 200],
-    [{}, 200],
-    [messageAnswer(clear), 503],
-  ])("gives no verdict without a whole answer: %j, HTTP %s", async (reply, status) => {
+    [
+      {
+        ...messageAnswer(clear),
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+      },
+      200,
+      "No whole answer (max_output_tokens)",
+    ],
+    [{ status: "completed", output: [] }, 200, "No whole answer (completed)"],
+    [{ status: "Tuesday works.", output: [] }, 200, "Message check request failed"],
+    [{}, 200, "Message check request failed"],
+    [messageAnswer(clear), 503, "Responses API responded with HTTP 503"],
+  ])("gives no verdict without a whole answer: %j, HTTP %s", async (reply, status, says) => {
     const { verdict, errors } = await judgedMessage(reply, message, status);
     expect(verdict).toBeUndefined();
-    expect(errors).toEqual([
-      status === 200
-        ? "Tool intent Decisions request failed"
-        : "Responses API responded with HTTP 503",
-    ]);
+    expect(errors).toEqual([says]);
   });
 });
 
