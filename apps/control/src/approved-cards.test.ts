@@ -131,6 +131,66 @@ test("another plugin call cannot bypass an open decision about the same action",
   await open.tap();
 });
 
+/** Which of the two records of a card cannot be written: the card itself, or the claim of its words. */
+const broken = {
+  card: "INSERT ON main.approved_cards",
+  claim: "INSERT ON main.command_receipts WHEN NEW.command_id LIKE 'request-message:%'",
+};
+const breakRecord = (
+  { ledger, scope }: ReturnType<typeof conversation>,
+  which: keyof typeof broken,
+) => {
+  const { database } = ledger;
+  // Words are claimed only in a conversation that a device has open.
+  ledger.appendEvent(SESSION, scope.connectionEpoch, {
+    eventId: "opened",
+    source: "desktop",
+    ingestionPolicy: "eligible",
+    type: "SessionOwnerChanged",
+    payload: { owner: "desktop" },
+  });
+  database.run(
+    `CREATE TEMP TRIGGER broken BEFORE ${broken[which]} BEGIN SELECT RAISE(ABORT, 'full'); END`,
+  );
+  return () => database.run("DROP TRIGGER broken");
+};
+
+test.each([
+  ["a message", "card", message(never)],
+  ["a message", "claim", message(never)],
+  ["an action", "card", { outcome: never }],
+  ["a tool of Overseer's own", "card", { isOwnTool: true }],
+] as const)("a yes to %s is not taken while its %s cannot be written", async (_, which, call) => {
+  const at = conversation();
+  const { approvals, ask } = at.start();
+  const { card, tap } = await ask(call);
+  const receipts = () => at.ledger.database.query("SELECT * FROM command_receipts").all();
+  const before = receipts();
+  const repair = breakRecord(at, which);
+  await expect(tap()).rejects.toThrow("Nothing was done, and the card stays open.");
+  expect(approvals.currentCard(at.scope)).toEqual(card);
+  expect(approvals.cards(SESSION, 1)).toMatchObject([{ state: "waiting" }]);
+  expect(at.rows()).toBe(0);
+  expect(receipts()).toEqual(before);
+
+  repair();
+  await tap();
+  expect(at.rows()).toBe(1);
+  expect(at.start().approvals.cards(SESSION, 1)).toHaveLength(1);
+});
+
+test.each(["card", "claim"] as const)(
+  "a no stands while the %s cannot be written",
+  async (which) => {
+    const at = conversation();
+    const { approvals, ask } = at.start();
+    const { tap } = await ask(message(never), "deny");
+    breakRecord(at, which);
+    await tap();
+    expect(approvals.currentCard(at.scope)).toBeUndefined();
+  },
+);
+
 test("a message under way when the daemon ends has an unknown outcome", async () => {
   const at = conversation();
   const { approvalId: id } = await at.start().send(never);

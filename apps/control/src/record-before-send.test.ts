@@ -1,0 +1,126 @@
+/**
+ * Nothing goes out unless the ledger has it first. Another task knows of it only from there once the
+ * daemon was killed. These run the daemon with a loopback messenger and kill it.
+ */
+import { expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { type Call, CARDS, startTypedWork, write } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const mac = "mac";
+const to = "+12025550101";
+const text = "Noon works.";
+const lanes = ["work", "chat"] as const;
+
+const [spawn, writes] = write(text);
+const sends: Call = [spawn, { ...writes, owner_asked: { messages: [{ to, text }] } }];
+const adds: Call = [
+  spawn,
+  {
+    task_name: "Entry",
+    message: "Enter choir at one",
+    plugins: ["messenger"],
+    owner_asked: {
+      actions: [
+        {
+          plugin: "messenger",
+          tool: "add_entry",
+          arguments: { text: "Enter choir at one" },
+          worker_fills: [],
+          destroys: false,
+          pays: false,
+          reaches_others: false,
+        },
+      ],
+    },
+  },
+];
+
+/** Asks for the same in one lane and, after a kill, in the other one. */
+async function killedBetween(first: (typeof lanes)[number], asks: Call, words: string) {
+  const lane = { isOn: first === "chat" };
+  const work = await startTypedWork({ judgeAskedMessage: async () => "aligned" }, lane);
+  const open = () => work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  type Owner = Awaited<ReturnType<typeof open>>;
+  const ask = async (owner: Owner, id: string) => {
+    work.follow([asks]);
+    owner.socket.send(task(mac, owner.socket.epoch, id, words));
+    const ends = until(() => work.state(id) === "completed", `${id} to end`);
+    await until(() => work.state(id));
+    expect(work.ledger.taskDispatchForCommand(id)?.lane).toBe(lane.isOn ? "chat" : "work");
+    const card = await Promise.race([owner.card(), ends.then(() => undefined)]);
+    return { card, ends };
+  };
+  return {
+    work,
+    open,
+    ask,
+    fails: (how: "INSERT" | "UPDATE") =>
+      work.ledger.database.run(
+        `CREATE TEMP TRIGGER broken BEFORE ${how} ON main.approved_cards
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`,
+      ),
+    works: () => work.ledger.database.run("DROP TRIGGER broken"),
+    /** The same request to the other lane of a new daemon, and what the card says that comes up. */
+    async askAgain() {
+      lane.isOn = !lane.isOn;
+      await work.kill();
+      const owner = await open();
+      const { card, ends } = await ask(owner, "again");
+      if (card) owner.approve(card, "deny");
+      await ends;
+      return card?.reason;
+    },
+  };
+}
+
+test.each(
+  lanes.flatMap((lane) => [
+    [lane, "message", sends, `Tell ${to} that noon works.`, `send_message ${text}`] as const,
+    [lane, "action", adds, "Put choir in at one.", "add_entry Enter choir at one"] as const,
+  ]),
+)(
+  "without a record, the %s lane does not do an asked %s, not even after a yes",
+  async (lane, _what, asks, words, done) => {
+    const at = await killedBetween(lane, asks, words);
+    const { notes } = at.work;
+    const owner = await at.open();
+    at.fails("INSERT");
+    const { card, ends } = await at.ask(owner, "request");
+    expect(notes).toEqual([]);
+    expect(card?.reason).toContain("needs a record of this before it is done");
+
+    owner.approve(card!);
+    await until(() => owner.socket.errors.length);
+    expect(owner.socket.errors[0]).toContain("Nothing was done, and the card stays open.");
+    expect(notes).toEqual([]);
+    expect(at.work.state("request")).toBe("active");
+
+    at.works();
+    owner.approve(card!);
+    await ends;
+    expect(notes).toEqual([done]);
+
+    expect(await at.askAgain()).toMatch(/has already been sent|has been done before/u);
+    expect(notes).toEqual([done]);
+  },
+);
+
+test.each(lanes)(
+  "a message of the %s lane whose outcome could not be kept may have been sent",
+  async (lane) => {
+    const at = await killedBetween(lane, sends, `Tell ${to} that noon works.`);
+    const owner = await at.open();
+    at.fails("UPDATE");
+    const { card, ends } = await at.ask(owner, "request");
+    expect(card).toBeUndefined();
+    await ends;
+    expect(at.work.notes).toEqual([`send_message ${text}`]);
+
+    expect(await at.askAgain()).toContain("may already have been sent");
+    expect(at.work.notes).toEqual([`send_message ${text}`]);
+  },
+);
