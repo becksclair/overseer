@@ -76,6 +76,7 @@ const t3Inspector: T3ReadOnlyInspector = {
 };
 
 type Setup = {
+  chatLane?: boolean;
   calendar?: () => Promise<unknown>;
   persona?: string;
   /** What each web page has. The others have a link to the prices. */
@@ -93,6 +94,7 @@ type Setup = {
 async function day(
   from: "phone" | "desktop",
   {
+    chatLane = false,
     calendar = async () => page,
     persona,
     pages = {},
@@ -137,17 +139,20 @@ async function day(
       }) as typeof fetch,
     });
   let reads = 0;
-  const work = await startTypedWork({
-    openAiRealtime: new FakePhoneRealtime(),
-    googleCalendarRead: googleCalendarRead("workshop@example.invalid", () => {
-      reads += 1;
-      return calendar();
-    }),
-    obsidianRead: () => notes,
-    fastmailRead: mail,
-    ownerWeb,
-    ...runtime,
-  });
+  const work = await startTypedWork(
+    {
+      openAiRealtime: new FakePhoneRealtime(),
+      googleCalendarRead: googleCalendarRead("workshop@example.invalid", () => {
+        reads += 1;
+        return calendar();
+      }),
+      obsidianRead: () => notes,
+      fastmailRead: mail,
+      ownerWeb,
+      ...runtime,
+    },
+    { isOn: chatLane },
+  );
   const { ledger } = work;
   enrollPhone(ledger, PHONE);
   if (persona) {
@@ -263,21 +268,55 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     expect(cards()).toBe(0);
   });
 
-  test("so does what a worker found, which comes with the next request", async () => {
-    const { chat, opened, holdWorkers, ledger } = await day(from);
-    const release = holdWorkers();
-    const job = { task_name: "Note it", message: "Note the soup", plugins: ["messenger"] };
-    await chat.say("job", "Note the soup", [], [["spawn_agent", { ...job, wait: false }]]);
-    const recap = { sessionId: "day", episodeId: "ep", endedAt: "2020-01-01T00:00:00.000Z" };
-    linkWork(ledger.database, { sessionId: "day", kind: "episode", refId: "ep" }, ["task-job"]);
-    release();
-    await until(() => endedSince(ledger.database, recap)[0]?.end === "completed");
+  test.each(["no earlier post", "a post in this thread", "a post in the work thread"] as const)(
+    "what a worker found counts as read when it comes with the request, with %s",
+    async (delivery) => {
+      const {
+        chat,
+        opened,
+        holdWorkers,
+        ledger,
+        follow,
+        requests: modelRequests,
+      } = await day(from, {
+        chatLane: delivery === "a post in the work thread",
+      });
+      const release = holdWorkers();
+      const job = { task_name: "Note it", message: "Note the soup", plugins: ["messenger"] };
+      await chat.say("job", "Note the soup", [], [["spawn_agent", { ...job, wait: false }]]);
+      const recap = { sessionId: "day", episodeId: "ep", endedAt: "2020-01-01T00:00:00.000Z" };
+      linkWork(ledger.database, { sessionId: "day", kind: "episode", refId: "ep" }, ["task-job"]);
+      // Decide which turn receives the report before the worker can finish.
+      if (delivery === "no earlier post") ledger.setOwnWriting(ledger.ownWriting().revision, false);
+      else follow([["write_to_owner", { message: "I made a note of it.", covers: ["task-job"] }]]);
+      release();
+      await until(() => endedSince(ledger.database, recap)[0]?.end === "completed");
+      if (delivery !== "no earlier post") {
+        await until(() =>
+          ledger.replay("day", 0).events.some(({ eventId }) => eventId.startsWith("own-post:")),
+        );
+        // After posting she asks the model once more with the tool result. Let that call
+        // take its answer before giving the model the next request's script.
+        await until(
+          () => modelRequests.filter(({ tools }) => tools.includes("write_to_owner")).length >= 2,
+        );
+      }
 
-    const requests = await chat.say("ask", "What about it?", [], [open(CARRIES_WORDS)]);
-    expect(requests[0]!.text).toContain("Note the soup");
-    expect(requests.at(-1)!.text).toContain(HERS);
-    expect(opened).toEqual([]);
-  });
+      const requests = await chat.say("ask", "What about it?", [], [open(CARRIES_WORDS)]);
+      expect(requests[0]!.text).toContain("Note the soup");
+      if (delivery === "a post in this thread") {
+        // ADR 0003: a report already given on an earlier turn stays in the history. The
+        // new request starts clean even though the same thread still holds those words.
+        expect(requests[0]!.text).toContain("BEGIN ENDED WORK");
+        expect(requests[0]!.text).not.toContain("BEGIN WORKER RESULTS");
+        expect(opened).toEqual([CARRIES_WORDS]);
+        return;
+      }
+      expect(requests[0]!.text).toContain("BEGIN WORKER RESULTS");
+      expect(requests.at(-1)!.text).toContain(HERS);
+      expect(opened).toEqual([]);
+    },
+  );
 
   test("an ordinary lookup gets no card", async () => {
     const { chat, opened } = await day(from);

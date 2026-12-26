@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import {
@@ -9,6 +9,8 @@ import {
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
+import type { EndedWork } from "./own-posts.ts";
+import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import {
   cancelTask,
@@ -168,37 +170,51 @@ describe("a delegated job", () => {
     expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: RESULT }]);
   });
 
-  test("the judge of a later job gets no words of a call that had a Reset", async () => {
-    using timers = stoppedClock();
-    const job = await delegated();
-    await job.finish();
-    await until(() => job.openAiRealtime.outputs.length > 0);
-    await timers.pass(1);
-    job.inbox.socket.send(JSON.stringify(resetCommand("voice-1", job.session.connectionEpoch)));
-    await until(() => job.runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
-    await timers.pass(1);
-    await job.runtime.handleOpenAiFunctionCall({
-      voiceSessionId: "voice-1",
-      providerSessionId: "rtc_voice_1",
-      providerCallId: "after-the-reset",
-      name: "delegate_to_operator",
-      instruction: "Order tulips",
-    });
-    // A Reset gives the session a new thread.
-    const thread = () => [...job.operators.operators.values()].at(-1)!;
-    await until(() => thread() !== job.operator && thread().actions.length === 1);
-    // The call still knows what was cleared, and repeats it.
-    job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
-    // A look in that call leaves no placeholder either: all of the call is left out first.
-    job.says("On your screen it says 90.", 2_000, "assistant", { sources: "kept-out" });
-    job.says("Hotel Sol it is.", 3_000, "user");
-    operatorReply(thread(), "tulips", "The tulips are ordered.");
-    operatorFinish(thread(), "tulips-done");
-    await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
-    await job.hangUp();
-    await timers.until(() => open(job.runtime.ledger) === 0);
-    expect(job.judged).toMatchObject([{ request: "Order tulips", said: [], asked: [] }]);
-  });
+  test.each(["typed", "delegated"])(
+    "the judge of a later %s job gets no words of a call that had a Reset",
+    async (kind) => {
+      using timers = stoppedClock();
+      const job = await delegated();
+      await job.finish();
+      await until(() => job.openAiRealtime.outputs.length > 0);
+      await timers.pass(1);
+      job.inbox.socket.send(JSON.stringify(resetCommand("voice-1", job.session.connectionEpoch)));
+      await until(() => job.runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      await timers.pass(1);
+      if (kind === "typed")
+        job.inbox.socket.send(
+          JSON.stringify({
+            ...taskCommand("voice-1", job.session.connectionEpoch, "flowers"),
+            taskId: "task-flowers",
+            payload: { instruction: "Order tulips" },
+          }),
+        );
+      else
+        await job.runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: "after-the-reset",
+          name: "delegate_to_operator",
+          instruction: "Order tulips",
+        });
+      // A Reset gives the session a new thread.
+      const thread = () => [...job.operators.operators.values()].at(-1)!;
+      await until(() => thread() !== job.operator && thread().actions.length === 1);
+      // The call still knows what was cleared, and repeats it.
+      job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
+      // A look in that call leaves no placeholder either: all of the call is left out first.
+      job.says("On your screen it says 90.", 2_000, "assistant", { sources: "kept-out" });
+      job.says("Hotel Sol it is.", 3_000, "user");
+      operatorReply(thread(), "tulips", "The tulips are ordered.");
+      operatorFinish(thread(), "tulips-done");
+      await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
+      await job.hangUp();
+      await timers.until(() => open(job.runtime.ledger) === 0);
+      // The ongoing call can also repeat the cleared words in the request it delegates.
+      if (kind === "delegated") expect(job.judged).toEqual([]);
+      else expect(job.judged).toMatchObject([{ request: "Order tulips", said: [], asked: [] }]);
+    },
+  );
 
   test("alerts if the call ended before she got to the result", async () => {
     const job = await delegated();
@@ -509,7 +525,7 @@ describe("a delegated job", () => {
 });
 
 /** A finished job in the ledger, without a call, and workers the test controls. */
-async function handedOn(mayBeSeen = () => false) {
+async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void) {
   const { runtime, hangUp, finish, taskId, settled } = await delegated();
   await hangUp();
   await finish();
@@ -523,6 +539,8 @@ async function handedOn(mayBeSeen = () => false) {
     finished: [],
   };
   const said: string[][] = [];
+  const received: string[] = [];
+  const known = new Map<string, ResultItem>();
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
@@ -531,15 +549,21 @@ async function handedOn(mayBeSeen = () => false) {
     },
     callActive: () => false,
     mayBeSeen,
-    workers: () => workers,
+    workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
+    ...(tell && { tell }),
+    knownReports: () => known,
+    given: (report) => {
+      known.set(report.key, report);
+      received.push(report.key);
+    },
     onError: (error) => {
       throw error;
     },
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, workers, alerts, said };
+  return { ledger, workers, alerts, said, received, known };
 }
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
@@ -612,9 +636,9 @@ describe("a job that left work to background workers", () => {
 
     workers.running = false;
     workers.finished = [
-      { at: later(-9), toldAt: later(-9), text: "Already in her answer." },
+      { at: later(-9), toldAt: later(-9), text: "Already in her answer.", said: "no", sources: [] },
       // Done before the job ended, but too late for its answer.
-      { at: later(-8), text: "Hotel Luna has no rooms." },
+      { at: later(-8), text: "Hotel Luna has no rooms.", said: "no", sources: [] },
     ];
     alerts.changed("voice-1");
     alerts.changed("voice-1");
@@ -639,7 +663,9 @@ describe("a job that left work to background workers", () => {
     expect(said).toEqual([[RESULT]]);
 
     workers.running = workers.onCard = false;
-    workers.finished = [{ at: later(1), text: "The message to Nora is sent." }];
+    workers.finished = [
+      { at: later(1), text: "The message to Nora is sent.", said: "no", sources: [] },
+    ];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
@@ -661,19 +687,84 @@ describe("a job that left work to background workers", () => {
 
   test("tells once what another worker had found while the card waits", async () => {
     const { ledger, workers, alerts } = await handedOn();
-    const luna = { at: later(-8), text: "Hotel Luna has no rooms." };
+    const luna = {
+      at: later(-8),
+      text: "Hotel Luna has no rooms.",
+      said: "no" as const,
+      sources: [],
+    };
     workers.onCard = true;
     workers.finished = [luna];
     alerts.changed("voice-1");
     await until(() => jobs(ledger).length > 0);
     workers.running = workers.onCard = false;
-    workers.finished = [luna, { at: later(1), text: "The message to Nora is sent." }];
+    workers.finished = [
+      luna,
+      { at: later(1), text: "The message to Nora is sent.", said: "no", sources: [] },
+    ];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
       `${RESULT}\n\nHotel Luna has no rooms.`,
       "The message to Nora is sent.",
     ]);
+  });
+
+  test("tells once what was found in the very millisecond of the check", async () => {
+    const { ledger, workers, alerts } = await handedOn();
+    const [now, next] = [later(60), later(61)];
+    setSystemTime(new Date(now));
+    try {
+      const luna = { at: now, text: "Hotel Luna has no rooms.", said: "no" as const, sources: [] };
+      workers.onCard = true;
+      workers.finished = [luna];
+      alerts.changed("voice-1");
+      await Bun.sleep(20);
+      expect(jobs(ledger)).toEqual([]);
+      setSystemTime(new Date(next));
+      await until(() => jobs(ledger).length > 0);
+      workers.running = workers.onCard = false;
+      alerts.changed("voice-1");
+      await until(() => open(ledger) === 0);
+      expect(jobs(ledger)).toHaveLength(1);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("offers her what follows a card as work of its own", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts } = await handedOn(undefined, (work) => offered.push(work));
+    const luna = {
+      at: later(-8),
+      text: "Hotel Luna has no rooms.",
+      said: "no" as const,
+      sources: [],
+    };
+    workers.onCard = true;
+    workers.finished = [luna];
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    const [first] = offered;
+    expect(first!.stillOpen).toContain("waits for the owner to answer a card");
+    expect(first!.isUntold()).toBeTrue();
+    first!.settle("told");
+    expect(first!.isUntold()).toBeFalse();
+    expect([open(ledger), jobs(ledger)]).toEqual([1, []]);
+
+    workers.running = workers.onCard = false;
+    workers.finished = [
+      luna,
+      { at: later(1), text: "The message to Nora is sent.", said: "no", sources: [] },
+    ];
+    alerts.changed("voice-1");
+    await until(() => offered.length === 2);
+    const second = offered[1]!;
+    expect([second.outcome, second.stillOpen]).toEqual(["The message to Nora is sent.", undefined]);
+    // A call that was told the first goes by its ID.
+    expect(second.id).not.toBe(first!.id);
+    second.settle("told");
+    expect([open(ledger), jobs(ledger)]).toEqual([0, []]);
   });
 
   test("tells no result that they read while the card waited", async () => {
@@ -683,7 +774,9 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     await Bun.sleep(20);
     workers.running = workers.onCard = false;
-    workers.finished = [{ at: later(1), text: "The message to Nora is sent." }];
+    workers.finished = [
+      { at: later(1), text: "The message to Nora is sent.", said: "no", sources: [] },
+    ];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["The message to Nora is sent."]);
@@ -693,11 +786,120 @@ describe("a job that left work to background workers", () => {
   test("says so when a long result had to be cut", async () => {
     const { ledger, workers, alerts } = await handedOn();
     workers.running = false;
-    workers.finished = [{ at: later(1), text: "🏨".repeat(30_000) }];
+    workers.finished = [{ at: later(1), text: "🏨".repeat(30_000), said: "no", sources: [] }];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     const [item] = jobs(ledger);
     expect(item!.summary.length).toBeLessThanOrEqual(PHONE_INBOX_SUMMARY_MAX);
     expect(item!.summary).toEndWith("The rest is in the conversation.");
   });
+
+  test("an interrupted turn gets new details and corrections, without repeating earlier reports", async () => {
+    const offered: EndedWork[] = [];
+    const { workers, alerts, known, received } = await handedOn(undefined, (work) =>
+      offered.push(work),
+    );
+    workers.running = false;
+    workers.finished = ["As before.", "Her last words.", "A correction."].map((text, index) => ({
+      at: later(index),
+      text,
+      said: "no",
+      sources: [],
+      report: { key: String(index), number: 1, text: index === 1 ? "Finished.\n" + text : text },
+    }));
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    // These arrived on another turn before she could start writing.
+    for (const [index, text] of ["As before.", "Finished.", "Superseded."].entries())
+      known.set(String(index), { key: String(index), number: 1, text });
+    const turn = offered[0]!.forThread!();
+    expect(turn.outcome).not.toContain("As before.");
+    expect(turn.outcome).not.toContain("Finished.");
+    expect(turn.outcome).toContain("Her last words.");
+    expect(turn.outcome).toContain("A correction.");
+    expect(received).toEqual([]);
+    turn.given();
+    expect(received).toEqual(["1", "2"]);
+    const resumed = offered[0]!.forThread!();
+    expect(resumed.outcome).not.toContain("A correction.");
+    known.clear();
+    expect(offered[0]!.forThread!().outcome).toBe(offered[0]!.outcome);
+  });
+
+  test("leaves out what the owner has heard on a call, and says what they may have heard", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, said, received } = await handedOn(undefined, (work) =>
+      offered.push(work),
+    );
+    workers.running = false;
+    const replies = ["Hotel Luna has no rooms.", "Hotel Sol has two.", "Hotel Mar is closed."];
+    const hear = (...heard: SaidOnCall[]) =>
+      (workers.finished = heard.map((of, index) => ({
+        at: later(index),
+        text: replies[index]!,
+        said: of,
+        report: { key: String(index), text: replies[index]!, number: 1 },
+        sources: [],
+      })));
+    hear("yes", "partly", "no");
+    const offer = async (count: number) => {
+      alerts.changed("voice-1");
+      await until(() => offered.length === count);
+      return offered.at(-1)!;
+    };
+    const first = await offer(1);
+    first.forThread!().given();
+    expect(received).toEqual(["1", "2"]);
+    expect(first.outcome).toBe("Hotel Sol has two.\n\nHotel Mar is closed.");
+    expect(first.heardBefore).toContain("may have heard some of this on a call");
+    expect(said.flat().join()).not.toContain("Luna");
+
+    // A verdict on her last words comes in after the call.
+    hear("yes", "yes", "no");
+    expect(first.isUntold()).toBeFalse();
+    const second = await offer(2);
+    expect([second.outcome, second.heardBefore]).toEqual(["Hotel Mar is closed.", undefined]);
+
+    // Nothing is left but her answer, which she does not write once more.
+    hear("yes", "yes", "yes");
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(offered).toHaveLength(2);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([RESULT]);
+  });
+
+  test.each(["something is said on a call", "a Reset"])(
+    "is offered to her as it stood, which ends with %s",
+    async (what) => {
+      const offered: EndedWork[] = [];
+      const { ledger, workers, alerts } = await handedOn(undefined, (work) => offered.push(work));
+      workers.running = false;
+      workers.finished = [
+        { at: later(1), text: "Hotel Luna has no rooms.", said: "no", sources: [] },
+      ];
+      alerts.changed("voice-1");
+      await until(() => offered.length === 1);
+      const [work] = offered;
+      expect(work).toMatchObject({ outcome: "Hotel Luna has no rooms.", status: "finished" });
+      expect(work!.isUntold()).toBeTrue();
+
+      if (what === "a Reset") reset(ledger, "voice-1");
+      else {
+        const { connectionEpoch } = ledger.currentSessionConnection("voice-1")!;
+        ledger.appendEvent("voice-1", connectionEpoch, {
+          eventId: "told",
+          source: "openai",
+          ingestionPolicy: "eligible",
+          type: "AssistantTurnFinal",
+          payload: { turnId: "told", text: "Luna is full, by the way." },
+        });
+      }
+      expect(work!.isUntold()).toBeFalse();
+      // Nothing is lost by it: the next check offers it again, or alerts the owner as it is.
+      expect(open(ledger)).toBe(1);
+      alerts.changed("voice-1");
+      await until(() => offered.length === 2 || jobs(ledger).length === 1);
+      expect(offered).toHaveLength(what === "a Reset" ? 1 : 2);
+    },
+  );
 });

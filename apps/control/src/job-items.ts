@@ -24,12 +24,15 @@ export function saveJobItem(
     text,
     status,
     eventSequence,
+    priority = "high",
   }: Pick<PhoneInboxItem, "dedupeKey" | "title"> &
     Pick<Job, "eventSequence"> & {
       sessionId: string;
       text: string;
       /** How the job stands. Without it, the apps only say that there is an update. */
       status?: JobStatus | undefined;
+      /** Only a high one alerts a device. */
+      priority?: "high" | "normal";
     },
 ): PhoneInboxItem {
   const itemId = crypto.randomUUID();
@@ -38,7 +41,7 @@ export function saveJobItem(
   return store.upsertInboxItem({
     itemId,
     kind: "job_result",
-    priority: "high",
+    priority,
     state: "unread",
     sessionId,
     title: shorten(title, 160, "…"),

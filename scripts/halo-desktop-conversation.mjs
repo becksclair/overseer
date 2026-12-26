@@ -12,6 +12,7 @@ export function installDesktop(data) {
   const available = {
     "settings.capabilities": data.getSettingsCapabilities,
     "settings.defaults": data.getDefaultSettings,
+    "settings.ownWriting": data.getOwnWriting,
     "settings.phoneLine": data.getPhoneLineSettings,
     "history.status": data.getSessionCatalogStatus,
   };

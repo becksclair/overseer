@@ -284,6 +284,7 @@ import {
   voicePreviewRequestSchema,
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
+  ownWritingUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
@@ -881,6 +882,10 @@ export type ControlServiceOptions = {
   recordCallConnectLatency?: (sample: CallConnectLatencySample) => CallConnectLatencySample;
   getCallConnectLatency?: (surface?: CallConnectSurface) => CallConnectLatencyReportResponse;
   onStandingInstructionsChanged?: () => void;
+  /** The owner chose whether she may write to them unasked. */
+  onOwnWritingChanged?: () => void;
+  /** A card appeared, was answered or is gone. */
+  onCardsChanged?: () => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
   onAndroidDeviceRevoked?: (deviceId: string) => void | Promise<void>;
   onDeletionPreviewCreated?: (
@@ -2320,6 +2325,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function cardsMoved(sessionId: string): void {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
+    options.onCardsChanged?.();
   }
   const showsTask = (sessionId: string, taskId: string) =>
     options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
@@ -4620,6 +4626,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!result.conflict) standingChanged();
         return privateJson(result);
       }
+      if (url.pathname === "/v1/settings/own-writing") {
+        if (request.method === "GET") return privateJson(ledger.ownWriting());
+        if (request.method !== "PUT")
+          return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+        let update;
+        try {
+          update = ownWritingUpdateSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 1024)),
+          );
+        } catch {
+          return settingsErrorResponse("invalid_request", "Invalid setting", 400);
+        }
+        try {
+          const saved = ledger.setOwnWriting(update.expectedRevision, update.enabled);
+          options.onOwnWritingChanged?.();
+          return privateJson(saved);
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          if (errorCode(error) !== "revision_conflict") throw error;
+          return settingsErrorResponse(
+            "revision_conflict",
+            safeMessage(error),
+            409,
+            ledger.ownWriting(),
+          );
+        }
+      }
       if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
         if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);
         let input;
@@ -4753,7 +4786,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "Owner access required", 403);
         const store = ledger.phoneErrands;
         if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
-          return privateJson(store.getInboxSnapshot());
+          return privateJson(
+            withoutItems(store.getInboxSnapshot(), (item) => !cardAlerts.mayShow(item)),
+          );
         }
         if (request.method !== "POST")
           return errorResponse("method_not_allowed", "Unexpected method", 405);
@@ -6685,12 +6720,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                const isAlertElsewhere = (item: PhoneInboxItem) =>
-                  item.state === "unread" &&
-                  alertedCard(item) !== undefined &&
-                  !cardAlerts.isFor(item, deviceId);
+                const leaveOut = (item: PhoneInboxItem) =>
+                  !cardAlerts.mayShow(item, deviceId) ||
+                  (item.state === "unread" &&
+                    alertedCard(item) !== undefined &&
+                    !cardAlerts.isFor(item, deviceId));
                 for (const part of splitInboxSnapshot(
-                  withoutItems(store.getInboxSnapshot(), isAlertElsewhere),
+                  withoutItems(store.getInboxSnapshot(), leaveOut),
                 ))
                   send({
                     ...envelope,

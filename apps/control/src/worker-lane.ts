@@ -20,7 +20,15 @@ import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork, settleDelivery } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
-import { dropPendingSend, handOffCodingJobs } from "./worker-jobs.ts";
+import {
+  awaitCodingEnd,
+  awaitsCodingEnd,
+  dropPendingSend,
+  forgetCodingEnd,
+  handOffCodingJobs,
+  saveCodingEnd,
+  saveHandedOffJobs,
+} from "./worker-jobs.ts";
 
 type JobRow = {
   job_id: string;
@@ -123,6 +131,7 @@ export function codingWorkerTarget(
 /** Without the opt-in, hand outstanding threads to the owner without contacting T3. */
 export function releaseCodingWorkers(ledger: Ledger): void {
   handOffCodingJobs(ledger.database);
+  saveHandedOffJobs(ledger);
 }
 
 function serialQueue() {
@@ -139,6 +148,8 @@ export function createCodingWorkerLane(options: {
   ledger: Ledger;
   host: CodingWorkerHost;
   onError?: (error: unknown) => void;
+  /** How a job of this session ended was saved for its owner. */
+  onEnded?: (sessionId: string) => void;
 }) {
   const { ledger, host, onError } = options;
   const database = ledger.database;
@@ -225,9 +236,13 @@ export function createCodingWorkerLane(options: {
       update(job.job_id, { state });
     });
   }
+  function tellHandedOff() {
+    for (const sessionId of new Set(saveHandedOffJobs(ledger))) options.onEnded?.(sessionId);
+  }
   /** The job can no longer be sent to or stopped from here; the owner resolves it in T3. */
   function unreachable(job: JobRow): undefined {
     discardPending(job, "manual");
+    tellHandedOff();
     onError?.(new Error("A coding job's T3 binding changed; resolve it in T3"));
     return undefined;
   }
@@ -313,12 +328,15 @@ export function createCodingWorkerLane(options: {
       settleDelivery(database, thread, outcome === "sent");
       // A Cancel during the send called this one unknown, and now its outcome is known after all.
       update(job.job_id, { send_id: null, send_text: null, delivery_unknown: earlier });
+      if (outcome === "sent") awaitCodingEnd(database, { ...job, thread_id: job.thread_id! });
     });
     return outcome;
   }
 
   async function stop(job: JobRow): Promise<"stopped" | "stopping" | "manual"> {
     discardPending(job, "cancelling");
+    // Whoever stops it knows.
+    forgetCodingEnd(database, job.job_id);
     const current = await binding();
     if (!current) return "stopping";
     if (current === "rejected" || !boundTo(job, current)) {
@@ -354,7 +372,12 @@ export function createCodingWorkerLane(options: {
       return;
     }
     if (offered && !boundTo(job, offered)) return unreachable(job);
-    await deliver(job);
+    // T3 knows the run of an instruction as soon as it has it, so one that is settled has ended.
+    if ((await deliver(job)) !== "sent" || !awaitsCodingEnd(database, job.job_id)) return;
+    const worker = await readBound(job);
+    if (!worker || worker.running || worker.status === "idle") return;
+    saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, worker);
+    options.onEnded?.(job.session_id);
   }
 
   const outstanding = "FROM coding_worker_jobs WHERE state IN ('launching', 'open', 'cancelling')";
@@ -370,7 +393,8 @@ export function createCodingWorkerLane(options: {
       if (!hasWork()) return;
       if (rejected) {
         hasChanged = true;
-        return handOffCodingJobs(database);
+        handOffCodingJobs(database);
+        return tellHandedOff();
       }
       const open = database.query<JobRow, []>(`SELECT * ${outstanding}`).all();
       for (const job of open) {

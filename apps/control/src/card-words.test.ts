@@ -354,9 +354,10 @@ const on = <T extends { voiceSessionId: string }>(told: T[], call: string) =>
 
 /**
  * The owner writes on the Mac while they are on the phone, or while a caller is on another line.
+ * "newer" is a later chat on that Mac.
  * They have a call on every session in `calls`.
  */
-async function onAnotherDevice(...calls: ("pocket" | "line")[]) {
+async function onAnotherDevice(...calls: ("pocket" | "line" | "newer")[]) {
   const voice = new Voice();
   // With the daemon's own check of what has left memory.
   const work = await startTypedWork((ledger) => ({
@@ -367,7 +368,11 @@ async function onAnotherDevice(...calls: ("pocket" | "line")[]) {
   enrollPhone(work.ledger, "phone");
   const desk = await work.owner("mac", undefined, CARD);
   const pocket = await work.owner("pocket", "phone", CARD);
-  const starts = async (call: "pocket" | "line") => {
+  const starts = async (call: "pocket" | "line" | "newer") => {
+    if (call === "newer") {
+      const newer = await work.owner("newer", undefined, CARD);
+      return openCall(work.runtime, "newer", newer.socket.epoch);
+    }
     if (call === "pocket") return openCall(work.runtime, "pocket", pocket.socket.epoch);
     const line = await ControlSocket.open(`ws://127.0.0.1:${work.runtime.port}/v1/control`);
     onCleanup(() => line.close());
@@ -512,6 +517,18 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     await until(() => work.state("send") === "completed");
     expect(notes("pocket")).toHaveLength(3);
     expect(notes("pocket").at(-1)!.brief).toStartWith("The owner declined the card");
+  });
+
+  test("is known as open on this device to a call in a newer chat on the same Mac", async () => {
+    const { work, desk, asks, notes, about } = await onAnotherDevice("newer");
+    asks();
+    await desk.card();
+    await until(() => about("newer").length > 0);
+    work.ledger.conversation.withhold("mac");
+    recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
+    await until(() => notes("newer").length === 2);
+    // The app still shows it there.
+    expect(notes("newer")[1]!.brief).toContain("is open only on this device, due to a secret.");
   });
 
   test("is not known to that call if a secret comes in while word of it still waits", async () => {

@@ -195,6 +195,8 @@ if (regionOverlay) {
       learningStatus: () => ipcRenderer.invoke("learning-status"),
       camera: () => ipcRenderer.invoke("settings-camera-get"),
       updateCamera: (body: unknown) => ipcRenderer.invoke("settings-camera-put", body),
+      ownWriting: () => ipcRenderer.invoke("settings-own-writing-get"),
+      updateOwnWriting: (body: unknown) => ipcRenderer.invoke("settings-own-writing-put", body),
       standingInstructions: () => ipcRenderer.invoke("settings-standing-get"),
       changeStandingInstruction: (body: unknown) =>
         ipcRenderer.invoke("settings-standing-put", body),

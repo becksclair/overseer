@@ -50,7 +50,12 @@ import {
   type SessionChannelContext,
 } from "./session-channel.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
-import { contributedSources, isHelperOfCall, type LaterCall } from "./source-labels.ts";
+import {
+  contributedSources,
+  helperWorkSources,
+  isHelperOfCall,
+  type LaterCall,
+} from "./source-labels.ts";
 import {
   modelUnavailable,
   SPAWN_PROFILE_IDS,
@@ -65,6 +70,7 @@ import {
   WorkerResultStore,
   withReportTool,
   workerResultText,
+  workerResultItem,
   workerSourceSchema,
   type Generations,
   type Interim,
@@ -530,6 +536,7 @@ function openCards(live: LiveSubagent | undefined) {
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
   spawnedWith: PortableMcpCallAuthorization | undefined,
+  onWaiting: () => void,
 ): PortableMcpCallAuthorization {
   const authorize: PortableMcpCallAuthorization = async (invocation) => {
     const worker = live();
@@ -537,6 +544,7 @@ function authorizeWorker(
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
     worker.awaitingApproval.add(invocation);
+    onWaiting();
     try {
       return await delegate(invocation);
     } finally {
@@ -857,8 +865,7 @@ export class BrainSubagentCoordinator {
     return {
       running: running.length > 0,
       onCard:
-        running.length > 0 &&
-        running.every(({ agentId }) => !!this.#live.get(agentId)?.awaitingApproval.size),
+        running.length > 0 && running.every(({ agentId }) => this.isAwaitingApproval(agentId)),
       finished: workers
         .flatMap(({ agentId }) => {
           const result = results.find(({ handle }) => handle === agentId);
@@ -870,14 +877,22 @@ export class BrainSubagentCoordinator {
             result.uncertain,
             result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
-          return [
-            {
-              // Closing a worker changes its record, but not what it had found.
-              at: this.results.finishedAt(agentId) ?? updatedAt,
-              toldAt: this.results.toldAt(result),
-              text: text.filter(Boolean).join("\n"),
-            },
-          ];
+          const report = workerResultItem(result);
+          // When it filed nothing, the worker's own last words are all we have besides its status.
+          if (result.outcome === "unfiled" && summary) report.text += "\n" + summary;
+          return {
+            // Closing a worker changes its record, but not what it had found.
+            at: this.results.finishedAt(result.handle) ?? updatedAt,
+            toldAt: this.results.toldAt(result),
+            said: this.results.saidOnCall(voiceSessionId, result.handle),
+            text: text.filter(Boolean).join("\n"),
+            report,
+            // A filed report keeps its original sources. Its helper may have been withheld since.
+            sources: joinSources([
+              result.sources,
+              helperWorkSources(this.#options.store.database, voiceSessionId, result.handle),
+            ]),
+          };
         })
         .toSorted((a, b) => a.at.localeCompare(b.at)),
     };
@@ -1939,7 +1954,11 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          authorize: authorizeWorker(
+            () => liveRef,
+            authorizePluginCall,
+            () => this.#notifyChanged(sessionId),
+          ),
           noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
         });
@@ -2394,7 +2413,11 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          authorize: authorizeWorker(
+            () => liveRef,
+            authorizePluginCall,
+            () => this.#notifyChanged(sessionId),
+          ),
           noteUse: this.#notePluginUse(() => liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),

@@ -1768,7 +1768,11 @@ export class PhoneErrandStore {
     });
   }
 
-  upsertInboxItem(rawItem: PhoneInboxItem): PhoneInboxItem {
+  /** Save any work that depends on the item in the same commit, before notifying readers. */
+  upsertInboxItem(
+    rawItem: PhoneInboxItem,
+    onSave?: (item: PhoneInboxItem) => void,
+  ): PhoneInboxItem {
     const item = phoneInboxItemSchema.parse({
       ...rawItem,
       createdAt: toCanonicalUtcIso(rawItem.createdAt),
@@ -1861,6 +1865,7 @@ export class PhoneErrandStore {
           );
       }
 
+      onSave?.(effectiveItem);
       this.#inboxChanged();
       return effectiveItem;
     });
@@ -1983,6 +1988,16 @@ export class PhoneErrandStore {
       )
       .all(nowIso, options?.kind ?? null, options?.kind ?? null, limit);
     return rows.map(rowToInboxItem);
+  }
+
+  /** The item with this key, unless the owner has read it or it has expired. */
+  unreadInboxItem(dedupeKey: string): PhoneInboxItem | undefined {
+    const row = this.#database
+      .query<PhoneInboxItemRow, [string, string]>(
+        "SELECT * FROM phone_inbox_items WHERE dedupe_key = ? AND state = 'unread' AND expires_at > ?",
+      )
+      .get(dedupeKey, toCanonicalUtcIso(new Date().toISOString()));
+    return row ? rowToInboxItem(row) : undefined;
   }
 
   /**

@@ -110,6 +110,7 @@ const responses = {
     },
   }),
   getDefaultSettings: { revision: 1, settings: DEFAULT_VOICE_SETTINGS },
+  getOwnWriting: { revision: 1, enabled: true },
   getPhoneLineSettings: { revision: 1, hasOwnerPassphrase: false, ownerPhoneNumbers: [] },
   getReminders: { items: [], paused: [] },
   callLocation: { enabled: false, permission: "off" },
@@ -164,6 +165,23 @@ const closeSettings = (target) =>
     .and(target.getByRole("button", { name: /^(Call|Close settings)$/ }))
     .first()
     .click();
+
+/** The choice for every device has its own heading on the page of choices for this one. */
+async function proveOwnWriting(target, { open, theme: setTheme, picture }) {
+  await open();
+  const section = target.locator("#chat-preferences");
+  const choice = section.getByRole("switch", { name: "Your assistant may write to you first" });
+  await choice.waitFor();
+  assert(await choice.isChecked());
+  assert.deepEqual(await section.locator("legend:visible").allInnerTexts(), [
+    "Messages without being asked",
+  ]);
+  for (const appearance of ["light", "dark"]) {
+    await setTheme(appearance);
+    await choice.scrollIntoViewIfNeeded();
+    await picture(`own-writing-${appearance}`);
+  }
+}
 
 /** Opens the app again on a conversation that has only this. */
 async function openWith(target, served, history) {
@@ -465,6 +483,15 @@ try {
       }),
       "A message must not cover the section picker",
     );
+    await page.locator("#feedback").evaluate((message) => (message.hidden = true));
+    await proveOwnWriting(page, {
+      async open() {
+        await picker.tap();
+        await page.getByRole("menuitem", { name: "Chat appearance" }).tap();
+      },
+      theme: theme(page),
+      picture: shot,
+    });
     await page.evaluate(() => localStorage.clear());
     await page.emulateMedia({ reducedMotion: "no-preference" });
     const phone = { press: (item) => item.tap(), theme: theme(page), picture: shot };
@@ -499,6 +526,11 @@ try {
     assert.equal(await desktop.locator(".settings-summary h3").innerText(), "Kate");
     assert.equal(await desktop.locator("#app-version").innerText(), "v1.2.3");
     await picture("settings");
+    await proveOwnWriting(desktop, {
+      open: () => press("Chat appearance"),
+      theme: theme(desktop),
+      picture,
+    });
     await press("Switch to light mode");
     assert.equal(await desktop.evaluate(() => window.chosenAppearance), "light");
     await press("Call");

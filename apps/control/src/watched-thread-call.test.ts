@@ -5,6 +5,7 @@ import { conversation } from "./spoken-conversation-fixture.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
+import { awaitCodingEnd, saveCodingEnd } from "./worker-jobs.ts";
 
 const LOOK_MS = 5_000;
 /** Delegated threads have long IDs. */
@@ -375,6 +376,79 @@ test("a request without a call is in the inbox until it is answered", async () =
     ["needs_decision", "acted", question],
     ["needs_decision", "unread", approval],
   ]);
+});
+
+/** The thread is one that she started for the owner, and it has an instruction. */
+function ownJob({ ledger }: Conversation) {
+  const { database } = ledger;
+  const { id } = database.query<{ id: string }, []>("SELECT session_id AS id FROM sessions").get()!;
+  const job = { job_id: "job", session_id: id, thread_id: THREAD, thread_generation: 1 };
+  database.run(
+    `INSERT INTO coding_worker_jobs (job_id, session_id, thread_id, thread_generation, namespace,
+       project_id, instance_id, model, state, created_at)
+     VALUES (?, ?, ?, 1, 'fixture', 'fixture', 'fixture', 'fixture', 'open', 0)`,
+    [job.job_id, id, THREAD],
+  );
+  awaitCodingEnd(database, job);
+  return {
+    ends: (end: Parameters<typeof saveCodingEnd>[2]) => saveCodingEnd(ledger, job, end),
+    /** The owner knows of the end, or was alerted to it. */
+    told: () => void database.run("DELETE FROM job_alerts WHERE task_id GLOB 'item:*'"),
+    unread: () =>
+      database
+        .query<{ unread: number }, []>("SELECT unread FROM watch_events ORDER BY seq")
+        .all()
+        .map((event) => event.unread),
+    titles: () =>
+      ledger.phoneErrands.listInboxItems({ kind: "job_result" }).map(({ title }) => title),
+  };
+}
+const DONE = { status: "completed", latest: "Two tests were wrong.", runId: "run" };
+
+test("the end of the owner's own job is left to that job", async () => {
+  await using call = await watchedCall();
+  const job = ownJob(call);
+  await call.hangUp();
+  await call.shows({ status: "completed" });
+  // The job reports by itself in a moment, with more than that it ended.
+  expect([job.titles(), job.unread()]).toEqual([[], [1]]);
+  job.ends(DONE);
+  await call.shows({ status: "completed" });
+  // She has yet to write of it, and must not find that they know.
+  expect([job.titles(), job.unread()]).toEqual([["A coding job"], [1]]);
+  job.told();
+  await call.shows({ status: "completed" });
+  expect([job.titles(), job.unread()]).toEqual([["A coding job"], [0]]);
+});
+
+test("a call hears of it only from the job, and of a later run from the watch", async () => {
+  await using call = await watchedCall();
+  const job = ownJob(call);
+  await call.shows({ status: "completed" });
+  expect(await call.heard()).toEqual([]);
+  job.ends(DONE);
+  job.told();
+  await call.shows({ status: "running", run: "next" });
+  await call.shows({ status: "completed", run: "next" });
+  expect(await call.heard()).toEqual(["finished"]);
+});
+
+test("a call hears that the thread of such a job has moved", async () => {
+  await using call = await watchedCall();
+  ownJob(call);
+  await call.shows({ moved: true });
+  expect(await call.heard()).toEqual(["moved"]);
+});
+
+test("a watch tells the end of a job that can no longer be followed", async () => {
+  await using call = await watchedCall();
+  const job = ownJob(call);
+  await call.hangUp();
+  await call.shows({ status: "completed" });
+  job.ends({ status: "manual" });
+  await call.shows({ status: "completed" });
+  expect(job.titles().toSorted()).toEqual(["A coding job", "Harbour map"]);
+  expect(job.unread()).toEqual([0]);
 });
 
 test("a request that an admin client reports is in the inbox, however many badges there are", async () => {

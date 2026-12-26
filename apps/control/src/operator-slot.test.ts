@@ -91,6 +91,23 @@ describe("operator slot", () => {
     expect(log).toEqual(["settling:voice-1", "settling:none", "idle"]);
   });
 
+  test("what she writes unasked holds the thread, and no task starts until it has ended", () => {
+    const { slot, log } = slotWithLog();
+    const end = slot.beginWriting("voice-1");
+    expect([slot.state, slot.free, slot.holder]).toEqual(["writing", false, "voice-1"]);
+    expect(slot.task).toBeUndefined();
+    expect(() => slot.claim(task)).toThrow(/writing/);
+    expect(() => slot.beginWriting("voice-2")).toThrow(/writing/);
+    end();
+    expect([slot.state, slot.holder]).toEqual(["idle", undefined]);
+    slot.claim(task);
+    // Ended twice, it frees nothing that a task holds by now.
+    end();
+    expect(slot.state).toBe("claiming");
+    expect(log).toEqual(["idle"]);
+    expect(() => slot.beginWriting("voice-1")).toThrow(/claiming/);
+  });
+
   test("a restart restores a recovered task, or a turn an earlier process was settling", () => {
     const recovered = slotWithLog().slot;
     recovered.restore(task, false, false, undefined);

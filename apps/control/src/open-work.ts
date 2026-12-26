@@ -101,7 +101,7 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
  * private, and so is what may only show on one device. One that is kept out of memory can say more
  * than their own words, as what was read from their screen.
  */
-function mayName(
+export function mayName(
   { service }: Pick<Options, "service">,
   sessionId: string,
   task: Request,
