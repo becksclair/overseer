@@ -1006,12 +1006,10 @@ export async function devicectlResult<T>(
       new Response(proc.stderr).text(),
       proc.exited,
     ]);
-    if (exitCode !== 0) {
-      throw new Error(`devicectl ${args.join(" ")} failed (${exitCode}): ${stderr.trim()}`);
-    }
-    if (!existsSync(resultPath)) {
-      const printed = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
-      throw new Error(`devicectl ${args.join(" ")} gave no result: ${printed}`);
+    if (exitCode !== 0 || !existsSync(resultPath)) {
+      const outcome = exitCode === 0 ? "gave no result" : `failed (${exitCode})`;
+      const printed = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
+      throw new Error(`devicectl ${args.join(" ")} ${outcome}: ${printed}`);
     }
     const envelope = JSON.parse(await readFile(resultPath, "utf8")) as { result: T };
     return envelope.result;

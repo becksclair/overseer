@@ -1304,7 +1304,9 @@ test("a devicectl result is read from its own file, whatever else is printed", a
   expect(result.args).toEqual(["install", "app"]);
   await expect(stat(result.path)).rejects.toThrow("ENOENT");
 
-  await expect(devicectlResult(["fail"], 60, command)).rejects.toThrow("The device is locked");
+  await expect(devicectlResult(["fail"], 60, command)).rejects.toThrow(
+    "devicectl fail failed (1): The device is locked\nInstalling: 40% complete",
+  );
   await expect(devicectlResult(["wait"], 60, command)).rejects.toThrow(
     "devicectl wait gave no result: Installing: 40% complete",
   );
