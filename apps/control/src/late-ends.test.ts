@@ -25,6 +25,7 @@ class Calls extends FakePhoneRealtime {
   current = "";
   /** What the setup of a call waits for. */
   mayAnswer: Promise<void> | undefined;
+  isAnalysisMode = () => false;
   readonly noted: (Fact & { providerSessionId: string })[] = [];
   noteWatch(input: Calls["noted"][number]) {
     this.noted.push(input);
@@ -95,6 +96,28 @@ async function mac() {
         release!();
         await until(() => events().some(isEnd));
       };
+    },
+    /** Enters or leaves Analysis Mode, on a new connection or on the one that is up. */
+    async analysis(active: boolean, how: "swap" | "same connection") {
+      realtime.isAnalysisMode = () => active;
+      const { current: providerSessionId } = realtime;
+      const change = {
+        voiceSessionId: "mac",
+        providerSessionId,
+        active,
+        forget: false,
+        source: "ui",
+      } as const;
+      if (how === "same connection")
+        return work.runtime.recordVoiceAnalysisMode({ ...change, eventId: crypto.randomUUID() });
+      const response = await openAiCall(work.runtime, "POST", {
+        sessionId: "mac",
+        connectionEpoch: desk.socket.epoch,
+        supportsAnalysisSwap: true,
+        analysisSwap: active ? "enter" : "exit",
+        swapGeneration: active ? 1 : 2,
+      });
+      expect(response.ok).toBe(true);
     },
     says: (text: string, role: "assistant" | "user" = "assistant") =>
       work.runtime.recordVoiceTurn({
@@ -273,6 +296,49 @@ describe("a job of an earlier call that ends during this one", () => {
     expect(at.news()).toEqual([]);
     expect(at.alerts()).toEqual([]);
   });
+});
+
+describe("leaving Analysis Mode", () => {
+  test.each(["swap", "same connection"] as const)(
+    "does not tell again what the call was given at its start (%s)",
+    async (how) => {
+      const at = await mac();
+      await at.call();
+      const ends = await at.delegate(["fails", "fails"]);
+      await at.hangUp();
+      at.says("Talk to you later");
+      await ends();
+      await at.settled();
+      await at.call();
+      expect(tasks(at)).toMatchObject([{ status: "failed" }]);
+      at.says("Hello again", "user");
+      await at.analysis(true, how);
+      await at.analysis(false, how);
+      expect(at.news()).toEqual([]);
+      expect(at.spoken()).toEqual([]);
+    },
+  );
+
+  test.each(["swap", "same connection"] as const)(
+    "tells once what ended during it (%s)",
+    async (how) => {
+      const at = await mac();
+      await at.call();
+      const ends = await at.delegate(["fails", "fails"]);
+      await at.hangUp();
+      await at.call();
+      at.says("Hello again", "user");
+      await at.analysis(true, how);
+      await ends();
+      expect(at.news()).toEqual([]);
+      for (const isLast of [how === "swap", true]) {
+        await at.analysis(false, how);
+        expect(at.news()).toMatchObject([{ brief: expect.stringContaining(BROKEN) }]);
+        if (isLast) break;
+        await at.analysis(true, how);
+      }
+    },
+  );
 });
 
 describe("after a job of an ended call that has no result", () => {

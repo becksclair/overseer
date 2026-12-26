@@ -2032,6 +2032,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
+    /** The call was given at its start what had ended by this event. Analysis Mode keeps it. */
+    givenThrough?: number;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -4059,13 +4061,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (isTold) ledger.presentedLateOutcome(candidateId);
   };
 
-  const drainHiddenLateOutcomesForActiveCall = (
-    sessionId: string,
-    connectionEpoch: number,
-    after = 0,
-  ) => {
+  const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {
+    const givenThrough = openAiConnections.get(sessionId)?.givenThrough ?? 0;
     for (const candidate of ledger.hiddenLateOutcomeReentries(sessionId)) {
-      if (candidate.terminalEventSequence <= after) continue;
+      if (candidate.terminalEventSequence <= givenThrough) continue;
       const closedCall = closedOpenAiCalls.get(candidate.providerSessionId);
       if (!closedCall) continue;
       const { providerSessionId: _providerSessionId, ...rest } = candidate;
@@ -8910,6 +8909,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
+              if (!analysisSwap)
+                connection.givenThrough = captured.snapshot.capturedThroughSequence;
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
               if (
@@ -8968,12 +8969,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (resolvedSessionChannel !== "phone_call" && analysisSwap !== "enter")
                 updatePointerIndex(sessionId);
               if (analysisSwap !== "enter")
-                drainHiddenLateOutcomesForActiveCall(
-                  sessionId,
-                  owner.connectionEpoch,
-                  // A new call was given at its start what had ended by then.
-                  analysisSwap ? 0 : captured.snapshot.capturedThroughSequence,
-                );
+                drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
               if (sessionTrustTier(sessionId) === "owner") {
                 if (
                   intent?.connectionEpoch === connectionEpoch &&
