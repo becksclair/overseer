@@ -761,7 +761,6 @@ export class PluginApprovals {
       arguments: toolArgs,
       permissionTier,
       decision,
-      tainted,
       message,
       author,
       files,
@@ -798,7 +797,7 @@ export class PluginApprovals {
       const settle = (outcome: PluginApprovalOutcome, approvalId?: string) => {
         const approved = outcome === "approved";
         if (outcome === "approved" || outcome === "declined") record(outcome);
-        if (outcome !== "approved") refuse?.(refusals[outcome], outcome === "declined");
+        if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
             outcome,
@@ -873,13 +872,9 @@ export class PluginApprovals {
           destructive,
           ...display,
         },
-        reason: tainted
-          ? destructive
-            ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
-            : `Plugin "${safePlugin}" wants to run "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
-          : destructive
-            ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
-            : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
+        reason: destructive
+          ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
+          : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
       if (same)
         candidate.reason +=

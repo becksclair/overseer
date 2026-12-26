@@ -1418,7 +1418,7 @@ const OPERATOR_REASONING_OPTION_IDS = new Set([
   "variant",
 ]);
 
-/** The only operator settings editable from the chat composer. */
+/** An operator model with its effort, such as the one for a problem report. */
 export const operatorModelChoiceSchema = z.strictObject({
   instanceId: operatorSettingsSchema.shape.provider_instance_id,
   model: operatorSettingsSchema.shape.model,
@@ -1426,17 +1426,9 @@ export const operatorModelChoiceSchema = z.strictObject({
 });
 export type OperatorModelChoice = z.infer<typeof operatorModelChoiceSchema>;
 
-/** Generation fencing applies to Brain changes only. Report and T3 choices remain separate. */
-export const sessionModelUpdateSchema = operatorModelChoiceSchema.extend({
-  expectedThreadGeneration: z.number().int().positive().optional(),
-});
-export type SessionModelUpdate = z.infer<typeof sessionModelUpdateSchema>;
-
 export const sessionModelSchema = operatorModelChoiceSchema.extend({
   modelLabel: brainCapabilitiesSchema.shape.model_label.optional(),
   threadGeneration: z.number().int().positive().optional(),
-  efforts: z.array(z.string().min(1)).optional(),
-  adaptive: z.boolean().optional(),
 });
 export type SessionModel = z.infer<typeof sessionModelSchema>;
 

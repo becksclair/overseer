@@ -247,7 +247,6 @@ import {
   DEFAULT_TRUST_TIER,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
-  withOperatorOption,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CallConnectLatencySample,
   type CallConnectSurface,
@@ -306,7 +305,7 @@ import {
 } from "@overseer/operator-contract/display";
 import {
   brainCapabilitiesFor,
-  brainEffortOverride,
+  brainEffortFor,
   driverOf,
   type OperatorDriver,
 } from "./operator-drivers.ts";
@@ -352,6 +351,7 @@ import {
   recordSources,
   snapshotSources,
   tellsOutsideRecap,
+  withoutOwn,
   hiddenReplies,
   isHelperOfCall,
   isHiddenTask,
@@ -514,10 +514,14 @@ const isEnding = (
 type ActiveTask = TaskDispatch & {
   /** Whether Kate answers it herself. Settled by its first prompt, so a later call changes nothing. */
   isChat?: boolean;
+  /** The effort of its first prompt, so a change in Settings waits for the next task. */
+  effort?: OperatorDispatchContext["effort"];
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
-  /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
+  /** The owner's Cancel. Until it is saved as the end of the task, nothing more is sent for it. */
   cancelledBy?: string;
+  /** The owner was told that it could not be saved. */
+  isUnsavedCancelTold?: boolean;
   /**
    * What the operator accepted after the task's own prompt, in order. A refused retry cannot end a
    * different follow-up that it took in the meantime.
@@ -538,8 +542,8 @@ type ActiveTask = TaskDispatch & {
     names: ReadonlySet<string>;
     rights: () => RequestRights;
   };
-  /** It was given text that is not the owner's before it read anything, such as a file or a sign. */
-  holdsOthersText?: boolean;
+  /** What the text that came with it draws on, such as a file or a sign. It read none of it. */
+  givenSources?: Sources;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -1360,13 +1364,11 @@ function bindingFromOperator(
   };
 }
 
-function operatorModel(settings: VoiceSettings, effort?: string): OperatorModelSelection {
+function operatorModel(settings: VoiceSettings): OperatorModelSelection {
   return {
     instanceId: settings.operator.provider_instance_id,
     model: settings.operator.model,
-    options: effort
-      ? withOperatorOption(settings.operator, "reasoningEffort", effort).options
-      : settings.operator.options,
+    options: settings.operator.options,
   };
 }
 
@@ -1604,9 +1606,18 @@ const afterHidden = (tail: TaskSteerTranscriptTail | undefined) =>
       }`
     : AFTER_HIDDEN_QUESTION;
 
-/** Notes whether what is added to a prompt can hold the words of someone other than the owner. */
-function noteOthersText(task: ActiveTask, added: LateBackground | undefined) {
-  if (added?.text && added.untrusted?.length !== 0) task.holdsOthersText = true;
+/**
+ * Notes what the text that comes with a request draws on. Their memory and other sessions are left
+ * out, because a call is told of those all the time, and even "open that well-known site" would
+ * then need a search.
+ */
+function noteGiven(task: ActiveTask, ...sources: Sources[]) {
+  task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
+}
+
+/** The same for what is added to a prompt. Only a part that counts as outside text matters. */
+function noteAdded(task: ActiveTask, added: LateBackground | undefined) {
+  if (added?.text && added.untrusted?.length !== 0) noteGiven(task, added.sources);
 }
 
 function promptAction(
@@ -1892,7 +1903,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let recoveredSteers: DurableDelegationSteer[];
   const effortChoices = new TaskEffortChoices(ledger.database);
   try {
-    ledger.prepareBrainEfforts();
     createCallerRequests(ledger.database);
     // A choice settles before its task is sent, so a task whose choice a previous process was still
     // making was never sent: it ends as unsent (or waits again, if she held it), never in doubt.
@@ -4228,7 +4238,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
-    if (scene) task.holdsOthersText = true;
+    if (scene) noteGiven(task, "kept-out");
     const calendar = callCalendarContext(
       voice?.ambient?.slots,
       ledger.isFromCall(task) ? voiceNoteTag(sessionId) : undefined,
@@ -4540,27 +4550,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * No call can be told now, so what was left for the voice is the owner's to read. The row belongs
-   * to no task: it is kept out of memory, and must not take the task and the call's recap with it.
+   * What was left for the voice, for the owner to read. The row belongs to no task: it is kept out of
+   * memory, and must not take the task and the call's recap with it.
    */
+  const voiceNote = (sessionId: string, of: string, words: string): EventDraft => {
+    const turnId = noteTurnId(of);
+    return {
+      eventId: turnId,
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: { turnId, text: controlPrompts(sessionLocale(sessionId)).leftForCall(words) },
+    };
+  };
+
+  /** No call can be told now, so what was left for the voice is the owner's to read. */
   const showVoiceNote = (sessionId: string, of: string, words: string | undefined) => {
     const current = ledger.currentSessionConnection(sessionId);
-    const turnId = noteTurnId(of);
-    if (!words || !current || ledger.hasEvent(turnId)) return;
+    if (!words || !current || ledger.hasEvent(noteTurnId(of))) return;
     try {
       ledger.appendEvent(
         sessionId,
         current.connectionEpoch,
-        {
-          eventId: turnId,
-          source: "system",
-          ingestionPolicy: "exclude",
-          type: "AssistantTurnFinal",
-          payload: {
-            turnId,
-            text: controlPrompts(sessionLocale(sessionId)).leftForCall(words),
-          },
-        },
+        voiceNote(sessionId, of, words),
         service.publish,
       );
     } catch (error) {
@@ -5005,13 +5017,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (forVoice && !isCalledOff)
       event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
     if (terminalState) event = endForCaller(task, event);
-    const committed = ledger.appendTaskEvent(
-      task.commandId,
-      isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
-      terminalState,
-      service.publish,
-    );
-    if (isCalledOff) showVoiceNote(task.sessionId, committed.eventId, forVoice);
+    const draft = isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" as const } : event;
+    const save = (beside?: EventDraft) =>
+      ledger.appendTaskEvent(task.commandId, draft, terminalState, service.publish, beside);
+    let committed: EventEnvelope;
+    if (forVoice && isCalledOff)
+      try {
+        committed = save(voiceNote(task.sessionId, event.eventId, forVoice));
+      } catch (error) {
+        // The note must not keep the work from ending.
+        options.onError?.(error);
+        committed = save();
+      }
+    else committed = save();
     if (terminalState) {
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;
@@ -5048,6 +5066,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return committed;
   };
 
+  /** Saves that the owner's Cancel `commandId` ended the task, or tells them that it could not. */
+  const saveCancel = (task: ActiveTask, commandId: string) => {
+    try {
+      append(
+        task,
+        {
+          eventId: `cancelled:${commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
+        },
+        "cancelled",
+      );
+    } catch (error) {
+      if (!task.isUnsavedCancelTold)
+        service.reportCommandError(task.sessionId, commandId, {
+          code: "cancel_not_saved",
+          message:
+            "The work was stopped, but Overseer could not save that. It can still show as running.",
+        });
+      task.isUnsavedCancelTold = true;
+      throw error;
+    }
+  };
+
   /**
    * Ends the active task as cancelled, recorded under `commandId`. With `settle`, its interrupted
    * turn still holds the thread.
@@ -5056,17 +5100,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     effortChoicesInFlight.get(task.commandId)?.abort();
     noteCutOff(task, "cancel");
     void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
-    append(
-      task,
-      {
-        eventId: `cancelled:${commandId}`,
-        source: "operator",
-        ingestionPolicy: "eligible",
-        type: "TaskCancelled",
-        payload: {},
-      },
-      "cancelled",
-    );
+    saveCancel(task, commandId);
     slot.endTask(task, settle);
   };
 
@@ -5364,7 +5398,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
-        callModel ?? operatorModel(settings, ledger.brainEffort(sessionId)),
+        callModel ?? operatorModel(settings),
         settings.operator.runtime_mode,
         trustTier !== "owner" || callModel
           ? { ...(trustTier !== "owner" && { trustTier }), ...(callModel && { exact: true }) }
@@ -5612,11 +5646,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
     slot.maySend(task) && canStillReach(task, operator);
 
-  /** The effort the task's stored choice gives a prompt to `operator`, if any. */
+  /**
+   * The effort that Settings has now, for the owner's own conversation. The conversation goes on in
+   * the same session when only the effort changes, so the one its thread began with can be old. It
+   * does not apply while the session still runs another model than the one that Settings has.
+   */
+  const settingsEffort = (sessionId: string, model: OperatorModelSelection) => {
+    if (
+      !ledger.conversation.has(sessionId) ||
+      isPhoneCallSessionId(sessionId) ||
+      sessionTrustTier(sessionId) !== "owner"
+    )
+      return undefined;
+    const saved = operatorModel(ledger.defaultSettings().settings);
+    const chosen = modelChoice(options.operators.brainSelection?.(saved) ?? saved);
+    if (chosen.instanceId !== model.instanceId || chosen.model !== model.model) return undefined;
+    return brainEffortFor(model, chosen.effort);
+  };
+
+  /** The effort for a prompt to `operator`: the one picked for the task, or that of Settings. */
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
     driverOf(operator.target) === "brain" && !options.businessCalls?.model(task.sessionId)
       ? (storedEffort(effortChoices.lookup(task.commandId), operator.target.model) ??
-        brainEffortOverride(operator.target.model, ledger.brainEffort(task.sessionId)))
+        settingsEffort(task.sessionId, operator.target.model))
       : undefined;
 
   /**
@@ -5628,7 +5680,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     operator: OperatorContract,
     trustTier: ReturnType<typeof sessionTrustTier>,
   ): OperatorDispatchContext => {
-    const effort = taskEffort(task, operator);
+    if (!("effort" in task)) task.effort = taskEffort(task, operator);
+    const { effort } = task;
     const usageCall = taskUsageCall(task);
     const callId = liveCallId(task.sessionId);
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
@@ -5660,11 +5713,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (
       !config ||
       driverOf(operator.target) !== "brain" ||
-      ledger.brainEffort(claimed.sessionId) ||
       options.businessCalls?.model(claimed.sessionId)
     )
       return true;
-    const candidates = applicableCandidates(config.selection, operator.target.model);
+    const { model } = operator.target;
+    const effort = settingsEffort(claimed.sessionId, model);
+    const candidates = applicableCandidates(
+      config.selection,
+      effort ? { ...model, options: [{ id: "reasoningEffort", value: effort }] } : model,
+    );
     if (!candidates) return true;
     const stillWanted = () =>
       !closing &&
@@ -5741,7 +5798,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
       return generation !== undefined && options.brainSubagents
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
-        : { running: false, finished: [] };
+        : { running: false, onCard: false, finished: [] };
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
@@ -6142,6 +6199,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const claimed: ActiveTask | null =
       pending.state === "queued" ? queueLedgerAccess(claim) : claim();
     if (!claimed) return;
+    // A Cancel that could not be saved as its end still means that it is never sent.
+    claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
@@ -6310,7 +6369,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       }
       if (operator && !result) {
-        if (!canStillSend(claimed, operator))
+        if (claimed.cancelledBy || !canStillSend(claimed, operator))
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {
           // Re-sample trust tier after async prep (effort choice / attachment fit) to eliminate TOCTOU.
@@ -6384,13 +6443,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.cancelledBy &&
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
-            // Sources without names can be anyone's.
-            if (
-              attachments!.length > 0 ||
-              (background &&
-                (!areNamed(background.sources) || holdsOutsideText(background.sources)))
-            )
-              claimed.holdsOthersText = true;
+            noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -6419,7 +6472,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         additions: claimed.additionCount ?? 0,
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
-                      holdsOthersText: () => claimed.holdsOthersText === true,
+                      givenSources: () => claimed.givenSources ?? [],
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -6543,7 +6596,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         ...(said?.stated ?? []),
                       ]),
                     );
-                    noteOthersText(claimed, late);
+                    noteAdded(claimed, late);
                     return late;
                   },
                 }),
@@ -6801,17 +6854,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const held =
       claimed.kind === "abort" ? queuedTask(claimed.sessionId, claimed.taskId) : undefined;
     if (held) {
-      append(
-        held,
-        {
-          eventId: `cancelled:${claimed.commandId}`,
-          source: "operator",
-          ingestionPolicy: "eligible",
-          type: "TaskCancelled",
-          payload: {},
-        },
-        "cancelled",
-      );
+      saveCancel(held, claimed.commandId);
       return "accepted";
     }
     const task = slot.task;
@@ -6825,6 +6868,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     }
     if (claimed.kind === "abort") {
+      task.cancelledBy ??= claimed.commandId;
       // The operator never got a task whose prompt is not sent yet, so it is cancelled here
       // without T3: there is nothing to interrupt, and no interrupt is left to stop the next
       // task. A claim still resolving the thread then finds the task ended and sends nothing.
@@ -6837,7 +6881,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // A prompt is on its way to the thread. An interrupt sent now could reach T3 first, find
       // no run, and leave the prompt to start one nobody tracks, so the Cancel waits for T3's
       // answer. A prompt T3 did not take then ends the task with no interrupt.
-      task.cancelledBy ??= claimed.commandId;
       if (slot.state === "sending") {
         void slot
           .afterSends()
@@ -7068,7 +7111,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               driverOf(operator.target) === "brain" && {
                 background: (told) => {
                   news = newsForOperator(task.sessionId, true, told);
-                  noteOthersText(task, news);
+                  noteAdded(task, news);
                   return news;
                 },
               }),
@@ -8556,7 +8599,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const noted = cardsNoted.get(cardNoteKey(call.connection, approvalId))?.state;
         return reach && noted !== state ? { state: "behind" } : reach;
       },
-      onPluginApproval: (change) => noteApprovalCard(change),
+      onPluginApproval: (change) => {
+        if (change.state === "waiting") jobAlerts.changed(change.sessionId, change.taskId);
+        noteApprovalCard(change);
+      },
       onWorkDone: noteWorkDone,
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
@@ -9004,27 +9050,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : unboundBrainModel(sessionId);
           if (!selected) throw new Error("Brain model selection is unavailable");
           const current = modelChoice(selected);
+          if (choice) throw new Error("Change the effort in Settings");
           const capability = brainCapabilitiesFor(current.instanceId, current.model);
           const efforts = capability.effort?.values.map(String) ?? [];
-          const editable =
-            sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
-          if (choice) {
-            if (!editable) throw new Error("Only the session owner can change Brain effort");
-            if (choice.instanceId !== current.instanceId || choice.model !== current.model)
-              throw new Error("Start a new chat to change the brain's model");
-            if (!choice.effort || !efforts.includes(choice.effort))
-              throw new Error("Unsupported effort for this Brain model");
-            if (
-              choice.expectedThreadGeneration !== generation.threadGeneration ||
-              creatingThreads.has(`${sessionId}:${generation.threadGeneration}`)
-            )
-              throw new Error("Session changed. Reopen the effort picker.");
-            ledger.setBrainEffort(sessionId, generation.threadGeneration, choice.effort);
-          }
-          const override = brainEffortOverride(selected, ledger.brainEffort(sessionId), capability);
           // With no explicit option Pi starts at off, which maps to none on supported models.
           const effort =
-            override ??
+            settingsEffort(sessionId, selected) ??
             (current.effort && current.effort !== "off"
               ? current.effort
               : efforts.includes("none")
@@ -9035,17 +9066,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             effort,
             modelLabel: capability.model_label,
             threadGeneration: generation.threadGeneration,
-            efforts: editable ? efforts : [],
-            adaptive:
-              !override &&
-              !!options.taskEffort &&
-              editable &&
-              ledger.currentSessionConnection(sessionId)?.owner === "desktop" &&
-              !!applicableCandidates(options.taskEffort.selection, selected),
           };
         }
-        if (choice?.expectedThreadGeneration !== undefined)
-          throw new Error("Session changed. Reopen the effort picker.");
         if (!binding && !choice) {
           const selected = operatorModel(ledger.sessionSettings(sessionId).desired);
           return modelChoice(options.operators.brainSelection?.(selected) ?? selected);

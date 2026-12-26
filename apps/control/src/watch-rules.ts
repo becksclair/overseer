@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { Database } from "bun:sqlite";
 import { isFreeT3WatchEvent } from "@overseer/provider-openai";
 import { currentOwner, ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
@@ -154,10 +153,6 @@ export class WatchRulesBroker {
 
   findRule(id: string): WatchRule | undefined {
     return this.store.findRule(id);
-  }
-
-  usesDatabase(database: Database): boolean {
-    return this.store.usesDatabase(database);
   }
 
   listRules(): WatchRule[] {

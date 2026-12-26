@@ -1,6 +1,6 @@
 /** Work the owner types in the app, on the real daemon runtime with scripted models. */
 import { expect } from "bun:test";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { BrainOperatorManager, fence, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -70,7 +70,7 @@ export async function startTypedWork(
   let mayReport: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
-  const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
+  const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     await mayStart;
     if (given.startsWith("Write ")) {
@@ -93,11 +93,22 @@ export async function startTypedWork(
     const code = tool
       ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
       : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
-    const run = await (tools as OperatorToolBinding).invoke(
+    const run = (await (tools as OperatorToolBinding).invoke(
       "codemode",
       { code },
       { toolCallId: "attach" },
-    );
+    )) as { source: string; sourceLabels: unknown };
+    // A real worker keeps what it read, so that others can tell what its answer rests on.
+    ledger.subagents.transcripts.commit(`subagent:${agentId}`, {
+      kind: "message",
+      payload: JSON.stringify({
+        message: {
+          role: "toolResult",
+          content: [{ type: "text", text: fence("a".repeat(32), run.source, run) }],
+          details: { sourceLabels: run.sourceLabels },
+        },
+      }),
+    });
     await mayReport;
     return JSON.stringify(run);
   });
@@ -117,6 +128,7 @@ export async function startTypedWork(
       store: ledger.subagents,
       ...workersOf,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+      onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
     });

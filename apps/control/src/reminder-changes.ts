@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createReminderInput, reminderDueAt } from "./daemon-reminder-creates.ts";
+import { reminderDueAt, reminderInput } from "./reminder-input.ts";
 import {
   ReminderConflictError,
   ReminderNotFoundError,
@@ -12,7 +12,7 @@ const listed = {
   reminderId: z.uuid(),
   revision: z.number().int().positive().describe("Its revision in list_reminders."),
 };
-const { title, timezone } = createReminderInput.shape;
+const { title, timezone } = reminderInput.shape;
 
 /** What only the model can judge: whose request it is, and whether it is clear. */
 const whoAsks =

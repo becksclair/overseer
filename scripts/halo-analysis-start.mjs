@@ -178,6 +178,7 @@ export function installCalls(catalogItem) {
         });
       if (request.type === "analysis-mode.set") {
         qa.requests.push(request.active);
+        await qa.holdAnalysis;
         const { requestId, active } = request;
         control({
           type: "analysis-mode.result",
@@ -335,8 +336,29 @@ export async function proveAnalysisStart(page, { shot }) {
   await toggle.tap();
   await page.locator('html[data-analysis-mode="true"]').waitFor();
   assert.deepEqual((await state()).requests, [true, false, true], "Analysis still opens in a call");
+  await page.locator("#analysis-mode-exit").tap();
+  await page.locator('html:not([data-analysis-mode="true"])').waitFor();
+  assert(await toggle.evaluate((it) => it === document.activeElement), "The focus stays near");
+
+  // What the owner begins to write before the answer comes arrives whole, spaces included.
+  await toggle.tap();
+  await page.locator('html[data-analysis-mode="true"]').waitFor();
+  await page.evaluate(() => {
+    window.qaCall.holdAnalysis = new Promise((resolve) => (window.qaCall.answerAnalysis = resolve));
+  });
+  await page.locator("#analysis-mode-exit").tap();
+  const input = page.locator("#task-form textarea");
+  await input.tap();
+  await page.keyboard.type("Is the");
+  assert.equal((await state()).analysis, true, "The answer is still to come");
+  await page.evaluate(() => window.qaCall.answerAnalysis());
+  await page.locator('html:not([data-analysis-mode="true"])').waitFor();
+  await page.keyboard.type(" late ferry full?");
+  assert.equal(await input.inputValue(), "Is the late ferry full?");
+  assert.deepEqual((await state()).requests, [true, false, true, false, true, false]);
+  await input.fill("");
   await hangUp();
-  await ordinaryCall(3);
+  await ordinaryCall(6);
 
   await holdCall();
   await voice.click();
@@ -344,7 +366,7 @@ export async function proveAnalysisStart(page, { shot }) {
   await toggle.tap();
   await connect();
   await page.locator('html[data-analysis-mode="true"]').waitFor();
-  assert.equal((await state()).requests.length, 4, "A tap joins the call that is connecting");
+  assert.equal((await state()).requests.length, 7, "A tap joins the call that is connecting");
   await hangUp();
 
   await set({ refuseAnalysis: true });
@@ -356,7 +378,7 @@ export async function proveAnalysisStart(page, { shot }) {
   await shot("analysis-refused");
   await hangUp();
   await set({ refuseAnalysis: false });
-  await ordinaryCall(5);
+  await ordinaryCall(8);
 
   await set({ failSwap: true });
   await toggle.tap();
@@ -367,5 +389,5 @@ export async function proveAnalysisStart(page, { shot }) {
   assert(await message.isVisible(), "The recovered call still says why Analysis closed");
   await set({ failSwap: false });
   await hangUp();
-  await ordinaryCall(6);
+  await ordinaryCall(9);
 }

@@ -440,56 +440,9 @@
 }
 @media (width < 880px) {
   .chat-drawer[data-open="true"] {
-    --grip-height: 0px;
     --drawer-handle-height: calc(44px + 1rem);
+    --chat-head-top: 0.5rem;
   }
-  .chat-drawer__title {
-    top: 0.35rem;
-  }
-  .chat-drawer .plan-checklist-host:has(.plan-checklist[data-collapsed]) {
-    left: 0.75rem;
-    right: auto;
-  }
-  .chat-drawer:has(#search-chat:not([hidden])) .plan-checklist-host:has([data-collapsed]) {
-    left: calc(1.15rem + 44px);
-  }
-  .chat-drawer:has(#search-chat:not([hidden])) .plan-checklist[data-collapsed] {
-    max-width: calc(50vw - 3.4rem - 44px);
-  }
-  .chat-drawer .plan-checklist[data-collapsed],
-  .chat-drawer .phone-inbox-drawer__trigger {
-    max-width: calc(50vw - 3rem);
-  }
-  .chat-drawer .phone-inbox-drawer__trigger {
-    min-height: 44px;
-  }
-}
-@media (width < 400px) {
-  .chat-drawer .phone-inbox-drawer__trigger-label,
-  .chat-drawer .plan-checklist__label {
-    display: none;
-  }
-  .chat-drawer .plan-checklist[data-collapsed] .plan-checklist__toggle,
-  .chat-drawer .phone-inbox-drawer__trigger {
-    min-width: 44px;
-    justify-content: center;
-    gap: 0.25rem;
-    padding-inline: 0.25rem;
-    border-radius: 0.8rem;
-  }
-}
-/* The preview of a message is as wide as the chat. It goes below the grip, search and the plan. */
-.chat-drawer[data-open="true"]:has(.phone-inbox-preview) {
-  --chat-head-height: calc(44px + 1rem);
-}
-.chat-drawer[data-open="true"]:has(.phone-inbox-preview) #phone-inbox-root {
-  top: var(--chat-head-height);
-}
-.chat-drawer[data-open="true"]:has(.phone-inbox-preview) .plan-checklist-host {
-  top: 0.35rem;
-}
-.chat-drawer[data-open="true"]:has(.phone-inbox-preview) .conversation {
-  margin-top: 3.25rem;
 }
 .chat-drawer[data-open="false"]:not([data-dragging]) {
   --drawer-handle-height: 2.1rem;
@@ -544,16 +497,6 @@
   overflow: hidden;
   clip-path: inset(50%);
 }
-.halo-conversation-heading {
-  display: none;
-  margin: 0;
-  color: var(--halo-ink);
-  font-size: 1.8rem;
-  font-weight: 650;
-  letter-spacing: -0.032em;
-  line-height: 1;
-}
-
 .voice-stage[data-halo-layout="compact"] {
   --orb-size: 68px;
   --name-size: 1.3rem;
@@ -726,12 +669,15 @@
 
   .chat-drawer,
   .chat-drawer[data-open="true"] {
+    --chat-head-top: 0.8rem;
+    --chat-head-side: 1.65rem;
     --plan-width: min(24rem, 27vw);
     position: relative;
     grid-area: chat;
     z-index: 3;
     height: auto;
     min-height: 0;
+    padding-top: 4.35rem;
     border: 0;
     border-left: 1px solid var(--halo-line);
     border-radius: 0;
@@ -741,18 +687,15 @@
   .shell .chat-drawer__toggle {
     display: none;
   }
-  .chat-drawer__title {
-    position: static;
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: 0.6rem;
-    box-sizing: border-box;
-    min-height: 4.35rem;
-    padding: 0.3rem 1.65rem 0;
-  }
-  .halo-conversation-heading {
+  .shell .chat-drawer__heading {
     display: block;
+  }
+  .shell .plan-checklist-host {
+    max-width: 12rem;
+  }
+  /* The plan leaves the row while it is open, so what would move is first and nothing else does. */
+  .shell :is(#search-chat, #phone-inbox-root) {
+    order: 1;
   }
   .shell .chat-drawer__content {
     width: auto;
@@ -765,26 +708,15 @@
   .shell .timeline .chat-feed {
     padding-top: 0.9rem;
   }
-  .shell .chat-drawer > :is(#phone-inbox-root, .plan-checklist-host) {
-    top: 0.95rem;
-    right: 1.65rem;
+  /* The scroll bar runs beside the messages, which stay in line with the composer. */
+  .conversation {
+    margin-inline: -1.25rem;
   }
-  .shell .chat-drawer:has(.phone-inbox-preview) {
-    --chat-head-height: 4.35rem;
-  }
-  .shell .chat-drawer:has(.phone-inbox-preview) .plan-checklist-host {
-    top: 0.95rem;
+  .conversation > .timeline {
+    scrollbar-gutter: stable both-edges;
   }
   .chat-drawer:has(.plan-checklist:not([data-collapsed])) .conversation {
     margin-right: calc(var(--plan-width) + 1rem);
-  }
-  .chat-drawer .plan-checklist:not([data-collapsed]) {
-    width: var(--plan-width);
-    margin-left: auto;
-  }
-  .shell .chat-drawer .plan-checklist[data-collapsed] {
-    max-width: min(12rem, 60vw - 29.5rem);
-    margin: 0 10.5rem 0 auto;
   }
 }
 @media (min-width: 880px) and (max-width: 1099.9px) {

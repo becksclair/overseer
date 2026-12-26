@@ -54,10 +54,6 @@ export function migrateWatchRules(database: Database): void {
 export class WatchRuleStore {
   constructor(private readonly database: Database) {}
 
-  usesDatabase(database: Database): boolean {
-    return this.database === database;
-  }
-
   static ephemeral(): WatchRuleStore {
     const database = new Database(":memory:", { strict: true });
     migrateWatchRules(database);

@@ -288,7 +288,6 @@ async function wellFormed({ service, bind, progress }: At) {
       subject: "The frame",
       body: "It is ready.",
     },
-    create_reminder: { title: "Water it", dueAt: "2099-01-01T09:00:00Z", timezone: "UTC" },
     delegate_coding: { task: "Second job" },
     coding_steer: { jobId, message: "Go on" },
     coding_cancel: { jobId },

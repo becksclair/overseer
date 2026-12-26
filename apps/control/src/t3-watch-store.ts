@@ -28,6 +28,7 @@ export const t3WatchStateSchema = z.object({
       approvals: entries(z.object({ eventId: z.string(), hasRun: z.boolean() })),
       unlisted: z.number(),
       confirmed: z.array(z.string()),
+      seenThrough: z.string().optional(),
     })
     .optional(),
   /** Which of the open requests the owner was told of. */

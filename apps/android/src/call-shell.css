@@ -11,8 +11,7 @@
 
 .voice-toggle__end,
 .report-problem__icon,
-.chat-drawer__reopen,
-.chat-drawer__heading {
+.chat-drawer__reopen {
   display: none;
 }
 .voice-controls {
@@ -872,7 +871,8 @@
 }
 
 :root[data-call-layout] .chat-drawer[data-mode="split"]:not([hidden]) {
-  --grip-height: 70px;
+  --chat-head-top: 13px;
+  --chat-head-side: 1.6rem;
 
   position: relative;
   inset: auto;
@@ -883,6 +883,7 @@
   min-height: 0;
   max-height: none;
   margin: 0;
+  padding-top: 70px;
   border: 0;
   border-radius: 0;
   box-shadow: none;
@@ -894,58 +895,23 @@
 :root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__toggle {
   display: none;
 }
-:root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__title {
-  position: static;
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 0.6rem;
-  padding-inline: 1.6rem;
-}
-:root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__heading {
-  display: block;
-  margin: 0;
-  color: var(--t3-foreground);
-  font-size: 28px;
-  font-weight: 650;
-  line-height: 70px;
-  letter-spacing: -0.03em;
+:root[data-call-layout] .chat-drawer[data-mode="split"] {
+  .chat-drawer__heading {
+    display: block;
+  }
+  .plan-checklist-host {
+    max-width: 12rem;
+  }
+  /* The plan leaves the row while it is open, so what would move is first and nothing else does. */
+  :is(#search-chat, #phone-inbox-root) {
+    order: 1;
+  }
 }
 :root[data-call-layout] .chat-drawer[data-mode="split"] #unlock-phone-call {
   position: static;
   align-self: flex-start;
   flex: none;
   margin: 0 1.6rem 0.5rem;
-}
-:root[data-call-layout]
-  .chat-drawer[data-mode="split"]
-  :is(#phone-inbox-root, .plan-checklist-host) {
-  top: 1rem;
-  right: max(1.6rem, env(safe-area-inset-right));
-}
-:root[data-call-layout] .chat-drawer[data-mode="split"] .plan-checklist[data-collapsed] {
-  margin-inline-start: auto;
-}
-:root[data-call-layout]
-  .chat-drawer[data-mode="split"]:has(#phone-inbox-root:not([hidden]) .phone-inbox-drawer__trigger)
-  .plan-checklist[data-collapsed] {
-  margin-inline-end: 11.5rem;
-  max-width: min(9rem, 23vw);
-}
-/* A small tablet has no room for the title beside all three buttons. */
-@media (width < 62rem) {
-  :root[data-call-layout="wide"]
-    .chat-drawer[data-mode="split"]:has(
-      #phone-inbox-root:not([hidden]) .phone-inbox-drawer__trigger
-    )
-    .chat-drawer__heading {
-    display: none;
-  }
-}
-:root[data-call-layout]
-  .chat-drawer[data-mode="split"]:has(.phone-inbox-preview)
-  #phone-inbox-root {
-  top: var(--grip-height);
 }
 :root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__content {
   --drawer-content-left: 1.6rem;
