@@ -552,7 +552,8 @@ function shorten(entry: Entry, limit: number, says: SaysMore) {
 }
 /** The thread has the whole message, so its beginning tells which one is meant. */
 const REMINDER_BYTES = 300;
-const moreHere = (left: number) => `${left} more characters, which you have`;
+const moreHere = (left: number, handle: string) =>
+  `${left} more characters, which you have. ${handle} opens them too`;
 const moreByPeek = (left: number, handle: string) =>
   `${left} more characters. peek_context opens the whole message: ${handle}`;
 
@@ -1160,6 +1161,21 @@ type Cut = {
   range: { from: number; to: number; total: number };
 };
 
+/**
+ * The requests typed in a session that were told again to its own thread, because words that are not
+ * shown followed them. The thread can have lost them to a compaction since.
+ */
+function requestsToldAgain(database: Database, sessionId: string): number[] {
+  const found: number[] = [];
+  const turns = shownTurns(database, sessionId, {
+    cleared: readCleared(database, sessionId),
+    withTyped: true,
+  });
+  for (const { eventId, sequence, hiddenAfter } of turns)
+    if (hiddenAfter.length > 0 && voiceTurnLeg(eventId) === undefined) found.push(sequence);
+  return found;
+}
+
 /** Opens a handle from the text above, for a thread that asks. Undefined if there is nothing. */
 export function openSaid(
   database: Database,
@@ -1181,7 +1197,7 @@ export function openSaid(
 
   const query = database.query<
     Pick<Leg, "sessionId" | "isPhone"> & { sequence: number; at: string },
-    [string, string, string, number, string, string]
+    [string, string, string, number, string, string, string]
   >(`
     SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at,
       s.android_device_id IS NOT NULL AS isPhone
@@ -1191,7 +1207,8 @@ export function openSaid(
     WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
-      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${NEVER_ARRIVED("e")})
+      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${NEVER_ARRIVED("e")}
+        OR e.sequence IN (SELECT value FROM json_each(?)))
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}
   `);
@@ -1207,11 +1224,12 @@ export function openSaid(
   let position: [string, string, number] = goesOnFrom
     ? [to, goesOnFrom, Number.parseInt(sequence!, 36)]
     : [to, LAST_ID, 0];
+  const toldAgain = JSON.stringify(requestsToldAgain(database, readerId));
   let entries: Entry[] = [];
   let isMore = true;
   // Some events show no message.
   while (isMore && entries.length === 0) {
-    const events = query.all(from, ...position, conversationId, readerId);
+    const events = query.all(from, ...position, conversationId, readerId, toldAgain);
     isMore = events.length > HANDLE_EVENTS;
     const page = events.slice(0, HANDLE_EVENTS);
     const oldest = page.at(-1);

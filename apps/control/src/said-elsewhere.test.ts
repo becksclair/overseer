@@ -401,7 +401,7 @@ describe("words of the owner that are not shown leave a sign", () => {
     send(MAC, ladder, text);
     const [, line] = mac.read()!.text.split("\n").slice(2);
     expect(line).toMatch(/^15:01 Owner: The ladder is in the shed\. .{100,400}…/u);
-    expect(line).toEndWith(`which you have) ${SIGN}`);
+    expect(line).toMatch(/which you have\. said_\w+ opens them too\) \(Something was said after/u);
     expect(line!.length).toBeLessThan(600);
     record(MAC, "compaction", {});
     expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
@@ -450,6 +450,30 @@ test.each(["in a run", "by a recovery", false] as const)(
     expect(told.includes(text)).toBe(arrived === false);
   },
 );
+
+test.each([
+  ["that the thread got", 3_000, true],
+  ["that never reached it", 14_000, false],
+])("the handle of a long request %s opens the whole of it", async (_, size, isSent) => {
+  connect(MAC, "own");
+  const mac = threadOf(MAC);
+  exchange(MAC, "And something else.", "Yes.");
+  const text = `${long("The ladder is in the shed.", size)} Bring gloves.`;
+  send(MAC, exchange(MAC, text, "Noted."), text, isSent && "in a run");
+  sayHidden(MAC, "own", "In the garage, I mean.");
+  const { text: told } = mac.ask()!;
+  expect(told).not.toContain("Bring gloves.");
+  const [handle] = told.match(/said_\w+/u)!;
+  const opened = await openAll(handle);
+  expect(opened).toContain("Bring gloves.");
+  // No other request of the thread was told again, so none is opened.
+  expect(opened).not.toContain("And something else.");
+
+  // A compaction right after that leaves one handle for all of it.
+  record(MAC, "compaction", {});
+  const [all] = describeSaid(mac.marks, "Europe/Madrid")!.match(/said_\w+/u)!;
+  expect(await openAll(all)).toContain("Bring gloves.");
+});
 
 test("hidden words that a prompt left out are told once if they may be told later", () => {
   connect(MAC, "own");
