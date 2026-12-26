@@ -321,6 +321,22 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     );
     expect(approved.text).toBe("Wiped.");
 
+    // The work it belongs to can be stopped between the owner's answer and the call.
+    const callsBeforeStop = mockServer.counts().callToolCount;
+    let isStopped = false;
+    const authorize = () => (isStopped = true);
+    await expect(
+      pool.callTool(
+        id,
+        "wipe_devices",
+        { confirm: true },
+        { authorize, isStopped: () => isStopped },
+      ),
+    ).rejects.toThrow(
+      "did not run. The job it belongs to was stopped first. Nothing was sent or done.",
+    );
+    expect(mockServer.counts().callToolCount).toBe(callsBeforeStop);
+
     // Full access runs destructive tools directly without approval callback.
     ledger.plugins.setPermissionTier(id.plugin, "full_access");
     const fullAccessCall = await pool.callTool(id, "wipe_devices", { confirm: true });

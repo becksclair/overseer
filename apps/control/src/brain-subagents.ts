@@ -73,6 +73,7 @@ import {
   type ModelAvailability,
   type ResolvedProfile,
 } from "./worker-profiles.ts";
+import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   draftText,
@@ -466,8 +467,6 @@ type LiveSubagent = {
   /** Those that first wait for the answer to a card of the other lane. */
   awaitingTurn: Set<Parameters<PortableMcpCallAuthorization>[0]>;
   activeRun?: Promise<void>;
-  /** The run that was told to stop. It goes on until a message that is on its way is out. */
-  stoppingRun?: Promise<void>;
   activeAbort?: AbortController;
   /** Whether an instruction that has not reached it yet may still do so. */
   isDeliverable?: boolean;
@@ -647,6 +646,8 @@ export class BrainSubagentCoordinator {
   readonly #live = new Map<string, LiveSubagent>();
   /** Turns that go on when a tool call that waits for them is cut off. */
   readonly #outlivesWait = new WeakSet<Promise<void>>();
+  /** Turns that were told to stop. They go on until a message that is on its way is out. */
+  readonly #stoppedRuns = new WeakSet<Promise<void>>();
   /** By request, the workers that its latest tool calls waited for. */
   readonly #awaited = new Map<string, Set<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
@@ -1145,7 +1146,7 @@ export class BrainSubagentCoordinator {
   ): { id: string; taskId: string | undefined; isStopping: boolean } | undefined {
     const live = this.#live.get(agentId);
     return live?.activeRun && live.jobId !== undefined
-      ? { id: live.jobId, taskId: live.taskId, isStopping: live.stoppingRun === live.activeRun }
+      ? { id: live.jobId, taskId: live.taskId, isStopping: this.#stoppedRuns.has(live.activeRun) }
       : undefined;
   }
 
@@ -1513,6 +1514,21 @@ export class BrainSubagentCoordinator {
         const withheld = this.#withheld(record, options);
         return withheld ? Object.assign(record, { summary: null, lastError: withheld }) : record;
       });
+  }
+
+  /**
+   * For whether what a worker is at now was stopped since, so that it may begin nothing more. A
+   * message that is on its way is let finish, and its script goes on for as long. That can take
+   * until the worker is at something else, which this says nothing about.
+   */
+  #noteStop(live: LiveSubagent | undefined): () => boolean {
+    if (!live) return () => false;
+    const { activeRun: run, taskId, voiceSessionId } = live;
+    const { database } = this.#options.store;
+    return () =>
+      live.closing ||
+      (run !== undefined && this.#stoppedRuns.has(run)) ||
+      (taskId !== undefined && isTaskStopped(database, voiceSessionId, taskId));
   }
 
   /** The subagent turns that run now, to tell them later from those that began since. */
@@ -2187,6 +2203,7 @@ export class BrainSubagentCoordinator {
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
+          noteStop: () => this.#noteStop(liveRef),
           files: handed,
         });
         if (isSpawnInvalidated()) {
@@ -2657,6 +2674,7 @@ export class BrainSubagentCoordinator {
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
+          noteStop: () => this.#noteStop(liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
         });
@@ -3018,7 +3036,7 @@ export class BrainSubagentCoordinator {
   async #abortTurn(live: LiveSubagent): Promise<void> {
     const run = live.activeRun;
     if (!run) return;
-    live.stoppingRun = run;
+    this.#stoppedRuns.add(run);
     await live.pluginRuntime?.stopAsking();
     if (live.activeRun !== run) return;
     await live.operator

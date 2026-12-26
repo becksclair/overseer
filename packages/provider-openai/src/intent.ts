@@ -671,6 +671,11 @@ const PUTS_RIGHT: Question = {
  */
 const PUTS_RIGHT_MIN_CONFIDENCE = { offScreen: 0.25, unasked: 0.6 };
 const OFF_SCREEN_MIN_CONFIDENCE = 0.5;
+/**
+ * Off for now. The question takes talk that agrees with what is kept, or praises it, for a
+ * correction, and no threshold tells the two apart. That talk then went to the work.
+ */
+const ASKS_PUTS_RIGHT: boolean = false;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -1280,7 +1285,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       });
     // A look would take the place of Mac work that is running, so there it stays one more choice.
     const askScreen = allowVisual && !cameraOn && !desktopActive;
-    const asksPutsRight = !!kept?.length && desktopMode === "on";
+    const asksPutsRight = ASKS_PUTS_RIGHT && !!kept?.length && desktopMode === "on";
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&

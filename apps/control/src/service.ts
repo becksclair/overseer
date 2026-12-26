@@ -194,6 +194,7 @@ import type {
   LiveVideoDiagnosticSnapshot,
 } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
+import { isTaskStopped } from "./stopped-tasks.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
@@ -7891,7 +7892,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerTrusted() &&
               (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
             ownerReturns: () => ownerTrusted() && ownerReturns(expected),
-            goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
+            goesOn: () =>
+              bindOptions?.afterCall?.ownerHolds() === true &&
+              !isTaskStopped(ledger.database, sessionId, expected.taskId),
             turn: (signal, onQueued) => turnForCard(expected, signal, onQueued),
             progress,
             ...more,
