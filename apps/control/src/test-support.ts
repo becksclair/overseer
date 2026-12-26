@@ -35,6 +35,16 @@ export function startBoundSession(
   return epoch;
 }
 
+/** The ledger cannot save that work was cancelled, until what this returns is called. */
+export function refuseCancels({ database }: Ledger) {
+  database.run(`
+    CREATE TRIGGER refuse_cancel BEFORE INSERT ON session_events
+    WHEN NEW.event_type = 'TaskCancelled'
+    BEGIN SELECT RAISE(ABORT, 'The disk is full'); END
+  `);
+  return () => database.run("DROP TRIGGER refuse_cancel");
+}
+
 /** Reset the session, then create the next generation's thread as its first use would. */
 export function resetBoundSession(ledger: Ledger, command: unknown, binding: OperatorBinding) {
   const result = ledger.commitSessionReset(command);
