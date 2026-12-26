@@ -20,11 +20,11 @@ public class CallCalendarTest {
         assertEquals(Instant.parse("2026-03-26T23:00:00Z").toEpochMilli(), WINDOW.start());
         assertEquals(Instant.parse("2026-04-01T22:00:00Z").toEpochMilli(), WINDOW.end());
         long first = WINDOW.start(), after = WINDOW.end();
-        assertNull(WINDOW.event("past", first - 1, first, false, 0, 0));
-        assertNull(WINDOW.event("future", after, after + 1, false, 0, 0));
-        assertNull(WINDOW.event("canceled", first, after, false, Instances.STATUS_CANCELED, 0));
-        assertNull(WINDOW.event("declined", first, after, false, 0, Attendees.ATTENDEE_STATUS_DECLINED));
-        var event = WINDOW.event("overnight", first - 60_000, first + 60_000, false, 0, 0);
+        assertNull(WINDOW.event("past", first - 1, first, false, 0, 0, null, false));
+        assertNull(WINDOW.event("future", after, after + 1, false, 0, 0, null, false));
+        assertNull(WINDOW.event("canceled", first, after, false, Instances.STATUS_CANCELED, 0, null, false));
+        assertNull(WINDOW.event("declined", first, after, false, 0, Attendees.ATTENDEE_STATUS_DECLINED, null, false));
+        var event = WINDOW.event("overnight", first - 60_000, first + 60_000, false, 0, 0, null, false);
         assertEquals("2026-03-26T22:59:00Z", event.getString("start"));
         assertEquals("2026-03-26T23:01:00Z", event.getString("endExclusive"));
         assertEquals(4, event.length());
@@ -32,12 +32,54 @@ public class CallCalendarTest {
         assertFalse(event.getBoolean("allDay"));
     }
 
+    @Test public void aServerThatReadsAnswersGetsThemAndTheDeclinedEvents() throws Exception {
+        long first = WINDOW.start(), after = WINDOW.end();
+        int[] responses = {Attendees.ATTENDEE_STATUS_NONE, Attendees.ATTENDEE_STATUS_ACCEPTED,
+            Attendees.ATTENDEE_STATUS_DECLINED, Attendees.ATTENDEE_STATUS_INVITED, Attendees.ATTENDEE_STATUS_TENTATIVE};
+        String[] answers = {null, "accepted", "declined", "needsAction", "tentative"};
+        for (int i = 0; i < responses.length; ++i) {
+            var event = WINDOW.event("lunch", first, after, false, 0, responses[i], null, true);
+            assertEquals(answers[i], event.opt("responseStatus"));
+            assertEquals(answers[i] == null ? 4 : 5, event.length());
+        }
+        Integer[] times = {null, Instances.AVAILABILITY_BUSY, Instances.AVAILABILITY_FREE,
+            Instances.AVAILABILITY_TENTATIVE};
+        String[] availability = {null, "busy", "free", null};
+        for (int i = 0; i < times.length; ++i)
+            assertEquals(availability[i],
+                WINDOW.event("lunch", first, after, true, 0, 0, times[i], true).opt("availability"));
+        assertNull(WINDOW.event("canceled", first, after, false, Instances.STATUS_CANCELED, 0, null, true));
+
+        // An older server refuses a calendar with fields that it does not know.
+        var plain = WINDOW.event("lunch", first, after, false, 0, Attendees.ATTENDEE_STATUS_ACCEPTED,
+            Instances.AVAILABILITY_FREE, false);
+        assertEquals(4, plain.length());
+    }
+
+    @Test public void answersAreSentOnlyToAServerThatSaysItReadsThem() throws Exception {
+        assertEquals(1, AssistantVoiceControl.bootstrap("thread", "voice", "phone").getInt("callCalendarAnswers"));
+        var call = new ControlResume("thread", "openai", "voice", 0);
+        assertEquals(1, call.bootstrap("start", "phone", null).getInt("callCalendarAnswers"));
+        assertFalse(new ControlResume("thread", "openai", null, 0).bootstrap("resume", "phone", null)
+            .has("callCalendarAnswers"));
+        var session = new JSONObject().put("owner", "android").put("sessionId", "thread").put("provider", "openai")
+            .put("recipientId", "android:owner").put("callCalendar", 1);
+        assertTrue(call.session(session.put("connectionEpoch", 1), "android:owner"));
+        assertFalse(call.calendarAnswers);
+        assertTrue(call.session(session.put("connectionEpoch", 2).put("callCalendarAnswers", 1), "android:owner"));
+        assertTrue(call.calendarAnswers);
+        call.beginAttempt();
+        assertFalse(call.calendarAnswers);
+        assertTrue(call.session(session.put("connectionEpoch", 3), "android:other"));
+        assertFalse(call.calendarAnswers);
+    }
+
     @Test public void allDayUsesUtcDateBoundariesEvenWestOfUtc() throws Exception {
         var window = CallCalendar.Window.around(LocalDate.of(2026, 3, 29), ZoneId.of("America/New_York"));
         assertTrue(window.dateStart() < window.start());
-        assertNull(window.event("past", window.dateStart() - 86400000, window.dateStart(), true, 0, 0));
-        assertNull(window.event("future", window.dateEnd(), window.dateEnd() + 86400000, true, 0, 0));
-        var event = window.event(null, window.dateStart(), window.dateEnd(), true, 0, 0);
+        assertNull(window.event("past", window.dateStart() - 86400000, window.dateStart(), true, 0, 0, null, false));
+        assertNull(window.event("future", window.dateEnd(), window.dateEnd() + 86400000, true, 0, 0, null, false));
+        var event = window.event(null, window.dateStart(), window.dateEnd(), true, 0, 0, null, false);
         assertEquals("", event.getString("title"));
         assertEquals("2026-03-27", event.getString("start"));
         assertEquals("2026-04-02", event.getString("endExclusive"));
@@ -47,14 +89,14 @@ public class CallCalendarTest {
     @Test public void byteLimitIsExplicitAndNeverReturnsAPartialSchedule() throws Exception {
         var events = new JSONArray();
         for (int i = 0; i < 500; ++i)
-            events.put(WINDOW.event("event " + i, WINDOW.start(), WINDOW.end(), false, 0, 0));
+            events.put(WINDOW.event("event " + i, WINDOW.start(), WINDOW.end(), false, 0, 0, null, false));
         var frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar("ab12", ZoneId.of("Europe/Madrid"), events)));
         assertEquals("call.calendar", frame.getString("type"));
         assertEquals("thread", frame.getString("sessionId"));
         assertEquals(3, frame.getInt("connectionEpoch"));
         assertEquals(500, frame.getJSONArray("events").length());
         assertFalse(frame.has("overflow"));
-        events.put(WINDOW.event("日".repeat(90_000), WINDOW.start(), WINDOW.end(), false, 0, 0));
+        events.put(WINDOW.event("日".repeat(90_000), WINDOW.start(), WINDOW.end(), false, 0, 0, null, false));
         frame = new JSONObject(CallCalendar.frame("thread", 3, CallCalendar.calendar("ab12", ZoneId.of("Europe/Madrid"), events)));
         assertTrue(frame.getBoolean("overflow"));
         assertEquals("ab12", frame.getString("scope"));

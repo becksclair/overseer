@@ -279,7 +279,7 @@ final class AssistantVoice {
         return false;
     }
 
-    void controlReady(Binding binding, boolean calendarRequested) {
+    void controlReady(Binding binding, boolean calendarRequested, boolean calendarAnswers) {
         controlBinding = binding;
         if (!mayContinueStartup()) return;
         peer = new AssistantVoicePeer(this, MAIN);
@@ -287,7 +287,7 @@ final class AssistantVoice {
             peer.start(app, this::signal);
             if (calendarRequested) {
                 // While the phone is locked only a withdrawal may leave it. Unlocking sends the rest.
-                calendar = CallCalendar.watch(app, binding.sessionId(), binding.epoch(), (frame, shared) ->
+                calendar = CallCalendar.watch(app, binding.sessionId(), binding.epoch(), calendarAnswers, (frame, shared) ->
                     current == this && (!shared || unlocked(app)) && control.send(frame));
             }
         } catch (RuntimeException | LinkageError unavailable) {

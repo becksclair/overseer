@@ -296,7 +296,11 @@ async function startDay(
     });
   let socket: Awaited<ReturnType<typeof openSocket>> | undefined;
   let voiceCallId = "";
-  const shareCalendar = (events: typeof world.google, scope?: string) =>
+  type Shared = (typeof world.google)[number] & {
+    responseStatus?: "accepted" | "declined";
+    availability?: "busy" | "free";
+  };
+  const shareCalendar = (events: Shared[], scope?: string) =>
     socket!.send({
       type: "call.calendar",
       sessionId,
@@ -748,6 +752,42 @@ test("the clock says how long is left until today's plans, and follows one that 
   day.stopSharing();
   await day.settled();
   expect(clock()).toMatch(/ 9:04(?!.*Until)/u);
+});
+
+test("the phone's own calendar says what Bex declined, and no time is counted down to it", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  const lunch = { title: "Lunch", start: at("14:00"), endExclusive: at("15:00") };
+  const pottery = { title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") };
+  const errand = { title: "Errands", start: at("20:00"), endExclusive: at("21:00") };
+  const rest = [
+    { ...errand, availability: "free" as const },
+    { title: "Late film", start: at("22:00"), endExclusive: at("23:30") },
+  ];
+  day.shareCalendar([
+    { ...lunch, responseStatus: "accepted", availability: "busy" },
+    { ...pottery, responseStatus: "declined" },
+    ...rest,
+  ]);
+  await day.told("Pottery class");
+  await day.speak();
+  const told = words(day.take());
+  expect(told.match(/(?<=· )(?:Lunch|Pottery|Errands|Late).*/gu)).toEqual([
+    "Lunch",
+    "Pottery class (invitation declined)",
+    "Errands (marked as free)",
+    "Late film",
+  ]);
+  expect(told).toContain("Until 14:00 it is 5 h 0 min. Until 22:00 it is 13 h 0 min. This");
+
+  // The phone may share again after a second.
+  await day.settled(1_050);
+  day.shareCalendar([lunch, { ...pottery, responseStatus: "accepted" }, ...rest]);
+  await day.told("Until 18:00 it is 9 h 0 min.");
+  expect(words(day.take())).toMatch(
+    /Changed to: .*Pottery class \(was: .*Pottery class \(invitation declined/u,
+  );
 });
 
 test("a time that Google already moved is not counted down to from the phone's older copy", async () => {

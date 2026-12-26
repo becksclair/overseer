@@ -123,8 +123,29 @@ public class CallCalendarLiveTest {
         assertEquals(hidden.getString("scope"), scopeOnly.getString("scope"));
     }
 
-    private void startWatch() {
-        watch = CallCalendar.watch(app, "thread", 7, (frame, shared) -> {
+    @Test public void anAnswerAndAFreeEventAreSentOnlyToAServerThatReadsThem() throws Exception {
+        change("availability:i:1");
+        startWatch();
+        JSONObject free = next().getJSONArray("events").getJSONObject(0);
+        assertEquals("free", free.getString("availability"));
+        assertFalse(free.has("responseStatus"));
+
+        shell("content insert --uri content://com.android.calendar/attendees --bind event_id:i:" + event()
+            + " --bind attendeeEmail:s:" + ACCOUNT + " --bind attendeeStatus:i:2"
+            + " --bind attendeeRelationship:i:1 --bind attendeeType:i:1");
+        JSONObject declined = next().getJSONArray("events").getJSONObject(0);
+        assertEquals("Synthetic lunch", declined.getString("title"));
+        assertEquals("declined", declined.getString("responseStatus"));
+        watch.stop();
+
+        startWatch(false);
+        assertEquals(0, next().getJSONArray("events").length());
+    }
+
+    private void startWatch() { startWatch(true); }
+
+    private void startWatch(boolean answers) {
+        watch = CallCalendar.watch(app, "thread", 7, answers, (frame, shared) -> {
             try {
                 return frames.add(new JSONObject(frame));
             } catch (org.json.JSONException invalid) {

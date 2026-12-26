@@ -6,17 +6,29 @@ const dayNumber = (s: string) => Date.parse(s) / 86_400_000;
 const day = z.iso.date();
 const timestamp = z.iso.datetime({ offset: true });
 const title = z.string().trim();
+/** What the owner answered to the invitation, and whether the event takes their time. */
+const answers = {
+  responseStatus: z.enum(["needsAction", "declined", "tentative", "accepted"]).optional(),
+  availability: z.enum(["busy", "free"]).optional(),
+};
 export const deviceCalendar = z
   .object({
     events: z.array(
       z
         .discriminatedUnion("allDay", [
-          z.strictObject({ title, start: day, endExclusive: day, allDay: z.literal(true) }),
+          z.strictObject({
+            title,
+            start: day,
+            endExclusive: day,
+            allDay: z.literal(true),
+            ...answers,
+          }),
           z.strictObject({
             title,
             start: timestamp,
             endExclusive: timestamp,
             allDay: z.literal(false),
+            ...answers,
           }),
         ])
         .refine((e) => Date.parse(e.start) < Date.parse(e.endExclusive)),
@@ -44,9 +56,25 @@ export function eventVersion(event: {
   return ["event", at(event.start), at(event.endExclusive), foldTitle(event.title)].join("\n");
 }
 
+type Answered = { status?: string; responseStatus?: string; availability?: string };
+
+/** What sets an event apart from one that the owner goes to, or nothing if none of it is known. */
+export function eventMarks(
+  { status, responseStatus, availability }: Answered,
+  locale: VoiceLocale,
+): string {
+  const isEs = locale === "es-ES";
+  const marks = [
+    status === "tentative" && (isEs ? "tentativo" : "tentative"),
+    responseStatus === "declined" && (isEs ? "invitación rechazada" : "invitation declined"),
+    availability === "free" && (isEs ? "marcado como libre" : "marked as free"),
+  ].filter(Boolean);
+  return marks.length ? ` (${marks.join("; ")})` : "";
+}
+
 export type TimeUntil = { at: string; hours: number; minutes: number };
 
-/** How long it is until each plan that still starts today. */
+/** How long it is until each plan that still starts today, without those that are no plan. */
 export function timeUntilPlans(
   events: DeviceCalendar["events"],
   timeZone: string,
@@ -55,7 +83,10 @@ export function timeUntilPlans(
   const date = new Intl.DateTimeFormat("sv-SE", { timeZone });
   const clock = new Intl.DateTimeFormat("en-GB", { timeZone, timeStyle: "short" });
   const starts = events
-    .filter((event) => !event.allDay)
+    .filter(
+      ({ allDay, responseStatus, availability }) =>
+        !allDay && responseStatus !== "declined" && availability !== "free",
+    )
     .map((event) => Date.parse(event.start))
     .filter((start) => start > now && date.format(start) === date.format(now));
   return [...new Set(starts)]
@@ -117,20 +148,31 @@ export function deviceCalendarItems(
       a.past === b.past ? (a.past ? b.start - a.start : a.start - b.start) : a.past ? 1 : -1,
     );
 
+  // Two calendars of the device can show one event, and the owner may have answered in only one.
+  const marks = new Map<string, Set<string>>();
+  for (const { event } of rows) {
+    const fact = eventVersion(event);
+    marks.set(fact, (marks.get(fact) ?? new Set()).add(eventMarks(event, locale)));
+  }
   const items = new Map<string, AmbientItem>();
-  const versions = new Set<string>();
   for (const { past, start, end, first, when, event } of rows) {
-    const version = eventVersion(event);
-    if (versions.has(version)) continue;
-    versions.add(version);
+    const fact = eventVersion(event);
+    const found = marks.get(fact);
+    if (!found) continue;
+    marks.delete(fact);
+    const isPartly = found.size > 1 && found.has("");
+    const marked =
+      [...found].toSorted().join("") +
+      (isPartly ? (es ? " (no en todos los calendarios)" : " (not in every calendar)") : "");
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = first + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + start : name;
     const label = cleanTitle(event.title) || (es ? "Sin título" : "Untitled");
     items.set(key, {
       key,
-      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label,
-      version,
+      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label + marked,
+      version: fact + marked,
+      ...(marked && { fact }),
       sinceMs: start - 3 * 86_400_000,
       untilMs: end,
     });

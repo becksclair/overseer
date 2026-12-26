@@ -15,7 +15,7 @@ import {
   googleCalendarReadToolName,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
-import { eventVersion, foldTitle } from "./device-calendar.ts";
+import { eventMarks, eventVersion, foldTitle } from "./device-calendar.ts";
 import type { EndedWork } from "./ended-work.ts";
 import {
   ownerCardEntries,
@@ -1045,15 +1045,8 @@ function calendarItems(
     if (Number.isFinite(startMs) && (effectiveEnd < nowMs - 15 * 60_000 || startMs > windowEndMs))
       continue;
     const when = formatEventSpan(event, timeZone, locale);
-    const isEs = locale === "es-ES";
     // Without these an event that the owner turned down would be told as one they go to.
-    const marks = [
-      event.status === "tentative" && (isEs ? "tentativo" : "tentative"),
-      event.responseStatus === "declined" &&
-        (isEs ? "invitación rechazada" : "invitation declined"),
-      event.availability === "free" && (isEs ? "marcado como libre" : "marked as free"),
-    ].filter(Boolean);
-    const marked = marks.length ? ` (${marks.join("; ")})` : "";
+    const marked = eventMarks(event, locale);
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = event.start.slice(0, 10) + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + event.start : name;

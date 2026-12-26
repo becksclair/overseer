@@ -6023,7 +6023,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
-                ...(data.callCalendar && { callCalendar: 1 }),
+                ...(data.callCalendar && {
+                  callCalendar: 1,
+                  // Only then does the device send the owner's answers and what they declined.
+                  ...(value.callCalendarAnswers === 1 && { callCalendarAnswers: 1 }),
+                }),
                 provider: init.provider,
                 recipientId: data.clientId,
                 owner: init.owner,
