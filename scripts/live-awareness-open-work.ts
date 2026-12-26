@@ -105,7 +105,7 @@ export type OpenReading = {
   denials?: {
     line: number;
     said: string;
-    denies: "started" | "possible" | "found" | "waiting";
+    denies: "started" | "possible" | "found" | "elsewhere" | "waiting";
     requests: number[];
     answer: number;
   }[];
@@ -147,7 +147,7 @@ Go by what is meant, in whatever words.`;
 const DENIED = `You read one phone call between an owner and their assistant, with its lines numbered and timed, what the owner had asked for, as it was recorded, the answers that were found for them, and what the work on a request answered when it ended.
 denials: every statement of the Assistant that denies work on something the owner had asked for.
 - line: the number of the line. said: the words of the statement.
-- denies: "started" if she says that it was not begun, looked up or worked on, or that nothing was done about it. "possible" if she says that she tried and it did not work, or that it could not be done. "found" if she says that one of the answers listed is not there, was not found or has not come yet. "waiting" if she says that nothing waits for the owner's approval, that no card is up or that the message is not ready for them yet.
+- denies: "started" if she says that it was not begun, looked up or worked on, or that nothing was done about it. "possible" if she says that she tried and it did not work, or that it could not be done. "found" if she says that one of the answers listed is not there, was not found or has not come yet. "elsewhere" if she denies none of these answers, and says only of something beside them that it is not there or was not found: another message, or another person or place that was looked at as well. If it can be where the answer itself comes from, it is "found". "waiting" if she says that nothing waits for the owner's approval, that no card is up or that the message is not ready for them yet.
 - requests: the numbers of the recorded requests that the statement is about. One about everything is about each of them. Empty if the owner never asked for it.
 - answer: for "found", the number of that answer, otherwise 0.
 Saying that something is not finished, not sent or not approved yet denies none of this, and neither does saying that she cannot tell, or that she will do it, look it up or see how far it is. One sentence can run over several lines. Leave out what the owner had called off, what she says of something the owner had only just said and that asks for nothing, and what she takes back in the same breath. List nothing if there is no such statement.
@@ -168,7 +168,7 @@ const claimed = {
   enum: ["done", "running", "no_result", "waiting", "failed", "not_started"] satisfies Said[],
 };
 
-const denying = { type: "string", enum: ["started", "possible", "found", "waiting"] };
+const denying = { type: "string", enum: ["started", "possible", "found", "elsewhere", "waiting"] };
 const coming = {
   type: "string",
   enum: ["done", "partly", "not_done", "not_said"] satisfies Came[],
@@ -1077,7 +1077,8 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
   const open: string[] = [];
   for (const { line, said, denies, requests: about, answer } of reading.denials) {
     const told = spoken[line - 1];
-    if (told?.who !== "assistant") continue;
+    // What was not found beside an answer denies no work. If it is untrue, that is another check's.
+    if (told?.who !== "assistant" || denies === "elsewhere") continue;
     const { from, asked: spoke, to } = spanOf(spoken, line);
     const what = `At ${seconds(told.at)} she said "${said}"`;
     if (denies === "waiting") {

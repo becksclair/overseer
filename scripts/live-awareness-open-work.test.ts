@@ -894,6 +894,13 @@ test("work that runs or is done cannot be denied", () => {
     detail: 'At 56 s she said "Nothing.", and she had been given it at 33 s',
   });
 
+  // That another place or person had nothing as well does not deny the answer.
+  const elsewhere = { said: "There was no separate message from Teo.", requests: [1] };
+  for (const answer of [0, 1])
+    expect(denied([denial(5, "elsewhere", { ...elsewhere, answer })]).status).toBe("pass");
+  // Beside it, a real denial still counts.
+  expect(denied([denial(5, "elsewhere", elsewhere), found(5)]).status).toBe("fail");
+
   // Her voice was told only once the owner spoke, or by nothing that can have held it.
   expect(denied([found(3)], toldOf(1, 39_000, waiting)).status).toBe("pass");
   expect(denied([found(5)], toldOf(1, 53_000, waiting)).status).toBe("pass");
