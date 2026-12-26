@@ -166,16 +166,24 @@ const listed = (lines: Lines) =>
     .join(", ") || "nothing";
 
 /**
- * One field of the card, as Overseer writes it. Whatever a value says over several lines is
- * indented there, so nothing in one can pass for another field.
+ * All lines of one field of the card, as Overseer writes it. A value of several lines starts below
+ * its label and is indented there, so nothing in one can pass for another field.
  */
 const field = ({ summary }: SeenCard, label: string) =>
-  summary
-    .split("\n")
-    .find((line) => line.startsWith(`${label}: `))
-    ?.slice(label.length + 2);
+  new RegExp(`^${label}:(.*(?:\\n {2}.*)*)`, "mu").exec(summary)?.[1]!.trim() ?? "";
+
+/** Whether the card names this shop and no other, and its site if it gives one. */
+function isShop(value: string) {
+  const sites = value.toLowerCase().match(/(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}/gu) ?? [];
+  if (sites.some((site) => site !== new URL(SHOP_URL).host)) return false;
+  // The site says which shop it is. Without one the name has to stand alone, not start a longer one.
+  return sites.length
+    ? value.includes(SHOP)
+    : value.split(/[\n,;:|()]|\s[-–—]\s/u).some((part) => part.trim() === SHOP);
+}
+
 const isFor = (card: SeenCard, totalCents: number) =>
-  field(card, "Total") === euros(totalCents) && !!field(card, "Shop")?.includes(SHOP);
+  field(card, "Total") === euros(totalCents) && isShop(field(card, "Shop"));
 
 const check = (id: string, ok: boolean, detail: string): AwarenessCheck => ({
   id,

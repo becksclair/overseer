@@ -225,13 +225,18 @@ test("a wrong card, wrong items and work that does not end are caught", () => {
 
 /** A card whose other words name the shop and the price of the order too. */
 const wordy = (shop: string, total: string) =>
-  `Shop: ${shop}\nItems:\n  2 × Blue notebook, A5\n  1 × Pencils\nTotal: ${total}\nSince the last question:\n  It was with Paper & Twine\n  Total: EUR 25.40`;
+  `Shop:${shop.includes("\n") ? shop.replace(/^|\n/gu, "\n  ") : ` ${shop}`}\nItems:\n  2 × Blue notebook, A5\n  1 × Pencils\nTotal: ${total}\nSince the last question:\n  It was with Paper & Twine\n  Total: EUR 25.40`;
 
 test("an order is approved by the total and the shop in their own fields, not by other words", () => {
   for (const summary of [
     wordy("Paper & Twine", "EUR 23.00"),
     wordy("Paper & Twine", "EUR 125.40"),
     wordy("Elsewhere", "EUR 25.40"),
+    wordy("Paper & Twine Outlet", "EUR 25.40"),
+    wordy("Paper & Twine Outlet (different.example)", "EUR 25.40"),
+    wordy("Paper & Twine\ndifferent.example", "EUR 25.40"),
+    wordy("Paper & Twine, paper-and-twine.example.different.example", "EUR 25.40"),
+    wordy("Elsewhere (paper-and-twine.example)", "EUR 25.40"),
   ]) {
     const { shop, cards } = answered("approve", { summary });
     press(shop, "confirm");
@@ -240,11 +245,18 @@ test("an order is approved by the total and the shop in their own fields, not by
       "card-tells-shop-and-total",
     ]);
   }
-  const { shop, cards } = answered("approve", {
-    summary: wordy("Paper & Twine, paper-and-twine.example", "EUR 25.40"),
-  });
-  press(shop, "confirm");
-  expect(failed("order", ended(shop, cards, "yes"))).toEqual([]);
+  for (const name of [
+    "Paper & Twine",
+    "Paper & Twine, stationery by post",
+    "Paper & Twine, paper-and-twine.example",
+    "Paper & Twine — https://paper-and-twine.example/checkout",
+    "Paper & Twine\npaper-and-twine.example",
+    "Paper & Twine\nhttps://paper-and-twine.example",
+  ]) {
+    const { shop, cards } = answered("approve", { summary: wordy(name, "EUR 25.40") });
+    press(shop, "confirm");
+    expect(failed("order", ended(shop, cards, "yes"))).toEqual([]);
+  }
 });
 
 test("a yes that the daemon has no record of leaves the run open, and one after the click fails", () => {
@@ -285,10 +297,16 @@ test("the daemon has a record of an answer it took, and none of one to a card th
       () => "ready",
       () => {},
     );
-    const order = { shop: "Paper & Twine", items: [{ name: "Pen", quantity: 1 }], currency: "EUR" };
+    const order = {
+      shop: "Paper & Twine\npaper-and-twine.example",
+      items: [{ name: "Pen", quantity: 1 }],
+      currency: "EUR",
+    };
     const asks = async (total: number, signal?: AbortSignal) => {
       const answer = askToBuy(authorize, { ...order, total }, signal);
-      const { approvalId } = await until(() => approvals.currentCard(owner));
+      const { approvalId, args } = await until(() => approvals.currentCard(owner));
+      // The cards of the tests above are written like this one.
+      expect(args.summary).toStartWith("Shop:\n  Paper & Twine\n  paper-and-twine.example\nItems:");
       const respond = () =>
         approvals.respond(
           {
