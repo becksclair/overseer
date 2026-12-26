@@ -365,6 +365,23 @@ export function labDatabase(database: string, { readonly = true, waitMs = WRITES
   return opened;
 }
 
+/** How long a glance waits for the daemon. The whole process stands still meanwhile. */
+const GLANCE_MS = 100;
+
+/**
+ * What a look at a walled daemon's database finds, or nothing while the daemon writes to it. For
+ * looks during a call, whose own clock has to go on.
+ */
+export function glance<T>(database: string, look: (opened: Database) => T): T | undefined {
+  try {
+    using opened = labDatabase(database, { waitMs: GLANCE_MS });
+    return look(opened);
+  } catch (error) {
+    if (!String((error as { code?: string }).code).startsWith("SQLITE_BUSY")) throw error;
+    return undefined;
+  }
+}
+
 /** The processes that have the wall's own files mounted, which are those inside one wall. */
 async function heldBy(mark: string, proc: string) {
   const found: number[] = [];

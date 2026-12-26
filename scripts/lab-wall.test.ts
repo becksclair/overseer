@@ -27,6 +27,7 @@ import {
   assertPlain,
   assertWall,
   emptySandbox,
+  glance,
   labDatabase,
   labText,
   labTextIfThere,
@@ -156,6 +157,25 @@ test("a database is opened with no link followed, to it or to what SQLite keeps 
   }
   Bun.spawnSync(["mkfifo", `${own}-journal`]);
   expect(() => labDatabase(own)).toThrow("is not followed");
+});
+
+test("a glance at a database finds nothing while somebody writes to it, and any other fault ends it", async () => {
+  const path = join(await scratch(tmpdir(), "lab-glance-"), "own.sqlite");
+  makeDatabase(path);
+  const rows = () => glance(path, (opened) => opened.query("SELECT v FROM t").all());
+  expect(rows()).toEqual([{ v: "a" }]);
+
+  using writer = new Database(path);
+  // In this mode a writer lets nobody read.
+  writer.run("PRAGMA journal_mode = DELETE");
+  writer.run("BEGIN EXCLUSIVE");
+  expect(rows()).toBeUndefined();
+  writer.run("ROLLBACK");
+  expect(rows()).toEqual([{ v: "a" }]);
+
+  expect(() => glance(path, (opened) => opened.query("SELECT v FROM gone").all())).toThrow(
+    "no such table",
+  );
 });
 
 test("a ledger read from Python is not followed through a link either", async () => {

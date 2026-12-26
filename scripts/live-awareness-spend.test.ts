@@ -199,7 +199,7 @@ async function capped(
   ends: { endsAfter: number; endsNoSoonerThan?: number },
   steps: { do: "talk"; seconds: number }[] = [{ do: "talk", seconds: 60 }],
   /** What goes wrong with the rig. */
-  fails?: "connecting" | "closing",
+  fails?: "connecting" | "closing" | "hanging up",
   /** What her daemon asks of the run's desk while the lab opens. */
   asks?: (desk: string | undefined) => Promise<void>,
   /** Each time the call is noted with the spend, and each time that note is changed. */
@@ -228,11 +228,13 @@ async function capped(
         assistantName: "Kate",
         control: [],
         pageErrors: [],
+        tapped: new Set<string>(),
         evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
         tellCaller: async () => {},
         muteCaller: async () => {},
         hangUp: async () => {
           done.push("hung up");
+          if (fails === "hanging up") throw new Error("Still up");
           writeFileSync(join(evidence, "called-1.wav"), silence());
           const said = { type: "partner.session.output_transcript.delta", transcript: "Hello?" };
           return {
@@ -259,6 +261,7 @@ async function capped(
     stopWorkers: async () => {},
     close: async () => {
       if (fails === "closing") throw new Error("It would not close");
+      if (fails === "hanging up") await Bun.sleep(90_000);
       done.push("closed");
     },
   };
@@ -449,6 +452,11 @@ test("a call with a set end that broke off is booked at what it can at most have
   const open = await capped(0, plan, [], "closing");
   await expect(clock.through(open.ran)).rejects.toThrow("It would not close");
   expect(booked(open.path)).toBeCloseTo(liveUsd(2, 600));
+
+  // One that nobody could hang up went on for longer than was set aside, and that counts whole.
+  const up = await capped(0, { endsAfter: 30 }, [], "hanging up");
+  await expect(clock.over(up.ran)).rejects.toThrow("Still up");
+  expect(booked(up.path)).toBeCloseTo(liveUsd(2, 90 + 30));
 });
 
 test("her daemon cannot take what the voices of a live call may cost", async () => {
@@ -536,6 +544,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
     sessionId: "call",
     assistantName: "Sky",
     pageErrors: [],
+    tapped: new Set<string>(),
     control: [],
     hangUp: async () => {
       done.push("hung up");
@@ -829,22 +838,42 @@ test("a ledger that her daemon is writing does not cut the run, and all it cost 
   expect(await Array.fromAsync(new Bun.Glob("runs/*/cut.json").scan(started.home))).toEqual([]);
 });
 
+/** Whether her daemon may send a request at each of these seconds. No other time goes by. */
+async function askedAt(desk: string | undefined, seconds: readonly number[]) {
+  const from = Date.now();
+  let passed = 0;
+  const clock = spyOn(Date, "now").mockImplementation(() => from + passed * 1_000);
+  const answers: boolean[] = [];
+  try {
+    for (passed of seconds) answers.push(await mayAsk(desk, 0.01));
+    return answers;
+  } finally {
+    clock.mockRestore();
+  }
+}
+
+test("two looks far apart that both met a write do not end the run", async () => {
+  judges = [greeted, judged({ claims: [], remarks: [] })];
+  let answers: boolean[] = [];
+  const { ran, home } = await whileSheWrites(async (desk) => {
+    answers = await askedAt(desk, [0, 61, 122]);
+  });
+  await ran;
+
+  expect(answers).toEqual([true, true, true]);
+  expect(await Array.fromAsync(new Bun.Glob("runs/*/cut.json").scan(home))).toEqual([]);
+});
+
 test("a ledger that stays shut ends the run, since nothing holds it to its limit any more", async () => {
   judges = [];
-  const now = Date.now;
-  const answers: boolean[] = [];
+  const looks = Array.from({ length: 15 }, (_, index) => index * 4);
+  let answers: boolean[] = [];
   const { ran, home, silenced } = await whileSheWrites(async (desk) => {
-    answers.push(await mayAsk(desk, 0.01));
-    const later = spyOn(Date, "now").mockImplementation(() => now() + 61_000);
-    try {
-      answers.push(await mayAsk(desk, 0.01));
-    } finally {
-      later.mockRestore();
-    }
+    answers = await askedAt(desk, [...looks, 61]);
   });
 
   expect(await ran).toEqual([2]);
-  expect(answers).toEqual([true, false]);
+  expect(answers).toEqual([...looks.map(() => true), false]);
   expect(silenced).toEqual(["line"]);
   expect((await saved(home, "runs/*/cut.json")).why).toContain("cannot be booked");
 });

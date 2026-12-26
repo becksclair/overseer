@@ -1068,6 +1068,17 @@ export function redactSecretFromReport<T>(value: T, secret: string | undefined):
   return walk(value) as T;
 }
 
+/** What was waited for did not come in time. */
+export class TimedOut extends Error {}
+
+/** What is waited for, or `late` if it did not come in time. Any other failure is one. */
+export const unlessLate = <T, L>(waiting: Promise<T>, late: L): Promise<T | L> =>
+  waiting.catch((error: unknown) => {
+    if (!(error instanceof TimedOut)) throw error;
+    console.warn(error.message);
+    return late;
+  });
+
 export async function until<T>(
   what: string,
   timeoutMs: number,
@@ -1078,7 +1089,7 @@ export async function until<T>(
   for (;;) {
     const value = await probe();
     if (value !== undefined) return value;
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    if (Date.now() > deadline) throw new TimedOut(`Timed out waiting for ${what}`);
     await Bun.sleep(everyMs);
   }
 }

@@ -35,6 +35,7 @@ import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/sr
 import { freePort } from "../packages/test-support/src/index.ts";
 import {
   assertWall,
+  glance,
   labDatabase,
   labText,
   labTextIfThere,
@@ -57,6 +58,7 @@ import {
   readDiagnostics,
   selftestEnvironment,
   startPartner,
+  unlessLate,
   until,
 } from "./voice-selftest.ts";
 
@@ -374,12 +376,22 @@ export function awaitsMemory(ledger: Database, sessionId: string) {
 
 /** Whether what a session held stands saved before the time is up. */
 export const memorySaved = (ledger: Database, sessionId: string, ms = 90_000) =>
-  until("what was said to be saved", ms, async () =>
-    awaitsMemory(ledger, sessionId) ? undefined : true,
-  ).catch((error: unknown) => {
-    console.warn(String(error));
-    return false;
-  });
+  unlessLate(
+    until("what was said to be saved", ms, () =>
+      awaitsMemory(ledger, sessionId) ? undefined : true,
+    ),
+    false,
+  );
+
+/** The `settled` of a lab, whose daemon keeps its log in `home` and its ledger in `database`. */
+export async function settledIn(home: string, database: string, cardsUp: number, ms: number) {
+  using ledger = labDatabase(database);
+  const isDone = async () =>
+    waitsOnlyForOwner(ledger, await readDiagnostics<LogEntry & { seq: number }>(home), cardsUp) ||
+    undefined;
+  // The ledger closes as this returns.
+  return await unlessLate(until("the daemon to be done with the call", ms, isDone, 1_000), false);
+}
 
 /**
  * What a later conversation can find beside the saved words: the recaps of the calls, and the lines
@@ -892,6 +904,7 @@ export async function openLab(options: {
         provider: "openai" as const,
         connectionEpoch: session.connectionEpoch as number,
       };
+      const tapped = new Set<string>();
       /** The newest approval card on the owner's screen. */
       const newestCard = () => {
         const last = control.findLast(({ message }) => message.type === "action.approval");
@@ -901,13 +914,15 @@ export async function openLab(options: {
         } | null;
         if (!approval) return undefined;
         const { approvalId, taskId } = approval;
-        const answer = (decision: "approve" | "deny") => () =>
+        const answer = (decision: "approve" | "deny") => () => {
+          if (decision === "approve") tapped.add(approvalId);
           socket.send(
             JSON.stringify(envelope(identity, "ApprovalRespond", { approvalId, decision }, taskId)),
           );
+        };
         return { approvalId, shown: approval, approve: answer("approve"), decline: answer("deny") };
       };
-      return { socket, control, awaited, identity, session, newestCard, envelope };
+      return { socket, control, awaited, identity, session, newestCard, tapped, envelope };
     }
 
     const cards = {
@@ -999,6 +1014,14 @@ export async function openLab(options: {
         );
         if (shown) cardSeen = true;
         return shown;
+      },
+      /** Waits until what the owner asked last has been decided on and all her work has ended. */
+      async workOver() {
+        const since = Date.now();
+        await cardOrNone(
+          () => undefined,
+          async () => (await cardMayCome?.(since)) ?? false,
+        );
       },
       async setNote(note: Note, text: string, what: string, reaches: string[][]) {
         changed(note, what, reaches);
@@ -1139,35 +1162,22 @@ export async function openLab(options: {
         const unread = ledger.query<unknown, [string]>(
           "SELECT 1 FROM call_records WHERE voice_session_id = ? AND brief IS NULL",
         );
-        await until(
-          "the brief of the call",
-          45_000,
-          () => !unread.get(sessionId) || undefined,
-        ).catch((error: unknown) => console.warn(String(error)));
+        await unlessLate(
+          until("the brief of the call", 45_000, () => !unread.get(sessionId) || undefined),
+          undefined,
+        );
       },
       /**
        * Waits until the daemon has done what it does by itself after a call, and says whether it has.
        * `cardsUp` is how many cards waited for the owner as the call ended.
        */
-      async settled(cardsUp: number, ms: number) {
-        using ledger = labDatabase(database);
-        return until(
-          "the daemon to be done with the call",
-          ms,
-          async () =>
-            waitsOnlyForOwner(
-              ledger,
-              await readDiagnostics<LogEntry & { seq: number }>(home),
-              cardsUp,
-            ) || undefined,
-          1_000,
-        ).catch(() => false);
-      },
+      settled: (cardsUp: number, ms: number) => settledIn(home, database, cardsUp, ms),
       requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
       /** Waits until what a session held stands saved, and says whether it did. */
       async memorySettled(sessionId: string) {
         using ledger = labDatabase(database);
-        return memorySaved(ledger, sessionId);
+        // The ledger closes as this returns.
+        return await memorySaved(ledger, sessionId);
       },
       /** What a later conversation can find of those so far. */
       async savedMemories(): Promise<Saved[]> {
@@ -1330,15 +1340,11 @@ export async function openLab(options: {
         /** What the caller was last given a motive for. One given twice counts from the first. */
         let motive = { at: startedAt, content: "" };
         cardMayCome = async (since) => {
-          using ledger = labDatabase(database);
           const pageNow = await evidenceNow();
           const entries = await readDiagnostics<LogEntry & { seq: number }>(home);
-          return mayBringCard(ledger, entries, {
-            sessionId,
-            page: pageNow,
-            told: motive.at,
-            since,
-          });
+          const about = { sessionId, page: pageNow, told: motive.at, since };
+          // While she writes she is not done.
+          return glance(database, (ledger) => mayBringCard(ledger, entries, about)) ?? true;
         };
         /** Reaches only the simulated caller. `commentary` also has her speak. */
         const tellCaller = async (kind: "instructions" | "commentary", content: string) => {
@@ -1360,6 +1366,7 @@ export async function openLab(options: {
           assistantName,
           control,
           pageErrors,
+          tapped: phone.tapped,
           evidence: evidenceNow,
           tellCaller,
           /** The owner types into the app while the call is up. It does not wait for her answer. */

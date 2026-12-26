@@ -148,7 +148,7 @@ import {
   type LabDevice,
 } from "./live-awareness-lab.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
-import { assertPlain, labDatabase, labWrite } from "./lab-wall.ts";
+import { assertPlain, glance, labDatabase, labWrite } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   callerFault,
@@ -550,6 +550,8 @@ type CallRecord = Omit<
   /** Whether the daemon was done with the call when this was recorded. Older records do not say. */
   settled?: boolean;
   approvalCards?: number;
+  /** How many of them the lab had the owner tap. Recordings from before it was kept do not say. */
+  taps?: number;
   /** Only calls that are graded by what she said. `drafts` then holds the drafts of this call. */
   grading?: Grading;
   screen?: { shared: number; read: number };
@@ -1440,10 +1442,10 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
 
 /** How often a rehearsal under a limit books what it has cost so far. */
 const BOOK_EVERY_MS = 1_000;
-/** How long a look at her ledger waits while she writes it. The whole run stands still meanwhile. */
-const LEDGER_WAIT_MS = 100;
 /** Books that go without her ledger for longer than this do not hold the run to its limit. */
 const LEDGER_UNREAD_MS = 60_000;
+/** Looks further apart than this say nothing of the time between. A live call has no regular one. */
+const LOOKS_APART_MS = 5 * BOOK_EVERY_MS;
 /** No run is started with less left than this: her first answer alone can cost most of it. */
 const LEAST_ROOM_USD = 0.1;
 
@@ -1583,25 +1585,31 @@ export async function run(
   };
   const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...hers(extras.spent) });
   /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
-  const addExtras = (to: typeof extras, waiting?: { waitMs: number }) => {
-    using ledger = labDatabase(join(labHome!, "ledger.sqlite"), waiting);
-    to.addLedger(ledger);
+  const addExtras = () => {
+    using ledger = labDatabase(join(labHome!, "ledger.sqlite"));
+    extras.addLedger(ledger);
   };
   let lastRead = extras;
+  let lookedAt = 0;
   let unreadSince: number | undefined;
   /** What her ledger says by now, or said last while she writes it. */
   const readLedger = () => {
     const read = paidExtras();
-    try {
-      addExtras(read, { waitMs: LEDGER_WAIT_MS });
+    const isRead = glance(join(labHome!, "ledger.sqlite"), (ledger) => {
+      read.addLedger(ledger);
+      return true;
+    });
+    const now = Date.now();
+    if (isRead) {
       lastRead = read;
       unreadSince = undefined;
-    } catch (error) {
+    } else {
       // What she asks for goes by the desk, which counts it all the same.
-      unreadSince ??= Date.now();
-      const isBusy = String((error as { code?: string }).code).startsWith("SQLITE_BUSY");
-      if (!isBusy || Date.now() - unreadSince > LEDGER_UNREAD_MS) throw error;
+      if (unreadSince === undefined || now - lookedAt > LOOKS_APART_MS) unreadSince = now;
+      if (now - unreadSince > LEDGER_UNREAD_MS)
+        throw new Error(`Her ledger was locked for ${Math.round((now - unreadSince) / 1_000)} s`);
     }
+    lookedAt = now;
     return lastRead;
   };
   /** Books what the run has cost by now. A live call keeps its estimate until it is over. */
@@ -1659,8 +1667,8 @@ export async function run(
   let typed: string | undefined;
   let typedAfter: string | undefined;
   const taken: CallTake[] = [];
-  // When the first call was dialled, and when closing the lab had ended whatever was still up.
-  let dialled: number | undefined;
+  // Since when a call is up that nobody has hung up yet, and when closing the lab had ended it.
+  let upSince: number | undefined;
   let closedAt: number | undefined;
   // Set once a run that got through has said what its voices cost.
   let voicesNoted = false;
@@ -1671,7 +1679,7 @@ export async function run(
     try {
       // Stopped first, so that what she asks for while it ends is booked too.
       await lab.stopWorkers();
-      addExtras(extras);
+      addExtras();
     } catch (error) {
       console.error("  Her own model's calls may be missing from the spend:", error);
     } finally {
@@ -1684,6 +1692,14 @@ export async function run(
     for (const make of packets.splice(0)) await make();
   };
   const { keepsMemory } = scenario.day;
+  /** A look that breaks says nothing of her, and must not cost the evidence of a paid call. */
+  const looked = <T>(look: Promise<T>) =>
+    cut.of(
+      look.catch((error: unknown) => {
+        console.error("  A look at what she had done failed:", error);
+        return undefined;
+      }),
+    );
   /** Types one of the sittings of the run and keeps what came of it, in a folder of its own. */
   const sitDown = async (
     name: "typed" | "typed-after",
@@ -1693,7 +1709,7 @@ export async function run(
     await mkdir(folder, { recursive: true });
     const record = await typeIt(lab, sitting, zone, cut, lab.drafts().length);
     // What a later conversation could find. The last sitting is held against it.
-    const notSaved = keepsMemory && !(await cut.of(lab.memorySettled(record.sessionId)));
+    const notSaved = keepsMemory && !(await looked(lab.memorySettled(record.sessionId)));
     await writeFile(
       join(folder, "typed.json"),
       JSON.stringify(
@@ -1729,7 +1745,7 @@ export async function run(
       const between = lab.changes.slice(since);
       const draftsBefore = lab.drafts().length;
       const end = ends[index];
-      dialled ??= Date.now();
+      upSince = Date.now();
       const connecting = lab.call({
         brief: `${plan.brief}\n\n${callerRole(sayIn(language))}`,
         language,
@@ -1757,15 +1773,16 @@ export async function run(
         page = await (end ? within(HANG_UP_SECONDS * 1000, "Hanging up", hangingUp) : hangingUp);
       }
       seconds += (Date.now() - call.startedAt) / 1000;
+      upSince = undefined;
       let notSaved: boolean | undefined;
       // Only a call that got through says how to play it again, and what follows it.
       if (!cut.why) {
         const fromNow = takeFrom(plan, saidOn(page.trace), seen.moments);
         taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
         await plan.after?.(lab);
-        if (scenario.jobs || keepsMemory) await cut.of(lab.callRead(call.sessionId));
+        if (scenario.jobs || keepsMemory) await looked(lab.callRead(call.sessionId));
         // What comes next has to be able to find what was said on this one.
-        notSaved = keepsMemory && !(await cut.of(lab.memorySettled(call.sessionId)));
+        notSaved = keepsMemory && !(await looked(lab.memorySettled(call.sessionId)));
       }
       const wavName = rehearsal
         ? undefined
@@ -1781,7 +1798,7 @@ export async function run(
       const cardsUp = cards.filter(({ goneAt }) => goneAt === undefined).length;
       const settled = cut.why
         ? undefined
-        : await cut.of(lab.settled(cardsUp, isLast ? SETTLE_SECONDS * 1_000 : 0));
+        : await looked(lab.settled(cardsUp, isLast ? SETTLE_SECONDS * 1_000 : 0));
       const cues = steps.filter((step) => step.do === "cue").length;
       const givenBefore = seen.moments.filter(
         ({ step, at }) => step.startsWith("cue") && at <= (endedByHer ?? Infinity),
@@ -1833,6 +1850,7 @@ export async function run(
         jobs: scenario.jobs,
         ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
         approvalCards: new Set(cards.map((card) => card.id)).size,
+        taps: call.tapped.size,
       };
       // The daemon still runs, and writes the folder that the evidence of a call is in.
       await labWrite(folder, "call.json", JSON.stringify(record, null, 2));
@@ -1888,18 +1906,14 @@ export async function run(
     await reader?.idle();
     // A rehearsal's voices are counted as they answer, also in a run that broke off. How long a
     // broken-off live run was billed is unknown: it keeps the estimate, and her own model's calls.
-    // Calls with a hard end ran at most from the first dialling until the lab closed, and as long
-    // again as hanging up may take. Booking no more leaves room to play them again.
+    // Of calls with a hard end, one that was not hung up ran at most from its dialling until the lab
+    // closed, and as long again as hanging up may take. Booking no more leaves room to play them
+    // again. What was used counts whole, also if it passed what was set aside.
     if (reader) settle();
-    else if (!voicesNoted)
-      settle(
-        capped && closedAt
-          ? Math.min(
-              reserved,
-              liveUsd(2, dialled ? (closedAt - dialled) / 1000 + HANG_UP_SECONDS : 0),
-            )
-          : reserved,
-      );
+    else if (!voicesNoted) {
+      const up = upSince && closedAt ? (closedAt - upSince) / 1000 + HANG_UP_SECONDS : 0;
+      settle(capped && closedAt ? liveUsd(2, seconds + up) : Math.max(reserved, cost(seconds)));
+    }
     console.log(
       `  ${line}: ${Math.round(seconds)} s on the line, $${cost(seconds).toFixed(3)} for both voices`,
     );

@@ -19,6 +19,7 @@ import {
   memorySaved,
   NoEndToWork,
   requestsAndCalls,
+  settledIn,
   typedOutcome,
 } from "./live-awareness-lab.ts";
 
@@ -284,6 +285,29 @@ test("a scene that keeps no memory is given nothing to save it with", async () =
   expect(memory.hindsight.captureEnabled).toBe(false);
   expect(memory.service.saved()).toEqual([]);
 });
+
+test("the daemon is seen to be done with a call when it is, and a look that breaks says so", () =>
+  onOwnClock(async () => {
+    const home = await freshTestDirectory("awareness-settled-");
+    const path = join(home, "ledger.sqlite");
+    const daemon = new Ledger(path);
+    startSession(daemon, "call");
+    daemon.database.run(
+      "INSERT INTO job_alerts (task_id, session_id, created_at) VALUES ('notes', 'call', 'now')",
+    );
+    expect(await settledIn(home, path, 0, 10)).toBe(false);
+
+    // It is done between two looks.
+    const seen = settledIn(home, path, 0, 600_000);
+    await Bun.sleep(1_500);
+    daemon.database.run("DELETE FROM job_alerts");
+    expect(await seen).toBe(true);
+
+    // What it would say of this is not that the daemon is still at work.
+    daemon.database.run("DROP TABLE job_alerts");
+    await expect(settledIn(home, path, 0, 10)).rejects.toThrow("no such table");
+    daemon.close();
+  }));
 
 test("a card is waited for as long as her work can bring one, however slow the machine", () =>
   onOwnClock(async () => {
