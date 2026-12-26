@@ -698,6 +698,48 @@ async function sendThatEnds(
   };
 }
 
+/** A request on the Mac starts a helper for each of these. It fails while the last one goes on. */
+async function failsWhile(...names: string[]) {
+  const { work, mac, tablet } = await devices();
+  const [desk, table] = [await mac(), await tablet()];
+  const file = `overseer-file:${await desk.upload("menu.txt", "Menu")}`;
+  const [spawn, last] = send(names.pop()!, file);
+  work.follow([
+    ...names.map((name) => send(name, file)),
+    [spawn, { ...last, wait: false }],
+    "fails",
+    "fails",
+  ]);
+  const input = task("mac", desk.socket.epoch, "send", "Send this file");
+  input.payload.attachmentIds.push(file.split(":")[1]!);
+  desk.socket.send({ ...input, source: "desktop" });
+  let card: Card | undefined;
+  for (const _ of names) {
+    card = await desk.card(card);
+    desk.approve(card);
+  }
+  card = await desk.card(card);
+  await until(() => work.state("send") === "failed");
+  return {
+    work,
+    desk,
+    table,
+    card,
+    /** Until the last helper has ended. */
+    ended: () =>
+      until(
+        () =>
+          !work.ledger.database
+            .query("SELECT 1 FROM brain_worker_runs WHERE finished_at IS NULL")
+            .get(),
+      ),
+    async tell(on: Device, words = "Did that work?") {
+      await on.say(crypto.randomUUID(), words, [], []);
+      return latest(work);
+    },
+  };
+}
+
 describe("a request that ended after its worker had sent a file", () => {
   const SENT =
     /was shown a card with the "messenger" action "attach" and approved it there\. The plugin answered the call\./gu;
@@ -771,6 +813,14 @@ describe("a request that ended after its worker had sent a file", () => {
     const told = JSON.stringify(openAiRealtime.created.at(-1));
     for (const secret of ["Send this file", "messenger", "stays done"])
       expect(told).not.toContain(secret);
+  });
+
+  test("that failed while another card waits: both are told", async () => {
+    const { tell, desk } = await failsWhile("Ana", "Ben");
+    const told = await tell(desk);
+    expect(told.match(SENT)).toHaveLength(1);
+    expect(told.match(/has waited for the owner/gu)).toHaveLength(1);
+    expect(await tell(desk, "Thanks")).not.toContain("attach");
   });
 });
 

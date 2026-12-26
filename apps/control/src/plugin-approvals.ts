@@ -356,8 +356,8 @@ export class PluginApprovals {
 
   /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
-   * result, which says with what, unless the work was cut off. What became of the workers' cards of
-   * the tasks in `toldOf` is told beside this.
+   * result, which says with what, unless the work was cut off. What became of the cards that the
+   * owner approved for workers of the tasks in `toldOf` is told beside this.
    */
   news(
     sessionId: string,
@@ -371,7 +371,10 @@ export class PluginApprovals {
     const states = cards.map(({ state }) => state);
     return {
       text: cards
-        .filter(({ taskId, isOwnTool }) => isOwnTool || !toldOf?.has(taskId))
+        .filter(
+          ({ state, taskId, isOwnTool }) =>
+            state === "waiting" || isOwnTool || !toldOf?.has(taskId),
+        )
         .map((card) => ownerCardBrief(card, this.#isCutOff(card)))
         .join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
