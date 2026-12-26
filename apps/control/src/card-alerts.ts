@@ -170,7 +170,7 @@ export class CardAlerts {
 
   /**
    * The phones that can be woken may have changed. One that can be now gets what is still open and
-   * no such phone was told of. A device that has some time alone with an alert keeps it.
+   * no phone that may get it was told of. A device that has some time alone with an alert keeps it.
    */
   phonesChanged(): void {
     try {
@@ -178,9 +178,11 @@ export class CardAlerts {
       if (!phones.length) return;
       this.#forgetRead();
       this.#next(
-        [...this.#alerts.values()].filter(
-          ({ timer, told }) => !timer && !phones.some((phone) => told.has(phone)),
-        ),
+        [...this.#alerts.values()].filter((alert) => {
+          if (alert.timer) return false;
+          const may = phones.filter((phone) => this.#mayAlert(phone, alert));
+          return may.length > 0 && !may.some((phone) => alert.told.has(phone));
+        }),
       );
     } catch (error) {
       this.options.onError?.(error);
@@ -300,7 +302,10 @@ export class CardAlerts {
         elsewhere.push(alert);
       }
     }
-    this.#arm(elsewhere, this.options.firstWaitMs ?? FIRST_WAIT_MS);
+    this.#arm(elsewhere, this.options.firstWaitMs ?? FIRST_WAIT_MS, (due) => {
+      // They wait for a phone, and not for one more device after the one that has shown them.
+      if (this.options.resultPhones().length) this.#next(due);
+    });
     return unshown;
   }
 

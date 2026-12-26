@@ -19,7 +19,7 @@ const SEEN = 3 * SECOND;
 
 /**
  * What the owner's devices are alerted to, without the daemon around it. The phones get cards, and
- * all but the work phone also results.
+ * all but one, at first the work phone, also results.
  */
 function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
   const phones = [...(given.phones ?? ["phone"])];
@@ -35,7 +35,13 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
     cleanups.push(() => ledger.close());
   }
   const open = new Map<string, ConversationCard>();
-  const state = { withheld: false, older: false, calls: [] as string[], onChange: () => {} };
+  const state = {
+    withheld: false,
+    older: false,
+    cardsOnly: "work-phone",
+    calls: [] as string[],
+    onChange: () => {},
+  };
   /** The devices that have reported that they showed what is there. */
   const shown = new Set<string>();
   const alerts = new CardAlerts({
@@ -44,7 +50,7 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
     isShared: () => !state.withheld,
     isOnOlderApp: () => state.older,
     phones: () => phones,
-    resultPhones: () => phones.filter((phone) => phone !== "work-phone"),
+    resultPhones: () => phones.filter((phone) => phone !== state.cardsOnly),
     callsUp: () => state.calls,
     onChange: () => state.onChange(),
     shownBy: () => [...shown],
@@ -611,6 +617,21 @@ describe("the result of a job alerts", () => {
     expect(on()).toEqual([MAC, "phone"]);
   });
 
+  test("the other phone, once, when they choose it for results", async () => {
+    const { finish, alerts, on, state } = setup({ phones: ["phone", "work-phone"] });
+    finish();
+    await Bun.sleep(60 * SECOND);
+    expect(on()).toEqual(["phone"]);
+    state.cardsOnly = "phone";
+    let changes = 0;
+    state.onChange = () => changes++;
+    alerts.phonesChanged();
+    expect(on()).toEqual(["work-phone"]);
+    alerts.phonesChanged();
+    await Bun.sleep(60 * SECOND);
+    expect(changes).toBe(1);
+  });
+
   describe("after a restart", () => {
     test.each([
       { shownBy: ["phone"] },
@@ -654,6 +675,29 @@ describe("the result of a job alerts", () => {
       await Bun.sleep(10 * 60 * SECOND);
       expect(changes).toHaveLength(1);
       expect(on()).toEqual([MAC, "phone"]);
+    });
+
+    test("not the iPad they use, if only the Mac had shown it and no phone may get it", async () => {
+      const { phones, alerts, showCards, changes } = await restarted({
+        shownBy: [MAC],
+        phones: [],
+      });
+      for (let asked = 0; asked < 12; asked++) {
+        showCards(MAC, 90 * SECOND);
+        showCards("tablet", 0);
+        await Bun.sleep(5 * SECOND);
+      }
+      phones.push("work-phone");
+      alerts.phonesChanged();
+      expect(changes).toEqual([]);
+      phones.push("phone");
+      alerts.phonesChanged();
+      // From here on it goes its usual way: where they are, then the phone.
+      await Bun.sleep(21 * SECOND);
+      expect(changes).toEqual([
+        [MAC, "tablet"],
+        [MAC, "phone", "tablet"],
+      ]);
     });
 
     test("no phone that can be woken only later, if it was read by then", async () => {
