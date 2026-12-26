@@ -280,8 +280,8 @@ seconds after the start, when the devices have said whether the owner is at them
 already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
-A worker that waits for the owner's answer to a card can wait for days. It does not hold back what the
-others of its job found. It is followed on its own from then on.
+A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
+answer to the job nor what the others found. What comes of it later is told by itself.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call
 before the app reports the hang-up. If it may not have worked, or if it needed the screen, they get
