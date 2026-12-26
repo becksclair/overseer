@@ -1214,6 +1214,34 @@ describe("a watch that the owner asks for", () => {
     expect(watcher.listWatches()).toEqual([]);
   });
 
+  test.each<[string, Look, boolean]>([
+    ["completed", { status: "completed" }, true],
+    ["failed", { status: "failed" }, false],
+    ["archived", { archived: true }, true],
+    ["moved", { movedTo: { environmentId: "a", label: "Asgard", threadId: "t" } }, true],
+  ])("tells an end once if they ask right after the thread %s", async (_, look, once) => {
+    using database = watchDatabase();
+    const { ask, see, watcher } = watchThread(database, { once });
+    await see({});
+    await ask(look);
+    expect(await see(look, look)).toEqual([[], []]);
+    // It ends or goes on as if it had told that itself.
+    expect(watcher.listWatches()).toHaveLength(once ? 0 : 1);
+    if (!once)
+      expect(await see({ run: "next" }, { run: "next", status: "completed" })).toEqual([
+        [],
+        ["completed"],
+      ]);
+  });
+
+  test("still tells an end if the request that saw it was cancelled", async () => {
+    using database = watchDatabase();
+    const { ask, see } = watchThread(database, { once: true });
+    await see({});
+    await ask({ status: "completed" }, { isWanted: () => false });
+    expect(await see({ status: "completed" })).toEqual([["completed"]]);
+  });
+
   test("does not start once the request was cancelled", async () => {
     using database = watchDatabase();
     const { ask, watcher } = watchThread(database, { isWatched: false });

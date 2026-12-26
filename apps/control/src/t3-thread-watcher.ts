@@ -197,6 +197,12 @@ export class T3ThreadWatcher {
     const probe = new T3ThreadWatcher({ inspector, now, ...(onError && { onError }) });
     const { threadId: id } = probe.watch(threadId);
     const entry = probe.watches.get(id)!;
+    const before = this.watches.get(id);
+    if (before) {
+      // So it also finds an end that the watch would tell at its next look, under the same ID.
+      const { addedAt, lastStatus, lastBusy, lastRunId } = before;
+      Object.assign(entry, { addedAt, lastStatus, lastBusy, lastRunId });
+    }
     const found = await probe.pollOnce();
     // What T3 only counts is told at the second look.
     if (probe.pending.get(entry)?.unlisted) found.push(...(await probe.pollOnce()));
@@ -204,14 +210,16 @@ export class T3ThreadWatcher {
     const existing = this.watches.get(id);
     const requests = found.filter(({ kind }) => REQUESTS.has(kind));
     const end = found.find(({ kind }) => WATCH_ENDS.has(kind));
+    if (!isWanted()) return { requests: [] };
+    // Whoever asks is told all of this now. A watch that is there does not tell it again.
+    for (const { eventId } of found) this.emittedKeys.add(eventId);
     if (end) return { seen: { ...entry }, end, requests };
-    if (entry.unreachableSince || !entry.lastStatus)
+    if (entry.unreachableSince || !entry.lastCheckedAt)
       return { ...(existing && { watch: { ...existing } }), requests };
     const seen = { ...entry };
     entry.once = once ?? existing?.once ?? true;
-    if ((entry.once && !entry.lastBusy) || !isWanted()) return { seen, requests };
+    if (entry.once && !entry.lastBusy) return { seen, requests };
 
-    for (const { eventId } of requests) this.emittedKeys.add(eventId);
     if (existing) return { watch: this.watch(id, undefined, entry), seen, requests };
     const pending = probe.pending.get(entry);
     if (pending) this.pending.set(entry, pending);
