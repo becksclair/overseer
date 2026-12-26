@@ -597,6 +597,9 @@ export type ProblemReportLaunch = {
   assertCurrent?: () => void;
 };
 
+/** What the owner types outside a call has a thread of its own. All other work shares one. */
+export type OperatorLane = "chat" | "work";
+
 export interface OperatorManagerContract {
   create(
     voiceSessionId: string,

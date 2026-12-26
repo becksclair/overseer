@@ -1,0 +1,86 @@
+import type { Database } from "bun:sqlite";
+import type { OperatorLane } from "@overseer/operator-contract";
+
+/**
+ * Why a thread of a session began:
+ * - `session`: with the session itself.
+ * - `reset`: the owner reset the conversation.
+ * - `unlock`: the owner proved on a phone call who they are, so nothing said before counts as theirs.
+ * - `move`: from T3 Code to the Brain. The conversation goes on.
+ * - `model`: the lane changed its model. The conversation goes on.
+ * - `chat`: the first thread of the chat, from the history of the session. It goes on as well.
+ *
+ * Some from before this was recorded have none. They count as a Reset.
+ */
+export type ThreadOrigin = "session" | "reset" | "unlock" | "move" | "model" | "chat";
+
+const hasColumn = (database: Database, table: string, column: string) =>
+  database
+    .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+    .all()
+    .some(({ name }) => name === column);
+
+/**
+ * Schema 90: what the owner types and all other work each get a thread and one unfinished task.
+ * Everything from before is `work`. It can run again on a ledger that already has it.
+ */
+export function addOperatorLanes(database: Database): void {
+  const lane = "lane TEXT NOT NULL DEFAULT 'work' CHECK (lane IN ('chat', 'work'))";
+  if (!hasColumn(database, "task_dispatches", "lane"))
+    database.exec(`ALTER TABLE task_dispatches ADD COLUMN ${lane}`);
+  if (!hasColumn(database, "operator_thread_bindings", "lane"))
+    database.exec(`
+      ALTER TABLE operator_thread_bindings ADD COLUMN ${lane};
+      ALTER TABLE operator_thread_bindings ADD COLUMN origin TEXT
+        CHECK (origin IN ('session', 'reset', 'unlock', 'move', 'model', 'chat'));
+      -- The thread that it took the place of. The first thread of the chat has the one it began from.
+      ALTER TABLE operator_thread_bindings ADD COLUMN predecessor INTEGER
+        CHECK (predecessor < thread_generation);
+      UPDATE operator_thread_bindings AS b SET predecessor = (
+        SELECT max(p.thread_generation) FROM operator_thread_bindings p
+        WHERE p.voice_session_id = b.voice_session_id
+          AND p.thread_generation < b.thread_generation);
+      UPDATE operator_thread_bindings AS b SET origin = CASE
+        WHEN thread_generation = 1 THEN 'session'
+        WHEN EXISTS (SELECT 1 FROM command_receipts r
+          WHERE r.session_id = b.voice_session_id AND r.command_type = 'SessionReset'
+            AND r.state = 'succeeded'
+            AND json_extract(r.outcome_json, '$.reset.threadGeneration') = b.thread_generation)
+          THEN 'reset'
+        WHEN driver = 'brain' AND (SELECT p.driver FROM operator_thread_bindings p
+          WHERE p.voice_session_id = b.voice_session_id
+            AND p.thread_generation = b.predecessor) = 't3' THEN 'move' END;
+    `);
+  if (!hasColumn(database, "operator_runtime_state", "lane"))
+    database.exec(`
+      CREATE TABLE operator_runtime_state_v90 (
+        lane TEXT PRIMARY KEY CHECK (lane IN ('chat', 'work')),
+        settling INTEGER NOT NULL CHECK (settling IN (0, 1)),
+        settling_session_id TEXT
+      ) STRICT;
+      INSERT INTO operator_runtime_state_v90
+        SELECT 'work', settling, settling_session_id FROM operator_runtime_state;
+      DROP TABLE operator_runtime_state;
+      ALTER TABLE operator_runtime_state_v90 RENAME TO operator_runtime_state;
+    `);
+  database.exec(`
+    DROP INDEX IF EXISTS task_dispatches_one_nonterminal;
+    CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches (lane)
+      WHERE quarantined_session_id IS NULL
+        AND state IN ('pending', 'dispatching', 'active', 'indeterminate');
+    DROP INDEX IF EXISTS operator_thread_bindings_one_active;
+    CREATE UNIQUE INDEX operator_thread_bindings_one_active
+      ON operator_thread_bindings (voice_session_id, lane) WHERE status = 'active';
+  `);
+}
+
+/** Where a session's next thread begins. Its lanes share one count, and no number is used twice. */
+export type NextThread = {
+  sessionId: string;
+  lane: OperatorLane;
+  origin: ThreadOrigin;
+  /** The generation it takes the place of, or began from. */
+  predecessor?: number;
+  /** What the session recorded up to here is not part of its conversation. */
+  contextStartSequence: number;
+};

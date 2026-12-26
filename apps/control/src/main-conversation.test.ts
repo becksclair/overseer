@@ -18,6 +18,7 @@ import {
   renderLivePointerIndex,
 } from "./context-pointers.ts";
 import { Ledger, SessionAuthorizationError } from "./ledger.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import {
   append,
   beginDeletion,
@@ -1380,7 +1381,9 @@ describe("showing something", () => {
       ledger = new Ledger(path);
 
       expect([archive().summary, reads()]).toEqual([expect.not.stringContaining("marzipan"), 0]);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 89 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -1426,7 +1429,9 @@ describe("showing something", () => {
         if (version === 86) limitCall(ledger.database, "monday", "monday-leg", "reset");
 
         asAt(version, "DROP TABLE archived_transcripts;");
-        expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 89 });
+        expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+          user_version: SCHEMA_VERSION,
+        });
         expect(ledger.database.query("SELECT text FROM archived_transcripts").all()).toEqual([
           { text: expect.stringContaining("You are welcome.") },
         ]);
@@ -1453,7 +1458,9 @@ describe("showing something", () => {
 
       asAt(version);
 
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 89 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
     }),
   );
 
