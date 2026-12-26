@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { ownClock } from "../packages/test-support/src/clock.ts";
 import { cardRetry } from "./card-retry.ts";
-import { assess, assessTyped, converse, typeIt } from "./live-awareness-eval.ts";
+import { assess, assessTyped, converse, cutter, typeIt } from "./live-awareness-eval.ts";
+import { NoEndToWork } from "./live-awareness-lab.ts";
 import { assess as assessUnasked } from "./unasked-eval.ts";
 
 ownClock();
@@ -103,7 +104,8 @@ test("the card call keeps quiet until she has told which paper", () => {
 
 test("the card call is not hung up while a step of it can still be waiting", () => {
   const plan = cardRetry((english) => english).calls[0]!;
-  // A cue waits for a pause before it, and each of three steps can wait 45 s for a card.
+  // A cue waits for a pause before it, and each of three steps for the work behind a card. That has
+  // no time of its own, so this only leaves it plenty: a call that runs out has judged nobody.
   const longest = plan.steps.reduce(
     (sum, step) => sum + ("seconds" in step ? step.seconds : 0) + (step.do === "cue" ? 1.5 : 0),
     3 * 45,
@@ -111,6 +113,37 @@ test("the card call is not hung up while a step of it can still be waiting", () 
 
   // A wait for a pause gives up only after 30 s, so there is room for some that run long.
   expect(plan.endsNoSoonerThan).toBeGreaterThan(longest + 3 * 30);
+});
+
+test("a call whose work never ends is cut short, and nothing more is done on it", async () => {
+  const told: string[] = [];
+  const lab = {
+    cardSeen: () => false,
+    cardIfShown: async () => {
+      throw new NoEndToWork("Her work had not ended");
+    },
+  };
+  const call = {
+    tellCaller: async (_: string, text: string) => void told.push(text),
+    muteCaller: async () => {},
+    evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+  };
+  const cut = cutter();
+  await converse(
+    lab as never,
+    call as never,
+    [
+      { do: "change", run: (opened) => opened.cardIfShown() },
+      { do: "cue", seconds: 10, text: "And then." },
+    ],
+    [],
+    undefined,
+    Infinity,
+    undefined,
+    cut,
+  );
+  expect(cut.why).toBe("Her work had not ended");
+  expect(told).toEqual([]);
 });
 
 test("nothing is waited for or done past the end of a call", async () => {

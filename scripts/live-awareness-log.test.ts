@@ -4,6 +4,7 @@ import { expect, test } from "bun:test";
 import {
   cardGiven,
   isThinking,
+  mayBringCard,
   resultGiven,
   searchedBy,
   standbyChecks,
@@ -238,6 +239,61 @@ test("the daemon is done with a call once nothing goes on but what waits at a ca
   expect(settled({ jobs: ["a", "b"], workers: ["a"], cards: 1 })).toBe(false);
   // She still thinks about it.
   expect(settled({ ...waiting, cards: 1 }, 1, handedOn.slice(0, 2))).toBe(false);
+});
+
+/** What was heard on the line, each with its time there, which is that of the call here. */
+const heard = (...words: [at: number, who: "input" | "output"][]) =>
+  words.map(([at, who]) => ({
+    at: START + at,
+    type: `session.${who}_transcript.delta`,
+    transcript: "Mm.",
+    startMs: at,
+  }));
+const pausedAt = (at: number) => ({ at: START + at, type: "session.paused" });
+const routed = (startMs: number, session = "this-call") =>
+  entry(startMs + 3_000, "turn.routed", { session, startMs });
+
+/** The caller was given the motive at 10 s, and somebody looks for the card from 20 s on. */
+const cardMayCome = (
+  trace: object[],
+  log: LogEntry[],
+  tables: Parameters<typeof ledgerOf>[0] = {},
+) => {
+  using ledger = ledgerOf(tables);
+  return mayBringCard(ledger, log, {
+    sessionId: "this-call",
+    trace: trace as Parameters<typeof mayBringCard>[2]["trace"],
+    told: START + 10_000,
+    since: START + 20_000,
+  });
+};
+
+test("a card can come until what they asked is decided on and all work has ended", () => {
+  const asked = heard([5_000, "input"], [8_000, "output"], [12_000, "input"], [13_000, "input"]);
+  // They have not asked yet, or nobody has decided what to do about it.
+  expect(cardMayCome(asked.slice(0, 2), [routed(5_000)])).toBe(true);
+  expect(cardMayCome(asked, [routed(5_000)])).toBe(true);
+  expect(cardMayCome(asked, [routed(12_000, "another-call")])).toBe(true);
+  expect(cardMayCome(asked, [routed(12_000)])).toBe(false);
+
+  // Work that came of it goes on: her own, or that of a worker.
+  expect(cardMayCome(asked, [routed(12_000), ...handedOn.slice(0, 2)])).toBe(true);
+  expect(cardMayCome(asked, [routed(12_000)], { workers: ["a"] })).toBe(true);
+});
+
+test("a line that went to standby has decided, and one that did before they asked has not", () => {
+  const asked = heard([12_000, "input"]);
+  expect(cardMayCome([...asked, pausedAt(26_000)], [])).toBe(false);
+  expect(cardMayCome([pausedAt(9_000), ...asked], [])).toBe(true);
+});
+
+test("what they say while the card is waited for does not put it off", () => {
+  const asked = heard([12_000, "input"], [16_000, "output"], [25_000, "input"]);
+  expect(cardMayCome(asked, [routed(12_000)])).toBe(false);
+  // Asked only after somebody began to look for the card, so this is what it waits for.
+  const late = heard([5_000, "input"], [8_000, "output"], [25_000, "input"]);
+  expect(cardMayCome(late, [routed(5_000)])).toBe(true);
+  expect(cardMayCome(late, [routed(25_000)])).toBe(false);
 });
 
 const DELEGATED = "session.delegation.created";

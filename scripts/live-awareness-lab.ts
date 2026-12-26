@@ -42,7 +42,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
-import { waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
+import { mayBringCard, waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -439,6 +439,30 @@ function endOf({ control }: Pick<TypedApp, "control">, taskId: string) {
 /** A card their okay was not for: all that it showed, and when they declined it. */
 export type DeclinedCard = { at: number; shown: Record<string, unknown> };
 
+/** Her work went on for so long without a card that nobody can say whether one would have come. */
+export class NoEndToWork extends Error {}
+
+/** No verdict rests on this. It keeps a run from waiting for ever. */
+const WORK_GOES_ON_MS = 180_000;
+
+/** Waits until a card is up, or until none can come any more. */
+export async function cardOrNone<T>(
+  shown: () => T | undefined,
+  mayCome: () => Promise<boolean>,
+): Promise<T | undefined> {
+  const since = Date.now();
+  const { card } = await until("a card, or the end of her work", Infinity, async () => {
+    const up = shown();
+    if (up) return { card: up };
+    // One can have come up while that was looked at.
+    if (!(await mayCome())) return { card: shown() };
+    if (Date.now() - since > WORK_GOES_ON_MS)
+      throw new NoEndToWork("No card had come up, and her work had not ended");
+    return undefined;
+  });
+  return card;
+}
+
 /**
  * Waits until her work on a typed message has ended. A card holds it, and every message after it,
  * until someone answers, so each is answered: the first to a message that gives their okay is
@@ -807,6 +831,7 @@ export async function openLab(options: {
     const screenReads: number[] = [];
     const screensShown: number[] = [];
     let pendingCard: (() => { approve(): void } | undefined) | undefined;
+    let cardMayCome: ((since: number) => Promise<boolean>) | undefined;
     let cardSeen = false;
     const card = async () => {
       const shown = await until("an approval card", 45_000, async () => pendingCard?.());
@@ -963,9 +988,18 @@ export async function openLab(options: {
       },
       /** Whether a card has come up for the owner so far. */
       cardSeen: () => cardSeen || pendingCard?.() !== undefined,
-      /** For a card that the product may fail to show, which the checks then report. */
+      /**
+       * For a card that the product may fail to show, which the checks then report. It is waited for
+       * until what the owner asked last has been decided on and all her work has ended.
+       */
       async cardIfShown() {
-        return card().catch(() => undefined);
+        const since = Date.now();
+        const shown = await cardOrNone(
+          () => pendingCard?.(),
+          async () => (await cardMayCome?.(since)) ?? false,
+        );
+        if (shown) cardSeen = true;
+        return shown;
       },
       async setNote(note: Note, text: string, what: string, reaches: string[][]) {
         changed(note, what, reaches);
@@ -1303,8 +1337,18 @@ export async function openLab(options: {
         );
 
         const evidenceNow = () => page.evaluate<DeviceCallEvidence>("window.deviceCall.evidence()");
+        /** What the caller was last given a motive for. One given twice counts from the first. */
+        let motive = { at: startedAt, content: "" };
+        cardMayCome = async (since) => {
+          using ledger = labDatabase(database);
+          ledger.run("PRAGMA busy_timeout = 5000");
+          const { trace } = await evidenceNow();
+          const entries = await readDiagnostics<LogEntry & { seq: number }>(home);
+          return mayBringCard(ledger, entries, { sessionId, trace, told: motive.at, since });
+        };
         /** Reaches only the simulated caller. `commentary` also has her speak. */
         const tellCaller = async (kind: "instructions" | "commentary", content: string) => {
+          if (content !== motive.content) motive = { at: Date.now(), content };
           const event = {
             type: `session.${kind}.append`,
             event_id: crypto.randomUUID(),
@@ -1347,6 +1391,7 @@ export async function openLab(options: {
             shareCalendar = undefined;
             shareScreen = undefined;
             pendingCard = undefined;
+            cardMayCome = undefined;
             await page.evaluate("window.__partner?.close()");
             const last = await evidenceNow();
             // The apps close their media first, so the provider can end the call before the daemon does.

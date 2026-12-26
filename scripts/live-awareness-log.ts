@@ -21,6 +21,8 @@ export type LogEntry = {
   thread?: string;
   request?: number;
   outcome?: string;
+  /** Of the owner's words, once the daemon has decided what to do about them. */
+  startMs?: number;
   /** Of a request of hers for work. */
   name?: string;
   providerCallId?: string;
@@ -212,6 +214,58 @@ export function isThinking(log: readonly LogEntry[]): boolean {
   );
 }
 
+/** The jobs of the workers that have not ended. */
+const workingFor = (ledger: Database) =>
+  tableExists(ledger, "brain_worker_runs")
+    ? ledger
+        .query<{ task: string | null }, []>(
+          `SELECT r.task_id AS task FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
+           WHERE ${RUNS_NOW}`,
+        )
+        .all()
+        .map(({ task }) => task)
+    : [];
+
+/** Whether a word was heard from the owner, and not said by her. */
+const isOwner = ({ type }: { type: string }) => type.startsWith("session.input");
+
+/**
+ * Whether a card can still come of what the owner asked, on a call that shows none. It is over once
+ * the daemon has decided what to do about their words, which starts the work if there is any, and all
+ * work has ended. `told` is when the caller was given the motive to ask, and `since` when somebody
+ * began to look for the card.
+ */
+export function mayBringCard(
+  ledger: Database,
+  log: readonly LogEntry[],
+  {
+    sessionId,
+    trace,
+    told,
+    since,
+  }: {
+    sessionId: string;
+    trace: DeviceCallEvidence["trace"];
+    told: number;
+    since: number;
+  },
+): boolean {
+  if (isThinking(log) || workingFor(ledger).length) return true;
+  const said = trace.filter(({ type }) => /^session\.(?:in|out)put_transcript\.delta$/u.test(type));
+  const asks = said.filter((word) => isOwner(word) && word.at >= told);
+  const last = asks.findLast(({ at }) => at <= since) ?? asks[0];
+  // They have not asked yet.
+  if (!last) return true;
+  const line = said[said.findLastIndex((word) => !isOwner(word) && word.at < last.at) + 1]!;
+  const isDecided = log.some(
+    ({ type, session, startMs = -1 }) =>
+      type === "turn.routed" && session === sessionId && startMs >= (line.startMs ?? Infinity),
+  );
+  // It sleeps only once it has heard them out and holds no handoff any more.
+  const slept = trace.some(({ type, at }) => type === "session.paused" && at > last.at);
+  return !isDecided && !slept;
+}
+
 /**
  * Whether nothing goes on any more after a call but what waits for the owner at a card. `cardsUp`
  * is how many cards were up as it ended. The daemon puts those into the inbox a little later.
@@ -222,15 +276,7 @@ export function waitsOnlyForOwner(
   cardsUp: number,
 ): boolean {
   if (isThinking(log)) return false;
-  const working = tableExists(ledger, "brain_worker_runs")
-    ? ledger
-        .query<{ task: string | null }, []>(
-          `SELECT r.task_id AS task FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
-           WHERE ${RUNS_NOW}`,
-        )
-        .all()
-        .map(({ task }) => task)
-    : [];
+  const working = workingFor(ledger);
   const cards = ledger
     .query<Pick<PhoneInboxItem, "kind" | "dedupeKey">, []>(
       "SELECT kind, dedupe_key AS dedupeKey FROM phone_inbox_items WHERE state = 'unread'",

@@ -7,14 +7,17 @@ import { configureHindsight, startLedgerCapture } from "../apps/control/src/hind
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { append, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
+import { onOwnClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import {
   awaitsMemory,
+  cardOrNone,
   closeAll,
   collective,
   daemonEnvironment,
   keptBeside,
   memorySaved,
+  NoEndToWork,
   requestsAndCalls,
   typedOutcome,
 } from "./live-awareness-lab.ts";
@@ -281,3 +284,36 @@ test("a scene that keeps no memory is given nothing to save it with", async () =
   expect(memory.hindsight.captureEnabled).toBe(false);
   expect(memory.service.saved()).toEqual([]);
 });
+
+test("a card is waited for as long as her work can bring one, however slow the machine", () =>
+  onOwnClock(async () => {
+    const began = Date.now();
+    const after = (seconds: number) => Date.now() - began >= seconds * 1_000;
+    const slow = cardOrNone(
+      () => (after(100) ? "card" : undefined),
+      async () => true,
+    );
+    expect(await slow).toBe("card");
+
+    // It came up while somebody looked whether one still could.
+    let isUp = false;
+    const late = cardOrNone(
+      () => (isUp ? "late card" : undefined),
+      async () => {
+        isUp = true;
+        return false;
+      },
+    );
+    expect(await late).toBe("late card");
+  }));
+
+const noCard = () => undefined;
+
+test("no card is waited for once none can come, and work without an end is no answer", () =>
+  onOwnClock(async () => {
+    const began = Date.now();
+    expect(await cardOrNone(noCard, async () => Date.now() - began < 5_000)).toBeUndefined();
+    expect(Date.now() - began).toBeLessThan(6_000);
+
+    await expect(cardOrNone(noCard, async () => true)).rejects.toBeInstanceOf(NoEndToWork);
+  }));

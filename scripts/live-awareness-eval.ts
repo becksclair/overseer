@@ -138,6 +138,7 @@ import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
   type DeclinedCard,
   nextZoneAt,
+  NoEndToWork,
   openLab,
   zoneAt,
   type HeldSearch,
@@ -266,7 +267,7 @@ async function answered(call: LabCall, since: number, times: number, seconds: nu
 class Ended extends Error {}
 
 /** A run that is cut short says why, and stops waiting for whatever it waits for. */
-function cutter() {
+export function cutter() {
   const { promise, resolve: give } = Promise.withResolvers<undefined>();
   const cut = {
     why: undefined as string | undefined,
@@ -413,9 +414,11 @@ export async function converse(
     }
     if (!cut.why) await beforeEnd(pause(call, 2_500));
   } catch (error) {
-    if (!(error instanceof Ended)) throw error;
-    hungUp = true;
-    moments.push({ at: Date.now(), step: "hung up at the call's end" });
+    if (error instanceof NoEndToWork) cut.short(error.message);
+    else if (error instanceof Ended) {
+      hungUp = true;
+      moments.push({ at: Date.now(), step: "hung up at the call's end" });
+    } else throw error;
   } finally {
     clearTimeout(timer);
   }
