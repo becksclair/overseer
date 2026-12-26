@@ -11,11 +11,7 @@ import type { HindsightMemory } from "./hindsight-memory.ts";
 import { RecallPages } from "./hindsight-recall.ts";
 import { runningTask, SESSION } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import {
-  formatHindsightMemories,
-  normalizeBriefFingerprint,
-  noteTold,
-} from "./live-context-briefing.ts";
+import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
 
@@ -281,12 +277,21 @@ test("on a call, memories keep their order and dates, and an older one says what
   const [short, long] = [30, 1_800].map(
     (maxBytes) => formatHindsightMemories(memories, { maxBytes })[0]!,
   );
-  expect(short!.version).toBe("(memory; heard on a call, spelled by ear) Andre rang");
+  expect(short!.version).toBe(
+    `(memory; heard on a call, spelled by ear) Andre rang ${Date.parse(memories[0]!.eventTime!)}`,
+  );
   expect(short!.version).toBe(long!.version);
   expect(short!.key).toBe(long!.key);
-  const exclude = new Set([normalizeBriefFingerprint("- " + short!.text)]);
+  const exclude = toldBy([short!]);
   expect(formatHindsightMemories([memories[0]!], { exclude })).toEqual([]);
 });
+
+/** What a call knows that was told these. */
+const toldBy = (items: Parameters<typeof noteTold>[1]) => {
+  const told: ToldTimes = new Map();
+  noteTold(told, items);
+  return told;
+};
 
 const texts = (
   items: HindsightBackgroundItem[],
@@ -298,7 +303,7 @@ test("on a call, only the best matches count, and what was told before is not re
   const [first] = texts(items, { maxItems: 1 });
   // Something always ranks further down, so it is neither told nor mentioned.
   expect(first).toBe("(memory; heard on a call, spelled by ear; 2026-03-04 10:20:00) Andre rang");
-  const exclude = new Set([normalizeBriefFingerprint("- " + first)]);
+  const exclude = toldBy([{ text: first! }]);
   expect(texts(items, { maxItems: 2, exclude })).toEqual([
     "(memory; 2026-03-04 10:10:00) The frame is blue",
   ]);
@@ -327,7 +332,7 @@ test("on a call, memories that differ only at the end are two memories", () => {
   const told = formatHindsightMemories(items);
   expect(told.map(({ text }) => text)).toEqual(items.map(({ text }) => `(memory) ${text}`));
   expect(new Set(told.map(({ key }) => key)).size).toBe(2);
-  const exclude = new Set([normalizeBriefFingerprint("- " + told[0]!.text)]);
+  const exclude = toldBy([told[0]!]);
   expect(formatHindsightMemories(items, { exclude })).toMatchObject([{ text: told[1]!.text }]);
   // In any script, and with any sign.
   const others = ["Полёт в четверг", "Полёт во вторник", "It cost 9 €", "It cost 9 $"];
@@ -343,7 +348,7 @@ test("on a call, a memory that was cut comes back whole, once, beside what is ne
   const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(24);
   const long = (id: string) => ({ text: `${id}. ${chat}The flight moved to ${id}.` });
   const items = ["Thursday", "Friday", "Monday"].map(long);
-  const told = new Set<string>();
+  const told: ToldTimes = new Map();
   const tell = (found: HindsightBackgroundItem[]) => {
     const lines = formatHindsightMemories(found, { exclude: told });
     noteTold(told, lines);
@@ -366,7 +371,7 @@ test("on a call, a memory that was cut comes back whole, once, beside what is ne
 
 /** What each look-up of one call is told. */
 const teller = () => {
-  const told = new Set<string>();
+  const told: ToldTimes = new Map();
   return (found: HindsightBackgroundItem[]) => {
     const lines = formatHindsightMemories(found, { exclude: told, timeZone: "UTC" });
     noteTold(told, lines);
@@ -391,6 +396,43 @@ test("on a call, an older memory that is told whole says that something later di
     `(memory; 2026-03-03 10:00:00; something Bex said later did not fit here) ${items[1]!.text}`,
   ]);
   expect(tell(items)).toEqual([`(memory; 2026-03-05 10:00:00) ${items[2]!.text}`]);
+});
+
+const at = (text: string, minute: number): HindsightBackgroundItem =>
+  Object.assign(said(text, 0), { eventTime: `2026-03-01T10:0${minute}:00Z` });
+
+test("on a call, what the owner said again is told again, after what held in between", () => {
+  const [onTime, delayed] = ["The flight is on time.", "The flight is delayed."];
+  const tell = teller();
+  expect(tell([at(onTime, 0)])).toEqual([`(memory; 2026-03-01 10:00:00) ${onTime}`]);
+  expect(tell([at(delayed, 1), at(onTime, 0)])).toEqual([
+    `(memory; 2026-03-01 10:01:00) ${delayed}`,
+  ]);
+  const again = [at(onTime, 0), at(delayed, 1), at(onTime, 2)];
+  expect(tell(again)).toEqual([`(memory; 2026-03-01 10:02:00) ${onTime}`]);
+  expect(tell(again)).toEqual([]);
+  expect(tell([at(onTime, 0)])).toEqual([]);
+
+  // What was told whole once is not told in parts for that.
+  const long = "The flight is on time, and the kayak is packed. ".repeat(100).trim();
+  while (tell([at(long, 3)]).length);
+  expect(tell([at(long, 4)])).toEqual([expect.stringContaining("10:04:00; cut short")]);
+  expect(tell([at(long, 4)])).toEqual([]);
+});
+
+const summary = (minute: number): HindsightBackgroundItem => ({
+  ...at("Bex likes the early ferry.", minute),
+  derived: true,
+});
+
+test("on a call, a summary is told once, however often the date of its sources moves", () => {
+  const tell = teller();
+  expect(tell([summary(0)])).toHaveLength(1);
+  expect([1, 2, 3].flatMap((minute) => tell([summary(minute)]))).toEqual([]);
+  // The date alone is no change of what she was told at the start either.
+  const [first, later] = [0, 1].map((minute) => formatHindsightMemories([summary(minute)])[0]!);
+  expect(later!.version).toBe(first!.version);
+  expect(later!.text).not.toBe(first!.text);
 });
 
 test.each(["- [x] ", "- (Friday) ", "* (a) ", "• [1] "])(
@@ -436,7 +478,7 @@ test("on a call, a very long memory is told in parts, and says so until the last
     expect(Buffer.byteLength(part)).toBeLessThan(4_100);
   }
   expect(parts.map((part) => part.slice(part.indexOf(") ") + 2)).join(" ")).toBe(item.text);
-  expect(texts([item], { locale: "es-ES", exclude: new Set() })[0]).toContain("recortado, sigue");
+  expect(texts([item], { locale: "es-ES", exclude: new Map() })[0]).toContain("recortado, sigue");
 });
 
 test("on a call, a long memory comes back although a better match was told before", () => {
@@ -504,6 +546,11 @@ test("a page of memories says that the owner said something later that is still 
   const first = await readPage([memories[0]!, long, memories[2]!]);
   expect(first.results).toEqual([memories[0]!]);
   expect(first.page).toMatchObject({ more: true, ownerSaidLater: true });
+  // What was typed can be out of date as well.
+  const typed = { ...memories[0]!, heard: undefined };
+  expect((await readPage([typed, long, memories[2]!])).page).toMatchObject({
+    ownerSaidLater: true,
+  });
   // What is left is older here, and there the later words are on the page.
   expect((await readPage([memories[0]!, long])).page).not.toHaveProperty("ownerSaidLater");
   expect((await readPage([memories[0]!, memories[2]!, long])).page).not.toHaveProperty(

@@ -12,8 +12,8 @@
     "./testing/compile": "./src/testing/compile.ts"
   },
   "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc -b"
+    "build": "../../node_modules/.bin/tsc -b",
+    "typecheck": "../../node_modules/.bin/tsc -b"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.10.0",

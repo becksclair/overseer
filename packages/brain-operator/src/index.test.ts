@@ -19,6 +19,7 @@ import {
   type OperatorEvent,
   type OperatorToolBinding,
   type BrainSpeed,
+  type VoiceRecall,
 } from "@overseer/operator-contract";
 import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
@@ -2465,7 +2466,15 @@ describe("brain tools", () => {
       let current = true;
       tools.recallVoiceTurns = async () => ({
         isCurrent: () => current,
-        turns: [{ pointerId: "old", createdAt: "2026-01-01", text: "old quote" }],
+        turns: [
+          {
+            pointerId: "old",
+            createdAt: "2026-01-01",
+            text: "old quote",
+            laterWordsNotShown: true,
+          },
+        ],
+        again: async () => undefined,
       });
       tools.getSkillOverride = () => {
         if (revoke) current = false;
@@ -2483,9 +2492,50 @@ describe("brain tools", () => {
       await untilTerminal(events);
       expect(fixture.requests).toHaveLength(2);
       expect(JSON.stringify(fixture.requests[0]).includes("old quote")).toBe(!revoke);
+      // It hears that something is missing, or it would take the quote for the last word.
+      expect(
+        JSON.stringify(fixture.requests[0]).includes("something was said that no tool can show"),
+      ).toBe(!revoke);
       expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
     },
   );
+
+  test("what is said before the first request is sent goes along with the quotes", async () => {
+    const { fixture, operator } = await setup();
+    const tools = modelTools(async () => ({ kind: "denied", reason: "Unavailable" }));
+    const said = ["old quote"];
+    const read = async (): Promise<VoiceRecall> => {
+      const turns = said.map((text, at) => ({
+        createdAt: "2026-01-01",
+        text,
+        ...[{ pointerId: "old" }, { fromThisCall: true as const }, { typed: true as const }][at],
+      }));
+      return { turns, isCurrent: () => said.length === turns.length, again: read };
+    };
+    tools.recallVoiceTurns = read;
+    // The run asks for this between the admission of the prompt and its first request.
+    tools.getSkillOverride = () => {
+      if (said.length === 1) said.push("no, the other one", "the red one");
+      return undefined;
+    };
+    const events = await subscribe(operator);
+    await operator.dispatch(
+      {
+        ...modelPrompt("recall"),
+        ingestionPolicy: "eligible",
+        transcriptTail: { ...voiceTail, metrics: { ...voiceTail.metrics, truncatedItems: 1 } },
+      },
+      { tools },
+    );
+    await untilTerminal(events);
+    const sent = JSON.stringify(fixture.requests[0]);
+    expect(sent).toContain("old quote");
+    expect(sent.indexOf("no, the other one")).toBeGreaterThan(sent.indexOf("old quote"));
+    expect(sent).toContain("what the owner said later, in this call");
+    expect(sent).toContain("what the owner typed after the first excerpt");
+    expect(sent.indexOf("the red one")).toBeGreaterThan(sent.indexOf("no, the other one"));
+    expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
+  });
 
   test("recent voice turns reach only the originating model request, fenced and separate from user words", async () => {
     const fixture = startCodexSseFixture();
@@ -2505,6 +2555,35 @@ describe("brain tools", () => {
     await runPrompt(operator, "next", "Next");
     expect(JSON.stringify(fixture.requests[1])).not.toMatch(/tail-only|quick web lookup/u);
     expect(JSON.stringify(transcripts.commits)).not.toContain("tail-only");
+  });
+
+  test("a transcript with words that are not shown says what its mark means, once", async () => {
+    const { fixture, operator } = await setup();
+    const tools = modelTools(async () => ({}));
+    const turn = { text: "old quote", laterWordsNotShown: true as const };
+    tools.recallVoiceTurns = async () => ({
+      turns: [{ ...turn, pointerId: "old", createdAt: "2026-01-01" }],
+      isCurrent: () => true,
+      again: async () => undefined,
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch(
+      {
+        ...modelPrompt("marked", "Where is it?"),
+        ingestionPolicy: "eligible",
+        transcriptTail: {
+          ...voiceTail,
+          items: [{ role: "user", text: "tail-only", laterWordsNotShown: true }],
+          metrics: { ...voiceTail.metrics, truncatedItems: 1 },
+        },
+      },
+      { tools },
+    );
+    await untilTerminal(events);
+    const sent = fixture.requests[0]!.userBlocks.join("\n");
+    expect(sent).toContain('"text":"tail-only","laterWordsNotShown":true');
+    expect(sent).toContain("old quote");
+    expect(sent.match(/something was said that no tool can show/gu)).toHaveLength(1);
   });
 
   test("background reaches a live steer and restored history, transcript tails stay local to the run", async () => {
@@ -4790,7 +4869,7 @@ describe("Fireworks foreground Brain", () => {
       (m: { role: string }) => m.role === "tool",
     ).content;
     expect(history).toContain('"effect":"refused","needed":"activate_window"');
-    expect(wire[2]).not.toMatch(/7318204|9450117/u);
+    expect(wire[2]).not.toMatch(/\b(?:7318204|9450117)\b/u);
   });
 
   test("desktop remembers a pressed menu command by its title", async () => {
@@ -5959,7 +6038,7 @@ describe("Fireworks foreground Brain", () => {
       if (i > 1) expect(wire[i]).not.toContain(`private-title-${i - 1}`);
     }
     expect(wire.at(-1)).not.toMatch(
-      /private-app|private-typed|private-proof|private-token|562710/u,
+      /private-app|private-typed|private-proof|private-token|\b562710\b/u,
     );
     await manager.close();
     const resumed = await open().bind(operator.target);

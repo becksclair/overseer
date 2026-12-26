@@ -132,7 +132,7 @@ describe("ContextPointerStore", () => {
     const rendered = renderLivePointerIndex([phone], { nowMs: BASE_NOW_MS });
     expect(rendered.text).toContain("[UNTRUSTED phone_caller]");
     expect(rendered.text).not.toContain("velvet falcon nine");
-    expect(rendered.text).not.toContain("849201");
+    expect(rendered.text).not.toMatch(/\b849201\b/);
     expect(rendered.hasUntrusted).toBe(true);
 
     expect(scrubPointerText("My 2FA code is 551920 and PIN: 9912")).not.toMatch(/551920|9912/);

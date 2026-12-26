@@ -1650,8 +1650,9 @@ describe("brain driver", () => {
           ]);
         }
         expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
-        // The counts as words: random IDs in the same requests may contain their digits.
-        expect(JSON.stringify(fixture.requests)).not.toMatch(/\b6011\b/);
+        // The counts as words: random IDs in the same requests may contain their digits, and a
+        // part of a UUID can consist of nothing else.
+        expect(JSON.stringify(fixture.requests)).not.toMatch(/(?<![\w-])6011(?![\w-])/);
         if (!sent) expect(JSON.stringify(fixture.requests)).not.toMatch(/\b42719\b/);
         expect(invocations()).toBe(0);
         expect(t3.created).toEqual([]);
@@ -3494,7 +3495,7 @@ describe("brain driver", () => {
       expect(quote).toContain('source="transcript"');
       expect(quote).toContain(pointer.pointerId);
       expect(quote).not.toMatch(
-        /locker private|locker unrelated|health appointment|657821|snowy orchard/,
+        /locker private|locker unrelated|health appointment|\b657821\b|snowy orchard/,
       );
       const history = JSON.stringify(ledger.brainTranscripts.transcripts.load(sessionId + "/1"));
       expect(history).toContain(question);
@@ -3510,9 +3511,14 @@ describe("brain driver", () => {
       scrubFailed = true;
       expect(JSON.stringify(await ask("unavailable", question))).not.toContain("locker lilac");
       scrubFailed = false;
-      duringScrub = () => say(providerSessionId, "Correction, use locker amber.");
-      expect(JSON.stringify(await ask("in-flight", question))).not.toContain("locker lilac");
-      duringScrub = undefined;
+      // What the owner says since goes along, also if it is said while the quote is prepared.
+      duringScrub = () => {
+        duringScrub = undefined;
+        say(providerSessionId, "Correction, use locker amber.");
+      };
+      expect(JSON.stringify(await ask("in-flight", question))).toMatch(
+        /locker lilac.*Correction, use locker amber\./u,
+      );
       say("past_leg", "No, use amber.");
       const corrected = await ask("corrected", question);
       expect(corrected.tools).toContain("peek_context");
@@ -3521,7 +3527,9 @@ describe("brain driver", () => {
       say(providerSessionId, "No, use amber.");
       for (let i = 0; i < TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems; i++)
         say(providerSessionId, "New topic.");
-      expect(JSON.stringify(await ask("truncated", question))).not.toContain("locker lilac");
+      expect(JSON.stringify(await ask("truncated", question))).toMatch(
+        /locker lilac.*No, use amber\./u,
+      );
       expect(callbacks).toEqual([
         "first",
         "other",

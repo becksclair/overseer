@@ -1,5 +1,6 @@
 import {
   areNamed,
+  fromStored,
   isObjectiveOpen,
   isObjectiveResultCorrected,
   joinSources,
@@ -42,9 +43,21 @@ function unique(turns: readonly TurnRef[]): TurnRef[] {
   });
 }
 
+/**
+ * An older version stops at a kind that it does not know, and would not start with such an objective.
+ * So a memory with a name stands for `outside` in a stamp, as it did before there was that kind.
+ */
+const asStored = (sources: Sources): Sources =>
+  areNamed(sources)
+    ? sources.map((label) =>
+        label.kind === "outside" ? { name: "someone else", ...label, kind: "memory" } : label,
+      )
+    : sources;
+const sourcesOf = ({ sources }: ObjectiveStamp): Sources => fromStored(sources);
+
 /** What nobody can tell now stays out of memory for good, as in `recordSources`. */
 const told = (sources: Sources): ObjectiveStamp["sources"] => {
-  const known = joinSources([sources]);
+  const known = asStored(joinSources([sources]));
   return known === "unknown" ? "kept-out" : typeof known === "string" ? known : [...known];
 };
 
@@ -311,7 +324,7 @@ export function absorb(into: Objective, from: Objective): Objective {
 }
 
 /** A label outlives what it stands for, and that source can take back whose chat it was. */
-const nameless = (sources: Sources) => told(lentSources(sources));
+const nameless = (stamp: ObjectiveStamp) => told(lentSources(sourcesOf(stamp)));
 
 const stampsOf = ({ plan, limits, evidence, steps, ...objective }: Objective): ObjectiveStamp[] =>
   [
@@ -327,7 +340,7 @@ const stampsOf = ({ plan, limits, evidence, steps, ...objective }: Objective): O
 
 /** All that it says draws on. */
 export const objectiveSources = (objective: Objective): Sources =>
-  joinSources(stampsOf(objective).map(({ sources }) => sources));
+  joinSources(stampsOf(objective).map(sourcesOf));
 
 /** The turns that anything in it came from. */
 export const objectiveTurns = (objective: Objective): TurnRef[] =>
@@ -354,7 +367,7 @@ export function withoutTurns(
       ? {
           ...text,
           from: text.from.filter((turn) => !isGone(turn)),
-          sources: nameless(text.sources),
+          sources: nameless(text),
         }
       : text;
   const cleared = <T extends ObjectiveLearned>(text: T): T =>
@@ -418,8 +431,11 @@ export function withoutTurns(
 const restsOn = ({ evidence }: { evidence: string[] }) =>
   evidence.length > 0 ? ` (rests on ${evidence.join(", ")})` : "";
 const said = (text: ObjectiveLearned) => `${text.text || "(removed)"}${restsOn(text)}`;
-const kindsOf = (sources: Sources) =>
-  areNamed(sources) ? sources.map(({ kind }) => kind).join(", ") : sources;
+const kindsOf = (fact: ObjectiveEvidence) => {
+  const sources = sourcesOf(fact);
+  if (!areNamed(sources)) return sources;
+  return sources.map(({ kind }) => (kind === "outside" ? "someone else's words" : kind)).join(", ");
+};
 const listed = (heading: string, lines: string[]) =>
   lines.length > 0 ? [`${heading}:`, ...lines.map((line) => `- ${line}`)] : [];
 
@@ -508,10 +524,10 @@ export function objectiveText(objective: Objective): string {
     ),
     ...listed(
       "Evidence",
-      objective.evidence.map(({ id, at, text, sources, correctedBy }) =>
+      objective.evidence.map((fact) =>
         [
-          `${id}, ${[at, kindsOf(sources)].filter(Boolean).join(", ")}: ${text}`,
-          correctedBy && `(wrong, see ${correctedBy})`,
+          `${fact.id}, ${[fact.at, kindsOf(fact)].filter(Boolean).join(", ")}: ${fact.text}`,
+          fact.correctedBy && `(wrong, see ${fact.correctedBy})`,
         ]
           .filter(Boolean)
           .join(" "),

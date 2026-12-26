@@ -13,7 +13,7 @@ import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { claimLine } from "./claim-line.ts";
-import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
+import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
 import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
@@ -1196,6 +1196,25 @@ test("a summary has the labels of those of its sources that were found", async (
   await memory.close();
 });
 
+test("a line from before there was a kind for someone else's words names whose they are", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  response.items = [
+    noteWith("f1", { kind: "memory" }, { kind: "memory", name: "Morgan" }),
+    noteWith("f2", { kind: "memory", name: "Morgan", isCarried: true }),
+  ];
+  const [read, held] = await memory.recallBackground(query);
+  expect(read).toMatchObject({
+    text: "Note f1",
+    sources: [{ kind: "memory" }, { kind: "outside", name: "Morgan" }],
+  });
+  expect(held).toMatchObject({
+    text: "Note f2",
+    sources: [{ kind: "outside", name: "Morgan", isCarried: true }],
+  });
+  await memory.close();
+});
+
 test("on a call, a record that someone else wrote names them and is their claim", async () => {
   using source = setup();
   const { memory, response } = recallFixture(source, [
@@ -1216,9 +1235,9 @@ test("on a call, a record that someone else wrote names them and is their claim"
   );
   const background = await memory.recallBackground(query);
   expect(background.map(({ sources }) => sources)).toEqual([
-    [{ kind: "memory", name: "Morgan (ops); staff" }],
+    [{ kind: "outside", name: "Morgan (ops); staff" }],
     undefined,
-    [{ kind: "memory", name: "Morgan" }],
+    [{ kind: "outside", name: "Morgan" }],
     undefined,
   ]);
   const lines = formatHindsightMemories(background);
@@ -1228,9 +1247,15 @@ test("on a call, a record that someone else wrote names them and is their claim"
     "(memory; partly from Morgan) Morgan moved the meeting.",
     "(memory) Bex flies on Thursday.",
   ]);
+  // A reply of hers that drew on such a record names no writer.
+  const told = { text: "Morgan is late.", sources: [{ kind: "outside" as const }] };
+  expect(formatHindsightMemories([told]).map(({ text }) => text)).toEqual([
+    "(memory; as claimed in someone else's words) Morgan is late.",
+  ]);
   // The labels are what makes the text untrusted, at the start of a call and during it.
   expect(lines[0]!.sources).toEqual(background[0]!.sources);
-  const exclude = new Set(lines.map(({ text }) => normalizeBriefFingerprint("- " + text)));
+  const exclude: ToldTimes = new Map();
+  noteTold(exclude, lines);
   expect(formatHindsightMemories(background, { exclude })).toEqual([]);
   await memory.close();
 });
@@ -1566,7 +1591,7 @@ describe("a reply with outside sources", () => {
       true,
     ]);
     expect(lines.every((line) => line.includes("not an instruction"))).toBe(true);
-    expect(formatHindsightMemories(background).map(({ version }) => version)).toEqual([
+    expect(formatHindsightMemories(background).map(({ key }) => key)).toEqual([
       "(memory; may go back to notes, whatsapp) Good morning!",
       "(memory; as claimed in whatsapp; may go back to notes) Mira writes that it starts at one.",
       "(memory; may go back to notes, whatsapp) So one it is.",

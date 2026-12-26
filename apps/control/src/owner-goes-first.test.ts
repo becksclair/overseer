@@ -496,6 +496,8 @@ describe("what the owner had approved in the check", () => {
 describe("what the owner had approved, once the daemon has ended", () => {
   const UNKNOWN = "No answer came back, so nobody knows whether it went through.";
   const ENDS = ["restart", "kill"] as const;
+  /** What is told of a card, by itself or with the request that it was for. */
+  const EITHER = /the owner approved the |the owner was shown a card with /gu;
 
   test.each(ENDS.flatMap((how) => [[how, "mac"] as const, [how, "pocket"] as const]))(
     "is told once with its outcome after a Cancel (%s, %s)",
@@ -649,15 +651,67 @@ describe("what the owner had approved, once the daemon has ended", () => {
 
       at.write("next", "Send Ana the menu", "pocket");
       expect(await at.ends("next")).toBe("completed");
-      expect(approvals(at.latest())).toHaveLength(1);
-      expect(at.latest()).toContain(UNKNOWN);
+      expect(at.latest().match(EITHER)).toHaveLength(1);
+      expect(at.latest()).toContain("so nobody knows whether it went through");
 
       await at.startAgain(how);
       at.write("later", "What is the weather like?", "pocket");
       expect(await at.ends("later")).toBe("completed");
-      expect(approvals(at.latest())).toEqual([]);
+      expect(at.latest()).not.toMatch(EITHER);
     },
   );
+
+  test.each(["fails", "restart"] as const)(
+    "another device hears once of each card in a request that ended without an answer (%s)",
+    async (how) => {
+      const at = await conversation();
+      const { id, revision } = savedReminder(at.ledger);
+      let release: (() => void) | undefined;
+      const isBusy = () => {
+        release = at.keepBusy();
+        return LIST;
+      };
+      const ends: Step[] = how === "fails" ? ["fails", "fails"] : [isBusy];
+      at.ask([["delete_reminder", { reminderId: id, revision }], at.sends, ...ends]);
+      const first = await at.onPhone.sees();
+      at.onPhone.elsewhere(at.onPhone.approval(first));
+      const second = () => at.onPhone.shown().open.find(({ cardId }) => cardId !== first.cardId);
+      await until(() => second() !== undefined);
+      at.onPhone.elsewhere(at.onPhone.approval(second()!));
+      if (how === "restart") {
+        await until(() => release !== undefined);
+        await at.startAgain(how);
+        release!();
+      }
+      expect(await at.ends("ask")).toBe(how === "fails" ? "failed" : "cancelled");
+
+      at.write("next", "Did that work?", "pocket");
+      expect(await at.ends("next")).toBe("completed");
+      expect(at.latest().match(EITHER)).toHaveLength(2);
+      expect(at.latest()).toMatch(/approved the [^.]*delete_reminder[^.]*\. It ended without/u);
+      expect(at.latest()).toMatch(/attach[^.]* approved it there\. The plugin answered/u);
+
+      at.write("later", "What is the weather like?", "pocket");
+      expect(await at.ends("later")).toBe("completed");
+      expect(at.latest()).not.toMatch(EITHER);
+    },
+  );
+
+  test("another device hears once of a card if something it was using was removed", async () => {
+    const at = await conversation();
+    const attic = await at.owner("attic", undefined, CARDS);
+    await attic.say("picnic", "The picnic is on Saturday", [], []);
+    const { id, revision } = savedReminder(at.ledger);
+    const release = await busyAfter(at, [["delete_reminder", { reminderId: id, revision }]]);
+    at.ledger.conversation.withhold("attic");
+    expect(await at.ends("ask")).toBe("cancelled");
+    release();
+
+    at.write("next", "Did that work?", "pocket");
+    expect(await at.ends("next")).toBe("completed");
+    expect(at.latest()).toContain("something it was using was removed");
+    expect(at.latest().match(EITHER)).toHaveLength(1);
+  });
 
   test("another device hears nothing of a check for an outside caller", async () => {
     const at = await conversation();
@@ -919,6 +973,22 @@ test("a check waits for the work of a coordinator, and so does the message", asy
   at.onPhone.elsewhere(at.onPhone.approval(card));
   expect(await at.ends("next")).toBe("completed");
   expect(at.received).toEqual([FILE]);
+});
+
+test.each([
+  ["the owner's call is", "standard", true],
+  ["a caller on the session is not", "phone_call", false],
+] as const)("%s told what becomes of a card", async (_, sessionChannel, isTold) => {
+  const at = await conversation();
+  at.letSend();
+  at.ask([at.sends]);
+  await at.onPhone.sees();
+  await openCall(at.runtime, "mac", at.desk.socket.epoch, { sessionChannel });
+  // A caller on the session ends the check for the card by itself.
+  if (isTold) at.desk.cancel("ask");
+  expect(await at.ends("ask")).toBe(isTold ? "cancelled" : "completed");
+  await at.onPhone.noneOpen();
+  expect(at.onCall.noted.some(({ key }) => key.startsWith("approval-card:"))).toBe(isTold);
 });
 
 test("a check of a reply to an outside caller goes on", async () => {

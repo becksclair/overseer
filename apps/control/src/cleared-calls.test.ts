@@ -133,7 +133,7 @@ describe("what a model is given of a call that had a Reset", () => {
     expect(started("call-5")).toEqual([]);
     exchange(ledger, HOME, "Feed the cat", "Fed.");
     for (let turn = 0; turn < 40; turn++) say("long", "user", `Kayak number ${turn}`);
-    expect(started("call-5")).toEqual(["Fed."]);
+    expect(started("call-5")).toEqual(["Feed the cat", "Fed."]);
     expect(snapshotFor("call-5").metrics.dialogue.truncatedItems).toBe(40);
   });
 

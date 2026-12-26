@@ -75,6 +75,25 @@ test("a job result during the call leaves late words before the answers that fol
   ]);
 });
 
+test("a late no comes after the written yes that it takes back, also if the audio began late", () => {
+  const leg = "first";
+  const { order } = read(
+    "chat",
+    [{ leg, began: 0, ended: 10_000 }],
+    [
+      // The provider counts from four seconds after the leg was known here.
+      { at: 4_200, text: "Shall I book it?", said: { leg, role: "assistant", startMs: 100 } },
+      { at: 6_500, text: "Yes, do it." },
+      { at: 13_000, text: "No, leave it.", said: { leg, startMs: 5_000 } },
+    ],
+  );
+  expect(order.map(({ text }) => text)).toEqual([
+    "Shall I book it?",
+    "Yes, do it.",
+    "No, leave it.",
+  ]);
+});
+
 /** The same numbers for the same seed. */
 function randomness(seed: number) {
   let state = seed;
@@ -90,6 +109,7 @@ test("however late words are recorded, they are read in the order in which they 
     const random = randomness(seed);
     const calls: Call[] = [];
     const entries: Entry[] = [];
+    const saidAt = new Map<string, number>();
     let now = 0;
     for (let index = 0; index < 1 + random(3); index++) {
       const leg = `${seed}-${index}`;
@@ -103,13 +123,16 @@ test("however late words are recorded, they are read in the order in which they 
       }));
       const ended = (now = Math.max(...turns.map(({ spoken }) => spoken)) + 1 + random(3_000));
       calls.push({ leg, began, ended });
-      for (const { startMs: start, spoken } of turns)
+      for (const { startMs: start, spoken } of turns) {
+        const text = `${index} ${start}`;
+        saidAt.set(text, spoken);
         entries.push({
           // Some are judged at once, some later in the call, and some after it.
           at: spoken + [0, 0, random(ended - spoken), random(15_000)][random(4)]!,
-          text: `${index} ${start}`,
+          text,
           said: { leg, role: random(2) ? "user" : "assistant", startMs: start },
         });
+      }
     }
     for (let index = 0; index < random(6); index++) {
       const at = random(now + 3_000);
@@ -129,6 +152,16 @@ test("however late words are recorded, they are read in the order in which they 
     expect(texts.toSorted()).toEqual(entries.map(({ text }) => text).toSorted());
     const written = (list: typeof order) => list.filter(({ leg }) => !leg);
     expect(written(order)).toEqual(written(recorded));
+    // Nobody reads words before a message that was already there when they were said.
+    const tooEarly = entries.flatMap(({ at, text, said: turn }) =>
+      turn
+        ? []
+        : texts
+            .slice(0, texts.indexOf(text))
+            .filter((words) => (saidAt.get(words) ?? 0) > at)
+            .map((words) => ({ words, text })),
+    );
+    expect({ seed, tooEarly }).toEqual({ seed, tooEarly: [] });
     // What was written before or after a call stays there.
     for (const { at, text } of entries.filter((entry) => !entry.said))
       for (const { leg, began, ended } of calls) {

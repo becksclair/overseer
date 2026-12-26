@@ -21,7 +21,14 @@ import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, type Card, codingLane, send, startTypedWork } from "./typed-work-fixture.ts";
+import {
+  type Call,
+  type Card,
+  codingLane,
+  send,
+  startTypedWork,
+  type Step,
+} from "./typed-work-fixture.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 
@@ -637,6 +644,228 @@ describe("work whose card waits", () => {
   );
 });
 
+/** What came with the owner's latest words. */
+const latest = ({ requests }: Work) =>
+  (JSON.parse(requests.at(-1)!.text) as { role: string; content: { text: string }[] }[])
+    .findLast(({ role }) => role === "user")!
+    .content.map(({ text }) => text)
+    .join("\n");
+
+/** She opens what was said around now on the other devices. */
+const opens = (): Call => {
+  const [first, last] = [-HOUR, HOUR].map((ms) => (Date.now() + ms).toString(36));
+  return ["peek_context", { pointerId: `said_${first}_${last}` }];
+};
+
+/** The owner has a file sent from the Mac, and approves the card. The work ends without an answer. */
+async function sendThatEnds(
+  how: "fails" | "restart" | "withdrawn" | "withdrawn, read by her alone",
+  to = "Ana",
+  options: Partial<OperatorRuntimeOptions> = {},
+) {
+  const all = await devices(options);
+  const { work } = all;
+  let desk = await all.mac();
+  /** What she is told with the owner's next words there. */
+  const say = async (on: Device, words: string) => {
+    const request = crypto.randomUUID();
+    work.follow([]);
+    on.socket.send({
+      ...task(on.sessionId, on.socket.epoch, request, words),
+      source: on.sessionId === "mac" ? "desktop" : "android",
+    });
+    await isDone(work, request);
+    return latest(work);
+  };
+  // The worker never sees what she opens.
+  const readsAlone = how === "withdrawn, read by her alone";
+  const pocket = how.startsWith("withdrawn") ? await all.phone() : undefined;
+  if (pocket && !readsAlone) await say(pocket, "The picnic is on Saturday");
+
+  const id = await desk.upload("menu.txt", "Menu");
+  const then: Step[] = how === "fails" ? ["fails", "fails"] : readsAlone ? [opens()] : [];
+  work.follow([send(to, `overseer-file:${id}`), ...then]);
+  const input = task("mac", desk.socket.epoch, "send", `Send this file to ${to}`);
+  input.payload.attachmentIds.push(id);
+  desk.socket.send({ ...input, source: "desktop" });
+  const card = await desk.card();
+  // Then its result is still to be told as well, in the thread that asked for it.
+  if (how === "restart") work.holdReports();
+  let finish = how === "fails" ? undefined : work.keepBusy();
+  desk.approve(card);
+  if (finish) {
+    await until(() => /"state":"done"/u.test(work.stored()));
+    if (pocket && readsAlone) {
+      await pocket.leave("picnic", "The picnic is on Saturday", []);
+      // Her next step is asked for once she has the worker's result.
+      await until(() => work.requests.at(-1)!.text.includes("tool_call_id"));
+      finish();
+      finish = work.keepBusy();
+      await until(() => work.stored().includes("picnic is on"));
+    }
+    if (pocket) work.ledger.conversation.withhold(pocket.sessionId);
+    else await work.restart();
+  }
+  await until(() => ["failed", "cancelled"].includes(work.state("send") ?? ""));
+  finish?.();
+  if (how === "restart") desk = await all.mac();
+  const table = await all.tablet();
+  return {
+    ...all,
+    table,
+    next: (where: "mac" | "tablet", words = "Did that work?") =>
+      say(where === "mac" ? desk : table, words),
+  };
+}
+
+/** A request on the Mac starts a helper for each of these. It fails while the last one goes on. */
+async function failsWhile(...names: string[]) {
+  const { work, mac, tablet } = await devices();
+  const [desk, table] = [await mac(), await tablet()];
+  const file = `overseer-file:${await desk.upload("menu.txt", "Menu")}`;
+  const [spawn, last] = send(names.pop()!, file);
+  work.follow([
+    ...names.map((name) => send(name, file)),
+    [spawn, { ...last, wait: false }],
+    "fails",
+    "fails",
+  ]);
+  const input = task("mac", desk.socket.epoch, "send", "Send this file");
+  input.payload.attachmentIds.push(file.split(":")[1]!);
+  desk.socket.send({ ...input, source: "desktop" });
+  let card: Card | undefined;
+  for (const _ of names) {
+    card = await desk.card(card);
+    desk.approve(card);
+  }
+  card = await desk.card(card);
+  await until(() => work.state("send") === "failed");
+  return {
+    work,
+    desk,
+    table,
+    card,
+    /** Until the last helper has ended. */
+    ended: () =>
+      until(
+        () =>
+          !work.ledger.database
+            .query("SELECT 1 FROM brain_worker_runs WHERE finished_at IS NULL")
+            .get(),
+      ),
+    async tell(on: Device, words = "Did that work?") {
+      await on.say(crypto.randomUUID(), words, [], []);
+      return latest(work);
+    },
+  };
+}
+
+describe("a request that ended after its worker had sent a file", () => {
+  const SENT =
+    /was shown a card with the "messenger" action "attach" and approved it there\. The plugin answered the call\./gu;
+  for (const where of ["tablet", "mac"] as const) {
+    test(`that failed: she is told once on the ${where} that it went out`, async () => {
+      const { next, work } = await sendThatEnds("fails");
+      expect(work.received).toEqual([FILE]);
+      const told = await next(where);
+      expect(told.match(SENT)).toHaveLength(1);
+      expect(told).toContain("What was done by then stays done.");
+      expect(told).toContain("The brain's provider returned an error");
+      expect(told.includes("spawn_agent (ended)")).toBe(where === "tablet");
+      expect(await next(where, "Thanks")).not.toMatch(SENT);
+    });
+
+    test(`that a restart stopped: the same on the ${where}, and not that the owner cancelled it`, async () => {
+      const { next } = await sendThatEnds("restart");
+      const told = await next(where);
+      expect(told.match(SENT)).toHaveLength(1);
+      expect(told).toContain(
+        "Overseer stopped the work before you had finished it, not the owner.",
+      );
+      expect(told).toContain("because Overseer restarted");
+      expect(told).not.toContain("cancelled");
+      expect(await next(where, "Thanks")).not.toMatch(SENT);
+    });
+
+    test(`that failed after the plugin refused: that once on the ${where} as well`, async () => {
+      const { next, work } = await sendThatEnds("fails", "Nobody");
+      expect(work.received).toEqual([]);
+      const told = await next(where);
+      expect(told.match(/ approved /gu)).toHaveLength(1);
+      expect(told).toContain("The plugin answered the call with an error.");
+    });
+  }
+
+  test.each(["withdrawn", "withdrawn, read by her alone"] as const)(
+    "that stopped because something it was using was removed (%s): once elsewhere",
+    async (how) => {
+      const { next } = await sendThatEnds(how);
+      const told = await next("tablet");
+      expect(told).toContain("something it was using was removed");
+      expect(
+        told.match(
+          / approved (?:it there|the "messenger" action "attach")\. The plugin answered/gu,
+        ),
+      ).toHaveLength(1);
+      expect(await next("tablet", "Thanks")).not.toContain("attach");
+    },
+  );
+
+  test("that failed: a call on another device and what she opens there say that it went out", async () => {
+    const openAiRealtime = new FakePhoneRealtime();
+    const { work, table } = await sendThatEnds("fails", "Ana", { openAiRealtime });
+    await openCall(work.runtime, "table", table.socket.epoch);
+    const { effectiveLiveInstructions: told } = openAiRealtime.created.at(-1)!.persona;
+    expect(told.match(SENT)).toHaveLength(1);
+    expect(told).toContain("What was done by then stays done.");
+
+    await table.say("look", "What went out?", [], [opens()]);
+    const { text } = work.requests.at(-1)!;
+    const opened = text.slice(text.lastIndexOf('"role":"tool"')).replaceAll("\\", "");
+    expect(opened.match(SENT)).toHaveLength(1);
+    expect(opened).toContain("The brain's provider returned an error");
+  });
+
+  test("that failed: a phone call with somebody else hears nothing of it", async () => {
+    const openAiRealtime = new FakePhoneRealtime();
+    const { work, table } = await sendThatEnds("fails", "Ana", { openAiRealtime });
+    await openCall(work.runtime, "table", table.socket.epoch, { sessionChannel: "phone_call" });
+    const told = JSON.stringify(openAiRealtime.created.at(-1));
+    for (const secret of ["Send this file", "messenger", "stays done"])
+      expect(told).not.toContain(secret);
+  });
+
+  test("that failed while another card waits: both are told", async () => {
+    const { tell, desk } = await failsWhile("Ana", "Ben");
+    const told = await tell(desk);
+    expect(told.match(SENT)).toHaveLength(1);
+    expect(told.match(/has waited for the owner/gu)).toHaveLength(1);
+    expect(await tell(desk, "Thanks")).not.toContain("attach");
+  });
+
+  test.each(["the card waits", "the call is under way"])(
+    "that failed while %s: elsewhere she hears what came of it later, once",
+    async (when) => {
+      const { tell, ended, work, desk, table, card } = await failsWhile("Ana");
+      const answer = work.holdAnswers();
+      if (when === "the call is under way") {
+        desk.approve(card);
+        await until(() => work.received.length > 0);
+      }
+      const early = await tell(table);
+      expect(early).toContain("The work ended before you had finished it.");
+      expect(early).not.toMatch(SENT);
+      if (when === "the call is under way") expect(early).toContain("The call is under way.");
+      else desk.approve(card);
+      expect(await tell(table, "And now?")).not.toContain("Send this file");
+      answer();
+      await ended();
+      expect((await tell(table, "Now?")).match(SENT)).toHaveLength(1);
+      expect(await tell(table, "Thanks")).not.toContain("attach");
+    },
+  );
+});
+
 describe("a draft of another device", () => {
   const message = {
     recipient: { name: "Ana", address: "ana@example.test" },
@@ -856,9 +1085,12 @@ describe("a card alerts the owner", () => {
 });
 
 /** Phones that a push can wake, once they have a token. */
-async function phones() {
+async function phones(options: Parameters<typeof devices>[0] = {}) {
   const pushes: string[] = [];
-  const all = await devices({ phoneInboxPush: async (token) => void pushes.push(token) });
+  const all = await devices({
+    phoneInboxPush: async (token) => void pushes.push(token),
+    ...options,
+  });
   const call = (deviceId: string | undefined, path: string, method = "GET", body?: object) =>
     fetch(`http://127.0.0.1:${all.work.runtime.port}${path}`, {
       method,
@@ -872,6 +1104,7 @@ async function phones() {
   return {
     ...all,
     pushes,
+    call,
     /** What the phone's app gets when a push wakes it. */
     async alerts(deviceId: string) {
       const response = await call(deviceId, `${own}/inbox-notifications?cards=1`);
@@ -996,6 +1229,91 @@ describe("the owner's phones", () => {
     await (await phone()).sees(approvalId);
     work.ledger.revokeAndroidDevice("phone");
     expect(await alerts("phone")).toBe(403);
+  });
+});
+
+/** Two phones, of which one gets results, and a job typed on the Mac or on that phone. */
+async function finished(where: "mac" | "phone", idle: number, firstWaitMs?: number) {
+  const all = await phones({ jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0, firstWaitMs } });
+  const { work, canBeWoken, setRoles } = all;
+  await setRoles({ outboundCompanionDeviceId: "phone" });
+  await canBeWoken("phone");
+  await canBeWoken("tablet");
+  await onMac(work, idle);
+  const on = await all[where]();
+  work.follow([]);
+  on.socket.send({
+    ...task(on.sessionId, on.socket.epoch, "plan", "Plan the week"),
+    source: where === "mac" ? "desktop" : "android",
+  });
+  await until(() => work.ledger.phoneErrands.listInboxItems({}).length === 1, "the result");
+  const phone = async () => ((await all.alerts("phone")) as { current: string[] }).current;
+  return { ...all, on, phone };
+}
+
+describe("the result of a job alerts the owner", () => {
+  for (const where of ["mac", "phone"] as const)
+    test(`on the Mac they are using first, if they typed it on the ${where}`, async () => {
+      const { work, on, phone, pushes, inbox } = await finished(where, 1);
+      const [item] = await onMac(work, 1);
+      expect(item).toStartWith("item:");
+      expect(await phone()).toEqual([]);
+      expect(pushes).toEqual([]);
+      // The phone's own inbox still lists it.
+      if (where === "phone") expect(await inbox(on)).toContain(item!.slice("item:".length));
+    });
+
+  test("then on the phone that gets results, until they read it anywhere", async () => {
+    const { work, on, phone, pushes, alerts } = await finished("mac", 1, 60);
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(new Set(pushes)).toEqual(new Set(["phone-token"]));
+    const current = await onMac(work, 1);
+    expect(current).toHaveLength(1);
+    expect(await phone()).toEqual(current);
+    expect(await alerts("tablet")).toMatchObject({ current: [] });
+    on.socket.send({
+      ...command("mac", on.socket.epoch, "seen"),
+      source: "desktop",
+      type: "ClientAck",
+      payload: {
+        throughSequence: work.ledger.replay("mac", 0).events.at(-1)!.sequence,
+        seen: true,
+      },
+    });
+    await until(async () => (await phone()).length === 0);
+    expect(await onMac(work, 1)).toEqual([]);
+  });
+
+  test("on the phone at once if they left the Mac", async () => {
+    const { work, phone, pushes } = await finished("mac", 90);
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(await phone()).toHaveLength(1);
+    expect(await onMac(work, 90)).toEqual([]);
+  });
+
+  for (const isOn of [true, false])
+    test(`on the Mac once they are back there, ${isOn ? "but not if" : "if"} the phone ${isOn ? "showed" : "never showed"} it`, async () => {
+      const { work, phone, call } = await finished("mac", 90, 60);
+      const current = await phone();
+      expect(current).toHaveLength(1);
+      if (isOn)
+        await call("phone", "/v1/android/devices/self/inbox-notifications/ack", "POST", {
+          keys: current,
+        });
+      if (!isOn) return until(async () => Bun.deepEquals(await onMac(work, 1), current));
+      // The phone had its time by then.
+      await Bun.sleep(100);
+      expect(await onMac(work, 1)).toEqual([]);
+    });
+
+  test("on the phone after a restart, and the Mac keeps what it shows", async () => {
+    const { work, phone, call } = await finished("mac", 1);
+    const current = await onMac(work, 1);
+    const desktop = "?desktop=0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
+    await call(undefined, `/v1/alerts/ack${desktop}`, "POST", { keys: current });
+    await work.restart();
+    expect(await phone()).toEqual(current);
+    expect(await onMac(work, 1)).toEqual(current);
   });
 });
 

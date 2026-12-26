@@ -3,8 +3,8 @@ import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract, OperatorModelSelection } from "@overseer/operator-contract";
 import { parseEventEnvelope, type BtwAskResponse, type EventEnvelope } from "@overseer/protocol";
 import { readCleared } from "./call-limits.ts";
-import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
-import { inSpokenOrder } from "./spoken-order.ts";
+import { isHiddenReply, LATER_WORDS_NOT_SHOWN, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { inSpokenOrder, ownerTurnsBeforeHidden } from "./spoken-order.ts";
 
 export type BtwBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -160,25 +160,33 @@ export function readBtwContextSnapshot(
       yield event;
     }
   };
-  const newestFirst: BtwContextMessage[] = [];
-  let read = 0;
+  const newestFirst: EventEnvelope[] = [];
   for (const parsed of inSpokenOrder(database, sessionId, events())) {
     if (parsed.ingestionPolicy === "exclude" || cleared.hides(parsed)) continue;
-    if (++read > limit) break;
-    if (parsed.type === "UserTurnFinal") {
-      const text = parsed.payload.text.trim();
-      if (text) newestFirst.push({ role: "user", text });
-    } else if (parsed.type === "AssistantTurnFinal") {
-      const text = isHiddenReply(database, sessionId, parsed.eventId, currentCallId)
-        ? REPLY_NOT_SHOWN
-        : parsed.payload.text.trim();
-      if (text) newestFirst.push({ role: "assistant", text });
-    } else if (parsed.type === "TaskAccepted") {
-      const text = parsed.payload.submission?.text.trim();
-      if (text) newestFirst.push({ role: "user", text });
-    }
+    if (newestFirst.push(parsed) >= limit) break;
   }
-  return newestFirst.toReversed();
+  const marked = ownerTurnsBeforeHidden(
+    database,
+    sessionId,
+    newestFirst.flatMap(({ type, eventId }) => (type === "AssistantTurnFinal" ? [] : eventId)),
+    { cleared, withTyped: true },
+  );
+  const textOf = (event: EventEnvelope) => {
+    if (event.type === "AssistantTurnFinal")
+      return isHiddenReply(database, sessionId, event.eventId, currentCallId)
+        ? REPLY_NOT_SHOWN
+        : event.payload.text.trim();
+    const text =
+      event.type === "TaskAccepted"
+        ? event.payload.submission?.text.trim()
+        : event.type === "UserTurnFinal" && event.payload.text.trim();
+    return text && marked.has(event.eventId) ? `${text} ${LATER_WORDS_NOT_SHOWN}` : text;
+  };
+  return newestFirst.toReversed().flatMap((event) => {
+    const text = textOf(event);
+    if (!text) return [];
+    return { role: event.type === "AssistantTurnFinal" ? "assistant" : "user", text };
+  });
 }
 
 type ActiveBtwRequest = {

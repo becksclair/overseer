@@ -16,6 +16,7 @@ export {
   areNamed,
   asCarried,
   ContextSources,
+  fromStored,
   joinSources,
   sourceLabelsSchema,
   sourcesSchema,
@@ -322,7 +323,21 @@ export type OperatorSkillExecutionOverride = Readonly<{
 
 export type VoiceRecall = {
   isCurrent: () => boolean;
-  turns: readonly { pointerId: string; createdAt: string; text: string }[];
+  turns: readonly VoiceQuote[];
+  /** Reads them again, for when they are no longer current. */
+  again: () => Promise<VoiceRecall | undefined>;
+};
+export type VoiceQuote = {
+  /** The call it is from, unless that is the one that asks. */
+  pointerId?: string;
+  /** Said in the call that asks, after everything from the earlier one. */
+  fromThisCall?: true;
+  /** Typed later, in this session or another. */
+  typed?: true;
+  createdAt: string;
+  text: string;
+  /** Something was said after this that is kept out of memory, and it may correct it. */
+  laterWordsNotShown?: true;
 };
 
 export type ProposalRejection =
@@ -468,9 +483,9 @@ export type OperatorDispatchContext = {
   /** Same-task voice binding, only for a steer that misses the running turn. */
   voiceSteerTools?: OperatorToolBinding;
   /**
-   * Trust tier of the calling session (`owner` by default). When set to `external_phone`,
-   * the operator fences remote caller speech with the generation's active nonce and excludes it
-   * from owner memory capture.
+   * Whose words the prompt is, by default whoever the thread was made for. The Brain fences remote
+   * caller speech (`external_phone`) with the generation's active nonce. It fences the `owner`'s
+   * words in no thread, but keeps everything in a caller's thread out of owner memory capture.
    */
   trustTier?: TrustTier;
   /**

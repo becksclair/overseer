@@ -190,7 +190,7 @@ const OWN_BECAME: Partial<typeof BECAME> = {
 };
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-function ownerCardBrief(card: OwnerCard): string {
+export function ownerCardBrief(card: OwnerCard): string {
   const { at, plugin, tool, sendsMessage, to, state } = card;
   const what = sendsMessage
     ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
@@ -469,16 +469,27 @@ export class PluginApprovals {
 
   /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
-   * result, which says with what, unless the work was cut off.
+   * result, which says with what, unless the work was cut off. What became of the cards that the
+   * owner approved for workers of the tasks in `toldOf` is told beside this.
    */
-  news(sessionId: string, threadGeneration: number): OwnerCardNews | undefined {
+  news(
+    sessionId: string,
+    threadGeneration: number,
+    toldOf?: ReadonlySet<string>,
+  ): OwnerCardNews | undefined {
     const cards = this.#checked(sessionId, threadGeneration).filter(
       (card) => (card.state !== "done" || card.cutOff) && card.state !== card.told?.state,
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
     return {
-      text: cards.map(ownerCardBrief).join("\n"),
+      text: cards
+        .filter(
+          ({ state, taskId, isOwnTool }) =>
+            state === "waiting" || isOwnTool || !toldOf?.has(taskId),
+        )
+        .map(ownerCardBrief)
+        .join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {
         const at = Date.now();

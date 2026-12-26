@@ -190,6 +190,33 @@ test.each<[string, () => void]>([
   expect(limited()).toEqual([]);
 });
 
+test("a call that was finished is left alone until it goes on after all", () => {
+  const recap = recapOf(SOURCE);
+  connect("first", "call");
+  told("first", [recap]);
+  calls.briefTried(CALLER, "call");
+  // Another one that was told the same is still up.
+  connect("other", "other-call");
+  told("other", [recap]);
+  reset(ledger, SOURCE);
+  expect(limited()).toEqual(["other"]);
+  tick();
+  connect("second", "call");
+  reset(ledger, SOURCE);
+  expect(limited()).toEqual(["first", "other", "second"]);
+});
+
+test.each([
+  ["records of calls have no briefs to come yet", "ALTER TABLE call_records DROP COLUMN brief_due"],
+  ["call is from before they had", "UPDATE call_records SET brief_due = NULL"],
+])("a Reset reaches a call while the %s", (_when, before) => {
+  connect("first", "call");
+  told("first", [recapOf(SOURCE)]);
+  ledger.database.exec(before);
+  reset(ledger, SOURCE);
+  expect(limited()).toEqual(["first"]);
+});
+
 test("a call and a thread are told apart, whatever their sessions are named", () => {
   for (const sessionId of ["call:study", "subagent:study", "t3_thread:study"]) {
     startSession(ledger, sessionId);

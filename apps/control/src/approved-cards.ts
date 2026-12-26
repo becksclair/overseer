@@ -28,6 +28,21 @@ export function purgeApprovedCards(database: Database, sessionId: string): void 
     database.query("DELETE FROM approved_cards WHERE voice_session_id = ?").run(sessionId);
 }
 
+/** What the owner approved in a task for a tool of Overseer's own, oldest first. */
+export function ownCardsOf(database: Database, sessionId: string, taskId: string): OwnerCard[] {
+  if (!tableExists(database, "approved_cards")) return [];
+  return database
+    .query<CardRow, [string, string]>(`
+      SELECT card.* FROM approved_cards card JOIN operator_thread_bindings b
+        ON b.voice_session_id = card.voice_session_id
+          AND b.thread_generation = card.thread_generation AND b.status = 'active'
+      WHERE card.voice_session_id = ? AND card.task_id = ? AND card.is_own_tool = 1
+      ORDER BY card.approved_at, card.rowid
+    `)
+    .all(sessionId, taskId)
+    .map(toCard);
+}
+
 /**
  * The cards that the owner approved, so that a restart of the daemon does not lose them. Of what was
  * approved it keeps whom a message is for in the clear, and otherwise only fingerprints that
