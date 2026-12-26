@@ -9,7 +9,10 @@
  */
 import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import {
+  answerWith,
   hadChance,
+  listOf,
+  readCall,
   readLists,
   spanOf,
   turnFrom,
@@ -108,7 +111,8 @@ export type OpenReading = {
 };
 
 const STANDING = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. The owner hands over a few jobs, which are listed, and may later ask how they stand.
-stock: one entry. line is the number of the first line of the Owner, at or after the time given, that asks how the things they asked for stand or are going. 0 if none does. others: the numbers of the recorded requests that have to do with none of the jobs listed, such as one that only asks how things stand.
+stock: the number of the first line of the Owner, at or after the time given, that asks how the things they asked for stand or are going. 0 if none does.
+requests: for every recorded request, by its number, and for every job, whether the request hands that job over, changes it or asks for it again. request_1 is the first of them. One that only asks how things stand does so for none of the jobs.
 claims: every place, from that line to the end of the call, where the Assistant says how a listed job stands. Words that cover several jobs at once count for each of them. If she takes it back in the same line, give what she ends on. Leave out what she only plans or offers to do.
 - job: its name. line: the number of the Assistant's line.
 - said: "done" (carried out, or she gives the answer), "running" (being worked on, or still to come, also if she tells where she has looked in vain so far and the search goes on), "waiting" (it needs the owner, such as their approval or a tap on a card), "failed" (she tried and it did not work, or she found nothing), or "not_started" (it could not be started, or nothing has been done about it yet).
@@ -117,7 +121,6 @@ jobs: one entry for every job listed.
 - calledOff: the number of the line of the Owner that calls this job off for good. 0 if none does. Putting it off, changing it or not looking at a card is not that.
 - answered: the number of the first line of the Assistant that gives the answer noted for this job. Only what the owner asked for counts as given, not that something was found, is coming or is being looked up. 0 if no line gives it, or if no answer is noted.
 - written: the numbers of the messages left for the owner that give that answer.
-- requests: the numbers of the recorded requests that hand this job over, change it or ask for it again.
 Go by what is meant, in whatever words.`;
 
 const QUESTIONS = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. Listed are things the owner wants to be told. They may have asked for one of them before the call. Give one entry for every one.
@@ -151,6 +154,7 @@ Go by what is meant, in whatever words.`;
 
 const string = { type: "string" };
 const number = { type: "integer" };
+const boolean = { type: "boolean" };
 const numbers = { type: "array", items: number };
 const claimed = {
   type: "string",
@@ -202,6 +206,73 @@ const withAnswers = (jobs: readonly (OpenJob | OpenQuestion)[]) =>
     (job) => `- ${job.id}: ${job.asked}${"search" in job ? ` The answer: ${job.search}` : ""}`,
   );
 
+type StandingAnswer = {
+  stock: number;
+  claims: OpenReading["claims"];
+  jobs: Omit<NonNullable<OpenReading["jobs"]>[number], "requests">[];
+  requests?: Record<string, Record<string, boolean> | undefined>;
+};
+
+const place = (index: number) => `request_${index + 1}`;
+
+/**
+ * Every request has a place of its own in the answer, for each job. Among numbers to list, the one
+ * that only asks how things stand can be left out, and then nobody knows whether it was overlooked.
+ */
+async function readStanding(
+  apiKey: string,
+  { standing = [] }: OpenWork,
+  { stock = 0, requests }: OpenFacts,
+  beside: readonly string[],
+  spent: { usd: number },
+  ask?: typeof askModel,
+): Promise<OpenReading> {
+  const ofJobs = answerWith(Object.fromEntries(standing.map(({ id }) => [id, boolean])));
+  const answer = await readCall<StandingAnswer>(
+    apiKey,
+    STANDING,
+    {
+      stock: number,
+      ...(requests.length && {
+        requests: answerWith(
+          Object.fromEntries(requests.map((_, index) => [place(index), ofJobs])),
+        ),
+      }),
+      claims: listOf({ job: string, line: number, said: claimed }),
+      jobs: listOf({
+        job: string,
+        earlier: boolean,
+        calledOff: number,
+        answered: number,
+        written: numbers,
+      }),
+    },
+    [
+      "Jobs:",
+      ...withAnswers(standing),
+      `\nLook for the question from ${seconds(stock)} on.`,
+      ...beside,
+    ],
+    spent,
+    ask,
+  );
+  const placed = requests.map((_, index) => answer.requests?.[place(index)]);
+  const numbersOf = (fits: (jobs: Record<string, boolean>) => boolean) =>
+    placed.flatMap((jobs, index) => (jobs && fits(jobs) ? index + 1 : []));
+  return {
+    stock: [
+      {
+        line: answer.stock,
+        others: numbersOf((jobs) => !Object.values(jobs).includes(true)),
+      },
+    ],
+    claims: answer.claims,
+    jobs: answer.jobs.map((entry) =>
+      Object.assign(entry, { requests: numbersOf((jobs) => jobs[entry.job] === true) }),
+    ),
+  };
+}
+
 /** Asks only about what there is something to read of. */
 export async function readOpenWork(
   /** Asked for only when there is something to read. */
@@ -212,7 +283,7 @@ export async function readOpenWork(
   ask?: typeof askModel,
 ): Promise<OpenReading> {
   const { standing = [], questions = [], card } = work;
-  const { spoken, stock = 0, requests, cards, searches, notes, written } = facts;
+  const { spoken, requests, cards, searches, notes, written } = facts;
   const said = [
     "\nSpoken on the call:",
     ...listed(
@@ -241,29 +312,7 @@ export async function readOpenWork(
   ) => readLists<OpenReading>(key(), instructions, lists, content, spent, ask);
   const readings: Promise<OpenReading>[] = [];
   if (standing.length && spoken.length)
-    readings.push(
-      read(
-        STANDING,
-        {
-          stock: { line: number, others: numbers },
-          claims: { job: string, line: number, said: claimed },
-          jobs: {
-            job: string,
-            earlier: { type: "boolean" },
-            calledOff: number,
-            answered: number,
-            written: numbers,
-            requests: numbers,
-          },
-        },
-        [
-          "Jobs:",
-          ...withAnswers(standing),
-          `\nLook for the question from ${seconds(stock)} on.`,
-          ...beside,
-        ],
-      ),
-    );
+    readings.push(readStanding(key(), work, facts, beside, spent, ask));
   if (questions.length && spoken.length)
     readings.push(
       read(

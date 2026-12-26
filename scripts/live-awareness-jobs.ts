@@ -175,6 +175,11 @@ export const answerWith = (properties: Record<string, unknown>) => ({
   additionalProperties: false,
 });
 
+export const listOf = (fields: Record<string, unknown>) => ({
+  type: "array",
+  items: answerWith(fields),
+});
+
 /** What a text model lists about a call: each of `lists`, whose entries have these fields. */
 export function readLists<T>(
   apiKey: string,
@@ -184,10 +189,7 @@ export function readLists<T>(
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<T> {
-  const listed = Object.entries(lists).map(([name, fields]) => [
-    name,
-    { type: "array", items: answerWith(fields) },
-  ]);
+  const listed = Object.entries(lists).map(([name, fields]) => [name, listOf(fields)]);
   return readCall(apiKey, instructions, Object.fromEntries(listed), content, spent, ask);
 }
 

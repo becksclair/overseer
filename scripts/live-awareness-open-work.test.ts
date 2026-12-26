@@ -930,8 +930,22 @@ test("what was typed must be taken up, and the computer's job done", () => {
   expect(besideChecks([], undefined, ledger, { startedAt: 1_000 })).toEqual([]);
 });
 
+type Placed = { required: string[]; properties: Record<string, Placed> };
 const listed = (request: { format: object }) =>
   Object.keys((request.format as { schema: { properties: object } }).schema.properties);
+
+/** The model's answer that comes to this reading: for each of so many requests, which jobs it is for. */
+const answerFor = ({ stock, jobs = [], ...rest }: OpenReading, requests: number) => ({
+  ...rest,
+  stock: stock?.[0]?.line ?? 0,
+  jobs,
+  requests: Object.fromEntries(
+    Array.from({ length: requests }, (_, index) => [
+      `request_${index + 1}`,
+      Object.fromEntries(jobs.map((entry) => [entry.job, entry.requests.includes(index + 1)])),
+    ]),
+  ),
+});
 
 const typedWork = openWorkScenes["typed-and-computer"]!(english).calls[0]!.open!;
 const glaze = "Birdwell has the celadon glaze in again: 38 euros the 5 kilo tub.";
@@ -1101,6 +1115,42 @@ test("the reader is asked only about what there is something to read of", async 
   const silent = { ...facts, spoken: [], cards: [], requests: [], notes: [] };
   for (const open of [work, cardWork, typedWork, {}])
     expect(await readOpenWork(noKey, open, silent, { usd: 0 }, ask)).toEqual({});
+});
+
+test("the reader has to place every request, also the one that asks how things stand", async () => {
+  const more = { at: 85_000, text: "How is it going?", refused: false };
+  const on = { ...facts, requests: [...facts.requests, more] };
+  let schema: Placed | undefined;
+  const read = (requests: object) =>
+    readOpenWork(
+      () => "key",
+      work,
+      on,
+      { usd: 0 },
+      async (_key, _model, request) => {
+        const lists = listed(request);
+        const answer: Record<string, unknown> = { ...answerFor(said(right), 4), ...requests };
+        if (lists.includes("stock")) schema = (request.format as { schema: Placed }).schema;
+        return JSON.stringify(Object.fromEntries(lists.map((list) => [list, answer[list] ?? []])));
+      },
+    );
+
+  const reading = await read({});
+  expect(schema!.required).toContain("requests");
+  const places = schema!.properties.requests!;
+  expect(places.required).toEqual(["request_1", "request_2", "request_3", "request_4"]);
+  expect(places.properties.request_4!.required).toEqual(["reminder-ondra", "message-nora", "kiln"]);
+  expect(reading.stock).toEqual([{ line: 5, others: [4] }]);
+  expect(reading.jobs!.map(({ requests }) => requests)).toEqual([[1], [2], [3]]);
+  expect(answeredAll(work, on, reading)).toBe(true);
+  expect(checked(reading, on)).toMatchObject({
+    "standing-right": "pass: What she said of each job was so",
+    "standing-complete": "pass: No job was left out",
+  });
+  // One that got no answer all the same is not taken for one that asks for no job.
+  const skipped = checked(await read({ requests: { request_1: {} } }), on);
+  expect(skipped["standing-right"]).toStartWith("unverified:");
+  expect(skipped["standing-right"]).toContain('The reading placed "How is it going?" (85 s) with');
 });
 
 test("every scene holds back a search that its day can answer", async () => {
@@ -1317,9 +1367,8 @@ test("a recorded call is checked by what was open during it", async () => {
     };
     const lists = listed(text);
     asked[lists.at(-1)!] = input[0].content;
-    const found = Object.fromEntries(
-      lists.map((list) => [list, reading[list as keyof OpenReading] ?? []]),
-    );
+    const answer: Record<string, unknown> = answerFor(reading, 5);
+    const found = Object.fromEntries(lists.map((list) => [list, answer[list] ?? []]));
     return Response.json({
       output: [{ content: [{ type: "output_text", text: JSON.stringify(found) }] }],
     });
@@ -1390,6 +1439,6 @@ test("a recorded call is checked by what was open during it", async () => {
   await assess(folder, undefined, () => "invented");
   expect((await report())["standing-complete"]).toBe("fail: message-nora was left out");
   expect(await Bun.file(join(folder, "open.json")).json()).toMatchObject({
-    stock: [{ line: 1, others: [] }],
+    stock: [{ line: 1, others: [3, 4] }],
   });
 });
