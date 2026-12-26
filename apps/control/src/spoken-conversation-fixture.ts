@@ -29,6 +29,7 @@ export async function conversation({
   isCoding = false,
   liveContext,
   t3Inspector,
+  answer,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -49,6 +50,8 @@ export async function conversation({
   liveContext?: LiveContextFixture;
   /** What T3 Code shows of the threads that `watch` names. */
   t3Inspector?: T3ReadOnlyInspector;
+  /** Until then the provider does not answer a new call. */
+  answer?: () => Promise<void> | undefined;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -75,6 +78,7 @@ export async function conversation({
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     fetch: async (_url, init) => {
       created.push(String(init?.body));
+      await answer?.();
       return Response.json({
         session: { id: `live-${created.length}` },
         transport: { sdp: "v=0\r\nanswer" },

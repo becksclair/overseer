@@ -26,7 +26,7 @@ type T3WatchNewsOptions = {
   rules: Pick<WatchRulesBroker, "unheardOfThreads" | "acknowledgeUnread">;
   /** The events that told of the requests that are still open in T3. */
   openRequests: () => string[];
-  /** Whether the owner is on a call, or will be back on it in a moment. */
+  /** Whether the owner is on a call that is told of news. */
   isOwnerOnCall: () => boolean;
   /** Decides which devices a saved update alerts. */
   onSaved: (sessionId: string, dedupeKey: string) => void;

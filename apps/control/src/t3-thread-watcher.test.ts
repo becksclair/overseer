@@ -1234,6 +1234,15 @@ describe("a watch that the owner asks for", () => {
       ]);
   });
 
+  test("ends with the run whose end they were just told, also if the next starts at once", async () => {
+    using database = watchDatabase();
+    const { ask, see, watcher } = watchThread(database, { once: true });
+    await see({});
+    expect(await ask({ status: "completed" })).toMatchObject({ isWatched: false });
+    expect(watcher.listWatches()).toEqual([]);
+    expect(await see({ run: "next" }, { run: "next", status: "completed" })).toEqual([[], []]);
+  });
+
   test("still tells an end if the request that saw it was cancelled", async () => {
     using database = watchDatabase();
     const { ask, see } = watchThread(database, { once: true });

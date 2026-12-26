@@ -7205,7 +7205,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     isOwnerOnCall: () =>
       callSessions().some(
         (id) =>
-          isCallUp(id) &&
+          // One that is still coming up, or coming back, was not told and will not be.
+          openAiConnections.get(id)?.state === "ready" &&
           mayHearOfWatches(id) &&
           // She says nothing of it then, and that can take hours.
           !(

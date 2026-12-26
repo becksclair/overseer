@@ -30,10 +30,12 @@ type Conversation = Awaited<ReturnType<typeof conversation>>;
 async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, shown: Look = {}) {
   const timers = stoppedClock();
   let look = shown;
+  let answer: Promise<void> | undefined;
   const talk = await timers.through(
     conversation({
       judgeScreen: async () => "ordinary",
       isBriefed: false,
+      answer: () => answer,
       ...(before && { goesOn: before }),
       t3Inspector: {
         listThreads: async () => ({ threads: [] }),
@@ -103,6 +105,16 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
     async hangUp() {
       expect((await timers.through(talk.call("DELETE"))).ok).toBe(true);
       await timers.pass(LOOK_MS);
+    },
+    /** The owner calls, and the provider answers only once this is called. */
+    dial() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      answer = promise;
+      const response = talk.call("POST");
+      return async () => {
+        resolve();
+        expect((await timers.through(response)).ok).toBe(true);
+      };
     },
     /** What the inbox has of the thread, oldest first. */
     inbox: () =>
@@ -234,6 +246,16 @@ test.each([
   await call.shows({ status: "completed" });
   expect(call.inbox()).toEqual([FINISHED]);
   call.setStandby(false);
+  expect(await call.heard()).toEqual([]);
+});
+
+test("news that comes while a call is still coming up is in the inbox at once", async () => {
+  await using call = await watchedCall();
+  await call.hangUp();
+  const answered = call.dial();
+  await call.shows({ status: "completed" });
+  expect(call.inbox()).toEqual([FINISHED]);
+  await answered();
   expect(await call.heard()).toEqual([]);
 });
 

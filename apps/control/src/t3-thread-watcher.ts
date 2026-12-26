@@ -218,7 +218,14 @@ export class T3ThreadWatcher {
       return { ...(existing && { watch: { ...existing } }), requests };
     const seen = { ...entry };
     entry.once = once ?? existing?.once ?? true;
-    if (entry.once && !entry.lastBusy) return { seen, requests };
+    if (entry.once && !entry.lastBusy) {
+      // One that is there has just told its end. The next run can start before it would look again.
+      if (existing) {
+        this.over.add(existing);
+        this.settle(existing);
+      }
+      return { seen, requests };
+    }
 
     if (existing) return { watch: this.watch(id, undefined, entry), seen, requests };
     const pending = probe.pending.get(entry);
