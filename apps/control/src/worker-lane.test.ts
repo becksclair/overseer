@@ -31,6 +31,7 @@ import {
   startSession,
 } from "./main-conversation-fixture.ts";
 import { everyCommit, resetBoundSession, startBoundSession } from "./test-support.ts";
+import { codingThreadOf } from "./worker-jobs.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 
@@ -1918,6 +1919,9 @@ const savedEnds = ({ phoneErrands }: Ledger) => phoneErrands.listInboxItems({ ki
 const waitingEnds = ({ database }: Ledger) =>
   database.query<{ task_id: string }, []>("SELECT task_id FROM job_alerts").all();
 
+/** T3 Code names a run by its thread, which a delegated one has a long name for. */
+const RUN = `run:thread:delegated-task:${"x".repeat(230)}:ordinal:1`;
+
 describe("the end of a job is saved once for the owner", () => {
   test.each([
     { status: "completed", as: "finished" },
@@ -1928,14 +1932,15 @@ describe("the end of a job is saved once for the owner", () => {
     let state: CodingWorkerState = { status: "running", running: true, latest: "On it" };
     const { lane, tools, jobId, ended } = await startedJob(local, () => state);
     expect([savedEnds(local.ledger), ended]).toEqual([[], []]);
+    const ending = new RegExp(`^coding:${jobId}:\\w+$`, "u");
 
-    state = { status, running: false, latest: "The bug was in the parser.", runId: "run-1" };
+    state = { status, running: false, latest: "The bug was in the parser.", runId: RUN };
     await lane.start();
     await lane.start();
     expect(ended).toEqual(["voice-1"]);
     expect(savedEnds(local.ledger)).toMatchObject([
       {
-        dedupeKey: "coding:worker-thread:run-1",
+        dedupeKey: expect.stringMatching(ending),
         // Nothing alerts them before she could write to them.
         priority: "normal",
         state: "unread",
@@ -1943,7 +1948,9 @@ describe("the end of a job is saved once for the owner", () => {
         job: { status: as },
       },
     ]);
-    expect(waitingEnds(local.ledger)).toEqual([{ task_id: "item:coding:worker-thread:run-1" }]);
+    const first = savedEnds(local.ledger)[0]!.dedupeKey;
+    expect(waitingEnds(local.ledger)).toEqual([{ task_id: `item:${first}` }]);
+    expect(codingThreadOf(local.ledger.database, first)).toBe("worker-thread");
 
     // A follow-up has an end of its own.
     state = { status: "running", running: true };
@@ -1951,11 +1958,9 @@ describe("the end of a job is saved once for the owner", () => {
     await lane.start();
     state = { status: "completed", running: false, runId: "run-2" };
     await lane.start();
-    expect(
-      savedEnds(local.ledger)
-        .map(({ dedupeKey }) => dedupeKey)
-        .toSorted(),
-    ).toEqual(["coding:worker-thread:run-1", "coding:worker-thread:run-2"]);
+    const keys = savedEnds(local.ledger).map(({ dedupeKey }) => dedupeKey);
+    expect(keys).toEqual([expect.stringMatching(ending), expect.stringMatching(ending)]);
+    expect(new Set(keys).size).toBe(2);
   });
 
   test("unless they stop it or clear the conversation", async () => {

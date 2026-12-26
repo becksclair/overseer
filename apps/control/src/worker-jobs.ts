@@ -4,6 +4,7 @@ import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Ledger } from "./ledger.ts";
 import { settleDelivery, tableExists } from "./main-conversation.ts";
+import type { WatchEventRecord } from "./watch-rules.ts";
 
 /**
  * A job stays with the session generation and the T3 worker binding that started it. `launching`
@@ -88,13 +89,24 @@ export const sessionsWithCodingJobs = (database: Database): string[] =>
 
 type StartedJob = { job_id: string; session_id: string; thread_id: string };
 
-/**
- * The end of the job's work, by the ID of its T3 thread and run. The owner has to hear of it once,
- * so a row of `job_alerts` waits for it from when the worker has its instruction.
- */
+/** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
 const awaited = (jobId: string) => `coding:${jobId}`;
-const endedKey = (threadId: string, runId: string) => `coding:${threadId}:${runId}`;
-export const codingThreadOf = (dedupeKey: string) => /^coding:(.+):[^:]*$/su.exec(dedupeKey)?.[1];
+/** The ID of a run holds that of its thread, which can be longer than a key may be. */
+const endedKey = (jobId: string, runId: string) =>
+  `${awaited(jobId)}:${new Bun.CryptoHasher("sha256").update(runId).digest("hex")}`;
+
+/** The thread of the job whose end an inbox item is about. */
+export function codingThreadOf(database: Database, dedupeKey: string): string | undefined {
+  const [kind, jobId, run] = dedupeKey.split(":");
+  if (kind !== "coding" || !jobId || !run) return;
+  return (
+    database
+      .query<{ thread_id: string | null }, [string]>(
+        "SELECT thread_id FROM coding_worker_jobs WHERE job_id = ?",
+      )
+      .get(jobId)?.thread_id ?? undefined
+  );
+}
 
 export function awaitCodingEnd(database: Database, job: StartedJob): void {
   database.run(
@@ -105,6 +117,51 @@ export function awaitCodingEnd(database: Database, job: StartedJob): void {
 
 export const awaitsCodingEnd = (database: Database, jobId: string): boolean =>
   database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(awaited(jobId)) !== null;
+
+/** What a watch tells of a run that is over. */
+const RUN_ENDS = ["completed", "failed", "stopped"];
+
+/**
+ * Whether what a watch saw is the end of a job of the owner's, which they hear of with what came of
+ * it. "told": they have, or it is in their inbox.
+ */
+export function codingEnd(
+  database: Database,
+  { kind, thread }: Pick<WatchEventRecord, "kind" | "thread">,
+): "awaited" | "told" | undefined {
+  if (!thread || !RUN_ENDS.includes(kind)) return;
+  const job = database
+    .query<{ id: string }, [string]>(
+      "SELECT job_id AS id FROM coding_worker_jobs WHERE thread_id = ?",
+    )
+    .get(thread.threadId);
+  if (!job) return;
+  const key = endedKey(job.id, thread.runId);
+  if (
+    database
+      .query("SELECT 1 FROM job_alerts WHERE task_id IN (?, ?)")
+      .get(awaited(job.id), itemAlert(key))
+  )
+    return "awaited";
+  const saved = database.query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?").get(key);
+  return saved ? "told" : undefined;
+}
+
+/** Whether a watch of its thread has told the owner of the end that this item is about. */
+export function isEndToldByWatch(database: Database, dedupeKey: string): boolean {
+  const threadId = codingThreadOf(database, dedupeKey);
+  if (!threadId) return false;
+  const [, jobId] = dedupeKey.split(":");
+  return database
+    .query<{ runId: string }, [string, string]>(
+      `SELECT event_json ->> '$.thread.runId' AS runId FROM watch_events
+       WHERE source = 't3' AND unread = 0
+         AND event_json ->> '$.kind' IN (SELECT value FROM json_each(?))
+         AND event_json ->> '$.thread.threadId' = ?`,
+    )
+    .all(JSON.stringify(RUN_ENDS), threadId)
+    .some(({ runId }) => endedKey(jobId!, runId) === dedupeKey);
+}
 
 /** They stopped it themselves, or it started nothing. */
 export function forgetCodingEnd(database: Database, jobId: string): void {
@@ -127,7 +184,7 @@ export function saveCodingEnd(
        ORDER BY task.created_at DESC LIMIT 1`,
     )
     .get(sessionId, threadId);
-  const dedupeKey = endedKey(threadId, runId ?? status);
+  const dedupeKey = endedKey(job.job_id, runId ?? status);
   inOneTransaction(database, () => {
     forgetCodingEnd(database, job.job_id);
     saveJobItem(ledger.phoneErrands, {

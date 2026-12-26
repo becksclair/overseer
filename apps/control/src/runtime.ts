@@ -375,7 +375,7 @@ import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
 import { type MayWrite, OwnPosts } from "./own-posts.ts";
-import { codingThreadOf } from "./worker-jobs.ts";
+import { codingEnd, codingThreadOf, isEndToldByWatch } from "./worker-jobs.ts";
 import {
   type ResultItem,
   answerId,
@@ -5764,11 +5764,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ownerOnCall: isOwnerOnCall,
     itemSources: ({ errandId, dedupeKey, sessionId }) => {
       if (errandId) return from("phone");
-      const threadId = codingThreadOf(dedupeKey);
+      const threadId = codingThreadOf(ledger.database, dedupeKey);
       return threadId && sessionId
         ? codingWorkSources(ledger.database, sessionId, threadId)
         : undefined;
     },
+    isToldByWatch: (dedupeKey) => isEndToldByWatch(ledger.database, dedupeKey),
     given: (sessionId, ...job) => {
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
       if (generation) options.brainSubagents?.jobGiven(sessionId, generation, ...job);
@@ -7897,7 +7898,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const isNews = () =>
           event.source !== "t3" ||
           (watchRules.isUnread(event.eventId) &&
-            (!isRequest || t3Watcher?.isOpen(event.eventId) === true));
+            (!isRequest || t3Watcher?.isOpen(event.eventId) === true) &&
+            // The end of the owner's own job is told with what came of it.
+            !codingEnd(ledger.database, event));
         const onSent = () => void succeeds(heard);
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || !mayHearOfWatches(voiceSessionId)) continue;

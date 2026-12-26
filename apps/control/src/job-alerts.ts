@@ -107,6 +107,8 @@ type JobAlertsOptions = {
   ownerOnCall?: () => boolean;
   /** Where an inbox item has its outcome from. Left out if no model may read it. */
   itemSources?: (item: PhoneInboxItem) => Sources | undefined;
+  /** Whether a watch has told the owner that the work of an inbox item ended. */
+  isToldByWatch?: (dedupeKey: string) => boolean;
   /** The thread of the job has what its workers found now. */
   given?: (sessionId: string, taskId: string, agentId?: string) => void;
   /** Decides which devices the saved outcome alerts, before any of them is woken. */
@@ -424,6 +426,9 @@ export class JobAlerts {
     const item = store.unreadInboxItem(dedupeKey);
     // They have read it there, or it expired.
     if (!item) return settle("inbox");
+    const isTold = () => this.options.isToldByWatch?.(dedupeKey) === true;
+    // That told them only how it ended, so what came of it stays for them to read.
+    if (isTold()) return settle("inbox");
     if (!tell || this.#isCleared(row) || this.options.ownerOnCall?.()) return settle("alert");
 
     const { summary, title, openItems = [] } = item;
@@ -442,7 +447,8 @@ export class JobAlerts {
         .filter(Boolean)
         .join("\n"),
       ...(sources && sources !== "kept-out" && { sources }),
-      isUntold: () => this.#isOpen(row) && store.unreadInboxItem(dedupeKey)?.summary === summary,
+      isUntold: () =>
+        this.#isOpen(row) && store.unreadInboxItem(dedupeKey)?.summary === summary && !isTold(),
       settle,
     });
   }

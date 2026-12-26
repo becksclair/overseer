@@ -614,11 +614,12 @@ describe("an errand that ends while the owner is away", () => {
   });
 });
 
-test("a coding job that ends is told by her, once", async () => {
+/** The owner had a parser fixed by a coding job, and has left before that ends. */
+async function codingJob() {
   let state: CodingWorkerState = { status: "running", running: true };
   let lane: ReturnType<typeof codingLane> | undefined;
   let runtime: { codingJobEnded(sessionId: string): void } | undefined;
-  const { work, desk, leaves, posts, items, open, turns } = await asked(
+  const all = await asked(
     (ledger) => ({
       codingWorkers: (lane = codingLane(
         ledger,
@@ -629,6 +630,7 @@ test("a coding job that ends is told by her, once", async () => {
     }),
     [],
   );
+  const { work, desk, leaves, open } = all;
   runtime = work.runtime;
   work.follow([["delegate_coding", { task: "Fix the parser" }]]);
   desk.socket.send(task("mac", desk.socket.epoch, "code", "Have the parser fixed"));
@@ -636,17 +638,44 @@ test("a coding job that ends is told by her, once", async () => {
   await leaves();
   // The answer to the request itself, which nobody saw.
   await until(() => open().length === 1);
+  return {
+    ...all,
+    item: () => all.items().find(({ dedupeKey }) => dedupeKey.startsWith("coding:")),
+    async ends() {
+      state = {
+        status: "completed",
+        running: false,
+        latest: "Two tests were wrong.",
+        runId: "run:thread:ordinal:1",
+      };
+      await lane!.start();
+    },
+    /** A watch of that thread saw a run end, and the owner knows it unless it is unread. */
+    watchSaw: (runId = "run:thread:ordinal:1", kind = "completed", unread = 0) =>
+      work.ledger.database.run(
+        `INSERT INTO watch_events (event_id, source, received_at, alert, coalesced, unread, event_json)
+         VALUES (?, 't3', 0, 1, 0, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          unread,
+          JSON.stringify({ kind, thread: { threadId: "thread", runId } }),
+        ],
+      ),
+  };
+}
 
-  state = { status: "completed", running: false, latest: "Two tests were wrong.", runId: "run-1" };
+test("a coding job that ends is told by her, once", async () => {
+  const { work, posts, open, turns, item, ends, watchSaw } = await codingJob();
+  // None of these tells the owner of this end.
+  watchSaw("run:thread:ordinal:0");
+  watchSaw("run:thread:ordinal:1", "waiting_question");
+  watchSaw("run:thread:ordinal:1", "completed", 1);
   work.follow([writes("The parser is fixed.")]);
-  await lane!.start();
+  await ends();
   await until(() => posts().length === 1 && open().length === 0);
   expect(posts()).toEqual(["The parser is fixed."]);
   expect(lastBlock(turns()[0]!.text)).toContain("Two tests were wrong.");
-  expect(items().find(({ dedupeKey }) => dedupeKey.startsWith("coding:"))).toMatchObject({
-    title: "Have the parser fixed",
-    state: "read",
-  });
+  expect(item()).toMatchObject({ title: "Have the parser fixed", state: "read" });
   const post = work.ledger
     .replay("mac", 0)
     .events.find(({ eventId }) => eventId.startsWith("own-post:"))!;
@@ -654,6 +683,30 @@ test("a coding job that ends is told by her, once", async () => {
     expect.objectContaining({ kind: "coding" }),
   );
 });
+
+test.each(["before", "while she writes"])(
+  "a coding job is not posted if a watch told its end %s",
+  async (when) => {
+    const { work, posts, open, turns, item, ends, watchSaw } = await codingJob();
+    if (when === "before") watchSaw();
+    const goOn = work.keepBusy();
+    work.follow([writes("The parser is fixed.")]);
+    await ends();
+    if (when !== "before") {
+      await until(() => turns().length === 1);
+      watchSaw();
+    }
+    goOn();
+    await until(() => open().length === 0);
+    expect(posts()).toEqual([]);
+    // The watch told them only that it ended, so the rest is theirs to read.
+    expect(item()).toMatchObject({
+      state: "unread",
+      priority: "normal",
+      summary: expect.stringContaining("Two tests were wrong."),
+    });
+  },
+);
 
 /** She has begun and the model has not answered yet. */
 async function writing(options: Partial<OperatorRuntimeOptions> = {}) {
