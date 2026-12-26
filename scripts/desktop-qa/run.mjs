@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { proveCamera } from "./camera.mjs";
 import { proveCarryOn } from "./carry-on.mjs";
 import { proveAnalysisMode } from "./analysis.mjs";
+import { proveLock } from "./lock.mjs";
 import { openConversation, otherComputer, proveConversation } from "./conversation.mjs";
 import { proveWaylandBubble } from "./wayland-bubble.mjs";
 
@@ -32,6 +33,7 @@ const analysis = process.argv.includes("--analysis");
 const workers = process.argv.includes("--workers");
 const waylandBubble = process.argv.includes("--wayland-bubble");
 const carryOn = process.argv.includes("--carry-on");
+const lock = process.argv.includes("--lock");
 const conversation = ![
   shell,
   workers,
@@ -47,6 +49,7 @@ const conversation = ![
   analysis,
   waylandBubble,
   carryOn,
+  lock,
 ].some(Boolean);
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
@@ -66,7 +69,8 @@ async function startDaemon() {
     [
       join(home, "sessions.sqlite"),
       marker,
-      ...(conversation || carryOn ? ["--conversation"] : []),
+      ...(conversation || carryOn || lock ? ["--conversation"] : []),
+      ...(lock ? ["--results"] : []),
       // This card holds the fixture's only place for work until it is answered.
       ...(conversation ? ["--phone-card"] : []),
       ...(apparition ? ["--apparition"] : []),
@@ -97,14 +101,18 @@ async function startDaemon() {
   ]);
   ({ port } = JSON.parse(line));
   assert(Number.isInteger(port) && port > 0);
-  lines.on("line", (entry) => {
-    const { seen, booked } = JSON.parse(entry);
+  lines.on("line", (text) => {
+    const entry = JSON.parse(text);
+    const { seen, booked, at } = entry;
+    if (at) noted.push(entry);
     if (seen) seenLegs.add(seen);
     if (booked !== undefined) bookings.push(booked);
   });
 }
 /** The legs that the daemon knows the owner has read in the app. */
 const seenLegs = new Set();
+/** What the daemon was asked and sent out while it had results to bring to the owner. */
+const noted = [];
 /** What came of the car that the phone asked for. */
 const bookings = [];
 async function stopDaemon() {
@@ -195,6 +203,7 @@ async function openApp() {
     phoneInbox ||
     whatsapp ||
     camera ||
+    lock ||
     (simulate && !process.argv.includes("--sim-video"))
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
@@ -232,6 +241,8 @@ async function openApp() {
           }
         : {}),
       PATH: "/usr/bin:/bin",
+      // Another run would ask for permission to post notifications.
+      ...(lock && { OVERSEER_DESKTOP_ALERTS: "1" }),
       OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
       OVERSEER_CONTROL_TOKEN: token,
     },
@@ -1424,6 +1435,18 @@ try {
       daemon: { page: readConversation, start: startDaemon, stop: stopDaemon, changeVoice },
       useTheme,
       pick,
+    });
+    await closeApp();
+  } else if (lock) {
+    await mkdir("test-results", { recursive: true });
+    await proveLock({
+      page,
+      noted,
+      reopen: async () => {
+        await closeApp();
+        return openApp();
+      },
+      finishTyped: () => fixture.kill("SIGUSR2"),
     });
     await closeApp();
   } else if (look) {

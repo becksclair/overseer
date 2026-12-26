@@ -565,7 +565,7 @@ function isUntrustedToolResult(value: unknown): boolean {
   );
 }
 
-function isDeniedToolResult(value: unknown): boolean {
+export function isDeniedToolResult(value: unknown): boolean {
   return (
     value !== null && typeof value === "object" && (value as { kind?: unknown }).kind === "denied"
   );
@@ -4294,6 +4294,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("invalid_request", "Invalid handoff token");
           if (!handoffs.register(deviceId, token, walkingDirections))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
+          cardAlerts.phonesChanged();
           inboxDelivery.wake();
           return new Response(null, { status: 204 });
         }
@@ -4346,6 +4347,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           cardAlerts.asked(recipientId, {
             showsCards: url.searchParams.get("cards") === "1",
             idleMs: idle.data && idle.data * 1_000,
+            isLocked: url.searchParams.get("locked") === "1",
           });
           return json({
             ...inboxDelivery.fetch(recipientId),
@@ -4906,8 +4908,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               }
             }
-            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId)
+            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId) {
+              cardAlerts.phonesChanged();
               inboxDelivery.wake();
+            }
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,

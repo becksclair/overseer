@@ -322,12 +322,7 @@ interface Window {
       set(input: { mode: "local" | "remote"; url?: string; token?: string }): Promise<Availability>;
     };
     screen: {
-      /**
-       * For how long the computer had no input, in any app, and whether its screen is locked. An app
-       * learns of a lock only while it runs, so one that has run for `uptimeSeconds` does not know of
-       * a lock before that.
-       */
-      presence(): Promise<{ idleSeconds: number; isLocked: boolean; uptimeSeconds: number }>;
+      presence(): Promise<import("./desktop-alerts.ts").ComputerPresence>;
       /** The owner locked the computer or it went to sleep, or it was unlocked. */
       onLockChange(listener: (isLocked: boolean) => void): () => void;
     };

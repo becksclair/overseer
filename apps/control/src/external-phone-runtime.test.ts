@@ -672,14 +672,24 @@ describe("external phone runtime integration", () => {
             }),
           ).toBe(false);
 
-          const commandId = `active-${state}`;
-          session.socket.send(
-            taskCommand(sessionId, session.connectionEpoch, commandId, "Active task"),
+          // A locked line takes no request, so there the work is from before it was locked.
+          fixture.runtime.registerPhoneTrustGate(
+            sessionId,
+            await publicGate(verifier, `asking-${state}`),
           );
-          await until(
-            () => fixture.ledger.taskDispatchForCommand(commandId)?.state === "active",
-            `active task ${commandId}`,
-          );
+          await fixture.runtime.handleOpenAiFunctionCall({
+            voiceSessionId: sessionId,
+            providerSessionId: session.providerSessionId,
+            providerCallId: `active-${state}`,
+            name: "delegate_to_operator",
+            instruction: "Active task",
+          });
+          fixture.runtime.registerPhoneTrustGate(sessionId, gate);
+          const { commandId } = fixture.ledger
+            .replay(sessionId, 0)
+            .events.find(({ type }) => type === "TaskAccepted")!;
+          if (!commandId) throw new Error("The request has no command ID");
+          expect(fixture.ledger.taskDispatchForCommand(commandId)?.state).toBe("active");
           const daemon = fixture.runtime.bindDaemonTools(sessionId, commandId, "user");
           expect(daemon.tools).toEqual([]);
           expect(daemon.invoke("list_watch_rules", {})).toMatchObject({
