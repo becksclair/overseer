@@ -81,7 +81,7 @@ export type WorkerCard = {
   tool: string;
   sendsMessage: boolean;
   to?: string;
-  /** No card was shown, because the owner had asked for exactly this message. */
+  /** No card was shown, because the owner had asked for exactly this. */
   isAsked?: true;
   /** When the owner answered, or when it was clear that they would not. */
   at: string;
