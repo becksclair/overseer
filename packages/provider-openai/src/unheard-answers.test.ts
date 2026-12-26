@@ -2,7 +2,7 @@
  * An answer she was given stays with her until the owner has heard it. A judge reads the
  * conversation for that, and here its verdicts are given. Whether she then says it is hers.
  */
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot } from "@overseer/protocol";
@@ -1318,6 +1318,19 @@ test.each([
   expect(blocks()[1]).not.toContain(card);
 });
 
+test("the log keeps the time of a judgement and says what prompted it", async () => {
+  const noted: Record<string, unknown>[] = [];
+  const c = await call(() => "awaited", { onDiagnostic: (event) => void noted.push(event) });
+  await c.result(TULIPS, 1_000);
+  c.owner(30_000, 31_000, "Hello?");
+  await longSilence();
+  const judged = noted.filter(({ type }) => type === "unheard");
+  expect(judged.map(({ moment }) => moment)).toEqual(["turn", "silence"]);
+  // The log gives each event these itself, and a field of the same name would replace them.
+  for (const own of ["at", "t", "run", "seq", "v"])
+    expect(noted.filter((event) => own in event)).toEqual([]);
+});
+
 test("a call that ended with one open says nothing more", async () => {
   const c = await call(() => "awaited");
   await c.result(TULIPS, 1_000);
@@ -1466,4 +1479,58 @@ test("a silence is not broken when the judge left out whether they are free", as
 test("a judge that cannot be reached knows nothing of any result, and lets no silence be broken", async () => {
   const judged = await judge(() => new Response("", { status: 500 }))(asked(TULIPS));
   expect(judged).toEqual({ verdicts: [], mayBegin: false });
+});
+
+/** What she was last given to say reaches her, and they go on about something else. */
+const passedOver = async (c: Awaited<ReturnType<typeof call>>) => {
+  c.push("session.commentary.appended", {
+    client_event_id: c.ids("commentary").at(-1),
+    start_ms: 5_000,
+  });
+  c.owner(6_000, 7_000, "Nora wrote about lunch.");
+  await turnEnds();
+};
+
+describe("that a request came to nothing is open until they have heard it", () => {
+  test.each([
+    ["an addition did not get through", { status: "steer_refused" }, "did not reach"],
+    ["nobody knows whether one did", { status: "steer_unconfirmed" }, "could not confirm"],
+    ["the operator is away", { status: "unavailable" }, "could not be started"],
+    ["their answer did not get through", { status: "answer_refused" }, "did not get through"],
+  ])("when %s", async (_what, output, words) => {
+    let verdictNow: HeardVerdict = "awaited";
+    const c = await call(() => verdictNow);
+    await c.result("", undefined, { output });
+    await passedOver(c);
+    expect(c.notes()).toEqual([expect.stringContaining(words)]);
+    verdictNow = "told";
+    c.owner(10_000, 11_000, "Oh, I see.");
+    await turnEnds();
+    c.owner(14_000, 15_000, "And now?");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+  });
+
+  test("when it could not be started", async () => {
+    const c = await call(() => "awaited", {
+      classify: async ({ dialogue }) =>
+        dialogue.at(-1)!.text.startsWith("What") ? "delegate" : "none",
+      onFunctionCall: () => Promise.reject(new Error("offline")),
+    });
+    c.owner(0, 900, "What do the tulips cost?");
+    await longSilence();
+    expect(c.contents("commentary")).toEqual([expect.stringContaining("could not be started")]);
+    await passedOver(c);
+    expect(c.notes()).toEqual([expect.stringContaining("could not be started")]);
+  });
+
+  test("but not a question that they have answered on a card since", async () => {
+    const c = await call(() => "awaited");
+    let isPending = true;
+    const output = { status: "answer_refused" };
+    await c.result("", undefined, { output, isPending: () => isPending });
+    isPending = false;
+    await passedOver(c);
+    expect(c.notes()).toEqual([]);
+  });
 });

@@ -1,0 +1,152 @@
+/**
+ * When she is given what became of a card they approved. In a brisk call the next one speaks before
+ * the last turn counts as over, so there may be no moment in which nobody does.
+ */
+import { afterEach, expect, test } from "bun:test";
+import type { Sources } from "@overseer/protocol";
+import { ownClock } from "@overseer/test-support/clock";
+import { FakeSocket } from "./gateway-fixture.ts";
+import { OpenAiLiveGateway } from "./index.ts";
+
+ownClock();
+
+const open: OpenAiLiveGateway[] = [];
+afterEach(() => {
+  for (const gateway of open.splice(0)) gateway.closeAll();
+});
+
+const FAILED = "The message did not go out.";
+const TELL = `${FAILED} Tell them.`;
+
+async function call(sources: Sources = []) {
+  const socket = new FakeSocket();
+  const judged: unknown[] = [];
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    classify: async () => "none",
+    judgeHeard: async (input) => {
+      judged.push(input);
+      return { verdicts: input.results.map(() => "awaited" as const), mayBegin: true };
+    },
+    onFunctionCall: async () => {},
+    fetch: async () => Response.json({ session: { id: "live_1" }, transport: { sdp: "v=0\r\n" } }),
+    socketFactory: async () => (setTimeout(() => socket.onopen?.(), 0), socket),
+  });
+  open.push(gateway);
+  await gateway.createCall({
+    voiceSessionId: "session",
+    sdp: "v=0\r\n",
+    callDevice: { kind: "desktop" },
+    persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+  });
+  await Bun.sleep(10);
+  let isOutdated = false;
+  const startedAt = Date.now();
+  const now = () => Date.now() - startedAt;
+  return {
+    judged,
+    handsOff: () =>
+      socket.emit({
+        type: "session.delegation.created",
+        event_id: "handoff",
+        delegation: { id: "handoff" },
+      }),
+    /** Somebody talks for this long. Live sends the words as they are said. */
+    async talks(side: "input" | "output", ms: number) {
+      for (let said = 0; said < ms; said += 200) {
+        const startMs = now();
+        await Bun.sleep(200);
+        socket.emit({
+          type: `session.${side}_transcript.delta`,
+          event_id: crypto.randomUUID(),
+          delta: "la ",
+          start_ms: startMs,
+          end_ms: now(),
+        });
+      }
+    },
+    fails: () =>
+      gateway.noteWatch({
+        voiceSessionId: "session",
+        providerSessionId: "live_1",
+        key: "approval-card:1",
+        brief: FAILED,
+        sources,
+        bare: true,
+        toSay: () => (isOutdated ? undefined : TELL),
+      }),
+    outdate: (value: boolean) => void (isOutdated = value),
+    given: (kind: string) =>
+      socket.sent.flatMap(({ type, content }) =>
+        type === `session.${kind}.append` ? [String(content)] : [],
+      ),
+    /** Live puts what it was sent at `atMs` of the call. */
+    place(atMs: number) {
+      for (const { type, event_id } of socket.sent)
+        if (/commentary/u.test(String(type)))
+          socket.emit({ type: `${type}ed`, client_event_id: event_id, start_ms: atMs });
+    },
+  };
+}
+
+test("she is given it at once while she speaks, and they need no pause for it", async () => {
+  const c = await call();
+  setTimeout(c.fails, 3_000);
+  await c.talks("output", 4_000);
+  expect(c.given("commentary")).toEqual([TELL]);
+  for (let turn = 0; turn < 4; turn++) {
+    await Bun.sleep(1_000);
+    await c.talks(turn % 2 ? "output" : "input", 4_000);
+  }
+  expect(c.given("commentary")).toEqual([TELL]);
+});
+
+test("she is given it as soon as they have spoken, also if she has begun to answer", async () => {
+  const c = await call();
+  setTimeout(c.fails, 3_000);
+  await c.talks("input", 6_000);
+  expect(c.given("thinking")).toEqual([FAILED]);
+  expect(c.given("commentary")).toEqual([]);
+  // A turn counts as over some time after its last word, and by then she may be speaking.
+  await Bun.sleep(1_000);
+  await c.talks("output", 2_000);
+  expect(c.given("commentary")).toEqual([TELL]);
+});
+
+test("it is followed until they have heard it, unless a later card tells of it", async () => {
+  for (const isOutdated of [false, true]) {
+    const c = await call();
+    c.fails();
+    await Bun.sleep(100);
+    c.place(1_000);
+    await c.talks("output", 2_000);
+    c.outdate(isOutdated);
+    await Bun.sleep(1_000);
+    await c.talks("input", 2_000);
+    const reminded = c.given("thinking").filter((text) => text.includes("not heard this"));
+    expect(reminded).toEqual(isOutdated ? [] : [expect.stringContaining(FAILED)]);
+  }
+});
+
+test("it lets her take up what they asked for first", async () => {
+  const c = await call();
+  setTimeout(c.fails, 1_000);
+  await c.talks("input", 3_000);
+  c.handsOff();
+  await Bun.sleep(1_500);
+  expect(c.given("commentary")).not.toContain(TELL);
+  await c.talks("output", 1_000);
+  expect(c.given("commentary")).toContain(TELL);
+});
+
+test("no judge reads one that names what is kept out", async () => {
+  const c = await call("kept-out");
+  c.fails();
+  await Bun.sleep(100);
+  c.place(1_000);
+  await c.talks("output", 2_000);
+  await Bun.sleep(2_000);
+  await c.talks("input", 2_000);
+  await Bun.sleep(20_000);
+  expect(JSON.stringify(c.judged)).not.toContain(FAILED);
+});

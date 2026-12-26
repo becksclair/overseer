@@ -237,6 +237,41 @@ describe("what the operator leaves for the voice", () => {
     }
   });
 
+  test("reaches her once if the failed attempt had told it and the retry fails too", async () => {
+    const run = await task({ partialReplyDelayMs: 0 });
+    try {
+      operatorReply(run.operator, "first", mixed);
+      await until(() => run.given().includes(note));
+      operatorFail(run.operator, "run-1:failed");
+      await until(() => run.operator.actions.length === 2);
+      operatorReply(run.operator, "second", marked(note));
+      operatorFail(run.operator, "run-2:failed");
+      await until(() => run.given().includes('"status":"failed"'));
+      expect(run.given().split(note)).toHaveLength(2);
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her with a reply that is still being judged when the work fails for good", async () => {
+    const verdict = Promise.withResolvers<boolean>();
+    const run = await task({ judgeNarration: () => verdict.promise });
+    try {
+      operatorFail(run.operator, "run-1:failed");
+      await until(() => run.operator.actions.length === 2);
+      operatorReply(run.operator, "second", mixed);
+      operatorFail(run.operator, "run-2:failed");
+      await until(() => run.types().includes("AssistantTurnFinal"));
+      await Bun.sleep(0);
+      verdict.resolve(false);
+      await until(() => run.given().includes('"status":"failed"'));
+      expect(run.given().split("Nora wrote about lunch.")).toHaveLength(2);
+      expect(run.given().split(note)).toHaveLength(2);
+    } finally {
+      await run.close();
+    }
+  });
+
   test("reaches her when the work stops by itself", async () => {
     const run = await task();
     try {

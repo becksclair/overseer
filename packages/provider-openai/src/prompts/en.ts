@@ -147,6 +147,12 @@ export type OpenAiLivePrompts = {
   readonly visualAlreadyAnswered: string;
   /** `asked` is what the caller said that led to the look. */
   readonly lookFailed: (asked: string, reason: string) => string;
+  /** Comes with the answer to a look. */
+  readonly spokenSinceAsked: string;
+  /** She was given the answer to a look, and the owner may not have heard it. */
+  readonly lookMissed: (question: string) => string;
+  /** The same for one that an earlier connection left open. */
+  readonly lookLeft: (isMac: boolean) => string;
   readonly desktopRetired: string;
   readonly desktopExpired: string;
   readonly desktopPending: string;
@@ -331,6 +337,12 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   visualFailedNote: "Visual inspection failed and is no longer active.",
   visualAlreadyAnswered:
     "That visual question was already handled by the screen inspection lane. Do not repeat it.",
+  spokenSinceAsked:
+    "You have spoken since they asked this. Give them the answer, unless you have already told them what this shows.",
+  lookMissed: (question) =>
+    `Something came back from the camera, the screen or the Mac on “${question}”. Going by the times alone, they may not have heard it from you. It can be looked at again.`,
+  lookLeft: (isMac) =>
+    `On the connection before this one, something they had asked about ${isMac ? "the Mac" : "the camera or the screen"} was still open. They may not have heard what came of it, and that is not known here.${isMac ? " Some of it may already be done." : ""} It can be looked at again.`,
   lookFailed: (asked, reason) =>
     `You tried to look at her screen when she said ${quoted(asked, 300)}, and saw nothing. The reason: ${quoted(reason, 300)} Tell her in your own words that you couldn't see it, so that she knows which request you mean.`,
   // Releasing a native delegation requires audible commentary. Never give Live a

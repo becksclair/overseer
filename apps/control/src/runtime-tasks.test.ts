@@ -79,6 +79,7 @@ import {
   openAiCall,
 } from "./runtime-fixture.ts";
 import { voiceNoteTag } from "./voice-note.ts";
+import { VoiceScenes } from "./voice-scenes.ts";
 
 cleanUpRuntimeDatabases();
 
@@ -132,12 +133,13 @@ const isReply = (type: string) => type === "AssistantTurnFinal";
 const stopBeforeAddition = async (
   options: Parameters<typeof voiceTask>[1] = {},
   act?: (voice: Awaited<ReturnType<typeof voiceTask>>, operator: FakeOperator) => Promise<unknown>,
+  clientId?: string,
 ) => {
   const operator = new FakeOperator();
   operator.target.projectId = BRAIN_PROJECT_ID;
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
-  const voice = await voiceTask(operator, { ledger, ...options });
+  const voice = await voiceTask(operator, { ledger, ...options }, undefined, {}, clientId);
   const { runtime, voiceCall, types } = voice;
   await runtime.handleOpenAiFunctionCall({
     ...voiceCall,
@@ -2290,6 +2292,98 @@ describe("sending work back to the operator", () => {
         }
       },
     );
+
+    test("tells the voice nothing of a second part that is stopped as well", async () => {
+      const verdict = Promise.withResolvers<boolean>();
+      const tests = "Forty tests";
+      const { operator, tasks, types, last, runtime, voiceCall, openAiRealtime, close } =
+        await stopBeforeAddition({
+          judgeNarration: (text) => (text === tests ? verdict.promise : Promise.resolve(false)),
+          partialReplyDelayMs: 0,
+        });
+      try {
+        const stops = () => tasks().filter((type) => type === "TaskProgress").length;
+        await until(() => stops() === 1);
+        const second = operator.actions.at(-1)!.commandId;
+        operatorReply(operator, "tests", tests);
+        await until(() => types().includes("AssistantTurnFinal"));
+        await runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "add-again",
+          name: "steer_operator",
+          instruction: "Also name the oldest one",
+        });
+        operator.emit({
+          kind: "cancelled",
+          eventId: "run-2:cancelled",
+          threadId: operator.target.threadId,
+          reason: "source-withdrawn",
+          lastPromptId: second,
+        });
+        await until(() => stops() === 2);
+        verdict.resolve(false);
+        await Bun.sleep(0);
+        operatorReply(operator, "oldest", "It is from May");
+        operator.emit({
+          kind: "completed",
+          eventId: "run-3:completed",
+          threadId: operator.target.threadId,
+          lastPromptId: operator.actions.at(-1)!.commandId,
+        });
+        const told = () => JSON.stringify(openAiRealtime.outputs);
+        await until(() => told().includes('"status":"completed"'));
+        expect(told()).toContain("It is from May");
+        expect(told()).not.toContain(tests);
+        // The owner can still read it.
+        expect(JSON.stringify(last())).toContain(tests);
+      } finally {
+        await close();
+      }
+    });
+
+    test("tells the voice the answer also if the first part had named a scene on a screen", async () => {
+      // Nothing on this phone confirms the scene, which replaces the whole text that names it.
+      using spoken = spyOn(VoiceScenes.prototype, "forSpeech").mockImplementation((text) =>
+        text.includes("[[apparition:") ? "Not confirmed." : text,
+      );
+      const { ends, operator, openAiRealtime, close } = await stopBeforeAddition(
+        { apparition: {} as never, partialReplyDelayMs: 600_000 },
+        async ({ runtime, session, types }, replying) => {
+          const layout = await fetch(
+            `http://127.0.0.1:${runtime.port}/v1/plugins/apparition/scene`,
+            {
+              method: "POST",
+              headers: {
+                "x-session-id": "voice-1",
+                "x-client-id": "desk",
+                "x-connection-epoch": String(session.connectionEpoch),
+              },
+              body: JSON.stringify({
+                type: "layout",
+                id: crypto.randomUUID(),
+                revision: 1,
+                items: [],
+              }),
+            },
+          );
+          expect(await layout.json()).toEqual({ ok: true });
+          operatorReply(replying, "files", `[[apparition:${crypto.randomUUID()}]] Here they are.`);
+          await until(() => types().includes("AssistantTurnFinal"));
+        },
+        "desk",
+      );
+      try {
+        operatorReply(operator, "answer", "Forty tests");
+        ends("completed");
+        const told = () => JSON.stringify(openAiRealtime.outputs);
+        await until(() => told().includes('"status":"completed"'));
+        expect(told()).toContain("Forty tests");
+        expect(told()).not.toContain("Not confirmed");
+        expect(spoken).toHaveBeenCalled();
+      } finally {
+        await close();
+      }
+    });
 
     test("ends with it if the owner cancels", async () => {
       const { tasks, last, close } = await stopBeforeAddition(

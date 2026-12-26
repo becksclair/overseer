@@ -534,6 +534,8 @@ type ActiveTask = TaskDispatch & {
   narration?: string[];
   /** What the owner is told of a part that stopped, while an addition to it went on. */
   stoppedPart?: string;
+  /** How many parts have stopped, so that a reply judged late can be told to be from one of them. */
+  stops?: number;
   /** The operator has replied since then, which is an answer to the addition. */
   hasAnswered?: boolean;
   /** Counts the attempts, so a reply judged late can be told apart from the next attempt's. */
@@ -590,11 +592,9 @@ export function isQuietNothingRelevant(line: string): boolean {
 function keepAddition(task: ActiveTask, notice: string) {
   task.replyText = task.replyText ? `${task.replyText}\n\n${notice}` : notice;
   task.stoppedPart = notice;
-  // Neither the words nor the notes of the stopped part are told any more.
-  for (const reply of task.replies ?? []) withdrawnReplies.add(reply);
+  task.stops = (task.stops ?? 0) + 1;
+  withdrawReplies(task);
   task.replies = [...(task.replies ?? []), { text: notice }];
-  task.failedReplies = undefined;
-  task.voiceNotes = undefined;
   task.hasAnswered = false;
   task.narration = undefined;
   Object.assign(task, { retried: true, askedForRest: true, accumulate: true });
@@ -618,6 +618,13 @@ const notesIn = (replies: readonly Reply[] = []) =>
 
 /** Those of work that lost what it rested on. The owner can read them, and no call is told them. */
 const withdrawnReplies = new WeakSet<Reply>();
+/** Neither the words nor the notes that have come in are told any more, also if they are on the way. */
+function withdrawReplies(task: ActiveTask) {
+  for (const reply of [...(task.failedReplies ?? []), ...(task.replies ?? [])])
+    withdrawnReplies.add(reply);
+  task.failedReplies = undefined;
+  task.voiceNotes = undefined;
+}
 const isUntold = (reply: Reply) => !isSpoken(reply) && !withdrawnReplies.has(reply);
 
 /**
@@ -637,7 +644,8 @@ function unspoken({ failedReplies = [], replies = [] }: ActiveTask) {
 }
 
 /** The notes that replies already told to the call carried. */
-const notesTold = (task: ActiveTask) => notesIn(task.replies?.filter(isSpoken));
+const notesTold = ({ failedReplies = [], replies = [] }: ActiveTask) =>
+  notesIn([...failedReplies, ...replies].filter(isSpoken));
 
 /**
  * The notes that nobody has been given: no reply already told to the call carried them, and the
@@ -1038,8 +1046,8 @@ export type OperatorRuntimeOptions = Omit<
     }): boolean;
     /**
      * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
-     * rule Overseer enforces, not outside data. `toSay` is asked for at the next
-     * pause, for her to say.
+     * rule Overseer enforces, not outside data. `toSay` is asked for once they
+     * are not speaking, for her to say.
      */
     noteWatch?(input: {
       voiceSessionId: string;
@@ -6608,6 +6616,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(clearOpts?.minClientGeneration !== undefined
         ? { minClientGeneration: clearOpts.minClientGeneration }
         : {}),
+      ...(clearOpts?.isReplaced && { isReplaced: true }),
     });
   };
   type SpokenDesktop = {
@@ -10068,7 +10077,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (all.endsWith(task.replyText ?? "")) task.replyText = all;
       // Later replies add to these rather than replacing them.
       task.accumulate = true;
-      void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((outcome) => {
+      void tellVoice(
+        task,
+        { status: "partial", summary: forSpeaking(fresh) },
+        () => !fresh.some((reply) => withdrawnReplies.has(reply)),
+      ).then((outcome) => {
         const isRefused = outcome === "held_back" || outcome === "failed";
         if (!isRefused) return;
         // Not spoken after all, so the end still has to carry them, also if it came meanwhile.
@@ -10164,8 +10177,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : { text: withoutVoiceTags(reply, task.sessionId) };
 
   /**
-   * Tell the voice model about work that is still running. Best effort. With `isPending` it is a
-   * question, which is held back while she may not speak of it and can wait for a later connection.
+   * Tell the voice model about work that is still running. Best effort. A question is held back while
+   * she may not speak of it and can wait for a later connection. `isPending` says whether it, or a
+   * part, is still to be told once nothing holds it back.
    */
   async function tellVoice(
     task: ActiveTask,
@@ -10173,7 +10187,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     isPending?: () => boolean,
   ): Promise<"told" | "held_back" | "dropped" | "failed"> {
     if (!options.openAiRealtime) return "failed";
-    const listening = listeningCall(task, isPending !== undefined);
+    const isQuestion = output.status === "question";
+    const listening = listeningCall(task, isQuestion);
     if (!listening || (output.status === "partial" && listening.connection.standby))
       return "failed";
     const { delegation, connection } = listening;
@@ -10185,11 +10200,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { summary } = output;
     const hasWords = summary !== undefined || output.prompt !== undefined;
     try {
-      if (isPending) {
+      if (isQuestion) {
         if (!mayAsk()) return "held_back";
         // One that has just taken over may still be connecting.
         await options.openAiRealtime.waitUntilConnected(recipient);
-        if (!isPending()) return "dropped";
+        if (isPending?.() === false) return "dropped";
         if (!mayAsk()) return "held_back";
       }
       const kept = await options.openAiRealtime.sendFunctionOutput({
@@ -10492,14 +10507,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const judge = options.judgeNarration;
     // A reply from an attempt that failed meanwhile is not part of the retry's result. One
     // from a part that stopped still is, but it does not answer the addition.
-    const { attempt, stoppedPart } = task;
+    const { attempt, stops } = task;
     task.pendingReplyChecks = (task.pendingReplyChecks ?? 0) + 1;
     task.replyChecks = (task.replyChecks ?? Promise.resolve())
       // Nothing the owner would read is nothing to judge.
       .then(() => Boolean(text) && judge(text, taskUsageCall(task)).catch(() => false))
       .then((narration) => {
         if (task.attempt !== attempt) return;
-        const isCurrent = task.stoppedPart === stoppedPart;
+        const isCurrent = task.stops === stops;
         if (!narration) {
           if (isActive(task)) acceptReply(task, reply, true, isCurrent);
           return;
@@ -10741,8 +10756,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return;
         }
         const reason = spokenFailureReason(event.message, sessionLocale(task.sessionId));
+        const isFinal = task.retried || !canPromptAgain(task);
+        // What had come in by then is told with it, once every reply has been judged.
+        if (isFinal && task.pendingReplyChecks) {
+          task.finishing = true;
+          task
+            .replyChecks!.then(() => {
+              if (isActive(task)) handleOperatorEvent(event, operatorSessionId);
+            })
+            .catch((error) => options.onError?.(error));
+          return;
+        }
         // One quiet second attempt; a second failure is final.
-        if (task.retried || !canPromptAgain(task)) failTask(task, base, reason);
+        if (isFinal) failTask(task, base, reason);
         else {
           task.retried = true;
           if (!task.askedForRest) task.attempt = (task.attempt ?? 0) + 1;
@@ -10764,7 +10790,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           workOnRecord(ledger.database, task.sessionId, task.taskId).hasCards;
         noteCutOff(task, 0, undefined, isToldWithRequest);
         // What came in can rest on a source that was taken back.
-        if (event.reason === "source-withdrawn") task.voiceNotes = undefined;
+        if (event.reason === "source-withdrawn") withdrawReplies(task);
         else if (listeningCall(task)) endedTasks.set(task.taskId, task);
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(
@@ -13160,6 +13186,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               providerCallId: call.providerCallId,
               output: { status },
               restsOn: NOTHING,
+              isPending: isOpen,
             });
           await (status === "answer_refused" ? tell() : delivered(status, tell));
           return;
@@ -13386,6 +13413,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       startMs: number;
       visual?: boolean;
       analysis?: boolean;
+      /** She said something here that stays with the call. */
+      isNotShown?: boolean;
       sources?: Sources;
     },
     optionsOverride?: {
@@ -13400,10 +13429,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
     const phoneEntry =
       optionsOverride?.capturedEntry ?? phoneTrustSessions.get(turn.voiceSessionId);
+    const words = turn.isNotShown ? REPLY_NOT_SHOWN : turn.text;
     const text =
       !preSanitized && phoneEntry
-        ? redactLockedPhoneTranscriptSync(turn.text, phoneEntry.gate.authState)
-        : turn.text;
+        ? redactLockedPhoneTranscriptSync(words, phoneEntry.gate.authState)
+        : words;
     const mustExclude =
       Boolean(turn.visual || optionsOverride?.forceExclude) ||
       sessionTrustTier(turn.voiceSessionId) !== "owner" ||
@@ -14170,6 +14200,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       startMs: number;
       visual?: boolean;
       analysis?: boolean;
+      isNotShown?: boolean;
       sources?: Sources;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);

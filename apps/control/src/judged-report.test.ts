@@ -419,6 +419,23 @@ test("what rests on something that was taken back is not told when the work stop
   expect(c.spoken()[0]).not.toContain(RESULT);
 });
 
+test("nor is a part of it that waited in the call for a judgement", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "reply", RESULT);
+  await c.isJudged();
+  c.operator.emit({
+    kind: "cancelled",
+    eventId: "cancelled",
+    threadId: c.operator.target.threadId,
+    reason: "source-withdrawn",
+  });
+  await Bun.sleep(0);
+  c.decide();
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(1);
+  expect(c.spoken()[0]).not.toContain(RESULT);
+});
+
 test("a question that standby kept back is asked once it is over", async () => {
   await using c = await call();
   operatorReply(c.operator, "reply", RESULT);

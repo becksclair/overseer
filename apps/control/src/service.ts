@@ -901,7 +901,12 @@ export type ControlServiceOptions = {
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
   onSnapshotCleared?: (
     sessionId: string,
-    options?: { preserveArm?: boolean; minClientGeneration?: number },
+    options?: {
+      preserveArm?: boolean;
+      minClientGeneration?: number;
+      /** A newer capture was uploaded, and nobody cleared anything. */
+      isReplaced?: boolean;
+    },
   ) => void;
   t3Watcher?: T3ThreadWatcher;
   watchRules?: WatchRulesBroker;
@@ -3608,6 +3613,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 options.onSnapshotCleared?.(sessionId, {
                   preserveArm: true,
                   minClientGeneration: clientGen,
+                  isReplaced: true,
                 });
               }
             },
