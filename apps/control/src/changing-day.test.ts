@@ -90,6 +90,8 @@ async function startDay(
       { title: "Lunch with Nora", start: at("14:00"), endExclusive: at("15:00") },
       { title: "Budget review", start: at("16:00"), endExclusive: at("17:00") },
     ],
+    /** The titles that Google has marked as free. The phone does not say so. */
+    free: [] as string[],
     /** Google has more events than it gave. */
     hasMore: false,
     chats: [] as Chat[],
@@ -218,7 +220,7 @@ async function startDay(
               truncated: false,
               events: events.map(({ title, start, endExclusive }) => ({
                 status: "confirmed" as const,
-                availability: "busy" as const,
+                availability: world.free.includes(title) ? ("free" as const) : ("busy" as const),
                 responseStatus: null,
                 allDay: false,
                 title,
@@ -497,6 +499,20 @@ const fact = (text: string) => ({ authority: "source_reported" as const, text })
 
 describe.each(["sky", "marta"] as const)("a day that changes during a call with %s", (persona) => {
   const es = persona === "marta";
+
+  test("an event marked as free is told once, though the phone shares it without that", async () => {
+    const day = await startDay({ persona });
+    day.world.free = ["Lunch with Nora"];
+    await day.call();
+    await day.settled();
+    await day.speak();
+    // The phone's calendar can only come after this.
+    await day.message("m1", "See you there");
+    await day.told("See you there");
+    const mark = es ? "(marcado como libre)" : "(marked as free)";
+    const told = day.given().replaceAll("\\n", "\n");
+    expect(told.match(/Lunch with Nora.*/gu)).toEqual([`Lunch with Nora ${mark}`]);
+  });
 
   test("lunch moves, the milk is bought and a meeting is cancelled, all in silence", async () => {
     const day = await startDay({

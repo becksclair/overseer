@@ -25,6 +25,7 @@ import {
 import {
   AmbientSlots,
   calendarOutdatesCalls,
+  statedBy,
   type AmbientItem,
   type AmbientOutcome,
   type AmbientSource,
@@ -1060,6 +1061,7 @@ function calendarItems(
       key,
       text: `${when}: ${clean(event.title, 100)}${marked}`,
       version: eventVersion(event) + marked,
+      ...(marked && { fact: eventVersion(event) }),
       order: event.start,
       ...(Number.isFinite(effectiveEnd) && {
         sinceMs: startMs - CALENDAR_RANGE_MS,
@@ -1475,8 +1477,8 @@ export class LiveContextBriefingBuilder {
     const group = (title: string, body: readonly BriefingLine[]) =>
       body.length ? [{ text: title }, ...body] : [];
     // Her devices mostly show the same events as her main calendar.
-    const events = new Set(of("calendar").map(({ version }) => version));
-    const isShared = ({ version }: AmbientItem) => events.has(version);
+    const events = statedBy(of("calendar"));
+    const isShared = ({ version, text }: AmbientItem) => events.has(version ?? text);
 
     const sections = [
       section(
