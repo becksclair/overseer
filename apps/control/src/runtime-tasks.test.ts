@@ -924,7 +924,7 @@ describe("sending work back to the operator", () => {
             openAiRealtime.watched.filter((note) => note.key.startsWith("approval-card:"));
           await until(() => cards().length === 4);
           // What the new one says is given to her only if nothing keeps it out.
-          const isUnseen = openAiRealtime.watched.some((note) =>
+          const isUnseen = openAiRealtime.backgrounds.some((note) =>
             note.brief.startsWith("You have not seen what the message"),
           );
           expect(isUnseen).toBe(isKeptOut);

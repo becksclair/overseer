@@ -2,10 +2,10 @@ import { APPEND_TOKENS } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
+import type { CardPart, MessageOnCard } from "../message-on-card.ts";
 import type {
   ApprovedSender,
   MessageApprovalScreen,
-  MessageOnCard,
   PluginApprovalChange,
 } from "../plugin-approvals.ts";
 
@@ -64,8 +64,8 @@ export interface ControlPrompts {
   ) => string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
   readonly approvalCardText: (change: PluginApprovalChange, message: MessageOnCard) => string;
-  /** That she may not be told what it says. */
-  readonly approvalCardUnseen: (change: PluginApprovalChange) => string;
+  /** That she may not be told what it says, or with `isBegun` no more of it. */
+  readonly approvalCardUnseen: (change: PluginApprovalChange, isBegun?: boolean) => string;
   /** Goes ahead of a result whose author did not know yet what came of a card. */
   readonly olderThanCardBrief: string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
@@ -157,6 +157,30 @@ export function withQuotedNames(
   const cutMain = cutName(main, Math.min(mainRoom, room - labelBytes(CUT)));
   const cutLesser = cutName(lesser, room - labelBytes(cutMain));
   return write(quotedLabel(cutLesser), quotedLabel(cutMain));
+}
+
+const messageLine = (label: string, said: string) => `- (${label}) ${JSON.stringify(said)}`;
+
+/** One line for each part of a message, as "- (its text) ". A label has no parentheses in it. */
+export function messageLines(
+  { parts }: MessageOnCard,
+  words: {
+    labels: Record<CardPart["what"], string>;
+    start: string;
+    end: string;
+    /** Between the two. */
+    leftOut: (count: number) => string;
+  },
+): string[] {
+  return parts.flatMap(({ what, count, text, cut }) => {
+    const label = words.labels[what] + (count === undefined ? "" : `, ${count}`);
+    if (!cut) return messageLine(label, text);
+    return [
+      messageLine(`${label}: ${words.start}`, text),
+      words.leftOut(cut.leftOut),
+      messageLine(`${label}: ${words.end}`, cut.end),
+    ];
+  });
 }
 
 const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
@@ -326,20 +350,32 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}.${before}`;
       }
     }),
-  approvalCardText: ({ plugin, to }, { subject, text, plainText }) =>
+  approvalCardText: ({ plugin, to }, message) =>
     [
       `The message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)} on the approval card, as the owner sees it there. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
-      ...(subject === undefined ? [] : [`- (its subject) ${JSON.stringify(subject)}`]),
-      `- (its text) ${JSON.stringify(text)}`,
-      ...(plainText === undefined
-        ? []
-        : [`- (its plain-text version, which says something else) ${JSON.stringify(plainText)}`]),
+      ...messageLines(message, {
+        labels: {
+          to: "addressed to",
+          cc: "copies to",
+          bcc: "hidden copies to",
+          files: "the attached files, by name only",
+          answers: "the message it answers, after the name of its sender",
+          reactsTo: "the message it reacts to, after the name of its sender",
+          subject: "its subject",
+          text: "its text",
+          plainText: "its plain-text version, which says something else",
+        },
+        start: "the start",
+        end: "the end",
+        leftOut: (count) =>
+          `You have not seen what is between that start and this end, ${count} characters. The card has all of it.`,
+      }),
     ].join("\n"),
-  approvalCardUnseen: (change) =>
+  approvalCardUnseen: (change, isBegun) =>
     withQuotedNames(
       [change.plugin, namedOn(change)],
       (plugin, name) =>
-        `You have not seen what the message ${change.to ? `to ${name} ` : ""}through ${plugin} on the approval card says. It can differ from what you told them.`,
+        `You have not seen ${isBegun ? "all of " : ""}what the message ${change.to ? `to ${name} ` : ""}through ${plugin} on the approval card says. It can differ from what you told them.`,
     ),
   olderThanCardBrief:
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",

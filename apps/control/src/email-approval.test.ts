@@ -717,8 +717,10 @@ test("an approved email that another one replaced meanwhile is reported as not s
   // Only the card that waits is reported with its text.
   const [waiting, ...later] = mail.changes;
   expect(waiting!.message).toMatchObject({
-    subject: "Thursday",
-    text: "Hi Mara,\n\nThursday works.",
+    parts: expect.arrayContaining([
+      { what: "subject", text: "Thursday" },
+      { what: "text", text: "Hi Mara,\n\nThursday works." },
+    ]),
     author: { agentId: "ag_mail" },
   });
   for (const change of later) expect(change).not.toHaveProperty("message");

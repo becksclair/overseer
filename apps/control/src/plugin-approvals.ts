@@ -15,17 +15,16 @@ import { keepsDelivery } from "@overseer/brain-operator";
 import { forCard, HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
-import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
+import { type MessageOnCard, messageOnCard } from "./message-on-card.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import type {
   AllowedCallOutcome,
-  MessageAuthor,
   OwnCallOutcome,
   PhoneActionOpen,
   PortableMcpCallAuthorization,
@@ -86,16 +85,6 @@ export type MessageApprovalScreen = Exclude<PluginApprovalScreen, "busy"> | "lat
 
 /** A plugin that shows the owner each message before it sends one. */
 export type ApprovedSender = { name: string; draftsFreely: boolean };
-
-/** What a message on a card says, scrubbed for a model, and who wrote it. */
-export type MessageOnCard = {
-  subject?: string;
-  text: string;
-  /** Its plain-text version, if that says something else. */
-  plainText?: string;
-  /** Without one, the operator wrote it. */
-  author?: MessageAuthor;
-};
 
 /** A card appearing or going and what the call it allowed came to. */
 export type PluginApprovalChange = {
@@ -313,17 +302,6 @@ function recipients(message: OutgoingMessage): string | undefined {
           ?.map(({ name, email }) => name ?? email);
   return names?.filter(Boolean).join(", ") || undefined;
 }
-
-const forModel = (text: string) => scrubOwnerPointerText(text, { preserveNewlines: true });
-
-const onCard = (message: OutgoingMessage, author?: MessageAuthor): MessageOnCard => ({
-  ...(!("kind" in message) && {
-    subject: forModel(message.subject),
-    ...(message.plainText !== undefined && { plainText: forModel(message.plainText) }),
-  }),
-  text: forModel(message.text),
-  ...(author && { author }),
-});
 
 type Pending = {
   owner: DaemonToolOwner;
@@ -869,7 +847,7 @@ export class PluginApprovals {
         if (this.#shutdown.signal.aborted) return;
         this.onChange?.({
           ...about,
-          ...(state === "waiting" && message && { message: onCard(message, author) }),
+          ...(state === "waiting" && message && { message: messageOnCard(message, author) }),
           state,
           ...earlierOf(shown, this.#before(shown)),
         });
