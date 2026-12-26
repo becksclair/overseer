@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   callEpisodeSummarySchema,
   describeEpisodeCall,
+  endedSentence,
   formatEpisodesForBriefing,
   formatRelativeAge,
   type CallEpisodeSummary,
@@ -15,6 +16,7 @@ import {
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { eventVersion, foldTitle } from "./device-calendar.ts";
+import type { EndedWork } from "./ended-work.ts";
 import {
   ownerCardEntries,
   type OwnerCardEntries,
@@ -424,6 +426,8 @@ export type OwnerBriefingSources = {
     limit?: number;
     sessionId?: string;
   }) => readonly CallEpisodeSummary[];
+  /** What ended of the work of a call after it. Its recap can still call that work open. */
+  endedSince?: (episode: CallEpisodeSummary, locale: VoiceLocale) => readonly EndedWork[];
   /** The pointer of a recap, which says whose words it can hold and what it draws on. */
   recapPointer?: (episode: CallEpisodeSummary) => Origin | undefined;
   /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */
@@ -1603,6 +1607,8 @@ export class LiveContextBriefingBuilder {
     }
     const age = formatRelativeAge(latestEpisode.endedAt, this.#now(), locale);
     const [openLoop] = latestEpisode.openLoops;
+    const endedSince = this.sources.endedSince?.(latestEpisode, locale) ?? [];
+    const ended = endedSentence(endedSince, locale);
     // The greeting is an instruction, so nothing that someone else may have written belongs in it.
     const isOwn = this.#recapPointer(latestEpisode)?.trust === "owner_memory";
     const isBriefed = included.get("episodes")?.some(({ key }) => key === latestEpisode.episodeId);
@@ -1616,8 +1622,10 @@ export class LiveContextBriefingBuilder {
       const loopHint = !openLoop
         ? ""
         : isOwn
-          ? ` Hilo pendiente de entonces: ${clean(openLoop, 90)}.`
-          : ` De entonces queda algo pendiente${isBriefed ? "; está en tu contexto privado" : ""}.`;
+          ? ended
+            ? ` Quedaba pendiente al terminar: ${clean(openLoop, 90)}.${ended}`
+            : ` Hilo pendiente de entonces: ${clean(openLoop, 90)}.`
+          : ` ${ended ? "Al terminar quedaba algo pendiente y desde entonces ha terminado parte de ese trabajo" : "De entonces queda algo pendiente"}${isBriefed ? "; está en tu contexto privado" : ""}.`;
       return `Es ${clock.formatted}. Tu última llamada con Bex fue ${age}.${toneNote}${loopHint} Todavía no ha hablado: no comentes cómo suena su voz ahora mismo; abre breve y cercana dejándole hueco, sin soltar la agenda ni enumerar tareas en el saludo.`;
     }
     const toneNote =
@@ -1629,8 +1637,10 @@ export class LiveContextBriefingBuilder {
     const loopHint = !openLoop
       ? ""
       : isOwn
-        ? ` Unfinished thread from then: ${clean(openLoop, 90)}.`
-        : ` Something from then is still open${isBriefed ? "; it is in your briefing" : ""}.`;
+        ? ended
+          ? ` Open when it ended: ${clean(openLoop, 90)}.${ended}`
+          : ` Unfinished thread from then: ${clean(openLoop, 90)}.`
+        : ` ${ended ? "Something was open when it ended, and some of its work has ended since" : "Something from then is still open"}${isBriefed ? "; it is in your briefing" : ""}.`;
     return `It is ${clock.formatted}. Your last call with Bex was ${age}.${toneNote}${loopHint} She has not spoken yet—do not comment on how she sounds right now; keep your opening brief and warm and leave space for her, without reciting an agenda or listing tasks.`;
   }
 
@@ -1662,7 +1672,8 @@ export class LiveContextBriefingBuilder {
         episodes.flatMap((episode) => {
           const recap = this.#recapPointer(episode);
           const note = recap ? recapNote(recap, locale) : "";
-          return formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
+          const endedSince = () => this.sources.endedSince?.(episode, locale) ?? [];
+          return formatEpisodesForBriefing([episode], nowMs, locale, endedSince).map((line) => ({
             key: episode.episodeId,
             text: line.replace(/^- /u, "") + note,
             label:

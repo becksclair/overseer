@@ -72,6 +72,18 @@ const say = (
   recordSources(ledger.database, sessionId, turnId, sources);
   return turnId;
 };
+/** Words of the owner on a call that no model is shown. */
+const sayHidden = (sessionId: string, leg: string, text: string) => {
+  const turnId = `voice:${leg}:user:${++spoken}`;
+  append(ledger, sessionId, {
+    eventId: turnId,
+    source: "openai",
+    ingestionPolicy: "exclude",
+    type: "UserTurnFinal",
+    payload: { turnId, text },
+  });
+  return turnId;
+};
 const connect = (sessionId: string, leg: string) =>
   ledger.usage.upsertVoiceUsage({
     voiceSessionId: sessionId,
@@ -210,6 +222,89 @@ test("a request without an answer says so, and how it ended follows", () => {
   expect(mac.lines().slice(1)).toEqual(["15:00 You: The map is printed."]);
   expect(mac.ask()?.text ?? "").toBe("");
   expect(mac.ask()).toBeUndefined();
+});
+
+describe("words of the owner that are not shown leave a sign", () => {
+  const SIGN = "(Something was said after this that is not shown here.)";
+
+  test("behind the owner's last words before them, in a request and in what a handle opens", async () => {
+    connect(PHONE, "first");
+    say(PHONE, "first", "user", "The paint is in locker lilac.");
+    say(PHONE, "first", "assistant", "Lilac it is.");
+    sayHidden(PHONE, "first", "No, it is in locker nine.");
+    say(PHONE, "first", "user", "Thank you.");
+    const lines = [
+      `15:00 Owner: The paint is in locker lilac. ${SIGN}`,
+      "15:00 You: Lilac it is.",
+      "15:00 Owner: Thank you.",
+    ];
+
+    const { text } = threadOf(MAC).ask()!;
+    expect(text.split("\n").slice(3, -1)).toEqual(lines);
+    const handle = describeSaid(
+      [{ said: {}, times: { from: new Date().toISOString(), to: new Date().toISOString() } }],
+      "Europe/Madrid",
+    )!.match(/said_\w+/u)![0];
+    expect(JSON.stringify(await pointerTools(ledger, MAC).peek(handle))).toContain(
+      lines[0]!.slice("15:00 ".length),
+    );
+  });
+
+  test("also behind typed words, for a request and for a call that starts", () => {
+    connect(PHONE, "first");
+    exchange(PHONE, "The paint is in locker lilac.", "Lilac, noted.");
+    sayHidden(PHONE, "first", "No, it is in locker nine.");
+
+    expect(threadOf(MAC).lines()).toContain(`15:00 Owner: The paint is in locker lilac. ${SIGN}`);
+    expect(
+      readTypedElsewhere(ledger.database, { sessionId: MAC, allowOutside: true })!.text,
+    ).toContain(`The paint is in locker lilac. ${SIGN}`);
+  });
+
+  test("once, behind words that an earlier request already brought", () => {
+    connect(PHONE, "first");
+    connect(MAC, "own");
+    const mac = threadOf(MAC);
+    say(PHONE, "first", "user", "The paint is in locker lilac.");
+    minutes(1);
+    say(MAC, "own", "user", "The ladder is in the shed.");
+    exchange(MAC, "Thanks", "You are welcome.");
+    expect(mac.lines().join()).not.toContain(SIGN);
+
+    minutes(1);
+    sayHidden(PHONE, "first", "No, it is in locker nine.");
+    sayHidden(MAC, "own", "And the ladder is in the garage.");
+    expect(mac.lines().filter((line) => line.includes("Owner"))).toEqual([
+      `15:00 Owner: The paint is in locker lilac. ${SIGN}`,
+      `15:01 Owner: The ladder is in the shed. ${SIGN}`,
+      // Typed in the thread after that, and also followed by the hidden words.
+      `15:01 Owner: Thanks ${SIGN}`,
+    ]);
+    minutes(1);
+    sayHidden(PHONE, "first", "Locker nine, I said.");
+    expect(mac.ask()).toBeUndefined();
+  });
+
+  test("once, behind what was typed in the thread itself before a call there", () => {
+    connect(MAC, "own");
+    const mac = threadOf(MAC);
+    exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+    sayHidden(MAC, "own", "No, it is in locker nine.");
+    minutes(1);
+    expect(mac.ask()!.text.split("\n").slice(2, -1)).toEqual([
+      "[Typed in this thread, Fri, 20 Nov 2026]",
+      `15:00 Owner: The paint is in locker lilac. ${SIGN}`,
+    ]);
+    expect(mac.ask()).toBeUndefined();
+
+    // A long one is in the thread, so its beginning is enough.
+    exchange(MAC, long("The ladder is in the shed.", 3_000), "Noted.");
+    sayHidden(MAC, "own", "In the garage, I mean.");
+    const [, line] = mac.lines();
+    expect(line).toMatch(/^15:01 Owner: The ladder is in the shed\. .{100,400}…/u);
+    expect(line).toEndWith(SIGN);
+    expect(line!.length).toBeLessThan(600);
+  });
 });
 
 describe("what is not shared is not told", () => {

@@ -25,7 +25,7 @@ export type ReadHindsightCapture = (
 const recallTool = {
   name: "memory_recall",
   description:
-    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something said after it is still to come. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`.",
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something the owner said after one of these results is still to come, which may correct it. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;

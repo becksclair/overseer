@@ -3445,6 +3445,9 @@ class BrainOperator implements OperatorContract {
         (recall.turns.some(({ fromThisCall }) => fromThisCall)
           ? "`fromThisCall` marks what the owner said later, in this call, in the order in which it was said. It can correct an excerpt. Some of it repeats what you already have of this call.\n"
           : "") +
+        (recall.turns.some(({ typed }) => typed)
+          ? "`typed` marks what the owner typed after the first excerpt, here or in another session. It can correct an excerpt. It is no new request: each was taken up where it was made.\n"
+          : "") +
         (recall.turns.some(({ laterWordsNotShown }) => laterWordsNotShown) &&
         !text.includes(LATER_WORDS_NOT_SHOWN)
           ? LATER_WORDS_NOT_SHOWN
@@ -3827,7 +3830,7 @@ type Batch = {
 };
 
 const LATER_WORDS_NOT_SHOWN =
-  "`laterWordsNotShown` marks words after which the owner said something that no tool can show, because it is kept out of memory. It may correct them.\n";
+  "`laterWordsNotShown` marks words after which something was said that no tool can show, because it is kept out of memory. It may correct them.\n";
 
 export const FENCE_NONCE_PATTERN = /^[0-9a-f]{32}$/;
 export const PHONE_CALLER_SOURCE = "phone_caller" as const;

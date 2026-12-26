@@ -1,0 +1,162 @@
+/**
+ * A message that is typed while she is busy waits for its turn, and then stands behind replies that
+ * the owner did not have when they wrote it. On the real daemon runtime with a scripted model.
+ */
+import { expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { OwnerClock } from "./owner-clock.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
+import { startTypedWork } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const HANDSET = "handset";
+const WAITED = "and it waited until now";
+
+async function busy(options: Parameters<typeof startTypedWork>[0] = {}) {
+  const work = await startTypedWork(options);
+  enrollPhone(work.ledger, HANDSET);
+  /** Asks something that she is at work on until the returned function runs. */
+  const start = async (
+    { socket }: Awaited<ReturnType<typeof work.owner>>,
+    session: string,
+    id: string,
+  ) => {
+    const asked = work.requests.length;
+    const finish = work.keepBusy();
+    socket.send({
+      ...task(session, socket.epoch, id, `Request ${id}`),
+      source: session === "phone" ? "android" : "desktop",
+    });
+    await until(() => work.requests.length > asked);
+    return finish;
+  };
+  /** Types a message that has to wait. What happens next has a later time than the message. */
+  const leave = async (from: Awaited<ReturnType<typeof work.owner>>, id: string, words: string) => {
+    await from.leave(id, words, []);
+    const written = Date.parse(work.ledger.taskDispatchForCommand(id)!.createdAt);
+    await until(() => Date.now() > written);
+  };
+  const answered = (session: string, count: number) =>
+    until(() => outcomes(work.ledger, session).length === count);
+  /** What the last message of a request to the model says, which is the owner's with its context. */
+  const newest = (index: number) => {
+    const messages = JSON.parse(work.requests[index]!.text) as { role: string }[];
+    return JSON.stringify(messages.findLast(({ role }) => role === "user"));
+  };
+  return { ...work, work, start, leave, answered, newest };
+}
+
+test("a message that waited says when it was written and which replies came after it", async () => {
+  const ownerClock = new OwnerClock();
+  ownerClock.seenIn("Europe/Madrid");
+  const { owner, start, leave, answered, newest, requests, ledger } = await busy({
+    ownerClock,
+  });
+  const mac = await owner("mac");
+  await mac.say("before", "Which bakeries are there?", [], []);
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "No, the other one");
+  await leave(mac, "third", "And two loaves");
+  finish();
+  await answered("mac", 4);
+  expect(requests).toHaveLength(4);
+
+  expect(newest(1)).not.toContain(WAITED);
+  const written = (id: string) => {
+    const at = new Date(ledger.taskDispatchForCommand(id)!.createdAt);
+    const inMadrid = (options: Intl.DateTimeFormatOptions) =>
+      at.toLocaleString("en-GB", { ...options, timeZone: "Europe/Madrid" });
+    const day = inMadrid({ weekday: "short", day: "numeric", month: "short", year: "numeric" });
+    const time = inMadrid({ hour: "2-digit", minute: "2-digit" });
+    return `The owner wrote this message on ${day} at ${time} (Europe/Madrid)`;
+  };
+  expect(newest(2)).toContain(
+    `${written("second")}, ${WAITED}. When they wrote it, your last reply here was not finished yet.`,
+  );
+  expect(newest(3)).toContain(
+    `${written("third")}, ${WAITED}. When they wrote it, your last 2 replies here were not finished yet.`,
+  );
+
+  // The next one is written with every reply there.
+  await mac.say("later", "Thank you", [], []);
+  expect(newest(4)).not.toContain(WAITED);
+});
+
+test("one that waited for work on another device is told so, whichever device it is", async () => {
+  const { owner, start, leave, answered, newest } = await busy();
+  const [mac, phone] = [await owner("mac"), await owner("phone", HANDSET)];
+  const devices = [
+    { from: mac, session: "mac", to: phone, other: "phone" },
+    { from: phone, session: "phone", to: mac, other: "mac" },
+  ];
+  for (const [index, { from, session, to, other }] of devices.entries()) {
+    const finish = await start(from, session, `job-${session}`);
+    await leave(to, `waits-${other}`, "No, the other one");
+    finish();
+    await answered(other, index + 1);
+    expect(newest(index * 2 + 1)).toContain(
+      "your last reply on a call or another device was not finished yet.",
+    );
+  }
+});
+
+test.each([
+  ["began after it was written", 61_000, true],
+  ["had begun when it was written, and was recorded later", 1_000, false],
+])("a spoken reply on a call counts if it %s", async (_, startMs, counts) => {
+  const { work, owner, start, leave, newest, state } = await busy();
+  const [mac, phone] = [await owner("mac"), await owner("phone", HANDSET)];
+  const finish = await start(mac, "mac", "first");
+  await openCall(work.runtime, "phone", phone.socket.epoch);
+  const say = (role: "user" | "assistant", text: string, at: number) =>
+    work.runtime.recordVoiceTurn({
+      voiceSessionId: "phone",
+      providerSessionId: "rtc_phone",
+      role,
+      text,
+      sources: [],
+      startMs: at,
+    });
+  await say("user", "Which one do you like?", 60_000);
+  await leave(mac, "second", "No, the other one");
+  await say("assistant", "The lighthouse.", startMs);
+  mac.cancel("first");
+  await until(() => state("first") === "cancelled");
+  finish();
+  await until(() => state("second") === "completed");
+  expect(newest(1)).toContain("You: The lighthouse.");
+  const words = "When they wrote it, your last reply on a call or another device was not finished";
+  expect(newest(1).includes(words)).toBe(counts);
+});
+
+test("a restart keeps what is known of a message that waits", async () => {
+  const { work, owner, start, leave, newest, requests, ledger, outages } = await busy();
+  const mac = await owner("mac");
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "No, the other one");
+  outages.add("mac");
+  finish();
+  await until(() => outcomes(ledger, "mac").length === 1);
+  await work.restart();
+  expect(ledger.taskDispatchForCommand("second")?.state).toBe("queued");
+  outages.delete("mac");
+  await owner("mac");
+  await until(() => outcomes(ledger, "mac").length === 2);
+  expect(requests).toHaveLength(2);
+  expect(newest(1)).toContain("your last reply here was not finished yet.");
+});
+
+test("nothing is said of a wait in which no reply came", async () => {
+  const { owner, start, leave, newest, state } = await busy();
+  const mac = await owner("mac");
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "Something else");
+  mac.cancel("first");
+  await until(() => state("first") === "cancelled");
+  finish();
+  await until(() => state("second") === "completed");
+  expect(newest(1)).not.toContain(WAITED);
+});

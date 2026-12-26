@@ -792,7 +792,7 @@ const contextSnapshotBudgetSchema = (limits: { maxItems: number; maxUtf8Bytes: n
 const utf8Length = (value: string) => new TextEncoder().encode(value).byteLength;
 
 /**
- * The owner said something after this that is kept out of memory, and it may correct it. Never
+ * Something was said after this that is kept out of memory, and it may correct it. Never
  * stored, because an older version could not read that.
  */
 const laterWordsNotShown = z.literal(true).optional();
@@ -803,6 +803,8 @@ const dialogueSnapshotItemSchema = z
     role: z.enum(["user", "assistant"]),
     text: z.string(),
     laterWordsNotShown,
+    /** Written in the app. Added when it is read, like the one above. */
+    typed: z.literal(true).optional(),
   })
   .strict();
 

@@ -15,6 +15,7 @@ import type {
   WorkerCard,
 } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
+import { RUNS_NOW } from "./ended-work.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
@@ -568,8 +569,7 @@ export class WorkerResultStore {
     // A result can be filed before the turn that filed it is over.
     return this.#db()
       .query<{ agentId: string; running: number }, [string, number, string]>(
-        `SELECT r.agent_id AS agentId, s.status = 'running' AND MAX(r.seq) =
-           (SELECT MAX(seq) FROM brain_worker_runs WHERE agent_id = r.agent_id) AS running
+        `SELECT r.agent_id AS agentId, MAX(${RUNS_NOW}) AS running
          FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
          WHERE r.voice_session_id = ? AND r.thread_generation = ? AND r.task_id = ?
          GROUP BY r.agent_id`,

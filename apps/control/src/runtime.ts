@@ -26,6 +26,7 @@ import {
 } from "./whatsapp-awareness.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
+import { describeWait } from "./waited-message.ts";
 import { mediaMime } from "./display-assets.ts";
 import {
   notShown,
@@ -129,6 +130,7 @@ import {
   type CallEpisodeTaskInput,
   type CallEpisodeTurnInput,
   type EpisodeRefinerBrain,
+  endedSentence,
 } from "./call-episodes.ts";
 import {
   fastPeekPointers,
@@ -364,6 +366,7 @@ import {
   type OperatorGeneration,
   type TaskDispatch,
   type TaskDispatchState,
+  requestTitle,
 } from "./ledger.ts";
 import {
   createControlService,
@@ -395,6 +398,7 @@ import {
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
+import { endedSince } from "./ended-work.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
@@ -1210,7 +1214,7 @@ function taskAccepted(
     taskId: taskId(command),
     type: "TaskAccepted",
     payload: {
-      title: command.payload.instruction.slice(0, 120),
+      title: requestTitle(command.payload.instruction),
       ...(queued ? { queued: true as const } : {}),
     },
   };
@@ -1579,9 +1583,16 @@ type PendingQuietContext = {
   current: () => boolean;
 };
 type MemoryRequest = { call: FunctionCall; lines: readonly string[]; current: () => boolean };
+/** So that she can tell what is still the case from news, and need not say it twice. */
+const FOUND_AGAIN: Record<VoiceLocale, string> = {
+  en: "(You were told this before. It came up again just now.)",
+  "es-ES": "(Ya te lo habían dicho. Ha vuelto a salir ahora mismo.)",
+};
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
   briefs: LabelledText[];
+  /** The latest of the briefs in which each line was found, whether it was told again there or not. */
+  foundIn: Map<string, number>;
   /** Collective recall briefs already injected (kept out of untrusted Brain `backgroundFor`). */
   memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
   /** Normalized conversation fingerprints already completed on this call. */
@@ -1598,6 +1609,7 @@ type QuietTalk = {
 };
 const newTalk = (): QuietTalk => ({
   briefs: [],
+  foundIn: new Map(),
   memoryBriefs: [],
   completedContextKeys: new Set(),
   completedCallIds: new Set(),
@@ -2209,6 +2221,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
     };
   };
+  /** For a request that the owner typed: which replies they did not have yet when they wrote it. */
+  const waitOf = (task: TaskDispatch) => {
+    if (task.transcriptTail || ledger.delegationForTask(task.sessionId, task.taskId)) return;
+    try {
+      return describeWait(ledger.database, task, {
+        withElsewhere: canPeekContext(task.sessionId),
+        timeZone: options.ownerClock?.timeZone,
+      });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   /** Whether what was said in this session may be summarized: the owner's, and not kept private. */
   const mayBriefSession = (sessionId: string) => {
     const generation = ledger.operatorGeneration(sessionId);
@@ -2520,6 +2544,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...opts,
         isShown: (episode) => ledger.conversation.showsRecap(sessionId, episode),
       }),
+    endedSince: ({ voiceSessionId: sessionId, episodeId, endedAt }, locale) =>
+      endedSince(ledger.database, { sessionId, episodeId, endedAt }, locale),
     recapPointer,
     // It was read a while ago, and may have been removed since.
     isEpisodeShown: (sessionId, episode) =>
@@ -5516,20 +5542,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   `${claimed.sessionId}/${foregroundTools.scope.threadGeneration}`,
                 )
               : undefined;
+          const isTold =
+            driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
+          const hostNote = [pluginDeltaCue, isTold && waitOf(claimed)].filter(Boolean).join("\n\n");
           const cued =
-            pluginDeltaCue && baseAction.kind === "prompt"
-              ? { ...baseAction, hostNote: pluginDeltaCue }
-              : baseAction;
+            hostNote && baseAction.kind === "prompt" ? { ...baseAction, hostNote } : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
           let news: ReturnType<typeof newsForOperator>;
           const readNews =
             driverOf(operator.target) === "brain" && foregroundTools && !lookup
               ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
               : undefined;
-          const readSaid =
-            driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
-              ? saidElsewhere(claimed)
-              : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? inline
@@ -8325,9 +8349,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 request: snapshotRequest,
                 ...ledger.captureContextSnapshot(snapshotRequest, later),
               };
-              // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
+              // The snapshot lists dialogue newest first. The age of what was last said on a call tells
+              // a reconnect from a new call.
               const priorDialogueAge = () => {
-                const newestTurn = captured.snapshot.dialogue[0];
+                const newestTurn = captured.snapshot.dialogue.find((turn) => !turn.typed);
                 const newestAt = newestTurn
                   ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
                   : Number.NaN;
@@ -11085,23 +11110,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lane: QuietLane,
     current: () => boolean,
     { text: brief, sources }: LabelledText,
+    /** It only quotes what the call has already, so what it repeats was not found anew. */
+    isQuoted: boolean,
   ) => {
     if (!current()) return;
     const connection = openAiConnections.get(call.voiceSessionId);
     const seen = briefedOf(connection);
     const told: ToldTimes = new Map();
     const kept: string[] = [];
+    const found = new Set<string>();
     const nowMs = Date.now();
+    const { briefs, foundIn } = lane.talk;
     for (const rawLine of brief.split(/\r?\n/u)) {
       const line = rawLine.trim();
       if (!line || isQuietNothingRelevant(line)) continue;
       const fp = normalizeBriefFingerprint(line);
-      if (fp && seen.has(fp)) continue;
-      if (fp) {
-        seen.set(fp, nowMs);
-        told.set(fp, nowMs);
+      if (!fp) {
+        kept.push(line);
+        continue;
       }
-      kept.push(line);
+      if (found.has(fp)) continue;
+      found.add(fp);
+      const isKnown = seen.has(fp);
+      // Nothing links a finding to an earlier one, so what was told since may have replaced it.
+      if (isKnown && (isQuoted || (foundIn.get(fp) ?? -1) === briefs.length - 1)) continue;
+      told.set(fp, nowMs);
+      kept.push(
+        isKnown ? `${line} ${FOUND_AGAIN[sessionLocale(call.voiceSessionId) ?? "en"]}` : line,
+      );
     }
     const onSent = contextLedger?.lookup(call.voiceSessionId, "background_lookup", {
       status: "found",
@@ -11112,7 +11148,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    lane.talk.briefs.push({ text: filteredBrief, sources });
+    for (const fp of found) foundIn.set(fp, briefs.length);
+    briefs.push({ text: filteredBrief, sources });
     console.log(`Quiet background lookup injected ${kept.length} line(s)`);
     options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
@@ -11440,8 +11477,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.operatorGeneration(call.voiceSessionId)!.threadGeneration,
       );
       const recent = ledger.contextPointers.listPointers(call.voiceSessionId);
+      const locale = sessionLocale(call.voiceSessionId);
       const index = renderLivePointerIndex(recent, {
-        locale: sessionLocale(call.voiceSessionId),
+        locale,
+        endedSince: (pointer) =>
+          endedSentence(ledger.contextPointers.endedSince(pointer, locale), locale),
         viewerSessionId: call.voiceSessionId,
       });
       const delta =
@@ -12144,16 +12184,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (result.completed && result.brief) {
         // It was written from the conversation and the briefs before it too.
         const spoken = openAiConnections.get(request.call.voiceSessionId)?.spoken.current;
-        deliverContextBrief(request.call, lane, request.current, {
-          text: result.brief,
-          sources: joinSources([
-            result.sources ?? "unknown",
-            asCarried(spoken ?? "unknown"),
-            ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map(({ sources }) =>
-              asCarried(sources),
-            ),
-          ]),
-        });
+        const sources = joinSources([
+          result.sources ?? "unknown",
+          asCarried(spoken ?? "unknown"),
+          ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map((told) =>
+            asCarried(told.sources),
+          ),
+        ]);
+        const found = { text: result.brief, sources };
+        deliverContextBrief(request.call, lane, request.current, found, !!quietPrep);
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
           status: result.completed ? "empty" : "failed",

@@ -3309,8 +3309,8 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test.each([
-    ["en", "The owner said something after this that is not shown here."],
-    ["es-ES", "Quien habla contigo dijo algo más después de esto que no se muestra aquí."],
+    ["en", "Something was said after this that is not shown here."],
+    ["es-ES", "Después de esto se dijo algo que no se muestra aquí."],
   ] as const)(
     "restored history says in %s where words of the owner are missing",
     (locale, note) => {
@@ -3362,6 +3362,24 @@ describe("OpenAiLiveGateway", () => {
     expect(input.map((item: any) => item.role)).toEqual(["developer", "developer"]);
     expect(input[0].content[0].text).toContain("earlier call with her, about 5 hours ago");
     expect(input.at(-1).content[0].text).toContain("The call just connected.");
+  });
+
+  test.each([
+    ["all", { typed: true as const }, false],
+    ["some", {}, true],
+  ])("a new call knows what was typed, if it was %s of it", async (_, spokenOrNot, isOfCall) => {
+    const live = harness();
+    const dialogue = earlierSnapshot.dialogue.map((turn, index) =>
+      Object.assign({}, turn, index === 0 ? { typed: true as const } : spokenOrNot),
+    );
+    await live.start({ ...earlierSnapshot, dialogue }, undefined, 5 * 60 * 60_000);
+    const [{ content }] = live.requests[0]!.body.session.input;
+    expect(content[0].text).toContain("`typed` marks what was written in the app");
+    expect(JSON.parse(content[0].text.split("\n").at(-1))).toEqual([
+      { role: "user", text: "First.", ...spokenOrNot },
+      { role: "assistant", text: "Second.", typed: true },
+    ]);
+    expect(content[0].text.includes("from an earlier call")).toBe(isOfCall);
   });
 
   test("a call back within moments resumes as a reconnect, oldest first", async () => {

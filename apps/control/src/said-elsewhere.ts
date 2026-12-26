@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import type { LateBackground } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
 import { z } from "zod";
+import { endedSentence } from "./call-episodes.ts";
+import type { EndedWork } from "./ended-work.ts";
 import { readCleared } from "./call-limits.ts";
 import {
   ContextPointerStore,
@@ -24,7 +26,14 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { saidPiece } from "./said-reads.ts";
-import { eventSources, hiddenReplies, lentSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import {
+  eventSources,
+  hiddenReplies,
+  LATER_WORDS_NOT_SHOWN,
+  lentSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
+import { shownTurns } from "./spoken-order.ts";
 
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
@@ -115,7 +124,10 @@ type Entry = {
   place: string;
   /** Scrubbed, with who said it. */
   text: string;
-  /** How a request ended that has no answer. It stays when the text is shortened. */
+  /**
+   * How a request ended that has no answer, or that later words are missing. It stays when the text
+   * is shortened.
+   */
   note: string;
   /** Whether the words themselves are in it, and not only a note in their place. */
   isGiven: boolean;
@@ -127,7 +139,8 @@ type Entry = {
 };
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-const byTime = (a: Entry, b: Entry) =>
+type Said = Pick<Entry, "sessionId" | "sequence" | "at">;
+const byTime = (a: Said, b: Said) =>
   compare(a.at, b.at) || compare(a.sessionId, b.sessionId) || a.sequence - b.sequence;
 
 const bytes = (text: string) => Buffer.byteLength(text);
@@ -148,7 +161,7 @@ const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
 const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
-function clockIn(timeZone: string | undefined) {
+export function clockIn(timeZone: string | undefined) {
   const key = timeZone ?? "";
   let format = formats.get(key);
   if (!format) {
@@ -237,7 +250,7 @@ const STATE_NOTES = {
   cancelled: " (This request was cancelled.)",
 };
 
-const isShared = (database: Database) =>
+export const isShared = (database: Database) =>
   isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden));
 
 type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "taskId"> & {
@@ -293,6 +306,53 @@ const WATCHED = `${WATCHED_TURNS} OR e.event_type = 'TaskAccepted' AND NOT EXIST
     AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")}))`;
 
 /**
+ * The owner's turns that this thread knows, without a sign that words which are not shown have
+ * followed them since, in these parts of the leg. For its own session with `withTyped`, these are the
+ * requests that it was sent.
+ */
+function toldBeforeHidden(
+  database: Database,
+  { sessionId, archived }: Leg,
+  gaps: readonly Span[],
+  { isOwn, withTyped }: { isOwn: boolean; withTyped: boolean },
+) {
+  const isOwnRequest = isOwn && withTyped;
+  const isNew = (sequence: number) => gaps.some(([from, to]) => sequence > from && sequence <= to);
+  const hidden = new Set(
+    database
+      .query<{ sequence: number }, [string, string]>(`
+        SELECT e.sequence FROM json_each(?2) gap JOIN session_events e ON e.session_id = ?1
+          AND e.sequence > gap.value ->> 0 AND e.sequence <= gap.value ->> 1
+        WHERE e.event_type = 'UserTurnFinal' AND e.event_id GLOB 'voice:*'
+          AND json_extract(e.envelope_json, '$.ingestionPolicy') IS 'exclude'
+      `)
+      .all(sessionId, JSON.stringify(gaps))
+      .map(({ sequence }) => sequence),
+  );
+  const found: number[] = [];
+  if (hidden.size === 0) return found;
+  const turns = shownTurns(database, sessionId, {
+    cleared: readCleared(database, sessionId),
+    withTyped,
+  });
+  const sentRequest = database.query(`
+    SELECT 1 FROM session_events e
+    WHERE e.session_id = ? AND e.sequence = ? AND e.event_type = 'TaskAccepted'
+      AND NOT EXISTS (SELECT 1 FROM task_dispatches d
+        WHERE d.session_id = e.session_id AND d.task_id = ${EVENT_TASK("e")}
+          AND d.state IN ('queued', 'pending', 'dispatching'))
+  `);
+  for (const { sequence, hiddenAfter } of turns) {
+    const isNews = hiddenAfter.length > 0 && hiddenAfter.every(isNew);
+    const isKnown = isOwnRequest ? sentRequest.get(sessionId, sequence) !== null : !isNew(sequence);
+    if (isNews && isKnown && sequence > archived) found.push(sequence);
+    for (const known of hiddenAfter) hidden.delete(known);
+    if (hidden.size === 0) break;
+  }
+  return found;
+}
+
+/**
  * The words of these messages as a reader may have them now. Nothing here waits. `unrecorded` is what
  * stands for a reply whose sources nobody recorded. Without it the reader gets the reply.
  */
@@ -321,11 +381,12 @@ function toEntries(
       .replaceAll("\n", "\n  ")
       .replaceAll(/-{3,}/gu, "-");
     if (message.role === "user") {
-      const note =
+      const state =
         type === "TaskAccepted" && taskId
           ? STATE_NOTES[requestState(database, sessionId, taskId)]
           : "";
-      return { ...entry, text: `Owner: ${words}`, note };
+      const later = message.laterWordsNotShown ? ` ${LATER_WORDS_NOT_SHOWN}` : "";
+      return { ...entry, text: `Owner: ${words}`, note: state + later };
     }
     if (message.isHidden) return { ...entry, text: `You: ${REPLY_NOT_SHOWN}`, isGiven: false };
     const drawn = eventSources(database, sessionId, [{ eventId, taskId }]);
@@ -356,6 +417,9 @@ function shorten(entry: Entry, limit: number, more: (left: number, handle: strin
   const left = entry.text.length - start.length;
   return { ...entry, text: `${start}… (${more(left, handleOf(entry.at, entry.at))})` };
 }
+/** The thread has the whole message, so its beginning tells which one is meant. */
+const REMINDER_BYTES = 300;
+const moreHere = (left: number) => `${left} more characters, which you have`;
 const moreByPeek = (left: number, handle: string) =>
   `${left} more characters. peek_context opens the whole message: ${handle}`;
 
@@ -387,7 +451,7 @@ const sourcesFor = (entries: readonly Entry[], readerId: string) =>
   ]);
 
 /** The words that are given here, by the names that stand for them. */
-function givenIn(entries: readonly Entry[]) {
+function givenIn(entries: readonly Pick<Entry, "sessionId" | "sequence" | "isGiven">[]) {
   const given = new Map<string, number[]>();
   for (const { sessionId, sequence, isGiven } of entries)
     if (isGiven) given.set(sessionId, [...(given.get(sessionId) ?? []), sequence]);
@@ -488,7 +552,7 @@ class Newest {
 }
 
 /** The conversation that a session may read. The work on an objective is no part of it. */
-function conversationOf(database: Database, readerId: string): string | undefined {
+export function conversationOf(database: Database, readerId: string): string | undefined {
   const conversationId = readableConversation(database, readerId);
   if (conversationId === undefined) return;
   const isObjective = database
@@ -511,8 +575,10 @@ const readLegs = (database: Database, conversationId: string): Leg[] =>
     `)
     .all(conversationId);
 
-const wordsOf = ({ trust, summary }: ContextPointer) =>
-  isUntrustedPointerTrust(trust) ? scrubPointerText(summary) : scrubOwnerPointerText(summary);
+const wordsOf = ({ trust, summary }: ContextPointer, endedAfterCall: readonly EndedWork[]) =>
+  (isUntrustedPointerTrust(trust) ? scrubPointerText : scrubOwnerPointerText)(
+    summary + endedSentence(endedAfterCall),
+  );
 
 /** The recaps of the calls in a stretch of time, newest first, with one more than are told. */
 function recapsIn(database: Database, readerId: string, { from, to }: Stretch) {
@@ -534,7 +600,7 @@ function recapsIn(database: Database, readerId: string, { from, to }: Stretch) {
       // What it draws on outside is named beside it and counts as `background` for the thread.
       const isGiven =
         isNamedRecap(pointer) || (pointer.trust === "owner_memory" && areNamed(sources));
-      return { pointer, at, sources, isGiven };
+      return { pointer, at, sources, isGiven, endedAfterCall: store.endedSince(pointer) };
     });
 }
 
@@ -599,12 +665,24 @@ export function readSaidElsewhere(
         ),
       );
     // They can lie far apart, and reading several takes everything between them.
-    for (const sequence of watched.told)
-      for (const turn of readSharedTurns(database, sessionId, { sequences: [sequence] }).turns) {
+    const signed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
+    const again = new Map([...watched.told, ...signed].map((sequence) => [sequence, !isOwn]));
+    if (isOwn)
+      for (const sequence of toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }))
+        if (!again.has(sequence)) again.set(sequence, true);
+    for (const [sequence, withTyped] of again)
+      for (const turn of readSharedTurns(database, sessionId, {
+        sequences: [sequence],
+        spoken: withTyped ? undefined : true,
+      }).turns) {
         const [entry] = read([turn]);
         // The answer to a request is a message of its own, so only another end of it is news.
         if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
-        late.push(entry);
+        late.push(
+          isOwn && !entry.isSpoken
+            ? shorten({ ...entry, place: "Typed in this thread" }, REMINDER_BYTES, moreHere)
+            : entry,
+        );
         // The prompt that covered it before may never have arrived, and then it is not told twice.
         spans.push([sequence - 1, sequence]);
       }
@@ -637,8 +715,8 @@ export function readSaidElsewhere(
           ...recaps
             .slice(0, MAX_RECAPS)
             .map(
-              ({ pointer, at, isGiven }) =>
-                `- ${pointer.pointerId}, ${clock.day(at)}, ${clock.time(at)}${isGiven ? `${recapOrigin(pointer)}: ${wordsOf(pointer).replaceAll(/-{3,}/gu, "-")}` : " (open it to read its recap)"}`,
+              ({ pointer, at, isGiven, endedAfterCall }) =>
+                `- ${pointer.pointerId}, ${clock.day(at)}, ${clock.time(at)}${isGiven ? `${recapOrigin(pointer)}: ${wordsOf(pointer, endedAfterCall).replaceAll(/-{3,}/gu, "-")}` : " (open it to read its recap)"}`,
             ),
           ...(recaps.length > MAX_RECAPS
             ? [`- ${recaps.length - MAX_RECAPS} more, which search_pointers finds.`]
@@ -785,6 +863,83 @@ export function readTypedElsewhere(
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
     sources: asCarried(joinSources(entries.map(({ sources }) => sources))),
     given: givenIn(entries),
+  };
+}
+
+/**
+ * Which requests the thread of a session was sent after a time and still has word for word. A
+ * compaction can have taken what was sent before it.
+ */
+function requestsInThread(database: Database, sessionId: string, since: string) {
+  const found = new Set<string>();
+  if (!tableExists(database, "brain_transcript_entries")) return found;
+  const records = database
+    .query<{ kind: string; taskId: string | null }, [string, string]>(`
+      SELECT entry.kind, CASE entry.kind WHEN 'admission' THEN (
+          SELECT d.task_id FROM task_dispatches d
+          WHERE d.command_id = json_extract(entry.payload, '$.commandId')
+            AND json_extract(entry.payload, '$.message.content[0].text') = d.instruction) END AS taskId
+      FROM brain_transcript_entries entry JOIN operator_thread_bindings b
+        ON b.voice_session_id = entry.voice_session_id AND b.status = 'active'
+          AND b.thread_generation = entry.thread_generation
+      WHERE entry.voice_session_id = ? AND entry.committed_at > ?
+        AND entry.kind IN ('admission', 'compaction')
+      ORDER BY entry.sequence DESC
+    `)
+    .iterate(sessionId, since);
+  for (const { kind, taskId } of records) {
+    if (kind === "compaction") break;
+    if (taskId) found.add(taskId);
+  }
+  return found;
+}
+
+/**
+ * What the owner typed after a time, in any session that this one may know, oldest first, without
+ * what the thread of this one has already. `given` has what came from another one, for the record of
+ * what a thread was lent.
+ */
+export function readTypedSince(database: Database, readerId: string, since: string) {
+  const conversationId = conversationOf(database, readerId);
+  if (conversationId === undefined) return { typed: [], given: [] };
+  const legs = database
+    .query<{ sessionId: string; sequences: string }, [string, string]>(`
+      SELECT e.session_id AS sessionId, json_group_array(e.sequence) AS sequences
+      FROM session_events e INDEXED BY session_events_history
+      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.event_type = 'TaskAccepted'
+        AND e.created_at > ? AND leg.conversation_id = ? AND leg.kind <> 'objective'
+        AND ${isShared(database)}
+      GROUP BY e.session_id
+    `)
+    .all(since, conversationId);
+  const inThread = requestsInThread(database, readerId, since);
+  const typed = legs.flatMap(({ sessionId, sequences }) =>
+    readSharedTurns(database, sessionId, { sequences: JSON.parse(sequences) }).turns.flatMap(
+      ({ event: { sequence, taskId }, message: { createdAt, text, laterWordsNotShown } }) => {
+        const isOwn = sessionId === readerId;
+        // The thread does not have the sign.
+        if (isOwn && !laterWordsNotShown && taskId && inThread.has(taskId)) return [];
+        return {
+          sessionId,
+          sequence,
+          at: createdAt,
+          text: scrubOwnerPointerText(text, { preserveNewlines: true }),
+          isGiven: !isOwn,
+          laterWordsNotShown,
+        };
+      },
+    ),
+  );
+  return {
+    typed: typed
+      .toSorted(byTime)
+      .flatMap(({ at, text, laterWordsNotShown }) =>
+        text
+          ? Object.assign({ createdAt: at, text }, laterWordsNotShown && { laterWordsNotShown })
+          : [],
+      ),
+    given: givenIn(typed),
   };
 }
 

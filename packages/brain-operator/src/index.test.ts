@@ -2494,9 +2494,7 @@ describe("brain tools", () => {
       expect(JSON.stringify(fixture.requests[0]).includes("old quote")).toBe(!revoke);
       // It hears that something is missing, or it would take the quote for the last word.
       expect(
-        JSON.stringify(fixture.requests[0]).includes(
-          "the owner said something that no tool can show",
-        ),
+        JSON.stringify(fixture.requests[0]).includes("something was said that no tool can show"),
       ).toBe(!revoke);
       expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
     },
@@ -2510,14 +2508,14 @@ describe("brain tools", () => {
       const turns = said.map((text, at) => ({
         createdAt: "2026-01-01",
         text,
-        ...(at === 0 ? { pointerId: "old" } : { fromThisCall: true as const }),
+        ...[{ pointerId: "old" }, { fromThisCall: true as const }, { typed: true as const }][at],
       }));
       return { turns, isCurrent: () => said.length === turns.length, again: read };
     };
     tools.recallVoiceTurns = read;
     // The run asks for this between the admission of the prompt and its first request.
     tools.getSkillOverride = () => {
-      if (said.length === 1) said.push("no, the other one");
+      if (said.length === 1) said.push("no, the other one", "the red one");
       return undefined;
     };
     const events = await subscribe(operator);
@@ -2534,6 +2532,8 @@ describe("brain tools", () => {
     expect(sent).toContain("old quote");
     expect(sent.indexOf("no, the other one")).toBeGreaterThan(sent.indexOf("old quote"));
     expect(sent).toContain("what the owner said later, in this call");
+    expect(sent).toContain("what the owner typed after the first excerpt");
+    expect(sent.indexOf("the red one")).toBeGreaterThan(sent.indexOf("no, the other one"));
     expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
   });
 
@@ -2583,7 +2583,7 @@ describe("brain tools", () => {
     const sent = fixture.requests[0]!.userBlocks.join("\n");
     expect(sent).toContain('"text":"tail-only","laterWordsNotShown":true');
     expect(sent).toContain("old quote");
-    expect(sent.match(/the owner said something that no tool can show/gu)).toHaveLength(1);
+    expect(sent.match(/something was said that no tool can show/gu)).toHaveLength(1);
   });
 
   test("background reaches a live steer and restored history, transcript tails stay local to the run", async () => {
