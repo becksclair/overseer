@@ -333,6 +333,7 @@ if (regionOverlay) {
         ipcRenderer.invoke("connection-preference-set", input),
     },
     screen: {
+      presence: () => ipcRenderer.invoke("screen-presence"),
       onLockChange: (listener: (isLocked: boolean) => void) => {
         const handler = (_event: Electron.IpcRendererEvent, isLocked: boolean) =>
           listener(isLocked);

@@ -448,7 +448,7 @@ close the app. When the job finishes, fails or needs a decision, [your devices a
 a job is done, failed or needs you. Tapping it opens the result in the phone inbox, and
 **Open conversation** leads to the whole exchange. A result that you were given on the call or already
 had on screen, on any device, does not alert you. On the Mac that means that the chat was in view and
-you used the computer in the last minute. If you had walked away or locked it, your devices alert you.
+you used the computer in the last minute, or spoke on a call in the last five. If you had walked away or locked it, your devices alert you.
 Phone errands keep their own notifications.
 
 ### Get alerts on every device

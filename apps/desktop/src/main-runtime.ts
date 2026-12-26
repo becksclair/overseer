@@ -1624,6 +1624,10 @@ function createWindow() {
       displayMediaCoordinator.clearActiveSource();
     }
   });
+  window.webContents.ipc.handle("screen-presence", () => ({
+    idleSeconds: powerMonitor.getSystemIdleTime(),
+    isLocked: powerMonitor.getSystemIdleState(60) === "locked",
+  }));
   const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
     tellLock(true);

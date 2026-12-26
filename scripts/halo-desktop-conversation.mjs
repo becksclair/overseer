@@ -49,6 +49,8 @@ export function installDesktop(data) {
     openAlert: (target) => listeners["alerts.onOpen"](target),
     /** The owner locks the computer, or unlocks it. The window keeps the focus. */
     lock: (isLocked) => listeners["screen.onLockChange"](isLocked),
+    /** What the computer says of its owner from now on, also after a reload. */
+    setPresence: (presence) => localStorage.setItem("qa-presence", JSON.stringify(presence)),
     /** The computer sleeps, and wakes up again. */
     background: () => qa.drop(),
     foreground: () => qa.restore(),
@@ -101,6 +103,8 @@ export function installDesktop(data) {
     "app.version": () => "1.2.3",
     "service.health": () => ({ online: !qa.offline }),
     "service.address": () => localStorage.getItem("qa-overseer") ?? "home",
+    "screen.presence": () =>
+      JSON.parse(localStorage.getItem("qa-presence")) ?? { idleSeconds: 0, isLocked: false },
     "attachments.remove": () => ({ available: true }),
     async "attachments.upload"(filename) {
       qa.uploads.push(filename);
@@ -1008,4 +1012,33 @@ export async function proveSeen(page, { closeSettings }) {
     await comeBack();
     assert(await isSeen(sequence), `Seen after ${what}`);
   }
+
+  // The app also starts again by itself, as after an update, and its window gets the focus.
+  for (const presence of [
+    { idleSeconds: 0, isLocked: true },
+    { idleSeconds: 600, isLocked: false },
+  ]) {
+    const what = JSON.stringify(presence);
+    await page.evaluate((now) => window.qaCall.setPresence(now), presence);
+    await page.reload();
+    await connectsIn(page, 1);
+    const sequence = await arrives(`Came with ${what}`);
+    await tell("focus");
+    assert.equal(await isSeen(sequence), false, `Not seen after a restart with ${what}`);
+    await page.mouse.move(320, 320 + presence.idleSeconds / 100);
+    assert(await isSeen(sequence), `Seen after input that follows ${what}`);
+  }
+
+  // A call needs no hands, but somebody who left the room says nothing for long.
+  await page.getByRole("button", { name: "Start voice", exact: true }).click();
+  await page.waitForFunction(() => window.qaCall.provider);
+  await passes(2 * 60_000);
+  assert(await isSeen(await arrives("Came during the call")), "Seen on a call without input");
+  await passes(4 * 60_000);
+  const later = await arrives("Came to an empty room");
+  assert.equal(await isSeen(later), false, "Not seen once nobody has said anything for long");
+  await page.evaluate(() =>
+    window.qaCall.event("UserTurnFinal", { turnId: "back", text: "I'm back" }),
+  );
+  assert(await isSeen(later), "Seen once they speak");
 }

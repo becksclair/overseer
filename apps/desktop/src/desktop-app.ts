@@ -1521,8 +1521,7 @@ window.addEventListener("focus", () => {
   desktopWindowFocused = true;
   desktopOrbStandbyPaused = false;
   syncDesktopOrb();
-  lastInputAt = Date.now();
-  checkView();
+  void readPresence();
   if (otherComputer.isResting) otherComputer.used();
   else void legConnection.check();
 });
@@ -1561,14 +1560,17 @@ const assetUrl = (id: string, sessionId?: string) =>
   `overseer-asset://session/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
 /** Without any input for this long, the owner may have left the computer. */
 const AT_COMPUTER_MS = 60_000;
-let lastInputAt = Date.now();
+/** The same without a word from them on a call, which needs no hands. */
+const ON_CALL_MS = 5 * 60_000;
+/** Unknown until the computer answers: the app also starts by itself, as after an update. */
+let lastInputAt = Number.NEGATIVE_INFINITY;
 /** The window keeps the focus behind the lock screen, and a call goes on there. */
 let isScreenLocked = false;
 const isAtComputer = () =>
   desktopWindowFocused &&
   !document.hidden &&
   !isScreenLocked &&
-  (running || Date.now() - lastInputAt < AT_COMPUTER_MS);
+  Date.now() - lastInputAt < (running ? ON_CALL_MS : AT_COMPUTER_MS);
 /** Settings and dialogs cover the chat. */
 const isChatInView = () =>
   chatDrawer.dataset.open === "true" &&
@@ -1603,6 +1605,14 @@ function noteInput() {
   lastInputAt = Date.now();
   if (wasAway) checkView();
 }
+/** Asks the computer. That the window has the focus does not say that somebody is there. */
+async function readPresence() {
+  const { idleSeconds, isLocked } = await window.overseer.screen.presence();
+  isScreenLocked = isLocked;
+  lastInputAt = Math.max(lastInputAt, Date.now() - idleSeconds * 1_000);
+  checkView();
+}
+void readPresence();
 window.overseer.screen.onLockChange((isLocked) => {
   if (!isLocked) return noteInput();
   isScreenLocked = true;
@@ -3099,6 +3109,11 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
     applyToOwnWork(event);
   }
   switch (event.type) {
+    case "UserTurnFinal":
+      if (replay) break;
+      lastInputAt = Date.now();
+      checkView();
+      break;
     case "VoiceAnalysisModeChanged": {
       if (!running || !identity || event.connectionEpoch !== identity.connectionEpoch) break;
       const nextActive = event.payload.active;

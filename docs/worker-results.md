@@ -160,7 +160,8 @@ once no call is up. It waits until the job and its background workers are done, 
 result only if the job ended before receiving it. An open app that shows the conversation gets three
 seconds to report that the owner had the outcome in front of them. The desktop app reports that only
 if its window has the focus, nothing covers the chat, the screen is not locked, and there was input in
-the last minute or a call is up. If no app reports it, a judge compares the result with what was said
+the last minute, or on a call input or a word from the owner in the last five. When the app starts or
+its window gets the focus, it asks the computer for both, because neither needs anybody to be there. If no app reports it, a judge compares the result with what was said
 on the call. A question is settled once they answer it on the call. If they only heard it, it still
 alerts them. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in

@@ -322,6 +322,8 @@ interface Window {
       set(input: { mode: "local" | "remote"; url?: string; token?: string }): Promise<Availability>;
     };
     screen: {
+      /** For how long the computer had no input, in any app, and whether its screen is locked. */
+      presence(): Promise<{ idleSeconds: number; isLocked: boolean }>;
       /** The owner locked the computer or it went to sleep, or it was unlocked. */
       onLockChange(listener: (isLocked: boolean) => void): () => void;
     };
