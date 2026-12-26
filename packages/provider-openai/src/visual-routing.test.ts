@@ -2336,7 +2336,10 @@ describe("ordinary speech on a call that can see the screen", () => {
       answersTo?: AnswersTo | (() => AnswersTo | undefined);
       isSure?: boolean;
       reply?: string;
-    } & Pick<NonNullable<Parameters<typeof setupCall>[0]>, "activeTask" | "waitingTask"> = {}) {
+    } & Pick<
+      NonNullable<Parameters<typeof setupCall>[0]>,
+      "activeTask" | "waitingTask" | "cameraOn" | "classify" | "judgeHeard"
+    > = {}) {
       const dropped: string[] = [];
       const judged: (string | undefined)[] = [];
       const call = await setupCall({
@@ -2461,6 +2464,35 @@ describe("ordinary speech on a call that can see the screen", () => {
       const request = await talk.yes();
       expect(request).toMatchObject({ instruction: YES, afterHiddenQuestion: true });
       expect(JSON.stringify(request)).not.toContain("COBALT");
+      talk.gateway.closeAll();
+    });
+
+    test.each([true, false])("is not quoted as a question of its own (%p)", async (isAfter) => {
+      const ASKS = "And what would you make of that?";
+      let isCameraOn = true;
+      const read: string[] = [];
+      const talk = await talking({
+        cameraOn: () => isCameraOn,
+        classify: async ({ dialogue, onAnswer }) => {
+          const { text } = dialogue.at(-1)!;
+          if (text.startsWith("What")) return "visual";
+          const asked = { choice: text === ASKS ? "yes" : "no", confidence: 1 };
+          onAnswer?.({ choice: "none", confidence: 1, probabilities: {}, asked });
+          return "none";
+        },
+        judgeHeard: async ({ results }) => {
+          read.push(...results.map(({ text }) => text));
+          return { verdicts: results.map(() => "awaited"), mayBegin: false };
+        },
+      });
+      isCameraOn = false;
+      // A Reset leaves nothing of what she had said, and so these words are after nothing.
+      if (!isAfter) talk.gateway.forgetConversation("sess-vis");
+      await talk.they(ASKS);
+      await talk.she("Hm.");
+      await talk.they("I see.");
+      await talk.they("Right.");
+      expect(read.includes(ASKS)).toBe(!isAfter);
       talk.gateway.closeAll();
     });
 

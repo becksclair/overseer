@@ -121,7 +121,7 @@ import { recordedVoice } from "./call-voice.ts";
 import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords, clearUnheard, type Told, type Unheard } from "./call-records.ts";
-import { partsTold, stillUnheard, withoutParts } from "./still-unheard.ts";
+import { partsTold, stillUnheard, withoutParts, writtenAt } from "./still-unheard.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 import {
   buildDeterministicCallEpisode,
@@ -354,6 +354,7 @@ import {
 import {
   callOf,
   ambientSources,
+  eventSources,
   lentSources,
   clearTurn,
   recordedSources,
@@ -371,6 +372,7 @@ import {
   titleOnly,
   type LaterCall,
 } from "./source-labels.ts";
+import { readSharedTurns } from "./conversation-history.ts";
 import { turnsAfterHidden } from "./spoken-order.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
@@ -696,6 +698,11 @@ const isSpoken = (reply: Reply) => spokenReplies.has(reply);
 const replyEvents = new WeakMap<Reply, string>();
 const eventsOf = (replies: readonly Reply[]) =>
   replies.flatMap((reply) => replyEvents.get(reply) ?? []);
+/** When the operator wrote it. */
+const repliedAt = new WeakMap<Reply, number>();
+/** When the oldest of these was written: what has changed since, a text with all of them may lack. */
+const oldestOf = (replies: readonly Reply[], atLatest: number) =>
+  Math.min(atLatest, ...replies.flatMap((reply) => repliedAt.get(reply) ?? []));
 
 const repliesOf = (task: ActiveTask | undefined) => [
   ...(task?.failedReplies ?? []),
@@ -1112,6 +1119,7 @@ export type OperatorRuntimeOptions = Omit<
       request?: string | undefined;
       notesToHer?: readonly string[];
       isPending?: () => boolean;
+      changedSince?: (() => string | undefined) | undefined;
       beforeTold?: () => void;
       onHeard?: (states: readonly HeardState[]) => void;
       onTold?: () => void;
@@ -4519,6 +4527,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return { output, ...(notes.length && { notesToHer: notes }) };
   };
 
+  /** What has changed about the cards since a text was written, asked anew each time. */
+  const cardsChangedSince = (sessionId: string, atMs: number) => (): string | undefined => {
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    const changed =
+      generation === undefined ? undefined : service.cardsChangedSince(sessionId, generation, atMs);
+    return changed && controlPrompts(sessionLocale(sessionId)).cardsChanged(changed);
+  };
+
   /** What the owner may not have heard on a call that goes on after a restart. */
   const stillUnheardOn = (sessionId: string, callId: string): StillUnheard => {
     const none = { answers: [], looks: [] };
@@ -4544,6 +4560,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             request: event.commandId && requestOf(event.commandId),
             turns,
             states,
+            sentAt: Date.parse(event.createdAt),
+            changedSince: cardsChangedSince(sessionId, writtenAt(ledger.database, event, told)),
             // The source of a part can be taken back while the rest still runs.
             isPending: isPartOnly
               ? () => !callRecords.unheard(sessionId, callId)?.parts[id]?.includes("settled")
@@ -4940,6 +4958,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A missed native hand-off can leave only a local task. Live accepts commentary
     // in standby/analysis but must not speak it. Leave that callback eligible until normal mode resumes.
     if (openAi.standby || privateVoiceSession(event.sessionId)) return;
+    // Before it is claimed, since a result that is claimed and not handed over would be lost.
+    const told = partsToldOf(delegation.sessionId, delegation.taskId, delegation.providerSessionId);
+    const changedSince = cardsChangedSince(
+      delegation.sessionId,
+      writtenAt(ledger.database, event, told),
+    );
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -4998,6 +5022,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerSessionId: claimed.providerSessionId,
         providerCallId: claimed.providerCallId,
         beforeTold: noteOlderThanCard,
+        changedSince,
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
         ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
@@ -6192,6 +6217,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       standingInstructions: () => ownerRules(sessionId),
     }),
     transaction: (work) => ledger.database.transaction(work)(),
+    answersSince(sessionId, after) {
+      const answers = readSharedTurns(ledger.database, sessionId, { after }).turns.filter(
+        ({ message }) => message.role === "assistant" && !message.isHidden,
+      );
+      return {
+        texts: answers.map(({ message }) => message.text),
+        sources: eventSources(
+          ledger.database,
+          sessionId,
+          answers.map(({ event }) => event),
+        ),
+      };
+    },
     post(sessionId, text, sources, works) {
       const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
       const turnId = `own-post:${crypto.randomUUID()}`;
@@ -10976,7 +11014,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (isPrivateConversation(command.sessionId))
             jobAlerts.track(command.sessionId, pending.taskId);
           if (pending.state === "queued") {
-            await makeWay();
+            await makeWay(command.sessionId);
             return drainSoon();
           }
           await dispatchPending(pending, {
@@ -11522,8 +11560,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * the check had begun, except that a message they have approved is still sent. The next task waits
    * until the run is over, so it knows what came of that.
    */
-  async function makeWay(): Promise<void> {
-    await ownPosts.stop();
+  async function makeWay(writtenIn?: string): Promise<void> {
+    await ownPosts.stop(
+      writtenIn
+        ? { sessionId: writtenIn, after: ledger.sessionEventSequence(writtenIn) }
+        : undefined,
+    );
     const task = slot.task;
     if (!task || !isOwnCheck(task)) return;
     const operator = await resolveOperator(task);
@@ -11659,7 +11701,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         task,
         { status: "partial", summary: forSpeaking(fresh, lead) },
         () => !fresh.some((reply) => withdrawnReplies.has(reply)),
-        eventsOf(fresh),
+        fresh,
       ).then((outcome) => {
         const isRefused = outcome === "held_back" || outcome === "failed";
         if (!isRefused) return;
@@ -11774,13 +11816,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Tell the voice model about work that is still running. Best effort. A question is held back while
    * she may not speak of it and can wait for a later connection. `isPending` says whether it, or a
-   * part, is still to be told once nothing holds it back. `parts` are the replies it consists of.
+   * part, is still to be told once nothing holds it back. `replies` are what it consists of.
    */
   async function tellVoice(
     task: ActiveTask,
     output: Record<string, unknown>,
     isPending?: () => boolean,
-    parts: readonly string[] = [],
+    replies: readonly Reply[] = [],
   ): Promise<"told" | "held_back" | "dropped" | "failed"> {
     if (!options.openAiRealtime) return "failed";
     const isQuestion = output.status === "question";
@@ -11822,7 +11864,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
         request: requestOf(task.commandId),
         isPending,
-        onHeard: (states) => keepStates(delegation, "parts", parts, states),
+        changedSince: replies.length
+          ? cardsChangedSince(task.sessionId, oldestOf(replies, Date.now()))
+          : undefined,
+        onHeard: (states) => keepStates(delegation, "parts", eventsOf(replies), states),
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
       return kept ?? "told";
@@ -12323,6 +12368,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         } else if (task.askedForRest) reply.text = withoutMark(reply.text);
         if (!isDone || reply.forVoice) {
           replyEvents.set(reply, base.eventId);
+          repliedAt.set(reply, Date.now());
           takeReply(task, reply);
           append(task, {
             ...base,
@@ -12509,6 +12555,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const event of recordedEvents(task)) {
       if (event.type === "AssistantTurnFinal") {
         replyEvents.set(event.payload, event.eventId);
+        repliedAt.set(event.payload, Date.parse(event.createdAt));
         const isTold = told.some(({ id }) => id === event.eventId);
         if (isTold) spokenReplies.add(event.payload);
         takeReply(task, event.payload);
@@ -13886,18 +13933,36 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A correction takes its place, and nothing is told of it once access has ended.
         const isPending = () =>
           openAiConnections.get(sessionId)?.ambient?.openResults?.has(id) ?? true;
+        const isKnown = () =>
+          openAiConnections.get(sessionId)?.ambient?.slots.holds("results", handle) === true;
         const onHeard = (next: readonly HeardState[]) => {
           keepUnheard(sessionId, providerSessionId, { results: { [id]: next } });
           if (isPerhapsHeard(next)) noteSaid(sessionId, handle, id, "partly");
         };
         const onTold = () => noteSaid(sessionId, handle, id, "yes");
+        const finishedAt = options.brainSubagents?.results.finishedAt(handle);
+        const changedSince = finishedAt
+          ? cardsChangedSince(sessionId, Date.parse(finishedAt))
+          : undefined;
         // What it was to find is worded by the request that started it, like its name.
         const named = helperNameSources({ ledger, service }, sessionId, handle);
         const task = named && (result.about ?? result.taskName);
         const sources = named ? joinSources([result.sources, named]) : result.sources;
         options.openAiRealtime?.followResult?.(
           { voiceSessionId: sessionId, providerSessionId },
-          { id, about, sources, request, task, states, isPending, onHeard, onTold },
+          {
+            id,
+            about,
+            sources,
+            request,
+            task,
+            states,
+            isPending,
+            isKnown,
+            changedSince,
+            onHeard,
+            onTold,
+          },
         );
       }
     } catch (error) {

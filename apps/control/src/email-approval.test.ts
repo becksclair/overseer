@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
@@ -321,6 +321,9 @@ async function mailbox(
     cards: (generation: number) => approvals.cards(sessionId, generation),
     news: (toldBeside?: ReadonlySet<string>) => approvals.news(sessionId, 1, toldBeside),
     unknownAt: (writtenAt: number) => approvals.unknownAt(sessionId, 1, writtenAt),
+    changedSince: (writtenAt: number, generation = 1) =>
+      approvals.changedSince(sessionId, generation, writtenAt),
+    goOn: (from: number, to: number) => approvals.goOn(sessionId, from, to),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
     async run(code: string, signal?: AbortSignal) {
@@ -1462,6 +1465,90 @@ test("only what was written before the operator could know of a card is older th
   expect(mail.unknownAt(Date.now() + 1)).toBeTrue();
   mail.news()!.accepted("command-1");
   expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
+});
+
+/** Now, and nothing after it has the same time. */
+const now = async () => {
+  const at = Date.now();
+  await until(() => Date.now() > at);
+  return at;
+};
+
+describe("what a text cannot say of a card that was open when it was written", () => {
+  test("is what became of it since, as it stands now", async () => {
+    await using mail = await mailbox();
+    const beforeIt = await now();
+    const sending = mail.run(send);
+    const card = await mail.card();
+    const whileItWaits = await now();
+    expect(mail.changedSince(whileItWaits)).toBeUndefined();
+
+    mail.answer(card.approvalId, "approve");
+    await sending;
+    const sent = { now: ["done"], waits: { sameOne: false, newOne: false } } as const;
+    expect(mail.changedSince(whileItWaits)).toEqual(sent);
+    // Neither this one nor one that is written now has anything wrong about it.
+    expect(mail.changedSince(beforeIt)).toBeUndefined();
+    expect(mail.changedSince(await now())).toBeUndefined();
+    expect(mail.changedSince(whileItWaits, 2)).toBeUndefined();
+  });
+
+  test("is also that they did not approve it, and that a newer one waits", async () => {
+    await using mail = await mailbox();
+    const first = mail.run(send);
+    const card = await mail.card();
+    const whileItWaits = await now();
+    mail.answer(card.approvalId, "deny");
+    await first;
+    const closed = { now: ["declined"], waits: { sameOne: false, newOne: false } } as const;
+    expect(mail.cards(1)).toEqual([]);
+    expect(mail.changedSince(whileItWaits)).toEqual(closed);
+
+    const second = mail.run(send);
+    const newer = await mail.card();
+    expect(mail.changedSince(whileItWaits)).toEqual({
+      ...closed,
+      waits: { sameOne: false, newOne: true },
+    });
+    mail.answer(newer.approvalId, "deny");
+    await second;
+    // It was not there yet, so the text is not about it.
+    expect(mail.changedSince(whileItWaits)).toEqual(closed);
+  });
+
+  test("is still known once the conversation goes on in another thread", async () => {
+    await using mail = await mailbox();
+    const first = mail.run(send);
+    const declined = await mail.card();
+    const whileItWaits = await now();
+    mail.answer(declined.approvalId, "deny");
+    await first;
+    const second = mail.run(send);
+    const approved = await mail.card();
+    const whileTheNextWaits = await now();
+    mail.answer(approved.approvalId, "approve");
+    await second;
+
+    mail.goOn(1, 2);
+    const waits = { sameOne: false, newOne: false };
+    expect(mail.changedSince(whileItWaits, 2)).toEqual({ now: ["declined"], waits });
+    expect(mail.changedSince(whileTheNextWaits, 2)).toEqual({ now: ["done"], waits });
+    expect(mail.changedSince(whileItWaits)).toBeUndefined();
+  });
+
+  test("names nobody, and says each thing once", () => {
+    const waits = { sameOne: true, newOne: true };
+    const { cardsChanged } = controlPrompts("en");
+    expect(cardsChanged({ now: ["unknown"], waits: { sameOne: false, newOne: false } })).toBe(
+      "An approval card has changed since then: the owner approved it, and nobody knows whether it went through.",
+    );
+    expect(cardsChanged({ now: ["declined", "done", "declined"], waits })).toBe(
+      "3 approval cards have changed since then. Of these: the owner said no to it; the owner approved it, and it ended without an error. Another one that was open then still waits. A newer one waits now.",
+    );
+    expect(controlPrompts("es-ES").cardsChanged({ now: ["away"], waits })).toBe(
+      "Desde entonces ha cambiado una tarjeta de aprobación: se cerró sin respuesta. Otra que ya estaba abierta sigue esperando. Ahora espera una más reciente.",
+    );
+  });
 });
 
 test("characters a reader cannot see are left out and pointed out", async () => {

@@ -625,6 +625,41 @@ button:active:not(:disabled) {
   display: block;
   overscroll-behavior: contain;
 }
+/* The space left in a message can be much narrower than the screen in split view. */
+.chat-scene {
+  container: scene / inline-size;
+}
+.chat-timeline .chat-scene button {
+  min-height: 2.75rem;
+  min-width: 2.75rem;
+  border-radius: var(--radius-control);
+}
+.chat-timeline .chat-scene-items {
+  align-items: stretch;
+}
+.chat-timeline .chat-scene-items button,
+.chat-timeline .chat-scene-actions button {
+  border: 1px solid var(--t3-border);
+  background-color: var(--t3-card);
+}
+.chat-timeline .chat-scene-items button[aria-pressed="true"] {
+  border-color: var(--t3-primary-text);
+  background-color: var(--t3-row-hover);
+}
+.chat-timeline .chat-scene-actions button {
+  color: var(--t3-primary-text);
+}
+@container scene (width < 18rem) {
+  .chat-timeline .chat-scene-items {
+    grid-auto-flow: row;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .chat-timeline .chat-scene-items button:not(:has(img)) {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+}
 #jump-latest:not([hidden]) {
   position: absolute;
   left: 50%;

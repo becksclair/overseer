@@ -795,7 +795,7 @@ describe("a job that left work to background workers", () => {
     expect(item!.summary).toEndWith("The rest is in the conversation.");
   });
 
-  test("an interrupted turn gets new details and corrections, without repeating earlier reports", async () => {
+  test("open work keeps the full reports, recording only new details and corrections", async () => {
     const offered: EndedWork[] = [];
     const { workers, alerts, known, received } = await handedOn(undefined, (work) =>
       offered.push(work),
@@ -813,18 +813,17 @@ describe("a job that left work to background workers", () => {
     // These arrived on another turn before she could start writing.
     for (const [index, text] of ["As before.", "Finished.", "Superseded."].entries())
       known.set(String(index), { key: String(index), number: 1, text });
-    const turn = offered[0]!.forThread!();
-    expect(turn.outcome).not.toContain("As before.");
-    expect(turn.outcome).not.toContain("Finished.");
-    expect(turn.outcome).toContain("Her last words.");
-    expect(turn.outcome).toContain("A correction.");
+    const work = offered[0]!;
+    const turn = work.forThread!();
+    expect(work.outcome).toBe("As before.\n\nFinished.\nHer last words.\n\nA correction.");
     expect(received).toEqual([]);
     turn.given();
     expect(received).toEqual(["1", "2"]);
-    const resumed = offered[0]!.forThread!();
-    expect(resumed.outcome).not.toContain("A correction.");
+    work.forThread!().given();
+    expect(received).toEqual(["1", "2"]);
     known.clear();
-    expect(offered[0]!.forThread!().outcome).toBe(offered[0]!.outcome);
+    work.forThread!().given();
+    expect(received).toEqual(["1", "2", "0", "1", "2"]);
   });
 
   test("leaves out what the owner has heard on a call, and says what they may have heard", async () => {

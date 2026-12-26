@@ -14,6 +14,7 @@ import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import { Ledger } from "./ledger.ts";
 import { append, pointerTools, startSession } from "./main-conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import { PluginApprovals } from "./plugin-approvals.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -2447,6 +2448,15 @@ describe("a result that the call is about to be given to say", () => {
           states: [],
         });
         expect(late.isPending!()).toBe(true);
+        // She has it in full by then, so a note recalls it in short.
+        expect(late.isKnown!()).toBe(true);
+        using changed = spyOn(PluginApprovals.prototype, "changedSince");
+        expect(late.changedSince!()).toBeUndefined();
+        const { handle } = at.coordinator
+          .workerResults(SESSION, 1)!
+          .find((result) => late.id!.startsWith(result.handle))!;
+        const finishedAt = Date.parse(at.coordinator.results.finishedAt(handle)!);
+        expect(changed).toHaveBeenLastCalledWith(SESSION, 1, finishedAt);
 
         // What is known of it is kept, and once they have heard it, it is followed no more.
         const again = async (states: readonly HeardState[]) => {

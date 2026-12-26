@@ -110,6 +110,37 @@ function without(text: string | undefined, parts: readonly (string | undefined)[
   return rest.slice(GAP.length, -GAP.length);
 }
 
+/**
+ * When the end of a task was written, as a call is told it that already has these parts of it. A
+ * summary can hold several replies, and then the oldest of them counts.
+ */
+export function writtenAt(
+  database: Database,
+  { sessionId, taskId = "", sequence, createdAt, payload }: EventEnvelope,
+  told: readonly { id: string }[],
+): number {
+  const { summary } = payload as { summary?: string };
+  const oldest =
+    summary &&
+    database
+      .query<{ id: string; text: string | null; at: string }, [string, string, number]>(`
+        SELECT event_id AS id, envelope_json ->> '$.payload.text' AS text,
+          envelope_json ->> '$.createdAt' AS at
+        FROM session_events
+        WHERE session_id = ? AND event_type = 'AssistantTurnFinal'
+          AND json_extract(envelope_json, '$.taskId') = ? AND sequence < ?
+        ORDER BY sequence
+      `)
+      .all(sessionId, taskId, sequence)
+      .find(
+        ({ id, text }) =>
+          text &&
+          `${GAP}${summary}${GAP}`.includes(GAP + text + GAP) &&
+          !told.some((part) => part.id === id),
+      );
+  return Date.parse(oldest ? oldest.at : createdAt);
+}
+
 /** The end of a task as a call is told it that already has these parts of it. */
 export function withoutParts(
   event: EventEnvelope,

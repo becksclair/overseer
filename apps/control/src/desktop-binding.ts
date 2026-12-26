@@ -655,8 +655,8 @@ function desktopEvidence(
   copy: DesktopBindingCopy,
 ) {
   type Seen = Pick<SkyDesktopObservation, "id" | "window">;
-  /** The last image. It is evidence only while the service still holds its snapshot. */
-  let seen: Seen | undefined;
+  /** The last image. Only a held snapshot can describe the current screen. */
+  let seen: (Seen & { afterInput: boolean }) | undefined;
   /** Where the next input is aimed, even after a list refutes the image. */
   let aimed: Seen | undefined;
   let fact: WindowFact | undefined;
@@ -664,6 +664,8 @@ function desktopEvidence(
   let acted = false;
   let showedEffect = false;
   let proofSeen = false;
+  // A later window list can refute focus or launch, but not a verified edit.
+  let independentInputProof = false;
   let unsettled: Unsettled[] = [];
 
   function check(listing: Listing, settles: (step: Unsettled) => boolean | undefined) {
@@ -677,16 +679,24 @@ function desktopEvidence(
       return !shown && !settles(step);
     });
     // The image that came with a refuted fact is just as old.
-    if (fact && shows(fact, listing) === false) fact = seen = undefined;
+    if (fact && shows(fact, listing) === false) {
+      fact = seen = undefined;
+      proofSeen = false;
+    }
     if (seen && shows({ kind: "closed", window: seen.window }, listing)) seen = undefined;
   }
 
-  function look({ id, window }: Seen) {
+  function look({ id, window }: Seen, readback = false) {
     check(
       { windows: window ? [window] : [], omitted: 1 },
       (step) => reading || step.view === "any" || sameWindow(step.view, window),
     );
-    seen = aimed = { id, window };
+    seen = {
+      id,
+      window,
+      afterInput: readback || (!!seen?.afterInput && sameWindow(seen.window, window)),
+    };
+    aimed = seen;
   }
 
   return {
@@ -700,6 +710,14 @@ function desktopEvidence(
       return "verified" as const;
     },
     awaitingReadback: () => unsettled.some(({ sent }) => sent),
+    // A refused launch can consume the snapshot. The last readback still describes
+    // what was shown, never whether the task succeeded or where to click next.
+    hasReadback: () => !!seen?.afterInput && isLatest(undefined),
+    awaitingPurchaseAnswer() {
+      fact = seen = aimed = undefined;
+      listed = showedEffect = proofSeen = independentInputProof = false;
+    },
+    hasProof: () => proofSeen || independentInputProof,
     hasRefusal: () => unsettled.some(({ sent }) => !sent),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
     /** Nothing later in this request can support an answer. */
@@ -791,6 +809,7 @@ function desktopEvidence(
       // effect. A closed window supports only the fact that it is gone.
       showedEffect = effective && !closed;
       proofSeen = showedEffect && !!proof && effect === "verified";
+      independentInputProof ||= proofSeen && !wanted;
       listed = false;
       fact = seen = undefined;
       if (effective) {
@@ -798,7 +817,12 @@ function desktopEvidence(
         if (closed) fact = { kind: "closed", window: target };
         else if (effect === "verified") fact = wanted;
       }
-      if (observation) look(observation);
+      // A dismissed Save sheet needs independent disk evidence.
+      if (observation)
+        look(
+          observation,
+          completed && effect !== "unknown" && result.filePanelSubmitted !== "save",
+        );
       // Input that may still be arriving needs a later look at the window it was sent to.
       if (!completed)
         unsettled.push({
@@ -906,6 +930,9 @@ export function bindDesktop(
   const written = reading ? undefined : options.written;
   /** From the first input that could save, an empty list of written files is news too. */
   let mayHaveSaved = false;
+  // A refused launch consumes the snapshot, but not earlier proof or disk observations.
+  // Only the model can match a write to the requested file and destination.
+  let observedWrite = false;
   let dialogOpen = false;
   const correcting = !!run.fileScope?.correcting;
   const tools = reading
@@ -999,6 +1026,12 @@ export function bindDesktop(
       evidence.hasRefusal() ||
       (reportingAfterRepeat && verifiedFile);
     if (partial && claim !== "observed") return;
+    if (
+      !reading &&
+      evidence.hasRefusal() &&
+      (observedWrite || evidence.hasProof() || evidence.hasReadback())
+    )
+      return "partial";
     // A report phrased as an observation can still describe a file change
     // we independently verified. An unresolved sibling always takes priority.
     if (!partial && fileReport === "effect") return "verified";
@@ -1243,13 +1276,16 @@ export function bindDesktop(
       }
       if (replan || refusedGesture || repeatedRefusal)
         desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
+      const filesWritten = mayHaveSaved ? written?.list() : undefined;
+      observedWrite = !!filesWritten?.files.some((file) => !file.unfinished);
+
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
         // There is no tool to press them with.
         ...(oneLook && { menuCommands: undefined, menuNote: undefined }),
         ...observationOnly(),
-        ...(mayHaveSaved && { filesWritten: written?.list() }),
+        ...(mayHaveSaved && { filesWritten }),
         ...(replan && { repeatedRoute: true }),
         ...((replan || refusedGesture || repeatedRefusal) && {
           repetition: refusedGesture
@@ -1538,6 +1574,10 @@ export function bindDesktop(
     };
     if (name === ASK_TO_BUY) {
       seenSinceAnswer = new Set();
+      evidence.awaitingPurchaseAnswer();
+      // Earlier writes remain in the history. They cannot establish anything
+      // about the click for which the owner is now being asked.
+      mayHaveSaved = observedWrite = false;
       if (group) group.isAnswered = true;
       return desktopObservation({
         data: await askToBuy(options.authorize, args, signal),
@@ -1613,7 +1653,6 @@ export function bindDesktop(
     const early = opening && options.early && (await options.early.take(name, args));
     const hadDialog = dialogOpen;
     const maySave = kind === "action" && canSave(name, args);
-    mayHaveSaved ||= maySave;
     if (kind === "action") written?.input();
     const result =
       early ||
@@ -1638,6 +1677,8 @@ export function bindDesktop(
       dialogOpen = shown.elements.some(({ role }) => role === "dialog");
     }
     if (result.kind === "action") {
+      // Unknown delivery can still write a file. A refused input cannot.
+      mayHaveSaved ||= maySave;
       // An app closes its save sheet, or the whole window, or answers the shortcut, a moment
       // before the file is there.
       const closed = !shown || !dialogOpen;
