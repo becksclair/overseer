@@ -482,12 +482,13 @@ export type OutboundErrandOrchestratorOptions = {
   researchSourceTimeoutMs?: number;
   researchTotalTimeoutMs?: number;
   now?: () => Date;
+  /** Also when the venue has called back. `summary` is what the owner is told of it. */
   onWrapUpComplete?: (
-    result: OutboundErrandWrapUpResult,
+    result: OutboundErrandWrapUpResult | InboundCallbackWrapUpResult,
     origin: Pick<
       PendingOutboundCallContext,
       "originatingSessionId" | "originatingGeneration" | "createdAt"
-    >,
+    > & { summary: string },
   ) => void;
   onError?: (error: unknown) => void;
 };
@@ -5395,6 +5396,7 @@ export class OutboundErrandOrchestrator {
         originatingSessionId,
         originatingGeneration,
         createdAt,
+        summary: formatOwnerSummaryMessage(outcome),
       });
       this.#tryDrainQueuedOwnerCallback();
       return wrapUp;
@@ -5863,7 +5865,7 @@ export class OutboundErrandOrchestrator {
         ownerChatPosted,
       });
 
-      return {
+      const wrapUp: InboundCallbackWrapUpResult = {
         errandId: updatedErrand.errandId,
         phoneSessionId: input.phoneSessionId,
         matchConfidence,
@@ -5874,6 +5876,13 @@ export class OutboundErrandOrchestrator {
         inboxUpserted: inboxRes.executed,
         hindsightRetained,
       };
+      this.#options.onWrapUpComplete?.(wrapUp, {
+        originatingSessionId: updatedErrand.originatingSessionId,
+        originatingGeneration: updatedErrand.brief?.originatingGeneration,
+        createdAt: updatedErrand.createdAt,
+        summary: formatOwnerSummaryMessage(outcome, { isCallback: true }),
+      });
+      return wrapUp;
     } finally {
       finishCallback?.();
       this.#inFlightInboundSessions.delete(input.phoneSessionId);

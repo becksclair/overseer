@@ -13,7 +13,8 @@ export interface LateOutcomeClient {
 export function createLateOutcomeClient(options: {
   storage: Pick<Storage, "getItem" | "setItem">;
   render(information: string): void;
-  reenter?(information: string): void;
+  /** Gives the voice the outcome of work from an earlier call. */
+  reenter(information: string): void;
 }): LateOutcomeClient {
   const rendered = new Set<string>();
   const pending = new Map<string, { resolve(value: boolean): void; reject(error: Error): void }>();
@@ -58,12 +59,10 @@ export function createLateOutcomeClient(options: {
       );
       if (!previouslySurfaced && !rendered.has(delivery.deliveryId)) {
         rendered.add(delivery.deliveryId);
-        if (delivery.payload.outcome.presentation === "automatic_reentry") {
-          options.reenter?.(delivery.payload.outcome.information);
-          options.render(
-            `Continuing with completed result: ${delivery.payload.outcome.information}`,
-          );
-        } else options.render(delivery.payload.outcome.information);
+        const { information, presentation } = delivery.payload.outcome;
+        // The chat already shows how the work ended, so only the voice is given it.
+        if (presentation === "automatic_reentry") options.reenter(information);
+        else options.render(information);
       }
       return delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
     },
