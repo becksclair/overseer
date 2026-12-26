@@ -16,14 +16,14 @@ const READERS = {
 export type OwnerSource = keyof typeof READERS;
 export const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
 
-/** The sources that a turn has no tool of its own for. */
+/** The sources that none of these tools looks through. */
 export const missingSources = (tools: ReadonlySet<string>) =>
   OWNER_SOURCES.filter((source) => !tools.has(READERS[source]));
 
 export type TurnSources = {
   /** Every tool bound to the turn, also those that wait behind a search. */
   tools: ReadonlySet<string>;
-  /** What the daemon has a tool for, whether or not this turn got it. */
+  /** What the daemon has such a tool for, whether or not this turn got it. */
   connected: Readonly<Record<OwnerSource, boolean>>;
   /** Whether a general worker that the turn starts can read the owner's notes. */
   workerReadsNotes: boolean;
@@ -34,7 +34,8 @@ export type TurnSources = {
   lackedBefore: readonly OwnerSource[];
   /** Whether Overseer reads the owner's errand lists from the notes. */
   listsInNotes: boolean;
-  enabledPlugins: readonly string[];
+  /** The plugins that a worker can use now, as far as that is known. */
+  usablePlugins: readonly string[];
   /** What the voice assistant of the call that is under way was given. */
   voiceHas: readonly AmbientSource[];
   /** The call shares the device's calendar, which the device context already explains. */
@@ -69,13 +70,15 @@ export function sourceFacts(turn: TurnSources): string | undefined {
   if (unseen.length)
     facts.push(
       tools.size
-        ? `This turn has no tool, loaded or deferred, for the owner's ${or.format(unseen)}.`
+        ? `This turn has no tool, loaded or deferred, that searches the owner's ${or.format(unseen)}.`
         : `This turn has no tools, so it cannot look at the owner's ${or.format(unseen)}.`,
       "What is there is unknown here, not empty.",
     );
 
   if (back.length)
-    facts.push(`This turn has tools, loaded or deferred, for the owner's ${and.format(back)}.`);
+    facts.push(
+      `This turn has tools, loaded or deferred, that search the owner's ${and.format(back)}.`,
+    );
 
   const told = new Set(turn.voiceHas.flatMap(ambientKinds));
   const heard = unseen.filter((source) => told.has(source));
@@ -85,7 +88,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
     );
 
   for (const source of mayStartWorker ? unseen : []) {
-    const plugins = turn.enabledPlugins.filter((plugin) => {
+    const plugins = turn.usablePlugins.filter((plugin) => {
       const kinds = pluginSources(plugin);
       return Array.isArray(kinds) && kinds.some(({ kind }) => kind === source);
     });

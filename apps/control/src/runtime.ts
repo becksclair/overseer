@@ -284,6 +284,7 @@ import {
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
+import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import { missingSources, OWNER_SOURCES, sourceFacts, type OwnerSource } from "./source-facts.ts";
 import {
   callOf,
@@ -3619,13 +3620,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connected: {
         calendar: !!options.googleCalendarRead,
         mail: !!options.fastmailRead,
-        notes: !!options.obsidianRead?.(),
+        // Without a list of notes to search, its only tool opens one by its path.
+        notes: !!options
+          .obsidianRead?.()
+          ?.bind(() => false)
+          ?.tools.some(({ name }) => name === obsidianFindNotesToolName),
       },
       workerReadsNotes: options.brainSubagents?.readsNotes(sessionId) === true,
       listsInNotes: !!options.dashboardRead?.(),
-      enabledPlugins: ledger.plugins
-        .listInstallations()
-        .flatMap(({ plugin, enabled }) => (enabled ? [plugin] : [])),
+      usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
       voiceHas: [...complete, ...partial],
       voiceAnswersCalendar: complete.includes("deviceCalendar"),
       ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),

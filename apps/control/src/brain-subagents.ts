@@ -956,6 +956,30 @@ export class BrainSubagentCoordinator {
     }
   }
 
+  /**
+   * The plugins that a worker started from the owner's conversation can use: installed, enabled,
+   * and signed in where they need it. It never waits. It answers from the last inventory, or with
+   * none if there is no valid one, and looks again for the next time.
+   */
+  usablePlugins(): string[] {
+    void this.#resolvePluginInventory().catch(() => undefined);
+    const known = this.#pluginInventoryCache;
+    if (
+      known?.invalidationEpoch !== this.#pluginInventoryEpoch ||
+      known.stateFingerprint !== this.#options.stateStore.stateFingerprint()
+    )
+      return [];
+    return known.entries
+      .filter(
+        ({ pkg, enabled, oauthStatus }) =>
+          enabled &&
+          portablePluginAvailableInSession(pkg) &&
+          oauthStatus !== "disconnected" &&
+          oauthStatus !== "expired",
+      )
+      .map(({ pkg }) => pkg.name);
+  }
+
   /** Live catalog of discovered plugins merged with SQLite state, OAuth status, and active workers. */
   async listPlugins(
     voiceSessionId?: string,

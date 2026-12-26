@@ -19,6 +19,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { Ledger } from "./ledger.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { OverseerMcpOAuthProvider } from "./portable-mcp-oauth.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { z } from "zod";
@@ -36,13 +37,11 @@ const reading = (name: string) => ({
   }),
 });
 
+type Part = "calendar" | "mail" | "notes" | "note search" | "workers";
+
 /** A daemon with the owner's sources connected, unless a test leaves some of them out. */
-async function daemon(
-  asker: "phone" | "desktop",
-  setup: { without?: readonly ("calendar" | "mail" | "notes" | "workers")[] } = {},
-) {
-  const has = (source: "calendar" | "mail" | "notes" | "workers") =>
-    !setup.without?.includes(source);
+async function daemon(asker: "phone" | "desktop", setup: { without?: readonly Part[] } = {}) {
+  const has = (part: Part) => !setup.without?.includes(part);
   const deviceId = crypto.randomUUID();
   const { directory, fixture, openLedger, start } = await daemonParts(() =>
     asker === "phone" ? { kind: "device", deviceId } : { kind: "admin" },
@@ -55,12 +54,13 @@ async function daemon(
   writeFileSync(join(vault, "Groceries.md"), "- [ ] Oat milk\n");
   const notes = has("notes")
     ? await configureObsidianRead(vault, () => {}, {
-        pathsJson: JSON.stringify(["Groceries.md"]),
+        pathsJson: has("note search") ? JSON.stringify(["Groceries.md"]) : undefined,
         onInvalid: () => {},
       })
     : undefined;
   if (notes) onCleanup(() => notes[Symbol.dispose]());
 
+  const brainSubagents = has("workers") ? workers(ledger, directory, notes && vault) : undefined;
   const options = {
     ...(has("calendar") && {
       googleCalendarRead: reading(
@@ -75,11 +75,11 @@ async function daemon(
     obsidianRead: () => notes,
     dashboardRead: () => notes,
     deferredTools: new DeferredToolRegistry(),
-    ...(has("workers") && { brainSubagents: workers(ledger, directory, notes && vault) }),
+    ...(brainSubagents && { brainSubagents }),
   } satisfies Partial<OperatorRuntimeOptions>;
   const open = () => start(ledger, new RecordingT3(), true, undefined, undefined, options);
 
-  return { fixture, ledger, open };
+  return { directory, fixture, ledger, open, brainSubagents };
 }
 
 function workers(ledger: Ledger, directory: string, notesFolder?: string) {
@@ -106,17 +106,67 @@ function workers(ledger: Ledger, directory: string, notesFolder?: string) {
   });
 }
 
-const BACK = "This turn has tools, loaded or deferred, for the owner's calendar, mail, and notes.";
+type SignIn = "connected" | "expired" | "disconnected";
+
+/** Installs and enables a plugin that needs a sign-in, as Settings would. */
+async function installPlugin(
+  { directory, ledger }: Pick<Awaited<ReturnType<typeof daemon>>, "directory" | "ledger">,
+  plugin: string,
+  signIn: SignIn,
+) {
+  const root = join(directory, "plugins", plugin);
+  mkdirSync(root, { recursive: true });
+  const schemas = "https://agent-plugins.org/schemas/1.0.0";
+  const url = `https://${plugin}.invalid/mcp`;
+  writeFileSync(
+    join(root, "plugin.json"),
+    JSON.stringify({
+      $schema: `${schemas}/plugin.schema.json`,
+      name: plugin,
+      description: "Fixture connector",
+    }),
+  );
+  writeFileSync(
+    join(root, "mcp.json"),
+    JSON.stringify({
+      $schema: `${schemas}/mcp.schema.json`,
+      mcpServers: {
+        main: {
+          type: "streamable-http",
+          url,
+          extensions: { "com.openai": { auth: { type: "oauth", client: { mode: "dcr" } } } },
+        },
+      },
+    }),
+  );
+  if (signIn !== "disconnected")
+    await new OverseerMcpOAuthProvider({
+      stateDirectory: join(directory, "plugin-state"),
+      id: { plugin, server: "main" },
+      serverUrl: url,
+      interactive: true,
+    }).saveTokens({
+      access_token: "fixture",
+      token_type: "Bearer",
+      ...(signIn === "connected" ? { refresh_token: "fixture" } : { expires_in: 0 }),
+    });
+  ledger.plugins.upsertInstallation({ plugin, enabled: true });
+}
+
+const BACK =
+  "This turn has tools, loaded or deferred, that search the owner's calendar, mail, and notes.";
 const factsOf = (deviceContext: string) => deviceContext.split("\n\n").slice(1).join("\n\n");
 
 /** Types one request and returns what the Brain was told about the turn it runs in. */
 async function typed(
   asker: "phone" | "desktop",
-  setup: Parameters<typeof daemon>[1] & { plugins?: readonly string[] } = {},
+  setup: Parameters<typeof daemon>[1] & { plugins?: Readonly<Record<string, SignIn>> } = {},
 ) {
-  const { fixture, ledger, open } = await daemon(asker, setup);
-  for (const plugin of setup.plugins ?? [])
-    ledger.plugins.upsertInstallation({ plugin, enabled: true });
+  const parts = await daemon(asker, setup);
+  const { fixture, ledger, open, brainSubagents } = parts;
+  for (const [plugin, signIn] of Object.entries(setup.plugins ?? {}))
+    await installPlugin(parts, plugin, signIn);
+  await brainSubagents?.listPlugins();
   const { runtime } = await open();
   const control = await connect(runtime.port!, "chat", {
     type: "start",
@@ -143,7 +193,7 @@ describe("what a turn knows about the sources it has", () => {
     const { facts } = await typed("phone");
     expect(facts).toBe(
       [
-        `This turn has no tool, loaded or deferred, for the owner's calendar or mail. ${NOT_EMPTY}`,
+        `This turn has no tool, loaded or deferred, that searches the owner's calendar or mail. ${NOT_EMPTY}`,
         "A request typed in the Overseer desktop app gets tools for the calendar and mail.",
         NOTES_BY_WORKER,
       ].join(" "),
@@ -152,26 +202,75 @@ describe("what a turn knows about the sources it has", () => {
 
   test("a source that no app has is not offered elsewhere", async () => {
     const { facts } = await typed("phone", { without: ["calendar", "mail"] });
-    expect(facts).toContain("no tool, loaded or deferred, for the owner's calendar or mail");
+    expect(facts).toContain(
+      "no tool, loaded or deferred, that searches the owner's calendar or mail",
+    );
     expect(facts).not.toContain("desktop app");
   });
 
   test("notes that no worker can read are out of reach too", async () => {
     const { facts } = await typed("phone", { without: ["workers"] });
-    expect(facts).toContain("for the owner's calendar, mail, or notes.");
+    expect(facts).toContain("that searches the owner's calendar, mail, or notes.");
     expect(facts).not.toContain("spawn_agent");
   });
 
   test("without a notes folder it is not sent to a worker for notes", async () => {
     const { facts } = await typed("phone", { without: ["notes"] });
-    expect(facts).toContain("for the owner's calendar, mail, or notes.");
+    expect(facts).toContain("that searches the owner's calendar, mail, or notes.");
     expect(facts).not.toMatch(/files on the computer|Groceries/u);
   });
 
-  test("an enabled plugin that reads a source is named with it", async () => {
-    const { facts } = await typed("phone", { plugins: ["google-calendar", "media-mcp"] });
+  test("where notes open only by their path, it hears that nothing searches them", async () => {
+    const without = ["note search", "workers"] as const;
+    const { facts } = await typed("desktop", { without });
+    expect(facts).toBe(
+      `This turn has no tool, loaded or deferred, that searches the owner's notes. ${NOT_EMPTY}`,
+    );
+    const phone = await typed("phone", { without });
+    expect(phone.facts).toContain("desktop app gets tools for the calendar and mail.");
+  });
+
+  test("a plugin that reads a source is named with it once it is signed in", async () => {
+    const { facts } = await typed("phone", {
+      plugins: {
+        "google-calendar": "connected",
+        gmail: "expired",
+        fastmail: "disconnected",
+        "media-mcp": "connected",
+      },
+    });
     expect(facts).toContain("A plugin worker can reach the calendar with google-calendar.");
-    expect(facts).not.toContain("media-mcp");
+    expect(facts).not.toMatch(/gmail|fastmail|media-mcp|reach the mail/u);
+  });
+
+  test("a plugin is named only once its package was found, and no turn waits for that", async () => {
+    const parts = await daemon("phone");
+    const { fixture, ledger, open, brainSubagents } = parts;
+    // Enabled, but there is no package for it.
+    ledger.plugins.upsertInstallation({ plugin: "google-calendar", enabled: true });
+    const { runtime } = await open();
+    const control = await connect(runtime.port!, "chat", { type: "start", owner: "android" });
+    const ask = async (id: string) => {
+      const count = outcomes(ledger, "chat").length;
+      control.send({ ...task("chat", control.epoch, id, `Question ${id}`), source: "android" });
+      await until(() => outcomes(ledger, "chat").length === count + 1);
+      return factsOf(fixture.requests.at(-1)!.deviceContext);
+    };
+    try {
+      await brainSubagents!.listPlugins();
+      expect(await ask("absent")).not.toContain("plugin worker");
+
+      await installPlugin(parts, "google-calendar", "connected");
+      brainSubagents!.invalidatePluginInventory();
+      // Nobody has looked since. This turn starts the look and goes on without it.
+      expect(await ask("unknown")).not.toContain("plugin worker");
+      await brainSubagents!.listPlugins();
+      expect(await ask("found")).toContain("can reach the calendar with google-calendar.");
+    } finally {
+      control.close();
+      await runtime.close();
+      ledger.close();
+    }
   });
 
   test("typed on the computer with everything there, it hears nothing about sources", async () => {
@@ -185,7 +284,7 @@ describe("what a turn knows about the sources it has", () => {
   test("typed on the computer, it hears only of the source that is missing", async () => {
     const { facts } = await typed("desktop", { without: ["calendar"] });
     expect(facts).toBe(
-      `This turn has no tool, loaded or deferred, for the owner's calendar. ${NOT_EMPTY}`,
+      `This turn has no tool, loaded or deferred, that searches the owner's calendar. ${NOT_EMPTY}`,
     );
   });
 
