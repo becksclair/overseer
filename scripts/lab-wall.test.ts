@@ -39,22 +39,6 @@ import {
 const projectRoot = resolve(import.meta.dir, "..");
 const probe = join(import.meta.dir, "lab-wall-probe.ts");
 
-// The tools on their own, so that a fault in the wall fails these tests and does not skip them. CI's
-// job for the wall sets OVERSEER_TEST_REQUIRE_WALL, and there nothing is skipped for a missing tool.
-const canWall =
-  Boolean(process.env.OVERSEER_TEST_REQUIRE_WALL) ||
-  (process.platform === "linux" &&
-    process.arch === "x64" &&
-    ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/sbin/nft", "/usr/bin/bwrap"].every((tool) =>
-      existsSync(tool),
-    ) &&
-    Bun.spawnSync(
-      // prettier-ignore
-      ["/usr/bin/keyctl", "session", "-", "/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw", "--host-lo-to-ns-lo",
-        "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--",
-        "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "/usr/bin/true"],
-    ).success);
-
 const made: string[] = [];
 const scratch = async (parent: string, name: string) => {
   const folder = await mkdtemp(join(parent, name));
@@ -65,6 +49,35 @@ afterAll(async () => {
   for (const path of made) await rm(path, { recursive: true, force: true });
 });
 
+/** What stops a lab behind the wall here, as the wall says it, or nothing where one starts. */
+async function whatStopsTheWall() {
+  try {
+    const folder = await scratch(tmpdir(), "lab-wall-start-");
+    const home = join(folder, "home");
+    await mkdir(home);
+    const log = join(folder, "said.log");
+    await using said = await open(log, "w");
+    const walled = await spawnWalled({
+      command: ["/usr/bin/true"],
+      home,
+      env: {},
+      calls: [],
+      serves: [await freePort()],
+      output: said.fd,
+    });
+    const code = await walled.exited;
+    if (code) return `It ended with ${code}: ${await readFile(log, "utf8")}`;
+  } catch (error) {
+    return String(error);
+  }
+}
+
+// CI's job for the wall sets OVERSEER_TEST_REQUIRE_WALL, so that nothing is skipped there and
+// whatever stops the wall fails these tests. Elsewhere they skip, and say why.
+const stopped = process.env.OVERSEER_TEST_REQUIRE_WALL ? undefined : await whatStopsTheWall();
+if (stopped) console.warn(`The wall's tests are skipped. ${stopped}`);
+const canWall = !stopped;
+
 const keyctl = (...args: string[]) => Bun.spawnSync(["/usr/bin/keyctl", ...args]);
 
 const serve = (host: string, text: string) =>
@@ -74,6 +87,9 @@ test("a lab does not start where there is no wall", () => {
   expect(() => assertWall("darwin")).toThrow("no wall on macOS");
   expect(() => assertWall("win32")).toThrow("no wall on win32");
   expect(() => assertWall("linux", () => false, "x64")).toThrow("Nothing starts without it");
+  expect(() => assertWall("linux", (tool) => tool !== "/usr/sbin/nft", "x64")).toThrow(
+    "needs /usr/sbin/nft.",
+  );
   expect(() => assertWall("linux", () => true, "arm64")).toThrow("x86_64 only, not of arm64");
 });
 
@@ -397,6 +413,8 @@ test.skipIf(!canWall)("nothing that would open the wall is mounted", async () =>
       output: 2,
       ...more,
     });
+  // A refusal shows nothing where every folder is refused.
+  expect(await whatStopsTheWall()).toBeUndefined();
   const refused = "stays outside the wall";
   for (const write of [userInfo().homedir, projectRoot, "/", join(projectRoot, "..")])
     await expect(start({ write: [write] })).rejects.toThrow(refused);
