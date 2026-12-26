@@ -6529,14 +6529,14 @@ export class Ledger {
     });
   }
 
-  /** Whether a later call was given only that this has no result, and not why. */
+  /** Whether later calls are given only that this has no result, and not why. */
   wasToldWithoutReason(end: EventEnvelope): boolean {
     if (!isTaskEnd(end) || end.type === "TaskCompleted") return false;
     return (
       this.database
         .query<{ found: number }, [string, number, string]>(`
           SELECT 1 AS found FROM late_outcome_candidates
-          WHERE session_id = ? AND terminal_event_sequence = ? AND state != 'hidden'
+          WHERE session_id = ? AND terminal_event_sequence = ?
             AND information = ?
         `)
         .get(end.sessionId, end.sequence, lateOutcomeInformation(end)) !== null

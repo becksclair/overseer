@@ -25,6 +25,8 @@ class Calls extends FakePhoneRealtime {
   current = "";
   /** What the setup of a call waits for. */
   mayAnswer: Promise<void> | undefined;
+  /** Whether the start of a call is read once more as it is offered, as the gateway does. */
+  readsAgain = false;
   isAnalysisMode = () => false;
   readonly noted: (Fact & { providerSessionId: string })[] = [];
   noteWatch(input: Calls["noted"][number]) {
@@ -34,6 +36,7 @@ class Calls extends FakePhoneRealtime {
   override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
     const call = await super.createCall(input);
     await this.mayAnswer;
+    if (this.readsAgain) input.current!();
     return { ...call, providerSessionId: this.current };
   }
   override isCallActive(input: { voiceSessionId: string; providerSessionId: string }) {
@@ -340,6 +343,34 @@ describe("leaving Analysis Mode", () => {
     },
   );
 });
+
+test.each([
+  ["and not why", "kept-out", 1],
+  ["with the reason", undefined, 0],
+] as const)(
+  "a call that starts knowing that a job failed, %s, leaves this many alerts",
+  async (_what, sources, alerts) => {
+    const at = await mac();
+    await at.call();
+    const ends = await at.delegate(["fails", "fails"]);
+    if (sources) recordTaskSources(at.ledger.database, "mac", at.taskId(), sources);
+    await at.hangUp();
+    at.says("Talk to you later");
+    // It fails while the next call is set up, whose start then has it.
+    const { promise, resolve } = Promise.withResolvers<void>();
+    Object.assign(at.realtime, { mayAnswer: promise, readsAgain: true });
+    const isUp = at.call();
+    await until(() => at.realtime.created.length === 2);
+    await ends();
+    resolve();
+    await isUp;
+    expect(at.news()).toEqual([]);
+    at.says("The hotels did not work out.");
+    await at.hangUp();
+    await at.settled();
+    expect(at.alerts()).toHaveLength(alerts);
+  },
+);
 
 describe("after a job of an ended call that has no result", () => {
   test("the next call starts with the reason", async () => {
