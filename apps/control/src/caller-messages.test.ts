@@ -334,20 +334,25 @@ test("nothing of a caller is left once all history is deleted", async () => {
   expect(everything(ledger)).not.toContain(NUMBER);
 });
 
-test("why a request was passed on instead is noted", async () => {
-  const noted: DiagnosticFields[] = [];
-  onCleanup(
-    addDiagnosticSink({
-      record: (type, fields) => void (type === "caller.passed_on" && noted.push(fields)),
-      protect() {},
-    }),
-  );
-  const { leaveMessage } = await call();
-  await leaveMessage();
-  expect(noted).toEqual([
-    { session: "study", task: expect.any(String), reason: expect.stringMatching(/./) },
-  ]);
-});
+test.each(["waits", "hangs up at once"])(
+  "why a request was passed on instead is noted once if the caller %s",
+  async (what) => {
+    const noted: DiagnosticFields[] = [];
+    onCleanup(
+      addDiagnosticSink({
+        record: (type, fields) => void (type === "caller.passed_on" && noted.push(fields)),
+        protect() {},
+      }),
+    );
+    const { leaveMessage, hangUp } = await call();
+    const left = leaveMessage();
+    if (what !== "waits") await hangUp();
+    await left;
+    expect(noted).toEqual([
+      { session: "study", task: expect.any(String), reason: expect.stringMatching(/./) },
+    ]);
+  },
+);
 
 test("a Reset takes back what nobody has brought up yet", async () => {
   const { ledger, owner, leaveMessage, notices } = await call();
@@ -553,11 +558,11 @@ async function cutOff(line: Awaited<ReturnType<typeof phoneLine>>) {
   return caller;
 }
 
-describe("a caller cut off by a restart while the provider is asked again", () => {
+describe("a caller whose call is over before the answer", () => {
   const FOUND = "The lemon trees arrive on Monday.\nSomebody can call back then.";
   const UNHEARD = "but the caller has not heard the answer.";
 
-  test("leaves the owner their words and the answer, once", async () => {
+  test("leaves the owner their words and the answer once if a restart cut them off", async () => {
     const line = await phoneLine();
     const caller = await cutOff(line);
     await line.restart(() => line.follow([{ says: FOUND }]));
@@ -567,7 +572,7 @@ describe("a caller cut off by a restart while the provider is asked again", () =
     expect(messages).toHaveLength(1);
     const [message] = messages;
     expect(message).toContain(`Somebody called. The call came from ${NUMBER}`);
-    expect(message).toContain("Overseer restarted during the call.");
+    expect(message).toContain("Overseer restarted while it was being worked on.");
     expect(message).toContain(UNHEARD);
     expect(message).not.toContain("stopped before it was finished");
     expect(message!.split("\n\n").slice(1)).toEqual([
@@ -606,7 +611,7 @@ describe("a caller cut off by a restart while the provider is asked again", () =
     expect(await line.chat()).toEqual([]);
   });
 
-  test("is not said of a request that was finished without a restart", async () => {
+  test("leaves the same if they hung up", async () => {
     const line = await phoneLine();
     line.follow([{ says: FOUND }]);
     const release = line.keepBusy();
@@ -616,7 +621,26 @@ describe("a caller cut off by a restart while the provider is asked again", () =
     await caller.hangUp();
     release();
     await caller.ended();
-    expect(await line.chat()).toEqual([]);
+    await until(async () => (await line.chat()).length > 0);
+
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain("but the call was over before the caller heard the answer.");
+    expect(messages[0]).not.toContain("restarted");
+    expect(messages[0]).toContain(`> Caller: ${MESSAGE}`);
+    expect(messages[0]).toContain("> Somebody can call back then.");
+    await line.restart();
+    expect(await line.chat()).toEqual(messages);
+  });
+
+  test("leaves nothing if they were given the answer on the call", async () => {
+    const line = await phoneLine();
+    line.follow([{ says: FOUND }]);
+    const caller = await line.ring("caller");
+    await caller.ask(...CALLER);
+    await caller.ended();
+    await until(() => caller.heard().includes("lemon trees arrive"));
+    await caller.hangUp();
     await line.restart();
     expect(await line.chat()).toEqual([]);
   });
