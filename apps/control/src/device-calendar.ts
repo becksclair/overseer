@@ -58,19 +58,18 @@ export function eventVersion(event: {
 
 type Answered = { status?: string; responseStatus?: string; availability?: string };
 
-/** What sets an event apart from one that the owner goes to, or nothing if none of it is known. */
-export function eventMarks(
-  { status, responseStatus, availability }: Answered,
-  locale: VoiceLocale,
-): string {
+/** What sets an event apart from one that the owner goes to, as far as it is known. */
+function marksOf({ status, responseStatus, availability }: Answered, locale: VoiceLocale) {
   const isEs = locale === "es-ES";
-  const marks = [
-    status === "tentative" && (isEs ? "tentativo" : "tentative"),
-    responseStatus === "declined" && (isEs ? "invitación rechazada" : "invitation declined"),
-    availability === "free" && (isEs ? "marcado como libre" : "marked as free"),
-  ].filter(Boolean);
-  return marks.length ? ` (${marks.join("; ")})` : "";
+  return [
+    status === "tentative" ? (isEs ? "tentativo" : "tentative") : [],
+    responseStatus === "declined" ? (isEs ? "invitación rechazada" : "invitation declined") : [],
+    availability === "free" ? (isEs ? "marcado como libre" : "marked as free") : [],
+  ].flat();
 }
+const inBrackets = (marks: string[]) => (marks.length ? ` (${marks.join("; ")})` : "");
+export const eventMarks = (event: Answered, locale: VoiceLocale) =>
+  inBrackets(marksOf(event, locale));
 
 export type TimeUntil = { at: string; hours: number; minutes: number };
 
@@ -149,21 +148,28 @@ export function deviceCalendarItems(
     );
 
   // Two calendars of the device can show one event, and the owner may have answered in only one.
-  const marks = new Map<string, Set<string>>();
+  const copies = new Map<string, DeviceCalendar["events"]>();
   for (const { event } of rows) {
     const fact = eventVersion(event);
-    marks.set(fact, (marks.get(fact) ?? new Set()).add(eventMarks(event, locale)));
+    copies.set(fact, [...(copies.get(fact) ?? []), event]);
   }
   const items = new Map<string, AmbientItem>();
   for (const { past, start, end, first, when, event } of rows) {
     const fact = eventVersion(event);
-    const found = marks.get(fact);
-    if (!found) continue;
-    marks.delete(fact);
-    const isPartly = found.size > 1 && found.has("");
+    const same = copies.get(fact);
+    if (!same) continue;
+    copies.delete(fact);
+    // Whoever accepted in one of them goes.
+    const isAccepted = same.some(({ responseStatus }) => responseStatus === "accepted");
+    const found = same.map((copy) =>
+      marksOf(isAccepted ? { ...copy, responseStatus: undefined } : copy, locale),
+    );
+    const all = [...new Set(found.flat())].toSorted();
+    const partly = all.filter((mark) => !found.every((marks) => marks.includes(mark)));
     const marked =
-      [...found].toSorted().join("") +
-      (isPartly ? (es ? " (no en todos los calendarios)" : " (not in every calendar)") : "");
+      inBrackets(all.filter((mark) => !partly.includes(mark))) +
+      inBrackets(partly) +
+      (partly.length ? (es ? " (no en todos los calendarios)" : " (not in every calendar)") : "");
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = first + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + start : name;

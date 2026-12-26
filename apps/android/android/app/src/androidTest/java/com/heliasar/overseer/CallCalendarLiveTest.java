@@ -10,6 +10,7 @@ import android.os.Build;
 import android.content.Context;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.provider.CalendarContract.Attendees;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -130,9 +131,7 @@ public class CallCalendarLiveTest {
         assertEquals("free", free.getString("availability"));
         assertFalse(free.has("responseStatus"));
 
-        shell("content insert --uri content://com.android.calendar/attendees --bind event_id:i:" + event()
-            + " --bind attendeeEmail:s:" + ACCOUNT + " --bind attendeeStatus:i:2"
-            + " --bind attendeeRelationship:i:1 --bind attendeeType:i:1");
+        answer(ACCOUNT, Attendees.ATTENDEE_STATUS_DECLINED);
         JSONObject declined = next().getJSONArray("events").getJSONObject(0);
         assertEquals("Synthetic lunch", declined.getString("title"));
         assertEquals("declined", declined.getString("responseStatus"));
@@ -140,6 +139,29 @@ public class CallCalendarLiveTest {
 
         startWatch(false);
         assertEquals(0, next().getJSONArray("events").length());
+    }
+
+    @Test public void anAnswerInACalendarThatSomebodySharesIsNotSent() throws Exception {
+        String partner = "partner@example.invalid";
+        calendar = createCalendar("shared", partner);
+        insert("Synthetic dinner");
+        answer(partner, Attendees.ATTENDEE_STATUS_ACCEPTED);
+        startWatch();
+        String both = next().getJSONArray("events").toString();
+        assertTrue(both, both.contains("Synthetic lunch") && both.contains("Synthetic dinner"));
+        assertFalse(both, both.contains("responseStatus"));
+
+        shell("content update --uri content://com.android.calendar/attendees --bind attendeeStatus:i:"
+            + Attendees.ATTENDEE_STATUS_DECLINED + " --where \"event_id=" + event() + "\"");
+        String own = next().getJSONArray("events").toString();
+        assertTrue(own, own.contains("Synthetic lunch"));
+        assertFalse(own, own.contains("Synthetic dinner"));
+    }
+
+    private void answer(String attendee, int status) throws Exception {
+        shell("content insert --uri content://com.android.calendar/attendees --bind event_id:i:" + event()
+            + " --bind attendeeEmail:s:" + attendee + " --bind attendeeStatus:i:" + status
+            + " --bind attendeeRelationship:i:1 --bind attendeeType:i:1");
     }
 
     private void startWatch() { startWatch(true); }
@@ -154,10 +176,12 @@ public class CallCalendarLiveTest {
         });
     }
 
-    private String createCalendar(String name) throws Exception {
+    private String createCalendar(String name) throws Exception { return createCalendar(name, ACCOUNT); }
+
+    private String createCalendar(String name, String owner) throws Exception {
         shell("content insert --uri " + CALENDARS + " --bind account_name:s:" + ACCOUNT
             + " --bind account_type:s:LOCAL --bind name:s:" + name + " --bind calendar_displayName:s:" + name
-            + " --bind calendar_access_level:i:700 --bind ownerAccount:s:" + ACCOUNT
+            + " --bind calendar_access_level:i:700 --bind ownerAccount:s:" + owner
             + " --bind visible:i:1 --bind sync_events:i:1 --bind calendar_timezone:s:UTC");
         return id("calendars", "account_name='" + ACCOUNT + "' AND name='" + name + "'");
     }

@@ -790,6 +790,26 @@ test("the phone's own calendar says what Bex declined, and no time is counted do
   );
 });
 
+test.each(["is in Google too", "is only on the phone"])(
+  "what Bex accepted is not declined because another calendar says so (%s)",
+  async (where) => {
+    const day = await startDay();
+    const lunch = { title: "Lunch", start: at("14:00"), endExclusive: at("15:00") };
+    day.world.google = where === "is in Google too" ? [lunch] : [];
+    await day.call();
+    day.shareCalendar([
+      { ...lunch, responseStatus: "accepted" },
+      { ...lunch, responseStatus: "declined" },
+      { title: "Late film", start: at("22:00"), endExclusive: at("23:30") },
+    ]);
+    await day.told("Late film");
+    await day.speak();
+    const told = words(day.take());
+    expect(told).toContain("Until 14:00 it is 5 h 0 min.");
+    expect(told).not.toContain("declined");
+  },
+);
+
 test("a time that Google already moved is not counted down to from the phone's older copy", async () => {
   const day = await startDay();
   await day.call();

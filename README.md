@@ -1163,8 +1163,10 @@ On Android and iPad enable **Share calendar in private OpenAI calls** and grant 
 access. Android uses visible calendars. On iPad use **Choose calendars** to select the
 calendars to share. Each supported private mobile connection sends a snapshot with titles
 and times from two days ago through three days ahead, including all-day dates. Android also
-sends what you answered to an invitation and whether an event is marked as free. Kate hears of
-a declined or free event with that mark, and no time is counted down to it. While that
+sends whether an event is marked as free and, from your own calendars, what you answered to an
+invitation. In a calendar that somebody shares with you the answer is theirs and stays on the
+device. Kate hears of a declined or free event with that mark, and no time is counted down to
+it. While that
 call is live, an edited, moved or deleted event sends a fresh snapshot within about two
 seconds. The device neither reads nor watches the calendar outside these calls and never
 polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.

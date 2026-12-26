@@ -1449,6 +1449,7 @@ function isRepeated(address: string, foldedQueries: string[]): boolean {
 /** Behind the `#` stands what a page's own scripts can read, though the request leaves it out. */
 const hashOf = (address: string) => URL.parse(address)?.hash ?? "";
 const pageOf = (address: string) => pageAddress(address) ?? address;
+const hostOf = (address: string) => URL.parse(pageOf(address))?.hostname ?? "";
 /** The words alone, because a page writes its own sections with hyphens or without. */
 const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu, "");
 
@@ -1487,9 +1488,10 @@ export class WebAddresses {
     for (const { url } of results) {
       if (isRepeated(url, this.#queries)) continue;
       this.#offered.add(pageOf(url));
-      const section = lettersOf(hashOf(url));
-      if (section && !this.#queries.some((query) => lettersOf(query).includes(section)))
-        this.#give(url);
+      // A provider can only repeat words behind the `#` if the query names the page as well.
+      const [section, host] = [hashOf(url), hostOf(url)].map(lettersOf) as [string, string];
+      const isHers = (query: string) => query.includes(section) && query.includes(host);
+      if (section && !this.#queries.map(lettersOf).some(isHers)) this.#give(url);
     }
   }
 

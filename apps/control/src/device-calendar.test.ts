@@ -60,6 +60,10 @@ test("an event says what the owner answered, and one without an answer says noth
       event("Shared", 14),
       event("Shared", 14, { responseStatus: "declined" }),
       event("Shared", 14),
+      event("Tea", 15, { responseStatus: "declined" }),
+      event("Tea", 15, { responseStatus: "accepted" }),
+      event("Choir", 16, { responseStatus: "declined" }),
+      event("Choir", 16, { responseStatus: "declined", availability: "free" }),
       {
         ...event("Fair", 0),
         start: "2026-03-29",
@@ -78,6 +82,8 @@ test("an event says what the owner answered, and one without an answer says noth
     "Open",
     "Declined (invitation declined; marked as free)",
     "Shared (invitation declined) (not in every calendar)",
+    "Tea",
+    "Choir (invitation declined) (marked as free) (not in every calendar)",
   ]);
   expect(texts("es-ES")).toContain("Declined (invitación rechazada; marcado como libre)");
   expect(timeUntilPlans(snapshot.events, "UTC", now).map(({ at }) => at)).toEqual([
@@ -85,6 +91,7 @@ test("an event says what the owner answered, and one without an answer says noth
     "11:00",
     "12:00",
     "14:00",
+    "15:00",
   ]);
   expect(
     deviceCalendar.safeParse({ events: [event("Odd", 10, { responseStatus: "maybe" })] }).success,

@@ -74,11 +74,15 @@ final class CallCalendar {
                 after.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli());
         }
 
-        /** Without {@code answers}, a declined event would be told as one the owner goes to, so it stays out. */
-        JSONObject event(String title, long begin, long finish, boolean allDay, int status, int response,
+        /**
+         * {@code own} says whether the calendar is the account's own. In one that somebody shares with the owner,
+         * the answer is that person's and is not sent. A declined event is sent only with the owner's own answer,
+         * because without it the event would be told as one they go to.
+         */
+        JSONObject event(String title, long begin, long finish, boolean allDay, int status, int response, boolean own,
                 Integer availability, boolean answers) throws JSONException {
             if (status == Instances.STATUS_CANCELED ||
-                !answers && response == Attendees.ATTENDEE_STATUS_DECLINED ||
+                !(answers && own) && response == Attendees.ATTENDEE_STATUS_DECLINED ||
                 finish <= begin || finish <= (allDay ? dateStart : start) || begin >= (allDay ? dateEnd : end))
                 return null;
             JSONObject event = new JSONObject().put("title", title == null ? "" : title)
@@ -86,7 +90,7 @@ final class CallCalendar {
                 .put("allDay", allDay);
             // Putting null adds nothing, which means unknown.
             return answers
-                ? event.put("responseStatus", answer(response)).put("availability", time(availability))
+                ? event.put("responseStatus", own ? answer(response) : null).put("availability", time(availability))
                 : event;
         }
 
@@ -168,13 +172,14 @@ final class CallCalendar {
         ContentUris.appendId(uri, Math.min(window.start, window.dateStart));
         ContentUris.appendId(uri, Math.max(window.end, window.dateEnd));
         String[] columns = {Instances.TITLE, Instances.BEGIN, Instances.END, Instances.ALL_DAY,
-            Instances.STATUS, Instances.SELF_ATTENDEE_STATUS, Instances.AVAILABILITY};
+            Instances.STATUS, Instances.SELF_ATTENDEE_STATUS, Instances.IS_PRIMARY,
+            Instances.AVAILABILITY};
         JSONArray events = new JSONArray();
         try (Cursor rows = query(app, uri.build(), columns, Instances.VISIBLE + " = 1", ORDER)) {
             while (rows.moveToNext()) {
                 JSONObject event = window.event(rows.getString(0), rows.getLong(1), rows.getLong(2),
-                    rows.getInt(3) != 0, rows.getInt(4), rows.getInt(5),
-                    rows.isNull(6) ? null : rows.getInt(6), answers);
+                    rows.getInt(3) != 0, rows.getInt(4), rows.getInt(5), rows.getInt(6) != 0,
+                    rows.isNull(7) ? null : rows.getInt(7), answers);
                 if (event != null) events.put(event);
             }
         }
