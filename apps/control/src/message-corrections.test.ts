@@ -16,7 +16,7 @@ const request = `Tell ${to} that noon works.`;
 const stop = "No, wait, don't send that!";
 const mac = "mac";
 
-/** `judged` begins with the check that starts along with the job, before anything is added. */
+/** `judged` begins with the check that starts once the worker has the job, before anything is added. */
 async function preparing(from: "work" | "chat" | "call", confirm = true) {
   const judged: string[] = [];
   const check: { during?: () => Promise<void> } = {};
@@ -441,7 +441,7 @@ test.each([
   let verdict: "aligned" | "confirm" = "confirm";
   const work = await startTypedWork({
     judgeAskedMessage: async ({ arguments: given, sentBefore, saidSince }) => {
-      // Begun along with the job, before anyone knows to whom it goes.
+      // Begun once the worker has the job, before anyone knows to whom it goes.
       if (!sentBefore) return "aligned";
       const before = sentBefore.map(({ at, ...one }) => (expect(at).toMatch(/\d{4}/), one));
       judged.push({ text: JSON.parse(given).text, sentBefore: before, saidSince });

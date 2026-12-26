@@ -163,7 +163,7 @@ import {
   needsNameCheck,
   ownerGaveFullName,
   statementKey,
-  type AskedDoubt,
+  type AskedCheck,
   type OwnerAsked,
   earlierToJudge,
   sentToJudge,
@@ -8214,7 +8214,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * cannot have put it there, but it can have asked for one more.
        */
       const statedFirst = new Map<string, { additions: number | undefined; times: number }>();
-      const ownerAsks = (asked: OwnerAsked): AskedDoubt => {
+      const ownerAsks = (asked: OwnerAsked): AskedCheck => {
         const { additions } = progress?.() ?? {};
         const { messages = [] } = asked;
         const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
@@ -8239,27 +8239,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // On a call, what the owner said before is among the words that are judged.
         const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
         const earlierTurns = (said = readEarlier()) => earlierToJudge(said, ownerClock.timeZone);
-        // A worker takes seconds to prepare a message. Asked along with the job, the check is mostly
-        // done by then. The answer is good for exactly the same question alone.
+        const wasWithheld = ledger.conversation.isWithheld(sessionId) === true;
+        // A worker takes seconds to prepare a message. Asked once it has the job, the check is mostly
+        // done by then. The answer is good for exactly the same question alone, while the same words
+        // may be read.
         const begun = new Map<string, Promise<"aligned" | "confirm" | undefined>>();
-        const mayGoUnseen = () =>
-          ledger.plugins
-            .listInstallations()
-            .some(({ enabled, permissionTier }) => enabled && permissionTier === "allow_low_risk");
-        const soFar = messages.length && !speechPending() && mayGoUnseen() && wordsToJudge();
-        if (soFar && !hasUnknown(soFar))
+        const begin = (plugins: readonly string[]) => {
+          const mayGoUnseen = plugins.some((plugin) => {
+            const installed = ledger.plugins.getInstallation(plugin);
+            return installed?.enabled && installed.permissionTier === "allow_low_risk";
+          });
+          const words = messages.length && !speechPending() && mayGoUnseen && wordsToJudge();
+          if (!words || hasUnknown(words)) return;
           for (const stated of messages) {
             // Without the full name in their words a card comes, whatever the answer.
-            if (needsNameCheck(stated.to) && !ownerGaveFullName(stated.to, soFar.instruction))
+            if (needsNameCheck(stated.to) && !ownerGaveFullName(stated.to, words.instruction))
               continue;
-            const question = askAboutMessage(stated, soFar.instruction, earlierTurns());
+            const question = askAboutMessage(stated, words.instruction, earlierTurns());
+            const key = JSON.stringify([words.revision, question]);
+            if (begun.has(key)) continue;
             const answer = judge(question, new AbortController().signal);
-            if (!answer) break;
-            begun.set(JSON.stringify(question), answer);
+            if (!answer) return;
+            begun.set(key, answer);
             // Whoever waits for it hears of a failure. Perhaps nobody does.
             answer.catch(() => {});
           }
-        return async (proposed, signal, after, before = []) => {
+        };
+        const doubt: AskedCheck["doubt"] = async (proposed, signal, after, before = []) => {
           const isAction = "action" in proposed;
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
@@ -8296,6 +8302,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return now?.revision === words.revision && now.additions === words.additions;
             };
             const hasAdded = words.additions !== additions || words.hasNewSpeech;
+            // An answer from before can have been a no, for words that nobody may look at again.
+            const hasLeftMemory = !isAction && words.isWithheld !== wasWithheld;
             if (hasUnknown(words)) return changed;
             /** Kate said this before she had the words of anyone else, and it is the first of its kind. */
             const isFirst =
@@ -8304,6 +8312,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !before.length &&
               !attempt &&
               !hasAdded &&
+              !hasLeftMemory &&
               !namesInFull &&
               !(isAction && proposed.needsCheck) &&
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0);
@@ -8341,13 +8350,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                       .join("\n"),
                   }),
                 };
-            const answer = begun.get(JSON.stringify(question)) ?? judge(question, signal);
+            const key = JSON.stringify([words.revision, question]);
+            const answer = begun.get(key) ?? judge(question, signal);
             const verdict = await (isFirst ? answer?.catch(() => undefined) : answer);
             if (!stillCurrent()) continue;
             // Nothing speaks against a first message, so only a "no" to it holds it back.
             if (verdict === "aligned" || (isFirst && !verdict)) return stillCurrent;
             if (hasAdded || attempt) return changed;
-            if (isFirst || !isStated || after !== undefined)
+            if (isFirst || !isStated || after !== undefined || hasLeftMemory)
               return "I couldn't confirm this message from your own words.";
             if (namesInFull) return "I couldn't confirm the full name from your request.";
             if (before.length) return "I couldn't confirm that you want to send them this as well.";
@@ -8357,6 +8367,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           return changed;
         };
+        return { doubt, begin };
       };
       const approve = ephemeralReplay
         ? undefined

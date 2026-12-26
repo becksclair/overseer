@@ -275,6 +275,13 @@ export type AskedDoubt = (
   sentBefore?: readonly OwnerCard[],
 ) => Promise<string | undefined | (() => boolean)>;
 
+/** Checks what was stated for one job. */
+export type AskedCheck = {
+  doubt: AskedDoubt;
+  /** Starts with the messages once a worker of these plugins has the job, so that nobody waits. */
+  begin?: (plugins: readonly string[]) => void;
+};
+
 /** Whom the owner approved a message to before, when it was stated for this name. */
 export type KnownRecipients = {
   of: (plugin: string, name: string) => Recipient[];

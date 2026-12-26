@@ -556,6 +556,48 @@ test("a first message is checked while the worker prepares it, and waits for the
   expect(at.state.judged).toHaveLength(1);
 });
 
+test("the same message stated twice is checked once, and its answer stays", async () => {
+  const at = await owner();
+  at.state.verdict = "confirm";
+  // A second check would find nobody to answer it, and nothing would then hold the message back.
+  at.state.whileJudging = () => {
+    if (at.state.judged.length > 1) throw new Error("Out of reach");
+  };
+  await at.refusedOnCard({ messages: [...asked().messages, ...asked().messages] });
+  expect(at.state.judged).toHaveLength(1);
+});
+
+describe("nothing is checked early", () => {
+  test("for a job that no worker gets", async () => {
+    const at = await owner();
+    const result = await at.goes(asked(), "spawn_agent", { plugins: ["chat", "missing"] });
+    expect(result.reason).toContain("is not installed");
+    const gone = await at.goes(asked(), "send_input", { target: "ag_gone" });
+    expect(gone.reason).toContain("is not active");
+    expect(at.state.jobs).toEqual([]);
+    expect(at.state.judged).toEqual([]);
+  });
+
+  test("for a follow-up of her own, which gets a card in any case", async () => {
+    const at = await owner();
+    at.state.progress = { run: 2, additions: 0, isOwnerSilent: true };
+    await at.refusedOnCard(asked());
+    expect(at.state.judged).toEqual([]);
+  });
+
+  test("for a plugin that always asks, whatever another one may do", async () => {
+    const at = await owner();
+    at.ledger.plugins.setPermissionTier("chat", "ask");
+    at.ledger.plugins.upsertInstallation({
+      plugin: "weather",
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+    await at.refusedOnCard(asked());
+    expect(at.state.judged).toEqual([]);
+  });
+});
+
 test.each([false, true])(
   "Ask every time requires a tap to send a clear message (already sent: %s)",
   async (repeat) => {
@@ -1058,6 +1100,66 @@ test.each(["Stop. Don't send anything.", "No, Thursday.", "Tell Oskar instead."]
   },
 );
 
+const judgedWords = (at: Awaited<ReturnType<typeof onCall>>) =>
+  at.state.judged.map(({ instruction }) => instruction);
+const leavesMemory = ({ ledger }: Pick<Awaited<ReturnType<typeof onCall>>, "ledger">) => {
+  ledger.conversation.withhold("owner");
+  expect(ledger.conversation.isWithheld("owner")).toBe(true);
+};
+
+describe("a call that left memory", () => {
+  const before = "There is a letter in the box.";
+
+  test.each<[string, Sources]>([
+    ["with the job", []],
+    ["before the send", [{ kind: "mail" }]],
+  ])("gives the check %s the request alone", async (_when, given) => {
+    const at = await onCall(before);
+    leavesMemory(at);
+    at.next("fresh", request);
+    at.state.givenSources = given;
+    await at.goes(asked());
+    expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+    expect(judgedWords(at)).toEqual([request]);
+  });
+
+  test.each([
+    ["with words before the request", [before, request]],
+    ["with the request alone", [request]],
+  ])("meanwhile takes the answer with it (%s)", async (_words, words) => {
+    const at = await onCall(...words);
+    at.chat.onShown = () => {
+      leavesMemory(at);
+      at.state.verdict = "confirm";
+    };
+    await at.refusedOnCard(asked());
+    expect(judgedWords(at)).toEqual([words.join("\n"), request]);
+  });
+
+  test("meanwhile leaves no message to go by itself without a new answer", async () => {
+    const at = await onCall(before, request);
+    // It would have shown a card, for a reason that nobody may look at again.
+    at.state.verdict = "confirm";
+    at.chat.onShown = () => {
+      leavesMemory(at);
+      at.state.verdict = undefined;
+    };
+    await at.refusedOnCard(asked());
+  });
+
+  test("during the check before the send takes that answer with it", async () => {
+    const at = await onCall(before, request);
+    at.state.givenSources = [{ kind: "mail" }];
+    at.state.whileJudging = () => {
+      if (at.state.judged.length !== 1) return;
+      leavesMemory(at);
+      at.state.whileJudging = () => void (at.state.verdict = "confirm");
+    };
+    await at.refusedOnCard(asked());
+    expect(judgedWords(at)).toEqual([`${before}\n${request}`, request]);
+  });
+});
+
 test.each(["aligned", "confirm"] as const)(
   "new speech voids the first verdict and the second one is %s",
   async (second) => {
@@ -1205,7 +1307,7 @@ test("a repeated call and a restart between the claim and the result send nothin
       screen,
       () => {},
       {
-        ownerAsks: () => async () => undefined,
+        ownerAsks: () => ({ doubt: async () => undefined }),
       },
     ).forThisRun!({
       messages: ["Tuesday works.", "Yes, Tuesday."].map((text) => ({ to: ILSE.phone, text })),
@@ -1594,7 +1696,7 @@ test("withdrawing an unrelated card keeps an unknown send in the next task's his
       () => true,
       () => "no_screen",
       () => {},
-      { ownerAsks: () => async () => undefined },
+      { ownerAsks: () => ({ doubt: async () => undefined }) },
     ).forThisRun!(asked(ILSE.phone))(sendDraft("Tuesday works."));
   expect(await send(scope.taskId)).toBe(true);
   expect(await send("before")).toBe(false);
@@ -1768,7 +1870,7 @@ test.each(["done", "unknown"] as const)(
         () => true,
         () => "no_screen",
         () => {},
-        { ownerAsks: () => async () => undefined },
+        { ownerAsks: () => ({ doubt: async () => undefined }) },
       ).forThisRun!(asked(ILSE.phone, text))({
         ...sendDraft(text),
         outcome: Promise.resolve(outcome),
@@ -1816,7 +1918,7 @@ test.each(["done", "unknown", "refused"] as const)(
         () => true,
         () => "ready",
         () => {},
-        { ownerAsks: () => async () => undefined },
+        { ownerAsks: () => ({ doubt: async () => undefined }) },
       ).forThisRun!(asked(ILSE.phone))({
         ...sendDraft("Tuesday works."),
         message: {
@@ -2107,10 +2209,12 @@ test("a restart remembers the recipient even when a new draft has new words", as
       () => "no_screen",
       () => {},
       {
-        ownerAsks: () => async (_message, _signal, after) => {
-          since.push(after);
-          return () => true;
-        },
+        ownerAsks: () => ({
+          doubt: async (_message, _signal, after) => {
+            since.push(after);
+            return () => true;
+          },
+        }),
       },
     ).forThisRun!()({ ...sendDraft("Tuesday works for me."), outcome: Promise.resolve("done") });
   expect(await send(scope.taskId)).toBe(false);
@@ -2165,7 +2269,7 @@ for (const restart of [false, true]) {
           () => "ready",
           () => {},
           {
-            ownerAsks: () => async () => () => true,
+            ownerAsks: () => ({ doubt: async () => () => true }),
           },
         ).forThisRun!()({ ...sendDraft(text), outcome, signal });
       const original = "Tuesday works.";
@@ -3038,10 +3142,12 @@ test.each<[string, "done" | "unknown" | "refused" | "not_run", string, number, b
       () => (cards++, "no_screen"),
       () => {},
       {
-        ownerAsks: () => async (_asked, _signal, after) => {
-          checked.push(after);
-          return () => true;
-        },
+        ownerAsks: () => ({
+          doubt: async (_asked, _signal, after) => {
+            checked.push(after);
+            return () => true;
+          },
+        }),
       },
     ).forThisRun!(event())({
       plugin: "chat",

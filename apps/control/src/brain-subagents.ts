@@ -2824,6 +2824,7 @@ export class BrainSubagentCoordinator {
     input?: { interrupt: boolean; messagePreview: string },
   ): Promise<void> {
     const { source } = details;
+    const authorize = live.currentAuthorize;
     const abort = new AbortController();
     live.activeAbort = abort;
     live.isDeliverable = true;
@@ -2903,6 +2904,8 @@ export class BrainSubagentCoordinator {
           });
           return;
         }
+
+        if (live.pluginRuntime && !abort.signal.aborted) authorize?.jobBegan?.(live.plugins);
 
         let answerText = "";
         for (;;) {
