@@ -920,6 +920,109 @@ test("a message that was told as sent before the record said what that means is 
   ]);
 });
 
+/** What the release before this start had told the thread, which it put into words of its own. */
+const toldInOtherWords = ({ database }: Ledger, handle: string) =>
+  database.run(
+    `UPDATE brain_worker_runs SET told_json = json_set(told_json, '$.text', ?)
+     WHERE told_json IS NOT NULL`,
+    [`[${handle}] Older words for the same result.`],
+  );
+
+test.each<[string, Partial<WorkerReport> | "stops"]>([
+  ["an answer", answered],
+  ["a search without result", EMPTY],
+  ["a run that never ended", "stops"],
+])(
+  "%s that an update puts into other words is no news, and a changed fact is",
+  async (_, value) => {
+    const path = ledgerPath();
+    const stopped = Promise.withResolvers<string>();
+    cleanups.push(() => stopped.resolve("filed"));
+    const first = session(
+      async (_id, _prompt, _turn, tools) => {
+        if (value === "stops") return stopped.promise;
+        await report(tools, value);
+        return "filed";
+      },
+      { path },
+    );
+    const { data } = await first.call(
+      "spawn_agent",
+      { task_name: "Oak", message: "Reconcile Oak", wait: false, ...oak },
+      1,
+      "oak",
+    );
+    const { agentId } = data;
+    if (value === "stops") first.ledger.subagents.abandonUnsettled();
+    await until(() => first.ledger.subagents.get(agentId)?.status !== "running");
+    first.coordinator.nextResults(SESSION, 1)!.accepted();
+    const toldAt = "2026-08-01T10:01:00.000Z";
+    first.ledger.database.run("UPDATE brain_worker_runs SET told_at = ?", [toldAt]);
+    toldInOtherWords(first.ledger, agentId);
+    const { told_json: old } = first.ledger.database
+      .query<{ told_json: string }, []>("SELECT told_json FROM brain_worker_runs")
+      .get()!;
+    expect(old).toContain("Older words");
+
+    const second = workers(() => "", { path });
+    const alerted = () => second.coordinator.jobWorkers(SESSION, 1, "oak").finished[0]!.toldAt;
+    expect(second.coordinator.nextResults(SESSION, 1)).toBeUndefined();
+    expect(alerted()).toBe(toldAt);
+
+    second.ledger.database.run(
+      value === "stops"
+        ? "UPDATE brain_worker_runs SET error = 'The disk was full'"
+        : "UPDATE brain_worker_runs SET decision = 'Pay €341.10'",
+    );
+    const news = second.coordinator.nextResults(SESSION, 1)!;
+    expect(news.text).toContain(value === "stops" ? "The disk was full" : "€341.10");
+    expect(alerted()).toBeUndefined();
+    news.accepted();
+    expect(alerted()! > toldAt).toBeTrue();
+  },
+);
+
+test("a recheck that confirms the answer is no news for the thread, but was not told to its job", async () => {
+  const made = background();
+  const { coordinator, turns, next, call } = made;
+  const { data } = await hand(made, "oak", "Reconcile Oak");
+  await until(() => turns.length === 1);
+  await turns[0]!(answered);
+  next()!.accepted();
+  const told = (taskId: string) => coordinator.jobWorkers(SESSION, 1, taskId).finished;
+  expect(told("oak")).toMatchObject([{ toldAt: expect.any(String) }]);
+
+  const again = { target: data.agentId, message: "Check it once more" };
+  await call("send_input", { ...again, wait: false }, 1, "recheck");
+  await until(() => turns.length === 2);
+  await turns[1]!(answered);
+  await until(() => !coordinator.jobWorkers(SESSION, 1, "recheck").running);
+  expect(next()).toBeUndefined();
+  // So the owner is alerted that the check is done.
+  expect(told("recheck")).toMatchObject([{ toldAt: undefined, text: answered.decision }]);
+  // A job that waits for it has been told.
+  await call("wait_agent", { targets: [data.agentId] }, 1, "recheck");
+  expect(told("recheck")).toMatchObject([{ toldAt: expect.any(String) }]);
+});
+
+test("a result told before its facts were kept is judged by them from the next start on", async () => {
+  const made = background();
+  const { ledger, coordinator, turns, next } = made;
+  const { data } = await hand(made, "oak", "Reconcile Oak");
+  await until(() => turns.length === 1);
+  await turns[0]!(answered);
+  next()!.accepted();
+  const toldAt = "2026-08-01T10:01:00.000Z";
+  ledger.database.run(
+    "UPDATE brain_worker_runs SET told_json = json_remove(told_json, '$.version'), told_at = ?",
+    [toldAt],
+  );
+  expect(next()).toBeUndefined();
+  toldInOtherWords(ledger, data.agentId);
+  expect(next()).toBeUndefined();
+  expect(coordinator.jobWorkers(SESSION, 1, "oak").finished).toMatchObject([{ toldAt }]);
+});
+
 describe("a Brain thread", () => {
   test("is told of a background result once, then of its correction without the old answer", async () => {
     const { spawn, call, turns, next } = background();

@@ -87,6 +87,13 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **Not behind a slow call.** An approval card or a phone errand can take minutes. Once any other
   tool call of the request has taken three seconds, the call gets the result without its line. Kate
   may then hear of it twice, which is better than saying "not yet" about something that is done.
+- **Other words are no news.** A result counts as told by the facts it states, not by its text, so
+  an update that words it differently neither tells the thread again nor alerts the owner. Every
+  field of `WorkerResult` that the text states is a fact, a new one too. A result that was told
+  before facts were kept is judged by its text once, and by its facts from then on.
+  A recheck that files the same answer again is no news for the thread either, but the owner is
+  still alerted that it is done if the job ended without it. An earlier release does not know this
+  and tells the results of recent jobs once more after a rollback.
 - **Correction.** Only the change is sent. The old result is named by handle and number and its text
   is not repeated.
 - **Newer revision.** `source` binds a job to an exact project and revision. A later job on that
