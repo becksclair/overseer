@@ -4,6 +4,16 @@
  * silently although it corrects or adds to what she said. That is worse.
  *
  * Try a change on `--group tuning` alone, and ask `--group held` once it is final.
+ * Results with the wording of 26 December 2026, one run of each:
+ *
+ *            right   repeated   kept back
+ *   tuning   20      0          1
+ *   held     18      0          0
+ *
+ * The one kept back confirms a guess that was right. The nearest others: two notes on questions that
+ * she had answered were taken for told with 0.84 and 0.82, where it takes 0.80, and one promise that
+ * had been kept was not, with 0.66. A judge that reads only the question and her reply was tried for
+ * the notes, and kept back both of the first two that hold a correction.
  *
  * Usage: bun scripts/answered-herself-eval.ts --group tuning|held [--limit 0.01] [--price]
  *
