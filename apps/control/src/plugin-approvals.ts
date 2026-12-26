@@ -931,11 +931,14 @@ export class PluginApprovals {
         }
         return uncertain.size > 0;
       };
-      // Without a statement, another wording could be another try at the same request.
-      const beforeRequest = (cards: readonly OwnerCard[]): Delivery => {
-        let latest: Delivery = earlierDelivery(cards);
-        if (!asked?.fromDraft || latest === "possible") return latest;
-        if (uncertainAddress(cards)) return "possible";
+      // A repeat of the same words always needs a tap, even on a fresh request.
+      // Without a statement, check different words only against a fresh request
+      // since the last delivery to this person.
+      const beforeRequest = (cards: readonly OwnerCard[]): OwnerCard | "card" | undefined => {
+        if (earlierDelivery(cards)) return "card";
+        if (!asked?.fromDraft) return;
+        if (uncertainAddress(cards)) return "card";
+        let latest: OwnerCard | undefined;
         for (const card of cards) {
           if (!card.addresses || !shareOne(card.addresses, addresses)) continue;
           if (card.state === "done" && (!latest || card.since >= latest.since)) latest = card;
@@ -1027,15 +1030,15 @@ export class PluginApprovals {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated.differs;
         const previous = beforeRequest(this.#everywhere(session));
-        const confirmed = previous && previous !== "possible" ? previous : undefined;
+        const confirmed = previous === "card" ? undefined : previous;
         if (asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
-        if (stated.asked && (!doubt || stated.unproven) && previous !== "possible") {
+        if (stated.asked && (!doubt || stated.unproven) && previous !== "card") {
           const other = await asked
             .doubt(stated.asked, signal, confirmed?.since)
             .catch(() => "Nobody could check that you asked for it.");
           if (typeof other === "function") stillCurrent = other;
-          if (typeof other === "string") doubt = other;
+          if (typeof other === "string") doubt ??= other;
           else if (stillCurrent && !stillCurrent()) doubt = "You have added something since.";
           else settlesRecipient = !!stated.unproven;
         }
@@ -1045,8 +1048,7 @@ export class PluginApprovals {
         if (!doubt) {
           const tries = this.#everywhere(session);
           const earlier = beforeRequest(tries);
-          // Only a fresh request, judged solely on words after a confirmed delivery, can
-          // send the same text again. A delivery during the check invalidates that decision.
+          // A delivery during the check invalidates the decision too.
           if (
             (earlier &&
               (earlier !== confirmed || !stillCurrent || confirmed?.taskId === scope.taskId)) ||

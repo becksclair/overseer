@@ -925,7 +925,11 @@ const words = {
         unshowable: notAsked,
         busy: notAsked,
       }[state];
-      return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.`;
+      const timing =
+        isAsked && state === "done"
+          ? " If an earlier attempt failed before sending, tell the owner when this one went out."
+          : "";
+      return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.${timing}`;
     },
     answered: "Answered: ",
     empty: "Looked and found nothing: ",
@@ -1010,7 +1014,11 @@ const words = {
         unshowable: notAsked,
         busy: notAsked,
       }[state];
-      return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.`;
+      const timing =
+        isAsked && state === "done"
+          ? " Si un intento anterior falló antes del envío, indica cuándo se envió esta vez."
+          : "";
+      return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.${timing}`;
     },
     answered: "Resuelto: ",
     empty: "Ha buscado y no hay nada: ",

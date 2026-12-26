@@ -1456,11 +1456,12 @@ else, such as "Mum", the card tells you when sending will also save that address
 that plugin. Older apps that cannot show the notice approve only the one send.
 
 If a message might already have gone out, even when the plugin returned an error, you get a
-card before it goes again. This holds across calls, typed requests and restarts. After confirmed
-delivery, you can ask for the same message again in a new request. Overseer checks that you
-asked for it again using only your words since delivery. If Kate omitted the statement of who
-and what, only one message per person in that request can go out without a card, even if the
-next draft uses different words. A retry you approve that succeeds clears the earlier warning.
+card before it goes again. This holds across calls, typed requests and restarts. Sending the
+same words to the same person again always takes a tap, even if you ask again later. If Kate
+omitted the statement of who and what, only one message per person in that request can go out
+without a card, even if the next draft uses different words. A card for a different message
+warns you about an uncertain earlier send to the same person. Approving it and having it go
+through clears that general warning. The original words keep their own delivery history.
 
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
@@ -1469,7 +1470,8 @@ that mail, your answer to Ilse goes to them without a card.
 
 If Kate has already seen outside text, such as unread messages at the start of a call, Overseer checks
 the proposed message against your own words. It also checks when Kate gives a multi-part name,
-since a search by full name can hide someone with the same first name. If Kate left the recipient
+since a search by full name can hide someone with the same first name. The full name must
+appear in your own words for it to settle who you meant. If Kate left the recipient
 and text out of the handoff, the check uses the reviewed draft. Anything you say or type in the
 conversation before sending counts, even on another device or while your request is queued.
 If you add something during the check, Overseer checks once more. If the result is still unsettled,

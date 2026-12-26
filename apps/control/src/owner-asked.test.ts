@@ -57,7 +57,7 @@ function chatPlugin() {
     drafts: [] as { to: Contact; text: string }[],
     sent: [] as string[],
     /** What the plugin does with a send that arrived. */
-    answer: "sent" as "sent" | "error" | "none" | "lateError",
+    answer: "sent" as "sent" | "error" | "none" | "lateError" | "lostReply",
     /** Changes what the draft says once someone looks at it. */
     onShown: undefined as undefined | (() => void),
   };
@@ -150,6 +150,14 @@ function chatPlugin() {
           onsessioninitialized: (id) => void sessions.set(id, transport!),
         });
         await build().connect(transport);
+      }
+      if (state.answer === "lostReply" && request.method === "POST") {
+        const call = await request.clone().json();
+        if (call.params?.name === "send_draft") {
+          const sent = await transport.handleRequest(request);
+          await sent.text();
+          return new Response("No reply from the plugin", { status: 502 });
+        }
       }
       return transport.handleRequest(request);
     },
@@ -486,7 +494,9 @@ test.each<[string, string, Contact[], string]>([
   // Not even a check that lets everything pass makes up for it.
   at.state.givenSources = [{ kind: "mail" }];
   const { reason, args } = await at.refusedOnCard(asked(to));
-  expect(reason).toMatch(/Nothing shows that this is|does not go to one person alone/);
+  expect(reason).toMatch(
+    /Nothing shows that this is|More than one person matches|does not go to one person alone/,
+  );
   expect(args.message.recipient.name).toBeString();
 });
 
@@ -516,7 +526,7 @@ test.each<[string, string, Contact[]]>([
     [ILSE, { name: "Ilse's party", phone: null, kind: "group" }],
   ],
 ])("%s is that person", async (_case, to, contacts) => {
-  const at = await owner();
+  const at = await owner(`Tell ${to} that Tuesday works.`);
   at.chat.contacts = contacts;
   await at.goes(asked(to));
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
@@ -536,7 +546,7 @@ test("a number that the owner gave settles who it is, if it is all there", async
 });
 
 test("what the owner declined does not go out later in the request, however it is shown", async () => {
-  const at = await owner();
+  const at = await owner("Tell Ilse Brandt that Tuesday works.");
   at.state.script = sends(ILSE);
   await at.refusedOnCard(asked());
   at.state.script = job();
@@ -622,7 +632,7 @@ test("a name that nothing shows needs a card once, and is known after the owner 
 });
 
 test("a contact is found under its new name and no longer under the old one", async () => {
-  const at = await owner();
+  const at = await owner("Tell Ilse Falk that Tuesday works.");
   at.chat.contacts = [{ ...ILSE, name: "Ilse Falk" }];
   await at.goes(asked("Ilse Falk"));
   expect(at.chat.sent).toHaveLength(1);
@@ -1623,13 +1633,16 @@ test.each([false, true])(
     at.chat.contacts = [ILSE, ILSE_SOMMER];
     // Even a search for the full name alone can hide a namesake.
     at.state.script = looksUp(ILSE.name) + sends(ILSE);
-    at.state.verdict = clarified ? "aligned" : "confirm";
-    if (clarified) await at.goes(asked(ILSE.name));
-    else await at.refusedOnCard(asked(ILSE.name));
+    if (clarified) {
+      await at.goes(asked(ILSE.name));
+      expect(at.state.judged).toMatchObject([
+        { instruction: turns.join("\n"), arguments: { recipient: ILSE.name } },
+      ]);
+    } else {
+      await at.refusedOnCard(asked(ILSE.name));
+      expect(at.state.judged).toEqual([]);
+    }
     expect(at.chat.sent).toHaveLength(clarified ? 1 : 0);
-    expect(at.state.judged).toMatchObject([
-      { instruction: turns.join("\n"), arguments: { recipient: ILSE.name } },
-    ]);
   },
 );
 
@@ -1845,12 +1858,14 @@ test("only a confirmed retry approved on a card retires the warning", async () =
     }
     setSystemTime(Date.now() + 7 * 86400_000);
     at.next("a-week-later", request);
-    await at.goes(asked());
+    const again = at.handOver(asked());
+    const approved = await at.card();
+    expect(approved.reason).toContain("has already been sent");
+    expect(approved.reason).not.toContain("may already have been sent");
+    at.answer(approved.approvalId, "approve");
+    await again;
     expect(at.chat.sent).toHaveLength(3);
-    expect(at.state.judged.at(-1)).toMatchObject({
-      instruction: request,
-      arguments: { previousDelivery: true },
-    });
+    expect(at.state.judged).toEqual([]);
   } finally {
     setSystemTime();
   }
@@ -2051,3 +2066,80 @@ test.each([true, false])(
     expect(card.args.message?.mayAlreadyBeSent).not.toBe(true);
   },
 );
+
+for (const [name, first, question, text] of [
+  ["Teo", "Tell Teo the paper is here.", "Has he got it?", "The paper is here."],
+  ["Mara", "Write Mara that I'm outside.", "What did she say to that?", "I'm outside."],
+] as const) {
+  test.each(["done", "unknown", "refused", "failed"] as const)(
+    `a question about the message to ${name} after %s`,
+    async (state) => {
+      const at = await onCall(first);
+      const person = { name, phone: ILSE.phone };
+      at.chat.contacts = [person];
+      const deliver = looksUp(name) + sends(person, text);
+      at.state.script =
+        state === "failed" ? 'throw new Error("Stopped before preparing a draft");' : deliver;
+      if (state === "unknown") at.chat.answer = "lostReply";
+      if (state === "refused") at.chat.answer = "error";
+      await at.goes();
+      const attempts = at.ledger.database
+        .query("SELECT state FROM approved_cards WHERE sends_message = 1")
+        .all();
+      expect(attempts).toEqual(state === "failed" ? [] : [{ state }]);
+      const sent = state === "done" || state === "unknown" ? [`${person.phone}: ${text}`] : [];
+      expect(at.chat.sent).toEqual(sent);
+
+      setSystemTime(Date.now() + 60_000);
+      try {
+        at.next("follow-up", question);
+        at.chat.answer = "sent";
+        at.state.script = deliver;
+        at.state.judged.length = 0;
+        if (state === "failed") {
+          const result = await at.goes();
+          expect(at.state.judged).toMatchObject([{ instruction: first + "\n" + question }]);
+          expect(at.chat.sent).toEqual([`${person.phone}: ${text}`]);
+          expect(JSON.stringify(result)).toContain("tell the owner when this one went out");
+        } else {
+          const card = await at.refusedOnCard();
+          expect(card.reason).toContain(
+            state === "done" ? "has already been sent" : "may already have been sent",
+          );
+          expect(at.state.judged).toEqual([]);
+          expect(at.chat.sent).toEqual(sent);
+        }
+      } finally {
+        setSystemTime();
+      }
+    },
+  );
+}
+
+test.each([true, false])(
+  "Mara alone does not choose Mara Stenholm (statement: %s)",
+  async (statement) => {
+    const at = await onCall("Tell Mara the prints are ready.");
+    const stenholm = { name: "Mara Stenholm", phone: ILSE.phone };
+    at.chat.contacts = [stenholm, { name: "Mara Berger", phone: OSKAR.phone }];
+    const text = "The prints are ready.";
+    at.state.script = looksUp(statement ? stenholm.name : "Mara") + sends(stenholm, text);
+    const card = await at.refusedOnCard(statement ? asked(stenholm.name, text) : undefined);
+    expect(card.args.message.recipient).toMatchObject({
+      name: stenholm.name,
+      number: stenholm.phone,
+    });
+    expect(card.reason).toContain("full name");
+    expect(at.state.judged).toEqual([]);
+    expect(at.chat.sent).toEqual([]);
+  },
+);
+
+test("identical names in a listing cannot fall back to a number chosen by the worker", async () => {
+  const at = await onCall("Tell Ilse Brandt that Tuesday works.");
+  at.chat.contacts = [ILSE, OTHER_ILSE];
+  const card = await at.refusedOnCard();
+  expect(card.reason).toContain("More than one person");
+  expect(card.args.message.recipient.number).toBe(ILSE.phone);
+  expect(at.state.judged).toEqual([]);
+});

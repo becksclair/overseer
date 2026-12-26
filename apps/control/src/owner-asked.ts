@@ -67,6 +67,15 @@ function addressKey(address: string): string {
 export const needsNameCheck = (to: string) =>
   !PHONE_NUMBER.test(to) && !to.includes("@") && nameWords(to).length > 1;
 
+/** A full name the model proposes must occur in the owner's own words.
+ * This only verifies the spelling of an identity. The judge still decides whom
+ * the owner meant and whether they asked for the message. */
+export function ownerGaveFullName(to: string, instruction: string): boolean {
+  const name = nameWords(to);
+  const given = nameWords(instruction);
+  return given.some((_, start) => name.every((part, i) => given[start + i] === part));
+}
+
 /** Someone whom a plugin lists, under a name and an address. */
 type Listed = {
   name: string;
@@ -80,7 +89,7 @@ type Listed = {
  * Whether the listed people show that `address` belongs to whom `to` names. The full name has to be
  * theirs alone. A part of it, such as a first name, has to be in nobody else's.
  */
-function isShown(to: string, address: string, listed: readonly Listed[]): boolean {
+function isShown(to: string, address: string, listed: readonly Listed[]): boolean | "ambiguous" {
   const called = nameWords(to);
   if (!called.length) return false;
   const hasFullName = ({ name }: Listed) => nameWords(name).join(" ") === called.join(" ");
@@ -89,11 +98,12 @@ function isShown(to: string, address: string, listed: readonly Listed[]): boolea
   const isFull = called.length > 1 && known.some(hasFullName);
   const startsSo = ({ name }: Listed) => called.every((word, at) => nameWords(name)[at] === word);
   if (!known.some(startsSo)) return false;
-  return listed.every(
+  const another = listed.some(
     (one) =>
-      isIt(one) ||
-      !(isFull ? hasFullName(one) : called.every((word) => nameWords(one.name).includes(word))),
+      !isIt(one) &&
+      (isFull ? hasFullName(one) : called.every((word) => nameWords(one.name).includes(word))),
   );
+  return another ? "ambiguous" : true;
 }
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -213,6 +223,8 @@ export type Match = {
   differs?: string;
   /** Only this is not shown: that the stated name is this person. The owner's approval settles it. */
   unproven?: Recipient;
+  /** A known namesake cannot be resolved by falling back to the draft's address. */
+  ambiguous?: true;
 };
 
 /** The messages that the owner asked for, for as long as a worker has the job of sending them. */
@@ -276,9 +288,12 @@ export class AskedMessages {
     // With namesakes the judge must see the full name and find it in the owner's own words.
     if (listed?.name) {
       const first = listed.name.trim().split(/\s+/u)[0]!;
+      let ambiguous: Match | undefined;
       for (const to of new Set([first, listed.name])) {
         const candidate = { to, text };
-        if (!this.#compare(candidate, message, plugin).differs)
+        const match = this.#compare(candidate, message, plugin);
+        if (match.ambiguous) ambiguous = match;
+        if (!match.differs)
           return {
             asked: {
               ...candidate,
@@ -287,6 +302,7 @@ export class AskedMessages {
             },
           };
       }
+      if (ambiguous) return ambiguous;
     }
     // Without a proven name the judge gets only the actual destination, never a display name.
     const candidate = {
@@ -348,6 +364,9 @@ export class AskedMessages {
     if (PHONE_NUMBER.test(to) || to.includes("@"))
       return { differs: "This is a different address from the one you gave." };
 
+    const shown = isShown(to, address, listed);
+    if (shown === "ambiguous")
+      return { differs: `More than one person matches ${quotedLabel(to)}.`, ambiguous: true };
     const known = this.known.of(plugin, nameKey(to));
     const now = "kind" in message ? recipient.name : undefined;
     const before = known.find((one) => isTo(one.address));
@@ -356,7 +375,7 @@ export class AskedMessages {
       return {
         differs: `Until now, ${quotedLabel(to)} was ${known.map((one) => one.address).join(" or ")}.`,
       };
-    if (!before && isShown(to, address, listed)) return {};
+    if (!before && shown) return {};
     return {
       differs: before
         ? `The name of ${quotedLabel(to)} has changed there.`

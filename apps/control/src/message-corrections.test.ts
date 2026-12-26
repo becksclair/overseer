@@ -114,7 +114,7 @@ test("typing a stop during the check invalidates a positive verdict", async () =
   expect(work.notes).toEqual([]);
 });
 
-test("a fresh request a week after confirmed delivery can send the same message", async () => {
+test("a fresh request a week after confirmed delivery can repeat the message with one tap", async () => {
   const judged: string[] = [];
   const work = await startTypedWork({
     judgeAskedMessage: async ({ instruction }) => {
@@ -143,15 +143,11 @@ test("a fresh request a week after confirmed delivery can send the same message"
   const next = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
   const again = `Text ${to} I'm on my way.`;
   const sending = next.say("next", again, [], [[...statement]]);
-  await until(
-    () =>
-      work.notes.length > 1 ||
-      next.socket.messages.some(
-        (event) =>
-          event.type === "action.approval" && (event.approval as Card | null)?.state === "pending",
-      ),
-  );
-  expect(work.notes).toEqual(["send_message " + message, "send_message " + message]);
+  const card = await Promise.race([next.card(), sending.then(() => undefined)]);
+  expect(work.notes).toEqual(["send_message " + message]);
+  expect(card).toBeDefined();
+  next.approve(card!);
   await sending;
-  expect(judged).toEqual([again]);
+  expect(work.notes).toEqual(["send_message " + message, "send_message " + message]);
+  expect(judged).toEqual([]);
 });

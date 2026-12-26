@@ -152,7 +152,13 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
-import { needsNameCheck, statementKey, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
+import {
+  needsNameCheck,
+  ownerGaveFullName,
+  statementKey,
+  type AskedDoubt,
+  type OwnerAsked,
+} from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -7949,6 +7955,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               clean.has(statementKey(message))
             )
               return stillCurrent;
+            if (needsNameCheck(to) && !ownerGaveFullName(to, words.instruction))
+              return "I couldn't confirm the full name from your request.";
             const verdict = await options.judgeAskedMessage?.({
               instruction: words.instruction,
               tool: "send_message",
