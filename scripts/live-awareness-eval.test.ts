@@ -109,7 +109,8 @@ test("the card call is not hung up while a step of it can still be waiting", () 
     3 * 45,
   );
 
-  expect(plan.endsNoSoonerThan).toBeGreaterThan(longest);
+  // A wait for a pause gives up only after 30 s, so there is room for some that run long.
+  expect(plan.endsNoSoonerThan).toBeGreaterThan(longest + 3 * 30);
 });
 
 test("nothing is waited for or done past the end of a call", async () => {

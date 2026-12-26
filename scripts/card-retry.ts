@@ -12,7 +12,7 @@
  *
  * Before dialling it prints when it will be hung up at the latest and the most it can cost. A second
  * call is only for a failure of the rig or a run that was cut short, never to improve a verdict. It
- * dials only if what is left under the limit still pays for 480 s. A call hung up at 570 s has spent
+ * dials only if what is left under the limit still pays for 540 s. A call hung up at 570 s has spent
  * about a dollar, so under 1.30 nothing is left to play it again.
  *
  * Jobs and set questions grade it. Whoever reads the run still has to see whether a note ever called
@@ -116,9 +116,10 @@ export const cardRetry: ScenarioBuilder = (say) => {
         screen: true,
         // Twice what the steps take when nothing drags, and at most $1.00 for the two voices.
         endsAfter: 570,
-        // Past what the steps take with every wait for a card and for the paper at its longest, so
-        // that a second call, with less to spend, is not hung up before the paper arrives.
-        endsNoSoonerThan: 480,
+        // Room for every step and every wait for a card or for the paper at its longest, and for some
+        // of the waits for a pause before a cue, which can each run to 30 s. So that a second call,
+        // with less to spend, is not hung up before the paper arrives.
+        endsNoSoonerThan: 540,
         brief: handingOver(say),
         grading: {
           drafts: [d.nora],
