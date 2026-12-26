@@ -2,7 +2,6 @@ import {
   canBeRepeat,
   messageLines,
   namedOn,
-  quotedLabel,
   quotedNames,
   spelledDuration,
   withQuotedNames,
@@ -176,7 +175,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   },
   approvalCardText: ({ plugin, to }, message) =>
     [
-      `El mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)} de la tarjeta, tal como se ve en ella. Quien lo escribió puede no haber tenido las palabras que tú le dijiste a la usuaria, así que puede ser distinto de esas.`,
+      withQuotedNames(
+        [plugin, to ?? ""],
+        (through, name) =>
+          `El mensaje ${to ? `para ${name} ` : ""}por ${through} de la tarjeta, tal como se ve en ella. Quien lo escribió puede no haber tenido las palabras que tú le dijiste a la usuaria, así que puede ser distinto de esas.`,
+      ),
       ...messageLines(message, {
         labels: {
           from: "enviado desde",

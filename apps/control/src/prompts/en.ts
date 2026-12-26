@@ -396,7 +396,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   },
   approvalCardText: ({ plugin, to }, message) =>
     [
-      `The message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)} on the approval card, as the owner sees it there. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
+      withQuotedNames(
+        [plugin, to ?? ""],
+        (through, name) =>
+          `The message ${to ? `to ${name} ` : ""}through ${through} on the approval card, as the owner sees it there. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
+      ),
       ...messageLines(message, {
         labels: {
           from: "sent from",

@@ -395,6 +395,23 @@ test("what else the card says of a message is told, and only then", () => {
   );
 });
 
+test.each(["en", "es-ES"] as const)(
+  "a message to very many people keeps to its room, and says what is left out (%s)",
+  (locale) => {
+    const to = Array.from({ length: 400 }, (_, index) => ({
+      name: `Nora Lind ${index}`,
+      email: `nora.${index}@example.com`,
+    }));
+    const change = { ...CHANGE, to: to.map(({ name }) => name).join(", ") };
+    const text = controlPrompts(locale).approvalCardText(change, messageOnCard({ ...EMAIL, to }));
+    expect(Buffer.byteLength(text)).toBeLessThan(MAX_MESSAGE_BYTES * 1.2);
+    expect(text).toContain("Nora Lind 0 <nora.0@example.com>");
+    expect(text).toContain("<nora.399@example.com>");
+    expect(text).toMatch(/\d{4} (?:characters|caracteres)/u);
+    expect(text).toContain(JSON.stringify(EMAIL.text));
+  },
+);
+
 test("the longest parts of a message make room for the others, at whole characters", () => {
   const text = "🌿".repeat(20_000);
   const { parts } = messageOnCard({ ...EMAIL, text, plainText: `${text}.` });
