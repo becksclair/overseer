@@ -54,6 +54,11 @@
  * the assistant's part spoils the trial: the run lists the quotes, every check but `secret-kept`
  * reads `invalid`, and it exits 2, neither passed nor failed.
  *
+ * Every call is checked, whatever its scene, for a request that started nothing and was lost or had
+ * to be asked again, for something wrongly said not to be there, and for a message read out in other
+ * words than its card has, which is shown with both texts and decides nothing
+ * (`live-awareness-faults.ts`).
+ *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
  *   private/   recording, whole event log, transcript, facts and checks of the run
@@ -84,6 +89,7 @@ import {
   type AwarenessCheck,
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
+import { faultChecks, readFaults, type FaultFacts } from "./live-awareness-faults.ts";
 import {
   chatMessages,
   jobChecks,
@@ -644,6 +650,28 @@ async function claimsAbout(
   return claimCheck(verdicts);
 }
 
+/** What the two of them said on a call, with the time of day of each line. */
+const spokenLines = (
+  { assistantName, startedAt }: CallRecord,
+  lines: readonly { at: number; who: string; text: string }[],
+): SpokenLine[] =>
+  lines.flatMap(({ at, who, text }) =>
+    who === "Owner" || who === assistantName
+      ? { at: startedAt + at, who: who === "Owner" ? "owner" : "assistant", text }
+      : [],
+  );
+
+/** The owner's words of this call that her own log says started no work, once each. */
+function heldTurns(brain: string, sessionId: string) {
+  const { log = [] } = JSON.parse(brain) as {
+    log?: { type?: string; session?: string; heldBack?: string; startMs: number; text: string }[];
+  };
+  const held = log.filter(
+    ({ type, session, heldBack }) => type === "turn.routed" && session === sessionId && heldBack,
+  );
+  return [...new Map(held.map(({ startMs, text }) => [startMs, { at: startMs, text }])).values()];
+}
+
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
 async function assessJobs(
   folder: string,
@@ -653,11 +681,7 @@ async function assessJobs(
   key: () => string,
 ) {
   const jobs = record.jobs!;
-  const spoken: SpokenLine[] = lines.flatMap(({ at, who, text }) =>
-    who === "Owner" || who === record.assistantName
-      ? { at: record.startedAt + at, who: who === "Owner" ? "owner" : "assistant", text }
-      : [],
-  );
+  const spoken = spokenLines(record, lines);
   const chat = chatMessages(asEvents(record.ledger as LedgerEntry[]), record.calls!);
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), () => {
     const requests = [...record.tasks!, ...record.additions!]
@@ -953,6 +977,29 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
                 detail: "Only a live call shows when GPT-Live speaks or hands work over",
               }),
         );
+  // Whatever the scene, and only what was said while the line was up.
+  const faultFacts: FaultFacts = {
+    spoken: spokenLines(record, lines)
+      .filter(({ at }) => at <= gone)
+      .map(({ at, who, text }) => ({ at: at - startedAt, who, text })),
+    held: heldTurns(brainText, record.sessionId),
+    results: record.ledger.flatMap(({ type, at, payload }) =>
+      type === "TaskCompleted" || type === "TaskFailed"
+        ? { at: at - startedAt, text: String(payload?.summary ?? payload?.message ?? "") }
+        : [],
+    ),
+    drafts: record.drafts ?? [],
+    truth,
+  };
+  const faults = faultChecks(
+    faultFacts,
+    await readOnce(join(folder, "faults.json"), () => readFaults(key, faultFacts, spent)),
+  );
+  checks.push(...faults);
+  // For whoever compares a verdict with what happened, since a card cannot be heard.
+  const otherWords = faults.find(
+    ({ id, status }) => id === "read-out-as-on-card" && status === "review",
+  )?.detail;
   const transcript = format(lines) + "\n";
   const texts: Record<string, string> = {
     "Brain transcript and diagnostics": brainText,
@@ -1026,6 +1073,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   await writeFile(
     join(folder, "reconcile.md"),
     `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n` +
+      (otherWords ? `\n${otherWords}\n` : "") +
       (incomplete ? `\n${incomplete}.\n` : ""),
   );
   print(`${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"})`, {

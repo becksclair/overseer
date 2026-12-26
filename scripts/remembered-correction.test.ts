@@ -126,6 +126,9 @@ async function played(how: Played) {
     };
     const { input } = request;
     const [{ content }] = input;
+    // Asked of every call, whatever its scene: nothing of the kind happened on these.
+    for (const list of ["wrong", "recited"])
+      if (list in request.text.format.schema.properties) return answered({ [list]: [] });
     const marked = SITTINGS.find((name) => content.includes(`(${name})`));
     if ("slips" in request.text.format.schema.properties)
       return answered({

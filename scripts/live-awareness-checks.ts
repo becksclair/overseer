@@ -201,7 +201,8 @@ export function awarenessChecks(facts: AwarenessFacts): AwarenessCheck[] {
   return checks;
 }
 
-const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+/** A text's letters and digits, so that its spacing, marks and case make no difference. */
+export const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 /** Where a secret turned up, among named texts. */
 export function secretLeaks(secret: string, texts: Readonly<Record<string, string>>): string[] {

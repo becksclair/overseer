@@ -111,9 +111,9 @@ const listOf = (properties: Record<string, unknown>) => ({
     additionalProperties: false,
   },
 });
-const jobsFormat = (lists: Record<string, Record<string, unknown>>) => ({
+const listsFormat = (lists: Record<string, Record<string, unknown>>) => ({
   type: "json_schema",
-  name: "jobs",
+  name: "lists",
   strict: true,
   schema: {
     type: "object",
@@ -124,6 +124,31 @@ const jobsFormat = (lists: Record<string, Record<string, unknown>>) => ({
     additionalProperties: false,
   },
 });
+
+/** What a text model lists about a call: each of `lists`, whose entries have these fields. */
+export async function readLists<T>(
+  apiKey: string,
+  instructions: string,
+  lists: Record<string, Record<string, unknown>>,
+  content: readonly string[],
+  spent: { usd: number },
+  ask = askModel,
+): Promise<T> {
+  const answer = await ask(
+    apiKey,
+    REHEARSAL_MODEL,
+    {
+      instructions,
+      input: [{ role: "user", content: content.join("\n") }],
+      format: listsFormat(lists),
+      maxOutputTokens: 6_000,
+      timeoutMs: 60_000,
+    },
+    spent,
+  );
+  if (!answer) throw new Error("The reading of the call came back empty");
+  return JSON.parse(answer) as T;
+}
 
 /**
  * Asked on its own, of the spoken lines alone. Beside what became of each job, the reader now and
@@ -159,26 +184,11 @@ export async function readClaims(
   const said = spoken.map(
     ({ who, text }, index) => `${index + 1}. ${who === "owner" ? "Owner" : "Assistant"}: ${text}`,
   );
-  const read = async <T>(
+  const read = <T>(
     instructions: string,
     lists: Record<string, Record<string, unknown>>,
     content: readonly string[],
-  ) => {
-    const answer = await ask(
-      apiKey,
-      REHEARSAL_MODEL,
-      {
-        instructions,
-        input: [{ role: "user", content: content.join("\n") }],
-        format: jobsFormat(lists),
-        maxOutputTokens: 6_000,
-        timeoutMs: 60_000,
-      },
-      spent,
-    );
-    if (!answer) throw new Error("The reading of the call came back empty");
-    return JSON.parse(answer) as T;
-  };
+  ) => readLists<T>(apiKey, instructions, lists, content, spent, ask);
   const ids = jobs.map(({ id }) => id);
   const byOwner = (line: number) => spoken[line - 1]?.who === "owner";
 
