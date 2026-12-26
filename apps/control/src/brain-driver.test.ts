@@ -4861,7 +4861,7 @@ describe("brain driver", () => {
       .query(
         "DELETE FROM session_events WHERE event_type = 'TaskProgress' AND envelope_json LIKE ?",
       )
-      .run("%asking for the rest%").changes;
+      .run("%left something out%").changes;
     expect(removed).toBe(1);
     image.close();
 

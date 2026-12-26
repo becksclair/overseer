@@ -13,7 +13,7 @@ test("a request for the rest of an answer is not the owner's, and both answers a
   const owner = await work.owner("typed");
   const requests = await owner.say("both", "Water the ferns and feed the cat", [], []);
   expect(requests).toHaveLength(2);
-  expect(requests[1]!.text).toContain("Your reply left out part of what was asked");
+  expect(requests[1]!.text).toContain("An automatic check of your reply");
   expect(captured(work.ledger, "typed").map(({ role, text }) => [role, text])).toEqual([
     ["user", "Water the ferns and feed the cat"],
     ["assistant", "Done"],

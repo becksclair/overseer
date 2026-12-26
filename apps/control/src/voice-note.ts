@@ -25,6 +25,14 @@ export const isNoteTurn = (eventId: string) => eventId.startsWith(NOTE_TURN);
 /** A reply, or a result, as the record holds it. */
 export type Reply = { text: string; forVoice?: string };
 
+/**
+ * The whole answer of an operator that was asked whether its reply left something out, when nothing
+ * is missing or the rest waits for the owner. Its reply then stands, and they get no second one.
+ */
+export const NOTHING_TO_ADD = "<nothing-to-add/>";
+/** Also as code or with a full stop, as a model may write it. */
+export const addsNothing = (reply: string) => /^[\s`]*<nothing-to-add\s*\/?>[\s`.]*$/.test(reply);
+
 /** All that it says: what the owner reads, then what was left for the voice. */
 export const wholeReply = (text: string | undefined, forVoice: string | undefined) =>
   [text, forVoice].filter(Boolean).join("\n\n");

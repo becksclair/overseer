@@ -428,6 +428,8 @@ import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 import {
+  addsNothing,
+  NOTHING_TO_ADD,
   splitVoiceNote,
   voiceNoteTag,
   wholeReply,
@@ -709,21 +711,25 @@ function formatWhatsAppUnreadBrief(
 }
 
 /**
- * Sent to the operator, on the same thread, when an attempt fails or a reply leaves part of the
+ * Sent to the operator, on the same thread, when an attempt fails or a reply may leave part of the
  * request out. They never repeat the request: work that already happened must not happen twice.
  * The run has the tools of the request, and those that act know what it already did with them.
+ * No person wrote these, so they say so where it could be taken for an answer.
  */
+const ATTEMPT_ENDED = "Your last attempt at this ended before it finished.";
+const NOBODY_ANSWERED =
+  "Nobody has said anything to you since, so whatever you asked is still open: nobody has answered or approved it.";
+const REST_PROMPT = `If something is missing, check what you have already done, then do or answer only that part. If it cannot be done, say which part and why. If nothing is missing, or what is left waits for an answer to you, your reply is right as it is: answer with only ${NOTHING_TO_ADD}. It then stands alone, and no second message is sent.`;
+const RETRY_REST_PROMPT = `${ATTEMPT_ENDED} It was to check whether your reply before it left something out. ${NOBODY_ANSWERED} ${REST_PROMPT}`;
 const SEND_BACK = {
   retry: {
-    prompt:
-      "Your last attempt at this ended before it finished. Check what is already done so that nothing is done twice, then finish the request and reply with the answer to all of it. If it cannot be done, reply with the reason.",
+    prompt: `${ATTEMPT_ENDED} ${NOBODY_ANSWERED} Check what is already done so that nothing is done twice, then finish the request and reply with the answer to all of it. If it cannot be done, reply with the reason.`,
     progress: "The first attempt did not finish; trying again",
     voice: "retrying",
   },
   rest: {
-    prompt:
-      "Your reply left out part of what was asked. Check what you have already done, then answer the missing part without redoing the rest. If that part cannot be answered, say which part and why.",
-    progress: "The reply covered only part of the request; asking for the rest",
+    prompt: `An automatic check of your reply thinks that part of what was asked may be missing from it. The check can be wrong. ${NOBODY_ANSWERED} ${REST_PROMPT}`,
+    progress: "Checking whether the reply left something out",
     voice: "finishing",
   },
 } as const;
@@ -9526,8 +9532,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.accumulate = true;
     task.round = (task.round ?? 0) + 1;
     task.finishing = false;
-    // A retry answers the whole request again; what the failed attempt said is not its result.
-    if (kind === "retry") {
+    // A retry answers the whole request again; what the failed attempt said is not its result. Once
+    // the request was answered, only the rest is tried again, and that reply stands.
+    if (kind === "retry" && !task.askedForRest) {
       task.replyText = undefined;
       task.replies = undefined;
       task.spokenReplies = undefined;
@@ -9551,7 +9558,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       result = await dispatchFollowup(operator, task, {
         kind: "prompt",
         commandId,
-        text: SEND_BACK[kind].prompt,
+        text: kind === "retry" && task.askedForRest ? RETRY_REST_PROMPT : SEND_BACK[kind].prompt,
         isHostText: true,
         ...(sendBackOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
@@ -9611,6 +9618,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       task.heldCompletion = { base, round };
       return;
     }
+    // What waits for the owner is not missing, so that verdict ends the task as it is.
     if (verdict === "partial" && !task.completionsDuringCancel?.has(base.eventId)) {
       task.askedForRest = true;
       if (await sendBack(task, "rest", base)) return;
@@ -9913,17 +9921,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             event.sources ?? "unknown",
           );
         const reply = forOwner(task, event.text);
-        takeReply(task, reply);
-        append(task, {
-          ...base,
-          type: "AssistantTurnFinal",
-          taskId: undefined,
-          payload: {
-            turnId: event.messageID,
-            ...reply,
-            ...(event.displayed ? { displayed: true } : {}),
-          },
-        });
+        const isDone = addsNothing(reply.text);
+        if (isDone) {
+          reply.text = "";
+          task.replyText ??= postedReplies(task);
+        } else if (task.askedForRest) reply.text = reply.text.replaceAll(NOTHING_TO_ADD, "").trim();
+        if (!isDone || reply.forVoice) {
+          takeReply(task, reply);
+          append(task, {
+            ...base,
+            type: "AssistantTurnFinal",
+            taskId: undefined,
+            payload: {
+              turnId: event.messageID,
+              ...reply,
+              ...(event.displayed ? { displayed: true } : {}),
+            },
+          });
+        }
         replayDeferredCoordinatorCompletion();
         break;
       case "completed":
@@ -9983,7 +9998,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (task.retried || !canPromptAgain(task)) failTask(task, base, reason);
         else {
           task.retried = true;
-          task.attempt = (task.attempt ?? 0) + 1;
+          if (!task.askedForRest) task.attempt = (task.attempt ?? 0) + 1;
           sendBack(task, "retry", base)
             .then((sent) => {
               if (!sent) failTask(task, base, reason);
@@ -10038,6 +10053,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .filter(({ delegationId }) => delegationId === delegation.delegationId);
   };
 
+  /** What the session record has of the task since it was accepted. */
+  const recordedEvents = (task: ActiveTask) => {
+    // An earlier task of the conversation may have had the same ID.
+    const events = ledger.replay(task.sessionId, 0).events.filter((e) => e.taskId === task.taskId);
+    return events.slice(events.findLastIndex((e) => e.type === "TaskAccepted") + 1);
+  };
+
+  /** Every reply that the owner already has, for one that stands after its try was given up. */
+  const postedReplies = (task: ActiveTask) =>
+    recordedEvents(task)
+      .flatMap((event) => (event.type === "AssistantTurnFinal" ? [event.payload.text] : []))
+      .filter(Boolean)
+      .join("\n\n");
+
   /** Rebuild the reply so far, and what has already happened to the task: each happens once. */
   const restoreProgress = (task: ActiveTask) => {
     const additions = additionsTo(task);
@@ -10046,9 +10075,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Only the Brain can say afterwards whether an addition of unknown outcome was taken up.
     if (ledger.operatorGeneration(task.sessionId)?.driver !== "brain")
       task.hasLostAddition = additions.some(({ state }) => state === "indeterminate");
-    // An earlier task of the conversation may have had the same ID.
-    const events = ledger.replay(task.sessionId, 0).events.filter((e) => e.taskId === task.taskId);
-    for (const event of events.slice(events.findLastIndex((e) => e.type === "TaskAccepted") + 1)) {
+    for (const event of recordedEvents(task)) {
       if (event.type === "AssistantTurnFinal") takeReply(task, event.payload);
       else if (event.type === "TaskDisplay") {
         (task.publishedDisplayEvents ??= new Set()).add(event.eventId);
@@ -10061,11 +10088,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         Object.assign(task, {
           retried: true,
           accumulate: true,
-          attempt: (task.attempt ?? 0) + 1,
-          replyText: undefined,
-          replies: undefined,
-          voiceNotes: undefined,
-          narration: undefined,
+          ...(!task.askedForRest && {
+            attempt: (task.attempt ?? 0) + 1,
+            replyText: undefined,
+            replies: undefined,
+            voiceNotes: undefined,
+            narration: undefined,
+          }),
         });
       else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.rest.progress)
         Object.assign(task, { askedForRest: true, accumulate: true });

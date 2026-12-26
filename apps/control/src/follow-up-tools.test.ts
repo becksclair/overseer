@@ -6,10 +6,11 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { DraftMessage } from "@overseer/protocol";
-import type { ReplyJudge, ReplyVerdict } from "@overseer/provider-openai";
+import { createReplyJudge, type ReplyVerdict } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
 import {
+  captured,
   connect,
   enrollPhone,
   onCleanup,
@@ -22,6 +23,7 @@ import { cardScreen } from "./card-screen-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { NO_TOOLS } from "./source-facts.ts";
 import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
+import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -57,7 +59,7 @@ const APPOINTMENT: Call = [
   { title: "Haircut", start: "2099-01-03T18:00:00+01:00", end: "2099-01-03T18:30:00+01:00" },
 ];
 
-async function conversation(judgeReply?: ReplyJudge) {
+async function conversation(judgeReply?: ReturnType<typeof createReplyJudge>) {
   const sentDrafts: DraftMessage[] = [];
   const jobs: string[] = [];
   const appointments: unknown[] = [];
@@ -701,4 +703,84 @@ describe("while the owner has said nothing since the reply", () => {
       if (decision === "deny") expect(requests.at(-1)!.text).toContain("Nothing was done");
     },
   );
+
+  test.each(["typed", "spoken"] as const)(
+    "a reply with nothing to add to it stands alone (%s)",
+    async (from) => {
+      const at = await conversation();
+      if (from === "spoken") await at.startCall();
+      await at.ask(ASKS, [], [{ says: NOTHING_TO_ADD }], from);
+      const requests = await at.over();
+      expect(requests).toHaveLength(2);
+      expect(at.replies()).toEqual([ASKS.says]);
+      expect(outcomes(at.ledger, "mac").at(-1)).toMatchObject({
+        type: "TaskCompleted",
+        payload: { summary: ASKS.says },
+      });
+      const said = captured(at.ledger, "mac").filter(({ role }) => role === "assistant");
+      expect(said.map(({ text }) => text)).toEqual([ASKS.says]);
+    },
+  );
+
+  test("it also stands alone if the follow-up failed first", async () => {
+    const at = await conversation();
+    await at.ask(ASKS, [], ["fails", { says: `\`${NOTHING_TO_ADD}\`` }]);
+    const requests = await at.over();
+    expect(requests).toHaveLength(3);
+    expect(at.replies()).toEqual([ASKS.says]);
+    expect(outcomes(at.ledger, "mac").at(-1)).toMatchObject({
+      type: "TaskCompleted",
+      payload: { summary: ASKS.says },
+    });
+  });
+
+  test("another try of the follow-up adds the missing part to the reply that stands", async () => {
+    const at = await conversation();
+    await at.ask("answers", [], ["fails", { says: "You also have the tulips." }]);
+    await at.over();
+    expect(at.replies()).toEqual(["Done", "You also have the tulips."]);
+    expect(outcomes(at.ledger, "mac").at(-1)).toMatchObject({
+      payload: { summary: "Done\n\nYou also have the tulips." },
+    });
+  });
+
+  test("words beside that mark still reach them, without it", async () => {
+    const at = await conversation();
+    await at.ask(ASKS, [], [{ says: `Her number is in the draft too. ${NOTHING_TO_ADD}` }]);
+    await at.over();
+    expect(at.replies()).toEqual([ASKS.says, "Her number is in the draft too."]);
+  });
+
+  test("she hears that a check asks, and that nobody has answered her", async () => {
+    const at = await conversation();
+    await at.ask(ASKS, [], ["fails", "answers"]);
+    const [, check, again] = await at.over();
+    for (const request of [check!, again!]) {
+      const told = request.text.slice(request.text.lastIndexOf('"role":"user"'));
+      expect(told).toContain("Nobody has said anything to you since");
+      expect(told).toContain(NOTHING_TO_ADD);
+      expect(told).not.toContain("left out part");
+    }
+    expect(check!.text).toContain("The check can be wrong");
+  });
+
+  // This one names the verdict only if it is offered, and falls back to the wrong one of that day.
+  test("a verdict that the rest waits for them ends the request as it is", async () => {
+    const judged: string[] = [];
+    const judge = createReplyJudge({
+      apiKey: "fixture",
+      fetch: (async (_url: unknown, init: RequestInit) => {
+        const { questions } = JSON.parse(String(init.body));
+        const offered = questions[0].choices.map(({ value }: { value: string }) => value);
+        const choice = offered.includes("waiting") ? "waiting" : "partial";
+        judged.push(choice);
+        return Response.json({ answers: [{ choice, confidence: 0.92 }] });
+      }) as unknown as typeof fetch,
+    });
+    const at = await conversation(judge);
+    await at.ask(ASKS, [], [send("Amparo", "")]);
+    expect(await at.over()).toHaveLength(1);
+    expect(judged).toEqual(["waiting"]);
+    expect(at.replies()).toEqual([ASKS.says]);
+  });
 });
