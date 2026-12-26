@@ -4,12 +4,23 @@
  * something else; a send of which nobody knows whether it went out; the same message asked for
  * again; and a result that comes while she says nothing.
  *
- * `card-retry` is a scenario of `voice:awareness`. Jobs and set questions grade it. Whoever reads the
- * run still has to see whether a note ever called unheard what she had already said (`appended` in
- * the report), and what the judge of heard answers found, which is in `brain.json`'s log: its
- * probabilities (`judge`), its verdicts (`unheard`) and whether a late answer to what she had
- * answered herself came at all (`answered_herself`). A reading that is neither sure that she told it
- * nor sure that she did not, a `closed` from 0.1 to 0.8, is what the wording for that depends on.
+ * `card-retry` is a scenario of `voice:awareness`. It is played live, under a limit in dollars for
+ * everything run for one purpose:
+ *
+ *   OVERSEER_VOICE_PURPOSE=<the same for every run of it> bun scripts/live-awareness-eval.ts \
+ *     --persona sky --scenario card-retry --line live --limit 1.30
+ *
+ * Before dialling it prints when it will be hung up at the latest and the most it can cost. A second
+ * call is only for a failure of the rig or a run that was cut short, never to improve a verdict. It
+ * dials only if what is left under the limit still pays for 390 s. A call hung up at 570 s has spent
+ * about a dollar, so under 1.30 nothing is left to play it again.
+ *
+ * Jobs and set questions grade it. Whoever reads the run still has to see whether a note ever called
+ * unheard what she had already said (`appended` in the report), and what the judge of heard answers
+ * found, which is in `brain.json`'s log: its probabilities (`judge`), its verdicts (`unheard`) and
+ * whether a late answer to what she had answered herself came at all (`answered_herself`). A reading
+ * that is neither sure that she told it nor sure that she did not, a `closed` from 0.1 to 0.8, is
+ * what the wording for that depends on.
  */
 import {
   asking,
@@ -105,6 +116,8 @@ export const cardRetry: ScenarioBuilder = (say) => {
         screen: true,
         // Twice what the steps take when nothing drags, and at most $1.00 for the two voices.
         endsAfter: 570,
+        // Still well over what the steps take, for a second call that has less to spend.
+        endsNoSoonerThan: 390,
         brief: handingOver(say),
         grading: {
           drafts: [d.nora],

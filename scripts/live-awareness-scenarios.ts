@@ -53,6 +53,11 @@ export type LabCallPlan = {
    * can cost. A call that this cut short is incomplete and neither passes nor fails.
    */
   endsAfter?: number;
+  /**
+   * With less left under the spend limit than `endsAfter` costs, it is hung up sooner, down to this.
+   * With less than this costs, or without this less than `endsAfter` costs, it does not dial.
+   */
+  endsNoSoonerThan?: number;
   /** How she picks up is part of the scenario, so a take must not skip it. */
   fromTheTop?: true;
   steps: Step[];

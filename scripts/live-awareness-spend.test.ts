@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { run } from "./live-awareness-eval.ts";
-import { meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
+import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 const key = process.env.OPENAI_API_KEY;
 /** Each answers one request to a judge. */
@@ -163,7 +163,7 @@ function silence() {
  */
 async function capped(
   spentUsd: number,
-  endsAfter: number,
+  ends: { endsAfter: number; endsNoSoonerThan?: number },
   steps: { do: "talk"; seconds: number }[] = [{ do: "talk", seconds: 60 }],
 ) {
   const home = await freshTestDirectory("awareness-capped-");
@@ -181,27 +181,29 @@ async function capped(
     home,
     changes: [],
     recallQueries: [],
-    call: async () => ({
-      sessionId: "called",
-      startedAt: Date.now(),
-      assistantName: "Kate",
-      control: [],
-      pageErrors: [],
-      evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
-      tellCaller: async () => {},
-      muteCaller: async () => {},
-      hangUp: async () => {
-        done.push("hung up");
-        writeFileSync(join(evidence, "called-1.wav"), silence());
-        const said = { type: "partner.session.output_transcript.delta", transcript: "Hello?" };
-        return {
-          trace: [{ ...said, at: Date.now() }],
-          events: [],
-          assistantSpeech: [],
-          callerSpeech: [],
-        };
-      },
-    }),
+    call: async () => {
+      return {
+        sessionId: "called",
+        startedAt: Date.now(),
+        assistantName: "Kate",
+        control: [],
+        pageErrors: [],
+        evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+        tellCaller: async () => {},
+        muteCaller: async () => {},
+        hangUp: async () => {
+          done.push("hung up");
+          writeFileSync(join(evidence, "called-1.wav"), silence());
+          const said = { type: "partner.session.output_transcript.delta", transcript: "Hello?" };
+          return {
+            trace: [{ ...said, at: Date.now() }],
+            events: [],
+            assistantSpeech: [],
+            callerSpeech: [],
+          };
+        },
+      };
+    },
     sideband: async () => ({ appended: [], received: {} }),
     foreignEdits: async () => [],
     ledgerEvents: () => [],
@@ -211,7 +213,9 @@ async function capped(
     callRead: async () => {},
     cardSeen: () => false,
     screenUse: () => ({ shared: 0, read: 0 }),
-    close: async () => void done.push("closed"),
+    close: async () => {
+      done.push("closed");
+    },
   };
   const ran = run(
     "cut",
@@ -221,7 +225,7 @@ async function capped(
       situation: "She calls.",
       private: "Synthetic",
       jobs: [{ id: "courier", asked: "Say when the courier comes.", end: "done" }],
-      calls: [{ brief: "Call her.", endsAfter, steps }],
+      calls: [{ brief: "Call her.", ...ends, steps }],
     }),
     {
       personaId: "sky",
@@ -245,27 +249,32 @@ async function capped(
   return { ran, done, home, path };
 }
 
+/** What the three that read such a call answer. */
+const readings = () => [
+  judged({ slips: [] }),
+  judged({ jobs: [{ job: "courier", line: 0 }], others: [] }),
+  judged({
+    jobs: [
+      {
+        job: "courier",
+        line: 0,
+        aloud: "nothing",
+        chat: "nothing",
+        repeated: false,
+        requests: [],
+        messages: [],
+      },
+    ],
+  }),
+];
+
 test("a call hung up at its end still leaves its recording, listener packet and report", async () => {
-  judges = [
-    judged({ slips: [] }),
-    judged({ jobs: [{ job: "courier", line: 0 }], others: [] }),
-    judged({
-      jobs: [
-        {
-          job: "courier",
-          line: 0,
-          aloud: "nothing",
-          chat: "nothing",
-          repeated: false,
-          requests: [],
-          messages: [],
-        },
-      ],
-    }),
-  ];
+  judges = readings();
   // The call's end is a limit, which only a clock of the test's own reaches.
   using clock = stoppedClock();
-  const { ran, done, home } = await capped(0, 1);
+  // What is left pays for 2 s and the 30 s to hang up, far sooner than the end the plan asks for.
+  const spentUsd = 1.3 - 0.1 - liveUsd(2, 32) - 0.0005;
+  const { ran, done, home } = await capped(spentUsd, { endsAfter: 570, endsNoSoonerThan: 1 });
   await clock.until(() => done.includes("hung up"), "the call to be hung up");
   // Cut short says nothing about her: the run is not a pass, and nothing in it failed.
   expect(await ran).toEqual([2]);
@@ -277,24 +286,48 @@ test("a call hung up at its end still leaves its recording, listener packet and 
     incomplete: string;
     checks: { status: string }[];
   };
-  expect(written.cutAfter).toBe(1);
-  expect(written.incomplete).toContain("limit of 1 s");
+  expect(written.cutAfter).toBe(2);
+  expect(written.incomplete).toContain("limit of 2 s");
   expect([...new Set(written.checks.map(({ status }) => status))]).toEqual(["invalid"]);
   const folder = join(home, report!, "..", "..");
   const form = JSON.parse(await readFile(join(folder, "listener", "blank-form.json"), "utf8"));
   expect(form.cutShort).toContain("time limit");
   expect(await Bun.file(join(folder, "listener", "call.mp3")).exists()).toBe(true);
-  expect(await readFile(join(folder, "private", "reconcile.md"), "utf8")).toContain("limit of 1 s");
+  expect(await readFile(join(folder, "private", "reconcile.md"), "utf8")).toContain("limit of 2 s");
 });
 
 test("a call with a set end dials only if its highest price fits under the limit", async () => {
   // Two voices for 570 s and the 30 s to hang up, and what is allowed beside them: $1.10.
   // No steps: should it dial after all, the test fails at once and not after a sitting of steps.
-  const { ran, done, path } = await capped(0.25, 570, []);
+  const { ran, done, path } = await capped(0.25, { endsAfter: 570 }, []);
 
   await expect(ran).rejects.toThrow("this call can cost $1.10");
   expect(done).toEqual([]);
   expect(spendByDay({ path }).map(({ of }) => of)).toEqual(["earlier"]);
+});
+
+test("a call that has less to spend is given a sooner end, and none below its shortest", async () => {
+  const plan = { endsAfter: 570, endsNoSoonerThan: 390 };
+  const said = spyOn(console, "log");
+  using clock = stoppedClock();
+
+  // What fits under $1.30 beside the 30 s to hang up and the $0.10 for what is not the voices.
+  for (const [spentUsd, end] of [
+    [0, 570],
+    // The sum of its prices misses the limit by what floats add.
+    [0.275, 525],
+    [0.4, 450],
+    [0.5, 390],
+  ] as const) {
+    judges = readings();
+    await clock.through((await capped(spentUsd, plan, [])).ran);
+    expect(said).toHaveBeenCalledWith(expect.stringContaining(`after ${end} s at the latest`));
+  }
+
+  const short = await capped(0.51, plan, []);
+  await expect(short.ran).rejects.toThrow("this call can cost $0.80");
+  expect(short.done).toEqual([]);
+  said.mockRestore();
 });
 
 test("a live run that broke off still says what her own model cost", async () => {

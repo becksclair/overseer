@@ -11,7 +11,9 @@
  *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --program-tool
  *
  * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`):
- * once that much is noted, no further conversation or grading starts.
+ * once that much is noted, no further conversation or grading starts. A live call with a hard end
+ * dials only if its highest price fits under what is left, and may end sooner so that it does
+ * (`endsNoSoonerThan`).
  *
  * `--program-tool` lets her worker run programs and write files, behind the wall. It is off unless
  * asked for, and a run with it says so in its records.
@@ -1017,17 +1019,30 @@ export async function run(
     if (!take || fits(take, plan)) return take;
     console.log(`${id}: call ${index + 1} has changed since its take, so it plays from the top`);
   });
-  // A hard end holds a live call to its price. A rehearsal's voices cost next to nothing.
-  const endOf = ({ endsAfter }: Scenario["calls"][number]) =>
-    line === "live" ? endsAfter : undefined;
-  const planned = scenario.calls.reduce((sum, plan) => {
-    const ends = endOf(plan);
-    return sum + (ends ? ends + HANG_UP_SECONDS : plannedSeconds(plan));
+  // A hard end holds a live call to its price, and comes sooner when less is left to spend. A
+  // rehearsal's voices cost next to nothing.
+  let left = meter.left() - BESIDE_VOICES_USD;
+  // From a whole minute: a single second is billed as a session's minimum.
+  const perSecond = liveUsd(2, 60) / 60;
+  const ends = scenario.calls.map(({ endsAfter, endsNoSoonerThan }) => {
+    if (line !== "live" || !endsAfter) return;
+    const paidFor = Math.floor(left / perSecond + 1e-6) - HANG_UP_SECONDS;
+    const end = Math.max(endsNoSoonerThan ?? endsAfter, Math.min(endsAfter, paidFor));
+    left -= liveUsd(2, end + HANG_UP_SECONDS);
+    return end;
+  });
+  const planned = scenario.calls.reduce((sum, plan, index) => {
+    const end = ends[index];
+    return sum + (end ? end + HANG_UP_SECONDS : plannedSeconds(plan));
   }, 0);
   const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
   // Calls with a hard end have a highest price, which has to fit under the limit before one dials.
-  if (scenario.calls.length && scenario.calls.every(endOf))
+  const capped = ends.length > 0 && ends.every(Boolean);
+  if (capped) {
     meter.allow(reserved + BESIDE_VOICES_USD);
+    const most = (reserved + BESIDE_VOICES_USD).toFixed(2);
+    console.log(`  Hung up after ${ends.join(" and ")} s at the latest, so at most $${most}`);
+  }
   const note = stage.noteCall({ line, usd: reserved });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
@@ -1107,7 +1122,7 @@ export async function run(
       await plan.before?.(lab);
       const between = lab.changes.slice(since);
       const draftsBefore = lab.drafts().length;
-      const ends = endOf(plan);
+      const end = ends[index];
       const connecting = lab.call({
         brief: `${plan.brief}\n\n${callerRole(sayIn(language))}`,
         language,
@@ -1115,19 +1130,19 @@ export async function run(
         opening: take?.opening,
         screen: plan.screen,
       });
-      const call = await (ends
+      const call = await (end
         ? within(CONNECT_SECONDS * 1000, "Connecting", connecting)
         : connecting);
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
       let ran: Awaited<ReturnType<typeof converse>>;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
-        const endsAt = ends && call.startedAt + ends * 1000;
+        const endsAt = end && call.startedAt + end * 1000;
         const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal, endsAt);
         ran = await (rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
       } finally {
         const hangingUp = call.hangUp();
-        page = await (ends ? within(HANG_UP_SECONDS * 1000, "Hanging up", hangingUp) : hangingUp);
+        page = await (end ? within(HANG_UP_SECONDS * 1000, "Hanging up", hangingUp) : hangingUp);
       }
       seconds += (Date.now() - call.startedAt) / 1000;
       const fromNow = takeFrom(plan, saidOn(page.trace), ran.moments);
@@ -1149,7 +1164,7 @@ export async function run(
         call: index + 1,
         ...revisionOfTheRun(),
         ...(programTool && { programTool }),
-        ...(ran.cut && { cutAfter: ends }),
+        ...(ran.cut && { cutAfter: end }),
         zone,
         start,
         startedAt: call.startedAt,

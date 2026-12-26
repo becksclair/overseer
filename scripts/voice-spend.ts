@@ -213,18 +213,25 @@ export function meterCalls({
         released = Promise.withResolvers();
       };
     },
+    /** What may still be spent under the limit. */
+    left() {
+      if (limitUsd === undefined) return Infinity;
+      const purpose = env.OVERSEER_VOICE_PURPOSE;
+      return limitUsd - (purpose ? spentFor(purpose, path) : meter.usd + held());
+    },
     /** Why no call starts, one that can cost up to `needs` included. */
     refusal(needs = 0) {
       if (limitUsd === undefined) return;
+      const left = meter.left();
+      // A sum of floats can miss the limit by a hair, which is no money.
+      if (left > 0 && needs <= left + 1e-9) return;
       const purpose = env.OVERSEER_VOICE_PURPOSE;
-      const used = purpose ? spentFor(purpose, path) : meter.usd + held();
-      const isOver = used >= limitUsd;
-      if (!isOver && used + needs <= limitUsd) return;
       const of = purpose ? `for "${purpose}"` : "by this run";
-      const why = isOver
-        ? `at or over the $${limitUsd.toFixed(2)} limit, so no further call starts`
-        : `and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
-      return `$${used.toFixed(3)} is spent ${of}, ${why}`;
+      const why =
+        left <= 0
+          ? `at or over the $${limitUsd.toFixed(2)} limit, so no further call starts`
+          : `and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
+      return `$${(limitUsd - left).toFixed(3)} is spent ${of}, ${why}`;
     },
     allow(needs?: number) {
       const refused = meter.refusal(needs);
