@@ -388,11 +388,15 @@ describe("a worker that finishes while the owner is away", () => {
     expect(final.toolChoice).toBe("required");
     expect(JSON.parse(final.text).at(-1).content).toContain('["task-ask-1"]');
     expect(posts()).toEqual(["The bakery opens at nine."]);
-    expect(items()).toHaveLength(1);
+    expect(items()).toHaveLength(2);
+    expect(items()).toContainEqual(
+      expect.objectContaining({ priority: "normal", state: "unread" }),
+    );
   });
 
   test("an owner interruption stops the final request and gets the next turn", async () => {
     const { work, desk, finish, posts, open, turns } = await asked();
+    fileReport(work.ledger);
     const held = Promise.withResolvers<() => void>();
     work.follow([
       "answers",
@@ -411,7 +415,13 @@ describe("a worker that finishes while the owner is away", () => {
     goOn();
     await until(() => work.state("next") === "completed" && open().length === 0);
     expect(posts()).toEqual([]);
+    const reply = work.requests.find(({ text }) => text.includes("What did the bakery say?"))!;
+    expect(reply.tools).not.toContain("write_to_owner");
+    expect(reply.text).toContain("Q77K23");
+    expect(reply.text).not.toContain("write_to_owner");
+    expect(reply.text).not.toContain("This turn is only for telling them");
     expect(turns()[2]!.toolChoice).not.toBe("required");
+    expect(turns()[2]!.text).toContain("This turn is only for telling them");
   });
 
   test.each<[string, Step[]]>([
@@ -452,13 +462,20 @@ describe("a worker that finishes while the owner is away", () => {
     expect(items()).toMatchObject([{ priority: "normal", state: "unread" }]);
   });
 
-  test("is over if she knows that the owner has heard it", async () => {
+  test("keeps the result unread without an alert if she thinks the owner has heard it", async () => {
     const { work, finish, leaves, posts, items, open } = await asked();
     await leaves();
     work.follow([(request) => ["write_to_owner", { already_known: given(request) }]]);
     finish();
     await until(() => open().length === 0);
-    expect([posts(), items()]).toEqual([[], []]);
+    expect(posts()).toEqual([]);
+    expect(items()).toMatchObject([
+      {
+        priority: "normal",
+        state: "unread",
+        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
+      },
+    ]);
   });
 
   test("does not wait for another part of the job that waits on a card", async () => {
@@ -470,14 +487,17 @@ describe("a worker that finishes while the owner is away", () => {
     both.payload.attachmentIds.push(file);
     desk.socket.send(both);
     await until(() => work.state("both") === "completed");
-    work.follow([writes("The bakery opens at nine. The menu waits for you.")]);
+    work.follow([
+      writes("The bakery opens at nine. The menu waits for you."),
+      "answers",
+      writes("Ana has the menu."),
+    ]);
     finish();
     const card = await desk.card();
     await until(() => posts().length === 1);
     expect(turns()[0]!.text).toContain("waits for the owner to answer a card");
     await until(() => items().length === 1 && open().length === 1);
 
-    work.follow([writes("Ana has the menu.")]);
     desk.approve(card);
     await until(() => open().length === 0);
     expect(posts()).toEqual([
@@ -1193,6 +1213,32 @@ describe("during a call on another device", () => {
 });
 
 describe("the owner comes first while she writes", () => {
+  test("after the owner interrupts, the new writing request still gives the full report", async () => {
+    const { work, desk, finish, turns, posts, open } = await asked();
+    fileReport(work.ledger);
+    const goOn = work.keepBusy();
+    work.follow([writes("Too late.")]);
+    finish();
+    await until(() => turns().length === 1);
+    expect(lastBlock(turns()[0]!.text)).not.toContain("answersSince");
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "What is 18 times 7?"));
+    await until(() => work.state("next") !== undefined);
+    work.follow([{ says: "126" }, writes("The bakery opens at nine.")]);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    const request = turns()[1]!.text;
+    expect(request.slice(0, request.indexOf("BEGIN ENDED WORK"))).toContain(
+      "This comes from Overseer's background work. The owner did not write it and cannot see it. Only you received it.",
+    );
+    const resumed = lastBlock(request);
+    expect(resumed).toContain(String.raw`\"answersSince\":[\"126\"]`);
+    expect(resumed).not.toContain("before you could tell them");
+    expect(resumed).toContain("The bakery opens at nine.");
+    expect(resumed).toContain("Menu Q77K23");
+    expect(resumed).toContain("The owner cannot see these background blocks.");
+  });
+
   test("when she resumes she knows that the chat was given the report meanwhile", async () => {
     const { work, desk, finish, turns, posts, open } = await asked({}, [NOTE], true);
     using clock = stoppedClock();
@@ -1219,6 +1265,29 @@ describe("the owner comes first while she writes", () => {
     const resumed = lastBlock(turns()[1]!.text);
     expect(resumed).toContain("heardBefore");
     expect(resumed).toContain("chat");
+    expect(resumed).toContain(String.raw`\"answersSince\":[\"The bakery opens at nine.\"]`);
+  });
+
+  test("a private chat answer stays out of the resumed writing turn", async () => {
+    const { work, desk, goOn, open, turns } = await writing({}, true);
+    work.follow([{ says: "Marzipan submarine." }, writes("The bakery opens at nine.")]);
+    desk.socket.send({
+      ...task("mac", desk.socket.epoch, "next", "What did I ask you to remember?"),
+      ingestionPolicy: "exclude",
+    });
+    await until(() => work.state("next") !== undefined);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    expect(work.ledger.replay("mac", 0).events).toContainEqual(
+      expect.objectContaining({
+        type: "AssistantTurnFinal",
+        payload: expect.objectContaining({ text: "Marzipan submarine." }),
+      }),
+    );
+    const resumed = lastBlock(turns()[1]!.text);
+    expect(resumed).toContain("The owner cannot see these background blocks.");
+    expect(resumed).not.toContain("answersSince");
+    expect(resumed).not.toContain("Marzipan submarine.");
   });
 
   test("a typed request reaches its own lane while the writing thread is still waiting for a reply", async () => {
@@ -1240,7 +1309,7 @@ describe("the owner comes first while she writes", () => {
       done.sequence,
     );
     const latest = turns().at(-1)!.text;
-    expect(latest.split("] Look it up. Finished")).toHaveLength(2);
+    expect(lastBlock(latest)).toContain("] Look it up. Finished");
     const written = work.ledger.database
       .query(`
         SELECT DISTINCT thread_generation FROM brain_transcript_entries
@@ -1513,6 +1582,7 @@ function alone(isHeld = false, opens = true) {
       return opens ? operator : new Promise(() => {});
     },
     context: () => ({}),
+    answersSince: () => ({ texts: [], sources: [] }),
     transaction: (work) => work(),
     post(_sessionId, text) {
       posted.push(text);
