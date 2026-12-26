@@ -1344,26 +1344,19 @@ export type ReplyJudge = (
     leftToVoice?: string;
   },
   owner?: UsageOwner,
-) => Promise<ReplyVerdict>;
+) => Promise<"complete" | "partial">;
 
-/** `waiting`: what is not there yet waits for the user, so the reply rightly ends where it does. */
-export type ReplyVerdict = "complete" | "waiting" | "partial";
-
-const REPLY_CHOICES: { value: ReplyVerdict; description: string }[] = [
+/** What waits for the user counts as given: a reply that asks her something is right to end there. */
+const REPLY_CHOICES = [
   {
     value: "complete",
     description:
-      "The reply gives every result the user wanted. A result counts as given when the reply states it, or says it could not be done or found",
-  },
-  {
-    value: "waiting",
-    description:
-      "Nothing was forgotten, but a result is still to come because the user has to answer first: she wanted to approve it before it happens, or the reply asks her for an okay, a choice or a detail it needs",
+      "The reply gives every result the user wanted. A result counts as given when the reply states it, says it could not be done or found, or asks or waits for the user where it needs her first",
   },
   {
     value: "partial",
     description:
-      "The user wanted a distinct piece of information or a distinct action that the reply neither gives nor mentions, and that does not wait for an answer from her. This also holds if something else does wait for her",
+      "The user wanted a distinct piece of information or a distinct action that the reply neither gives nor mentions",
   },
 ];
 
@@ -1379,7 +1372,7 @@ export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
         [
           {
             role: "developer",
-            text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there and, if one is not, whether it was left out or waits for her. If she wants to see or approve something before it happens, or the assistant needs an answer from her, stopping there is right and leaves nothing out. How she wanted the work done, such as an order of steps, is not a result, and neither is small talk. A count can be just a number, including 0. Check each requested result separately.",
+            text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there. How she wanted the work done (such as an order of steps) is not a result, and neither is small talk. A count can be just a number, including 0. Check each requested result separately. An action that she wants to approve first, or that needs a choice or a detail from her, is taken care of once the reply has shown it to her or asked her.",
           },
           ...asked.map((text) => ({ role: "user" as const, text })),
           // A reply that was all for the voice has nothing of its own.
@@ -1397,13 +1390,12 @@ export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
         [
           {
             name: "coverage",
-            instructions:
-              "Does the assistant's reply give every result the user wanted, or all but what waits for her answer?",
+            instructions: "Does the assistant's reply give every result the user wanted?",
             choices: REPLY_CHOICES,
           },
         ],
       );
-      return verdict === "partial" || verdict === "waiting" ? verdict : "complete";
+      return verdict === "partial" ? "partial" : "complete";
     } catch (error) {
       options.onError?.(error);
       return "complete";

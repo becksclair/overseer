@@ -6,7 +6,6 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { DraftMessage } from "@overseer/protocol";
-import { createReplyJudge, type ReplyVerdict } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
 import {
@@ -59,17 +58,17 @@ const APPOINTMENT: Call = [
   { title: "Haircut", start: "2099-01-03T18:00:00+01:00", end: "2099-01-03T18:30:00+01:00" },
 ];
 
-async function conversation(judgeReply?: ReturnType<typeof createReplyJudge>) {
+async function conversation() {
   const sentDrafts: DraftMessage[] = [];
   const jobs: string[] = [];
   const appointments: unknown[] = [];
-  const verdicts: ReplyVerdict[] = [];
+  const verdicts: ("complete" | "partial")[] = [];
   const work = await startTypedWork((ledger) => ({
     codingWorkers: codingLane(ledger, jobs),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     // A judge that finds every coding job in the owner's own words.
     judgeToolIntent: async () => "aligned" as const,
-    judgeReply: judgeReply ?? (async () => verdicts.shift() ?? "complete"),
+    judgeReply: async () => verdicts.shift() ?? "complete",
     phoneCalendar: () => ({
       tools: [{ name: APPOINTMENT[0], description: "Save it", inputSchema: z.looseObject({}) }],
       invoke: async (_name, args) => ({ kind: "saved", number: appointments.push(args) }),
@@ -762,25 +761,5 @@ describe("while the owner has said nothing since the reply", () => {
       expect(told).not.toContain("left out part");
     }
     expect(check!.text).toContain("The check can be wrong");
-  });
-
-  // This one names the verdict only if it is offered, and falls back to the wrong one of that day.
-  test("a verdict that the rest waits for them ends the request as it is", async () => {
-    const judged: string[] = [];
-    const judge = createReplyJudge({
-      apiKey: "fixture",
-      fetch: (async (_url: unknown, init: RequestInit) => {
-        const { questions } = JSON.parse(String(init.body));
-        const offered = questions[0].choices.map(({ value }: { value: string }) => value);
-        const choice = offered.includes("waiting") ? "waiting" : "partial";
-        judged.push(choice);
-        return Response.json({ answers: [{ choice, confidence: 0.92 }] });
-      }) as unknown as typeof fetch,
-    });
-    const at = await conversation(judge);
-    await at.ask(ASKS, [], [send("Amparo", "")]);
-    expect(await at.over()).toHaveLength(1);
-    expect(judged).toEqual(["waiting"]);
-    expect(at.replies()).toEqual([ASKS.says]);
   });
 });

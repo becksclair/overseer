@@ -9618,7 +9618,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       task.heldCompletion = { base, round };
       return;
     }
-    // What waits for the owner is not missing, so that verdict ends the task as it is.
     if (verdict === "partial" && !task.completionsDuringCancel?.has(base.eventId)) {
       task.askedForRest = true;
       if (await sendBack(task, "rest", base)) return;

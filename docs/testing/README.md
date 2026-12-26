@@ -48,7 +48,7 @@ What she says without a call, such as a tip before a lunch, has [scenes of its o
 
 ## Replies that end too early, or rightly wait
 
-`bun scripts/reply-judge-eval.ts` asks the real judge of finished replies about twelve invented ones in English, German and Spanish. Half leave a part out. Half stop because the owner has to approve, choose or add something first. A reply that waits and is taken for incomplete sends her on without a word from the owner. `--price` prints the most it can cost and asks nothing. Run it after any change to that judge.
+`bun scripts/reply-judge-eval.ts` asks the real judge of finished replies about invented ones in English, German and Spanish, and counts which of them send her back for the rest. Some leave a part out, which should. Some stop because the owner has to approve, choose or add something first, and some are whole, which should not. A run costs about a tenth of a cent. `--limit` (one cent unless given) is the most that may be noted for its purpose before it stops asking, and `--price` prints the most a run can cost and asks nothing. Run it after any change to that judge. The groups work as above.
 
 ## Claims about papers
 
