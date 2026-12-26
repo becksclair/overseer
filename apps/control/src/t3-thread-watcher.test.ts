@@ -1243,6 +1243,36 @@ describe("a watch that the owner asks for", () => {
     expect(await see({ run: "next" }, { run: "next", status: "completed" })).toEqual([[], []]);
   });
 
+  test("goes on for the next run while the end of the last still waits to be recorded", async () => {
+    using database = watchDatabase();
+    const { ask, see, watcher } = watchThread(database, { once: true });
+    expect(await see({}, { status: "completed", busy: true })).toEqual([[], []]);
+    expect(await ask({ run: "next" })).toMatchObject({ isWatched: true });
+    expect(await see({ run: "next" })).toEqual([["completed"]]);
+    expect(watcher.listWatches()).toHaveLength(1);
+    expect(await see({ run: "next", status: "completed" })).toEqual([["completed"]]);
+    expect(watcher.listWatches()).toEqual([]);
+  });
+
+  test("answers them although the watch that is over cannot be removed yet", async () => {
+    using database = watchDatabase();
+    const { ask, see, errors, watcher } = watchThread(database, { once: true });
+    await see({});
+    database.run(`
+      CREATE TRIGGER locked BEFORE DELETE ON t3_watches
+      BEGIN SELECT RAISE(ABORT, 'Locked'); END
+    `);
+    expect(await ask({ status: "completed" })).toMatchObject({
+      isWatched: false,
+      status: "completed",
+    });
+    expect(errors).toMatchObject([{ message: "Locked" }]);
+    database.run("DROP TRIGGER locked");
+    expect(await see({ run: "next" })).toEqual([[]]);
+    expect(watcher.listWatches()).toEqual([]);
+    expect(new T3WatchStore(database).list()).toEqual([]);
+  });
+
   test("still tells an end if the request that saw it was cancelled", async () => {
     using database = watchDatabase();
     const { ask, see } = watchThread(database, { once: true });
