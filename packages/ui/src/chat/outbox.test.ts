@@ -18,7 +18,7 @@ ownClock();
 const OWNER = "enrolment-1";
 
 /** A phone with its storage, and a daemon that takes messages while it can be reached. */
-function setup(store: UnsentStore = memory(), texts = new Texts()) {
+function setup(store: UnsentStore = memory(), texts = new Texts(), filesAreReferences = false) {
   const phone = {
     /** What is in the composer. */
     typed: "",
@@ -42,12 +42,15 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
     /** The upload of the files, and how many are on their way. */
     upload: async () => {},
     uploading: 0,
+    /** The types of the files that were uploaded. */
+    types: [] as string[],
   };
   const draft = createDraft({
     storage: texts,
     key: "draft",
     text: () => phone.typed,
     files: () => phone.files,
+    filesAreReferences,
   });
   const connection = {};
   const taken = new Set<string>();
@@ -79,6 +82,7 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
         message.taskId,
         message.files.map(({ name }) => name),
       );
+      phone.types.push(...message.files.map(({ type }) => type));
       phone.uploading++;
       await phone.upload().finally(() => phone.uploading--);
       return commandOf(message);
@@ -202,8 +206,8 @@ function commandOf({ taskId, commandId, text }: UnsentMessage): MessageCommand {
   }) as MessageCommand;
 }
 
-async function started(store?: UnsentStore, texts?: Texts) {
-  const all = setup(store, texts);
+async function started(store?: UnsentStore, texts?: Texts, filesAreReferences?: boolean) {
+  const all = setup(store, texts, filesAreReferences);
   await all.start();
   return all;
 }
@@ -653,6 +657,39 @@ test("the names of files that were with a text are known after a restart", async
     lostFiles: ["map.txt", "map.txt"],
   });
   expect(draft.open("enrolment-2")).toMatchObject({ text: "", lostFiles: [] });
+});
+
+/** The window opens again at once after a message with a file, which nothing has stored yet. */
+async function reopenedWhileStoring(file: File, filesAreReferences: boolean) {
+  const store = memory();
+  const texts = new Texts();
+  const before = await started(store, texts, filesAreReferences);
+  before.phone.isConnected = false;
+  store.save = () => new Promise(() => {});
+  before.outbox.add("Is this the pier?", [file]);
+  expect(before.waiting()).toEqual(["Is this the pier?"]);
+  expect(store.left()).toEqual([]);
+
+  const after = await started(memory(), texts.asOfNow(), filesAreReferences);
+  await Bun.sleep(1_000);
+  return after;
+}
+
+test("a reference to a file is not lost if the window opens again before it is stored", async () => {
+  const file = new File([], "map.txt", { type: "picked-1" });
+  const { phone, outbox } = await reopenedWhileStoring(file, true);
+  expect(phone.settled).toEqual(["Is this the pier?"]);
+  expect(phone.arrived).toEqual(["Is this the pier? + map.txt"]);
+  expect(phone.types).toEqual(["picked-1"]);
+  expect(outbox.isEmpty()).toBe(true);
+});
+
+test("a file itself does not fit in the draft, and the message says that it is missing", async () => {
+  const { phone } = await reopenedWhileStoring(new File(["x"], "map.txt"), false);
+  expect(phone.arrived).toEqual([]);
+  expect(phone.settled).toEqual([
+    "Is this the pier?: The files of this message were lost. Add them again or remove them, then send it.",
+  ]);
 });
 
 const request = (result: unknown, error?: Error) =>
