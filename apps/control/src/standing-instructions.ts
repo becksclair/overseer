@@ -7,6 +7,7 @@ import {
   type StandingInstructions,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { inOneTransaction } from "./leg-reads.ts";
 
 export class StandingInstructionStore {
   constructor(private readonly db: Database) {}
@@ -31,58 +32,56 @@ export class StandingInstructionStore {
     author: StandingInstruction["createdBy"],
     reviewed?: readonly StandingInstruction[],
   ): StandingInstructions & { alreadySaved?: true } {
-    return this.db
-      .transaction(() => {
-        const current = this.list();
-        if (
-          change.action !== "add" &&
-          !current.some((row) => row.id === change.id && row.revision === change.revision)
+    return inOneTransaction(this.db, () => {
+      const current = this.list();
+      if (
+        change.action !== "add" &&
+        !current.some((row) => row.id === change.id && row.revision === change.revision)
+      )
+        return { instructions: current, conflict: "stale" as const };
+      if (
+        change.action !== "delete" &&
+        current.some(
+          (row) => row.text === change.text && (change.action === "add" || row.id !== change.id),
         )
-          return { instructions: current, conflict: "stale" as const };
-        if (
-          change.action !== "delete" &&
+      )
+        return { instructions: current, conflict: "duplicate" as const };
+      if (
+        change.action !== "delete" &&
+        reviewed &&
+        (current.length !== reviewed.length ||
           current.some(
-            (row) => row.text === change.text && (change.action === "add" || row.id !== change.id),
-          )
-        )
-          return { instructions: current, conflict: "duplicate" as const };
-        if (
-          change.action !== "delete" &&
-          reviewed &&
-          (current.length !== reviewed.length ||
-            current.some(
-              (row, i) => row.id !== reviewed[i]?.id || row.revision !== reviewed[i]?.revision,
-            ))
-        )
-          return { instructions: current, conflict: "stale" as const };
-        if (
-          author === "assistant" &&
-          change.action === "update" &&
-          current.some((row) => row.id === change.id && row.text === change.text)
-        )
-          return { instructions: current, alreadySaved: true as const };
-        const now = new Date().toISOString();
-        switch (change.action) {
-          case "add":
-            this.db
-              .query(
-                "INSERT INTO standing_instructions (id, text, revision, created_by, updated_at) VALUES (?, ?, 1, ?, ?)",
-              )
-              .run(crypto.randomUUID(), change.text, author, now);
-            break;
-          case "update":
-            this.db
-              .query(
-                "UPDATE standing_instructions SET text = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
-              )
-              .run(change.text, now, change.id);
-            break;
-          case "delete":
-            this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(change.id);
-        }
-        return { instructions: this.list() };
-      })
-      .immediate();
+            (row, i) => row.id !== reviewed[i]?.id || row.revision !== reviewed[i]?.revision,
+          ))
+      )
+        return { instructions: current, conflict: "stale" as const };
+      if (
+        author === "assistant" &&
+        change.action === "update" &&
+        current.some((row) => row.id === change.id && row.text === change.text)
+      )
+        return { instructions: current, alreadySaved: true as const };
+      const now = new Date().toISOString();
+      switch (change.action) {
+        case "add":
+          this.db
+            .query(
+              "INSERT INTO standing_instructions (id, text, revision, created_by, updated_at) VALUES (?, ?, 1, ?, ?)",
+            )
+            .run(crypto.randomUUID(), change.text, author, now);
+          break;
+        case "update":
+          this.db
+            .query(
+              "UPDATE standing_instructions SET text = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+            )
+            .run(change.text, now, change.id);
+          break;
+        case "delete":
+          this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(change.id);
+      }
+      return { instructions: this.list() };
+    });
   }
 
   prompt() {
