@@ -807,6 +807,8 @@ type DialogueTurn = {
   withheld?: boolean;
   /** The owner said something after this, in an earlier call, that is kept out of memory. */
   laterWordsNotShown?: true | undefined;
+  /** Written in the app before this call. */
+  typed?: true | undefined;
   /** All she said, when this is the part after the caller began to speak again. */
   wholeText?: string;
   desktopSpeech?: DesktopSpeech;
@@ -1255,6 +1257,7 @@ const cloneDialogueTurn = (entry: DialogueTurn): DialogueTurn => {
   if (entry.visual) copy.visual = true;
   if (entry.withheld) copy.withheld = true;
   if (entry.laterWordsNotShown) copy.laterWordsNotShown = true;
+  if (entry.typed) copy.typed = true;
   return copy;
 };
 
@@ -1274,17 +1277,17 @@ const developerMessage = (text: string) => ({
 export function formatLiveDialogueHistory(
   dialogue: readonly Pick<
     DialogueTurn,
-    "role" | "text" | "visual" | "withheld" | "analysis" | "laterWordsNotShown"
+    "role" | "text" | "visual" | "withheld" | "analysis" | "laterWordsNotShown" | "typed"
   >[],
   locale: VoiceLocale,
 ): string | undefined {
   const prompts = openAiPrompts(locale);
-  const turns: { role: DialogueTurn["role"]; text: string; note?: string }[] = [];
+  const turns: { role: DialogueTurn["role"]; text: string; typed?: true; note?: string }[] = [];
   let lastOfOwner: (typeof turns)[number] | undefined;
-  for (const { role, text, laterWordsNotShown, ...turn } of dialogue) {
+  for (const { role, text, laterWordsNotShown, typed, ...turn } of dialogue) {
     if (turn.analysis || text === "[REDACTED_PASSPHRASE]") continue;
     const isShown = isKept(turn);
-    if (isShown) turns.push({ role, text });
+    if (isShown) turns.push({ role, text, ...(typed && { typed }) });
     if (role !== "user") continue;
     if (isShown) lastOfOwner = turns.at(-1);
     // What is missing can correct what came before it.
@@ -1292,7 +1295,8 @@ export function formatLiveDialogueHistory(
       lastOfOwner.note = prompts.laterWordsNotShown;
   }
   if (!turns.length) return;
-  return `${prompts.dialogueHistory}\n${JSON.stringify(turns)}`;
+  const typedNote = turns.some(({ typed }) => typed) ? ` ${prompts.typedDialogue}` : "";
+  return `${prompts.dialogueHistory}${typedNote}\n${JSON.stringify(turns)}`;
 }
 
 function historyInput(history: string | undefined, earlierCall?: string) {
@@ -2106,7 +2110,12 @@ export class OpenAiLiveGateway {
           )
         : (snapshot?.dialogue ?? [])
             .toReversed()
-            .map(({ role, text, laterWordsNotShown }) => ({ role, text, laterWordsNotShown }));
+            .map(({ role, text, laterWordsNotShown, typed }) => ({
+              role,
+              text,
+              laterWordsNotShown,
+              typed,
+            }));
       // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
       const reconnected =
         !swapMode &&
@@ -2132,7 +2141,9 @@ export class OpenAiLiveGateway {
       sessionInput: [
         ...historyInput(
           history,
-          !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
+          !reconnected && dialogue.some(({ typed }) => !typed)
+            ? prompts.earlierCallNote(input.priorDialogueAgeMs)
+            : undefined,
         ),
         ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
       ],

@@ -909,6 +909,42 @@ test("the start of the next call says where words of the owner are not shown", a
   expect(JSON.stringify(stored)).not.toContain("laterWordsNotShown");
 });
 
+test("the start of the next call has what was typed since, whole and in its place", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "The mural paint is in locker lilac.", 1_000, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  const typed = `${"By the way, before I forget it again. ".repeat(5)}The paint is in locker nine now.`;
+  exchange(ledger, "voice-1", typed, "Nine, noted.");
+  const look = exchange(ledger, "voice-1", "What is in the picture?", "A marzipan submarine.");
+  excludeTask(ledger, "voice-1", look);
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+
+  const { contextSnapshot } = realtime.created[1]!;
+  const sequence = expect.any(Number);
+  expect(contextSnapshot.dialogue.toReversed().slice(0, 3)).toEqual([
+    { sequence, role: "user", text: "The mural paint is in locker lilac." },
+    { sequence, role: "user", text: typed, typed: true },
+    { sequence, role: "assistant", text: "Nine, noted.", typed: true },
+  ]);
+  expect(JSON.stringify(contextSnapshot)).not.toContain("picture");
+  // An older version could not read a stored snapshot that says so.
+  const stored = ledger.database.query("SELECT snapshot_json FROM context_snapshots").all();
+  expect(JSON.stringify(stored)).toContain("locker nine");
+  expect(JSON.stringify(stored)).not.toContain('typed\\":true');
+});
+
+test("what was just typed does not make a new call look like one that reconnects", async () => {
+  const connectionEpoch = await connect("voice-1");
+  exchange(ledger, "voice-1", "The paint is in locker nine.", "Nine, noted.");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[0]!.contextSnapshot.dialogue).toHaveLength(2);
+  expect(realtime.created[0]!).not.toHaveProperty("priorDialogueAgeMs");
+});
+
 /** Hangs up after the look, and connects the next call. */
 async function callAgain(start: Record<string, unknown> = {}) {
   await openAiCall(runtime, "DELETE", { connectionEpoch: await lookAtTheCamera() });

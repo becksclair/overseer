@@ -63,6 +63,15 @@ type ShownTurns = {
   withTyped?: boolean;
 };
 
+/** Whether an event is a message that the owner typed and that a later call may be told. */
+export const isTypedMessage = (database: Database, event: string) => `(
+  ${event}.event_type = 'TaskAccepted'
+  AND trim(json_extract(${event}.envelope_json, '$.payload.submission.text')) <> ''
+  AND NOT EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+    WHERE hidden.session_id = ${event}.session_id
+      AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
+      AND ${EVENT_TASK("hidden")} = ${EVENT_TASK(event)}))`;
+
 /**
  * The turns of a session that a model may be shown, the one said last first. `hiddenAfter` has the
  * words that the owner spoke between this turn and their next one and that no model is shown.
@@ -73,18 +82,14 @@ export function* shownTurns(
   sessionId: string,
   { cleared, withTyped = false }: ShownTurns = {},
 ): Generator<{ eventId: string; sequence: number; hiddenAfter: readonly number[] }> {
-  const typed = `OR (e.event_type = 'TaskAccepted'
-    AND trim(json_extract(e.envelope_json, '$.payload.submission.text')) <> ''
-    AND NOT EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
-      WHERE hidden.session_id = e.session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
-        AND ${EVENT_TASK("hidden")} = ${EVENT_TASK("e")}))`;
   const rows = database
     .query<Recorded & { type: string; isHidden: number }, [string]>(`
       SELECT e.event_id AS eventId, e.sequence, e.created_at AS createdAt, e.event_type AS type,
         json_extract(e.envelope_json, '$.ingestionPolicy') IS 'exclude' AS isHidden
       FROM session_events e
       WHERE e.session_id = ?
-        AND (e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal') ${withTyped ? typed : ""})
+        AND (e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          ${withTyped ? `OR ${isTypedMessage(database, "e")}` : ""})
       ORDER BY e.sequence DESC
     `)
     .iterate(sessionId);

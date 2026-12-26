@@ -365,6 +365,7 @@ import {
   type OperatorGeneration,
   type TaskDispatch,
   type TaskDispatchState,
+  requestTitle,
 } from "./ledger.ts";
 import {
   createControlService,
@@ -1211,7 +1212,7 @@ function taskAccepted(
     taskId: taskId(command),
     type: "TaskAccepted",
     payload: {
-      title: command.payload.instruction.slice(0, 120),
+      title: requestTitle(command.payload.instruction),
       ...(queued ? { queued: true as const } : {}),
     },
   };
@@ -8281,9 +8282,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 request: snapshotRequest,
                 ...ledger.captureContextSnapshot(snapshotRequest, later),
               };
-              // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
+              // The snapshot lists dialogue newest first. The age of what was last said on a call tells
+              // a reconnect from a new call.
               const priorDialogueAge = () => {
-                const newestTurn = captured.snapshot.dialogue[0];
+                const newestTurn = captured.snapshot.dialogue.find((turn) => !turn.typed);
                 const newestAt = newestTurn
                   ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
                   : Number.NaN;

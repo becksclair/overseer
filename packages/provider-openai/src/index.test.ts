@@ -3347,6 +3347,24 @@ describe("OpenAiLiveGateway", () => {
     expect(input.at(-1).content[0].text).toContain("The call just connected.");
   });
 
+  test.each([
+    ["all", { typed: true as const }, false],
+    ["some", {}, true],
+  ])("a new call knows what was typed, if it was %s of it", async (_, spokenOrNot, isOfCall) => {
+    const live = harness();
+    const dialogue = earlierSnapshot.dialogue.map((turn, index) =>
+      Object.assign({}, turn, index === 0 ? { typed: true as const } : spokenOrNot),
+    );
+    await live.start({ ...earlierSnapshot, dialogue }, undefined, 5 * 60 * 60_000);
+    const [{ content }] = live.requests[0]!.body.session.input;
+    expect(content[0].text).toContain("`typed` marks what was written in the app");
+    expect(JSON.parse(content[0].text.split("\n").at(-1))).toEqual([
+      { role: "user", text: "First.", ...spokenOrNot },
+      { role: "assistant", text: "Second.", typed: true },
+    ]);
+    expect(content[0].text.includes("from an earlier call")).toBe(isOfCall);
+  });
+
   test("a call back within moments resumes as a reconnect, oldest first", async () => {
     const live = harness();
     await live.start(earlierSnapshot, undefined, 20_000);

@@ -803,6 +803,8 @@ const dialogueSnapshotItemSchema = z
     role: z.enum(["user", "assistant"]),
     text: z.string(),
     laterWordsNotShown,
+    /** Written in the app and not said on a call. Added when it is read, like the one above. */
+    typed: z.literal(true).optional(),
   })
   .strict();
 

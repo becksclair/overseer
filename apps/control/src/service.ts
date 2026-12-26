@@ -54,6 +54,7 @@ import {
   SessionAuthorizationError,
   type CommandOutcome,
   type EventDraft,
+  requestTitle,
 } from "./ledger.ts";
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
@@ -6012,7 +6013,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const tasks = ledger
               .queuedTaskDispatches()
               .filter(({ sessionId }) => sessionId === init.sessionId)
-              .map(({ taskId, instruction }) => ({ taskId, title: instruction.slice(0, 120) }));
+              .map(({ taskId, instruction }) => ({ taskId, title: requestTitle(instruction) }));
             if (tasks.length) socket.send(JSON.stringify({ type: "waiting_tasks", tasks }));
             if (generation)
               for (const delivery of ledger.recoverPendingLateOutcomeDeliveries({
