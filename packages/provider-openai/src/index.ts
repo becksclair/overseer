@@ -352,6 +352,8 @@ export type FunctionCall = {
   endsLook?: string;
 };
 
+/** A spoken turn on record, by where and when it began. */
+export type TurnPlace = Pick<LiveTurn, "providerSessionId" | "role" | "startMs">;
 /** A finished spoken turn. Times are milliseconds into the Live session. */
 export type LiveTurn = {
   voiceSessionId: string;
@@ -371,7 +373,7 @@ export type LiveTurn = {
   /** The assistant said something before this that stays with the call, and may have asked. */
   afterHiddenQuestion?: true;
   /** What was said first after that, if it is not this turn. */
-  hiddenBefore?: Pick<LiveTurn, "role" | "startMs">;
+  hiddenBefore?: TurnPlace;
   /** The outside sources it may draw on. */
   sources: Sources;
 };
@@ -898,6 +900,8 @@ type DialogueTurn = {
   withheld?: boolean;
   /** Something was said after this, in an earlier call, that is kept out of memory. */
   laterWordsNotShown?: true | undefined;
+  /** She said something private before this, in an earlier call, and no model is shown it. */
+  hiddenReplyBefore?: true | undefined;
   /** Written in the app before this call. */
   typed?: true | undefined;
   /** They spoke over it on an earlier connection, whose times mean nothing on this one. */
@@ -918,6 +922,8 @@ type DialogueTurn = {
   hiddenReplies?: readonly DialogueTurn[];
   /** The first turn on record after this private reply. The conversation may not reach back to it. */
   nextOnRecord?: DialogueTurn;
+  /** The same turn, where it was said on an earlier connection. */
+  placeLeft?: TurnPlace;
   /** She has said something since that they are shown, so she can have asked something else. */
   isSpokenSince?: boolean;
   /** What the judge takes these words to be about, if they come after such a reply. */
@@ -1223,6 +1229,7 @@ type UnroutedTurn = { turn: DialogueTurn; context: Dialogue; handedOff: boolean 
 
 type PreAnalysisSnapshot = {
   dialogue: Dialogue;
+  replies: readonly DialogueTurn[];
   tasks?: ContextSnapshot["tasks"];
   register: Register;
   asked?: Asked;
@@ -1555,6 +1562,7 @@ const cloneDialogueTurn = (entry: DialogueTurn, isSpokenOver: boolean): Dialogue
   if (entry.visual) copy.visual = true;
   if (entry.withheld) copy.withheld = true;
   if (entry.laterWordsNotShown) copy.laterWordsNotShown = true;
+  if (entry.hiddenReplyBefore) copy.hiddenReplyBefore = true;
   if (entry.typed) copy.typed = true;
   if (isSpokenOver) copy.spokenOver = true;
   return copy;
@@ -1576,17 +1584,34 @@ const developerMessage = (text: string) => ({
 export function formatLiveDialogueHistory(
   dialogue: readonly Pick<
     DialogueTurn,
-    "role" | "text" | "visual" | "withheld" | "analysis" | "laterWordsNotShown" | "typed"
+    | "role"
+    | "text"
+    | "visual"
+    | "withheld"
+    | "analysis"
+    | "laterWordsNotShown"
+    | "hiddenReplyBefore"
+    | "typed"
   >[],
   locale: VoiceLocale,
+  /** The last thing she said was private, and nothing on record came after it. */
+  isHiddenLast = false,
 ): string | undefined {
   const prompts = openAiPrompts(locale);
   const turns: { role: DialogueTurn["role"]; text: string; typed?: true; note?: string }[] = [];
   let lastOfOwner: (typeof turns)[number] | undefined;
-  for (const { role, text, laterWordsNotShown, typed, ...turn } of dialogue) {
+  // Without the line, words that answer her private question read like the answer to the one before.
+  let isLineDue = false;
+  const hiddenLine = { role: "assistant", text: prompts.hiddenReply } as const;
+  for (const { role, text, laterWordsNotShown, hiddenReplyBefore, typed, ...turn } of dialogue) {
+    isLineDue ||= hiddenReplyBefore === true;
     if (turn.analysis || text === "[REDACTED_PASSPHRASE]") continue;
     const isShown = isKept(turn);
-    if (isShown) turns.push({ role, text, ...(typed && { typed }) });
+    if (isShown) {
+      if (isLineDue) turns.push(hiddenLine);
+      isLineDue = false;
+      turns.push({ role, text, ...(typed && { typed }) });
+    }
     if (role !== "user") continue;
     if (isShown) lastOfOwner = turns.at(-1);
     // What is missing can correct what came before it.
@@ -1594,6 +1619,7 @@ export function formatLiveDialogueHistory(
       lastOfOwner.note = prompts.laterWordsNotShown;
   }
   if (!turns.length) return;
+  if (isLineDue || isHiddenLast) turns.push(hiddenLine);
   const typedNote = turns.some(({ typed }) => typed) ? ` ${prompts.typedDialogue}` : "";
   return `${prompts.dialogueHistory}${typedNote}\n${JSON.stringify(turns)}`;
 }
@@ -1640,14 +1666,14 @@ const unclearAddition = (
 ): Pick<FunctionCall, "isUnclear"> =>
   name === "steer_operator" && (mayBeWork || handedOverAgain) ? { isUnclear: true } : {};
 /** For the record of a turn, which has it whatever the words are about. */
-const recordedAfterHidden = (turn: DialogueTurn): Partial<LiveTurn> => {
+const recordedAfterHidden = (turn: DialogueTurn, providerSessionId: string): Partial<LiveTurn> => {
   const hidden = hiddenReply(turn);
   if (!hidden) return {};
   const { role, startMs } = hidden.nextOnRecord ?? turn;
-  return {
-    afterHiddenQuestion: true,
-    ...(startMs !== turn.startMs && startMs !== undefined && { hiddenBefore: { role, startMs } }),
-  };
+  const isOther = startMs !== turn.startMs && startMs !== undefined;
+  const hiddenBefore =
+    hidden.placeLeft ?? (isOther ? { providerSessionId, role, startMs } : undefined);
+  return { afterHiddenQuestion: true, ...(hiddenBefore && { hiddenBefore }) };
 };
 const noop = () => {};
 const defaultSocketFactory: SocketFactory = async (url, options) => {
@@ -2575,15 +2601,16 @@ export class OpenAiLiveGateway {
           : snapshot?.tasks;
       // The snapshot lists dialogue newest first; a Live session wants it oldest first.
       const dialogue: Dialogue = swapMode
-        ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
-            (entry) => cloneDialogueTurn(entry, this.isTalkedOver(swapFrom!, entry)),
+        ? (preSnapshot?.dialogue ?? this.dialogueLeft(swapFrom!)).map((entry) =>
+            Object.assign({}, entry),
           )
         : (snapshot?.dialogue ?? [])
             .toReversed()
-            .map(({ role, text, laterWordsNotShown, typed, spokenOver }) => ({
+            .map(({ role, text, laterWordsNotShown, hiddenReplyBefore, typed, spokenOver }) => ({
               role,
               text,
               laterWordsNotShown,
+              hiddenReplyBefore,
               typed,
               spokenOver,
             }));
@@ -2599,7 +2626,11 @@ export class OpenAiLiveGateway {
         dialogue.length && effectiveCallDevice
           ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
           : "";
-      const history = formatLiveDialogueHistory(dialogue, locale);
+      const before = reconnected
+        ? (this.leftOver.get(input.voiceSessionId)?.replies ?? [])
+        : (preSnapshot?.replies ?? (swapFrom ? this.repliesLeft(swapFrom) : []));
+      const isHiddenLast = before.some((reply) => !isKept(reply) && !reply.placeLeft);
+      const history = formatLiveDialogueHistory(dialogue, locale, isHiddenLast);
       return { effectiveTasks, dialogue, reconnected, deviceNote, history };
     };
     let { effectiveTasks, dialogue, reconnected, deviceNote, history } = readConversation();
@@ -4591,18 +4622,44 @@ export class OpenAiLiveGateway {
     ));
   }
 
+  private placeOf(call: ActiveCall, reply: DialogueTurn): TurnPlace | undefined {
+    if (reply.placeLeft) return reply.placeLeft;
+    const { role, startMs } = this.notePlace(call, reply) ?? {};
+    const { providerSessionId } = call;
+    return role && startMs !== undefined ? { providerSessionId, role, startMs } : undefined;
+  }
+
+  /** What another connection starts with of what was said on this one. */
+  private dialogueLeft(call: ActiveCall): DialogueTurn[] {
+    const isAfterHidden = new Set(
+      call.dialogue.map((turn) => {
+        const hidden = hiddenReply(turn);
+        return hidden && !hidden.placeLeft ? (hidden.nextOnRecord ?? turn) : undefined;
+      }),
+    );
+    return call.dialogue
+      .filter((entry) => !entry.analysis)
+      .map((entry) =>
+        Object.assign(
+          cloneDialogueTurn(entry, this.isTalkedOver(call, entry)),
+          isAfterHidden.has(entry) && { hiddenReplyBefore: true as const },
+        ),
+      );
+  }
+
   /** What the next connection has to know of it. Her words stay here. */
-  private repliesLeft({ replies }: ActiveCall): DialogueTurn[] {
-    return replies.every(isKept) ? [] : [{ ...HIDDEN_REPLY }];
+  private repliesLeft(call: ActiveCall): DialogueTurn[] {
+    const hidden = call.replies.findLast((reply) => !isKept(reply));
+    if (!hidden) return [];
+    const placeLeft = this.placeOf(call, hidden);
+    return [{ ...HIDDEN_REPLY, ...(placeLeft && { placeLeft }) }];
   }
 
   /**
    * What she said last on this call that whoever reads the owner's words is not shown, with the turn
    * that came first on record after it. For words that were not spoken, and so are no turn.
    */
-  lastHiddenReply(
-    voiceSessionId: string,
-  ): { next?: Pick<LiveTurn, "providerSessionId" | "role" | "startMs"> } | undefined {
+  lastHiddenReply(voiceSessionId: string): { next?: TurnPlace } | undefined {
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     // What she is saying comes after all that is on record.
@@ -4611,9 +4668,8 @@ export class OpenAiLiveGateway {
     if (visualAnswer || analysis || isKeptBack) return {};
     const hidden = call.replies.findLast((reply) => !isKept(reply));
     if (!hidden) return;
-    const { role, startMs } = this.notePlace(call, hidden) ?? {};
-    const { providerSessionId } = call;
-    return role && startMs !== undefined ? { next: { providerSessionId, role, startMs } } : {};
+    const next = this.placeOf(call, hidden);
+    return next ? { next } : {};
   }
 
   /**
@@ -5607,7 +5663,7 @@ export class OpenAiLiveGateway {
         endMs: turn.endMs,
         ...(finished.visual ? { visual: true } : {}),
         ...(isAnalysisTurn ? { analysis: true } : {}),
-        ...recordedAfterHidden(finished),
+        ...recordedAfterHidden(finished, call.providerSessionId),
         sources: finished.sources ?? "unknown",
       });
     }
@@ -6962,7 +7018,7 @@ export class OpenAiLiveGateway {
       visual: visual || turn.isNotShown === true,
       ...(turn.isNotShown && { isNotShown: true }),
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
-      ...recordedAfterHidden(turn),
+      ...recordedAfterHidden(turn, call.providerSessionId),
       sources: turn.sources ?? "unknown",
     });
   }
@@ -9816,9 +9872,8 @@ export class OpenAiLiveGateway {
         call.preAnalysisAsked = call.asked;
         call.preAnalysisResults = [...call.results];
         call.preAnalysisSnapshot = {
-          dialogue: call.dialogue
-            .filter((entry) => !entry.analysis)
-            .map((entry) => cloneDialogueTurn(entry, this.isTalkedOver(call, entry))),
+          dialogue: this.dialogueLeft(call),
+          replies: this.repliesLeft(call),
           tasks: call.initialTasks,
           register: call.register.current,
           asked: call.asked,
