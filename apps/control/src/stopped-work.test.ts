@@ -2,24 +2,26 @@
  * What a job can still do after the owner has stopped it. The daemon, the workers' loop, their
  * sandbox and the plugin pool are the real ones. Only the model follows a script.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
+import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
-import { CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { type Call, CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
-const spawn = (name: string, more: object = {}): Step => [
+const spawn = (name: string, more: object = {}): Call => [
   "spawn_agent",
   { task_name: name, message: name, plugins: ["messenger", "browser"], ...more },
 ];
 /** One call after the other. What a call was refused does not keep the script from the next one. */
-const script = (...calls: [tool: string, text: string][]): Step => [
+const script = (...calls: [tool: string, text: string][]): Call => [
   "codemode",
   {
     code: calls
@@ -182,8 +184,7 @@ test("a worker that is stopped alone, after its request has ended, begins nothin
   const all = await owner();
   const release = all.holdAnswers();
   const send = script(["messenger.send_message", "See you at eight"], ...EVERY_KIND);
-  const next: Step = (request) =>
-    request.includes("spawn_agent") ? undefined : (send as [string, Record<string, unknown>]);
+  const next: Step = (request) => (request.includes("spawn_agent") ? undefined : send);
   await all.delegate("Tell Nora", spawn("Nora", { wait: false }), next, next);
   all.desk.approve(await all.desk.card());
   await until(() => all.notes.length > 0 && all.jobs()[0]?.state === "completed");
@@ -195,13 +196,73 @@ test("a worker that is stopped alone, after its request has ended, begins nothin
   expect(all.notes).toEqual(["send_message See you at eight"]);
 });
 
+test("a stop counts as soon as it is on record, before the workers have been told", async () => {
+  const telling = spyOn(BrainSubagentCoordinator.prototype, "abortActive").mockResolvedValue(0);
+  using calls = spyOn(PortableMcpPool.prototype, "callTool");
+  const all = await owner();
+  const release = all.holdAnswers();
+  // The request waits for the second worker only. The first hears of a stop in no other way.
+  const click = script(["browser.click", "Basket"]);
+  const next: Step = (request) => (request.includes("spawn_agent") ? spawn("Second shop") : click);
+  const { id } = await all.delegate(
+    "Open both shops",
+    spawn("Shop", { wait: false }),
+    next,
+    next,
+    next,
+  );
+  await until(() => all.notes.length > 1);
+  const areStopped = () => calls.mock.calls.map(([, , , options]) => options?.isStopped?.());
+  expect(areStopped()).toEqual([false, false]);
+  all.desk.cancel("button", id);
+  await until(() => all.ledger.taskCancelRequested("mac", id));
+  expect(areStopped()).toEqual([true, true]);
+  telling.mockRestore();
+  release();
+});
+
+test("a call of a turn that was stopped stays stopped while its worker is at the next one", async () => {
+  using calls = spyOn(PortableMcpPool.prototype, "callTool");
+  const areStopped = () =>
+    calls.mock.calls.map(([, tool, , options]) => [tool, options?.isStopped?.()]);
+  const all = await owner();
+  const release = all.holdAnswers();
+  const send = script(["messenger.send_message", "See you at eight"]);
+  const next: Step = (request) => (request.includes("spawn_agent") ? undefined : send);
+  await all.delegate("Tell Nora", spawn("Nora", { wait: false }), next, next);
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0 && all.jobs()[0]?.state === "completed");
+  const [work] = all.runtime.openWork("mac")!.flatMap(({ job }) => job ?? []);
+  await all.say("cancel_operator_task", { taskId: work!.id });
+  release();
+  await all.settled();
+
+  const answer = all.holdAnswers();
+  const [worker] = all.ledger.subagents.listForSession("mac");
+  await all.delegate(
+    "Open the shop",
+    ["send_input", { target: worker!.agentId, message: "Open the shop" }],
+    script(["browser.click", "Basket"]),
+  );
+  await until(() => all.notes.length > 1);
+  expect(areStopped()).toEqual([
+    ["send_message", true],
+    ["click", false],
+  ]);
+  await all.say("cancel_operator_task");
+  expect(areStopped()).toEqual([
+    ["send_message", true],
+    ["click", true],
+  ]);
+  answer();
+});
+
 test("a stop leaves the worker of another job alone", async () => {
   const all = await owner();
   const release = all.holdAnswers();
   const browse = script(["browser.click", "Basket"], ["browser.click", "Next page"]);
   // The request ends while its worker goes on, so either can be the next to ask the model.
-  const next: Step = (request) =>
-    request.includes("spawn_agent") ? undefined : (browse as [string, Record<string, unknown>]);
+  const next: Step = (request) => (request.includes("spawn_agent") ? undefined : browse);
   await all.delegate("Open the shop", spawn("Shop", { wait: false }), next, next);
   await until(() => all.notes.length > 0 && all.jobs()[0]?.state === "completed");
   await all.delegate("Post it", spawn("Post"), script(["messenger.send_message", "Open"]));
@@ -262,7 +323,7 @@ test("a stopped job stays stopped after the daemon was killed, and its worker ca
   expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
 });
 
-test("a stop that the operator refused stops nothing", async () => {
+test("a stop that the operator refused does not hold back later calls for good", async () => {
   const all = await owner();
   const release = all.holdAnswers();
   const { id } = await all.delegate(

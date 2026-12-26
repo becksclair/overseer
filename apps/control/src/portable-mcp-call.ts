@@ -9,12 +9,15 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { PortableMcpError } from "./portable-mcp-target.ts";
 
 type Answer = "result" | "error";
 
 type Call = {
   /** Aborts when the call is over. */
   over: AbortSignal;
+  /** Whether the job it belongs to was stopped. What has gone out by then is not cut off. */
+  isStopped?: (() => boolean) | undefined;
   /** Set as soon as the server has answered, whatever becomes of its answer. */
   answer?: Answer;
   forget?: () => void;
@@ -29,6 +32,22 @@ const answers = new WeakMap<object, Answer>();
  */
 export const answerBehind = (error: unknown): Answer | undefined =>
   error instanceof Error ? answers.get(error) : undefined;
+
+/** The job that a call belongs to was stopped before the call went out. */
+export class JobStoppedError extends PortableMcpError {
+  constructor() {
+    super("The job it belongs to was stopped first.");
+  }
+}
+
+/**
+ * Goes directly before each request to a plugin's server, with nothing awaited in between. A sign-in
+ * may have to be read or renewed first, and the job can be stopped in that time. The server has
+ * refused any try before this one, so a call that is held back here has done nothing.
+ */
+export function holdBackIfStopped(init: RequestInit | undefined): void {
+  if (init?.method === "POST" && currentCall.getStore()?.isStopped?.()) throw new JobStoppedError();
+}
 
 /** Notes which calls the server answers over this transport. Goes before the client connects. */
 export function noteAnswers(transport: Transport): void {
@@ -55,9 +74,14 @@ export function noteAnswers(transport: Transport): void {
 }
 
 /** Makes one call. Once it was cancelled, ran out of time or failed, nothing more is sent for it. */
-export async function makeCall<T>(send: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function makeCall<T>(
+  send: () => Promise<T>,
+  signal?: AbortSignal,
+  isStopped?: (() => boolean) | undefined,
+): Promise<T> {
   const failed = new AbortController();
-  const call: Call = { over: signal ? AbortSignal.any([failed.signal, signal]) : failed.signal };
+  const over = signal ? AbortSignal.any([failed.signal, signal]) : failed.signal;
+  const call: Call = { over, isStopped };
   try {
     return await currentCall.run(call, send);
   } catch (error) {
@@ -104,6 +128,10 @@ export class CallHttpTransport extends StreamableHTTPClientTransport {
     options?: TransportSendOptions,
   ): Promise<void> {
     const send = () => super.send(message, options);
+    const call = currentCall.getStore();
+    // What the server asks during a call is answered for as long as that call may go on.
+    if (call && !("method" in message))
+      return currentCall.run({ ...call, isStopped: undefined }, send);
     // The notice that a call was cancelled goes out after the call is over.
     return "method" in message && !("id" in message) ? currentCall.exit(send) : send();
   }

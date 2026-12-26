@@ -283,8 +283,11 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   pool: PortableMcpPool;
   store: BrainSubagentStore;
   authorize?: PortableMcpCallAuthorization;
-  /** Whether the worker was stopped, by itself or with its job, so that it may begin nothing more. */
-  isStopped?: () => boolean;
+  /**
+   * Asked as a call to a plugin starts, for whether the turn that makes it was stopped since, by
+   * itself or with its job, so that it may begin nothing more.
+   */
+  noteStop?: () => () => boolean;
   /** Files the worker may pass to a tool by reference. */
   files?: readonly HandedFile[];
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
@@ -846,6 +849,7 @@ export async function createPluginSubagentRuntime(
               options.draftsChanged?.();
             }
             const noteUse = options.noteUse?.();
+            const isStopped = options.noteStop?.();
             const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
@@ -968,7 +972,7 @@ export async function createPluginSubagentRuntime(
                   signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
                   onDraft,
-                  isStopped: options.isStopped,
+                  isStopped,
                   ...(options.files && { files: options.files }),
                 },
               );
