@@ -427,6 +427,36 @@ test("a stop that the operator refused does not hold back later calls for good",
   release();
 });
 
+test("a stop that the operator refuses leaves the helpers of the job at work", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const browse = script(["browser.click", "Basket"], ["browser.click", "Next page"]);
+  const next: Step = (request) => (request.includes("spawn_agent") ? spawn("Second shop") : browse);
+  const { id } = await all.delegate(
+    "Open both shops",
+    spawn("Shop", { wait: false }),
+    next,
+    next,
+    next,
+  );
+  await until(() => all.notes.length > 1);
+  const { database } = all.ledger;
+  database.run(`CREATE TRIGGER full BEFORE INSERT ON brain_transcript_entries
+    WHEN NEW.kind = 'abort' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  all.desk.cancel("button", id);
+  const refused = database.query("SELECT 1 FROM operator_actions WHERE state = 'failed'");
+  await until(() => refused.get() !== null);
+  release();
+  await until(() => all.jobs()[0]!.state === "completed");
+  await all.settled(2);
+  expect(all.notes.toSorted()).toEqual([
+    "click Basket",
+    "click Basket",
+    "click Next page",
+    "click Next page",
+  ]);
+});
+
 test("the stand-in for a worker, which other tests use, makes no call after a stop either", async () => {
   const called: string[] = [];
   const goesOn = Promise.withResolvers<void>();

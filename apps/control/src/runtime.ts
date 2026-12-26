@@ -7591,10 +7591,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A task that ended meanwhile completed its actions with it.
     if (!isActive(task)) return;
     const abort = claimed.kind === "abort";
-    if (abort) {
-      holdCancelledReport(task);
-      stopHelpers(task);
-    }
+    if (abort) holdCancelledReport(task);
     const operator = await resolveOperator(task);
     // Nothing overtakes a send on the thread. Check the durable outcome after the last wait,
     // including on a fresh process where the original send's answer is no longer cached.
@@ -7630,6 +7627,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       }
       if (!confirmed) {
+        stopHelpers(task);
         const reason = "Overseer could not confirm delivery. No interrupt was sent.";
         ledger.transitionOperatorAction(claimed.commandId, "dispatching", "indeterminate", reason);
         append(task, {
@@ -7666,6 +7664,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isActive(task)) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
     if (abort) task.retried = true;
+    // The helpers begin nothing new while the stop is under way. If it is refused, the work goes on
+    // and they go on with it, so they are stopped only now.
+    if (abort && result.kind === "indeterminate") stopHelpers(task);
     if (result.kind === "indeterminate") {
       ledger.transitionOperatorAction(
         claimed.commandId,

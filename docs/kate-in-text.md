@@ -50,6 +50,8 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **Other actions are cut off.** An action without a card that had begun may have gone through all the same, so the result of the helper names it and says so. Built.
 
+**The operator can refuse a stop.** Then the job goes on, and its helpers go on with it. While the stop is under way they begin nothing. Built.
+
 **Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across. Built.
 
 ## What else depends on the single slot
