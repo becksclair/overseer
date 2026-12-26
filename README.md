@@ -1432,14 +1432,21 @@ and validated arguments.
 
 A plugin that saves a draft and shows it for review, such as WhatsApp or Fastmail, sends a message
 without a card if you said who gets it and what it says: "Tell Ilse that Tuesday works." Kate then
-says what went to whom. You see the exact message on a card first if she worded any of it, if it is
-unclear who or what you meant, or if the name fits several people. A second message in the same
-request, a file, a copy, a quoted message or a reaction also shows the card. This works in what you type
-and on your own calls in the app, not on the phone line.
+says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends both. You see the exact
+message on a card first if she worded any of it, or if it is unclear who or what you meant. A group, a
+file, a copy, a quoted message or a reaction also shows the card. This works in what you type and on
+your own calls in the app, not on the phone line.
 
-If Kate had read something by someone else first, as in "Read Ilse's mail and tell her yes", the card
-appears unless `OVERSEER_TOOL_INTENT_DECISIONS=1` is set and the check confirms that the message is
-what you asked for. That check sends OpenAI your request (up to 1,000 characters, on a call your
+Overseer checks the recipient against the plugin's own data. It sends without a card to a phone number
+or email address you gave in full, to a person in your WhatsApp chats whose name you said, and to the
+sender of a mail you answer. A first name is enough if nobody else in your chats has it. For anyone
+else, such as "Mum", the card asks once. If you approve it, Overseer remembers that address for that
+name in that plugin, until you remove the plugin.
+
+"Read Ilse's mail and tell her: yes, Tuesday works" needs no card either, because you had said it
+before Kate read anything. If she only knows what to send after reading something by someone else, such
+as a mail, a page, a calendar or a worker's result, the card appears unless
+`OVERSEER_TOOL_INTENT_DECISIONS=1` is set and the check confirms that the message is what you asked for. That check sends OpenAI your request (up to 1,000 characters, on a call your
 latest turns), the recipient, the text and the subject. It sends nothing that was read. The rules are
 in [ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 

@@ -22,7 +22,6 @@ import type { BrainSubagentStore } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
-import { RECIPIENTS_GLOBAL } from "./owner-asked.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import type {
@@ -548,17 +547,8 @@ export async function createPluginSubagentRuntime(
     },
   };
 
-  const recipientsGlobal: CodeModeTool = {
-    name: RECIPIENTS_GLOBAL,
-    description: "Note everyone that the recipient of a message the owner asked for can be.",
-    signature: "(people: { name?: string; address?: string }[]): Promise<string>",
-    execute: async (people) =>
-      options.authorize?.askedMessage?.()?.mean(people) ??
-      "Not noted: this job has no message that goes without the owner's approval.",
-  };
-
   const sandbox: CodeModeSandbox = createCodeModeSandbox({
-    globals: [...discoveryGlobals, skillGlobal, recipientsGlobal],
+    globals: [...discoveryGlobals, skillGlobal],
     timeoutMs: options.timeoutMs ?? 60_000,
     maxConcurrentWorkers: options.maxConcurrentWorkers ?? 2,
   });
@@ -889,7 +879,7 @@ export async function createPluginSubagentRuntime(
                   return approved;
                 }
               : undefined;
-            const asked = options.authorize?.askedMessage?.();
+            const asked = options.authorize?.askedMessages?.();
             const wrappedAuthorize =
               authorize &&
               Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
@@ -934,7 +924,8 @@ export async function createPluginSubagentRuntime(
               await cameTo;
             }
             noteUse?.(pkg.name, !outcome.isError);
-            if (matched.annotations?.readOnlyHint === true) asked?.saw(outcome.data);
+            if (matched.annotations?.readOnlyHint === true)
+              asked?.saw(pkg.name, matched.name, args, outcome.data);
 
             const detail = sanitizeEventPayload({
               plugin: pkg.name,

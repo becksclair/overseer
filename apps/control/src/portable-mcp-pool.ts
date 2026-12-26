@@ -27,7 +27,7 @@ import {
   sendReviewOf,
   type ReviewedFiles,
 } from "./message-review.ts";
-import type { AskedMessage, OwnerAsked } from "./owner-asked.ts";
+import type { AskedMessages, OwnerAsked } from "./owner-asked.ts";
 import {
   containsOnePasswordReference,
   OnePasswordError,
@@ -432,8 +432,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   forThisRun?: ((asked?: OwnerAsked) => PortableMcpCallAuthorization) | undefined;
   /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */
   takesAsked?: boolean | undefined;
-  /** The message that the owner asked for in the job that this is for. */
-  askedMessage?: (() => AskedMessage | undefined) | undefined;
+  /** The messages that the owner asked for in the job that this is for. */
+  askedMessages?: (() => AskedMessages | undefined) | undefined;
 };
 
 export type PortableMcpCallOutcome = {

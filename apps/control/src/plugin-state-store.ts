@@ -7,6 +7,7 @@ import {
   type PluginPendingUpdate,
 } from "@overseer/protocol";
 import { z } from "zod";
+import type { KnownRecipients } from "./owner-asked.ts";
 import { canonicalJson } from "./portable-mcp-target.ts";
 
 export const DEFAULT_MARKETPLACE_ID = "heliasar";
@@ -137,6 +138,17 @@ export function migratePluginUpdates(database: Database): void {
       pending_json TEXT CHECK (pending_json IS NULL OR json_valid(pending_json))
     ) STRICT;
 
+    -- To whom a name goes in a plugin, as the owner approved it on a card.
+    CREATE TABLE IF NOT EXISTS plugin_recipients (
+      plugin TEXT NOT NULL,
+      name TEXT NOT NULL,
+      address TEXT NOT NULL,
+      -- The name that the plugin showed for the address then.
+      shown_name TEXT,
+      approved_at TEXT NOT NULL,
+      PRIMARY KEY (plugin, name, address)
+    ) STRICT;
+
     CREATE TABLE IF NOT EXISTS plugin_replacements (
       plugin TEXT PRIMARY KEY,
       backup TEXT NOT NULL
@@ -215,6 +227,24 @@ function mapMarketplace(row: MarketplaceRow): PluginMarketplaceRecord {
 export class PluginStateStore {
   constructor(private readonly database: Database) {}
 
+  readonly knownRecipients: KnownRecipients = {
+    of: (plugin, name) =>
+      this.database
+        .query<{ address: string; name: string | null }, [string, string]>(
+          "SELECT address, shown_name AS name FROM plugin_recipients WHERE plugin = ? AND name = ?",
+        )
+        .all(plugin, name)
+        .map(({ address, name: shown }) => (shown ? { address, name: shown } : { address })),
+    add: (plugin, name, { address, name: shown = null }) =>
+      this.database.run(
+        `INSERT INTO plugin_recipients (plugin, name, address, shown_name, approved_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (plugin, name, address) DO UPDATE SET
+           shown_name = excluded.shown_name, approved_at = excluded.approved_at`,
+        [plugin, name, address, shown, new Date().toISOString()],
+      ),
+  };
+
   listInstallations(): PluginInstallationRecord[] {
     return this.database
       .query<InstallationRow, []>(
@@ -290,6 +320,7 @@ export class PluginStateStore {
   removeInstallation(plugin: string): void {
     this.database.transaction(() => {
       this.database.run("DELETE FROM plugin_installations WHERE plugin = ?", [plugin]);
+      this.database.run("DELETE FROM plugin_recipients WHERE plugin = ?", [plugin]);
       this.database.run("DELETE FROM portable_mcp_tool_cache WHERE plugin = ?", [plugin]);
       this.clearUpdate(plugin);
       this.finishReplacement(plugin);

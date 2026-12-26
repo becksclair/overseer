@@ -76,6 +76,12 @@ const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
  */
 export const holdsOutsideText = (sources: Sources): boolean =>
   areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+/** The rest of its labels, when the owner's memory and their other sessions do not matter. */
+export const withoutOwn = (sources: Sources): Sources =>
+  areNamed(sources) ? sources.filter(({ kind }) => !OWN_KINDS.includes(kind)) : sources;
+/** Whether they say where everything comes from, and all of it is the owner's own. */
+export const areOwn = (sources: Sources): boolean =>
+  areNamed(sources) && !holdsOutsideText(sources);
 /**
  * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
  * these, so they say it too.

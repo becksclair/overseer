@@ -1,9 +1,12 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
+  joinSources,
+  type Sources,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
+import { outsideSources } from "@overseer/brain-operator";
 import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
@@ -156,7 +159,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
-import { latestOwnerWords, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
+import { latestOwnerWords, statementKey, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -386,7 +389,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { pluginSources } from "./source-labels.ts";
+import { areOwn, pluginSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -543,7 +546,8 @@ class SnapshotBindingRefused extends Error {}
 
 /**
  * Labels that a tool call can carry before the request has read anything. Whether its background
- * holds words of others, the runtime says itself.
+ * holds words of others, the runtime says itself. What was said earlier in the conversation or call
+ * does not count, also when she read a mail aloud there: that was another request.
  */
 const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
   "transcript",
@@ -568,7 +572,7 @@ const MAX_READ_ADDRESSES = 3;
 const DECLINED_ADDRESS =
   "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
 
-function isUntrustedToolResult(value: unknown): boolean {
+function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
   return (
     value !== null &&
     typeof value === "object" &&
@@ -7199,8 +7203,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         onBound?: (tools: ReadonlySet<string>, rights: () => RequestRights) => void;
         /** How far the request has come, for what must not be done for it a second time. */
         progress?: () => RequestProgress;
-        /** Whether it was given someone else's text with its prompt, such as a file. */
-        holdsOthersText?: () => boolean;
+        /** What it was given with its prompt comes from, such as a file. */
+        givenSources?: () => Sources;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
         /**
@@ -7417,6 +7421,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** Whether it had read something before it got these tools, as after a restart. */
       let hasReadBefore: boolean | undefined;
       const isTainted = () => turnTainted || hasReceipt;
+      let readSources: Sources = [];
+      const drawnOn = () => joinSources([readSources, bindOptions?.givenSources?.() ?? []]);
+      /** Whether it was given what an app on their phone says of itself. No label tells of that. */
+      let hasReadApp = false;
       const noteRead = (tool: string) => {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
@@ -7428,7 +7436,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
       /** Whether the request holds text that is not the owner's. Its follow-ups keep these tools. */
-      const hasReadOthers = () => turnTainted || bindOptions?.holdsOthersText?.() === true;
+      const hasReadOthers = () => turnTainted || !areOwn(bindOptions?.givenSources?.() ?? []);
+      /**
+       * Whether she can have the words of someone other than the owner from this request. Their
+       * memory and what they set do not count, but a calendar has invitations and a note can be
+       * pasted.
+       */
+      const mayQuoteOthers = () => hasReadBefore === true || hasReadApp || !areOwn(drawnOn());
       /**
        * The pages that the owner chose not to open in this request, and how often they had added to
        * it by then. What they add may be that they want one after all.
@@ -7516,6 +7530,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           noteRead(name);
           const { candidates = [] } = result.structuredContent as Pick<PhoneResult, "candidates">;
           for (const candidate of candidates) foundIntents.set(candidate.id, candidate);
+          hasReadApp ||= candidates.length > 0;
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
@@ -7809,12 +7824,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const turns = ledger.transcriptTailNow(dispatchId)?.items ?? [];
         return latestOwnerWords(turns, TOOL_INTENT_LIMITS.instructionChars);
       };
-      const ownerAsks = ({ message: { to, text, subject } }: OwnerAsked): AskedDoubt => {
-        // Text that she reads later cannot have put the words into this statement.
-        const mayBeOthers = hasReadOthers() || hasReadBefore === true;
+      /**
+       * What she said that the owner asked for before she had the words of anyone else, and how often
+       * they had added to the request by then. What is read later cannot have put it there.
+       */
+      const statedFirst = new Map<string, number | undefined>();
+      const ownerAsks = ({ messages }: OwnerAsked): AskedDoubt => {
         const { additions } = progress?.() ?? {};
+        if (!mayQuoteOthers())
+          for (const message of messages) statedFirst.set(statementKey(message), additions);
+        const clean = new Set(
+          [...statedFirst].flatMap(([key, then]) => (then === additions ? [key] : [])),
+        );
         const hasChanged = () => progress?.().additions !== additions;
-        return async (signal) => {
+        return async (message, signal) => {
+          const { to, text, subject } = message;
+          const mayBeOthers = !clean.has(statementKey(message));
           // The words that it could be shown do not have what the owner added.
           const instruction = mayBeOthers && !progress?.().additions && wordsToJudge();
           const verdict =
@@ -8513,7 +8538,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
           if (hasReadOthers()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) noteRead(name);
+          if (isUntrustedToolResult(result)) {
+            noteRead(name);
+            const { source } = result;
+            // A forecast has the labels of a public page, but nobody's words.
+            if (source !== "weather")
+              readSources = joinSources([readSources, outsideSources(result)]);
+          }
           return result;
         },
       };

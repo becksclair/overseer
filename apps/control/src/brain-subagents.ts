@@ -57,7 +57,7 @@ import {
   type ModelAvailability,
   type ResolvedProfile,
 } from "./worker-profiles.ts";
-import { askedMessageRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
+import { askedMessagesRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   forLaterReader,
   WORKER_REPORT_RULE,
@@ -516,7 +516,7 @@ function asWorkerInput<T extends { message: string; owner_asked?: OwnerAsked | u
   { owner_asked: asked, ...input }: T,
   authorize: PortableMcpCallAuthorization | undefined,
 ) {
-  const message = asked ? `${input.message}\n\n${askedMessageRule(asked)}` : input.message;
+  const message = asked ? `${input.message}\n\n${askedMessagesRule(asked)}` : input.message;
   return { input: { ...input, message }, authorize: forWorker(authorize, asked) };
 }
 
@@ -540,7 +540,7 @@ function authorizeWorker(
   return Object.assign(authorize, {
     followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
       (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
-    askedMessage: () => (live()?.currentAuthorize ?? spawnedWith)?.askedMessage?.(),
+    askedMessages: () => (live()?.currentAuthorize ?? spawnedWith)?.askedMessages?.(),
   });
 }
 
@@ -1328,7 +1328,7 @@ export class BrainSubagentCoordinator {
     const sessionContext = sessionContextOf(params);
     const takesAsked = params.authorizePluginCall?.takesAsked === true;
     const goesAsAsked = takesAsked
-      ? " If the owner clearly said to whom it goes and what it says, state that in owner_asked, and it goes out without a card."
+      ? " If the owner clearly said to whom it goes and what it says, state that in owner_asked with the first job, before anything is read, and it goes out without a card."
       : "";
     const profiles = this.#filesResults(sessionId, sessionContext)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
