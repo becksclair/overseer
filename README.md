@@ -569,7 +569,7 @@ decision without another pick. The next task starts from the session setting.
 
 ### Public web search in owner conversations
 
-On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
+On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. Once a request has read any text that is not the owner's, such as a note, an event, an attached file, a web page, what the camera saw or a worker's result that came with the prompt, an address that Kate put together herself waits for approval on a card, because it could carry the owner's words away. This holds for pages she reads and for links she opens on the owner's device. What a search found or an opened page names stays free for as long as the conversation has the same thread and the daemon runs, and so does an address the owner typed in it. An address in the owner's notes, calendar or Fastmail that Kate read herself is free exactly as it stands there. What a worker reports is the worker's own text, so an address in it still needs a card. For a link, what stands behind the `#` has to come from the same places, because the page's scripts can read it. Of one text, the first 5,000 addresses count, and one after that needs a card. An address they declined is refused without another card until they add to the request or make a new one. One limit is known: a hostile page, mail or invitation can offer many links, and which of them Kate follows tells its sender a few words, one link at a time. Asking about every link would make menus and overviews unusable. A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
 
 Run `bun run eval:voice-web --scene es-menu` or `--scene en-price` with the voice self-test and Fireworks credentials. Each places a metered GPT Live partner call in an isolated profile. The partner names the restaurant earlier and asks about its menu later. Check the dialogue and recording alongside the score. Add `--report <path-to-report.json>` to rescore offline.
 
@@ -718,7 +718,7 @@ For the Android emulator, `bun run android:voice:selftest` places a GPT-Live cal
 
 ### Maps and links for the interactive operator
 
-The primary operator can open HTTPS links, find nearby businesses and open walking directions on the device hosting the conversation. The voice model and the foreground operator receive the current device type from the authenticated session. On macOS, directions open in Google Maps in the default browser. Ask for Apple Maps to use the native app. A “near me” search requests the Mac’s location on demand. An explicitly specified search area can be used without location access. On enrolled Android devices, Overseer opens the target app directly while visible. When a live call continues in the background, the phone can present a notification to tap.
+The primary operator can open HTTPS links, find nearby businesses and open walking directions on the device hosting the conversation. The voice model and the foreground operator receive the current device type from the authenticated session. On macOS, directions open in Google Maps in the default browser. Ask for Apple Maps to use the native app. A “near me” search requests the Mac’s location on demand. An explicitly specified search area can be used without location access. Directions by car, public transport or bike, and a place on the map, open in Google Maps. The operator gives only the place and the way of travelling, and Overseer writes the address, so these need no approval after reading someone else's text. A destination given in words goes only to Google Maps. On enrolled Android devices, Overseer opens the target app directly while visible. When a live call continues in the background, the phone can present a notification to tap.
 
 On Android, Kate can also search a named installed app for actions and run a result from the current conversation. For example, ask “Play Levitating by Dua Lipa on TIDAL” or name a playlist. The operator loads the project’s `music-playback` skill on demand. During a voice call, the phone holds the selection until the call ends with a goodbye, the End voice button, or the Android call notification’s End call action. You can replace or cancel the selection before then. From text, the phone sends the request immediately. The music app chooses the match, and opening a library page may still require tapping Play.
 
@@ -809,7 +809,7 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - On desktop and Android, attach up to five files to a DeepSeek message (10 MiB each, 20 MiB total). A HEIC photo is kept as it is, and a JPEG stands in for it where the apps or the Brain show or read it. That needs Sharp and either macOS or `heif-dec` from libheif on Linux. Without them HEIC is refused. Brain reads UTF-8 text, PDFs with extractable text and still images. It can pass audio and video on, and cannot listen to or watch them. PDF extraction omits graphics. Send scans or individual pages as images. Image processing requires the local Sky CUA installation with Sharp.
 - The Brain is told which files came with a typed message and keeps its tools. It can hand a file to a plugin worker by reference, then or in a later turn, for example to send a photo to someone. To look inside, it opens the files with `open_attachments`, and from then on that turn has no tools. A file's content therefore cannot start a worker, choose a recipient or change what is sent. With a photo that is larger than messaging services take (8 megapixels, 4096 pixels on a side), that is not JPEG or PNG, or that holds its location or other hidden details, the worker also gets an upright copy that fits and has none of them. It sends that as a photo, says when it is smaller, and sends the original as a file if the owner asks for it. If no copy can be made, the worker and the Brain are told. A message typed while she is busy waits its turn, also through a restart, and then runs with the same tools and rules. On the desktop that needs the owner's app to be connected. The desktop app reopens that conversation when it is started again. Overseer's own check of a reply is the exception: a new message ends it, withdraws its open card on every device and runs at once, and the reply stands. A waiting message never runs in a phone call, and a conversation whose provider is unavailable does not hold up the others. Cancel removes it from the queue. A spoken request held during an outage still runs without tools, as does a message with files on T3.
 - Work typed on an enrolled phone or tablet belongs to that device and conversation, not to its connection. It goes on when the owner leaves the app, locks the screen or loses the network, and a waiting message starts in its turn. An approval it needs waits up to an hour, is shown again when they return, and is never granted by default. While no app is connected, the phone inbox announces a waiting approval and a finished result. On iPad that alert comes only while the app runs or refreshes in the background. An action on the phone itself still needs the phone. An orderly daemon restart ends a request that is running or waiting for an approval. It is not repeated, and the inbox says that it stopped and that part of it may already be done. Cancel, a handoff, removing the device or a phone call in the same conversation ends the work's access to tools and cards as before. Work typed on the desktop still needs its connection, but its result or failure is announced in the same way. Only one request runs at a time, so an approval that waits on a phone or tablet holds up other work, which is told why.
-- Each request in the owner's own conversation tells the Brain where it can look for something of the owner's and how: with its own tools (such as past conversations, long-term memory and reminders, and on the desktop the calendar, mail and notes), through a general worker (files and notes), or through a plugin worker, with every installed plugin that is enabled and signed in. The list says that its order means nothing. Tools that search only the world outside, such as the web, are not in it. A tool that nobody has placed yet is listed by its own name. The request also hears which of the calendar, mail and notes are out of reach, so that they are not taken for empty, or only that they are not known to be in reach if a plugin is there whose contents Overseer does not know. It hears too whether a request typed in the desktop app or the voice assistant of the current call has them. This comes from the tools bound to that request, including those that wait behind the tool search, and from the plugins found. A follow-up that Overseer sends to finish a request is told the same as the request. If it has no tools, as after a restart of the daemon, it is told that it cannot look anything up or act, and after another desktop app took the conversation over, that it can only follow what was already started. Requests typed on a phone or tablet and work handed over in a call do not get the calendar, mail and note tools themselves.
+- Each request in the owner's own conversation tells the Brain where it can look for something of the owner's and how: with its own tools (such as past conversations, long-term memory and reminders, for what the owner types also the calendar and notes, and on the desktop their mail), through a general worker (files and notes), or through a plugin worker, with every installed plugin that is enabled and signed in. The list says that its order means nothing. Tools that search only the world outside, such as the web, are not in it. A tool that nobody has placed yet is listed by its own name. The request also hears which of the calendar, mail and notes are out of reach, so that they are not taken for empty, or only that they are not known to be in reach if a plugin is there whose contents Overseer does not know. It hears too whether a request typed in an app or the voice assistant of the current call has them, and if no Google Calendar is connected at all. This comes from the tools bound to that request, including those that wait behind the tool search, and from the plugins found. A follow-up that Overseer sends to finish a request is told the same as the request. If it has no tools, as after a restart of the daemon, it is told that it cannot look anything up or act, and after another desktop app took the conversation over, that it can only follow what was already started. Requests typed on a phone or tablet get the calendar and note tools, and not those for mail. Work handed over in a call, wakes and callers get none of them, and a public persona gets no calendar or notes on any device.
 - The daemon checks the upload owner, session, connection and file integrity. It fits images and budgets the entire set against available context, and tells the Brain why if it cannot include everything. The original files stay in session history. Only the current request receives their contents, and the answer may quote them. Attach them again for another inspection. Passing one on needs no second upload.
 - Enrollment QR issuance, active-device listing, and generic device revocation are admin-only. An enrolled Android device may revoke only itself through the dedicated self endpoint.
 
@@ -1198,8 +1198,9 @@ end with the call. They hold no note text, event titles, messages, names or IDs 
 
 Set `OVERSEER_OBSIDIAN_VAULT_ROOT` to the absolute path of a vault directory or
 subdirectory you want the daemon to read. The option is off by default. It offers
-`obsidian_read_note` during an admitted request from the owning admin desktop
-session on the brain driver. Ask for the exact root-relative `.md` path.
+`obsidian_read_note` during an admitted request that the owner types on the brain
+driver, in the desktop app or on an enrolled phone or tablet. Ask for the exact
+root-relative `.md` path. Public personas do not get the tool.
 
 The read returns one regular UTF-8 note of at most 16 KiB from a visible path
 inside the configured directory. Links and embeds stay literal text.
@@ -1215,11 +1216,11 @@ To look up a note without knowing its path, also set
 `OVERSEER_OBSIDIAN_DISCOVERY_PATHS` to a JSON array of 1–32 distinct, visible
 Markdown paths relative to that directory, for example
 `["Projects/Plans.md","Journal/2026.md"]`. This separately enables
-`obsidian_find_notes` for the same foreground desktop scope. Missing or invalid
+`obsidian_find_notes` for the same requests. Missing or invalid
 discovery configuration leaves exact reads available.
 
-Discovery scans only the listed notes for a case-sensitive literal of up to
-128 UTF-8 bytes. It can scan once per admitted request and returns at most five
+Discovery scans only the listed notes for a literal of up to 128 UTF-8 bytes, in
+upper and lower case alike. It can scan once per admitted request and returns at most five
 relative paths. An incomplete result means a candidate could not be inspected
 or a result limit was reached. An empty result only covers the configured list.
 A subsequent exact read checks the selected note again.
@@ -1228,8 +1229,9 @@ A subsequent exact read checks the selected note again.
 
 Five personal reads are off by default. Each is enabled by one daemon setting that names the
 absolute path of a JSON file you create, and each offers one tool during an admitted request from
-the owning admin desktop session on the brain driver. Overseer never provisions these grants or
-runs a sign-in for them.
+the owning admin desktop session on the brain driver. The Calendar tool also answers what the owner
+types on an enrolled phone or tablet, and public personas do not get it. Overseer never provisions these grants or runs a sign-in for
+them.
 
 | Setting                                | File fields                                        | Tool and result                                                                                  |
 | -------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -1238,6 +1240,13 @@ runs a sign-in for them.
 | `OVERSEER_GOOGLE_CONTACTS_READ_CONFIG` | grant fields, `groupResourceName` (your own group) | `contacts_find_name` returns up to five matching display names from the group's first 50 members |
 | `OVERSEER_GOOGLE_GMAIL_READ_CONFIG`    | grant fields, `labelId` (your own label)           | `gmail_label_count` returns total and unread message counts for the label                        |
 | `OVERSEER_GOOGLE_DRIVE_READ_CONFIG`    | grant fields, `fileId` (one selected Google Doc)   | `drive_doc_modified_time` returns only the document's last modification time                     |
+
+The Calendar tool reads one calendar, ahead from now. Each result names that calendar, the time that
+the list covers, and what it leaves out: out-of-office and focus blocks, bookings that Gmail added,
+birthdays and every other calendar. Each event says whether it is marked as busy or free, and what the
+owner answered to an invitation. A read that fails, times out or is refused by Google says so, and
+that what is on the calendar is unknown, not empty. Typed chat does not read the calendar of a phone
+or tablet, which its app shares only during private calls.
 
 For Google, supply your own OAuth client's `clientId`, `clientSecret` and `refreshToken`.
 This example shows the four fields in a Calendar file.
@@ -1274,7 +1283,8 @@ refresh token. Otherwise startup stops, naming the settings involved but never t
 contents. Requests go only to fixed Fastmail and Google endpoints, without proxies or redirects.
 
 The daemon rechecks the file during each lookup. Removing it, making it public or changing its
-selection or Google grant withholds the result, even during a lookup. The next lookup uses a
+selection or Google grant withholds the result, even during a lookup. A Calendar lookup then says
+that the calendar is unknown, not empty, and that Overseer needs a restart. The next lookup uses a
 rotated Fastmail token. Restart the daemon to change a selection or Google grant. Until then,
 restore the original file to resume reads, except for Drive as described below. Each request
 gets at most one read per tool.

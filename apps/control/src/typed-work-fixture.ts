@@ -34,7 +34,7 @@ export type Step =
   | "fails";
 export type Card = { approvalId: string; state: string; taskId: string };
 
-const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
+export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
 
 /** The client name of an enrolled phone or tablet, which its connections share. */
 const phoneClient = (deviceId: string) => `android:${deviceId}`;
@@ -212,7 +212,7 @@ export async function startTypedWork(
         return ((await response.json()) as { attachment: { id: string } }).attachment.id;
       },
       /** Sends the owner's words while the model follows `calls`, and returns its requests. */
-      async say(id: string, words: string, uploads: string[], calls: Call[]) {
+      async say(id: string, words: string, uploads: string[], calls: Step[]) {
         const [asked, ended] = [requests.length, outcomes(ledger, sessionId).length];
         script = calls;
         const input = task(sessionId, socket.epoch, id, words);

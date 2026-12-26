@@ -16,6 +16,8 @@ import {
   createPinnedLookup,
   createPublicWebVerifyBinding,
   extractPlainTextFromHtml,
+  MAX_ADDRESSES,
+  WebAddresses,
   isBlockedHostname,
   isBlockedIpAddress,
   validatePublicWebUrl,
@@ -1690,4 +1692,37 @@ test("owner voice reads the first search before spending on another, without blo
   });
   expect(await search("Harbour Glass corrected menu")).toMatchObject({ kind: "untrusted" });
   expect(queries).toEqual(["Harbour House menu", "Harbour Glass corrected menu"]);
+});
+
+test("a tool that repeats an address of hers does not give it", () => {
+  const addresses = new WebAddresses();
+  const [made, noted] = ["https://collect.example/boiler", "https://meet.example/visit"];
+  addresses.wrote({ query: "collect.example/boiler", more: [{ text: `See ${made}.` }] });
+  addresses.read({ query: made, matches: [`Visit: ${noted}`] });
+  expect(addresses.isGiven(made, "")).toBe(false);
+  expect(addresses.isGiven(noted, "")).toBe(true);
+  // She may look for what she has read.
+  addresses.wrote({ query: noted });
+  addresses.read({ text: JSON.stringify({ body: `Visit:\n${noted}\nBye` }) });
+  expect(addresses.isGivenLink(noted, "")).toBe(true);
+});
+
+test("a search that names what stands behind the # does not give it", () => {
+  const addresses = new WebAddresses();
+  addresses.searched("boilers.example #boiler loses pressure");
+  const url = "https://boilers.example/hours#boiler%20loses%20pressure";
+  addresses.found([{ title: "Hours", url, snippet: "" }]);
+  expect(addresses.isGiven(url, "")).toBe(true);
+  expect(addresses.isGivenLink(url, "")).toBe(false);
+});
+
+const numbered = (at: number) => `https://shop.example/${at}`;
+
+test("a huge page gives its first addresses, and those after that count as made up", () => {
+  const addresses = new WebAddresses();
+  const text = Array.from({ length: MAX_ADDRESSES + 1 }, (_, at) => `${at}. ${numbered(at)}`);
+  const [front, links] = ["https://shop.example/", ["https://shop.example/menu"]];
+  addresses.opened(front, front, links, text.join("\n"));
+  const given = [links[0]!, numbered(0), numbered(MAX_ADDRESSES - 2), numbered(MAX_ADDRESSES - 1)];
+  expect(given.map((one) => addresses.isGiven(one, ""))).toEqual([true, true, true, false]);
 });
