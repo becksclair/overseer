@@ -4234,7 +4234,10 @@ export class OpenAiLiveGateway {
 
   /** What a connection that ends leaves open: she was given it unheard, or it still runs. */
   private looksLeft(call: ActiveCall): UnheardLooks {
-    const left = call.looks.carried();
+    const { inputClockOrigin } = call;
+    const left = call.looks.carried(
+      inputClockOrigin === undefined ? undefined : Date.now() - inputClockOrigin,
+    );
     for (const {
       question,
       answered,
@@ -10329,6 +10332,8 @@ export class OpenAiLiveGateway {
       if (!ended) return;
       return hungUp ? this.finishCall(ended.call, ended.unrouted, true) : ended.settled;
     }
+    // A pause can have shown meanwhile that she had told all of it.
+    this.reportLooks(call);
     this.calls.delete(voiceSessionId);
     this.leftOver.set(voiceSessionId, {
       providerSessionId: call.providerSessionId,

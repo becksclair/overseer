@@ -501,6 +501,37 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.notes()).toHaveLength(1);
   });
 
+  test("is not said to be open there if they were silent after a few words of hers", async () => {
+    const c = await call(kind);
+    c.she(5_500, 6_500, "No, only one.");
+    await turnEnds();
+    await Bun.sleep(120_000);
+    await c.replace();
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
+  // There, what they say next takes the place of the look.
+  test.if(kind !== "Mac window").each([
+    ["is not", "six seconds", 11_500, 0],
+    ["is", "two seconds", 7_500, 1],
+  ])(
+    "%s said to be open there if she had spoken for %s after a remark of theirs",
+    async (_is, _long, untilMs, notes) => {
+      const c = await call(kind, { answersLate: false });
+      c.owner(3_000, 3_900, "Take your time.");
+      await turnEnds();
+      c.answer();
+      c.place(5_000);
+      c.talk(5_500, untilMs, []);
+      await c.replace();
+      c.owner(100, 900, "Can you hear me?");
+      await turnEnds();
+      expect(c.notes()).toHaveLength(notes);
+    },
+  );
+
   test("is reported as open until she has told it or read that it is, and without a word of it", async () => {
     const what = isMac(kind) ? "mac" : "look";
     for (const isTold of [true, false]) {
@@ -516,6 +547,16 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
       expect(reports).toEqual([[leg, []], isOpen, [leg, []]]);
       expect(c.notes()).toHaveLength(isTold ? 0 : 1);
     }
+  });
+
+  test("is reported as told if a silence shows that when the connection ends", async () => {
+    const reports: unknown[] = [];
+    const c = await call(kind, { onLooks: (_, looks) => void reports.push(looks) });
+    c.she(5_500, 6_500, "No, only one.");
+    await turnEnds();
+    await longSilence();
+    void c.gateway.closeCall(SESSION);
+    expect(reports.at(-1)).toEqual([]);
   });
 
   test("stays reported as open while Analysis Mode lasts", async () => {
