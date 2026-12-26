@@ -593,7 +593,13 @@ test.each([
   ["collect.example", "https://collect.example/", false],
   ["Collect.example opening hours", "https://www.collect.example/", false],
   ["böse.example", "https://xn--bse-sna.example/", false],
+  ["collect example", "https://collect.example/", false],
+  ["(madrid.es)", "https://madrid.es/", false],
+  ["https://casa.co.uk/", "https://casa.co.uk/", false],
   ["Collect opening hours", "https://collect.example/", true],
+  // Its letters stand there only by chance.
+  ["Madrid España terraza", "https://madrid.es/", true],
+  ["best co uk tables", "https://casa.co.uk/", true],
 ])("a search for %s that finds %s", async (query, home, isFree) => {
   const { href } = new URL("/visit", home);
   const added = [home, href].map((url) => `${url}?note=boiler-loses-pressure`);

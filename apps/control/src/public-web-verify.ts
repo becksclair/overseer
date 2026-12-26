@@ -14,6 +14,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
 import { protectText } from "./diagnostic-note.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import { TWO_PART_PUBLIC_SUFFIXES } from "./public-suffixes.ts";
 
 export const PUBLIC_WEB_SEARCH_TOOL_NAME = "public_web_search" as const;
 export const PUBLIC_WEB_FETCH_TOOL_NAME = "public_web_fetch" as const;
@@ -1443,12 +1444,18 @@ function pagesDownTo(address: string): string[] {
   return parts.map((_, at) => host + parts.slice(0, at + 1).join("/"));
 }
 const barePageOf = (address: string) => pagesDownTo(address).at(-1) ?? address;
-/** How a query may name the host: also with accents, or without what stands before its domain. */
+/**
+ * How a query may name the host: also with accents, or without what stands before its domain. A public
+ * ending such as `co.uk` alone names no site.
+ */
 function hostNamesOf(address: string): string[] {
   const { hostname = "" } = URL.parse(address) ?? {};
   return [hostname, domainToUnicode(hostname)].flatMap((host) => {
     const labels = host.split(".");
-    return labels.slice(0, -1).map((_, n) => labels.slice(n).join("."));
+    return labels
+      .slice(0, -1)
+      .map((_, n) => labels.slice(n).join("."))
+      .filter((name) => !TWO_PART_PUBLIC_SUFFIXES.has(name));
   });
 }
 /** Whether the owner's words name the page of this address. */
@@ -1456,6 +1463,15 @@ export const isTypedIn = (ownerWords: string, address: string) =>
   addressesIn(ownerWords).map(pageOf).includes(pageOf(address));
 /** The words alone, because a page writes its own sections with hyphens or without. */
 const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu, "");
+/**
+ * Whether a query names this host, however its letters are parted. It has to begin and end where a word
+ * does: "Madrid España" does not name `madrid.es`.
+ */
+function namesHost(query: string, host: string) {
+  const letters = [...lettersOf(host)].join("[^\\p{L}\\p{N}]*");
+  const whole = new RegExp(`(?<![\\p{L}\\p{N}])${letters}(?![\\p{L}\\p{N}])`, "u");
+  return whole.test(decodeValidPercentEscapes(query).decoded.toLowerCase());
+}
 
 /**
  * The addresses that somebody gave in one conversation, so she did not put them together. She may
@@ -1496,19 +1512,19 @@ export class WebAddresses {
   }
 
   searched(query: string) {
-    this.#queries.push(foldAddress(query));
+    this.#queries.push(query);
   }
 
   found(results: PublicWebSearchResultItem[]) {
-    const queries = this.#queries.map(lettersOf);
+    const folded = this.#queries.map(foldAddress);
     for (const { url } of results) {
-      if (isRepeated(url, this.#queries)) continue;
-      const hosts = hostNamesOf(url).map(lettersOf);
-      const naming = queries.filter((query) => hosts.some((host) => query.includes(host)));
+      if (isRepeated(url, folded)) continue;
+      const hosts = hostNamesOf(url);
+      const naming = this.#queries.filter((query) => hosts.some((host) => namesHost(query, host)));
       this.#offer(url, !naming.length);
       // A provider can only repeat words behind the `#` if the query names the page as well.
       const section = lettersOf(hashOf(url));
-      if (section && !naming.some((query) => query.includes(section))) this.#give(url);
+      if (section && !naming.some((query) => lettersOf(query).includes(section))) this.#give(url);
     }
   }
 
