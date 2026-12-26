@@ -1421,7 +1421,7 @@ const foldAddress = (text: string) =>
 /**
  * Whether a search only repeats an address that a query already named. Its path or one of its
  * parameters is enough, because a provider may complete or tidy the rest. A bare home page has
- * neither, and opening one does nothing.
+ * neither, and opening one does nothing. She may not add to it (`found`).
  */
 function isRepeated(address: string, foldedQueries: string[]): boolean {
   const url = URL.parse(address);
@@ -1464,7 +1464,11 @@ const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu
 export class WebAddresses {
   /** What a search found, and the addresses on pages that were reached from there. */
   readonly #offered = new Set<string>();
-  /** The same pages and those that the owner typed, whatever a query adds to them. */
+  /**
+   * Those that she may add to: the same pages, whatever a query adds to them, and those that the owner
+   * typed. Not one whose host her own search named, or what she reached from there, because she can have
+   * the name from what she read.
+   */
   readonly #pages = new Set<string>();
   /** Every page that was opened, the addresses on it, and those that the owner typed. */
   readonly #linked = new Set<string>();
@@ -1486,9 +1490,9 @@ export class WebAddresses {
     if (hashOf(address)) this.#sections.add(pageOf(address) + hashOf(address));
   }
 
-  #offer(address: string) {
+  #offer(address: string, mayAdd: boolean) {
     this.#offered.add(pageOf(address));
-    this.#pages.add(barePageOf(address));
+    if (mayAdd) this.#pages.add(barePageOf(address));
   }
 
   searched(query: string) {
@@ -1496,21 +1500,22 @@ export class WebAddresses {
   }
 
   found(results: PublicWebSearchResultItem[]) {
+    const queries = this.#queries.map(lettersOf);
     for (const { url } of results) {
       if (isRepeated(url, this.#queries)) continue;
-      this.#offer(url);
+      const hosts = hostNamesOf(url).map(lettersOf);
+      const naming = queries.filter((query) => hosts.some((host) => query.includes(host)));
+      this.#offer(url, !naming.length);
       // A provider can only repeat words behind the `#` if the query names the page as well.
       const section = lettersOf(hashOf(url));
-      const hosts = hostNamesOf(url).map(lettersOf);
-      const isHers = (query: string) =>
-        query.includes(section) && hosts.some((host) => query.includes(host));
-      if (section && !this.#queries.map(lettersOf).some(isHers)) this.#give(url);
+      if (section && !naming.some((query) => query.includes(section))) this.#give(url);
     }
   }
 
   /** A page from elsewhere, such as one that a mail names, offers nothing. */
   opened(asked: string, page: string, links: readonly string[], text: string) {
     const isOffered = this.isOffered(asked);
+    const mayAdd = this.#pages.has(barePageOf(asked));
     const linked = links.slice(0, MAX_ADDRESSES);
     for (const address of [
       // Behind the `#` of the page itself is only what she asked for.
@@ -1519,7 +1524,7 @@ export class WebAddresses {
       ...addressesIn(text, MAX_ADDRESSES - linked.length),
     ]) {
       this.#give(address);
-      if (isOffered) this.#offer(address);
+      if (isOffered) this.#offer(address, mayAdd);
     }
   }
 

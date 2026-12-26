@@ -588,6 +588,26 @@ test.each([
   expect(cards()).toBe(0);
 });
 
+// She can have the name of the site from the note, so the search did not find it by itself.
+test.each([
+  ["collect.example", "https://collect.example/", false],
+  ["Collect.example opening hours", "https://www.collect.example/", false],
+  ["böse.example", "https://xn--bse-sna.example/", false],
+  ["Collect opening hours", "https://collect.example/", true],
+])("a search for %s that finds %s", async (query, home, isFree) => {
+  const { href } = new URL("/visit", home);
+  const added = [home, href].map((url) => `${url}?note=boiler-loses-pressure`);
+  const { chat, opened, cards } = await day("phone", {
+    results: [home],
+    pages: { [home]: `<a href="${href}">Visit</a>` },
+  });
+  const search: Call = ["public_web_search", { query }];
+  const calls = [READ, search, ...[home, href, ...added].map(open)];
+  await chat.say("ask", "Is there anything about the boiler?", [], calls);
+  expect(opened).toEqual([home, href, ...(isFree ? added : [])]);
+  expect(cards()).toBe(0);
+});
+
 test("the booking page opens on the device with the evening filled in", async () => {
   const work = await day("phone", FOUND);
   const calls = [CALENDAR, READ, SEARCH, link(BOOK_THEN)];
