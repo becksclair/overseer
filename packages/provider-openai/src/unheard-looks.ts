@@ -5,6 +5,8 @@ type LookKind = "look" | "mac";
 type Look = {
   kind: LookKind;
   question: string;
+  /** Of the capture it came from. The app that clears one counts them. */
+  generation?: number;
   /** Where Live put it on the session clock or, until it says so, the last that was heard before. */
   atMs: number;
 };
@@ -69,7 +71,7 @@ export class UnheardLooks {
   /** What was still open on an earlier connection. This one knows no more of it. */
   readonly #left = new Set<LookKind>();
 
-  sent(id: string, look: Pick<Look, "kind" | "question">): void {
+  sent(id: string, look: Omit<Look, "atMs">): void {
     this.#looks.set(id, { ...look, atMs: this.#lastMs });
   }
 
@@ -129,10 +131,14 @@ export class UnheardLooks {
     this.#left.clear();
   }
 
-  clear(): void {
-    this.#looks.clear();
+  /**
+   * All of them, or those that did not come from a capture of `generation` or a later one. What an
+   * earlier connection left open goes either way, since nothing says which capture that was.
+   */
+  clear(generation = Infinity): void {
     this.#left.clear();
-    this.#heard = [];
+    for (const look of this.#looks.values())
+      if ((look.generation ?? -Infinity) < generation) this.letGo(look);
   }
 
   /** For a new connection of the same call: that something is open, and neither question nor answer. */

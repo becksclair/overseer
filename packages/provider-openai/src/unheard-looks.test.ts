@@ -29,7 +29,12 @@ async function call(
   {
     answersLate = true,
     isOpen = () => true,
-  }: { answersLate?: boolean; isOpen?: () => boolean | Promise<boolean> } = {},
+    generation,
+  }: {
+    answersLate?: boolean;
+    isOpen?: () => boolean | Promise<boolean>;
+    generation?: number;
+  } = {},
 ) {
   const sockets: FakeSocket[] = [];
   const questions: VisualQuestion[] = [];
@@ -93,7 +98,11 @@ async function call(
   const she = speaks("output");
   const placed = new Set<unknown>();
   const arm = () =>
-    gateway.armVisualSnapshot({ voiceSessionId: SESSION, armedUntil: Date.now() + 10_000 });
+    gateway.armVisualSnapshot({
+      voiceSessionId: SESSION,
+      armedUntil: Date.now() + 10_000,
+      generation,
+    });
   if (kind === "capture") arm();
   if (kind === "phone screen")
     gateway.offerAndroidScreen(SESSION, "live_1", {
@@ -431,6 +440,10 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
 
   test.each<[string, (c: Awaited<ReturnType<typeof call>>) => unknown]>([
     ["cleared", (c) => c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION })],
+    [
+      "cleared in the desktop app",
+      (c) => c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION, minClientGeneration: 1 }),
+    ],
     ["reset", (c) => c.gateway.forgetConversation(SESSION)],
   ])("is not said to be open if it was %s between two connections", async (_how, act) => {
     const c = await call(kind);
@@ -442,6 +455,10 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
 
   test.each<[string, (c: Awaited<ReturnType<typeof call>>) => unknown]>([
     ["cleared", (c) => c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION })],
+    [
+      "cleared in the desktop app",
+      (c) => c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION, minClientGeneration: 1 }),
+    ],
     ["reset", (c) => c.gateway.forgetConversation(SESSION)],
   ])("is not noted once it was %s", async (_how, act) => {
     const c = await call(kind);
@@ -469,6 +486,24 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     else expect(c.given()[0]).toContain("unless you have already told them");
   });
 });
+
+test.each([
+  [6, 0],
+  [5, 1],
+])(
+  "a clear that comes late (as number %p) leaves %p notes of a fifth capture",
+  async (minClientGeneration, notes) => {
+    const c = await call("capture", { generation: 5 });
+    c.gateway.clearVisualSnapshot({
+      voiceSessionId: SESSION,
+      preserveArm: true,
+      minClientGeneration,
+    });
+    c.owner(30_000, 31_000, "What a day.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(notes);
+  },
+);
 
 describe("what a look at the computer screen saw, once she has answered the question herself", () => {
   const HERS = "It says 4711 Rosenweg, as far as I know.";

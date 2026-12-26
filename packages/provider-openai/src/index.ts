@@ -7013,10 +7013,10 @@ export class OpenAiLiveGateway {
   }): boolean {
     const minGen = input.minClientGeneration;
     // The next connection would say that something was still open.
-    if (minGen === undefined) this.leftOver.get(input.voiceSessionId)?.looks.clear();
+    this.leftOver.get(input.voiceSessionId)?.looks.clear(minGen);
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
-    if (minGen === undefined) call.looks.clear();
+    call.looks.clear(minGen);
     this.clearDesktop(call);
     if (!input.preserveArm && (minGen === undefined || (call.visualArm?.generation ?? -1) < minGen))
       call.visualArm = undefined;
@@ -7305,6 +7305,7 @@ export class OpenAiLiveGateway {
       call.looks.sent(call.lastAppend!, {
         kind: state.desktopMode ? "mac" : "look",
         question: state.question,
+        generation: state.snapshotGeneration,
       });
     if (call.desktopWork === state) {
       this.rememberDesktopAction(call, state);
