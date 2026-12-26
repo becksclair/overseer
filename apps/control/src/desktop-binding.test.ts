@@ -315,6 +315,7 @@ function proposalFixture(
   const state = {
     latest: undefined as string | undefined,
     stopped: [] as string[],
+    scopes: [] as string[],
     blocked: [] as ("drag" | "input" | undefined)[],
     progress: [] as string[],
     deliver: undefined as ((text: string, silent?: boolean) => boolean) | undefined,
@@ -340,6 +341,7 @@ function proposalFixture(
         return true;
       },
       stopped: (reason) => state.stopped.push(reason),
+      reportScope: (scope) => state.scopes.push(scope),
       blockedInput: (input) => state.blocked.push(input),
       workingIn: (place) => state.places.push(place),
       written,
@@ -3335,17 +3337,36 @@ test("a missing closed window in a parallel lookup still supports a scoped answe
   expect(p.binding.desktop!.canReport!("effect")).toBe(false);
 });
 
-test("a refused launch can leave verified input to describe without a current image", async () => {
+const verifiedTyping = press("a", {
+  effect: "verified",
+  proof: proof("text"),
+  observation: frame(),
+});
+
+test("verified input with a lost snapshot supports only a partial report after refusal", async () => {
   const { play, state, binding } = evidence();
-  await play([
-    look(),
-    press("a", { effect: "verified", proof: proof("text"), observation: frame() }),
-    disabled,
-  ]);
+  await play([look(), verifiedTyping]);
   state.latest = undefined;
+  expect(binding.desktop!.canReport!("observed")).toBe(false);
+  await play([disabled]);
+  state.scopes.length = 0;
   expect(binding.desktop!.canReport!("observed")).toBe(true);
+  expect(state.scopes).toEqual(["partial"]);
   expect(binding.desktop!.canReport!("effect")).toBe(false);
 });
+
+test.each([false, true])(
+  "a refuted activation cannot support a partial report (separate input proof: %s)",
+  async (typed) => {
+    const { play, state, binding } = evidence();
+    if (typed) await play([look(), verifiedTyping]);
+    await play([activating, listing([behind]), disabled]);
+    state.scopes.length = 0;
+    expect(binding.desktop!.canReport!("observed")).toBe(typed);
+    expect(state.scopes).toEqual(typed ? ["partial"] : []);
+    expect(binding.desktop!.canReport!("effect")).toBe(false);
+  },
+);
 
 test("an uncertain dispatch still blocks both scopes after a parallel refusal", async () => {
   const { play, binding } = evidence();
@@ -3667,7 +3688,7 @@ test("alternating desktop_observe ping-pong across two windows with changing vid
   expect(stops).toBe(1);
 });
 
-test.each(["saved", "clarify", "unfinished", "uncertain", "refused"] as const)(
+test.each(["saved", "clarify", "unfinished", "uncertain", "refused", "denied click"] as const)(
   "a refused Finder launch after Safari (%s)",
   async (scenario) => {
     const saved = scenario === "saved" || scenario === "clarify";
@@ -3700,6 +3721,10 @@ test.each(["saved", "clarify", "unfinished", "uncertain", "refused"] as const)(
           // SkyDesktop clears all snapshots before asking the service to launch.
           p.state.latest = undefined;
           return { kind: "refused", code: "MacosAppLaunchDisabled", reason: "private-recovery" };
+        }
+        if (name === "desktop_click" && scenario === "denied click") {
+          p.state.latest = undefined;
+          return { kind: "refused", code: "PermissionRequired", reason: "private-recovery" };
         }
         const sheet = name === "desktop_observe";
         p.state.latest = sheet ? "sheet" : "after";
@@ -3748,6 +3773,9 @@ test.each(["saved", "clarify", "unfinished", "uncertain", "refused"] as const)(
       saved ? [] : ["Opening apps is disabled in the Mac desktop service."],
     );
     expect(events.at(-1)?.kind).toBe(saved ? "completed" : "failed");
+    expect(p.state.scopes).toEqual(saved ? ["partial"] : []);
+    if (scenario === "uncertain") expect(wire.at(-1)).toContain("private-unrelated.txt");
+    if (scenario === "denied click") expect(wire.at(-1)).not.toContain("private-unrelated.txt");
     expect(JSON.stringify(events).includes(report)).toBe(saved);
     expect(JSON.stringify(events)).not.toMatch(/private-|All done|\[observed\]/u);
     if (saved) {

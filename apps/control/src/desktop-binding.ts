@@ -661,6 +661,8 @@ function desktopEvidence(
   let acted = false;
   let showedEffect = false;
   let proofSeen = false;
+  // A later window list can refute focus or launch, but not a verified edit.
+  let independentInputProof = false;
   let unsettled: Unsettled[] = [];
 
   function check(listing: Listing, settles: (step: Unsettled) => boolean | undefined) {
@@ -674,7 +676,10 @@ function desktopEvidence(
       return !shown && !settles(step);
     });
     // The image that came with a refuted fact is just as old.
-    if (fact && shows(fact, listing) === false) fact = seen = undefined;
+    if (fact && shows(fact, listing) === false) {
+      fact = seen = undefined;
+      proofSeen = false;
+    }
     if (seen && shows({ kind: "closed", window: seen.window }, listing)) seen = undefined;
   }
 
@@ -697,7 +702,7 @@ function desktopEvidence(
       return "verified" as const;
     },
     awaitingReadback: () => unsettled.some(({ sent }) => sent),
-    hasProof: () => proofSeen,
+    hasProof: () => proofSeen || independentInputProof,
     hasRefusal: () => unsettled.some(({ sent }) => !sent),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
     /** Nothing later in this request can support an answer. */
@@ -789,6 +794,7 @@ function desktopEvidence(
       // effect. A closed window supports only the fact that it is gone.
       showedEffect = effective && !closed;
       proofSeen = showedEffect && !!proof && effect === "verified";
+      independentInputProof ||= proofSeen && !wanted;
       listed = false;
       fact = seen = undefined;
       if (effective) {
@@ -1588,7 +1594,6 @@ export function bindDesktop(
     const early = opening && options.early && (await options.early.take(name, args));
     const hadDialog = dialogOpen;
     const maySave = kind === "action" && canSave(name, args);
-    mayHaveSaved ||= maySave;
     if (kind === "action") written?.input();
     const result =
       early ||
@@ -1610,6 +1615,8 @@ export function bindDesktop(
     const shown = "observation" in result ? result.observation : undefined;
     if (shown) dialogOpen = shown.elements.some(({ role }) => role === "dialog");
     if (result.kind === "action") {
+      // Unknown delivery can still write a file. A refused input cannot.
+      mayHaveSaved ||= maySave;
       // An app closes its save sheet, or the whole window, or answers the shortcut, a moment
       // before the file is there.
       const closed = !shown || !dialogOpen;
