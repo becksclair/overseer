@@ -145,6 +145,8 @@ export type UnheardAnswer = {
   isLikelyTold?: true;
   /** She may have told it where nobody can read that again. */
   isUnclear?: true;
+  /** They would miss it if they never heard it. */
+  isMissed?: boolean;
   /** On the last reading she had not spoken since it came. */
   isFresh?: boolean;
   /** On the last reading they still lacked it, for sure or perhaps. */
@@ -172,6 +174,8 @@ export type UnheardAnswer = {
   isNoteLast?: true;
   /** It was chosen once to be given to her to say with a reply. */
   isPressed?: true;
+  /** She probably told it after it was given to her to say again. */
+  wasRaised?: true;
   /** It was brought up in a silence, which is done once. */
   isRaised?: true | undefined;
   /** Settles it on the later connection that goes on with it. */
@@ -719,6 +723,7 @@ export class UnheardAnswers {
   leansTold(answer: UnheardAnswer): void {
     if (answer.isLikelyTold) return;
     answer.isLikelyTold = true;
+    if (answer.isRaised) answer.wasRaised = true;
     delete answer.notes;
     delete answer.isRaised;
     delete answer.wasNoted;
