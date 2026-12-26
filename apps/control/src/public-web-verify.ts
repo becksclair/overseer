@@ -1579,10 +1579,18 @@ export class WebAddresses {
     return this.#offered.has(pageOf(url));
   }
 
-  /** Whether it only adds to the end of a page that a search led to or that the owner named. */
+  /**
+   * Whether it only adds to the end of a page that a search led to or that the owner named. A slash that
+   * is written as `%2F` or `%5C` can lead a server back up from there, to another page.
+   */
   addsToPage(url: string, ownerWords: string) {
     const typed = new Set(addressesIn(ownerWords).map(barePageOf));
-    return pagesDownTo(url).some((page) => this.#pages.has(page) || typed.has(page));
+    const whole = barePageOf(url);
+    return pagesDownTo(url).some(
+      (page) =>
+        (this.#pages.has(page) || typed.has(page)) &&
+        !/%(?:2f|5c)/iu.test(whole.slice(page.length)),
+    );
   }
 
   /** Whether it stands, letter by letter, in what she read of the owner's. */
