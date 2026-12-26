@@ -151,7 +151,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
-import { projectOpenAiKey } from "./project-env.ts";
+import { NO_PURPOSE, opensKeys, projectOpenAiKey } from "./project-env.ts";
 import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
 import { readAloud } from "./script-voice.ts";
@@ -844,7 +844,13 @@ export async function loadSelftestBrainEnv(
     optional?: boolean;
   } = {},
 ): Promise<Record<string, string>> {
-  const envPath = options.envPath ?? join(homedir(), ".overseer", "daemon.env");
+  // The installed daemon's file holds its keys.
+  const installed = opensKeys() ? join(homedir(), ".overseer", "daemon.env") : undefined;
+  const envPath = options.envPath ?? installed;
+  if (!envPath) {
+    if (options.optional) return {};
+    throw new Error(NO_PURPOSE);
+  }
   const currentEnv = options.currentEnv ?? process.env;
   let content: string;
   try {

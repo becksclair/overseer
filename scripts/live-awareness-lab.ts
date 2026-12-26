@@ -20,7 +20,6 @@
  */
 import type { Database } from "bun:sqlite";
 import { cp, mkdir, open, readFile, rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
@@ -619,9 +618,7 @@ export async function openLab(options: {
       closers.push(connector.stop);
       await connector.setup(home);
     }
-    const credentials = await loadSelftestBrainEnv({
-      envPath: join(homedir(), ".overseer", "daemon.env"),
-    });
+    const credentials = await loadSelftestBrainEnv();
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
     const environment = daemonEnvironment(process.env, credentials, apiKey);
