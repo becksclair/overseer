@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { voiceTurnId } from "@overseer/protocol";
 import type { T3MovedTo } from "@overseer/t3-operator";
 import { growth } from "@overseer/test-support";
 import { CallEpisodeStore } from "./call-episodes.ts";
@@ -16,6 +17,7 @@ import {
   type PeekContextUntrustedResult,
 } from "./context-pointer-peek.ts";
 import { type ContextPointer, ContextPointerStore } from "./context-pointers.ts";
+import { pointerTools } from "./main-conversation-fixture.ts";
 import { scheduleLearning } from "./learning-executor-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { BASE_NOW_MS, hasLoneSurrogate, isoOffset } from "./context-pointer-fixture.ts";
@@ -108,6 +110,63 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
       summary: "Changed plans.",
     });
     expect(recall()).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("words that were judged late are found where they were said", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const epoch = ledger.startSessionConnection("chat", "openai", "desktop");
+    const say = (leg: string, startMs: number, text: string) => {
+      const turnId = voiceTurnId(leg, "user", startMs);
+      ledger.appendEvent("chat", epoch, {
+        eventId: turnId,
+        source: "openai",
+        type: "UserTurnFinal",
+        ingestionPolicy: "eligible",
+        payload: { turnId, text },
+      });
+    };
+    const createdAt = new Date().toISOString();
+    ledger.usage.upsertVoiceUsage({ voiceSessionId: "chat", providerSessionId: "call" });
+    const original = "The mural paint is in locker lilac.";
+    const correction = "For the mural paint, not lilac. Use amber.";
+    say("call", 900, correction);
+    say("call", 100, original);
+    const pointer = {
+      parentSessionId: "chat",
+      kind: "episode",
+      state: "completed",
+      title: "Lighthouse mural",
+      summary: "The mural is ready.",
+      trust: "owner_memory",
+      createdAt,
+      completedAt: new Date(Date.now() + 1).toISOString(),
+    } as const;
+    const whole = ledger.contextPointers.upsertPointer({ ...pointer, refId: "whole" });
+    const call = ledger.contextPointers.upsertPointer({
+      ...pointer,
+      refId: "past",
+      providerSessionId: "call",
+    });
+    for (const { pointerId } of [whole, call]) {
+      const opened = JSON.stringify(await pointerTools(ledger, "chat").peek(pointerId));
+      expect(opened).toContain(original);
+      expect(opened.indexOf(correction)).toBeGreaterThan(opened.indexOf(original));
+    }
+
+    // The words of the call that asks are compared with what the request took along.
+    ledger.usage.upsertVoiceUsage({ voiceSessionId: "chat", providerSessionId: "next" });
+    const question = "Where is the lighthouse mural paint?";
+    say("next", 900, question);
+    say("next", 100, "Good morning.");
+    const found = recallVoiceTurns(ledger.database, ledger.contextPointers, "chat", question, {
+      providerSessionId: "next",
+      userTurns: ["Good morning.", question],
+    });
+    expect(found.map(({ text }) => text)).toEqual([original, correction]);
   } finally {
     ledger.close();
   }

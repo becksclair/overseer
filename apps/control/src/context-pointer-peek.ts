@@ -42,6 +42,7 @@ import {
   recordedSources,
   REPLY_NOT_SHOWN,
 } from "./source-labels.ts";
+import { inSpokenOrder } from "./spoken-order.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
 export const SEARCH_POINTERS_TOOL_NAME = "search_pointers" as const;
@@ -728,8 +729,9 @@ export function recallVoiceTurns(
 
   const missing = query.filter((token) => !known.has(token));
   const rows = database
-    .query<{ event_id: string; text: string; created_at: string }, [string]>(
-      `SELECT e.event_id, json_extract(e.envelope_json, '$.payload.text') AS text, e.created_at
+    .query<{ eventId: string; sequence: number; createdAt: string; text: string }, [string]>(
+      `SELECT e.event_id AS eventId, e.sequence, e.created_at AS createdAt,
+         json_extract(e.envelope_json, '$.payload.text') AS text
        FROM session_events e JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
        WHERE e.session_id = ? AND b.status = 'active' AND e.sequence > b.context_start_sequence
          AND e.event_id GLOB 'voice:*:user:*' AND e.event_type = 'UserTurnFinal'
@@ -742,19 +744,19 @@ export function recallVoiceTurns(
   let through = 0;
   let chars = 0;
   let recent = current?.userTurns.length ?? 0;
-  for (const row of rows) {
-    if (current && row.event_id.startsWith(`voice:${current.providerSessionId}:user:`)) {
+  for (const row of inSpokenOrder(database, sessionId, rows)) {
+    if (current && row.eventId.startsWith(`voice:${current.providerSessionId}:user:`)) {
       if (row.text !== current.userTurns[--recent]) return [];
       continue;
     }
-    if (!row.event_id.startsWith(`voice:${leg}:user:`)) break;
+    if (!row.eventId.startsWith(`voice:${leg}:user:`)) break;
     const text = scrubPointerText(row.text);
     const words = new Set(tokenizePointerSearchText(text));
     if (!topic.some((token) => words.has(token))) break;
     if (query.filter((token) => words.has(token)).length < 2) break;
     chars += text.length;
     if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
-    suffix.push({ pointerId: pointer.pointerId, createdAt: row.created_at, text });
+    suffix.push({ pointerId: pointer.pointerId, createdAt: row.createdAt, text });
     if (missing.some((token) => words.has(token))) through = suffix.length;
   }
   return suffix.slice(0, through).toReversed();
@@ -1329,21 +1331,22 @@ export function createSqliteContextPointerResolvers(options: {
         .query<
           {
             sequence: number;
-            event_id: string;
+            eventId: string;
             event_type: string;
             envelope_json: string;
-            created_at: string;
+            createdAt: string;
           },
           string[]
         >(
-          `SELECT sequence, event_id, event_type, envelope_json, created_at
+          `SELECT sequence, event_id AS eventId, event_type, envelope_json, created_at AS createdAt
            FROM session_events
            WHERE ${turnClauses.join(" AND ")}
            ORDER BY sequence DESC`,
         )
         .iterate(...turnParams);
 
-      const allEligibleTurns = readNewest(turnRows, enough(40), (row) => {
+      const spokenRows = inSpokenOrder(options.database, sessionId, turnRows);
+      const allEligibleTurns = readNewest(spokenRows, enough(40), (row) => {
         try {
           const envelope = JSON.parse(row.envelope_json) as {
             type?: string;
@@ -1352,19 +1355,19 @@ export function createSqliteContextPointerResolvers(options: {
             payload?: Record<string, unknown>;
           };
           if (envelope.ingestionPolicy === "exclude") return;
-          if (cleared.hides({ eventId: row.event_id, sequence: row.sequence })) return;
+          if (cleared.hides(row)) return;
           if (readOptions?.shared && envelope.taskId && excludedTaskIds.has(envelope.taskId))
             return;
           const text = envelope.payload?.text;
           if (typeof text !== "string" || !text.trim()) return;
           const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
           const isHidden =
-            readOptions?.isLaterRead && isHiddenReply(options.database, sessionId, row.event_id);
+            readOptions?.isLaterRead && isHiddenReply(options.database, sessionId, row.eventId);
           return ofTask(
             {
               role: role as "user" | "assistant",
               text: isHidden ? REPLY_NOT_SHOWN : text.trim(),
-              createdAt: row.created_at,
+              createdAt: row.createdAt,
             },
             isHidden ? undefined : envelope.taskId,
           );
