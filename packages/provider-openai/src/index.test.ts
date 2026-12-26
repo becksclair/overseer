@@ -2399,6 +2399,46 @@ describe("OpenAiLiveGateway", () => {
     expect(spoken[1]).toContain("CI is green.");
   });
 
+  test("whoever sent an update hears that newer ones took its place in the queue", async () => {
+    const live = harness();
+    await live.start();
+    live.state.activeTask = "Busy";
+    const dropped: string[] = [];
+    let isOver = false;
+    const nudge = (name: string, key = name) =>
+      live.gateway.enqueueIdleNudge({
+        voiceSessionId: "voice-1",
+        content: () => (name === "over" && isOver ? "" : `Update ${name}.`),
+        key,
+        onDropped: () => dropped.push(name),
+      });
+    for (const name of ["one", "over", "three", "four", "five", "six", "seven", "eight"])
+      nudge(name);
+    // What is replaced by news of the same thing, or no longer holds, is not missing.
+    nudge("eight again", "eight");
+    isOver = true;
+    nudge("nine");
+    expect(dropped).toEqual([]);
+    nudge("ten");
+    nudge("eleven");
+    expect(dropped).toEqual(["one", "three"]);
+
+    live.state.activeTask = undefined;
+    const spoken = () => live.appends("commentary").map(({ content }) => String(content));
+    await until(() => spoken().some((text) => text.includes("Update eleven.")));
+    expect(spoken().map((text) => /Update ([a-z ]+)\./u.exec(text)?.[1])).toEqual([
+      "four",
+      "five",
+      "six",
+      "seven",
+      "eight again",
+      "nine",
+      "ten",
+      "eleven",
+    ]);
+    expect(dropped).toHaveLength(2);
+  });
+
   test("what no longer holds when its turn comes is neither spoken nor given to her", async () => {
     const live = harness();
     await live.start();

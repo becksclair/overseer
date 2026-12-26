@@ -209,6 +209,8 @@ const COMPACTION_RATIO = 0.9;
 /** The most a call can hold at its start: instructions and earlier dialogue. */
 const STARTUP_TOKENS = 16_384 + 8_192;
 const MAX_DIALOGUE_TURNS = 12;
+/** Updates that can wait to be spoken. For the oldest beyond that, its sender finds another way. */
+const MAX_IDLE_NUDGES = 8;
 /** Room for a source prefix on the broker's 200-character subject id. */
 const MAX_WATCH_KEY_CHARS = 256;
 /** Watched things whose latest update is kept for the call. */
@@ -1420,7 +1422,12 @@ type ActiveCall = {
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
-  idleNudges: Array<{ key?: string; words: () => string; sources: Sources }>;
+  idleNudges: Array<{
+    key?: string;
+    words: () => string;
+    sources: Sources;
+    onDropped?: () => void;
+  }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
@@ -9872,20 +9879,25 @@ export class OpenAiLiveGateway {
     key?: string;
     /** Where it comes from. */
     sources?: Sources;
+    /** Newer updates took its place in the queue, so she will not say it though it still holds. */
+    onDropped?: () => void;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const { content } = input;
+    const { content, onDropped } = input;
     const words = () => trimmed(typeof content === "string" ? content : content());
     if (!words()) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
-    while (call.idleNudges.length >= 8) call.idleNudges.shift();
-    call.idleNudges.push({ key, words, sources: input.sources ?? "unknown" });
+    call.idleNudges.push({ key, words, sources: input.sources ?? "unknown", onDropped });
+    if (call.idleNudges.length > MAX_IDLE_NUDGES)
+      call.idleNudges = call.idleNudges.filter((nudge) => nudge.words());
+    const dropped = call.idleNudges.splice(0, call.idleNudges.length - MAX_IDLE_NUDGES);
     this.scheduleIdleNudge(call);
+    for (const nudge of dropped) nudge.onDropped?.();
     return true;
   }
 

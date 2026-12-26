@@ -1160,6 +1160,7 @@ export type OperatorRuntimeOptions = Omit<
       content: string | (() => string | undefined);
       key?: string;
       sources?: Sources;
+      onDropped?: () => void;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -7446,8 +7447,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         let queuedOnCall = false;
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
-          if (nudgeOwner(voiceSessionId, conn, { content, key, sources: watchSources(event) }))
-            queuedOnCall = true;
+          const isQueued = nudgeOwner(voiceSessionId, conn, {
+            content,
+            key,
+            sources: watchSources(event),
+            // WhatsApp messages and errands are in the inbox before this. An update is only here.
+            onDropped: () => watchRules.markUnread(event.eventId),
+          });
+          if (isQueued) queuedOnCall = true;
         }
         return queuedOnCall;
       },
@@ -11844,13 +11851,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function nudgeOwner(
     voiceSessionId: string,
     { providerSessionId, ownerEventId }: OpenAiConnection,
-    { content, key, sources }: { content: string | (() => string); key?: string; sources: Sources },
+    {
+      content,
+      key,
+      sources,
+      onDropped,
+    }: {
+      content: string | (() => string);
+      key?: string;
+      sources: Sources;
+      onDropped?: () => void;
+    },
   ) {
     return options.openAiRealtime?.enqueueIdleNudge?.({
       voiceSessionId,
       providerSessionId,
       key,
       sources,
+      onDropped,
       // Messages, watched things and errands of the phone line come from outside.
       restsOn: NOTHING,
       content() {

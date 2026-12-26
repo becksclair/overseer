@@ -165,6 +165,11 @@ export class WatchRulesBroker {
     this.store.recordUnread(record, this.maxUnread);
   }
 
+  /** The call that took this will not say it after all. */
+  markUnread(eventId: string): void {
+    this.store.markUnread(eventId);
+  }
+
   clearUnread(): void {
     this.store.clearUnread();
   }

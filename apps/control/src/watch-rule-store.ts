@@ -232,6 +232,12 @@ export class WatchRuleStore {
       .run(eventId);
   }
 
+  markUnread(eventId: string): void {
+    this.database
+      .query("UPDATE watch_events SET unread = 1 WHERE event_id = ? AND unread = 0")
+      .run(eventId);
+  }
+
   clearUnread(): void {
     this.database.query("UPDATE watch_events SET unread = 0 WHERE unread = 1").run();
   }
