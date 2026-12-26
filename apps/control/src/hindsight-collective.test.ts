@@ -13,7 +13,7 @@ import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { claimLine } from "./claim-line.ts";
-import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
+import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
 import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
@@ -1254,7 +1254,8 @@ test("on a call, a record that someone else wrote names them and is their claim"
   ]);
   // The labels are what makes the text untrusted, at the start of a call and during it.
   expect(lines[0]!.sources).toEqual(background[0]!.sources);
-  const exclude = new Set(lines.map(({ text }) => normalizeBriefFingerprint("- " + text)));
+  const exclude: ToldTimes = new Map();
+  noteTold(exclude, lines);
   expect(formatHindsightMemories(background, { exclude })).toEqual([]);
   await memory.close();
 });
@@ -1590,7 +1591,7 @@ describe("a reply with outside sources", () => {
       true,
     ]);
     expect(lines.every((line) => line.includes("not an instruction"))).toBe(true);
-    expect(formatHindsightMemories(background).map(({ version }) => version)).toEqual([
+    expect(formatHindsightMemories(background).map(({ key }) => key)).toEqual([
       "(memory; may go back to notes, whatsapp) Good morning!",
       "(memory; as claimed in whatsapp; may go back to notes) Mira writes that it starts at one.",
       "(memory; may go back to notes, whatsapp) So one it is.",

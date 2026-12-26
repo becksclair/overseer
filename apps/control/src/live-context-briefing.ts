@@ -546,16 +546,28 @@ const CUT = "…";
 /** By its own words, however they begin. The label that is taken off is ours. */
 const memoryFingerprint = (body: string) => normalizeBriefFingerprint("- (m) " + body);
 
-/** Notes what a call is told, for `exclude` of a later look-up. A start alone is not the whole. */
+/** What a call was told, by fingerprint, and as of when that held. */
+export type ToldTimes = Map<string, number>;
+/** Notes in one what another holds. What was told twice holds as of the later time. */
+export function addTold(told: ToldTimes, more: Iterable<readonly [string, number]>): void {
+  for (const [fp, atMs] of more) told.set(fp, Math.max(atMs, told.get(fp) ?? -Infinity));
+}
+/**
+ * Notes what a call is told, for `exclude` of a later look-up. A start alone is not the whole. What
+ * has no time of its own holds as of now.
+ */
 export function noteTold(
-  told: Set<string>,
-  items: Iterable<Pick<AmbientItem, "text" | "toldAs">>,
+  told: ToldTimes,
+  items: Iterable<Pick<AmbientItem, "text" | "toldAs" | "saidAtMs">>,
 ): void {
-  for (const { text, toldAs } of items) {
-    const fp = normalizeBriefFingerprint("- " + text);
-    if (fp) told.add(fp);
-    if (toldAs) told.add(toldAs);
-  }
+  const nowMs = Date.now();
+  for (const { text, toldAs, saidAtMs = nowMs } of items)
+    addTold(
+      told,
+      [normalizeBriefFingerprint("- " + text), toldAs].flatMap((fp) =>
+        fp ? [[fp, saidAtMs] as const] : [],
+      ),
+    );
 }
 
 type BriefingLine = {
@@ -816,9 +828,10 @@ export function formatHindsightMemories(
     wholeBytes?: number;
     /**
      * What she was told already, by `noteTold`. What was cut then is told again, whole, or the next
-     * part of it if it is very long.
+     * part of it if it is very long. So is what was said again since, because something else can have
+     * held in between.
      */
-    exclude?: ReadonlySet<string>;
+    exclude?: ReadonlyMap<string, number>;
     locale?: VoiceLocale;
     timeZone?: string;
   } = {},
@@ -837,10 +850,17 @@ export function formatHindsightMemories(
     if (fp && (same ? saidLater(item, same) : close.size < maxItems))
       close.set(fp, { ...item, body, domainTag: domainTagOf(item.domain, isEs), fp });
   }
-  const { exclude = new Set<string>() } = options;
+  const { exclude = new Map<string, number>() } = options;
   const left: Close[] = [];
-  const untold = [...close.values()].filter(({ fp }) => !exclude.has(fp));
-  const cutBefore = untold.filter(({ fp }) => exclude.has(CUT + fp));
+  const saidAgain = new Set(
+    [...close.values()].filter(({ fp, derived, eventTime = "" }) => {
+      const toldAtMs = exclude.get(fp);
+      // A summary's date moves with its sources, also while it says the same.
+      return !derived && toldAtMs !== undefined && Date.parse(eventTime) > toldAtMs;
+    }),
+  );
+  const untold = [...close.values()].filter((item) => !exclude.has(item.fp) || saidAgain.has(item));
+  const cutBefore = untold.filter((item) => !saidAgain.has(item) && exclude.has(CUT + item.fp));
   // These have the same room once more, and the best one left always comes. Each comes back once.
   const [best] = untold;
   const whole = new Map<Close, { words: string; part?: string; toldAs?: string }>();
@@ -888,7 +908,11 @@ export function formatHindsightMemories(
     kept.push(item);
   }
   const isCut = (item: Close) => !whole.has(item) && clean(item.body, maxChars) !== item.body;
-  const toldAsOf = (item: Close) => (isCut(item) ? CUT + item.fp : whole.get(item)?.toldAs);
+  const toldAsOf = (item: Close) => {
+    if (!isCut(item)) return whole.get(item)?.toldAs;
+    // The rest of what was said again is known already.
+    return saidAgain.has(item) ? item.fp : CUT + item.fp;
+  };
   // What was said later can also be in a part that is still to come.
   const isPartial = (item: Close) => (toldAsOf(item) ?? item.fp) !== item.fp;
   const missing = [...left, ...waiting, ...kept.filter(isPartial)];
@@ -935,7 +959,7 @@ export function formatHindsightMemories(
     const told: AmbientItem = {
       // The same memory, wherever the owner is and whatever fits beside it.
       key: same,
-      version: same,
+      version: item.derived || Number.isNaN(said) ? same : `${same} ${said}`,
       text: line(
         body,
         date && item.derived ? `${newest} ${date}` : date,
@@ -950,6 +974,7 @@ export function formatHindsightMemories(
     if (sources) told.sources = sources;
     const toldAs = toldAsOf(item);
     if (toldAs) told.toldAs = toldAs;
+    if (!Number.isNaN(said)) told.saidAtMs = said;
     return told;
   });
 }

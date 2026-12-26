@@ -7953,6 +7953,7 @@ export class Ledger {
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(request.voiceSessionId);
       const { session, boundary } = this.assertContextSnapshotRequest(request);
+      const cleared = later && readCleared(this.database, request.voiceSessionId, later.callId);
       const existing = this.database
         .query<ContextSnapshotRow, [string]>(`
           SELECT request_hash, snapshot_json FROM context_snapshots WHERE snapshot_id = ?
@@ -7963,11 +7964,13 @@ export class Ledger {
           throw new Error(`snapshot_id_reuse: ${request.snapshotId}`);
         return {
           duplicate: true,
-          snapshot: contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
+          snapshot: this.markLaterWords(
+            contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
+            cleared,
+          ),
         };
       }
 
-      const cleared = later && readCleared(this.database, request.voiceSessionId, later.callId);
       const dialogueRows = this.newestTurnsInside(
         request.voiceSessionId,
         boundary,
@@ -8096,8 +8099,40 @@ export class Ledger {
           JSON.stringify(snapshot),
           new Date().toISOString(),
         );
-      return { duplicate: false, snapshot, allTasksTerminal: taskState.outstanding === 0 };
+      return {
+        duplicate: false,
+        snapshot: this.markLaterWords(snapshot, cleared),
+        allTasksTerminal: taskState.outstanding === 0,
+      };
     });
+  }
+
+  /** Says after which words of the owner some are missing. The stored snapshot does not. */
+  private markLaterWords(snapshot: ContextSnapshot, cleared?: Cleared): ContextSnapshot {
+    const turns = this.database
+      .query<{ eventId: string; sequence: number }, [string, string]>(`
+        SELECT event_id AS eventId, sequence FROM json_each(?2) turn
+        JOIN session_events ON session_id = ?1 AND sequence = turn.value
+      `)
+      .all(
+        snapshot.voiceSessionId,
+        JSON.stringify(snapshot.dialogue.map(({ sequence }) => sequence)),
+      );
+    const marked = ownerTurnsBeforeHidden(
+      this.database,
+      snapshot.voiceSessionId,
+      turns.map(({ eventId }) => eventId),
+      cleared,
+    );
+    const sequences = new Set(
+      turns.filter(({ eventId }) => marked.has(eventId)).map(({ sequence }) => sequence),
+    );
+    return {
+      ...snapshot,
+      dialogue: snapshot.dialogue.map((turn) =>
+        sequences.has(turn.sequence) ? Object.assign({}, turn, { laterWordsNotShown: true }) : turn,
+      ),
+    };
   }
 
   restoreContextSnapshot(input: unknown, resumedConnectionEpoch?: number): ContextSnapshot {
