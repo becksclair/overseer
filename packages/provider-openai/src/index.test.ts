@@ -1419,7 +1419,7 @@ describe("OpenAiLiveGateway", () => {
     ],
     [
       "none",
-      "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.",
+      "This needs no work on her computer, so nothing was looked up or started for this. Answer her yourself, in your own voice.",
     ],
   ] as const)(
     "while the offer is open, a %s turn starts nothing if the sideband drops while it is judged, and is told once it is back",
@@ -3253,7 +3253,7 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
   });
 
-  test("a later hand-off for words already held back is closed the same way", async () => {
+  test("a hand-off raised before she has the note is closed the same way", async () => {
     const live = harness({ intent: "none" });
     await live.start();
     live.say("I have to make this pie today!");
@@ -3737,7 +3737,7 @@ describe("OpenAiLiveGateway", () => {
         expect(live.calls).toEqual([]);
         expect(live.classified).toEqual([]);
         expect(live.appends("commentary")).toMatchObject([
-          { delegation_id: "stale", content: expect.stringContaining("Nothing was started") },
+          { delegation_id: "stale", content: expect.stringContaining("nothing was started") },
         ]);
         live.delegate("fresh");
         live.say("Count the test items.");
