@@ -60,7 +60,7 @@ import {
   createCommandSender,
   PendingCleanup,
 } from "./control.ts";
-import { deviceScenes } from "./device-scenes.ts";
+import { deviceSceneActivity, deviceScenes } from "./device-scenes.ts";
 import { currentAppearance } from "./appearance.ts";
 import {
   AcceptanceTaskEventProjection,
@@ -428,6 +428,7 @@ enhanceNativeSelects(document);
 const thread = new AndroidThreadConnection({
   onReady: onConnected,
   onLost() {
+    sceneActivity.update();
     isCaughtUp = false;
     chat.lost();
     ownerCards.disconnected();
@@ -886,6 +887,7 @@ window.addEventListener("keydown", (event) => {
 });
 
 function onVoicePhaseChanged() {
+  sceneActivity.update();
   callShell.setPhase(voiceCall.phase);
   renderActivity();
   renderConnectionBadge();
@@ -1182,7 +1184,13 @@ const attention = createAttentionReporter({
   cards: () => (isChatInView() ? [...ownCards(), ...ownerCards.shown().cards] : []),
   send: sendControl,
 });
+const sceneActivity = deviceSceneActivity(() => ({
+  connection: thread.ready ? thread.identity : undefined,
+  covered: !!document.documentElement.dataset.panel,
+  onCall: voiceCall.phase === "active",
+}));
 document.addEventListener("overseer-panel-change", () => {
+  sceneActivity.update();
   seenReporter.check();
   attention.check();
 });
@@ -1196,7 +1204,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     (body) => Native.requestScene(body),
     () => voiceCall.phase === "active",
   ),
-  sceneUnavailable: "Open this scene in Overseer on desktop.",
+  sceneActivity,
   downloadAsset: (asset, sessionId) => {
     if (!sessionId) return;
     void Native.saveChatAsset({
@@ -2458,6 +2466,7 @@ function connectedVoiceLabel() {
 
 /** The connection is ready, whoever made it. */
 function onConnected(session: OwningClientSession) {
+  sceneActivity.update();
   // An answer names its own part, so any connection will do.
   ownerCards.connected(session.sessionId);
   attention.connected();

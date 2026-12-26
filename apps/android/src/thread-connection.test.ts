@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@overseer/protocol";
-import { deviceScenes } from "./device-scenes.ts";
+import { deviceSceneActivity, deviceScenes } from "./device-scenes.ts";
 import { AndroidThreadConnection } from "./thread-connection.ts";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 
@@ -174,4 +174,31 @@ test("two hangups during startup release once and fence the late media callback"
   await expect(started).rejects.toThrow("cancelled");
   expect(voice.phase).toBe("idle");
   expect(released).toBe(1);
+});
+
+test("mobile scenes observe coverage, call activity and a fresh connection after refusal", () => {
+  let state = { connection: owner("phone", 7), onCall: false, covered: false };
+  const activity = deviceSceneActivity(() => ({ ...state }));
+  const initial = activity.read();
+  const updates: unknown[] = [];
+  const stop = activity.subscribe(() => updates.push(activity.read()));
+  activity.update();
+  expect(activity.read()).toBe(initial);
+  for (const change of [
+    { covered: true },
+    { covered: false },
+    { onCall: true },
+    { connection: owner("phone", 8) },
+  ]) {
+    state = { ...state, ...change };
+    activity.update();
+    expect(updates.at(-1)).toEqual(state);
+  }
+  stop();
+  state.onCall = false;
+  activity.update();
+  expect(updates).toHaveLength(4);
+  for (const code of ["HTTP_401", "HTTP_403"]) expect(activity.refused({ code })).toBe(true);
+  for (const code of ["HTTP_502", "HTTP_503", "TRANSPORT_ERROR"])
+    expect(activity.refused({ code })).toBe(false);
 });

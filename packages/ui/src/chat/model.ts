@@ -74,7 +74,12 @@ export interface ChatTimelineOptions {
     signal?: AbortSignal,
     source?: import("@overseer/protocol").DeviceSceneRequest["source"],
   ) => Promise<unknown>;
-  sceneUnavailable?: string;
+  /** A mobile shell can cover the feed, lose its connection or start a voice call. */
+  sceneActivity?: {
+    read(): { connection?: object; covered: boolean; onCall: boolean };
+    subscribe(notify: () => void): () => void;
+    refused(error: unknown): boolean;
+  };
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
   resolveAssetUrl?: (id: string, sessionId?: string) => string;
   downloadAsset?: (asset: ChatAsset, sessionId?: string) => void;

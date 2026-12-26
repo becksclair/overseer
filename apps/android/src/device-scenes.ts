@@ -2,6 +2,35 @@ import type { DeviceSceneRequest } from "@overseer/protocol";
 import type { ChatTimelineOptions } from "@overseer/ui/chat";
 import type { AndroidThreadConnection } from "./thread-connection.ts";
 
+type Activity = NonNullable<ChatTimelineOptions["sceneActivity"]>;
+
+export function deviceSceneActivity(read: Activity["read"]) {
+  const listeners = new Set<() => void>();
+  let state = read();
+  return {
+    read: () => state,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => listeners.delete(notify);
+    },
+    update() {
+      const next = read();
+      if (
+        next.connection === state.connection &&
+        next.covered === state.covered &&
+        next.onCall === state.onCall
+      )
+        return;
+      state = next;
+      for (const notify of listeners) notify();
+    },
+    refused(error: unknown) {
+      const code = (error as { code?: unknown } | null)?.code;
+      return code === "HTTP_401" || code === "HTTP_403";
+    },
+  };
+}
+
 /** Reads can poll again after reconnect. A tap belongs only to the connection that sent it. */
 export function deviceScenes(
   thread: Pick<AndroidThreadConnection, "identity" | "ready">,

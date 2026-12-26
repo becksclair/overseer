@@ -300,7 +300,7 @@ export function ChatMarkdown({
       p: ({ children, className }) => (
         <p className={className}>
           {now().row.role === "assistant"
-            ? embedApparitionScenes(children, now().request, now().options.sceneUnavailable)
+            ? embedApparitionScenes(children, now().request, now().options.sceneActivity)
             : children}
         </p>
       ),

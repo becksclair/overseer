@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SceneContent } from "./apparition-scene.tsx";
+import { SceneContent, scenePollDelay } from "./apparition-scene.tsx";
 import { elementTree, mountComponent, type RenderedElement } from "../component-fixture.ts";
 import { ChatMarkdown } from "./markdown.tsx";
 import { groupRows, type ChatAsset, type ChatTimelineRow } from "./model.ts";
@@ -301,7 +301,6 @@ test("a scene draws choices, details and actions, and loses the controls on fall
       },
     },
     status: "ready",
-    unavailable: "Open this scene on desktop.",
     failed: false,
     interact: (...args) => taps.push(args),
     close() {},
@@ -312,7 +311,13 @@ test("a scene draws choices, details and actions, and loses the controls on fall
     if (button.type === "button" && !button.props["aria-label"]) shown.fire(button, "onClick");
   expect(taps).toEqual([["one"], ["one", "hours"]]);
   shown.setProps({ status: "offline" });
-  expect(shown.markup()).toContain("Open this scene on desktop.");
+  expect(shown.markup()).toContain("Garden");
+  expect(shown.markup()).toContain("Retrying");
+  for (const button of elementTree(shown.tree()))
+    if (button.type === "button" && !button.props["aria-label"])
+      expect(button.props.disabled).toBe(true);
+  shown.setProps({ status: "refused" });
+  expect(shown.markup()).toContain("Scene unavailable on this device.");
   expect(shown.markup()).not.toContain("<button");
   expect(shown.markup()).not.toContain("Garden");
 });
@@ -328,4 +333,17 @@ test("a message keeps its parts when what it is shown with changes", () => {
   expect(parts().pre).toBe(before.pre);
   const fence = parts().pre({}) as RenderedElement;
   expect(fence.props.options).toEqual({ assistantName: "Kate" });
+});
+
+test("unchanged mobile scenes slow down except on a call and errors always back off", () => {
+  for (const outcome of ["unchanged", "error"] as const) {
+    let delay = 0;
+    for (const expected of [2000, 4000, 8000, 16000, 30000, 30000]) {
+      delay = scenePollDelay(delay, outcome, false);
+      expect(delay).toBe(expected);
+    }
+    expect(scenePollDelay(delay, "changed", false)).toBe(2000);
+    expect(scenePollDelay(delay, "unchanged", true)).toBe(2000);
+    expect(scenePollDelay(delay, "error", true)).toBe(30000);
+  }
 });

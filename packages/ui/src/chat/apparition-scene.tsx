@@ -1,4 +1,13 @@
-import { Children, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  Children,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { X } from "lucide-react";
 import { apparitionMarker, apparitionStateSchema, type ApparitionState } from "@overseer/protocol";
 import type { ChatTimelineOptions } from "./model.ts";
@@ -9,7 +18,7 @@ type RequestScene = NonNullable<ChatTimelineOptions["apparition"]>;
 export function embedApparitionScenes(
   children: ReactNode,
   request?: RequestScene,
-  unavailable?: string,
+  activity?: ChatTimelineOptions["sceneActivity"],
 ) {
   return Children.map(children, (child) => {
     if (typeof child !== "string") return child;
@@ -21,7 +30,7 @@ export function embedApparitionScenes(
           key={index + part}
           id={part.toLowerCase()}
           request={request}
-          unavailable={unavailable}
+          activity={activity}
         />
       );
     });
@@ -33,27 +42,62 @@ const labels = {
   pending: "Waiting for confirmation…",
   refreshing: "Updating scene…",
   offline: "Scene unavailable. Retrying…",
+  refused: "Scene unavailable on this device.",
   ready: "",
 };
+
+const desktop = () => undefined;
+const noSubscription = () => () => {};
+
+export function scenePollDelay(
+  previous: number,
+  outcome: "changed" | "unchanged" | "error",
+  onCall: boolean,
+) {
+  if (outcome === "changed" || (onCall && outcome === "unchanged")) return 2000;
+  return Math.min(30000, Math.max(2000, previous * 2));
+}
 
 function ApparitionScene({
   id,
   request,
-  unavailable,
+  activity,
 }: {
   id: string;
   request: RequestScene;
-  unavailable: string | undefined;
+  activity: ChatTimelineOptions["sceneActivity"];
 }) {
   const root = useRef<HTMLSpanElement>(null);
   const interaction = useRef<AbortController | null>(null);
   useEffect(() => () => interaction.current?.abort(), []);
   const [closed, setClosed] = useState(false);
-  const [visible, setVisible] = useState(false);
+  const mobile = useSyncExternalStore(
+    activity?.subscribe ?? noSubscription,
+    activity?.read ?? desktop,
+    desktop,
+  );
+  const [inViewport, setVisible] = useState(false);
+  const visible = inViewport && !mobile?.covered;
+  const connection = mobile?.connection;
+  const offline = !!mobile && !connection;
+  const [refused, setRefused] = useState<object>();
+  const denied = !!refused && refused === connection;
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [status, setStatus] = useState<keyof typeof labels>("loading");
   const pending = status === "pending";
   const [failed, setFailed] = useState(false);
+  const reportLayout = !mobile || (mobile.onCall && !offline && status !== "offline");
+  const handleRefusal = useCallback(
+    (error: unknown) => {
+      if (!activity?.refused(error) || !connection || connection !== activity.read().connection)
+        return false;
+      setSnapshot(undefined);
+      setRefused(connection);
+      setStatus("refused");
+      return true;
+    },
+    [activity, connection],
+  );
 
   useEffect(() => {
     const node = root.current;
@@ -85,10 +129,16 @@ function ApparitionScene({
   }, [closed]);
 
   useEffect(() => {
-    if (!visible || pending || closed) return;
+    if (!visible) {
+      setRefused(undefined);
+      return;
+    }
+    if (pending || closed || denied || offline) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let revision: number | undefined;
+    let delay = 2000;
+    let retrying = false;
     async function read() {
       try {
         const state = apparitionStateSchema.parse(await request({ id, revision }));
@@ -98,27 +148,33 @@ function ApparitionScene({
           revision = state.revision;
           setSnapshot(state);
         }
+        if (mobile)
+          delay = scenePollDelay(delay, "scene" in state ? "changed" : "unchanged", mobile.onCall);
+        retrying = false;
         setStatus("ready");
-      } catch {
-        if (!stopped) {
-          if (unavailable) setSnapshot(undefined);
-          setStatus("offline");
-        }
+      } catch (error) {
+        if (stopped || handleRefusal(error)) return;
+        setStatus("offline");
         revision = undefined;
+        if (mobile) delay = scenePollDelay(retrying ? delay : 0, "error", mobile.onCall);
+        retrying = true;
       }
-      if (!stopped) timer = setTimeout(read, 2000);
+      timer = setTimeout(read, delay);
     }
     void read();
     return () => {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [visible, pending, closed, id, request, unavailable]);
+  }, [visible, pending, closed, id, request, mobile, denied, offline, handleRefusal]);
 
+  // Cleanup belongs to the old layout. Never send it through a replacement connection.
+  const mayClearLayout = useEffectEvent((owner?: object) => !denied && owner === connection);
   useEffect(() => {
     const node = root.current;
-    if (!node || !visible || closed || !snapshot) return;
+    if (!node || !visible || closed || !snapshot || !reportLayout) return;
     const { revision, scene } = snapshot;
+    let stopped = false;
     const report = (clear = false) => {
       const items = clear
         ? []
@@ -141,7 +197,9 @@ function ApparitionScene({
             return [{ id: element.dataset.sceneItem!, bounds }];
           });
       void request({ type: "layout", id, revision, selected: scene.selected, items }).catch(
-        () => {},
+        (error) => {
+          if (!stopped) handleRefusal(error);
+        },
       );
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -157,15 +215,16 @@ function ApparitionScene({
     const heartbeat = setInterval(schedule, 2000);
     schedule();
     return () => {
+      stopped = true;
       clearInterval(heartbeat);
       clearTimeout(timer);
       observer.disconnect();
       window.removeEventListener("scroll", schedule, true);
-      report(true);
+      if (mayClearLayout(connection)) report(true);
     };
-  }, [snapshot, visible, closed, id, request]);
+  }, [snapshot, visible, closed, id, request, reportLayout, connection, handleRefusal]);
 
-  const disabled = status !== "ready";
+  const disabled = offline || status !== "ready";
   async function interact(itemId: string, actionId?: string) {
     if (disabled || !snapshot || interaction.current) return;
     const controller = new AbortController();
@@ -178,11 +237,13 @@ function ApparitionScene({
         actionId ? { ...args, type: "action", actionId } : { ...args, type: "select" },
         controller.signal,
       );
-    } catch {
+      setStatus("refreshing");
+    } catch (error) {
+      if (handleRefusal(error)) return;
       setFailed(true);
+      setStatus("refreshing");
     } finally {
       interaction.current = null;
-      setStatus("refreshing");
     }
   }
 
@@ -191,8 +252,7 @@ function ApparitionScene({
     <span ref={root} role="group" aria-label="Apparition" className="chat-scene">
       <SceneContent
         snapshot={snapshot}
-        status={status}
-        unavailable={unavailable}
+        status={offline ? "offline" : status}
         failed={failed}
         interact={interact}
         close={() => {
@@ -207,19 +267,17 @@ function ApparitionScene({
 export function SceneContent({
   snapshot,
   status,
-  unavailable,
   failed,
   interact,
   close,
 }: {
   snapshot: Snapshot | undefined;
   status: keyof typeof labels;
-  unavailable: string | undefined;
   failed: boolean;
   interact: (itemId: string, actionId?: string) => void;
   close: () => void;
 }) {
-  if (status === "offline" && unavailable) return <span role="status">{unavailable}</span>;
+  if (status === "refused") return <span role="status">{labels[status]}</span>;
   const disabled = status !== "ready";
   const items = snapshot?.scene.items;
   const selected = items?.find((item) => item.id === snapshot?.scene.selected);
