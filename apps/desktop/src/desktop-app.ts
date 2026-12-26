@@ -1636,6 +1636,11 @@ const chatTimeline = mountChatTimeline(timeline, {
   onMoved: () => seenReporter.check(),
   onOlder: (all) => void conversation.older(all),
   elsewhere: (sessionId) => conversation.elsewhere(sessionId),
+  onSendAgain({ taskId, text }) {
+    outbox.sendAgain(taskId, text);
+    chatTimeline.jumpToLatest();
+    if (!identity) void ensureComposerControl().catch(() => {});
+  },
   onRetryBrief: async (callId, sessionId) => {
     await ensureComposerControl();
     const { sent, reason } = await window.overseer.control.send({
@@ -4730,11 +4735,15 @@ const outbox = createOutbox({
   askElsewhere,
   keep: keepDraft,
   warn: (text) => showError(new Error(text)),
-  onChange: updateComposerAvailability,
+  onChange() {
+    updateComposerAvailability();
+    chatTimeline.sendingAgain(outbox.repeating());
+  },
   onSettled(message, error) {
     sendingFiles.delete(message.taskId);
     if (settleTable(message.taskId, error) || error === undefined) return;
-    putBackIntoComposer(message);
+    // The failure that it repeats still offers it, with the files that only the daemon has.
+    if (!message.repeats) putBackIntoComposer(message);
     showError(error);
   },
 });
@@ -4833,12 +4842,13 @@ async function uploadFiles(files: readonly File[], route: Route) {
   return attachmentIds;
 }
 async function prepareMessage(
-  { taskId, commandId, text, files, sessionId }: UnsentMessage,
+  { taskId, commandId, text, files, sessionId, repeats }: UnsentMessage,
   route: Route,
 ) {
   if (sessionId !== undefined && sessionId !== route.sessionId) throw new Error(OTHER_LEG);
   const owner = identity!;
-  const payload = { instruction: text, attachmentIds: await uploadFiles(files, route) };
+  const attachmentIds = await uploadFiles(files, route);
+  const payload = { instruction: text, attachmentIds, ...(repeats && { repeats }) };
   return createDesktopCommand(owner, "TaskSteer", payload, taskId, commandId) as MessageCommand;
 }
 
