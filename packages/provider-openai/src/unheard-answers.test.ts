@@ -917,6 +917,9 @@ test("one that stays open is with her again after twelve turns, then after twice
     if (c.notes().length > length) at.push(turn);
   }
   expect(at).toEqual([1, 2, 3, 15, 39, 75]);
+  // The late ones say that it is no news, and that it can wait.
+  const isLate = c.notes().map((note) => note.includes("nothing hurries it"));
+  expect(isLate).toEqual([false, false, false, true, true, true]);
   expect(c.lastNotes()).toEqual([]);
   // The judge has looked each time, so it is known until the end that they have not heard it.
   expect(c.asked).toHaveLength(90);

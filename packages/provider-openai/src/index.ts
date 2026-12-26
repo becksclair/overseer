@@ -71,7 +71,7 @@ import {
   forJudge,
   type HeardState,
   byResult,
-  isNoteDue,
+  noteDue,
   isRead,
   isRest,
   type KeptResult,
@@ -1645,7 +1645,7 @@ type Judged = {
     answer: UnheardAnswer;
     verdict: HeardVerdict;
     /** It is time for her to read that it is open. */
-    isDue: boolean;
+    due: ReturnType<typeof noteDue>;
   }>;
   /** In a silence, whether they would not mind her beginning to speak. */
   mayBegin: boolean;
@@ -4658,10 +4658,13 @@ export class OpenAiLiveGateway {
 
   /** What somebody waits for is told as `kind`. The rest is told silently, and once. */
   private tellUnheard(call: ActiveCall, judged: Judged, kind: "thinking" | "commentary"): void {
-    const { notHeardYet, maybeNotHeard } = openAiPrompts(call.locale).functionOutput;
-    const unheard = judged.unheard.filter(({ isDue }) => kind === "commentary" || isDue);
+    const { notHeardYet, maybeNotHeard, stillOpen } = openAiPrompts(call.locale).functionOutput;
+    const unheard = judged.unheard.filter(({ due }) => kind === "commentary" || due);
     const isSureOfOne = unheard.some(
       ({ verdict, answer }) => verdict === "awaited" && !answer.isUnclear,
+    );
+    const late = new Set(
+      unheard.flatMap(({ answer, due }) => (kind === "thinking" && due === "late" ? [answer] : [])),
     );
     // What is not established is not told to her as a fact. The sure ones come last, so that one
     // silence brings up both with one cue.
@@ -4678,10 +4681,14 @@ export class OpenAiLiveGateway {
         for (const answer of minor) answer.isLeftToHer = true;
       const awaited = those("awaited");
       const as = isUnclear && isSureOfOne ? "thinking" : kind;
-      if (!awaited.length || !this.noteAnswers(call, as, awaited, wording)) continue;
-      for (const answer of awaited) {
-        if (kind === "commentary") answer.isRaised = true;
-        else call.unheard.noted(answer);
+      for (const isLate of [true, false]) {
+        const answers = awaited.filter((answer) => late.has(answer) === isLate);
+        const worded = isLate ? (about: string) => stillOpen(wording(about)) : wording;
+        if (!answers.length || !this.noteAnswers(call, as, answers, worded)) continue;
+        for (const answer of answers) {
+          if (kind === "commentary") answer.isRaised = true;
+          else call.unheard.noted(answer);
+        }
       }
     }
     call.unheard.report();
@@ -4746,10 +4753,10 @@ export class OpenAiLiveGateway {
         else if (verdict === "likely_told") call.unheard.leansTold(answer);
         else if (!answer.isLikelyTold) {
           // She also reads once that it has become unclear, however often she read that it is open.
-          const isDue = isNoteDue(answer);
+          const due = noteDue(answer);
           if (isUnclear?.[index]) answer.isUnclear = true;
           if (at !== "last") call.unheard.readIn(answer, turns);
-          return [{ answer, verdict, isDue }];
+          return [{ answer, verdict, due }];
         }
         return [];
       });

@@ -44,12 +44,13 @@ const maxNotes = ({ sources, isUnclear }: UnheardAnswer) =>
  */
 const TURNS_BETWEEN_NOTES = 12;
 
-/** Whether it is time for her to read that an answer is open. */
-export function isNoteDue(answer: UnheardAnswer): boolean {
+/** Whether it is time for her to read that an answer is open: soon after it came, or much later. */
+export function noteDue(answer: UnheardAnswer): "soon" | "late" | undefined {
   const { sources, notes = 0, sinceNote = 0, isLeftToHer } = answer;
-  if (isLeftToHer) return false;
+  if (isLeftToHer) return;
   const extra = notes - maxNotes(answer);
-  return extra < 0 || (sources !== "kept-out" && sinceNote >= TURNS_BETWEEN_NOTES * (extra + 1));
+  if (extra < 0) return "soon";
+  if (sources !== "kept-out" && sinceNote >= TURNS_BETWEEN_NOTES * (extra + 1)) return "late";
 }
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */

@@ -88,6 +88,8 @@ export type FunctionOutputPrompts = {
   readonly notHeardYet: (about: string) => string;
   /** Nothing shows for certain whether she told it, or all of it. */
   readonly maybeNotHeard: (about: string) => string;
+  /** Goes with either of these once it has been open for long. She has read it before. */
+  readonly stillOpen: (note: string) => string;
   /** Stands for a long answer that she has read. */
   readonly startOfResult: (start: string) => string;
   /** Goes ahead of a part of a result, or of its start. */
@@ -680,6 +682,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     notHeardYet: (about) =>
       `As far as this call shows, they have not heard this from you yet: “${about}”`,
     maybeNotHeard: (about) => `They may not have heard this from you, or not all of it: “${about}”`,
+    stillOpen: (note) =>
+      `This came a while ago, and you have read it before. It is still open, and nothing hurries it. ${note}`,
     startOfResult: (start) =>
       `${start}… (This is only its start. You have already read all of it.)`,
     forRequest: (request) => `About “${request}”: `,
