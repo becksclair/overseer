@@ -3176,7 +3176,9 @@ describe("only a turn that says it settles an answer", () => {
     expect(c.notes().slice(4)).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
     expect(c.cues()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
     // She knows ahead of them that they are not a list to read out.
-    const several = c.contents("thinking").findIndex((text) => text.startsWith("The next 2 notes"));
+    const several = c
+      .contents("thinking")
+      .findIndex((text) => text.startsWith("The notes that follow"));
     expect(c.contents("thinking").slice(several + 1)).toEqual(c.notes().slice(4));
     for (let silence = 0; silence < 2; silence += 1) await longSilence();
     expect(c.cues()).toHaveLength(1);
