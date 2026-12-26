@@ -916,16 +916,38 @@ export class PluginApprovals {
         return possible.size ? "possible" : sent;
       };
       // Without a statement, another wording could be another try at the same request.
-      // Never show the judge words that have already led to a delivery to this address.
-      const beforeRequest = (cards: readonly OwnerCard[]): Delivery => {
-        let latest: Delivery = earlierDelivery(cards);
-        if (!asked?.fromDraft || latest === "possible") return latest;
-        for (const card of cards) {
-          if (!card.addresses || !shareOne(card.addresses, addresses)) continue;
-          if (card.state === "approved") return "possible";
-          if (card.state === "done" && (!latest || card.since >= latest.since)) latest = card;
+      // An uncertain attempt counts until the owner approves a later delivery to that
+      // address and it succeeds. Keep an in-flight call, since it can still arrive.
+      const beforeRequest = (cards: readonly OwnerCard[]) => {
+        if (!message || !asked) return { tries: cards, earlier: undefined, sameText: undefined };
+        const byAddress = asked.fromDraft && addresses.length === 1;
+        const toRecipient = (card: OwnerCard) =>
+          !!card.addresses && shareOne(card.addresses, addresses);
+        const uncertain = (card: OwnerCard) => isUnclear(card) || card.state === "refused";
+        const settled = byAddress
+          ? cards.findLastIndex(
+              (card) => !card.isAsked && card.state === "done" && toRecipient(card),
+            )
+          : -1;
+        const tries =
+          settled < 0
+            ? cards
+            : cards.filter(
+                (card, index) => index >= settled || !uncertain(card) || !toRecipient(card),
+              );
+        const sameText = earlierDelivery(tries);
+        let earlier: Delivery = sameText;
+        if (byAddress && earlier !== "possible") {
+          for (const card of tries) {
+            if (!toRecipient(card)) continue;
+            if (card.state === "approved" || uncertain(card)) {
+              earlier = "possible";
+              break;
+            }
+            if (card.state === "done" && (!earlier || card.since >= earlier.since)) earlier = card;
+          }
         }
-        return latest;
+        return { tries, earlier, sameText };
       };
       const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined") => {
@@ -1011,7 +1033,7 @@ export class PluginApprovals {
       else if (message && asked && stated && !same && !acted.isOwnerSilent) {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated.differs;
-        const previous = beforeRequest(this.#everywhere(session));
+        const { earlier: previous } = beforeRequest(this.#everywhere(session));
         const confirmed = previous && previous !== "possible" ? previous : undefined;
         if (asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
@@ -1028,8 +1050,7 @@ export class PluginApprovals {
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
         if (!doubt) {
-          const tries = this.#everywhere(session);
-          const earlier = beforeRequest(tries);
+          const { tries, earlier } = beforeRequest(this.#everywhere(session));
           // Only a fresh request, judged solely on words after a confirmed delivery, can
           // send the same text again. A delivery during the check invalidates that decision.
           if (
@@ -1156,10 +1177,10 @@ export class PluginApprovals {
       const wasDone = new Set(this.#before(shown).filter(({ state }) => state === "done"));
       const says = { ...shown, matches: matches.slice(-1) };
       const version = () => {
-        const tries = this.#before(shown);
+        const { tries, earlier, sameText } = beforeRequest(this.#before(shown));
         if (stated) {
-          const earlier = earlierDelivery(tries);
-          if (earlier) return earlier === "possible" ? repeat : done;
+          if (earlier === "possible") return repeat;
+          if (sameText) return done;
         }
         const isDoneSince = tries.some(
           (other) => other.state === "done" && !wasDone.has(other) && isSame(other, says),

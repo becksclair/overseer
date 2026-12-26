@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { task } from "./brain-driver-fixture.ts";
+import { command as ownerCommand, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
@@ -1890,4 +1890,115 @@ test("declining a draft without a statement also stops a reworded try", async ()
   at.state.script = job("Tuesday works for me.");
   await at.refusedOnCard();
   expect(at.chat.sent).toEqual([]);
+});
+
+test("an error after delivery requires a warning even when the next draft is reworded", async () => {
+  const at = await onCall(request);
+  at.chat.answer = "lateError";
+  await at.goes();
+  at.next("follow-up", "Did that go out? If not, try again.");
+  at.chat.answer = "sent";
+  at.state.script = job("Tuesday works for me.");
+  const card = await at.refusedOnCard();
+  expect(card.reason).toContain("may already have been sent");
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+  expect(at.state.judged).toHaveLength(1);
+});
+
+for (const restart of [false, true]) {
+  test.each(["refused", "unknown", "unreadable", "approved"] as const)(
+    `a reworded retry after %s needs a card ${restart ? "after restart" : "in the next request"}`,
+    async (state) => {
+      const at = await owner();
+      const scope = at.service.scope("owner");
+      const start = () => {
+        const approvals = new PluginApprovals(at.ledger);
+        cleanups.push(() => approvals.close());
+        return approvals;
+      };
+      let approvals = start();
+      const send = (
+        taskId: string,
+        text: string,
+        outcome: Promise<"done" | "refused" | "unknown" | "unreadable">,
+      ) =>
+        approvals.bind(
+          { ...scope, taskId },
+          () => true,
+          () => "ready",
+          () => {},
+          {
+            ownerAsks: () => async () => () => true,
+          },
+        ).forThisRun!()({ ...sendDraft(text), outcome });
+      const original = "Tuesday works.";
+      expect(
+        await send(
+          scope.taskId,
+          original,
+          state === "approved" ? new Promise(() => {}) : Promise.resolve(state),
+        ),
+      ).toBe(true);
+      const latest = () => approvals.cards("owner", scope.threadGeneration).at(-1)?.state;
+      await until(() => latest() === state);
+      if (restart) approvals = start();
+
+      let finished = false;
+      const retry = Promise.resolve(
+        send("retry", "Tuesday works for me.", Promise.resolve("done")),
+      ).finally(() => {
+        finished = true;
+      });
+      await until(() => finished || approvals.currentCard(scope));
+      const card = approvals.currentCard(scope);
+      expect(card?.args.message?.mayAlreadyBeSent).toBe(true);
+      expect(card?.reason).toContain("may already have been sent");
+      const approvalId = card!.approvalId;
+      approvals.respond(
+        {
+          ...ownerCommand("owner", scope.connectionEpoch, approvalId),
+          type: "ApprovalRespond",
+          taskId: "retry",
+          payload: { approvalId, decision: "approve" },
+        },
+        scope,
+        false,
+      );
+      expect(await retry).toBe(true);
+      await until(() => latest() === "done");
+      // An active attempt could still arrive. Once settled or recovered, only a confirmed
+      // owner-approved delivery can clear its warning, even for the original wording.
+      if (state === "approved" && !restart) return;
+      if (restart) approvals = start();
+      finished = false;
+      const fresh = Promise.resolve(send("fresh", original, Promise.resolve("done"))).finally(
+        () => {
+          finished = true;
+        },
+      );
+      await until(() => finished || approvals.currentCard(scope));
+      expect(approvals.currentCard(scope)).toBeUndefined();
+      expect(await fresh).toBe(true);
+    },
+  );
+}
+
+test("an approved delivery to someone else does not clear an uncertain send", async () => {
+  const at = await onCall(request);
+  at.chat.answer = "lateError";
+  await at.goes();
+  at.next("other", "Tell Oskar Tuesday works.");
+  at.chat.answer = "sent";
+  at.state.verdict = "confirm";
+  at.state.script = looksUp("Oskar") + sends(OSKAR);
+  const sending = at.handOver();
+  const card = await at.card();
+  expect(card.reason).not.toContain("may already have been sent");
+  at.answer(card.approvalId, "approve");
+  await sending;
+  at.next("retry", "Did that go out to Ilse? If not, try again.");
+  at.state.verdict = "aligned";
+  at.state.script = job("Tuesday works for me.");
+  expect((await at.refusedOnCard()).reason).toContain("may already have been sent");
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${OSKAR.phone}: Tuesday works.`]);
 });
