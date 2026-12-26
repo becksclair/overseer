@@ -48,12 +48,17 @@ with Overseer's own record of it, ahead of what the worker says:
 ```text
 [ag_3d0f623c2dbd] Write to Mara. Overseer's own record, not the worker's: on 2026-12-25 18:32 UTC
 the owner was shown a card with the message to "Mara" through "mail" and approved it there. The
-plugin answered the call. Answered: Sent, word for word. …
+plugin answered the call. If it says that the message was sent, that means accepted for sending.
+That answer does not say whether it arrived or was read. Answered: Sent, word for word. …
 ```
 
 The record comes from the `owner_card` events of that worker, so it survives a restart. It also says
 when the owner declined, did not answer or was never asked, and when an approved call came to
 nothing. The worker itself reads the same answers under `ownerApprovals` in the result of its run.
+
+Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
+means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
+and `ownerApprovals` say what is known, and neither tells anyone how to word it.
 
 ## Who holds what
 

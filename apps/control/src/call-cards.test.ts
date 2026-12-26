@@ -726,6 +726,46 @@ describe("call cards", () => {
     },
   );
 
+  test.each(
+    ["at the hang-up", "on a retry"].flatMap((when) => [
+      { when, she: "told every result", told: ["nine o'clock", PRICE], late: false, lacks: false },
+      { when, she: "left one out", told: ["nine o'clock"], late: false, lacks: true },
+      { when, she: "never got one", told: ["nine o'clock", PRICE], late: true, lacks: true },
+    ]),
+  )("a brief from the titles, if she $she, says it may lack details: $lacks, $when", async (at) => {
+    const host = await daemon();
+    host.told(...at.told);
+    let isOffline = at.when === "on a retry";
+    host.replyWith(async (request) => {
+      // The attempt with the results comes to nothing.
+      if (isOffline || request.includes("Result:")) throw new Error("too long");
+      return await written();
+    });
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      // A job without a result has nothing that could be missing.
+      failTask(host.ledger, owner.epoch, "Book a table");
+      for (const text of ["The nine o'clock ferry.", PRICE])
+        giveAnswer(host.ledger, owner.epoch, "live_1", text);
+      if (at.late) completeTask(host, owner.epoch, "Find a cabin", "Cabin four is free.");
+      await owner.call("DELETE");
+      if (isOffline) {
+        await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+        isOffline = false;
+        const { callId } = owner.card()!;
+        owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+      }
+      await until(() => owner.card()?.brief.state === "ready");
+      const note =
+        " Details may be missing here, because this was written without the results of the tasks.";
+      expect(owner.card()!.brief).toMatchObject({ text: at.lacks ? BRIEF + note : BRIEF });
+    } finally {
+      await stop(host);
+    }
+  });
+
   test("a verdict stands when the brief is asked for again, and none hides nothing", async () => {
     const host = await daemon();
     host.replyWith(async () => Promise.reject(new Error("offline")));
@@ -823,6 +863,47 @@ describe("call cards", () => {
       await stop(host);
     }
   });
+
+  test.each(["at the hang-up", "on a retry"])(
+    "a brief from the titles goes by what the card has as told, also from before a reconnect, %s",
+    async (when) => {
+      const host = await daemon();
+      const desktopAttemptId = crypto.randomUUID();
+      host.told("nine o'clock");
+      let isOffline = false;
+      host.replyWith(async (request) => {
+        if (isOffline || request.includes("Result:")) throw new Error("too long");
+        return await written();
+      });
+      try {
+        const owner = await host.connect();
+        await owner.call("POST", { desktopAttemptId });
+        talk(host);
+        const answer = giveAnswer(host.ledger, owner.epoch, "live_1");
+        await owner.call("DELETE", { desktopAttemptId });
+        await until(() => owner.card()?.brief.state === "ready");
+
+        await owner.call("POST", { desktopAttemptId });
+        await until(() => owner.card()?.endedAt === null);
+        // The judge now finds otherwise, and the first verdict stands.
+        host.told();
+        isOffline = when === "on a retry";
+        await owner.call("DELETE", { desktopAttemptId });
+        if (isOffline) {
+          await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+          isOffline = false;
+          const { callId } = owner.card()!;
+          owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        }
+        await until(() => owner.card()?.brief.state === "ready" && owner.card()!.endedAt);
+        const { answers, brief } = owner.card()!;
+        expect(answers).toEqual([answer]);
+        expect(brief).toEqual({ state: "ready", text: BRIEF });
+      } finally {
+        await stop(host);
+      }
+    },
+  );
 
   test("a reconnect stays inside one call, and only a call that never returns ends", async () => {
     const host = await daemon();

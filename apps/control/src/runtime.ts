@@ -2625,6 +2625,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : task,
     );
     const isPartial = [...turns, ...tasks].some((said) => "isHidden" in said && said.isHidden);
+    // Of work that may not be summarized, no model gets an answer to judge either.
+    const answers = callRecords
+      .given(sessionId, [...legs])
+      .filter((answer) => tasksById.has(answer.taskId));
     return {
       /** For what a model reads later: her recap. */
       conversation: isPartial
@@ -2650,10 +2654,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
         ...turnIds,
       ],
-      // Of work that may not be summarized, no model gets an answer to judge either.
-      answers: callRecords
-        .given(sessionId, [...legs])
-        .filter((answer) => tasksById.has(answer.taskId)),
+      answers,
+      /** Whether the call has every result that a model may read, as its card will say. */
+      areResultsTold: async (callId: string, verdicts: Promise<Told>) => {
+        const told = callRecords.withEarlier(sessionId, callId, await verdicts);
+        return [...tasksById].every(([id, { summary }]) => {
+          if (summary === undefined || hiddenTasks.has(id)) return true;
+          const ofTask = answers.filter((answer) => answer.taskId === id);
+          return ofTask.length > 0 && ofTask.every((answer) => told[answer.id]);
+        });
+      },
     };
   };
   /** Her recap is written from what may be read later, and the owner's brief from the whole call. */
@@ -2711,7 +2721,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const cleared = readCleared(ledger.database, sessionId);
     if (endedAt <= cleared.at) return;
-    const { conversation, whole, sources, answers } = callConversation(
+    const { conversation, whole, sources, answers, areResultsTold } = callConversation(
       sessionId,
       new Set([
         ...(connection.providerSessionIds ?? []),
@@ -2759,7 +2769,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
     // Only the owner sees where an answer is, so it is judged by the whole call, like their brief.
     const verdicts = judgeToldAnswers({ ...input, ...whole, answers });
-    const job = refineCall(input, whole)
+    const job = refineCall(
+      { ...input, areResultsTold: () => areResultsTold(callId, verdicts) },
+      whole,
+    )
       .then(async (refined) => {
         if (closing) return;
         // Never recreate a deleted episode, even if a session ID was reused during refinement.
@@ -2807,6 +2820,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       conversation,
       whole = conversation,
       answers,
+      areResultsTold,
     } = callConversation(sessionId, new Set(call.legs), {
       startedAt: call.startedAt,
       endedAt: call.endedAt,
@@ -2834,9 +2848,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         readCleared(ledger.database, sessionId).at < call.startedAt && mayBriefSession(sessionId),
       signal: episodeRefinerAbort.signal,
     };
+    const verdicts = judgeToldAnswers({ ...request, answers });
     const job = Promise.all([
-      refineCallEpisodeWithBrain(request),
-      judgeToldAnswers({ ...request, answers }),
+      refineCallEpisodeWithBrain({
+        ...request,
+        areResultsTold: () => areResultsTold(callId, verdicts),
+      }),
+      verdicts,
     ])
       .then(([refined, told]) => {
         if (refined?.ownerBrief && !closing && mayBriefSession(sessionId))
