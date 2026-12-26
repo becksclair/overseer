@@ -1,4 +1,5 @@
 import type { Ledger } from "./ledger.ts";
+import { GOES_ON, goesOnStill } from "./operator-lanes.ts";
 import type { Database } from "bun:sqlite";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { HindsightIntegration, type HindsightCaptureRow } from "./hindsight-capture.ts";
@@ -62,10 +63,10 @@ export function startLedgerCapture(
     database: ledger.database,
     feed: ledger.brainTranscripts,
     hindsight,
-    isCurrent: ({ sessionId, threadGeneration }) => {
-      const generation = ledger.operatorGeneration(sessionId);
-      return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
-    },
+    // A thread that went on in another one can still have turns that were not saved.
+    isCurrent: ({ sessionId, threadGeneration }) =>
+      goesOnStill(ledger.database, sessionId, threadGeneration) &&
+      ledger.operatorGenerationDriver(sessionId, threadGeneration) === "brain",
     // The phone line is no leg, and a session that a phone call used is none any more: others can be
     // on it, even once the owner is known there.
     speech: { openCall, maySave: ({ sessionId }) => ledger.conversation.has(sessionId) },
@@ -106,7 +107,10 @@ export function startHindsightCapture({
       ON entry.voice_session_id = binding.voice_session_id
       AND entry.thread_generation = binding.thread_generation
       AND entry.sequence > COALESCE(cursor.sequence, 0)
-    WHERE binding.status = 'active' AND binding.driver = 'brain'
+    WHERE binding.driver = 'brain' AND NOT EXISTS (
+      SELECT 1 FROM operator_thread_bindings later
+      WHERE later.voice_session_id = binding.voice_session_id
+        AND later.thread_generation > binding.thread_generation AND NOT ${GOES_ON("later")})
       AND entry.capture_role IS NOT NULL AND entry.capture_text IS NOT NULL
     GROUP BY binding.voice_session_id, binding.thread_generation
     ORDER BY binding.voice_session_id

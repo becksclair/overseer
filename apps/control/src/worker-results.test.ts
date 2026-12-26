@@ -1966,7 +1966,7 @@ describe("through the runtime", () => {
     expect(next).not.toContain("€342.60");
 
     // Nor does another session get it through the helper's pointer.
-    refreshScopedPointers(ledger, SESSION, 1);
+    refreshScopedPointers(ledger, SESSION);
     startSession(ledger, "second");
     const { pointerId } = ledger.contextPointers.getByRef(
       SESSION,

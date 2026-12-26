@@ -191,43 +191,44 @@ function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefine
     if (task.sessionId === sessionId && !listed.has(task.taskId) && isOwnersTask(task))
       works.push(requested(task, "held", task.queuedAt ?? task.createdAt));
 
-  const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-  if (generation !== undefined) {
-    for (const { agentId, taskName, since } of ledger.subagents.atWork(sessionId, generation)) {
-      const sources = helperNameSources(options, sessionId, agentId, isElsewhere);
-      works.push({
-        ...(sources && { what: taskName }),
-        by: "helper",
-        state: isHelperAwaitingApproval(agentId) ? "waits_for_approval" : "running",
-        at: Date.parse(since),
-        sources: sources ?? own,
+  const generations = ledger.currentGenerations(sessionId);
+  const helpers = generations.flatMap((it) => ledger.subagents.atWork(sessionId, it));
+  for (const { agentId, taskName, since } of helpers) {
+    const sources = helperNameSources(options, sessionId, agentId, isElsewhere);
+    works.push({
+      ...(sources && { what: taskName }),
+      by: "helper",
+      state: isHelperAwaitingApproval(agentId) ? "waits_for_approval" : "running",
+      at: Date.parse(since),
+      sources: sources ?? own,
+    });
+  }
+  const jobs: (OpenWork & { at: number })[] = [];
+  let past = 0;
+  const coding = generations.flatMap((it) => openCodingJobs(database, sessionId, it));
+  for (const { taskId, state, createdAt } of coding) {
+    const task = taskId === null ? undefined : requestOf(ledger, sessionId, taskId);
+    const at = task ? Date.parse(task.createdAt) : createdAt;
+    // A job that has ended stays among them for good, so of older ones only their number is told.
+    if (state === "open" && !isToday(at)) past += 1;
+    else
+      jobs.push({
+        ...(task && mayName(options, sessionId, task, isElsewhere) && { what: task.instruction }),
+        by: "coding_agent",
+        state: codingStates[state],
+        at,
+        sources: own,
       });
-    }
-    const jobs: (OpenWork & { at: number })[] = [];
-    let past = 0;
-    for (const { taskId, state, createdAt } of openCodingJobs(database, sessionId, generation)) {
-      const task = taskId === null ? undefined : requestOf(ledger, sessionId, taskId);
-      const at = task ? Date.parse(task.createdAt) : createdAt;
-      // A job that has ended stays among them for good, so of older ones only their number is told.
-      if (state === "open" && !isToday(at)) past += 1;
-      else
-        jobs.push({
-          ...(task && mayName(options, sessionId, task, isElsewhere) && { what: task.instruction }),
-          by: "coding_agent",
-          state: codingStates[state],
-          at,
-          sources: own,
-        });
-    }
-    works.push(...jobs.toSorted((one, other) => other.at - one.at));
-    if (past)
-      works.push({ by: "coding_agent", state: "unconfirmed", fromBeforeToday: past, sources: own });
-    for (const errand of ledger.phoneErrands.listWorkItems(sessionId, generation)) {
-      const state = errandStates[errand.state];
-      // Nobody recorded what its goal was written from.
-      if (state && !errand.isRehearsal)
-        works.push({ by: "phone", state, at: Date.parse(errand.createdAt), sources: own });
-    }
+  }
+  works.push(...jobs.toSorted((one, other) => other.at - one.at));
+  if (past)
+    works.push({ by: "coding_agent", state: "unconfirmed", fromBeforeToday: past, sources: own });
+  const errands = generations.flatMap((it) => ledger.phoneErrands.listWorkItems(sessionId, it));
+  for (const errand of errands) {
+    const state = errandStates[errand.state];
+    // Nobody recorded what its goal was written from.
+    if (state && !errand.isRehearsal)
+      works.push({ by: "phone", state, at: Date.parse(errand.createdAt), sources: own });
   }
   return askedOn ? works.map((work) => ({ ...work, askedOn })) : works;
 }
