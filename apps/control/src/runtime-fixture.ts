@@ -487,6 +487,10 @@ export class FakeOpenAiRealtime {
   }
   /** By output, what learns whether the owner has heard it. */
   readonly heard: (Heard | undefined)[] = [];
+  /** Nothing from before a Reset is open any more, and whoever keeps it learns that. */
+  forgetConversation(_voiceSessionId: string) {
+    for (const learns of this.heard) learns?.(["settled"]);
+  }
   connected = true;
   closed = false;
   providerSessionId = "rtc_voice_1";

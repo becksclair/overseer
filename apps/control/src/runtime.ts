@@ -120,7 +120,7 @@ import {
 import { recordedVoice } from "./call-voice.ts";
 import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
-import { callLegs, CallRecords, type Told, type Unheard } from "./call-records.ts";
+import { callLegs, CallRecords, clearUnheard, type Told, type Unheard } from "./call-records.ts";
 import { partsTold, stillUnheard, withoutParts } from "./still-unheard.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 import {
@@ -4934,6 +4934,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
     options.openAiRealtime?.forgetConversation?.(sessionId);
+    // The Reset cleared this as it was written. The gateway has just named each of them again.
+    succeeds(() => clearUnheard(ledger.database, sessionId));
     clearDiagnostics(sessionId);
     // A call that is in Analysis Mode stays in it, with a Brain that was asked nothing yet.
     if (connection && options.analysisMode && analysisCoordinator?.isActive(sessionId)) {
