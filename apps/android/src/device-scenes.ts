@@ -1,4 +1,4 @@
-import type { DeviceSceneRequest } from "@overseer/protocol";
+import type { DeviceSceneRequest, EventEnvelope } from "@overseer/protocol";
 import type { ChatTimelineOptions } from "@overseer/ui/chat";
 import type { AndroidThreadConnection } from "./thread-connection.ts";
 
@@ -18,8 +18,17 @@ export function deviceSceneActivity(read: Activity["read"]) {
       conversation.add(notify);
       return () => conversation.delete(notify);
     },
-    received() {
-      for (const notify of conversation) notify();
+    received(type: EventEnvelope["type"]) {
+      switch (type) {
+        case "UserTurnFinal":
+        case "AssistantTurnFinal":
+        case "TaskDisplay":
+        case "TaskAccepted":
+        case "TaskCompleted":
+        case "TaskFailed":
+        case "TaskCancelled":
+          for (const notify of conversation) notify();
+      }
     },
     update() {
       const next = read();

@@ -1262,9 +1262,9 @@ const chat = createConversation({
     seenReporter.clear();
     updateComposer();
   },
-  onReceived(sessionId, sequence) {
+  onReceived(sessionId, sequence, type) {
     seenReporter.received(sessionId, sequence);
-    sceneActivity.received();
+    if (type) sceneActivity.received(type);
   },
   onMissed: applyToOwnWork,
   onReach(reach) {

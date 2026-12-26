@@ -186,10 +186,23 @@ test("mobile scenes observe coverage, call activity and a fresh connection after
   expect(activity.read()).toBe(initial);
   let wakes = 0;
   const unsubscribe = activity.onConversationChange(() => wakes++);
-  activity.received();
+  activity.received("TaskProgress");
+  activity.received("SessionReady");
+  expect(wakes).toBe(0);
+  for (const type of [
+    "UserTurnFinal",
+    "AssistantTurnFinal",
+    "TaskDisplay",
+    "TaskAccepted",
+    "TaskCompleted",
+    "TaskFailed",
+    "TaskCancelled",
+  ] as const) {
+    activity.received(type);
+  }
   unsubscribe();
-  activity.received();
-  expect(wakes).toBe(1);
+  activity.received("TaskDisplay");
+  expect(wakes).toBe(7);
   expect(activity.read()).toBe(initial);
   for (const change of [
     { covered: true },

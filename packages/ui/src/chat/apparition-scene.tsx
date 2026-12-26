@@ -49,16 +49,18 @@ const labels = {
 const desktop = () => undefined;
 const noSubscription = () => () => {};
 
+const fastPoll = 2000;
+
 export function scenePollDelay(
   previous: number,
   outcome: "changed" | "unchanged" | "error",
   onCall: boolean,
 ) {
-  if (outcome === "changed" || (onCall && outcome === "unchanged")) return 2000;
-  return Math.min(30000, Math.max(2000, previous * 2));
+  if (outcome === "changed" || (onCall && outcome === "unchanged")) return fastPoll;
+  return Math.min(30000, Math.max(fastPoll, previous * 2));
 }
 
-function ApparitionScene({
+export function ApparitionScene({
   id,
   request,
   activity,
@@ -69,6 +71,7 @@ function ApparitionScene({
 }) {
   const root = useRef<HTMLSpanElement>(null);
   const interaction = useRef<AbortController | null>(null);
+  const nextRead = useRef(0);
   useEffect(() => () => interaction.current?.abort(), []);
   const [closed, setClosed] = useState(false);
   const mobile = useSyncExternalStore(
@@ -137,10 +140,20 @@ function ApparitionScene({
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let revision: number | undefined;
-    let delay = 2000;
+    let delay = fastPoll;
     let retrying = false;
+    let wakeAfterRead = false;
+    // The timer and conversation events share one deadline, even across a visibility change.
+    function schedule() {
+      clearTimeout(timer);
+      const wait = nextRead.current - performance.now();
+      if (wait > 0) timer = setTimeout(schedule, Math.ceil(wait));
+      else void read();
+    }
     async function read() {
       timer = undefined;
+      wakeAfterRead = false;
+      if (mobile) nextRead.current = performance.now() + fastPoll;
       try {
         const state = apparitionStateSchema.parse(await request({ id, revision }));
         if (stopped) return;
@@ -160,17 +173,14 @@ function ApparitionScene({
         if (mobile) delay = scenePollDelay(retrying ? delay : 0, "error", mobile.onCall);
         retrying = true;
       }
-      timer = setTimeout(read, delay);
+      if (wakeAfterRead && !retrying) schedule();
+      else timer = setTimeout(schedule, delay);
     }
-    void read();
-    // Wake a slow poll once per burst. Leave an in-flight read or an outage retry alone.
+    schedule();
     const unsubscribe = activity?.onConversationChange(() => {
-      if (retrying || delay <= 2000) return;
-      delay = 0;
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        void read();
-      }
+      if (retrying) return;
+      if (timer === undefined) wakeAfterRead = true;
+      else schedule();
     });
     return () => {
       stopped = true;
@@ -254,6 +264,8 @@ function ApparitionScene({
       setFailed(true);
       setStatus("refreshing");
     } finally {
+      // A tap needs its own immediate refresh, even just after a poll.
+      nextRead.current = 0;
       interaction.current = null;
     }
   }
