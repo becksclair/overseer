@@ -221,6 +221,51 @@ export class HindsightReceipts {
       .get(id);
   }
 
+  /**
+   * Which of these statements were spoken on a call, by the ID of their request and when they were
+   * said, however that time is written. One is left out if the ledger no longer has what was said,
+   * or never knew it.
+   */
+  spoken(statements: readonly { id: string; at: string }[]): ReadonlySet<string> {
+    const spoken = new Set<string>();
+    if (!statements.length) return spoken;
+    const kept = this.database
+      .query<{ id: string; sessionId: string }, [string]>(`
+        SELECT request_id AS id, session_id AS sessionId FROM hindsight_retain_receipts
+        WHERE origin = 'capture' AND request_id IN (SELECT value FROM json_each(?))
+      `)
+      .all(JSON.stringify(statements.map(({ id }) => id)));
+    const saidAt = new Map(statements.map(({ id, at }) => [id, Date.parse(at)]));
+    for (const sessionId of new Set(kept.map((record) => record.sessionId))) {
+      const records = kept.filter((record) => record.sessionId === sessionId);
+      // A stretch of a call has the time of its first turn, and a request that of its record.
+      const wanted = records.flatMap(({ id }) => {
+        const at = saidAt.get(id)!;
+        return Number.isNaN(at) ? [] : [new Date(at).toISOString()];
+      });
+      const times = new Set(
+        this.database
+          .query<{ at: string }, [string, string]>(`
+            SELECT created_at AS at FROM session_events
+            WHERE session_id = ?1 AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+              AND event_id >= 'voice:' AND event_id < 'voice;'
+              AND created_at IN (SELECT value FROM json_each(?2))
+            UNION
+            SELECT committed_at FROM brain_transcript_entries
+            WHERE voice_session_id = ?1 AND capture_role = 'user'
+              AND committed_at IN (SELECT value FROM json_each(?2))
+              AND payload ->> '$.commandId' IN (
+                SELECT command_id FROM delegations WHERE session_id = ?1
+                UNION SELECT steer_id FROM delegation_steers WHERE session_id = ?1)
+          `)
+          .all(sessionId, JSON.stringify(wanted))
+          .map(({ at }) => Date.parse(at)),
+      );
+      for (const { id } of records) if (times.has(saidAt.get(id)!)) spoken.add(id);
+    }
+    return spoken;
+  }
+
   settle(id: string, status: RetainOutcome) {
     this.database
       .query(`

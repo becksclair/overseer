@@ -1,0 +1,495 @@
+/** What is known of a name that was only heard on a call: as it is written down, and afterwards. */
+import { expect, spyOn, test } from "bun:test";
+import type { OperatorAction, OperatorContract } from "@overseer/operator-contract";
+import { until } from "@overseer/test-support";
+import { connect, daemonParts, outcomes, SETTINGS, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { developmentCollective, task } from "./brain-driver-fixture.ts";
+import { buildDeterministicCallEpisode, refineCallEpisodeWithBrain } from "./call-episodes.ts";
+import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
+import { configureHindsight } from "./hindsight-daemon.ts";
+import type { HindsightMemory } from "./hindsight-memory.ts";
+import { RecallPages } from "./hindsight-recall.ts";
+import { runningTask, SESSION } from "./interrupted-task-fixture.ts";
+import type { Ledger } from "./ledger.ts";
+import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
+
+useBrainDaemon();
+
+const scope = { sessionId: SESSION, threadGeneration: 1 };
+const isCurrent = () => true;
+
+/** A daemon with a call that is up, where the owner can speak or type. */
+async function conversation(persona?: string) {
+  const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+  const ledger = openLedger("brain");
+  if (persona)
+    ledger.startSessionConnection(SESSION, "openai", "desktop", {
+      ...SETTINGS,
+      persona_id: persona,
+    });
+  const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+    openAiRealtime: new FakePhoneRealtime(),
+  });
+  const type = persona ? "resume" : "start";
+  const owner = await connect(runtime.port!, SESSION, { type, owner: "desktop" });
+  await openCall(runtime, SESSION, owner.epoch, { sessionChannel: "standard" });
+  let asked = 0;
+  /** What the operator was told with the words. */
+  const told = async (words: string) => {
+    asked++;
+    await until(() => outcomes(ledger, SESSION).length === asked);
+    return fixture.requests.find(({ lastUserText }) => lastUserText === words)!.deviceContext;
+  };
+  return {
+    fixture,
+    ledger,
+    async says(words: string) {
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: SESSION,
+        providerSessionId: `rtc_${SESSION}`,
+        providerCallId: words,
+        name: "delegate_to_operator",
+        instruction: words,
+      });
+      return told(words);
+    },
+    types(words: string) {
+      owner.send(task(SESSION, owner.epoch, `typed-${asked}`, words));
+      return told(words);
+    },
+    async [Symbol.asyncDispose]() {
+      owner.close();
+      await runtime.close();
+      ledger.close();
+    },
+  };
+}
+
+test("what is spoken is marked as heard, request and addition, and what is typed meanwhile is not", async () => {
+  const typed = "Tell Odile that the frame is ready";
+  const running = await runningTask();
+  try {
+    await running.add("Also remind me to call Andre");
+    running.owner.send(task(SESSION, running.owner.epoch, "typed", typed));
+    running.fixture.resume();
+    await until(() => outcomes(running.ledger, SESSION).length === 2);
+    const told = (words: string) =>
+      running.fixture.requests.find(({ lastUserText }) => lastUserText === words)!.deviceContext;
+    expect(running.fixture.requests[0]!.deviceContext).toEndWith(HEARD);
+    // Said in full once. After that only that it holds for these words too.
+    expect(told("Also remind me to call Andre")).toEndWith(HEARD_TOO);
+    expect(told("Also remind me to call Andre")).not.toContain(HEARD);
+    expect(told(typed)).not.toContain(HEARD);
+    expect(told(typed)).not.toContain(HEARD_TOO);
+  } finally {
+    await running.close();
+  }
+});
+
+test.each(["kate-public", "marta-public"])(
+  "%s hears that a spoken request was heard, and nothing of where the owner keeps names",
+  async (persona) => {
+    await using talk = await conversation(persona);
+    expect(talk.ledger.personaSnapshot(SESSION).id).toBe(persona);
+    const told = await talk.says("Tell me a story about Andre");
+    expect(told).toEndWith(HEARD_IN_PUBLIC);
+    expect(told).not.toMatch(/contact|chat|note/u);
+    expect(await talk.types("And one about Odile")).not.toContain(HEARD_IN_PUBLIC);
+  },
+);
+
+test("a new name can be saved as heard, and the owner's correction reaches the reminder, spoken or typed", async () => {
+  await using talk = await conversation();
+  const { fixture, ledger } = talk;
+  const titles = () => ledger.reminders.scheduled().map(({ title }) => title);
+  const reword = (title: string) => {
+    const { id: reminderId, revision } = ledger.reminders.scheduled()[0]!;
+    return { reminderId, revision, title };
+  };
+
+  fixture.callToolFor("Remind me tomorrow at 18:00 to call Andre", "save_reminder", {
+    title: "Call Andre (name as heard)",
+    dueAt: new Date(Math.ceil(Date.now() / 1000) * 1000 + 86_400_000).toISOString(),
+    timezone: "UTC",
+    asksFor: "new",
+    settledBy: "18:00",
+  });
+  expect(await talk.says("Remind me tomorrow at 18:00 to call Andre")).toEndWith(HEARD);
+  expect(titles()).toEqual(["Call Andre (name as heard)"]);
+
+  fixture.callToolFor("No, Andra", "change_reminder", reword("Call Andra (name as heard)"));
+  await talk.says("No, Andra");
+  expect(titles()).toEqual(["Call Andra (name as heard)"]);
+
+  fixture.callToolFor("It is spelled Ondra", "change_reminder", reword("Call Ondra"));
+  expect(await talk.types("It is spelled Ondra")).not.toContain(HEARD);
+  expect(titles()).toEqual(["Call Ondra"]);
+});
+
+type Saved = { text: string; event_time: string };
+/** Memory that gives back whatever was saved, in the order that the test asks for. */
+function remembering(ledger: Ledger) {
+  const { environment, records, transport, ...peer } = developmentCollective();
+  const bank_id = environment.OVERSEER_HINDSIGHT_DEV_BANK_ID;
+  let best: string[] = [];
+  /** How the service writes the time of a record. */
+  let writtenAs: ((time: string) => string) | undefined;
+  const saved = { ...peer, environment, records, transport };
+  const memory = configureHindsight(
+    ledger.database,
+    environment,
+    () => {
+      throw new Error("Unexpected capture error");
+    },
+    "development",
+    async (url, init) => {
+      if (!url.endsWith("/recall")) return saved.transport(url, init);
+      const domain = "private:kate-dev";
+      const rest = records.map(({ text }) => text).filter((text) => !best.includes(text));
+      const items = [...best, ...rest].map((text) => {
+        const found = records.find((one) => one.text === text)! as unknown as Saved;
+        const time = found.event_time;
+        const record = JSON.stringify({ ...found, event_time: writtenAs?.(time) ?? time });
+        return {
+          text: `SOURCE PROVENANCE\n${record}\nSynthetic byline.\nORIGINAL CONTENT\n${text}`,
+          domain,
+          owner: "kate-dev",
+        };
+      });
+      return Response.json({ bank_id, viewer: "kate-dev", domains: [domain], items });
+    },
+  )!;
+  return {
+    memory,
+    writeTime: (written?: (time: string) => string) => void (writtenAs = written),
+    async save() {
+      await memory.capture(
+        scope,
+        ({ sessionId: voiceSessionId, threadGeneration }, after, limit) =>
+          ledger.brainTranscripts.readPage({ voiceSessionId, threadGeneration }, after, limit),
+        isCurrent,
+      );
+      await memory.captureSpeech(scope, isCurrent, () => undefined);
+    },
+    /** What the operator gets for a query, with the best match first. */
+    async recall(...matches: string[]) {
+      best = matches;
+      const bound = memory.bind({
+        scope,
+        trigger: "read-only",
+        isCurrent,
+        claimRetain: () => false,
+      });
+      const reply = await bound.invoke("memory_recall", { query: "Who is it?" });
+      if (reply.kind !== "recall") throw new Error(JSON.stringify(reply));
+      return reply.value.results.map(({ text, heard, eventTime }) => ({ text, heard, eventTime }));
+    },
+  };
+}
+
+test("a memory says that it was heard, the later correction comes with it, and it is silent once the call is gone", async () => {
+  await using talk = await conversation();
+  const { ledger } = talk;
+  const { memory, save, recall, writeTime } = remembering(ledger);
+  // Two people with similar names: one was typed, one only heard. Memory gives both as they are.
+  await talk.types("Marthe has the studio above mine");
+  await talk.says("Marta wants the blue print");
+  const spoken = "voice:synthetic-call:user:1";
+  ledger.appendEvent(SESSION, ledger.currentSessionConnection(SESSION)!.connectionEpoch, {
+    eventId: spoken,
+    source: "openai",
+    ingestionPolicy: "eligible",
+    createdAt: "2026-03-04T10:00:00.000Z",
+    type: "UserTurnFinal",
+    payload: { turnId: spoken, text: "Oh, and Andre rang" },
+  });
+  await talk.types("It was Ondra who rang, not Andre");
+  await save();
+
+  const found = await recall("Oh, and Andre rang", "Marthe has the studio above mine");
+  // The search decides the order. Which of the two is right is for the model to see.
+  expect(found.slice(0, 2)).toMatchObject([
+    { text: "Oh, and Andre rang", heard: true },
+    { text: "Marthe has the studio above mine", heard: undefined },
+  ]);
+  expect(found).toContainEqual(
+    expect.objectContaining({ text: "Marta wants the blue print", heard: true }),
+  );
+  const correction = found.find(({ text }) => text === "It was Ondra who rang, not Andre")!;
+  expect(correction.heard).toBeUndefined();
+  expect(Date.parse(correction.eventTime!)).toBeGreaterThan(Date.parse(found[0]!.eventTime!));
+
+  // The mark holds however the memory service writes the time.
+  for (const [at, isHeard] of [
+    ["2026-03-04T10:00:00Z", true],
+    ["2026-03-04T11:00:00.000+01:00", true],
+    ["2026-03-04T10:00:01.000Z", undefined],
+    ["yesterday", undefined],
+  ] as const) {
+    writeTime((time) => (time === "2026-03-04T10:00:00.000Z" ? at : time));
+    expect((await recall("Oh, and Andre rang"))[0]!.heard).toBe(isHeard);
+  }
+  writeTime();
+
+  ledger.database.query("DELETE FROM session_events WHERE event_id = ?").run(spoken);
+  const later = (await recall()).find(({ text }) => text === "Oh, and Andre rang")!;
+  expect(later.heard).toBeUndefined();
+  await memory.close();
+});
+
+const said = (text: string, minute: number, heard?: true): HindsightBackgroundItem => ({
+  text,
+  domain: "private:kate",
+  sourceRole: "user",
+  eventTime: `2026-03-04T10:${minute}:00.000Z`,
+  ...(heard && { heard }),
+});
+
+const memories = [
+  said("Andre rang", 20, true),
+  said("The frame is blue", 10),
+  said("It was Ondra who rang", 30),
+  said("The lamp is green", 10),
+];
+
+test("on a call, memories keep their order and dates, and an older one says what did not fit", () => {
+  const lines = (maxBytes: number, locale?: "es-ES") =>
+    formatHindsightMemories(memories, { maxBytes, locale, timeZone: "Europe/Madrid" }).map(
+      ({ text }) => text,
+    );
+  const isLeft = "something Bex said later did not fit here";
+  const heard = "(memory; heard on a call, spelled by ear; 2026-03-04 11:20:00";
+  expect(lines(100)).toEqual([
+    `${heard}) Andre rang`,
+    "(memory; 2026-03-04 11:10:00) The frame is blue",
+    "(memory; 2026-03-04 11:30:00) It was Ondra who rang",
+  ]);
+  expect(lines(60)).toEqual([
+    `${heard}; ${isLeft}) Andre rang`,
+    `(memory; 2026-03-04 11:10:00; ${isLeft}) The frame is blue`,
+  ]);
+  expect(lines(30, "es-ES")).toEqual([
+    "(recuerdo; oído en una llamada, escrito como sonó; 2026-03-04 11:20:00; algo que Bex dijo después no cabía aquí) Andre rang",
+  ]);
+  // It is the same memory in another place, and with or without room for the rest.
+  const [short, long] = [30, 1_800].map(
+    (maxBytes) => formatHindsightMemories(memories, { maxBytes })[0]!,
+  );
+  expect(short!.version).toBe("(memory; heard on a call, spelled by ear) Andre rang");
+  expect(short!.version).toBe(long!.version);
+  expect(short!.key).toBe(long!.key);
+  const exclude = new Set([normalizeBriefFingerprint("- " + short!.text)]);
+  expect(formatHindsightMemories([memories[0]!], { exclude })).toEqual([]);
+});
+
+const texts = (
+  items: HindsightBackgroundItem[],
+  options: Parameters<typeof formatHindsightMemories>[1],
+) => formatHindsightMemories(items, { timeZone: "UTC", ...options }).map(({ text }) => text);
+
+test("on a call, only the best matches count, and what was told before is not replaced by a worse one", () => {
+  const items = [...memories, { text: "Bex likes tea", domain: "relationship:kate" }];
+  const [first] = texts(items, { maxItems: 1 });
+  // Something always ranks further down, so it is neither told nor mentioned.
+  expect(first).toBe("(memory; heard on a call, spelled by ear; 2026-03-04 10:20:00) Andre rang");
+  const exclude = new Set([normalizeBriefFingerprint("- " + first)]);
+  expect(texts(items, { maxItems: 2, exclude })).toEqual([
+    "(memory; 2026-03-04 10:10:00) The frame is blue",
+  ]);
+});
+
+test("on a call, what the owner said again has the date of the last time", () => {
+  const [tuesday, friday] = ["The flight is on Tuesday", "The flight is on Friday"] as const;
+  const again = [said(tuesday, 10), said(friday, 20), said(tuesday, 30)];
+  expect(texts(again, { maxItems: 2 })).toEqual([
+    `(memory; 2026-03-04 10:30:00) ${tuesday}`,
+    `(memory; 2026-03-04 10:20:00) ${friday}`,
+  ]);
+  // Repeated by someone else, it is no newer.
+  const repeated = { ...said(tuesday, 30), sourceRole: "assistant" as const };
+  expect(texts([said(tuesday, 10), repeated], {})).toEqual([
+    `(memory; 2026-03-04 10:10:00) ${tuesday}`,
+  ]);
+});
+
+const readPage = async (results: HindsightBackgroundItem[]) => {
+  const memory = { recall: async () => ({ results }) } as unknown as HindsightMemory;
+  return (await new RecallPages(memory).read({ query: "Who rang?" }, isCurrent))!;
+};
+
+test("a page of memories says that the owner said something later that is still to come", async () => {
+  const long = said("The frame is blue. ".repeat(4_000), 10);
+
+  const first = await readPage([memories[0]!, long, memories[2]!]);
+  expect(first.results).toEqual([memories[0]!]);
+  expect(first.page).toMatchObject({ more: true, ownerSaidLater: true });
+  // What is left is older here, and there the later words are on the page.
+  expect((await readPage([memories[0]!, long])).page).not.toHaveProperty("ownerSaidLater");
+  expect((await readPage([memories[0]!, memories[2]!, long])).page).not.toHaveProperty(
+    "ownerSaidLater",
+  );
+});
+
+/** Writes the brief of a call with two jobs. Each attempt gets the next answer. */
+async function writeBrief(
+  locale: "en" | "es-ES",
+  answers: ("fails" | "never ends" | "takes a minute" | "unreadable" | "brief" | object)[],
+  {
+    result = "Found. The contact is written Ilse.",
+    isGone = false,
+    areResultsTold = undefined as (() => Promise<boolean>) | undefined,
+  } = {},
+) {
+  const turns = [
+    { role: "user" as const, text: "Could you find what Ilsa wrote me about the key" },
+    { role: "assistant" as const, text: "Ilsa says that it is at the kiosk." },
+  ];
+  const tasks = [
+    { status: "completed", title: turns[0]!.text, summary: result },
+    { status: "completed", title: "What did the camera show", isHidden: true },
+  ];
+  const instructions: string[] = [];
+  const prompts: string[] = [];
+  // Time runs out for an attempt when the test says so.
+  const limits: (AbortController & { ms?: number })[] = [];
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    limits.push(Object.assign(new AbortController(), { ms }));
+    return limits.at(-1)!.signal;
+  });
+  try {
+    const written = await refineCallEpisodeWithBrain({
+      brain: {
+        async createEphemeral(_id, _model, systemPrompt) {
+          instructions.push(systemPrompt);
+          const answer = answers[instructions.length - 1];
+          return {
+            threadId: "brief",
+            async events(signal: AbortSignal) {
+              return (async function* () {
+                const limit = limits.at(-1)!;
+                if (answer === "never ends" || (answer === "takes a minute" && limit.ms! < 60_000))
+                  limit.abort();
+                signal.throwIfAborted();
+                if (answer === "fails") yield { kind: "failed", message: "Too long" };
+                const reply = { summary: "They looked for a key.", ownerBrief: "I found the key." };
+                const more = typeof answer === "object" ? answer : {};
+                const text =
+                  answer === "brief" || answer === "takes a minute" || typeof answer === "object"
+                    ? JSON.stringify({ ...reply, ...more })
+                    : "No JSON";
+                yield { kind: "assistant-text", text };
+                yield { kind: "completed" };
+              })();
+            },
+            async dispatch(action: OperatorAction) {
+              if (action.kind === "prompt") prompts.push(action.text);
+              return { kind: "accepted" as const, commandId: action.commandId };
+            },
+          } as unknown as OperatorContract;
+        },
+        async discard() {},
+      },
+      model: { instanceId: "brain", model: "test", options: [] },
+      baseline: buildDeterministicCallEpisode({
+        voiceSessionId: "call",
+        providerSessionId: "live",
+        startedAt: "2026-03-04T10:00:00.000Z",
+        endedAt: "2026-03-04T10:05:00.000Z",
+        turns,
+        tasks,
+      })!,
+      locale,
+      turns,
+      tasks,
+      areResultsTold,
+      mayAsk: () => !(prompts.length && isGone),
+    });
+    return { written, instructions, prompts, title: turns[0]!.text };
+  } finally {
+    timeout.mockRestore();
+  }
+}
+
+for (const [locale, label, sound, left] of [
+  ["en", "Result", "a name there is spelled by its sound", "Details may be missing here"],
+  ["es-ES", "Resultado", "un nombre va escrito como sonó", "Aquí pueden faltar detalles"],
+] as const) {
+  test(`the brief of a call gets how a name is written from the result of the job (${locale})`, async () => {
+    // Far longer than any line of the call, and still given whole.
+    const result = `Found. The contact is written Ilse. ${"Nothing else is in that chat. ".repeat(60)}The key is at the kiosk.`;
+    const { written, instructions, prompts, title } = await writeBrief(locale, ["brief"], {
+      result,
+    });
+    expect(instructions[0]).toContain(sound);
+    expect(instructions[0]).not.toContain('"leftOut"');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(`- [completed] ${title}\n  ${label}: ${result}\n`);
+    expect(prompts[0]).toContain("- [completed] What did the camera show\n</");
+    expect(written!.ownerBrief).toBe("I found the key.");
+  });
+
+  test.each(["fails", "never ends", "unreadable"] as const)(
+    `an attempt with the results that comes to nothing (${"%s"}) leaves a brief from the titles that says so (${locale})`,
+    async (first) => {
+      const { written, prompts, title } = await writeBrief(locale, [first, "brief"]);
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toContain("Ilse");
+      expect(prompts[1]).not.toContain("Ilse");
+      expect(prompts[1]).toContain(`- [completed] ${title}\n- [completed] What did`);
+      expect(written!.ownerBrief).toStartWith(`I found the key. ${left}`);
+      expect(written!.episode!.summary).toStartWith("They looked for a key.");
+    },
+  );
+
+  test(`a brief without the results says so only if the call lacks one of them (${locale})`, async () => {
+    const told = await writeBrief(locale, ["fails", "brief"], { areResultsTold: async () => true });
+    expect(told.prompts).toHaveLength(2);
+    expect(told.instructions[1]).not.toContain('"leftOut"');
+    expect(told.written!.ownerBrief).toBe("I found the key.");
+    const untold = await writeBrief(locale, ["fails", "brief"], {
+      areResultsTold: async () => false,
+    });
+    expect(untold.written!.ownerBrief).toStartWith(`I found the key. ${left}`);
+  });
+}
+
+test("a brief that takes the model a minute to write keeps the results", async () => {
+  const { written, prompts } = await writeBrief("en", ["takes a minute"]);
+  expect(prompts).toHaveLength(1);
+  expect(written!.ownerBrief).toBe("I found the key.");
+});
+
+test("what a brief says of missing details is in the language of the brief", async () => {
+  const [ownerBrief, leftOut] = ["He encontrado la llave.", "Pueden faltar detalles."];
+  const { written, instructions } = await writeBrief("en", ["fails", { ownerBrief, leftOut }]);
+  expect(instructions[1]).toContain('- "leftOut": this sentence, in the language of "ownerBrief"');
+  expect(written!.ownerBrief).toBe(`${ownerBrief} ${leftOut}`);
+  // Nothing to say where the first attempt has the results.
+  expect((await writeBrief("en", [{ leftOut }])).written!.ownerBrief).toBe("I found the key.");
+});
+
+test("a first attempt with a recap but no brief keeps the recap and is asked for the brief again", async () => {
+  const recap = { summary: "Ilse wrote where the key is.", ownerBrief: "" };
+  const again = await writeBrief("en", [recap, "brief"]);
+  expect(again.prompts).toHaveLength(2);
+  expect(again.written!.episode!.summary).toStartWith(recap.summary);
+  expect(again.written!.ownerBrief).toStartWith("I found the key. Details may be missing here");
+  // Nothing better came, or the call may no longer be read.
+  for (const { written } of [
+    await writeBrief("en", [recap, "fails"]),
+    await writeBrief("en", [recap, "brief"], { isGone: true }),
+  ]) {
+    expect(written!.episode!.summary).toStartWith(recap.summary);
+    expect(written!.ownerBrief).toBeUndefined();
+  }
+});
+
+test("a brief is tried again only where leaving out results can help, and while it may be written", async () => {
+  expect((await writeBrief("en", ["fails", "fails"])).written).toBeUndefined();
+  expect((await writeBrief("en", ["fails", "brief"], { result: "" })).prompts).toHaveLength(1);
+  const gone = await writeBrief("en", ["fails", "brief"], { isGone: true });
+  expect(gone.written).toBeUndefined();
+  expect(gone.instructions).toHaveLength(1);
+});

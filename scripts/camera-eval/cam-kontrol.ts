@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -8,6 +7,7 @@ import {
   type AssessmentQuestion,
   type CheckStatus,
 } from "../transcript-assessment.ts";
+import { labDatabase } from "../lab-wall.ts";
 import { placeCall, type PartnerScene } from "../voice-selftest.ts";
 import { SpendLedger } from "./spend.ts";
 
@@ -87,7 +87,7 @@ export function scoreCameraTrial(trial: CameraTrial, assessment?: unknown): Came
 }
 
 async function exercise({ page, report, database }: PartnerScene) {
-  const meter = new Database(database, { readonly: true });
+  const meter = labDatabase(database);
   meter.exec("PRAGMA busy_timeout=1000");
   const usage = meter.query<{ tokens: number; usd: number }, []>(
     "SELECT coalesce(sum(total_tokens),0) AS tokens,coalesce(sum(cost_usd),0)+(SELECT coalesce(sum(cost_usd),0) FROM voice_call_usage) AS usd FROM usage_events",

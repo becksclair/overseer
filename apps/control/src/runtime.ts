@@ -155,6 +155,7 @@ import {
   LiveContextBriefingBuilder,
   matchFixtureHindsightRecall,
   normalizeBriefFingerprint,
+  READ_TIMEOUT_MS,
   type LiveContextFixture,
   type OwnerBriefingArea,
   type OwnerBriefing,
@@ -290,7 +291,15 @@ import {
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
-import { NO_TOOLS, sourceFacts, toolFacts, withoutSources } from "./source-facts.ts";
+import {
+  HEARD,
+  HEARD_IN_PUBLIC,
+  HEARD_TOO,
+  NO_TOOLS,
+  sourceFacts,
+  toolFacts,
+  withoutSources,
+} from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -1562,6 +1571,7 @@ type PendingQuietContext = {
   callId?: string;
   current: () => boolean;
 };
+type MemoryRequest = { call: FunctionCall; lines: readonly string[]; current: () => boolean };
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
   briefs: LabelledText[];
@@ -1573,6 +1583,9 @@ type QuietTalk = {
   completedCallIds: Set<string>;
   /** Latest distinct caller context request waiting while another context check runs. */
   pendingContext?: PendingQuietContext;
+  /** The memory lookup that runs, and what was said since it began, which the next one is for. */
+  recall?: { current: () => boolean; abort: AbortController };
+  nextRecall?: MemoryRequest;
   /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
   lastMemoryRecallKey?: string;
 };
@@ -2618,6 +2631,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : task,
     );
     const isPartial = [...turns, ...tasks].some((said) => "isHidden" in said && said.isHidden);
+    // Of work that may not be summarized, no model gets an answer to judge either.
+    const answers = callRecords
+      .given(sessionId, [...legs])
+      .filter((answer) => tasksById.has(answer.taskId));
     return {
       /** For what a model reads later: her recap. */
       conversation: isPartial
@@ -2628,9 +2645,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
         : all,
       /** For what only the owner reads, the brief on the card, where that differs. */
-      whole: isPartial
+      whole: turns.some(({ isHidden }) => isHidden)
         ? {
             ...all,
+            // The result of kept-out work, such as an opened password, stays out here too.
+            tasks,
             turns: turns.map(({ role, text, createdAt }) => ({ role, text, createdAt })),
           }
         : undefined,
@@ -2641,10 +2660,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
         ...turnIds,
       ],
-      // Of work that may not be summarized, no model gets an answer to judge either.
-      answers: callRecords
-        .given(sessionId, [...legs])
-        .filter((answer) => tasksById.has(answer.taskId)),
+      answers,
+      /** Whether the call has every result that a model may read, as its card will say. */
+      areResultsTold: async (callId: string, verdicts: Promise<Told>) => {
+        const told = callRecords.withEarlier(sessionId, callId, await verdicts);
+        return [...tasksById].every(([id, { summary }]) => {
+          if (summary === undefined || hiddenTasks.has(id)) return true;
+          const ofTask = answers.filter((answer) => answer.taskId === id);
+          return ofTask.length > 0 && ofTask.every((answer) => told[answer.id]);
+        });
+      },
     };
   };
   /** Her recap is written from what may be read later, and the owner's brief from the whole call. */
@@ -2691,7 +2716,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     )
       return;
     const gen = ledger.operatorGeneration(sessionId);
-    if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
+    const isExcluded = () =>
+      !!gen && !!options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration);
+    if (isExcluded()) return;
     const callId = callIdForUsage(connection);
     if (callRecords.isPrivate(sessionId, callId)) return;
     // A call that outlived a daemon restart began before this connection, and has legs it never saw.
@@ -2700,7 +2727,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const cleared = readCleared(ledger.database, sessionId);
     if (endedAt <= cleared.at) return;
-    const { conversation, whole, sources, answers } = callConversation(
+    const { conversation, whole, sources, answers, areResultsTold } = callConversation(
       sessionId,
       new Set([
         ...(connection.providerSessionIds ?? []),
@@ -2743,12 +2770,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       model: refiner.model,
       baseline,
       ...conversation,
-      mayAsk: isCurrent,
+      mayAsk: () => isCurrent() && !isExcluded(),
       signal: episodeRefinerAbort.signal,
     };
     // Only the owner sees where an answer is, so it is judged by the whole call, like their brief.
     const verdicts = judgeToldAnswers({ ...input, ...whole, answers });
-    const job = refineCall(input, whole)
+    const job = refineCall(
+      { ...input, areResultsTold: () => areResultsTold(callId, verdicts) },
+      whole,
+    )
       .then(async (refined) => {
         if (closing) return;
         // Never recreate a deleted episode, even if a session ID was reused during refinement.
@@ -2760,8 +2790,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             .get(sessionId, baseline.episodeId)
         )
           return;
-        if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
-          return;
+        if (isExcluded()) return;
         // What was asked before a Reset still becomes the brief, which only the owner reads.
         if (refined.episode && isCurrent())
           saveIndexedEpisode(refined.episode, connection, sources);
@@ -2797,6 +2826,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       conversation,
       whole = conversation,
       answers,
+      areResultsTold,
     } = callConversation(sessionId, new Set(call.legs), {
       startedAt: call.startedAt,
       endedAt: call.endedAt,
@@ -2820,12 +2850,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       model: refiner.model,
       baseline,
       ...whole,
-      mayAsk: () => readCleared(ledger.database, sessionId).at < call.startedAt,
+      mayAsk: () =>
+        readCleared(ledger.database, sessionId).at < call.startedAt && mayBriefSession(sessionId),
       signal: episodeRefinerAbort.signal,
     };
+    const verdicts = judgeToldAnswers({ ...request, answers });
     const job = Promise.all([
-      refineCallEpisodeWithBrain(request),
-      judgeToldAnswers({ ...request, answers }),
+      refineCallEpisodeWithBrain({
+        ...request,
+        areResultsTold: () => areResultsTold(callId, verdicts),
+      }),
+      verdicts,
     ])
       .then(([refined, told]) => {
         if (refined?.ownerBrief && !closing && mayBriefSession(sessionId))
@@ -4214,6 +4249,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What waits in WhatsApp, and a send that failed, are no part of the conversation.
     const lane = quietLanes.get(sessionId);
     if (lane) {
+      lane.talk.recall?.abort.abort();
       lane.talk = newTalk();
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
@@ -5436,17 +5472,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       effectiveTrigger,
                     )
                   : undefined;
+              // Only what was spoken has a delegation. What the owner types during a call has none.
+              const heard =
+                asked && (isPrivateConversation(claimed.sessionId) ? HEARD : HEARD_IN_PUBLIC);
+              const known =
+                driverOf(operator.target) === "brain" && !lookup
+                  ? [facts?.text, heard].filter(Boolean).join("\n\n")
+                  : "";
               const action =
-                facts?.text && cued.kind === "prompt"
+                known && cued.kind === "prompt"
                   ? {
                       ...cued,
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
-                        ? { hostNote: facts.text }
+                        ? { hostNote: known }
                         : {
-                            deviceContext: [cued.deviceContext, facts.text]
-                              .filter(Boolean)
-                              .join("\n\n"),
+                            deviceContext: [cued.deviceContext, known].filter(Boolean).join("\n\n"),
                           }),
                     }
                   : cued;
@@ -6108,6 +6149,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
+          // Goes with what the request itself was told, which only Brain is.
+          const heard = driverOf(operator.target) === "brain" ? HEARD_TOO : undefined;
           answered = slot.beginSend(currentTask);
           recordTold(currentTask, driverOf(operator.target), [
             askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
@@ -6115,7 +6158,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
             text: claimed.instruction,
-            ...(steerOwner ? { deviceContext: deviceContext(claimed.sessionId, operator) } : {}),
+            ...(steerOwner
+              ? {
+                  deviceContext: [deviceContext(claimed.sessionId, operator), heard]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                }
+              : heard && { hostNote: heard }),
             commandId: claimed.steerId,
             ingestionPolicy: currentTask.ingestionPolicy,
             delivery: "steer",
@@ -11034,21 +11083,52 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .filter((line) => /^(?:Her|Caller|Bex):/iu.test(line))
       .map((line) => line.replace(/^(?:Her|Caller|Bex):\s*/iu, "").trim())
       .filter(Boolean);
-    const query = (callerLines.slice(-1).join(" ") || conversation).trim().slice(0, 600);
-    if (!query || !current()) return;
-    const signal = AbortSignal.timeout(3_000);
+    const line = (callerLines.slice(-1).join(" ") || conversation).trim().slice(0, 600);
+    if (!line || !current()) return;
+    const { talk } = lane;
+    // Lookups at the same time slow each other down. What is said during one is looked up together,
+    // so a short remark does not displace the question before it.
+    const waiting = talk.nextRecall?.current() ? talk.nextRecall.lines : [];
+    talk.nextRecall = { call, current, lines: [...new Set([...waiting, line])] };
+    if (talk.recall) {
+      if (!talk.recall.current()) talk.recall.abort.abort();
+      return;
+    }
+    try {
+      while (talk.nextRecall) {
+        const request: MemoryRequest = talk.nextRecall;
+        delete talk.nextRecall;
+        if (!request.current()) continue;
+        const abort = new AbortController();
+        talk.recall = { current: request.current, abort };
+        await lookUpMemory(request, lane, abort.signal).catch((error: unknown) =>
+          options.onError?.(error),
+        );
+      }
+    } finally {
+      delete talk.recall;
+    }
+  };
+
+  const lookUpMemory = async (
+    { call, lines: said, current }: MemoryRequest,
+    lane: QuietLane,
+    ended: AbortSignal,
+  ): Promise<void> => {
+    const query = said.join("\n").slice(-2_000);
+    // She talks on meanwhile, so a slow answer is still worth having.
+    const timeout = AbortSignal.timeout(READ_TIMEOUT_MS);
+    const signal = AbortSignal.any([timeout, ended]);
     const grant = recallGrant();
     const recalled: HindsightBackgroundItem[] = [];
     let failed = false;
     if (options.liveContextFixture) {
       recalled.push(...matchFixtureHindsightRecall(options.liveContextFixture, query, 6));
     } else if (options.hindsight?.recallBackground) {
-      const remote = await options.hindsight
-        .recallBackground(query, { limit: 6, signal })
-        .catch(() => {
-          failed = true;
-          return [];
-        });
+      const remote = await options.hindsight.recallBackground(query, { signal }).catch(() => {
+        failed = true;
+        return [];
+      });
       recalled.push(...remote);
     }
     if (!current()) return;
@@ -11058,7 +11138,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isAllowed()) return;
     if (!recalled.length) {
       contextLedger?.lookup(call.voiceSessionId, "hindsight", {
-        status: !failed ? "empty" : signal.aborted ? "timeout" : "failed",
+        status: !failed ? "empty" : timeout.aborted ? "timeout" : "failed",
       });
       return;
     }
@@ -11066,10 +11146,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(call.voiceSessionId);
     const exclude = new Set<string>(connection?.briefedFingerprints);
     const formatted = formatHindsightMemories(recalled, {
-      maxItems: 4,
-      maxBytes: 700,
+      // A correction can rank a few places below what it corrects.
+      maxItems: 8,
       exclude,
       locale,
+      timeZone: connection?.callDevice?.timeZone,
     });
     if (!current()) return;
     const lines = formatted.map(({ text }) => "- " + text).join("\n");
@@ -11087,15 +11168,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const lead =
       locale === "es-ES"
-        ? "Recuerdos relevantes sobre lo que acaba de mencionar Bex:"
-        : "Recalled memories relevant to what Bex just mentioned:";
+        ? "Recuerdos relevantes sobre algo que Bex ha dicho antes en esta llamada:"
+        : "Recalled memories relevant to something Bex said earlier in this call:";
     const brief = `${lead}\n${lines}`;
     const sources = joinSources(formatted.map((item) => item.sources ?? []));
     // What someone else claimed is no memory of the owner's.
     const isClaimed = !areNamed(sources) || sources.length > 0;
     lane.talk.memoryBriefs.push({ brief, sources, isAllowed });
     console.log(`Mid-call memory recall injected ${formatted.length} item(s)`);
-    options.openAiRealtime.addBackground({
+    options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief,
@@ -12284,7 +12365,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const lane = quietLanes.get(sessionId);
     quietLanes.delete(sessionId);
     if (!quietLanes.size) whatsappSends.clear();
-    if (lane) delete lane.talk.pendingContext;
+    if (lane) {
+      delete lane.talk.pendingContext;
+      lane.talk.recall?.abort.abort();
+    }
     lane?.abort?.abort();
   };
 

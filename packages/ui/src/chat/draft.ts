@@ -10,7 +10,10 @@ type KeptMessage = MessageIds & {
   text: string;
   sessionId?: string;
   command?: MessageCommand;
+  /** Names of all its files, so that an older app also misses those it cannot read. */
   files: string[];
+  /** All that there is of files that are only references. They are the last of the names. */
+  references?: Pick<File, "name" | "type">[];
 };
 type Kept = MessageIds & {
   owner: string;
@@ -26,7 +29,8 @@ type Kept = MessageIds & {
  * has the IDs of its message already: sent again after the app was closed at a bad moment, it is
  * the same message for the daemon.
  *
- * Files do not fit in here. Their names do, so that nothing goes without them unnoticed.
+ * Files do not fit in here. Their names do, so that nothing goes without them unnoticed. A file
+ * that is only a reference does fit, and its message goes with it also if nothing else kept it.
  */
 export function createDraft(options: {
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -35,6 +39,8 @@ export function createDraft(options: {
   text(): string;
   /** The names of the files that are added now, and of those that were lost and still missed. */
   files(): string[];
+  /** The files of a message are empty. Their type says which ones they stand for. */
+  filesAreReferences?: boolean;
 }) {
   let owner: string | undefined;
   let ids = newMessageIds();
@@ -68,8 +74,12 @@ export function createDraft(options: {
       return {
         text: kept?.text ?? "",
         lostFiles: kept?.files ?? [],
-        messages: (kept?.messages ?? []).map(({ files, ...message }): UnsentMessage =>
-          Object.assign(message, { files: [], lostFiles: files }),
+        messages: (kept?.messages ?? []).map(
+          ({ files, references = [], ...message }): UnsentMessage =>
+            Object.assign(message, {
+              files: references.map(({ name, type }) => new File([], name, { type })),
+              lostFiles: files.slice(0, files.length - references.length),
+            }),
         ),
         dropped: kept?.dropped ?? [],
       };
@@ -90,7 +100,13 @@ export function createDraft(options: {
             text,
             files: names,
             messages: messages.map(({ files, lostFiles = [], ...message }) =>
-              Object.assign(message, { files: [...lostFiles, ...files.map(({ name }) => name)] }),
+              Object.assign(
+                message,
+                { files: [...lostFiles, ...files.map(({ name }) => name)] },
+                options.filesAreReferences && {
+                  references: files.map(({ name, type }) => ({ name, type })),
+                },
+              ),
             ),
             dropped,
           };

@@ -5,7 +5,7 @@ import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
-import { RecallPages, type RecallPage } from "./hindsight-recall.ts";
+import { type Claim, RecallPages, type RecallPage } from "./hindsight-recall.ts";
 import {
   hindsightRetainRequest,
   type HindsightReceipts,
@@ -25,7 +25,7 @@ export type ReadHindsightCapture = (
 const recallTool = {
   name: "memory_recall",
   description:
-    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false.",
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something said after it is still to come. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
@@ -51,7 +51,13 @@ export type HindsightBackgroundItem = {
   text: string;
   domain?: string;
   sourceRole?: "user" | "assistant";
+  /** Who wrote it, if that is neither the owner nor the assistant. */
+  sourceAuthor?: string;
   eventTime?: string;
+  /** The memory service wrote it from what was said. */
+  derived?: true;
+  /** Said on a call and written down by speech recognition. */
+  heard?: true;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
@@ -87,8 +93,10 @@ export class HindsightIntegration {
     private readonly onCaptureError?: (message: string) => void,
   ) {
     this.#speech = new HindsightSpeech(receipts);
-    if (memory instanceof CollectiveMemory)
+    if (memory instanceof CollectiveMemory) {
+      memory.receipts = receipts;
       this.ownerCard = memory.ownerCardCache(receipts.database);
+    }
   }
 
   get captureEnabled() {
@@ -313,13 +321,15 @@ export class HindsightIntegration {
   }
 
   /**
-   * Bounded read-only recall for Live startup dossiers and mid-call quiet lookups.
+   * Read-only recall for Live startup dossiers and mid-call quiet lookups. It gives everything that
+   * was found, best match first. A search for fewer takes as long and can miss a correction that
+   * ranks below what it corrects.
    * Never mutates receipts, cursors, or capture state. An empty answer means that nothing was
    * found, because a lookup that failed rejects.
    */
   async recallBackground(
     query: string,
-    options: { limit?: number; signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal } = {},
   ): Promise<readonly HindsightBackgroundItem[]> {
     const trimmed = query.trim();
     const assertOpen = () => {
@@ -328,31 +338,32 @@ export class HindsightIntegration {
     };
     assertOpen();
     if (!trimmed) return [];
-    const limit = Math.max(1, Math.min(20, Math.trunc(options.limit ?? 10)));
-    const { results } = await this.memory.recall(
+    const found = await this.memory.recall(
       { query: trimmed.slice(0, 2_000) },
       () => !this.#closing && !options.signal?.aborted,
       options.signal,
-      limit,
     );
     assertOpen();
     const items: HindsightBackgroundItem[] = [];
-    for (const entry of results) {
+    for (const entry of ("distinct" in found ? found.distinct : found.results) as Claim[]) {
       const text = entry.text.trim();
       if (!text) continue;
+      const { domain, sourceRole, sourceAuthor, eventTime, derived, heard } = entry;
+      // Someone else's record is outside text, whatever it drew on itself.
+      const sources: SourceLabel[] = [
+        ...(entry.sources ?? []),
+        ...(sourceAuthor ? [{ kind: "memory" as const, name: sourceAuthor }] : []),
+      ];
       items.push({
         text,
-        ...("domain" in entry && typeof entry.domain === "string" ? { domain: entry.domain } : {}),
-        ...("sourceRole" in entry &&
-        (entry.sourceRole === "user" || entry.sourceRole === "assistant")
-          ? { sourceRole: entry.sourceRole }
-          : {}),
-        ...("eventTime" in entry && typeof entry.eventTime === "string"
-          ? { eventTime: entry.eventTime }
-          : {}),
-        ...("sources" in entry && entry.sources?.length && { sources: entry.sources }),
+        ...(domain !== undefined && { domain }),
+        ...(sourceRole && { sourceRole }),
+        ...(sourceAuthor && { sourceAuthor }),
+        ...(eventTime !== undefined && { eventTime }),
+        ...(derived && { derived }),
+        ...(heard && { heard }),
+        ...(sources.length && { sources }),
       });
-      if (items.length >= limit) break;
     }
     return items;
   }

@@ -21,7 +21,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
-import { NO_TOOLS } from "./source-facts.ts";
+import { HEARD_IN_PUBLIC, NO_TOOLS } from "./source-facts.ts";
 import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 
@@ -388,8 +388,8 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
 
     // That stays in the history, so the next request says once that it is over.
     for (const [id, note] of [
-      ["next", ["This turn has tools."]],
-      ["later", []],
+      ["next", `This turn has tools.\n\n${HEARD_IN_PUBLIC}`],
+      ["later", HEARD_IN_PUBLIC],
     ] as const) {
       const [asked, ended] = [at.requests.length, outcomes(at.ledger, "mac").length];
       at.follow(["answers"]);
@@ -404,7 +404,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       const { text, tools } = at.requests[asked]!;
       const { content } = (JSON.parse(text) as { content: { text: string }[] }[]).at(-1)!;
       expect(tools).toContain(APPOINTMENT[0]);
-      expect(content.slice(1).map((part) => part.text)).toEqual([...note]);
+      expect(content.slice(1).map((part) => part.text)).toEqual([note]);
     }
   });
 
