@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import { CallEpisodeStore, endedSentence, type CallEpisodeSummary } from "./call-episodes.ts";
+import {
+  CallEpisodeStore,
+  endedSentence,
+  formatEpisodesForBriefing,
+  type CallEpisodeSummary,
+} from "./call-episodes.ts";
 import { fastPeekPointers } from "./context-pointer-peek.ts";
 import { renderLivePointerIndex } from "./context-pointers.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
@@ -90,9 +95,9 @@ test("work that ended after its call is known, with how it ended, and other work
   complete("lamp", "Bought.");
   append(ledger, MAC, { type: "TaskCancelled", payload: {}, taskId: "tent" });
   expect(since(episode)).toEqual([
-    "Find a ferry (failed)",
-    "Book the kayak (completed)",
-    "Air the tent (cancelled)",
+    { title: "Find a ferry", end: "failed" },
+    { title: "Book the kayak", end: "completed" },
+    { title: "Air the tent", end: "cancelled" },
   ]);
   expect(endedSentence(since(episode, "es-ES"), "es-ES")).toBe(
     " Terminado después de esa llamada: Find a ferry (fallida); Book the kayak (completada); Air the tent (cancelada).",
@@ -105,7 +110,7 @@ test("a task that is kept out later gives no title, only how it ended", () => {
   minutes(5);
   complete("kayak", "Done.");
   recordTaskSources(ledger.database, MAC, "kayak", "kept-out");
-  expect(since(episode)).toEqual(["a task (completed)"]);
+  expect(since(episode)).toEqual([{ title: "a task", end: "completed" }]);
 });
 
 test("every place that tells a recap says what ended since", async () => {
@@ -156,4 +161,35 @@ test("every place that tells a recap says what ended since", async () => {
     expect(opened).toContain(ENDED);
     expect(opened).toContain("[completed] The kayak is taken on Sunday.");
   }
+});
+
+test("a short list names the last three, and an opened recap all of them", async () => {
+  const names = Array.from({ length: 20 }, (_, index) => `Pack box ${index + 1}`);
+  names[19] = `Pack box 20 ${"with great care ".repeat(6)}`.trim();
+  for (const name of names) accept(name, name);
+  const { episode, pointer } = recap(["Pack the boxes"], names);
+  const told = () => formatEpisodesForBriefing([episode], Date.now(), "en", since).join("");
+  const before = told().length;
+  minutes(5);
+  for (const name of names) complete(name, "Packed.");
+
+  expect(told()).toContain(
+    "Ended after that call: 17 more, named in the recap once it is opened; Pack box 18 (completed); Pack box 19 (completed); Pack box 20 with great care with great care with great care… (completed).",
+  );
+  expect(told().length - before).toBeLessThan(300);
+  expect(endedSentence(since(episode, "es-ES"), "es-ES")).toStartWith(
+    " Terminado después de esa llamada: 17 más, que nombra el resumen al abrirlo; Pack box 18",
+  );
+
+  const briefing = await new LiveContextBriefingBuilder({
+    listRecentEpisodes: () =>
+      ["a", "b", "c", "d"].map((id) => Object.assign({}, episode, { episodeId: id })),
+    recapPointer: () => pointer,
+    endedSince: () => since(episode),
+  }).prepareOwnerBriefing({ sessionId: MAC });
+  expect(briefing.instructionsBlock?.split("Ended after that call:")).toHaveLength(5);
+  expect(briefing.greetingHint?.length).toBeLessThan(900);
+
+  const opened = JSON.stringify(await pointerTools(ledger, MAC).peek(pointer.pointerId));
+  for (const name of names) expect(opened).toContain(`${name} (completed)`);
 });

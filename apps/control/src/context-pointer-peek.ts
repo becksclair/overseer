@@ -15,7 +15,8 @@ import {
 } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
-import { endedSentence } from "./call-episodes.ts";
+import { endedSentence, shortEnded } from "./call-episodes.ts";
+import type { EndedWork } from "./ended-work.ts";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
 import { readCleared } from "./call-limits.ts";
 import {
@@ -951,7 +952,7 @@ const turnLines = (turns: readonly (Omit<PeekTurn, "role"> & { role: string })[]
 
 const composeEpisode = (
   pointer: ContextPointer,
-  endedAfterCall: readonly string[],
+  endedAfterCall: readonly EndedWork[],
   slice: PeekEpisodeSlice | undefined,
   focus: string | undefined,
 ): PeekText =>
@@ -963,7 +964,7 @@ const composeEpisode = (
       pointer.parentPointerId && `Parent pointer: ${pointer.parentPointerId}`,
       pointer.providerSessionId && `Provider session: ${pointer.providerSessionId}`,
       pointer.openLoops.length > 0 && `Open loops: ${pointer.openLoops.join("; ")}`,
-      endedSentence(endedAfterCall).trim(),
+      endedSentence(endedAfterCall, "en", { whole: true }).trim(),
       slice?.note && `Note: ${slice.note}`,
       {
         title: "Task outcomes:",
@@ -2156,7 +2157,7 @@ export function createContextPointerToolBinding(
           const trust = judge(match.pointer, helpers.get(match.pointer.pointerId));
           if (trust === "foreign" || trust === "phone-call-only") continue;
           read.push(match.pointer);
-          const endedAfterCall = options.store.endedSince(match.pointer);
+          const endedAfterCall = shortEnded(options.store.endedSince(match.pointer));
           sources.add(
             sourcesOfPointer(
               match.pointer,

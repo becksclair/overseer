@@ -3,6 +3,7 @@ import type { LateBackground } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { endedSentence } from "./call-episodes.ts";
+import type { EndedWork } from "./ended-work.ts";
 import { readCleared } from "./call-limits.ts";
 import {
   ContextPointerStore,
@@ -574,7 +575,7 @@ const readLegs = (database: Database, conversationId: string): Leg[] =>
     `)
     .all(conversationId);
 
-const wordsOf = ({ trust, summary }: ContextPointer, endedAfterCall: readonly string[]) =>
+const wordsOf = ({ trust, summary }: ContextPointer, endedAfterCall: readonly EndedWork[]) =>
   (isUntrustedPointerTrust(trust) ? scrubPointerText : scrubOwnerPointerText)(
     summary + endedSentence(endedAfterCall),
   );

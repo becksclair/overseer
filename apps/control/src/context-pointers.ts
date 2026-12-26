@@ -10,7 +10,7 @@ import {
 import { z } from "zod";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
-import { endedSince, recappedCall } from "./ended-work.ts";
+import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import {
   hasLegs,
@@ -1942,11 +1942,11 @@ export class ContextPointerStore {
   }
 
   /** What ended of the work of a call since, if the pointer has the recap of one. */
-  endedSince(pointer: ContextPointer, locale?: VoiceLocale): string[] {
+  endedSince(pointer: ContextPointer, locale?: VoiceLocale): EndedWork[] {
     const call = recappedCall(pointer);
     const ended = call ? endedSince(this.#database, call, locale) : [];
     return isUntrustedPointerTrust(pointer.trust)
-      ? ended.map((work) => scrubPointerText(work))
+      ? ended.map(({ title, end }) => ({ title: scrubPointerText(title), end }))
       : ended;
   }
 

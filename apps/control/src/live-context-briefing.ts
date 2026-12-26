@@ -16,6 +16,7 @@ import {
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { eventVersion, foldTitle } from "./device-calendar.ts";
+import type { EndedWork } from "./ended-work.ts";
 import {
   ownerCardEntries,
   type OwnerCardEntries,
@@ -426,7 +427,7 @@ export type OwnerBriefingSources = {
     sessionId?: string;
   }) => readonly CallEpisodeSummary[];
   /** What ended of the work of a call after it. Its recap can still call that work open. */
-  endedSince?: (episode: CallEpisodeSummary, locale: VoiceLocale) => readonly string[];
+  endedSince?: (episode: CallEpisodeSummary, locale: VoiceLocale) => readonly EndedWork[];
   /** The pointer of a recap, which says whose words it can hold and what it draws on. */
   recapPointer?: (episode: CallEpisodeSummary) => Origin | undefined;
   /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */

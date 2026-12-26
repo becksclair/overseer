@@ -5,6 +5,7 @@ import type { OperatorDispatchContext, OperatorModelSelection } from "@overseer/
 import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 import { brainReply, replyJson, type OneShotBrain } from "./brain-reply.ts";
+import type { EndedWork } from "./ended-work.ts";
 
 const MAX_RECAP_CHARS = 420;
 const MAX_ADVICE_CHARS = 340;
@@ -554,18 +555,50 @@ export const describeEpisodeCall = (
     ...(episode.registerArc !== "friendly" ? [formatEpisodeTone(episode.registerArc, locale)] : []),
   ].join(", ");
 
-/** What ended of the work of a call after it, as a sentence that follows its recap. */
-export const endedSentence = (ended: readonly string[], locale: VoiceLocale = "en"): string =>
-  ended.length > 0
-    ? ` ${locale === "es-ES" ? "Terminado después de esa llamada" : "Ended after that call"}: ${ended.join("; ")}.`
-    : "";
+/** A recap shares its room with others, so it names the last of its work alone. */
+const ENDED_NAMED = 3;
+const ENDED_TITLE_CHARS = 60;
+const nameEnded = ({ title, end }: EndedWork) => `${title} (${end})`;
+
+/** The last work that ended, after how much more there is and where that is named. */
+export function shortEnded(ended: readonly EndedWork[], locale: VoiceLocale = "en"): string[] {
+  const more = ended.length - ENDED_NAMED;
+  return [
+    ...(more > 0
+      ? [
+          locale === "es-ES"
+            ? `${more} más, que nombra el resumen al abrirlo`
+            : `${more} more, named in the recap once it is opened`,
+        ]
+      : []),
+    ...ended.slice(-ENDED_NAMED).map(({ title, end }) => {
+      const chars = [...title];
+      const start = chars.slice(0, ENDED_TITLE_CHARS).join("").trimEnd();
+      return nameEnded({ title: chars.length > ENDED_TITLE_CHARS ? `${start}…` : title, end });
+    }),
+  ];
+}
+
+/**
+ * What ended of the work of a call after it, as a sentence that follows its recap. All of it is
+ * `whole`, for a recap that is opened.
+ */
+export function endedSentence(
+  ended: readonly EndedWork[],
+  locale: VoiceLocale = "en",
+  { whole = false } = {},
+): string {
+  if (ended.length === 0) return "";
+  const named = whole ? ended.map(nameEnded) : shortEnded(ended, locale);
+  return ` ${locale === "es-ES" ? "Terminado después de esa llamada" : "Ended after that call"}: ${named.join("; ")}.`;
+}
 
 export function formatEpisodesForBriefing(
   episodes: readonly CallEpisodeSummary[],
   nowMs = Date.now(),
   locale: VoiceLocale = "en",
   /** What ended of the work of a call after it. */
-  endedSince?: (episode: CallEpisodeSummary) => readonly string[],
+  endedSince?: (episode: CallEpisodeSummary) => readonly EndedWork[],
 ): string[] {
   const lines: string[] = [];
   for (const episode of episodes) {

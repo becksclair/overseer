@@ -96,7 +96,9 @@ export function readArchivedText(database: Database, sessionId: string): string 
   const { recaps, messages } = readArchive(database, leg);
   // The stored text has the words, so that they can be found. A reader gets what it may be shown.
   for (const recap of recaps)
-    recap.summary += endedSentence(endedSince(database, { sessionId, ...recap }));
+    recap.summary += endedSentence(endedSince(database, { sessionId, ...recap }), "en", {
+      whole: true,
+    });
   for (const message of messages)
     if (message.isHidden) message.text = REPLY_NOT_SHOWN;
     else if (message.laterWordsNotShown) message.text += ` ${LATER_WORDS_NOT_SHOWN}`;
