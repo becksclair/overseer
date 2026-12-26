@@ -21,7 +21,12 @@ import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
-import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import type {
+  AllowedCallOutcome,
+  OwnCallOutcome,
+  PhoneActionOpen,
+  PortableMcpCallAuthorization,
+} from "./portable-mcp-pool.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
@@ -99,7 +104,7 @@ export type PluginApprovalChange = {
 export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
-  state: "waiting" | "approved" | AllowedCallOutcome;
+  state: "waiting" | "approved" | AllowedCallOutcome | OwnCallOutcome;
   /** Since when it stands like this. */
   since: number;
   /** What a later card shares one of if it asks for the same again. No model reads it. */
@@ -118,12 +123,12 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
 
 /** Whether the owner approved something that did not come about, or may not have. */
 export const cameToNothing = (
-  state: PluginApprovalChange["state"],
+  state: PluginApprovalChange["state"] | OwnerCard["state"],
 ): state is Exclude<AllowedCallOutcome, "done"> =>
   state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
 
 /** What became of a call that the owner approved, or that needed no approval. */
-const BECAME: Record<Acted["state"], string> = {
+const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
   declined: refusals.declined,
   approved: "The call is under way.",
   done: "The plugin answered it, and the worker reports with what.",
@@ -132,6 +137,12 @@ const BECAME: Record<Acted["state"], string> = {
   unreadable:
     "The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through.",
   unknown: "No answer came back, so nobody knows whether it went through.",
+  awaiting_tap:
+    "It was not done then. The phone answered that the owner has to tap its notification there first, and it does not report whether they have.",
+  requested:
+    "The phone passed the request on to the other app. Whether that app did it is not known.",
+  after_call:
+    "It was not done then. The phone answered that it is due after the call, and it does not report whether it has happened.",
 };
 
 /** After the run was cut off, nobody reports what the plugin answered. */

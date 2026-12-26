@@ -5778,6 +5778,22 @@ export class Ledger {
     );
   }
 
+  /** Nothing was sent after all, and the call can be given it later. */
+  releaseDelegationCallback(
+    delegationId: string,
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegation | null {
+    return this.transitionDelegationCallback(
+      delegationId,
+      sessionId,
+      providerSessionId,
+      providerCallId,
+      "eligible",
+    );
+  }
+
   recoverEligibleDelegations(call?: {
     sessionId: string;
     providerSessionId: string;
@@ -6865,7 +6881,7 @@ export class Ledger {
     sessionId: string,
     providerSessionId: string,
     providerCallId: string,
-    state: "sent" | "indeterminate",
+    state: "sent" | "indeterminate" | "eligible",
   ): DurableDelegation | null {
     return this.transaction(() => {
       const row = this.database

@@ -3113,7 +3113,10 @@ describe("sending work back to the operator", () => {
           prompt: "Which checkout?\nAnything to skip?",
           choices: ["overseer", "brave"],
         },
+        request: "Count the files and name the branch",
       });
+      const isPending = openAiRealtime.outputs[0]!.isPending!;
+      expect(isPending()).toBe(true);
       expect(runtime.activeTaskInstruction("voice-1")).toContain("Which checkout?");
 
       await runtime.handleOpenAiFunctionCall({
@@ -3131,6 +3134,7 @@ describe("sending work back to the operator", () => {
         providerCallId: "answer-call",
         output: { status: "answered" },
       });
+      expect(isPending()).toBe(false);
       expect(runtime.activeTaskInstruction("voice-1")).toBe("Count the files and name the branch");
 
       // With the question answered, what she says next adds to the work again.
@@ -3189,6 +3193,7 @@ describe("sending work back to the operator", () => {
         }),
       );
       await until(() => operator.actions.some(({ kind }) => kind === "question"));
+      expect(openAiRealtime.outputs[0]!.isPending!()).toBe(false);
       answered.resolve([undefined]);
       await said;
       const actions = operator.actions.slice(1);

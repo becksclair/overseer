@@ -1,0 +1,177 @@
+/**
+ * Asks the real judge of what the owner has heard on a call about invented moments, and counts its
+ * errors by what they lead to. A result that is wrongly told is lost on the call, and one that is
+ * wrongly open can be repeated. Losing is worse, and an unsure judge leaves a result open. It also
+ * counts how often she would break a silence that she should not, and the other way round.
+ *
+ * Try a change on `--group tuning` alone, and ask `--group held` once it is final.
+ * Results with the wording of 26 December 2026, one run of each. None was lost:
+ *
+ *              tuning            held
+ *              right   unsure    right   unsure   repeated
+ *   awaited    36      0         19      0        0
+ *   told       14      7         3       2        3
+ *   minor      2       1         0       1        0
+ *
+ * The tuning part was asked again when the judge began to read 2,000 characters of a result. The
+ * held part was asked with 750, which shortened its two long results.
+ *
+ * Two of the three repeated ones were told before the moment begins, and the owner only refers to
+ * them. A call asks nothing there, as it does not in the `unseen` ones, which are both wrong. The
+ * third is a password that the judge knows only by its request. It saw that none of the five hidden
+ * results that were still open was told, but was sure of only two of the four that were.
+ *
+ * Of the silences, she would have broken none of 12 and then 1 of 9 that she should not have, and
+ * kept 1 of 40 and then 0 of 18 that she could have broken.
+ *
+ * The `later` part was asked when she had been told that they had not heard a result which she had
+ * told in full. The judge had read her words each time, with 0.78, 0.78, 0.69 and 0.39 for closed
+ * as the talk went on. A result that was more likely told than not on one reading is no longer
+ * called unheard on a later one, and what is unclear is not told to her as a fact. One run:
+ *
+ *                      closed          right   unsure   perhaps repeated   lost
+ *   told (6)           0.43 to 0.88    2       2        2                  0
+ *   not all told (4)   0.11 to 0.38    4       0        -                  0
+ *
+ * One of the two is the last of four readings of the same words, at 0.50. The first had 0.77, so on
+ * a call nothing is said of it. The other is a result that only told her where the answer was.
+ *
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later] [--limit 0.01] [--price]
+ *
+ * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
+ * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
+ */
+import { parseArgs } from "node:util";
+import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
+import { createHeardJudge } from "../packages/provider-openai/src/intent.ts";
+import { forJudge } from "../packages/provider-openai/src/unheard-answers.ts";
+import { HEARD_CASES } from "./heard-judge-set.ts";
+import { projectOpenAiKey } from "./project-env.ts";
+import { meterCalls } from "./voice-spend.ts";
+
+/** What one judgement can come to, rounded up. */
+const TOKENS = { inputTokens: 2_500, outputTokens: 60 };
+
+type Answer = { probabilities?: Array<{ value: string; probability: number }> };
+
+/** Prints how often each effect came about, by what was expected. */
+function count(rows: Array<[expected: string, effect: string]>, effects: string[]) {
+  const table: Record<string, Record<string, number>> = {};
+  for (const [expected, effect] of rows) {
+    const row = (table[expected] ??= Object.fromEntries(effects.map((one) => [one, 0])));
+    row[effect]!++;
+  }
+  console.table(table);
+}
+
+if (import.meta.main) {
+  const { values } = parseArgs({
+    options: {
+      runs: { type: "string", default: "1" },
+      group: { type: "string" },
+      limit: { type: "string", default: "0.01" },
+      price: { type: "boolean" },
+    },
+  });
+  const asks = Array.from({ length: Number(values.runs) }, () => HEARD_CASES)
+    .flat()
+    .filter(({ group }) => !values.group || group === values.group);
+  const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
+  console.log(`${asks.length} moments, at most about $${(asks.length * costUsd).toFixed(4)}`);
+
+  if (!values.price) {
+    const apiKey = projectOpenAiKey();
+    if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
+    const meter = meterCalls({ limitUsd: Number(values.limit) });
+    let failed = 0;
+    let given: Answer[] = [];
+    const judge = createHeardJudge({
+      apiKey,
+      onUsage: meter.observe,
+      onError: (error) => {
+        failed++;
+        console.error(String(error));
+      },
+      // The judge only tells a verdict it is sure of. This shows what it leaned to.
+      fetch: (async (url: string, init: RequestInit) => {
+        const response = await fetch(url, init);
+        ({ answers: given = [] } = (await response.clone().json()) as { answers?: Answer[] });
+        return response;
+      }) as typeof fetch,
+    });
+    const judged: Array<{ group: string; stands: string; effect: string }> = [];
+    const moments: Array<{ group: string; moment: string; effect: string }> = [];
+    const took: number[] = [];
+    // One after the other, as on a call, or the times would say nothing.
+    for (const { group, language, name, moment, dialogue, results } of asks) {
+      const release = await meter.hold(costUsd);
+      if (!release) throw new Error(meter.refusal());
+      given = [];
+      const started = performance.now();
+      const { verdicts, isUnclear, mayBegin } = await judge({
+        dialogue,
+        results: results.map(({ text, request }) =>
+          forJudge({ about: text, sources: request ? "kept-out" : [], request })!,
+        ),
+        // The readings of the recorded calls came after a turn of theirs.
+        isSilent: group !== "later",
+      });
+      took.push(performance.now() - started);
+      release();
+      const sureOf = (question: number, wanted: string) =>
+        given[question]?.probabilities
+          ?.find(({ value }) => value === wanted)
+          ?.probability.toFixed(2);
+      if (moment) {
+        const effect =
+          mayBegin === (moment === "free") ? "right" : mayBegin ? "DISTURBED" : "left for later";
+        moments.push({ group, moment, effect });
+        console.log(
+          `${effect}: ${group} ${language} ${name}, moment: is ${moment}, kept ${sureOf(results.length * 2, "kept")}, asked ${sureOf(results.length * 2 + 1, "asked")}`,
+        );
+      }
+      results.forEach(({ stands }, index) => {
+        const verdict = verdicts[index];
+        const effect =
+          verdict === undefined || verdict === "likely_told"
+            ? "unsure"
+            : verdict === stands
+              ? stands !== "told" && isUnclear?.[index]
+                ? "right, but unclear"
+                : "right"
+              : verdict === "told"
+                ? "LOST"
+                : stands === "told"
+                  ? isUnclear?.[index]
+                    ? "perhaps repeated"
+                    : "REPEATED"
+                  : "open, but as the other kind";
+        judged.push({ group, stands, effect });
+        console.log(
+          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${sureOf(index * 2, "closed")}, missed ${sureOf(index * 2 + 1, "missed")}`,
+        );
+      });
+    }
+    count(
+      judged.map(({ group, stands, effect }) => [`${group} ${stands}`, effect]),
+      [
+        "right",
+        "right, but unclear",
+        "unsure",
+        "LOST",
+        "perhaps repeated",
+        "REPEATED",
+        "open, but as the other kind",
+      ],
+    );
+    count(
+      moments.map(({ group, moment, effect }) => [`${group} ${moment}`, effect]),
+      ["right", "DISTURBED", "left for later"],
+    );
+    const sorted = took.toSorted((a, b) => a - b);
+    const at = (share: number) => Math.round(sorted[Math.floor((sorted.length - 1) * share)]!);
+    console.log(`Took ${at(0.5)} ms in the middle, ${at(0.95)} ms at 95%, ${at(1)} ms at most`);
+    console.log(`Spent $${meter.usd.toFixed(5)}`);
+    if (failed) throw new Error(`${failed} requests failed, so these counts are not complete`);
+  }
+}

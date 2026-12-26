@@ -4433,6 +4433,7 @@ describe("operator runtime", () => {
         {
           voiceSessionId: "voice-1",
           providerSessionId: "rtc_voice_1",
+          request: "Inspect readiness",
           providerCallId: "call_voice_1",
           output: { status: "completed", summary: "Everything is ready" },
           responseInstructions:

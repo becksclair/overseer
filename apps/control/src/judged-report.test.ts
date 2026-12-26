@@ -1,0 +1,263 @@
+/**
+ * What the daemon does with a report that waits in the call until a part before it was compared with
+ * what she had said herself, if the call changes meanwhile.
+ */
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
+import {
+  cleanUpRuntimeDatabases,
+  createT3OperatorRuntime,
+  FakeOperator,
+  managerFor,
+  operatorFail,
+  operatorFinish,
+  operatorReply,
+  resetCommand,
+} from "./runtime-fixture.ts";
+import { t3Ledger } from "./test-support.ts";
+
+afterEach(cleanUpRuntimeDatabases);
+
+const QUESTION = "When does the courier come tomorrow?";
+const RESULT = "The courier comes tomorrow at 8:30.";
+const SESSION = "voice-1";
+
+/** She has answered a question herself, and the operator looks into it all the same. */
+async function call() {
+  const operator = new FakeOperator();
+  const ledger = t3Ledger(":memory:");
+  const waiting: ((verdict: "awaited") => void)[] = [];
+  let isDecided = false;
+  const { gateway, sockets } = liveGateway("live", {
+    // The verdict comes when a test gives it, however long that takes.
+    timing: { missedDelegationMs: 5, answeredHerselfMs: 2 ** 30 },
+    workingNudges: "off",
+    classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
+    judgeHeard: async () => {
+      const { promise, resolve } = Promise.withResolvers<"awaited">();
+      if (isDecided) resolve("awaited");
+      else waiting.push(resolve);
+      return { verdicts: [await promise], mayBegin: false };
+    },
+    onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    onStandby: (change) => runtime.recordVoiceStandby(change),
+    onFunctionCall: (request) => runtime.handleOpenAiFunctionCall(request),
+  });
+  const errors: unknown[] = [];
+  const runtime = await createT3OperatorRuntime({
+    ledger,
+    operators: managerFor(operator),
+    openAiRealtime: gateway,
+    authenticate: authenticateDesktop,
+    partialReplyDelayMs: 0,
+    onError: (error) => void errors.push(error),
+  });
+  const messages: Record<string, any>[] = [];
+  const desktop = await openDesktop(runtime, { sessionId: SESSION, clientId: "desk" }, (message) =>
+    messages.push(message),
+  );
+  expect((await desktop.offerCall()).status).toBe(200);
+  await until(() => sockets[0]?.onmessage);
+  const socket = sockets[0]!;
+  const push = (type: string, data: object = {}) =>
+    socket.emit({ type, event_id: crypto.randomUUID(), ...data });
+  await gateway.waitUntilConnected({ voiceSessionId: SESSION, providerSessionId: "live_1" });
+  push("session.input_transcript.delta", { delta: QUESTION, start_ms: 1_000, end_ms: 2_000 });
+  await until(() => operator.actions.length === 1);
+  push("session.output_transcript.delta", {
+    delta: "The courier comes at half past eight.",
+    start_ms: 3_000,
+    end_ms: 5_000,
+  });
+  const callback = () =>
+    ledger.database
+      .query<{ state: string }, []>("SELECT callback_state AS state FROM delegations")
+      .get()!.state;
+  return {
+    operator,
+    ledger,
+    messages,
+    desktop,
+    errors,
+    push,
+    callback,
+    /** She has not told what is with the judge now nor, unless `isOnlyNow`, anything after it. */
+    decide(isOnlyNow = false) {
+      isDecided = !isOnlyNow;
+      for (const resolve of waiting.splice(0)) resolve("awaited");
+    },
+    isJudged: () => until(() => waiting.length > 0),
+    /** What she is given to say. */
+    spoken: () =>
+      socket.sent.flatMap(({ type, content }) =>
+        type === "session.commentary.append" ? [String(content)] : [],
+      ),
+    async [Symbol.asyncDispose]() {
+      desktop.socket.close();
+      await runtime.close();
+    },
+  };
+}
+
+test("a result that standby kept back is told once it is over", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "reply", RESULT);
+  await c.isJudged();
+  operatorFinish(c.operator, "done");
+  c.push("session.paused");
+  c.decide();
+  await until(() => c.callback() === "eligible");
+  expect(c.spoken()).toEqual([]);
+  c.push("session.resumed");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken().filter((text) => text.includes(RESULT))).toHaveLength(1);
+  expect(c.errors).toEqual([]);
+});
+
+test("what was told before that is not told again", async () => {
+  await using c = await call();
+  const first = "Two couriers come.";
+  operatorReply(c.operator, "first", first);
+  await c.isJudged();
+  c.decide(true);
+  await until(() => c.spoken().length === 1);
+  operatorReply(c.operator, "second", RESULT);
+  await c.isJudged();
+  c.push("session.paused");
+  operatorFinish(c.operator, "done");
+  await until(() => c.callback() === "eligible");
+  c.decide();
+  await Bun.sleep(0);
+  c.push("session.resumed");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(2);
+  expect(c.spoken()[1]).toContain(RESULT);
+  expect(c.spoken()[1]).not.toContain(first);
+});
+
+test.each([
+  ["the end", false],
+  ["a part and the end", true],
+])("nor when standby came while %s waited in the call", async (_what, isPartWaiting) => {
+  await using c = await call();
+  const first = "Two couriers come.";
+  operatorReply(c.operator, "first", first);
+  await c.isJudged();
+  c.decide(true);
+  await until(() => c.spoken().length === 1);
+  operatorReply(c.operator, "second", RESULT);
+  if (isPartWaiting) await c.isJudged();
+  operatorFinish(c.operator, "done");
+  await until(() => c.callback() === "sending");
+  await c.isJudged();
+  c.push("session.paused");
+  c.decide();
+  await until(() => c.callback() === "eligible");
+  expect(c.spoken()).toHaveLength(1);
+  c.push("session.resumed");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(2);
+  expect(c.spoken()[1]).toContain(RESULT);
+  expect(c.spoken()[1]).not.toContain(first);
+});
+
+test.each([
+  ["after its end was held back", true],
+  ["before the work ended", false],
+])("what was left to tell is forgotten when the call ends %s", async (_when, isHeldBack) => {
+  const left = new Set<Map<unknown, unknown>>();
+  const { set } = Map.prototype;
+  // Nothing outside shows it: the daemon would only hold every such answer for as long as it runs.
+  using _ = spyOn(Map.prototype, "set").mockImplementation(function (
+    this: Map<unknown, unknown>,
+    key,
+    value,
+  ) {
+    if (Array.isArray(value) && value[0]?.text === RESULT) left.add(this);
+    return set.call(this, key, value);
+  });
+  await using c = await call();
+  operatorReply(c.operator, "first", "Two couriers come.");
+  await c.isJudged();
+  c.decide(true);
+  await until(() => c.spoken().length === 1);
+  if (isHeldBack) {
+    operatorReply(c.operator, "second", RESULT);
+    operatorFinish(c.operator, "done");
+    await until(() => c.callback() === "sending");
+    await c.isJudged();
+    c.push("session.paused");
+    c.decide();
+    await until(() => c.callback() === "eligible");
+    expect([...left].map(({ size }) => size)).toEqual([1]);
+  }
+  expect((await c.desktop.endCall()).ok).toBeTrue();
+  if (!isHeldBack) {
+    operatorReply(c.operator, "second", RESULT);
+    operatorFinish(c.operator, "done");
+  }
+  // The result is kept for later instead, which is when this call is done with it.
+  await until(() => c.ledger.database.query("SELECT 1 FROM late_outcome_candidates").get());
+  expect([...left].map(({ size }) => size)).toEqual([0]);
+  expect(c.spoken()).toHaveLength(1);
+});
+
+test("a failure that standby kept back is told once it is over", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "reply", RESULT);
+  await c.isJudged();
+  operatorFail(c.operator, "failed", "The calendar is offline.");
+  // It is tried once more before it is told.
+  await until(() => c.operator.actions.length === 2);
+  operatorFail(c.operator, "failed again", "The calendar is offline.");
+  await until(() => c.callback() === "sending");
+  c.push("session.paused");
+  c.decide();
+  await until(() => c.callback() === "eligible");
+  expect(c.spoken()).toEqual([]);
+  c.push("session.resumed");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken().filter((text) => text.includes("The calendar is offline."))).toHaveLength(1);
+});
+
+test("a question that standby kept back is asked once it is over", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "reply", RESULT);
+  await c.isJudged();
+  c.operator.emit({
+    kind: "question",
+    eventId: "question",
+    threadId: c.operator.target.threadId,
+    requestId: "request-1",
+    prompt: "Which courier do you mean?",
+    questions: [{ header: "Courier", question: "Which courier do you mean?", options: [] }],
+    verbatim: {},
+  });
+  await until(() => c.ledger.replay(SESSION, 0).events.some(({ type }) => type === "TaskQuestion"));
+  c.push("session.paused");
+  c.decide();
+  await Bun.sleep(0);
+  expect(c.spoken()).toEqual([]);
+  c.push("session.resumed");
+  await until(() => c.spoken().length > 0);
+  expect(c.spoken()).toEqual([expect.stringContaining("Which courier do you mean?")]);
+});
+
+test("no Reset comes between a result and the call that waits to be given it", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "reply", RESULT);
+  await c.isJudged();
+  operatorFinish(c.operator, "done");
+  await until(() => c.callback() === "sending");
+  const reset = (id: string) =>
+    c.desktop.socket.send(JSON.stringify(resetCommand(SESSION, c.desktop.connectionEpoch, id)));
+  reset("early");
+  await until(() => JSON.stringify(c.messages).includes("outstanding delegation callback"));
+  expect(c.ledger.operatorGeneration(SESSION)?.threadGeneration).toBe(1);
+  c.decide();
+  await until(() => c.callback() === "sent");
+  expect(c.spoken().filter((text) => text.includes(RESULT))).toHaveLength(1);
+  reset("late");
+  await until(() => c.ledger.operatorGeneration(SESSION)?.threadGeneration === 2);
+});
