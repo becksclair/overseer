@@ -173,6 +173,8 @@ export type Basis = {
   pieces?: readonly Opened[];
   /** The tasks of its session that they are of. All that the thread behind one knew counts too. */
   tasks?: readonly string[];
+  /** The same of tasks in another session. */
+  work?: readonly Work[];
 };
 /** For words of the daemon, or from outside: neither a Reset nor a verdict takes those back. */
 export const NOTHING: Basis = {};
@@ -247,13 +249,14 @@ const nameOf = ({ sessionId, callId }: Call) => JSON.stringify([sessionId, callI
 export function recordCallTold(
   database: Database,
   { sessionId, callId, as = callId }: Call & { as?: string },
-  { pieces = [], tasks = [] }: Basis,
+  { pieces = [], tasks = [], work: elsewhere = [] }: Basis,
 ): void {
   if (!hasCallTold(database)) return;
   if (owedLimits.get(database)?.has(nameOf({ sessionId, callId })))
     limitCall(database, sessionId, as, "context");
   const work = [
     ...tasks.map((taskId) => ({ sessionId, taskId })),
+    ...elsewhere,
     ...pieces.flatMap((piece) => (isSaidPointer(piece.pointerId) ? workOf(database, piece) : [])),
   ];
   const readers = JSON.stringify([
@@ -480,7 +483,7 @@ export function snapshotBasis(
   database: Database,
   sessionId: string,
   { dialogue, tasks }: Pick<ContextSnapshot, "dialogue" | "tasks">,
-): Required<Basis> {
+): Required<Pick<Basis, "pieces" | "tasks">> {
   const said = dialogue.flatMap(({ sequence, text }) => (text === REPLY_NOT_SHOWN ? [] : sequence));
   const states = database
     .query<{ taskId: string; requested: number | null; isAnswered: number }, [string, string]>(`

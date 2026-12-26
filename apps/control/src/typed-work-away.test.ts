@@ -7,6 +7,7 @@ import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
+import { startSession } from "./main-conversation-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { type Card, send, startTypedWork } from "./typed-work-fixture.ts";
 
@@ -30,13 +31,17 @@ async function phoneWork(sessionId = "trip") {
     socket.close();
     await until(() => !work.runtime.appConnected(sessionId));
   };
-  /** Asks to send a file to Ana, which needs a card, and waits until the model has the request. */
-  const ask = async (owner: Owner) => {
+  /**
+   * Asks to send a file to Ana, which needs a card, and waits until the model has the request. The
+   * model waits for its helper, for `waitMs` if that is given.
+   */
+  const ask = async (owner: Owner, waitMs?: number) => {
     const id = await owner.upload("menu.txt", "Menu");
-    work.follow([send("Ana", `overseer-file:${id}`)]);
-    const input = task(sessionId, owner.socket.epoch, "send", "Send this to Ana");
-    input.payload.attachmentIds.push(id);
-    owner.socket.send({ ...input, source: "android" });
+    const [tool, input] = send("Ana", `overseer-file:${id}`);
+    work.follow([[tool, { ...input, ...(waitMs && { timeout_ms: waitMs }) }]]);
+    const asked = task(sessionId, owner.socket.epoch, "send", "Send this to Ana");
+    asked.payload.attachmentIds.push(id);
+    owner.socket.send({ ...asked, source: "android" });
     await until(() => work.requests.length > 0 || owner.socket.errors.length > 0);
     expect(owner.socket.errors).toEqual([]);
   };
@@ -93,11 +98,44 @@ describe("typed work while the owner is away", () => {
     ]);
   });
 
+  test("what a helper asks for after its request has ended still waits for them", async () => {
+    const away = await phoneWork();
+    const goOn = away.holdWorkers();
+    const owner = await away.open();
+    await away.ask(owner, 1_000);
+    await until(() => away.state("send") === "completed");
+    const works = () =>
+      away.runtime.openWork(away.sessionId)!.map(({ what, state }) => [what, state]);
+    expect(works()).toEqual([["Send a file", "running"]]);
+    goOn();
+    const card = await owner.card();
+    expect(works()).toEqual([
+      ["Send this to Ana", "waits_for_approval"],
+      ["Send a file", "waits_for_approval"],
+    ]);
+    // So it does for them on another device, although nobody runs it.
+    startSession(away.ledger, "kitchen");
+    const elsewhere = away.runtime.openWork("kitchen")!;
+    expect(elsewhere.map(({ what, state }) => [what, state])).toEqual(works());
+    expect(elsewhere[0]!.askedOn).toEqual({ name: "Fixture" });
+    owner.approve(card, "deny");
+    await until(() => works().length === 0);
+    // Nothing of it is known on a call that may not be with them.
+    await away.phoneCall(away.sessionId, owner.socket.epoch);
+    expect(away.runtime.openWork(away.sessionId)).toBeUndefined();
+  });
+
   test("an open card survives several lost connections, and Deny on return stops the send", async () => {
     const away = await phoneWork();
     let owner = await away.open();
     await away.ask(owner);
     const first = await owner.card();
+    // A cue on a call would say that, and not that the work goes on.
+    expect(away.runtime.activeWork(away.sessionId)?.waitsFor).toBe("approval");
+    expect(away.runtime.openWork(away.sessionId)).toMatchObject([
+      { what: "Send this to Ana", state: "waits_for_approval" },
+      { what: "Send a file", by: "helper", state: "waits_for_approval" },
+    ]);
     for (let round = 0; round < 3; round++) {
       await away.gone(owner);
       await Bun.sleep(250);

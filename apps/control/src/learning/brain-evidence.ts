@@ -49,6 +49,7 @@ const confirmedReads = {
 } satisfies Record<ReadTool, z.ZodType>;
 // The one search result that puts no saved text in the conversation.
 const emptySearch = z.strictObject({ kind: z.literal("unavailable"), reason: z.string() });
+const refusal = z.strictObject({ kind: z.literal("denied"), reason: z.string() });
 const maxActions = 16;
 
 export const MAX_EVIDENCE_PACKET_TOKENS = 24_000;
@@ -540,9 +541,13 @@ function correctionStamp(tool: string, args: unknown, result: unknown) {
   return parsed.success ? `${markCorrectionToolName}:${parsed.data.previousRead}` : undefined;
 }
 
-/** An empty search proves nothing, but its stamp keeps it from looking like an unexplained step. */
-const foundNothing = (tool: string, result: unknown) =>
-  tool === findProceduresToolName && emptySearch.safeParse(result).success;
+/**
+ * An empty search or a refused correction proves nothing, but its stamp keeps it from looking like an
+ * unexplained step.
+ */
+const didNothing = (tool: string, result: unknown) =>
+  (tool === findProceduresToolName && emptySearch.safeParse(result).success) ||
+  (tool === markCorrectionToolName && refusal.safeParse(result).success);
 
 export function migrateBrainEvidence(db: Database) {
   db.exec(`
@@ -576,8 +581,8 @@ export function bindBrainEvidence(
     async invoke(name, args, call) {
       const result = await binding.invoke(name, args, call);
       try {
-        const stamp = foundNothing(name, result)
-          ? findProceduresToolName
+        const stamp = didNothing(name, result)
+          ? name
           : (correctionStamp(name, args, result) ?? readStamp(name, result));
         if (
           scope.ownerId &&
@@ -659,7 +664,6 @@ type Task = DaemonToolScope & {
   completedAt: string;
   accepted: number;
   terminal: number;
-  instruction: string;
   historyGeneration: number;
 };
 
@@ -681,7 +685,7 @@ export function installBrainHistory(db: Database) {
     SELECT d.session_id AS sessionId, d.command_id AS dispatchId, d.task_id AS taskId,
       d.connection_epoch AS connectionEpoch, b.thread_generation AS threadGeneration,
       b.context_epoch AS contextEpoch, a.sequence AS accepted, c.history_generation AS historyGeneration,
-      d.instruction, d.state
+      d.state
     FROM ledger.task_dispatches d
     JOIN ledger.operator_thread_bindings b ON b.voice_session_id = d.session_id
     JOIN ledger.command_receipts c ON c.command_id = d.command_id AND c.session_id = d.session_id
@@ -693,7 +697,11 @@ export function installBrainHistory(db: Database) {
       AND a.envelope_json ->> '$.taskId' = d.task_id
       AND a.envelope_json ->> '$.source' = 'operator'
       AND a.envelope_json ->> '$.ingestionPolicy' = 'eligible'
-      AND d.transcript_tail_json IS NULL AND d.queued_at IS NULL
+      -- What was said on the call comes along with some typed requests. If any words did, none of
+      -- its reads is stamped.
+      AND (d.transcript_tail_json IS NULL
+        OR a.envelope_json ->> '$.payload.submission' IS NOT NULL)
+      AND d.queued_at IS NULL
       AND c.command_type = 'TaskSteer' AND c.state = 'succeeded'
       AND c.content_erased_at IS NULL AND c.envelope_json IS NOT NULL
       AND c.envelope_json ->> '$.commandId' = d.command_id
@@ -703,7 +711,6 @@ export function installBrainHistory(db: Database) {
       AND c.envelope_json ->> '$.taskId' = d.task_id
       AND c.envelope_json ->> '$.connectionEpoch' = d.connection_epoch
       AND c.envelope_json ->> '$.payload.instruction' = d.instruction
-      AND length(d.instruction) BETWEEN 1 AND 256
       AND c.envelope_json ->> '$.payload.includeTranscriptTail' IS NOT 1
       -- The Mac composer sends [] for a plain typed request. Other clients can omit the field.
       AND coalesce(c.envelope_json -> '$.payload.attachmentIds', '[]') = '[]'
@@ -808,7 +815,7 @@ function actionsFor(
         : stamp.tool;
     if (tool !== step.tool) return;
     remaining.delete(id);
-    if (tool === findProceduresToolName) continue;
+    if (stamp.tool === findProceduresToolName || stamp.tool === markCorrectionToolName) continue;
     if (corrected !== undefined) {
       if (correctionOf || !Object.hasOwn(reads, corrected)) return;
       correctionOf = corrected as ReadTool;
@@ -824,6 +831,48 @@ function actionsFor(
     });
   }
   return { actions, ...(correctionOf && { correctionOf }) };
+}
+
+/** What the task right before this one read, if that is all it did. */
+function onlyReadBefore(
+  db: Database,
+  task: Pick<Task, "sessionId" | "ownerId" | "connectionEpoch" | "accepted">,
+): Action | undefined {
+  const previous = db
+    .query<Task, [string, number]>(`
+    SELECT * FROM brainTasks WHERE sessionId = ?1 AND accepted = (
+      SELECT MAX(sequence) FROM ledger.session_events WHERE session_id = ?1
+        AND event_type = 'TaskAccepted' AND sequence < ?2)
+      AND completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+  `)
+    .get(task.sessionId, task.accepted);
+  if (
+    !previous ||
+    previous.ownerId !== task.ownerId ||
+    previous.connectionEpoch !== task.connectionEpoch ||
+    previous.terminal >= task.accepted
+  )
+    return;
+  const found = actionsFor(db, previous);
+  if (found && !found.correctionOf && found.actions.length === 1) return found.actions[0];
+}
+
+/** The record allows that this request corrects that read of the task right before it. */
+export function isCorrectable(
+  db: Database,
+  { sessionId, ownerId, connectionEpoch, dispatchId }: DaemonToolScope,
+  read: string,
+): boolean {
+  if (!available(db)) return false;
+  const admitted = db
+    .query<{ accepted: number }, [string, string]>(
+      "SELECT accepted FROM brainAdmissions WHERE dispatchId = ? AND sessionId = ?",
+    )
+    .get(dispatchId, sessionId);
+  if (!admitted) return false;
+  const { accepted } = admitted;
+  const task = { sessionId, ownerId: sha256(ownerId), connectionEpoch, accepted };
+  return onlyReadBefore(db, task)?.tool === read;
 }
 
 // The stamped actions are the evidence. Every step of the task must be a confirmed read, so the
@@ -846,31 +895,10 @@ function episode(db: Database, task: Task): BrainEvidence | null {
   if (correctionOf) {
     // The Brain's marker is a claim. The record must show the previous task made exactly that
     // read and this one made a different one, or the task is not evidence at all.
-    const previous = db
-      .query<Task, [string, number]>(`
-      SELECT * FROM brainTasks WHERE sessionId = ?1 AND accepted = (
-        SELECT MAX(sequence) FROM ledger.session_events WHERE session_id = ?1
-          AND event_type = 'TaskAccepted' AND sequence < ?2)
-        AND completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
-    `)
-      .get(task.sessionId, task.accepted);
-    const prior =
-      previous &&
-      previous.ownerId === task.ownerId &&
-      previous.connectionEpoch === task.connectionEpoch &&
-      previous.terminal < task.accepted
-        ? actionsFor(db, previous)
-        : undefined;
-    if (
-      !prior ||
-      prior.correctionOf ||
-      prior.actions.length !== 1 ||
-      prior.actions[0]!.tool !== correctionOf ||
-      actions.length !== 1 ||
-      earlier!.tool === correctionOf
-    )
+    const prior = onlyReadBefore(db, task);
+    if (prior?.tool !== correctionOf || actions.length !== 1 || earlier!.tool === correctionOf)
       return null;
-    correction = { basis: "owner correction", earlier: prior.actions[0]!, verified: earlier! };
+    correction = { basis: "owner correction", earlier: prior, verified: earlier! };
   }
   return {
     sourceRef: task.sourceRef,

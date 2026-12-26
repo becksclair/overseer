@@ -909,6 +909,37 @@ test("the start of the next call says where words of the owner are not shown", a
   expect(JSON.stringify(stored)).not.toContain("laterWordsNotShown");
 });
 
+test("a new connection knows which turn of hers they spoke over", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "What color is the mural?", 1_000, []);
+  await runtime.recordVoiceTurn({
+    ...call,
+    role: "assistant",
+    text: "It is lilac.",
+    startMs: 1_500,
+    spokenOver: true,
+    sources: [],
+  });
+  await say("assistant", "Shall I say it again?", 3_000, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+
+  const sequence = expect.any(Number);
+  expect(realtime.created[1]!.contextSnapshot.dialogue.toReversed()).toEqual([
+    { sequence, role: "user", text: "What color is the mural?" },
+    { sequence, role: "assistant", text: "It is lilac.", spokenOver: true },
+    { sequence, role: "assistant", text: "Shall I say it again?" },
+  ]);
+  // An older version could not read a stored snapshot that says so.
+  const stored = ledger.database.query("SELECT snapshot_json FROM context_snapshots").all();
+  expect(JSON.stringify(stored)).toContain("It is lilac.");
+  expect(JSON.stringify(stored)).not.toContain("spokenOver");
+});
+
 test("the start of the next call has what was typed since, whole and in its place", async () => {
   let connectionEpoch = await connect("voice-1");
   await openAiCall(runtime, "POST", { connectionEpoch });

@@ -1,6 +1,7 @@
 /** What the daemon has on record as done in a request that ended without an answer. */
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
+import { ApprovedCardStore } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
@@ -73,7 +74,7 @@ test("an approved message says whom it was for and what came of it, once", () =>
     text: expect.stringMatching(
       /the message to "Ada" .* approved it there\. The call is under way\. A worker of it is still at work/u,
     ),
-    hasCards: true,
+    stated: ["one"],
   });
   card("done");
   call("send", { mayChange: true });
@@ -85,7 +86,7 @@ test("an approved message says whom it was for and what came of it, once", () =>
   expect(workOnRecord(ledger.database, MAC, TASK, { toldOf: new Set([AGENT]) })).toEqual({
     text: "",
     sources: [],
-    hasCards: true,
+    stated: ["one"],
   });
 });
 
@@ -97,12 +98,41 @@ test("nobody knows what came of a call whose worker ended before the answer", ()
 });
 
 test("nothing is said if nothing is on record, or only a card that was not approved", () => {
-  expect(read(true)).toEqual({ text: "", sources: [], hasCards: false });
+  expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
   works();
   card("declined");
   call("search");
   ledger.subagents.abandonUnsettled();
-  expect(read(true)).toEqual({ text: "", sources: [], hasCards: false });
+  expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
+});
+
+test("a card for a tool of Overseer's own is there for other devices, and its worker's only once", () => {
+  const approved = {
+    approvalId: "own",
+    sessionId: MAC,
+    threadGeneration: ledger.operatorGeneration(MAC)?.threadGeneration ?? 1,
+    taskId: TASK,
+    plugin: "phone",
+    tool: "send_text",
+    sendsMessage: true,
+    to: "Ada",
+    at: Date.now(),
+    since: Date.now(),
+    state: "done",
+    matches: [],
+  } as const;
+  const store = new ApprovedCardStore(ledger.database);
+  store.add({ ...approved, isOwnTool: true });
+  store.add({ ...approved, approvalId: "worker" });
+  expect(read()).toEqual({ text: "", sources: [], stated: [] });
+  const { text, stated } = read(true);
+  expect(text).toBe(
+    'At 2026-11-20T14:00:00.000Z the owner approved the message to "Ada" through "phone". It ended without an error.',
+  );
+  expect(stated).toEqual(["own"]);
+
+  recordSources(ledger.database, MAC, TASK, "unknown");
+  expect(read(true).text).toContain('approved the message through "phone".');
 });
 
 test("a call that needed no card is there if it may have changed something", () => {

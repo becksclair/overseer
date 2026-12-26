@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import {
   createReader,
@@ -8,7 +9,12 @@ import {
   type Role,
 } from "./voice-rehearsal.ts";
 
-type Event = { type: string; delta?: string; client_event_id?: string };
+type Event = {
+  type: string;
+  delta?: string;
+  client_event_id?: string;
+  delegation?: { id: string };
+};
 const closers: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const close of closers.splice(0).toReversed()) await close();
@@ -34,10 +40,13 @@ async function openLine(read: Reader) {
   );
   closers.push(() => line.close());
 
-  const connect = async (role: Role, instructions = "") => {
+  const connect = async (role: Role, instructions = "", idle_timeout_s?: number) => {
     const response = await fetch(`${line.url(role)}/v1/live/sessions`, {
       method: "POST",
-      body: JSON.stringify({ session: { instructions }, transport: { sdp: "offer" } }),
+      body: JSON.stringify({
+        session: { instructions, idle_timeout_s },
+        transport: { sdp: "offer" },
+      }),
     });
     const { session } = (await response.json()) as { session: { id: string } };
     const events: Event[] = [];
@@ -162,6 +171,28 @@ test("a web page cannot reach the line", async () => {
   expect(response.status).toBe(403);
 });
 
+test("a silenced line ends its sessions, asks for no more words and takes no new one", async () => {
+  let reads = 0;
+  const { line, connect } = await openLine(async () => {
+    reads++;
+    return says("");
+  });
+  const assistant = await connect("assistant");
+  assistant.pickUp();
+  await until(() => reads === 1);
+  line.silence();
+  await assistant.seen("session.closed");
+
+  await line.callerSays("Still there?").catch(() => undefined);
+  const again = await fetch(`${line.url("assistant")}/v1/live/sessions`, {
+    method: "POST",
+    body: JSON.stringify({ session: {}, transport: { sdp: "offer" } }),
+  });
+  expect(again.status).toBe(404);
+  await settled();
+  expect(reads).toBe(1);
+});
+
 test("a recited line replaces what the caller was about to say", async () => {
   const thinking = Promise.withResolvers<void>();
   const { line, connect } = await openLine(async (_, history) => {
@@ -198,6 +229,18 @@ test("a reply without a message is asked for again", async () => {
   expect(fetching).toHaveBeenCalledTimes(2);
 });
 
+test("an answer that broke off is counted at the most it could cost, limit or not", async () => {
+  const fetching = spyOn(globalThis, "fetch").mockImplementation((async () => {
+    throw new Error("The line dropped");
+  }) as unknown as typeof fetch);
+  closers.push(() => fetching.mockRestore());
+  const reader = createReader("key");
+
+  await expect(reader.read("", [])).rejects.toThrow("The line dropped");
+  // Its 1,500 tokens of answer alone, on a model at $0.50 a million of them.
+  expect(reader.spent.usd).toBeGreaterThan(0.00075);
+});
+
 test("a caller given a line while she is speaking says it once and then listens", async () => {
   const { line, connect } = await openLine(async (instructions, history) => {
     if (instructions.startsWith("assistant")) return says(history.length ? "" : "Lunch moved.");
@@ -224,4 +267,71 @@ test("the page hears of what she was told before its channel opened", async () =
   const [started, appended] = emitted();
   expect(started).toContain("session.started");
   expect(appended).toContain("early");
+});
+
+test("the line stays awake while a handoff is open, and goes to standby once it is concluded", async () => {
+  using clock = stoppedClock();
+  const { line, connect } = await openLine(async (_, history) =>
+    history.at(-1)?.role === "user" ? says("", true) : says(""),
+  );
+  const assistant = await connect("assistant", "", 12);
+  const count = (type: string) => assistant.events.filter((event) => event.type === type).length;
+  assistant.pickUp();
+  await clock.through(line.callerSays("Check the build"));
+  await clock.until(() => count("session.delegation.created"));
+  const { id } = assistant.events.find(({ delegation }) => delegation)!.delegation!;
+  await clock.pass(20_000);
+  expect(count("session.paused")).toBe(0);
+
+  // Neither a note about it nor something said meanwhile concludes it.
+  const append = async (kind: string, delegation_id: string | null) => {
+    const before = count(`session.${kind}.appended`);
+    assistant.send({ type: `session.${kind}.append`, delegation_id, content: "Still building" });
+    await clock.until(() => count(`session.${kind}.appended`) > before);
+  };
+  await append("thinking", id);
+  await append("commentary", null);
+  await clock.pass(20_000);
+  expect(count("session.paused")).toBe(0);
+
+  await append("commentary", id);
+  await clock.pass(11_000);
+  expect(count("session.paused")).toBe(0);
+  await clock.pass(3_000);
+  await clock.until(() => count("session.paused"));
+});
+
+test("what comes to a sleeping line is said only after the next words of the caller", async () => {
+  using clock = stoppedClock();
+  const { line, connect } = await openLine(async (_, history) =>
+    says(history.some(({ content }) => content.includes("The build passed")) ? "It passed." : ""),
+  );
+  const assistant = await connect("assistant", "", 12);
+  const has = (type: string) => assistant.events.some((event) => event.type === type);
+  assistant.pickUp();
+  await clock.until(() => has("session.started"));
+  await clock.pass(14_000);
+  await clock.until(() => has("session.paused"));
+
+  const content = "The build passed";
+  assistant.send({ type: "session.commentary.append", event_id: "a", content });
+  await clock.until(() => has("session.commentary.appended"));
+  await clock.pass(20_000);
+  expect(has("session.resumed")).toBe(false);
+  expect(assistant.said()).toBe("");
+
+  await clock.through(line.callerSays("Anything new?"));
+  await clock.until(() => assistant.said() === "It passed.");
+  expect(has("session.resumed")).toBe(true);
+});
+
+test("a line that was given no time to go to standby never does", async () => {
+  using clock = stoppedClock();
+  const { connect } = await openLine(async () => says(""));
+  const caller = await connect("caller");
+  caller.pickUp();
+  await clock.pass(60_000);
+  caller.send({ type: "session.thinking.append", event_id: "a", content: "Still there" });
+  await clock.until(() => caller.events.some(({ type }) => type.endsWith("thinking.appended")));
+  expect(caller.events.some(({ type }) => type === "session.paused")).toBe(false);
 });

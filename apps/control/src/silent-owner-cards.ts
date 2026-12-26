@@ -46,7 +46,11 @@ import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-
 import { OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
-import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import type {
+  OwnCallOutcome,
+  PhoneActionOpen,
+  PortableMcpCallAuthorization,
+} from "./portable-mcp-pool.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 import { changeReminderTool, deleteReminderTool } from "./reminder-changes.ts";
 import {
@@ -228,7 +232,7 @@ export async function refusedOnCard(
     details?: ActionDetails | undefined;
     signal?: AbortSignal | undefined;
     /** How the call ended, once it was approved. */
-    outcome?: Promise<AllowedCallOutcome> | undefined;
+    outcome?: Promise<OwnCallOutcome> | undefined;
   },
 ): Promise<string | undefined> {
   let reason = "No approval card can be shown for it.";
@@ -261,6 +265,9 @@ export async function refusedOnCard(
 
 type ToolAnswer = { kind?: unknown; isError?: unknown; status?: unknown };
 
+const isOpenOnPhone = (status: unknown): status is PhoneActionOpen =>
+  status === "awaiting_tap" || status === "requested" || status === "after_call";
+
 /**
  * How a tool of Overseer's own ended. One that was cut off may have had its effect all the same, and
  * a phone also calls an action unavailable when it did not confirm it.
@@ -268,7 +275,7 @@ type ToolAnswer = { kind?: unknown; isError?: unknown; status?: unknown };
 export async function ownOutcome(
   result: Promise<unknown>,
   signal: AbortSignal | undefined,
-): Promise<AllowedCallOutcome> {
+): Promise<OwnCallOutcome> {
   try {
     const answer = (await result) as (ToolAnswer & { data?: ToolAnswer | null }) | null | undefined;
     if (typeof answer !== "object" || !answer) return "unknown";
@@ -278,12 +285,14 @@ export async function ownOutcome(
     if (kind === "unavailable" || said.some(({ status }) => status === "unavailable"))
       return "unknown";
     // A page gives the status of its answer.
-    return said.some(
-      ({ isError, status }) =>
-        isError === true || status === "failed" || (typeof status === "number" && status >= 400),
+    if (
+      said.some(
+        ({ isError, status }) =>
+          isError === true || status === "failed" || (typeof status === "number" && status >= 400),
+      )
     )
-      ? "refused"
-      : "done";
+      return "refused";
+    return said.map(({ status }) => status).find(isOpenOnPhone) ?? "done";
   } catch {
     return "unknown";
   }

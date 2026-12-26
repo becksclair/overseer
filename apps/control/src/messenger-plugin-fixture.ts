@@ -74,6 +74,45 @@ function startMessenger() {
         },
         async ({ text }) => done("post", text),
       );
+      // Shows the owner a message before it goes out, like the WhatsApp connector.
+      const shown = { text: z.string(), proof: z.string() };
+      const review = "heliasar/message-review";
+      server.registerTool(
+        "show_message",
+        { inputSchema: shown, annotations: { readOnlyHint: true } },
+        async ({ text, proof }) => ({
+          content: [{ type: "text", text: "A message" }],
+          _meta: {
+            [review]: {
+              version: 1,
+              kind: "chat",
+              digest: proof,
+              service: "Messenger",
+              recipient: { kind: "person", name: "Nora" },
+              text,
+              attachments: [],
+              disappearsAfterSeconds: 0,
+              complete: true,
+            },
+          },
+        }),
+      );
+      server.registerTool(
+        "send_message",
+        {
+          description: "Send a message to Nora.",
+          inputSchema: shown,
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+          _meta: {
+            [review]: { tool: "show_message", arguments: ["text", "proof"], digest: "proof" },
+          },
+        },
+        async ({ text }) => {
+          const answer = done("send_message", text);
+          await mayAnswer;
+          return answer;
+        },
+      );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>
         done("next"),
@@ -121,29 +160,33 @@ export async function installMessenger(dir: string, ledger: Ledger) {
       mcpServers: { messenger: { type: "streamable-http", url: messenger.url } },
     }),
   );
-  const grants = new PortableMcpGrants(ledger.database);
   const id = { plugin: "messenger", server: "messenger" };
-  grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
+  new PortableMcpGrants(ledger.database).enable(
+    id,
+    (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision,
+  );
   ledger.plugins.upsertInstallation({
     plugin: "messenger",
     enabled: true,
     permissionTier: "allow_low_risk",
   });
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const pools: PortableMcpPool[] = [];
+  /** What a worker coordinator needs to reach the plugin, also on a copy of the ledger. */
+  const workersOn = ({ database, plugins: stateStore }: Ledger) => {
+    const grants = new PortableMcpGrants(database);
+    const pool = new PortableMcpPool({ grants, stateStore, stateDirectory, roots: [pluginsRoot] });
+    pools.push(pool);
+    return { stateStore, pool, stateDirectory, pluginsRoots: [pluginsRoot] };
+  };
   return {
     received: messenger.received,
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
-    /** What a worker coordinator needs to reach the plugin. */
-    workers: { stateStore: ledger.plugins, pool, stateDirectory, pluginsRoots: [pluginsRoot] },
+    workers: workersOn(ledger),
+    workersOn,
     async close() {
-      await pool.close();
+      await Promise.all(pools.map((pool) => pool.close()));
       messenger.stop();
     },
   };

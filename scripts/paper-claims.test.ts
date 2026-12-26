@@ -135,7 +135,8 @@ test("the judge is told the owner's day, which need not be the day in UTC", asyn
   }
 });
 
-test("the probe's workers cannot start past the limit together", async () => {
+/** Runs the probe on one paper that needs no browser, and tells what it asked her model. */
+async function probe(runs: number, limit: string) {
   const home = await freshTestDirectory("paper-claims-spend-");
   const asked = join(home, "asked");
   const keyFile = join(home, "fireworks.key");
@@ -160,8 +161,7 @@ globalThis.fetch = (async (input, init) => {
 }) as typeof fetch;
 `,
   );
-  // One paper that needs no browser, asked twelve times, with room for hardly anything.
-  const probe = Bun.spawn(
+  const started = Bun.spawn(
     [
       "bun",
       "--no-env-file",
@@ -171,15 +171,18 @@ globalThis.fetch = (async (input, init) => {
       "--only",
       "gym-notice",
       "--runs",
-      "12",
+      String(runs),
       "--limit",
-      "0.000001",
+      limit,
     ],
     {
       cwd: import.meta.dir,
       env: {
         PATH: process.env.PATH!,
         HOME: home,
+        // Without these the script would open this machine's key files for a key.
+        NODE_ENV: "test",
+        OVERSEER_TEST_RUN: "1",
         OPENAI_API_KEY: "test",
         OVERSEER_FIREWORKS_KEY_FILE: keyFile,
       },
@@ -187,9 +190,23 @@ globalThis.fetch = (async (input, init) => {
       stderr: "pipe",
     },
   );
-  const [code, said] = await Promise.all([probe.exited, new Response(probe.stderr).text()]);
+  const [code, said] = await Promise.all([started.exited, new Response(started.stderr).text()]);
+  return { code, said, asked: await readFile(asked, "utf8") };
+}
+
+test("the probe's workers cannot start past the limit together", async () => {
+  // Twelve times, with room for hardly anything.
+  const { code, said, asked } = await probe(12, "0.000001");
 
   expect(said).toContain("12 questions are not in these counts");
-  expect(await readFile(asked, "utf8")).toBe("x");
+  expect(asked).toBe("x");
+  expect(code).not.toBe(0);
+});
+
+test("the probe says why when only its judge has no room", async () => {
+  // Room for her answer, and not for the most a judge of it can cost.
+  const { code, said } = await probe(1, "0.0005");
+
+  expect(said).toContain("The limit left no room for a judge. 1 questions are not in these counts");
   expect(code).not.toBe(0);
 });

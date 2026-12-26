@@ -978,8 +978,8 @@ if (import.meta.main) {
   };
 
   const metered = !values.report || values["judge-report"];
-  // The shell can carry a key that belongs to another project.
-  const apiKey = projectOpenAiKey();
+  // The shell can carry a key that belongs to another project. A replay needs none.
+  const apiKey = metered ? projectOpenAiKey() : undefined;
   if (metered && !apiKey) throw Error("OPENAI_API_KEY required for post-call review");
   const meter = meterCalls();
   const judge = rehearsalReview(

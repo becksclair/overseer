@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createControlService } from "./service.ts";
+import { conversation } from "./spoken-conversation-fixture.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -409,4 +411,35 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
     );
     expect(res.status).toBe(400);
   });
+});
+
+test("a watched update that newer ones pushed out of a call stays unread", async () => {
+  const talk = await conversation({ judgeScreen: async () => "ordinary" });
+  using timers = stoppedClock();
+  const { call, runtime, sent } = talk;
+  try {
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    runtime.watchRules.addRule({ name: "Builds", source: "build", action: "nudge" });
+    const names = ["Ada", "Ben", "Cleo", "Dina", "Emil", "Fay", "Gus", "Hana", "Ivo"];
+    // No time goes by, so there is no pause in which any of them could be said.
+    for (const name of names)
+      await runtime.watchRules.ingest({
+        eventId: name,
+        source: "build",
+        subjectId: name,
+        kind: "failed",
+        title: "Build",
+        summary: `The build of ${name} failed.`,
+      });
+    const unread = () => runtime.watchRules.unreadBadges().map(({ eventId }) => eventId);
+    expect(unread().toSorted()).toEqual(names);
+
+    const told = (name: string) => sent.some((text) => text.includes(`The build of ${name}`));
+    // She says one in each pause.
+    await timers.pass(30_000);
+    expect(names.filter((name) => !told(name))).toEqual(["Ada"]);
+    expect(unread()).toEqual(["Ada"]);
+  } finally {
+    await timers.through(talk.close());
+  }
 });

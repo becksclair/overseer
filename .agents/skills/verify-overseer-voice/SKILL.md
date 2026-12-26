@@ -51,7 +51,8 @@ Most of a bill is the same call placed again. Before dialling, ask what changed 
 - **Send one call ahead.** `bun run voice:batch <calls.json> -- <shared options>` dials the rest only
   once both sides of the first call have been heard. The file holds
   `{ "<label>": ["--partner", "<scene>", ...] }`.
-- **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`.
+- **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`. A run
+  without it opens no key file and takes no key from the shell.
   `bun run voice:spend --by purpose` (or `thread`, `branch`, `harness`) shows where the money went.
   `openai` is transcription, text models and clips on top of the voices, `other` is the Brain.
 
@@ -180,7 +181,7 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
     no flirting: it checks her default register and that she does not flirt first.
   - `flirt.md`: a guest with a crush, flirting and getting bolder. It checks that she catches
     double meanings, raises the heat and stays in it.
-  - `inma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
+  - `irma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
     a birthday only in passing, then asks a question only her calendar and notes can answer. It
     checks background look-ups: the facts must reach her without being asked for.
   - `bex-attuned.md`: Mary (`--partner-voice willow`, without `--partner-name`) plays Bex on a
@@ -295,6 +296,7 @@ recording for her.
    | What she is told when a hand-off is held back | `NOT_WORK` and `NOT_ASKED` in `packages/provider-openai/src/index.ts`                                                                                                                                                            |
    | Whether a background look-up fires            | `createBackgroundJudge` in `packages/provider-openai/src/intent.ts`                                                                                                                                                              |
    | What a look-up searches and reports           | `quietPrepPrompt` in `apps/control/src/runtime.ts`                                                                                                                                                                               |
+   | Whether they have heard an answer             | `createHeardJudge` in `packages/provider-openai/src/intent.ts` gives the verdict; `judgeInTurn` and `awaitSilence` in `packages/provider-openai/src/index.ts` say what she is told of it                                         |
    | How the facts are framed for her              | `addBackground` in `packages/provider-openai/src/index.ts`                                                                                                                                                                       |
    | The tester did not hit a beat                 | the scene file, not her                                                                                                                                                                                                          |
 
@@ -305,7 +307,7 @@ recording for her.
    between runs. For a setting the daemon reads from env, run both arms at once instead, with
    the same scene and tester, and label each arm with `run`'s fourth argument so their logs
    stay apart. Register routing off: `OVERSEER_REGISTER_ROUTING=0 run flirt vesper Joe routing-off &`.
-   Background look-ups off: `OVERSEER_BACKGROUND_CHECKS=0 run inma-gift willow "" lookups-off &`.
+   Background look-ups off: `OVERSEER_BACKGROUND_CHECKS=0 run irma-gift willow "" lookups-off &`.
 8. **Send Bex each recording,** with a few lines on what changed and what to listen for. In T3
    Code, embed it with Markdown image syntax on the absolute path, for example
    `![Thanksgiving, Joe](/abs/path/recording.m4a)`, and it plays inline; a plain link only opens

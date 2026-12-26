@@ -20,7 +20,6 @@
  */
 import type { Database } from "bun:sqlite";
 import { cp, mkdir, open, readFile, rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
@@ -36,6 +35,7 @@ import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/sr
 import { freePort } from "../packages/test-support/src/index.ts";
 import {
   assertWall,
+  glance,
   labDatabase,
   labText,
   labTextIfThere,
@@ -43,6 +43,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
+import { mayBringCard, waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -54,8 +55,10 @@ import type { SyntheticConnector } from "./synthetic-connector.ts";
 import { syntheticWhatsApp, type SendFault, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
+  readDiagnostics,
   selftestEnvironment,
   startPartner,
+  unlessLate,
   until,
 } from "./voice-selftest.ts";
 
@@ -198,6 +201,9 @@ export function whatsappAnswer(
   return { chats: unread.filter((chat) => chat.messages.length) };
 }
 
+/** `again` is when its message was shown to a search once more. */
+export type HeldSearch = { text: string; from: number; to?: number; again?: number[] };
+
 /**
  * Holds back the first search whose answer shows the awaited message, whoever else searches in the
  * meantime. Only once, so that work which searches several times over does not run into its script's
@@ -208,12 +214,19 @@ export function heldSearch(
   sleep: (ms: number) => Promise<unknown> = Bun.sleep,
 ) {
   let held: { text: string; ms: number } | undefined;
+  /** The searches that were held back, and from when until when. */
+  const searches: HeldSearch[] = [];
   return {
+    searches,
     hold(text: string, ms: number) {
       held = { text, ms };
     },
     async answer(tool: string, args: Record<string, unknown>) {
       const found = answer(tool, args);
+      if (tool === "search_messages" && "messages" in found)
+        for (const search of searches)
+          if (search.to !== undefined && found.messages?.some(({ text }) => text === search.text))
+            search.again!.push(Date.now());
       const awaited = held;
       if (
         awaited &&
@@ -222,7 +235,10 @@ export function heldSearch(
         found.messages?.some(({ text }) => text === awaited.text)
       ) {
         held = undefined;
+        const search: HeldSearch = { text: awaited.text, from: Date.now(), again: [] };
+        searches.push(search);
         await sleep(awaited.ms);
+        search.to = Date.now();
       }
       return found;
     },
@@ -360,12 +376,44 @@ export function awaitsMemory(ledger: Database, sessionId: string) {
 
 /** Whether what a session held stands saved before the time is up. */
 export const memorySaved = (ledger: Database, sessionId: string, ms = 90_000) =>
-  until("what was said to be saved", ms, async () =>
-    awaitsMemory(ledger, sessionId) ? undefined : true,
-  ).catch((error: unknown) => {
-    console.warn(String(error));
-    return false;
-  });
+  unlessLate(
+    until("what was said to be saved", ms, () =>
+      awaitsMemory(ledger, sessionId) ? undefined : true,
+    ),
+    false,
+  );
+
+/** The `memorySettled` of a lab, whose daemon keeps its ledger in `database`. */
+export async function memorySavedIn(database: string, sessionId: string) {
+  using ledger = labDatabase(database);
+  // The ledger closes as this returns.
+  return await memorySaved(ledger, sessionId);
+}
+
+/**
+ * Whether a look finds the same twice, a second apart. One thing can have ended a moment before the
+ * next one that comes of it begins.
+ */
+export async function staysSo(look: () => Promise<boolean>): Promise<boolean> {
+  if (!(await look())) return false;
+  await Bun.sleep(1_000);
+  return await look();
+}
+
+/** The `settled` of a lab, whose daemon keeps its log in `home` and its ledger in `database`. */
+export async function settledIn(
+  home: string,
+  database: string,
+  call: { sessionId: string; cardsUp: number },
+  ms: number,
+) {
+  using ledger = labDatabase(database);
+  const looksDone = async () =>
+    waitsOnlyForOwner(ledger, await readDiagnostics<LogEntry & { seq: number }>(home), call);
+  const isDone = async () => (await staysSo(looksDone)) || undefined;
+  // The ledger closes as this returns.
+  return await unlessLate(until("the daemon to be done with the call", ms, isDone, 1_000), false);
+}
 
 /**
  * What a later conversation can find beside the saved words: the recaps of the calls, and the lines
@@ -425,6 +473,41 @@ function endOf({ control }: Pick<TypedApp, "control">, taskId: string) {
 /** A card their okay was not for: all that it showed, and when they declined it. */
 export type DeclinedCard = { at: number; shown: Record<string, unknown> };
 
+/** Her work went on for so long without a card that nobody can say whether one would have come. */
+export class NoEndToWork extends Error {}
+
+/** No verdict rests on this. It keeps a run from waiting for ever. */
+const WORK_GOES_ON_MS = 180_000;
+
+/** Waits until a card is up, or until none can come any more. */
+export async function cardOrNone<T>(
+  shown: () => T | undefined,
+  mayCome: () => Promise<boolean>,
+): Promise<T | undefined> {
+  const since = Date.now();
+  const { card } = await until("a card, or the end of her work", Infinity, async () => {
+    const up = shown();
+    if (up) return { card: up };
+    // One can have come up while that was looked at.
+    if (!(await mayCome())) return { card: shown() };
+    if (Date.now() - since > WORK_GOES_ON_MS)
+      throw new NoEndToWork("No card had come up, and her work had not ended");
+    return undefined;
+  });
+  return card;
+}
+
+/** Waits until her work is over, and says whether it was before that was given up. */
+export async function workEnds(goesOn: () => Promise<boolean>): Promise<boolean> {
+  try {
+    await cardOrNone(() => undefined, goesOn);
+    return true;
+  } catch (error) {
+    if (!(error instanceof NoEndToWork)) throw error;
+    return false;
+  }
+}
+
 /**
  * Waits until her work on a typed message has ended. A card holds it, and every message after it,
  * until someone answers, so each is answered: the first to a message that gives their okay is
@@ -473,7 +556,6 @@ export type Lab = Awaited<ReturnType<typeof openLab>>;
 export function requestsAndCalls(database: string, sessionId: string) {
   // The daemon writes this ledger. Its tables are made by the time anything is asked of it.
   using ledger = labDatabase(database);
-  ledger.run("PRAGMA busy_timeout = 5000");
   return {
     tasks: ledger
       .query<{ instruction: string; created_at: string }, [string]>(
@@ -504,6 +586,24 @@ export async function closeAll(closers: (() => unknown)[], daemon?: Pick<Walled,
   await daemon?.exited;
 }
 
+/**
+ * Her daemon's environment from this machine's. The keys of the search services stay out: nothing
+ * books a search made with them, so hers go to OpenAI, where it is booked.
+ */
+export function daemonEnvironment(
+  shell: NodeJS.ProcessEnv,
+  credentials: Record<string, string>,
+  apiKey: string,
+): Record<string, string | undefined> {
+  const {
+    OVERSEER_WHATSAPP_UNREAD: _startup,
+    BRAVE_SEARCH_API_KEY: _search,
+    OVERSEER_GOOGLE_PLACES_API_KEY: _places,
+    ...kept
+  } = { ...selftestEnvironment(shell), ...credentials };
+  return { ...kept, OPENAI_API_KEY: apiKey };
+}
+
 export async function openLab(options: {
   root: string;
   evidence: string;
@@ -520,17 +620,29 @@ export async function openLab(options: {
   clockOffsetMs?: number | undefined;
   /** Her worker may run programs and write files, behind the wall. */
   programTool?: boolean | undefined;
+  /** Where her daemon asks before a model call, on a run with a limit. */
+  spend?: { url: string; port: number } | undefined;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
-  const { connectors = [], clockOffsetMs } = options;
+  const { connectors = [], clockOffsetMs, spend } = options;
   assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
   const changes: LabChange[] = [];
+  const workWentOn: { from: number; to: number }[] = [];
   const closers: (() => unknown)[] = [];
   let walled: Walled | undefined;
   const close = () => closeAll(closers, walled);
+  /** Ends her daemon, and with it every model call it would still make. What it wrote stays. */
+  const stopWorkers = async () => {
+    if (!walled) return;
+    walled.kill("SIGTERM");
+    await Promise.race([walled.exited, Bun.sleep(8_000)]);
+    if (walled.exitCode === null) walled.kill("SIGKILL");
+    // By now the folders hold only plain files and folders.
+    await walled.exited;
+  };
   /** Noted before it happens, so that nothing can seem to arrive ahead of its cause. */
   const changed = (
     source: string,
@@ -590,13 +702,11 @@ export async function openLab(options: {
       closers.push(connector.stop);
       await connector.setup(home);
     }
-    const { OVERSEER_WHATSAPP_UNREAD: _startup, ...inherited } = selftestEnvironment(process.env);
-    const credentials = await loadSelftestBrainEnv({
-      envPath: join(homedir(), ".overseer", "daemon.env"),
-    });
+    const credentials = await loadSelftestBrainEnv();
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
-    const environment = { ...inherited, ...credentials, OPENAI_API_KEY: apiKey };
+    const environment = daemonEnvironment(process.env, credentials, apiKey);
+    console.log(`  Her model: ${environment.OVERSEER_BRAIN_MODEL ?? "the daemon's default"}`);
     const token = crypto.randomUUID();
     const logPath = join(evidence, "daemon.log");
     const log = await open(logPath, "w", 0o600);
@@ -613,6 +723,8 @@ export async function openLab(options: {
       join(import.meta.dir, "voice-opening-preload.ts"),
       ...(clockOffsetMs ? ["--preload", join(import.meta.dir, "lab-clock.ts")] : []),
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
+      // Last, so that it is asked before anything else sees a request.
+      ...(spend ? ["--preload", join(import.meta.dir, "lab-spend-gate.ts")] : []),
       "apps/control/src/main.ts",
     ];
     const daemon = await spawnWalled({
@@ -624,6 +736,7 @@ export async function openLab(options: {
         memory.port,
         ...connectors.map((connector) => connector.port),
         ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
+        ...(spend ? [spend.port] : []),
       ],
       serves: [port],
       output: log.fd,
@@ -639,6 +752,7 @@ export async function openLab(options: {
         OVERSEER_VOICE_OPENING: opening,
         OVERSEER_DIAGNOSTICS: "1",
         ...(clockOffsetMs && { OVERSEER_LAB_CLOCK_OFFSET_MS: String(clockOffsetMs) }),
+        ...(spend && { OVERSEER_LAB_SPEND_URL: spend.url }),
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : { OVERSEER_RECORD_CALLS_DIR: evidence }),
@@ -653,11 +767,7 @@ export async function openLab(options: {
     });
     walled = daemon;
     closers.push(async () => {
-      daemon.kill("SIGTERM");
-      await Promise.race([daemon.exited, Bun.sleep(8_000)]);
-      if (daemon.exitCode === null) daemon.kill("SIGKILL");
-      // By now the folders hold only plain files and folders.
-      await daemon.exited;
+      await stopWorkers();
       // Synthetic throughout, and the log already leaves out the credentials of its environment.
       await cp(join(home, "diagnostics"), join(evidence, "diagnostics"), { recursive: true });
     });
@@ -766,6 +876,7 @@ export async function openLab(options: {
     const screenReads: number[] = [];
     const screensShown: number[] = [];
     let pendingCard: (() => { approve(): void } | undefined) | undefined;
+    let cardMayCome: ((since: number) => Promise<boolean>) | undefined;
     let cardSeen = false;
     const card = async () => {
       const shown = await until("an approval card", 45_000, async () => pendingCard?.());
@@ -827,6 +938,7 @@ export async function openLab(options: {
         provider: "openai" as const,
         connectionEpoch: session.connectionEpoch as number,
       };
+      const tapped = new Set<string>();
       /** The newest approval card on the owner's screen. */
       const newestCard = () => {
         const last = control.findLast(({ message }) => message.type === "action.approval");
@@ -836,13 +948,15 @@ export async function openLab(options: {
         } | null;
         if (!approval) return undefined;
         const { approvalId, taskId } = approval;
-        const answer = (decision: "approve" | "deny") => () =>
+        const answer = (decision: "approve" | "deny") => () => {
+          if (decision === "approve") tapped.add(approvalId);
           socket.send(
             JSON.stringify(envelope(identity, "ApprovalRespond", { approvalId, decision }, taskId)),
           );
+        };
         return { approvalId, shown: approval, approve: answer("approve"), decline: answer("deny") };
       };
-      return { socket, control, awaited, identity, session, newestCard, envelope };
+      return { socket, control, awaited, identity, session, newestCard, tapped, envelope };
     }
 
     const cards = {
@@ -850,14 +964,66 @@ export async function openLab(options: {
       pluginApprovalCards: 1,
       messageApprovalCards: 1,
       chatApprovalCards: 1,
+      chatRepeatWarnings: 1,
       longApprovalCards: 1,
     };
+
+    async function openChat(device: LabDevice = "phone") {
+      const sessionId: string = crypto.randomUUID();
+      const app = await connectApp(sessionId, cards, device);
+      const page = await browser.newPage();
+      const attach = async (paper: Paper) => {
+        // A run without it would blame her for a fault of this machine.
+        if (paper.mime.startsWith("image/") && !resolveSharpModulePath())
+          throw new Error("Pictures need the sharp that Sky CUA installs, and there is none here");
+        const response = await fetch(`${origin}/v1/sessions/${sessionId}/attachments`, {
+          method: "POST",
+          headers: {
+            ...headersOf(device),
+            "x-connection-epoch": String(app.identity.connectionEpoch),
+            "x-filename": paper.name,
+          },
+          body: new Uint8Array(await drawPaper(page, paper)),
+        });
+        const text = await response.text();
+        if (response.status !== 201)
+          throw new Error(`Attaching ${paper.name}: HTTP ${response.status} ${text}`);
+        return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
+      };
+      const answered = new Set<string>();
+      return {
+        sessionId,
+        /** Sends one message and waits until her work on it has ended. */
+        async send({ text, files = [], approve }: TypedTurn) {
+          const attachmentIds: string[] = [];
+          for (const paper of files) attachmentIds.push(await attach(paper));
+          const taskId: string = crypto.randomUUID();
+          const askedAt = Date.now();
+          app.socket.send(
+            JSON.stringify(
+              app.envelope(app.identity, "TaskSteer", { instruction: text, attachmentIds }, taskId),
+            ),
+          );
+          return { taskId, askedAt, ...(await typedOutcome(app, taskId, approve, answered)) };
+        },
+        async close() {
+          app.socket.close();
+          await page.close();
+        },
+      };
+    }
+
+    /** Work that was started on the computer: how it ended, and when it ran. */
+    let atComputer:
+      | Promise<{ text: string; outcome: string; from: number; to: number }>
+      | undefined;
 
     return {
       home,
       changes,
       recallQueries: memory.queries,
       close,
+      stopWorkers,
       drafts: whatsapp.drafts,
       /** WhatsApp stops answering, or answers again. */
       reachWhatsApp: whatsapp.reach,
@@ -871,10 +1037,31 @@ export async function openLab(options: {
       },
       /** Whether a card has come up for the owner so far. */
       cardSeen: () => cardSeen || pendingCard?.() !== undefined,
-      /** For a card that the product may fail to show, which the checks then report. */
+      /**
+       * For a card that the product may fail to show, which the checks then report. It is waited for
+       * until what the owner asked last has been decided on and all her work has ended.
+       */
       async cardIfShown() {
-        return card().catch(() => undefined);
+        const since = Date.now();
+        const shown = await cardOrNone(
+          () => pendingCard?.(),
+          async () => (await cardMayCome?.(since)) ?? false,
+        );
+        if (shown) cardSeen = true;
+        return shown;
       },
+      /**
+       * Waits until what the owner asked last has been decided on and all her work has ended. If
+       * that takes too long the scene goes on without it, and `workWentOn` says so.
+       */
+      async workOver() {
+        const since = Date.now();
+        if (await workEnds(async () => (await cardMayCome?.(since)) ?? false)) return;
+        workWentOn.push({ from: since, to: Date.now() });
+        console.log("  Her work had not ended after three minutes, and the scene goes on");
+      },
+      /** Each time that her work was waited for in vain. */
+      workWentOn,
       async setNote(note: Note, text: string, what: string, reaches: string[][]) {
         changed(note, what, reaches);
         await writeNote(note, text);
@@ -934,7 +1121,6 @@ export async function openLab(options: {
       /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
       forTheOwner() {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
           messages: all(
@@ -965,7 +1151,6 @@ export async function openLab(options: {
       /** Her saved reminders, the phone inbox and the jobs whose outcome she has not been given. */
       leftForHer() {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
           reminders: all("SELECT * FROM routines"),
@@ -980,10 +1165,9 @@ export async function openLab(options: {
        * is still running while they talk. Below the 30 s a plugin call may take.
        */
       slowSearchShowing: lookups.hold,
+      heldSearches: (): HeldSearch[] => structuredClone(lookups.searches),
       ledgerEvents(sessionId: string) {
         using ledger = labDatabase(database);
-        // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
-        ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
           .query<
             {
@@ -1014,23 +1198,23 @@ export async function openLab(options: {
        */
       async callRead(sessionId: string) {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         const unread = ledger.query<unknown, [string]>(
           "SELECT 1 FROM call_records WHERE voice_session_id = ? AND brief IS NULL",
         );
-        await until(
-          "the brief of the call",
-          45_000,
-          () => !unread.get(sessionId) || undefined,
-        ).catch((error: unknown) => console.warn(String(error)));
+        await unlessLate(
+          until("the brief of the call", 45_000, () => !unread.get(sessionId) || undefined),
+          undefined,
+        );
       },
+      /**
+       * Waits until the daemon has done what it does by itself after a call, and says whether it has.
+       * `cardsUp` is how many cards waited for the owner as the call ended.
+       */
+      settled: (call: { sessionId: string; cardsUp: number }, ms: number) =>
+        settledIn(home, database, call, ms),
       requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
       /** Waits until what a session held stands saved, and says whether it did. */
-      async memorySettled(sessionId: string) {
-        using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
-        return memorySaved(ledger, sessionId);
-      },
+      memorySettled: (sessionId: string) => memorySavedIn(database, sessionId),
       /** What a later conversation can find of those so far. */
       async savedMemories(): Promise<Saved[]> {
         const notes = await Promise.all(
@@ -1040,7 +1224,6 @@ export async function openLab(options: {
           }),
         );
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         return [...memory.saved(), ...keptBeside(ledger, notes)];
       },
 
@@ -1058,7 +1241,6 @@ export async function openLab(options: {
       /** The tools her own runs called in a session, in order. */
       toolCalls(sessionId: string) {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
           .query<{ payload: string }, [string]>(
             "SELECT payload FROM brain_transcript_entries WHERE voice_session_id = ? AND kind = 'message' ORDER BY thread_generation, sequence",
@@ -1075,57 +1257,23 @@ export async function openLab(options: {
       },
 
       /** The owner types to her, with no call up. */
-      async chat(device: LabDevice = "phone") {
-        const sessionId: string = crypto.randomUUID();
-        const app = await connectApp(sessionId, cards, device);
-        const page = await browser.newPage();
-        const attach = async (paper: Paper) => {
-          // A run without it would blame her for a fault of this machine.
-          if (paper.mime.startsWith("image/") && !resolveSharpModulePath())
-            throw new Error(
-              "Pictures need the sharp that Sky CUA installs, and there is none here",
-            );
-          const response = await fetch(`${origin}/v1/sessions/${sessionId}/attachments`, {
-            method: "POST",
-            headers: {
-              ...headersOf(device),
-              "x-connection-epoch": String(app.identity.connectionEpoch),
-              "x-filename": paper.name,
-            },
-            body: new Uint8Array(await drawPaper(page, paper)),
-          });
-          const text = await response.text();
-          if (response.status !== 201)
-            throw new Error(`Attaching ${paper.name}: HTTP ${response.status} ${text}`);
-          return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
-        };
-        const answered = new Set<string>();
-        return {
-          sessionId,
-          /** Sends one message and waits until her work on it has ended. */
-          async send({ text, files = [], approve }: TypedTurn) {
-            const attachmentIds: string[] = [];
-            for (const paper of files) attachmentIds.push(await attach(paper));
-            const taskId: string = crypto.randomUUID();
-            const askedAt = Date.now();
-            app.socket.send(
-              JSON.stringify(
-                app.envelope(
-                  app.identity,
-                  "TaskSteer",
-                  { instruction: text, attachmentIds },
-                  taskId,
-                ),
-              ),
-            );
-            return { taskId, askedAt, ...(await typedOutcome(app, taskId, approve, answered)) };
-          },
-          async close() {
-            app.socket.close();
-            await page.close();
-          },
-        };
+      chat: openChat,
+
+      /**
+       * Sets her to work from the computer and does not wait, so that the work can still be running
+       * when the owner calls.
+       */
+      async startOnComputer(text: string) {
+        const chat = await openChat("computer");
+        const from = Date.now();
+        atComputer = chat
+          .send({ text })
+          .then(({ outcome }) => outcome, String)
+          .then((outcome) => ({ text, outcome, from, to: Date.now() }))
+          .finally(() => chat.close());
       },
+      /** What was started on the computer, once it has ended. */
+      computerIdle: () => atComputer,
 
       /** Call her from the phone and put the simulated caller on the line. */
       async call(caller: LabCaller) {
@@ -1225,8 +1373,18 @@ export async function openLab(options: {
         );
 
         const evidenceNow = () => page.evaluate<DeviceCallEvidence>("window.deviceCall.evidence()");
+        /** What the caller was last given a motive for. One given twice counts from the first. */
+        let motive = { at: startedAt, content: "" };
+        cardMayCome = async (since) => {
+          const pageNow = await evidenceNow();
+          const entries = await readDiagnostics<LogEntry & { seq: number }>(home);
+          const about = { sessionId, page: pageNow, told: motive.at, since };
+          // While she writes she is not done.
+          return glance(database, (ledger) => mayBringCard(ledger, entries, about)) ?? true;
+        };
         /** Reaches only the simulated caller. `commentary` also has her speak. */
         const tellCaller = async (kind: "instructions" | "commentary", content: string) => {
+          if (content !== motive.content) motive = { at: Date.now(), content };
           const event = {
             type: `session.${kind}.append`,
             event_id: crypto.randomUUID(),
@@ -1244,8 +1402,24 @@ export async function openLab(options: {
           assistantName,
           control,
           pageErrors,
+          tapped: phone.tapped,
           evidence: evidenceNow,
           tellCaller,
+          /** The owner types into the app while the call is up. It does not wait for her answer. */
+          type(text: string) {
+            const taskId: string = crypto.randomUUID();
+            socket.send(
+              JSON.stringify(
+                phone.envelope(
+                  phone.identity,
+                  "TaskSteer",
+                  { instruction: text, attachmentIds: [] },
+                  taskId,
+                ),
+              ),
+            );
+            return taskId;
+          },
           async muteCaller(muted: boolean) {
             if (rehearsal) rehearsal.callerMuted = muted;
             await page.evaluate((value) => window.deviceCall!.muteCaller(value), muted);
@@ -1254,6 +1428,7 @@ export async function openLab(options: {
             shareCalendar = undefined;
             shareScreen = undefined;
             pendingCard = undefined;
+            cardMayCome = undefined;
             await page.evaluate("window.__partner?.close()");
             const last = await evidenceNow();
             // The apps close their media first, so the provider can end the call before the daemon does.

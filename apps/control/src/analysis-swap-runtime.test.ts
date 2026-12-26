@@ -2,7 +2,12 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { arrival, roundTrip, until } from "@overseer/test-support";
 import type { OperatorContract } from "@overseer/operator-contract";
-import { intentSnapshot, OpenAiLiveGateway, type CausalObserver } from "@overseer/provider-openai";
+import {
+  HIDDEN_QUESTION,
+  intentSnapshot,
+  OpenAiLiveGateway,
+  type CausalObserver,
+} from "@overseer/provider-openai";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { CameraSessions } from "./camera-sessions.ts";
@@ -1338,10 +1343,12 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       }),
     );
     await until(() => operator.actions.length, "the steer");
+    // That something was said in Analysis Mode shows, since a yes may be to that. None of it does.
     expect(operator.actions[0]).toMatchObject({
       kind: "prompt",
       transcriptTail: {
         items: [
+          { role: "assistant", text: HIDDEN_QUESTION },
           { role: "user", text: "ordinary-weather-96" },
           { role: "assistant", text: "ordinary-sunny-107" },
         ],
