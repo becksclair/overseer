@@ -317,7 +317,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "This stopped because something it was using was removed. Part of it may already be done. You can ask again.",
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
-  leftForCall: (note) => `You asked about this on your call, and it may still be open:\n\n${note}`,
+  leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   additionUnconfirmed:
     "Something you added may not have been taken up. You can ask again for anything that is missing.",
   failureWithoutReason: "It stopped without saying why",

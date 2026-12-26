@@ -4438,14 +4438,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         payload: { code: "desktop_incomplete", message: desktopFailure, retryable: false },
       };
     // What was left for the voice is part of how the work ended, unless the owner called it off.
-    // Their cancel gives no reason, and they want to hear no more of it.
-    const forVoice =
-      event.type === "TaskCompleted" ||
-      event.type === "TaskFailed" ||
-      (event.type === "TaskCancelled" && event.payload.reason)
-        ? notesOwed(task)
-        : "";
-    if (forVoice) event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
+    // Their cancel gives no reason, and they want to hear no more of it. They can still read it.
+    const isCalledOff = event.type === "TaskCancelled" && !event.payload.reason;
+    const forVoice = terminalState ? notesOwed(task) : "";
+    if (forVoice && !isCalledOff)
+      event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
     if (terminalState) event = endForCaller(task, event);
     const committed = ledger.appendTaskEvent(
       task.commandId,
@@ -4453,6 +4450,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       terminalState,
       service.publish,
     );
+    if (isCalledOff) showVoiceNote(task.sessionId, committed.eventId, forVoice);
     if (terminalState) {
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;
@@ -10223,7 +10221,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // Not spoken after all, so the end result still has to carry them.
           task.spokenReplies = before;
           // It ended while this was being sent, as if they had been spoken.
-          if (!isActive(task) && !task.cancelledBy)
+          if (!isActive(task))
             showVoiceNote(
               task.sessionId,
               `${task.commandId}:${spoken}`,
@@ -10275,17 +10273,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /**
-   * A reply as the record holds it. A note for the voice is set apart only while the call that asked
-   * can still be told. Without one, the owner gets every word, and reads what was left for the call.
+   * A reply as the record holds it. A note for the voice is set apart also once the call that asked
+   * is over: the owner reads it when the work ends. What they typed has no call to leave it to.
    */
-  const forOwner = (task: ActiveTask, reply: string): Reply => {
-    const { sessionId } = task;
-    if (!isFromCall(task)) return { text: withoutVoiceTags(reply, sessionId) };
-    const split = splitVoiceNote(reply, sessionId);
-    if (!split.forVoice || listeningCall(task)) return split;
-    const { leftForCall } = controlPrompts(sessionLocale(sessionId));
-    return { text: wholeReply(split.text, leftForCall(split.forVoice)) };
-  };
+  const forOwner = (task: ActiveTask, reply: string): Reply =>
+    isFromCall(task)
+      ? splitVoiceNote(reply, task.sessionId)
+      : { text: withoutVoiceTags(reply, task.sessionId) };
 
   /** Tell the voice model about work that is still running. Best effort; false when not told. */
   async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {

@@ -27,7 +27,7 @@ afterEach(cleanUpRuntimeDatabases);
 
 const note = "Give the courier time from your calendar.";
 /** The same as the owner reads it. */
-const open = `You asked about this on your call, and it may still be open:\n\n${note}`;
+const open = `This was left for your call, and you may not have heard it:\n\n${note}`;
 const tag = voiceNoteTag("voice-1");
 const marked = (text: string) => `<${tag}>${text}</${tag}>`;
 const mixed = `Nora wrote about lunch.\n\n${marked(note)}`;
@@ -164,10 +164,8 @@ describe("what the operator leaves for the voice", () => {
           if (when === "before it is delivered") await run.hangUp();
           await until(() => run.late().length === 1 || run.errors.length > 0);
           expect(run.errors).toEqual([]);
-          const shown = words.replace(note, open);
-          // After a hangup before the reply, all that there is of it is what they read.
-          expect(run.late()).toEqual([when === "before the reply" ? shown : words]);
-          expect(run.chat().join("\n\n")).toBe(shown);
+          expect(run.late()).toEqual([words]);
+          expect(run.chat().join("\n\n")).toBe(words.replace(note, open));
         } finally {
           await run.close();
         }
@@ -182,9 +180,8 @@ describe("what the operator leaves for the voice", () => {
         operatorFinish(run.operator, "run-1:completed");
         await until(() => run.late().length === 1 || run.errors.length > 0);
         expect(run.errors).toEqual([]);
-        const shown = words.replace(note, open);
-        expect(run.late()).toEqual([shown]);
-        expect(run.chat().join("\n\n")).toBe(shown);
+        expect(run.late()).toEqual([words]);
+        expect(run.chat().join("\n\n")).toBe(words.replace(note, open));
       } finally {
         await run.close();
       }
