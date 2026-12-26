@@ -197,6 +197,11 @@ test("a purchase that the Mac asked for shows all of it here, and the answer nam
   expect(html()).toContain('<p role="status">Approved.</p>');
 });
 
+function chooseBrass({ look, press }: ReturnType<typeof app>) {
+  const option = [...elementTree(look().tree())].find(({ props }) => props.type === "radio");
+  look().fire(option!, "onChange", { target: { checked: true } });
+  press("Send answer");
+}
 test("every kind of card can be answered here", async () => {
   const answers = [
     [purchase, "Deny", "ApprovalRespond"],
@@ -212,11 +217,10 @@ test("every kind of card can be answered here", async () => {
     expect(sent.map(({ command }) => command.type)).toEqual([type]);
   }
 
-  const { snapshot, look, press, sent } = app();
+  const it = app();
+  const { snapshot, sent } = it;
   snapshot([question]);
-  const option = [...elementTree(look().tree())].find(({ props }) => props.type === "radio");
-  look().fire(option!, "onChange", { target: { checked: true } });
-  press("Send answer");
+  chooseBrass(it);
   await settle();
   expect(sent[0]!.command).toMatchObject({
     type: "QuestionRespond",
@@ -502,10 +506,12 @@ const revisedDraft = {
   ...draft,
   card: { ...draft.card, revision: 2, revisionHash: "b".repeat(64) },
 };
+const restoredDraft = { ...draft, card: { ...draft.card, revision: 3 } };
 test.each<[string, ConversationCard[][]]>([
   ["is closed", [[]]],
   ["was closed and is open again", [[], [draft]]],
   ["was changed by another device", [[revisedDraft]]],
+  ["was changed there and back", [[revisedDraft], [restoredDraft]]],
 ])("the app tells once what went wrong with a draft that %s", async (_, snapshots) => {
   const { snapshot, look, told, html, refuse } = await savedDraft();
   for (const open of snapshots) {
@@ -515,10 +521,82 @@ test.each<[string, ConversationCard[][]]>([
   told.length = 0;
   await refuse();
   expect(told).toEqual(["untold Not saved"]);
-  snapshot(snapshots.at(-1)!);
-  look();
-  expect(html()).not.toContain("Not saved");
+  for (const open of [snapshots.at(-1)!, [restoredDraft]]) {
+    snapshot(open);
+    look();
+    expect(html()).not.toContain("Not saved");
+  }
   expect(html()).toContain("Lunch at one, my place?");
+});
+
+const presses = (label: string) => (it: ReturnType<typeof app>) => it.press(label);
+test.each<[string, ConversationCard, (it: ReturnType<typeof app>) => void]>([
+  ["an action", purchase, presses("Allow once")],
+  ["a draft", draft, presses("Send")],
+  ["a reminder", others[0]!, presses("Allow once")],
+  ["a request", others[1]!, presses("Deny")],
+  ["a question", question, chooseBrass],
+])("a refusal is told once for %s, by the card or else by the app", async (_, card, answer) => {
+  /** Answers the card, has this happen, and then the refusal come. */
+  const refusedAfter = async (happens: (it: ReturnType<typeof app>) => void) => {
+    const it = app();
+    it.snapshot([card]);
+    answer(it);
+    await settle();
+    it.told.length = 0;
+    const key = keyOf();
+    happens(it);
+    it.look();
+    const { commandId } = it.sent[0]!.command;
+    it.cards.handleMessage({ type: "error", commandId, error: { message: "Refused" } });
+    await settle();
+    const isFresh = it.host.hidden || keyOf() !== key;
+    return { ...it, isFresh, told: it.told.filter((line) => line !== "new") };
+  };
+  const stays = await refusedAfter(({ snapshot }) => snapshot([card]));
+  expect(stays.told).toEqual([]);
+  expect(stays.html()).toContain('<p role="alert">Refused</p>');
+
+  const closes = await refusedAfter(({ snapshot }) => snapshot([]));
+  expect(closes.told).toEqual(["untold Refused"]);
+
+  const comesBack = [
+    ({ snapshot }: ReturnType<typeof app>) => snapshot([]),
+    ({ snapshot }: ReturnType<typeof app>) => snapshot([], [decision(card, "approved", mac)]),
+  ];
+  for (const goes of comesBack) {
+    const back = await refusedAfter((it) => {
+      goes(it);
+      it.snapshot([card]);
+    });
+    expect(back.told).toEqual(["untold Refused"]);
+    // A draft keeps its form for the text, and leaves the refusal aside itself.
+    if (card.kind === "draft") expect(back.html()).not.toContain("Refused");
+    else expect(back.isFresh).toBe(true);
+  }
+
+  const decided = await refusedAfter(({ snapshot }) =>
+    snapshot([], [decision(card, "approved", mac)]),
+  );
+  expect(decided.told).toEqual([]);
+  expect(decided.html()).toContain("Approved on Studio Mac.");
+});
+
+test("a refused Send is told once although the draft was changed there and back", async () => {
+  const { snapshot, look, press, told, html, sent, cards, button } = app();
+  snapshot([draft]);
+  press("Send");
+  await settle();
+  for (const card of [revisedDraft, restoredDraft]) {
+    snapshot([card]);
+    look();
+  }
+  const { commandId } = sent[0]!.command;
+  cards.handleMessage({ type: "error", commandId, error: { message: "Not sent" } });
+  await settle();
+  expect(told).toEqual(["new", "untold Not sent"]);
+  expect(html()).not.toContain("Not sent");
+  expect(button("Send")!.props.disabled).toBe(false);
 });
 
 test("a refusal from before leaves the answer that is under way now alone", async () => {
