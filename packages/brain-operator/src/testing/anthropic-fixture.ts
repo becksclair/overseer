@@ -22,6 +22,9 @@ export type MessagesRequest = {
   outputConfig: unknown;
   /** The system field exactly as sent. */
   system: unknown;
+  /** The tool list of the request, and its messages, exactly as sent. */
+  tools: unknown;
+  messages: readonly { role?: unknown; content?: unknown }[];
   apiKey: string | null;
   authorization: string | null;
   version: string | null;
@@ -83,6 +86,8 @@ export function startAnthropicFixture() {
         thinking: body.thinking,
         outputConfig: body.output_config,
         system: body.system,
+        tools: body.tools,
+        messages,
         apiKey: req.headers.get("x-api-key"),
         authorization: req.headers.get("authorization"),
         version: req.headers.get("anthropic-version"),

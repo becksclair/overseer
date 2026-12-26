@@ -19,6 +19,7 @@ import {
   type SseEvent,
   startAnthropicFixture,
 } from "./testing/anthropic-fixture.ts";
+import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { run, untilTerminal } from "./testing/operator-fixture.ts";
 
 const selection = (model = "claude-sonnet-5-6", effort = "high") => ({
@@ -125,6 +126,7 @@ test("a Claude Brain runs its tools and sends only the pinned request", async ()
       "tools",
     ]);
     expect(request.beta?.split(",").toSorted()).toEqual([
+      "inline-tools-2026-09-15",
       "mid-conversation-output-config-2026-07-01",
       "thinking-binding-controls-2026-08-01",
     ]);
@@ -160,6 +162,94 @@ test("a Claude Brain is told what it did before a cut, ahead of what it said abo
     "assistant: Done.",
     "user: Did you?",
   ]);
+});
+
+/** A tool that can be there in one request and gone in the next. */
+const toolNamed = (...names: string[]): OperatorToolBinding => ({
+  tools: names.map((name) => ({
+    name,
+    description: name,
+    inputSchema: operatorModelSelectionSchema.partial(),
+  })),
+  invoke: async () => "found",
+});
+
+test("a change of tools leaves what Claude has cached as it was", async () => {
+  const { fixture, manager } = await setup();
+  const operator = await manager.create("voice", 1, selection());
+  const ask = async (commandId: string, tools: OperatorToolBinding) => {
+    const events = (await operator.events())[Symbol.asyncIterator]();
+    await operator.dispatch({ kind: "prompt", text: commandId, commandId }, { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  };
+  await ask("c1", toolNamed("lookup"));
+  await ask("c2", toolNamed("lookup", "note"));
+  await ask("c3", toolNamed("note"));
+  await ask("c4", toolNamed("note"));
+  // The marker for the cache moves on, and the effort is always the last message.
+  const sent = fixture.requests.map(({ messages }) =>
+    messages
+      .slice(0, -1)
+      .map((message) => JSON.stringify(message).replace(/,"cache_control":\{[^}]*\}/gu, "")),
+  );
+  for (const [index, request] of fixture.requests.entries()) {
+    expect(request.effort).toBe("high");
+    expect(request.tools).toEqual(fixture.requests[0]!.tools);
+    expect(request.system).toEqual(fixture.requests[0]!.system);
+    if (index) expect(sent[index]!.slice(0, sent[index - 1]!.length)).toEqual(sent[index - 1]!);
+  }
+  const last = sent.at(-1)!.join("\n");
+  expect(last.match(/"type":"tool_addition"/gu)).toHaveLength(1);
+  expect(last.match(/"type":"tool_removal"/gu)).toHaveLength(1);
+});
+
+test("Claude goes on from a thread of another provider, with the whole prompt", async () => {
+  const codex = startCodexSseFixture();
+  cleanup.push(() => codex.stop());
+  const history = new Map<string, BrainTranscriptRecord[]>();
+  const transcripts = {
+    load: (id: string) => history.get(id) ?? [],
+    commit: (id: string, record: BrainTranscriptRecord) =>
+      void history.set(id, [...(history.get(id) ?? []), record]),
+  };
+  const prompt = "How she talks. ".repeat(500);
+  const { fixture, manager } = await setup({
+    transcripts,
+    credentialsFile: await fixtureCredentials(true),
+    baseUrl: codex.baseUrl,
+    foregroundSystemPrompt: (threadId) => `${threadId}: ${prompt}`,
+  });
+  codex.sign();
+  codex.callToolFor("Look it up", "lookup");
+  codex.answerTools("It is by the pond.");
+  const first = await manager.create("voice", 1, {
+    instanceId: "openai-codex",
+    model: "gpt-6.1-terra",
+    options: [],
+  });
+  const calls: unknown[] = [];
+  const tools = lookupTool(calls);
+  const events = (await first.events())[Symbol.asyncIterator]();
+  await first.dispatch({ kind: "prompt", text: "Look it up", commandId: "c1" }, { tools });
+  await untilTerminal(events);
+  history.set("voice/2", manager.continuedRecords(history.get("voice/1")!, "voice/2").records);
+
+  const next = await manager.create("voice", 2, selection("claude-sonnet-5-6", "medium"));
+  await run(next, "And now?");
+  const request = fixture.requests.at(-1)!;
+  expect(calls).toEqual(["lookup"]);
+  expect(request.effort).toBe("medium");
+  expect(request.thinking).toMatchObject({ type: "adaptive" });
+  const [system, ...others] = request.system as { text: string }[];
+  expect(others).toEqual([]);
+  expect(system!.text).toStartWith(`voice/2: ${prompt}`);
+  expect(request.dialogue).toEqual([
+    "user: Look it up",
+    expect.stringMatching(/^user: \[System update: .* lookup \(finished\)\. /),
+    "assistant: It is by the pond.",
+    "user: And now?",
+  ]);
+  expect(JSON.stringify(request.messages)).not.toMatch(/tool_use|tool_result|thinking/u);
 });
 
 test("a Claude Brain can pass an upload on, and is told that it cannot open one", async () => {

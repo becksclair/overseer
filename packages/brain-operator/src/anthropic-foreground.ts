@@ -2,11 +2,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   type AssistantMessage,
   type AssistantMessageEvent,
+  type Context,
   createAssistantMessageEventStream,
   createModels,
   type Model,
   type ProviderStreams,
   type StreamOptions,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { createProvider, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
@@ -173,6 +175,22 @@ const STOP_REASONS = new Set<unknown>([
 ]);
 
 /**
+ * With the first tools a thread had in its first message. A thread begins without any, and Pi then
+ * sends the whole list anew with every change to it. The list comes before everything else, so each
+ * change would cost the cache of the conversation, and the thinking in it. With tools at the start,
+ * Pi keeps that list as it is and adds each change where it happened.
+ */
+function withToolsAtTheStart<T extends Context | TranscriptContext>(context: T): T {
+  const [lead, ...others] = context.messages;
+  const at = others.findIndex((message) => message.role === "system" && message.toolsAdded?.length);
+  const first = others[at];
+  if (lead?.role !== "system" || lead.toolsAdded?.length || first?.role !== "system")
+    return context;
+  const { toolsAdded, ...rest } = first;
+  return { ...context, messages: [{ ...lead, toolsAdded }, ...others.with(at, rest)] };
+}
+
+/**
  * Runs one request so that nothing is delivered until Anthropic names the requested model as the
  * one answering, and no error taken from the stream leaves with Anthropic's own words. An answer
  * that fails also ends its HTTP request, which Pi would leave open.
@@ -271,9 +289,9 @@ function pinnedApi(id: string): ProviderStreams {
   };
   return {
     stream: (model, context, options) =>
-      run(options, (guarded) => api.stream(model, context, guarded)),
+      run(options, (guarded) => api.stream(model, withToolsAtTheStart(context), guarded)),
     streamSimple: (model, context, options) =>
-      run(options, (guarded) => api.streamSimple(model, context, guarded)),
+      run(options, (guarded) => api.streamSimple(model, withToolsAtTheStart(context), guarded)),
   };
 }
 
