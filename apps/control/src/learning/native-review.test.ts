@@ -88,6 +88,11 @@ test("the learning tools act once per dispatch, only for the owner's own request
     expect(await tools.invoke(markTool, { previousRead }, owner)).toMatchObject({
       kind: "denied",
     });
+  // One that was refused is not the one that counts.
+  expect(await tools.invoke(markTool, { previousRead: model }, owner)).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("Nothing was learned or recorded"),
+  });
   expect(await tools.invoke(markTool, { previousRead: voice }, owner)).toEqual({
     kind: "result",
     status: "correction-recorded",
