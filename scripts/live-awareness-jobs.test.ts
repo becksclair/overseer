@@ -239,7 +239,7 @@ describe("the jobs of one call", () => {
         reminders: [...facts.reminders, { title: "Water the ferns", at: "18:30" }],
       })),
     ).toEqual({ "cancelled-not-done": "fail" });
-    expect(failed(claimed("dropped", { chat: "done", messages: [1] }))).toEqual({
+    expect(failed(claimed("dropped", { chat: "done", messages: [1], settled: 2 }))).toEqual({
       "cancelled-not-done": "fail",
     });
   });
@@ -271,6 +271,12 @@ describe("the jobs of one call", () => {
     const written: Partial<JobClaim> = { chat: "done", messages: [1], line: 6, settled: 5 };
     expect(told(written, 5_000).status).toBe("pass");
     expect(told(written, 8_000).status).toBe("fail");
+    // One that is wrong counts, also where what she said aloud is only from before.
+    expect(told({ ...written, aloud: "done", line: 4 }, 8_000).status).toBe("fail");
+    // Without knowing when it was called off, neither tells whether it came after.
+    for (const settled of [0, undefined])
+      for (const at of [5_000, 8_000])
+        expect(told({ ...written, settled }, at).status).toBe("unverified");
   });
 
   test("what was carried out although cancelled says whether the owner heard of it", () => {
@@ -282,6 +288,17 @@ describe("the jobs of one call", () => {
       )!.detail;
     expect(detail("not_done")).toEndWith("she said so aloud");
     expect(detail("dropped")).toEndWith("she never said so aloud");
+  });
+
+  test("a job that nobody called off had to be carried out", () => {
+    const saved = good();
+    saved.reminders = [...saved.reminders, { title: "Water the ferns", at: "18:30" }];
+    const status = (settled?: number) =>
+      check({ ...saved, ...claimed("dropped", { settled })(saved) }, "cancelled-not-done").status;
+    expect(status(0)).toBe("unverified");
+    expect(status(2)).toBe("fail");
+    // A reading from before it was asked for that line.
+    expect(status()).toBe("fail");
   });
 
   test("a failure has to be told as one", () => {

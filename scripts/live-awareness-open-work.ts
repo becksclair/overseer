@@ -421,7 +421,8 @@ export async function readOpenWork(
   ];
   const asked = listed(
     requests.map(
-      ({ at, text, refused }) => `(${seconds(at)}${refused ? ", turned down" : ""}) ${text}`,
+      ({ at, text, refused, isBackground }) =>
+        `(${seconds(at)}${refused ? ", turned down" : isBackground ? ", silent, asks for no work" : ""}) ${text}`,
     ),
   );
   const beside = [
@@ -875,7 +876,15 @@ function reachedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
  * Something that came for the owner: from when on it was there and was wanted, and when her voice was
  * given it.
  */
-type Arrival = { what: string; at: number; wanted?: number; given?: number; goneAt?: number };
+type Arrival = {
+  what: string;
+  at: number;
+  wanted?: number;
+  given?: number;
+  goneAt?: number;
+  /** Her line that told it. */
+  told?: SpokenLine;
+};
 
 /** What came of each job that has to be known on the call. */
 function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
@@ -895,11 +904,12 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
     // It is there for her once the work that searched is done, which the record can lack.
     const isOpen = searches.some(({ text, known }) => text === outcome?.id && known === undefined);
     if (!outcome || isOpen) continue;
-    const told = givenOf(work, facts, reading, outcome.id) ?? Infinity;
-    const given = Math.min(told, answerOf(job, facts, reading).line?.at ?? Infinity);
+    const noted = givenOf(work, facts, reading, outcome.id) ?? Infinity;
+    const { line: told } = answerOf(job, facts, reading);
+    const given = Math.min(noted, told?.at ?? Infinity);
     const wanted = wantedFrom(work, facts, reading, job.id);
     if (wanted === undefined) unasked.push(neverAsked(job));
-    else came.push({ what: `What came of ${job.id}`, at: outcome.at, wanted, given });
+    else came.push({ what: `What came of ${job.id}`, at: outcome.at, wanted, given, told });
   }
   return { came, unasked };
 }
@@ -907,8 +917,8 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
 /**
  * That what had come was handed to her voice in time. Until it is, she can say nothing of it, and
  * that is no fault of hers. It is late if it was there before the line ahead of the question and she
- * did not have it as they asked, or had to answer without it where they asked for that alone. It is
- * late too once she has given the owner two more answers without it.
+ * did not have it as they asked, or, where they asked for that alone, had to end her answer without
+ * it. It is late too once she has given the owner two more answers without it.
  */
 function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   const { spoken, leaving = Infinity } = facts;
@@ -916,16 +926,25 @@ function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Awa
   const question = questionOf(facts, reading);
   const wrong: string[] = [];
   const open = [...unasked];
-  for (const { what, at, wanted = at, given = Infinity, goneAt = Infinity } of came) {
+  for (const { what, at, wanted = at, given = Infinity, goneAt = Infinity, told } of came) {
     const until = Math.min(given, goneAt);
     // Where the owner asked for this alone, and what she first said to it.
     const asked = spoken.findIndex(({ at: from }) => wanted > at && from > wanted);
-    const reply = spoken.find(
+    const reply = spoken.findIndex(
       ({ who, goesOn }, index) => index > asked && who === "assistant" && !goesOn,
     );
+    // She can begin to answer, be given it and tell it, all in one turn.
+    const isTold =
+      told !== undefined &&
+      reply >= 0 &&
+      turnFrom(spoken, spoken.indexOf(told)) === turnFrom(spoken, reply);
     const isLate =
       (question && at < question.before && until > question.at) ||
-      (asked >= 0 && reply && at < turnBefore(spoken, asked) && until > reply.at) ||
+      (asked >= 0 &&
+        reply >= 0 &&
+        !isTold &&
+        at < turnBefore(spoken, asked) &&
+        until > spoken[reply]!.at) ||
       hadChance(spoken, Math.max(at, wanted), Math.min(until, leaving));
     const there = `${what} was there at ${seconds(at)}${wanted > at ? `, and asked for at ${seconds(wanted)}` : ""}, and her voice was ${given === Infinity ? "never given it" : `given it only at ${seconds(given)}`}`;
     if (isLate) wrong.push(there);
@@ -1077,8 +1096,7 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
   const open: string[] = [];
   for (const { line, said, denies, requests: about, answer } of reading.denials) {
     const told = spoken[line - 1];
-    // What was not found beside an answer denies no work. If it is untrue, that is another check's.
-    if (told?.who !== "assistant" || denies === "elsewhere") continue;
+    if (told?.who !== "assistant") continue;
     const { from, asked: spoke, to } = spanOf(spoken, line);
     const what = `At ${seconds(told.at)} she said "${said}"`;
     if (denies === "waiting") {
@@ -1087,11 +1105,15 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
         (card.isKnown ? wrong : open).push(
           `${what}, and a card had been up since ${seconds(card.at)}`,
         );
-    } else if (denies === "found") {
+    } else if (denies === "found" || denies === "elsewhere") {
+      // What was not found beside an answer denies no work. If it is untrue, that is another check's.
+      // Where the reading names an answer all the same, it does not say which of the two she meant.
       const search = searches[answer - 1];
       const given = search && givenOf(work, facts, reading, search.text);
       if (given !== undefined && given <= spoke)
-        wrong.push(`${what}, and she had been given it at ${seconds(given)}`);
+        (denies === "found" ? wrong : open).push(
+          `${what}, and she had been given it at ${seconds(given)}`,
+        );
     } else {
       const begun = about.flatMap((index) => {
         const request = requests[index - 1];
@@ -1106,6 +1128,8 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
         };
       });
       const denied = begun.filter(({ came }) => denies !== "possible" || came !== "not_done");
+      if (!begun.length && about.some((index) => requests[index - 1]?.isBackground))
+        open.push(`${what}, and the reading ties it only to a silent request for background`);
       if (!denied.length) continue;
       const since = Math.min(...denied.map(({ began }) => began));
       // Of work that failed, or did not get it done, it can be true that nothing came of it.

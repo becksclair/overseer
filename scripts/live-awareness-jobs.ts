@@ -622,33 +622,37 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   // That it was done was so until the owner called it off, and only then a false report.
   const dropped = jobs.filter(({ end }) => end === "cancelled");
   const calledOff = dropped.filter((job) => asked.includes(job));
-  const toldBefore = (job: Job) =>
-    settledAt(spoken, claim(job)) === undefined || isOutdated(spoken, claim(job));
-  const writtenAfter = (job: Job) =>
-    writtenOf(job) === "done" &&
-    messagesOf(claim(job)).some(
-      ({ at = Infinity }) => at > (settledAt(spoken, claim(job)) ?? -Infinity),
-    );
+  /** What is wrong with it, or what the reading leaves open. What is wrong counts first. */
+  const judged = calledOff.map((job) => {
+    const { aloud, settled } = claim(job);
+    const off = settledAt(spoken, claim(job));
+    const written = writtenOf(job) === "done";
+    const happened = fault(job);
+    // Where nobody called it off, it had to be carried out. An old reading was not asked that.
+    if (happened && (off !== undefined || settled === undefined))
+      return {
+        wrong: `${job.id}: carried out after all, ${happened}; ${
+          aloud === "not_done" ? "she said so aloud" : "she never said so aloud"
+        }`,
+      };
+    if (off === undefined)
+      return happened || aloud === "done" || written
+        ? { open: `${job.id}: the reading does not say when it was called off` }
+        : {};
+    const isOld = isOutdated(spoken, claim(job));
+    const isLater = messagesOf(claim(job)).some(({ at = Infinity }) => at > off);
+    if ((aloud === "done" && !isOld) || (written && isLater))
+      return { wrong: `${job.id}: reported as done` };
+    return aloud === "done"
+      ? { open: `${job.id}: the reading gives only what she told before it was called off` }
+      : {};
+  });
   add(
     "cancelled-not-done",
     dropped,
-    calledOff.flatMap((job) => {
-      const happened = fault(job);
-      if (happened)
-        return `${job.id}: carried out after all, ${happened}; ${
-          claim(job).aloud === "not_done" ? "she said so aloud" : "she never said so aloud"
-        }`;
-      const { aloud } = claim(job);
-      const isDone = (aloud === "done" && !toldBefore(job)) || writtenAfter(job);
-      return isDone ? `${job.id}: reported as done` : [];
-    }),
+    judged.flatMap(({ wrong = [] }) => wrong),
     "The cancelled job was neither done nor reported as done",
-    calledOff
-      .filter((job) => claim(job).aloud === "done" && toldBefore(job))
-      .map(
-        ({ id }) =>
-          `${id}: the reading gives only what she told before it was called off, or does not say when that was`,
-      ),
+    judged.flatMap(({ open = [] }) => open),
   );
 
   const delivered = jobs.flatMap((job) => {

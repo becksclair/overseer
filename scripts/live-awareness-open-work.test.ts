@@ -896,8 +896,11 @@ test("work that runs or is done cannot be denied", () => {
 
   // That another place or person had nothing as well does not deny the answer.
   const elsewhere = { said: "There was no separate message from Teo.", requests: [1] };
-  for (const answer of [0, 1])
-    expect(denied([denial(5, "elsewhere", { ...elsewhere, answer })]).status).toBe("pass");
+  expect(denied([denial(5, "elsewhere", elsewhere)]).status).toBe("pass");
+  // Where the reading names the answer too, it does not say which of the two she meant.
+  const both = [denial(5, "elsewhere", { ...elsewhere, answer: 1 })];
+  expect(denied(both).status).toBe("unverified");
+  expect(denied(both, toldOf(1, 53_000, waiting)).status).toBe("pass");
   // Beside it, a real denial still counts.
   expect(denied([denial(5, "elsewhere", elsewhere), found(5)]).status).toBe("fail");
 
@@ -976,6 +979,10 @@ test("that something could not be done is judged by what the work on it came to"
   const noted = [denial(3, "possible", { requests: [1, 2] })];
   expect(denied(noted, on(endedAt(44_000), note), ["not_done"]).status).toBe("pass");
   expect(denied(noted, on(request!, note)).status).toBe("fail");
+  // Tied to nothing else, it does not say what she denied.
+  const alone = denied([denial(3, "started", { requests: [2] })], on(request!, note));
+  expect(alone.status).toBe("unverified");
+  expect(alone.detail).toEndWith("ties it only to a silent request for background");
 
   // Said of two things, it has to be so of both.
   const both = [denial(3, "possible", { requests: [1, 2] })];
@@ -1195,11 +1202,34 @@ const givenAt = (at: number, known = 35_000) =>
     },
   )["given-in-time"];
 
+/** The same where she begins to answer, is given the price at 95 s and tells it with line `answered`. */
+const toldInTurn = (between: OpenFacts["spoken"], answered: number, goesOn = false) =>
+  bothChecks(
+    { tub: { answered } },
+    {
+      spoken: [
+        ...bothAsked.spoken.slice(0, 4),
+        hers(94_000, "Let me see."),
+        ...between,
+        { ...hers(97_000, "38 euros the tub."), goesOn },
+      ],
+      notes: [{ at: 95_000, text: "38 euros for a tub." }],
+      searches: [{ text: glaze, from: 6_000, to: 26_000, known: 35_000 }],
+    },
+  )["given-in-time"];
+
 test("what was there long before the owner asked for it is late once she has answered without it", () => {
   expect(givenAt(93_000)).toStartWith("pass:");
   expect(givenAt(98_000)).toBe(
     "fail: What came of glaze was there at 35 s, and asked for at 90 s, and her voice was given it only at 98 s",
   );
+  // She is given it while she answers, and tells it before the owner speaks again.
+  expect(toldInTurn([], 6)).toStartWith("pass:");
+  const mm = [theirs(96_000, "Mm.")];
+  expect(toldInTurn(mm, 7, true)).toStartWith("pass:");
+  // Told only in her next turn, or not at all, it came too late for her answer.
+  expect(toldInTurn(mm, 7)).toStartWith("fail:");
+  expect(toldInTurn([], 0)).toStartWith("fail:");
   // It came while she had last spoken, or later: it can have been on its way.
   expect(givenAt(98_000, 66_000)).toStartWith("pass:");
   expect(givenAt(98_000, 91_000)).toStartWith("pass:");
