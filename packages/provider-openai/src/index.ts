@@ -11160,7 +11160,10 @@ export class OpenAiLiveGateway {
         ending && byteLength(whole) > room
           ? [...splitText(summary, room), ...splitText(ending, room)]
           : splitText(whole, room);
-      const asked = ending || parts.length === 1 ? [] : requestsIn(request, REQUEST_CHARS);
+      // A question or a failure is no result on them, and its own words say what it is.
+      const isResult = output.status === "completed" || output.status === "partial";
+      const asked =
+        isResult && !ending && parts.length > 1 ? requestsIn(request, REQUEST_CHARS) : [];
       const ofAll = asked.length > 1 && outputPrompts.partsBefore(parts.length, asked);
       const isNamed = ofAll && byteLength(ofAll) <= APPEND_TOKENS;
       const final = isNamed ? ofAll : parts.pop()!;

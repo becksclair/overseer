@@ -478,8 +478,25 @@ describe("a result that answers several requests", () => {
       expect(LONG).not.toContain(said);
     });
 
+    test("is named the same way if it is a part of the result", async () => {
+      const output = { status: "partial", summary: LONG };
+      const { said } = await told({ request: REQUESTS.join("\n"), output });
+      expect(said).toContain("(“Set a reminder”; “Where is the key?”; “Write to Nora”)");
+    });
+
     test.each([
       ["it is on one request", { request: REQUESTS[0]! }],
+      [
+        "it is a question",
+        {
+          request: REQUESTS.join("\n"),
+          output: { status: "question", prompt: "Which of these?", choices: [LONG, KEY] },
+        },
+      ],
+      [
+        "it failed for a long reason",
+        { request: REQUESTS.join("\n"), output: { status: "failed", message: LONG } },
+      ],
       [
         "the requests leave no room",
         { request: "写信给诺拉，请她星期四来。".repeat(8).concat("\n").repeat(3).trim() },
