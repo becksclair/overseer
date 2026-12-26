@@ -5192,7 +5192,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     operator: OperatorContract,
     trustTier: ReturnType<typeof sessionTrustTier>,
   ): OperatorDispatchContext => {
-    const effort = (task.effort ??= taskEffort(task, operator));
+    if (!("effort" in task)) task.effort = taskEffort(task, operator);
+    const { effort } = task;
     const usageCall = taskUsageCall(task);
     const callId = liveCallId(task.sessionId);
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);

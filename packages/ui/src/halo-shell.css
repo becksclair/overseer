@@ -612,6 +612,8 @@
   display: flex;
   align-items: flex-start;
   gap: 0.45rem;
+  /* The keyboard follows the row as it looks, which differs from the document on a wide surface. */
+  reading-flow: flex-visual;
   container-type: inline-size;
   pointer-events: none;
 }
@@ -656,6 +658,11 @@
 .phone-inbox-drawer {
   z-index: 2;
   max-height: min(40rem, calc(100% - 44px - 1.15rem));
+}
+/* The inbox lies over an open plan, so the plan waits out of the reach of the keyboard. */
+.chat-drawer__title:has(.phone-inbox-drawer-mount[data-open="true"])
+  .plan-checklist:not([data-collapsed]) {
+  visibility: hidden;
 }
 @container (width < 22rem) {
   .plan-checklist__label {

@@ -1265,6 +1265,9 @@ try {
     assert(
       draft.includes("Draft a reply") && !draft.includes("Nora") && !draft.includes("Thursday"),
     );
+    // A reply is written in the chat, so the inbox made way for it.
+    await reply.waitFor({ state: "detached" });
+    await inbox.click();
     const voice = page.locator("article[data-item-id=qa-voice]");
     await voice
       .getByText("The survey moved to Thursday", { exact: false })

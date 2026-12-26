@@ -595,6 +595,10 @@ export const proveChatHead =
       assert.deepEqual(await box("#search-chat"), search, "Opening the plan moves nothing");
       const open = await plan.boundingBox();
       assert(open.y >= last.y + last.height && open.y + open.height <= (await box(".task-form")).y);
+      await inbox.click();
+      await said.waitFor();
+      assert(await plan.isHidden(), "The keyboard cannot reach a plan under the inbox");
+      await inbox.click();
       await plan.getByRole("button", { name: "Collapse plan" }).click();
     }
   };
