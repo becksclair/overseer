@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { commandEnvelopeSchema } from "@overseer/protocol";
 import { createDraft } from "./draft.ts";
@@ -316,6 +317,23 @@ test("a refused message is handed back, and the next one still goes", async () =
   outbox.add("Fine", []);
   await Bun.sleep(1_000);
   expect(phone.settled).toEqual(["Too much: Refused", "Fine"]);
+});
+
+test("a request that is sent again is on its way until it is settled, also after a restart", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const { phone, outbox } = await started(store, texts);
+  phone.isConnected = false;
+  outbox.sendAgain("task-before", "Order the kettle");
+  outbox.sendAgain("task-before", "Order the kettle");
+  expect([...outbox.repeating()]).toEqual(["task-before"]);
+  await Bun.sleep(100);
+
+  const next = await started(store, texts.asOfNow());
+  expect([...next.outbox.repeating()]).toEqual(["task-before"]);
+  await Bun.sleep(1_000);
+  expect(next.phone.settled).toEqual(["Order the kettle"]);
+  expect([...next.outbox.repeating()]).toEqual([]);
 });
 
 test("what was not sent is still there after the app was closed, until the device is signed out", async () => {
@@ -712,6 +730,10 @@ function fakeDatabase() {
   const database = {
     /** Storing fails, and the transaction never ends, as in WebKit. */
     refusesWrites: false,
+    abortsWrites: false,
+    aborted: 0,
+    commitsAfterError: false,
+    abortThrows: false,
     /** Storing fails at once, before there is a request, after so many records. */
     throwsAfter: Infinity,
     /** A transaction ends, and nobody is told. */
@@ -722,7 +744,7 @@ function fakeDatabase() {
     kept,
   };
   const connect = () => ({
-    transaction() {
+    transaction(_name: string, mode: IDBTransactionMode) {
       /** What will be kept once the transaction is complete, also after the connection is closed. */
       const next = new Map(kept);
       let isOver = false;
@@ -749,6 +771,8 @@ function fakeDatabase() {
             throw new DOMException("No copy", "DataCloneError");
           if (database.refusesWrites) return end(request(undefined, new Error("Cannot store it")));
           next.set(`${owner}/${position}`, message);
+          if (database.abortThrows) throw new Error("Write already committing");
+          if (database.commitsAfterError) tell(transaction, "error");
           return end(request(position));
         },
       };
@@ -756,12 +780,15 @@ function fakeDatabase() {
         error: null,
         objectStore: () => store,
         abort() {
+          if (database.abortThrows) throw new DOMException("Committing", "InvalidStateError");
           isOver = true;
+          database.aborted++;
           tell(transaction, "abort");
         },
       });
       setTimeout(() => {
         if (isOver) return;
+        if (mode === "readwrite" && database.abortsWrites) return transaction.abort();
         kept.clear();
         for (const [key, value] of next) kept.set(key, value);
         if (!database.isMute) transaction.dispatchEvent(new Event("complete"));
@@ -806,7 +833,7 @@ test("a message that cannot be stored stays with its file, and stops nobody else
   phone.isConnected = false;
   database.refusesWrites = false;
   outbox.add("And after it", []);
-  await Bun.sleep(100);
+  await until(() => database.kept.size, "write after the unanswered transaction");
   expect(Array.from(database.kept.values())).toMatchObject([{ text: "And after it" }]);
   outbox.clear();
   await Bun.sleep(100);
@@ -845,12 +872,151 @@ test("a waiting message says that its files are not stored, until they are", asy
   await Bun.sleep(100);
   const losing = () => outbox.waiting().map(({ isLosingFiles }) => isLosingFiles);
   expect(losing()).toEqual([true, false]);
+  outbox.add("Still pending", [new File(["y"], "route.txt")]);
+  expect(losing()).toEqual([true, false, false]);
   database.throwsAfter = Infinity;
   await Bun.sleep(5_000);
-  expect(losing()).toEqual([false, false]);
+  expect(losing()).toEqual([false, false, false]);
   // It is still being stored.
   outbox.add("Or this one?", [new File(["x"], "map.txt")]);
-  expect(losing()).toEqual([false, false, false]);
+  expect(losing()).toEqual([false, false, false, false]);
+});
+
+test("only unreadable files are missing after a successful save", async () => {
+  using database = fakeDatabase();
+  const { phone, outbox } = await started(deviceUnsentStore());
+  phone.isConnected = false;
+  const gone = new File(["x"], "route.txt");
+  spyOn(gone, "arrayBuffer").mockRejectedValue(new Error("Cannot read"));
+  outbox.add("Compare", [new File(["y"], "map.txt"), gone]);
+  outbox.add("Check", [new File(["z"], "tide.txt")]);
+  await until(() => database.kept.size === 2, "both records stored");
+  expect(outbox.waiting().map((row) => row.isLosingFiles)).toEqual([true, false]);
+  expect(outbox.waiting()[0]?.unstoredFiles).toEqual(["route.txt"]);
+  phone.isConnected = true;
+  await outbox.flush();
+  expect(phone.arrived).toEqual(["Compare + map.txt + route.txt", "Check + tide.txt"]);
+  expect(phone.sent).toHaveLength(2);
+});
+
+test("a database that never opens warns about files while delivery continues", async () => {
+  using database = fakeDatabase();
+  database.isSilent = true;
+  const { phone, outbox, start } = setup(deviceUnsentStore());
+  phone.isConnected = false;
+  const restoring = start();
+  outbox.add("Check", [new File(["x"], "map.txt")]);
+  await until(() => phone.warnings.length, "read deadline");
+  expect(outbox.waiting()[0]?.isLosingFiles).toBe(true);
+  phone.isConnected = true;
+  await outbox.flush();
+  database.isSilent = false;
+  await restoring;
+  expect(phone.arrived).toEqual(["Check + map.txt"]);
+  expect(phone.sent).toHaveLength(1);
+});
+
+test("an aborted write cannot bring back a cancellation when neither store works", async () => {
+  using database = fakeDatabase();
+  database.abortsWrites = true;
+  const { phone, outbox, texts } = await started(deviceUnsentStore());
+  phone.isConnected = false;
+  texts.isFull = true;
+  const { taskId } = outbox.add("Never mind", []);
+  await until(() => phone.warnings.length, "storage failure");
+  const cancelled = outbox.cancel(taskId);
+  await until(() => outbox.isEmpty(), "aborted writes settled");
+  expect(outbox.waiting()).toEqual([]);
+  expect(await cancelled).toBe(true);
+  phone.isConnected = true;
+  await outbox.flush();
+  expect(phone.sent).toEqual([]);
+});
+
+for (const fault of ["abortThrows", "commitsAfterError"] as const) {
+  test(`cancellation waits for a replacement write when a transaction commits despite ${fault}`, async () => {
+    using database = fakeDatabase();
+    const store = deviceUnsentStore();
+    const { phone, outbox, texts, waiting } = await started(store);
+    phone.isConnected = false;
+    texts.isFull = true;
+    database[fault] = true;
+    const { taskId } = outbox.add("Book a boat", []);
+    await until(() => database.kept.size, "write committed");
+    database[fault] = false;
+    database.abortsWrites = true;
+    const cancelled = outbox.cancel(taskId);
+    expect(waiting()).toEqual(["Book a boat: cancelling"]);
+    await until(() => database.aborted > 0 && database.open === 0, "replacement write aborted");
+    expect(waiting()).toEqual(["Book a boat: cancelling"]);
+    expect(database.kept.get(`${OWNER}/0`)?.taskId).toBe(taskId);
+    database.abortsWrites = false;
+    expect(await cancelled).toBe(true);
+    const restarted = await started(store, texts);
+    await restarted.outbox.flush();
+    expect(restarted.phone.sent).toEqual([]);
+  });
+}
+
+test("a store can reject after committing without reporting a transaction outcome", async () => {
+  const store = memory();
+  const write = store.save;
+  const { outbox, texts, phone, waiting } = await started(store);
+  phone.isConnected = false;
+  texts.isFull = true;
+  store.save = async (owner, messages) => {
+    if (messages.length) await write(owner, messages);
+    throw new Error("Connection lost");
+  };
+  const { taskId } = outbox.add("Reserve a table", []);
+  await until(() => phone.warnings.length, "write failed after committing");
+  const cancelled = outbox.cancel(taskId);
+  expect(waiting()).toEqual(["Reserve a table: cancelling"]);
+  expect(store.left()).toEqual(["Reserve a table"]);
+  store.save = write;
+  expect(await cancelled).toBe(true);
+  expect(store.left()).toEqual([]);
+});
+
+for (const references of [false, true]) {
+  test(`missing files survive a restart and an aborted save (draft references: ${references})`, async () => {
+    using database = fakeDatabase();
+    const store = deviceUnsentStore();
+    const before = await started(store, new Texts(), references);
+    before.phone.isConnected = false;
+    const gone = new File(["x"], "route.txt");
+    spyOn(gone, "arrayBuffer").mockRejectedValue(new Error("Moved"));
+    before.outbox.add("Compare", [new File(["y"], "map.txt"), gone]);
+    const draft = references ? before.texts.asOfNow() : new Texts();
+    await until(() => database.kept.size, "partial save");
+    database.abortsWrites = true;
+    const after = setup(store, draft, references);
+    after.phone.isConnected = false;
+    await after.start();
+    const warning = { isLosingFiles: true, unstoredFiles: ["route.txt"] };
+    expect(after.outbox.waiting()[0]).toMatchObject(warning);
+    await until(() => database.aborted > 0 && database.open === 0, "write aborted");
+    expect(after.outbox.waiting()[0]).toMatchObject(warning);
+  });
+}
+
+test("a failed command save leaves the earlier file on the device", async () => {
+  using database = fakeDatabase();
+  const { phone, outbox } = await started(deviceUnsentStore());
+  phone.isConnected = false;
+  outbox.add("Check", [new File(["x"], "map.txt")]);
+  await until(() => database.kept.size, "file stored");
+  database.abortsWrites = true;
+  phone.isConnected = true;
+  phone.losesAnswer = true;
+  await outbox.flush();
+  expect(outbox.unstored().messages).toHaveLength(1);
+  expect(outbox.waiting()[0]?.isLosingFiles).toBe(false);
+  phone.heard.add(phone.sent[0]!.taskId!);
+  phone.isConnected = true;
+  await outbox.flush();
+  expect(phone.arrived).toEqual(["Check + map.txt"]);
+  expect(phone.sent).toHaveLength(1);
 });
 
 test("what waits to be stored at sign-out is not stored any more, and nothing waits for it", async () => {

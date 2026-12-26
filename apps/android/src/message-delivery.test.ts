@@ -263,3 +263,15 @@ test("the last check of a message runs in its turn, after the commands before it
   await expect(delivered).rejects.toThrow(Interrupted);
   expect(sent).toEqual(["TaskCancel"]);
 });
+
+test("main.ts joins Send again to its outbox and its timeline", async () => {
+  // The app cannot be run here, so this holds the lines that the feature hangs on.
+  const app = (await Bun.file(new URL("./main.ts", import.meta.url)).text()).replace(/\s+/g, " ");
+  for (const line of [
+    "onSendAgain({ taskId, text }) { outbox.sendAgain(taskId, text);",
+    "onChange() { updateComposer(); chatTimeline.sendingAgain(outbox.repeating()); },",
+    "if (!message.repeats) putBackIntoComposer(message);",
+    "...(repeats && { repeats }), }",
+  ])
+    expect(app).toContain(line);
+});

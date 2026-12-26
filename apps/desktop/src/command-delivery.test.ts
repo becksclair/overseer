@@ -269,3 +269,18 @@ test("a message is not sent if its way closed before its turn", async () => {
   await expect(closed).rejects.toThrow("elsewhere");
   expect(daemon.ran).toEqual([]);
 });
+
+test("desktop-app.ts joins Send again to its outbox and its timeline", async () => {
+  // The app cannot be run here, so this holds the lines that the feature hangs on.
+  const app = (await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text()).replace(
+    /\s+/g,
+    " ",
+  );
+  for (const line of [
+    "onSendAgain({ taskId, text }) { outbox.sendAgain(taskId, text);",
+    "onChange() { updateComposerAvailability(); chatTimeline.sendingAgain(outbox.repeating()); },",
+    "if (!message.repeats) putBackIntoComposer(message);",
+    "{ instruction: text, attachmentIds, ...(repeats && { repeats }) }",
+  ])
+    expect(app).toContain(line);
+});

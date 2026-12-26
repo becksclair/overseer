@@ -1,4 +1,4 @@
-import type { OperatorResult } from "@overseer/operator-contract";
+import type { OperatorLane, OperatorResult } from "@overseer/operator-contract";
 
 /**
  * Who holds the operator, and what may still reach its thread.
@@ -20,7 +20,7 @@ import type { OperatorResult } from "@overseer/operator-contract";
  */
 export type SlotState = "idle" | "claiming" | "sending" | "running" | "aborting" | "settling";
 
-type SlotTask = { commandId: string; sessionId: string };
+type SlotTask = { commandId: string; sessionId: string; lane: OperatorLane };
 
 type PendingAbort = {
   /** The interrupt's own command, which is its request id at T3. */
@@ -35,7 +35,7 @@ type PendingAbort = {
 
 export type OperatorSlotOptions = {
   /** Records the settling session durably, so a restart still fences the next task. */
-  persistSettling: (sessionId: string | undefined) => void;
+  persistSettling: (task: SlotTask | undefined) => void;
   /** The slot became idle: the queue may now claim the operator. */
   onIdle: () => void;
   /** The slot has no task left but holds interrupts T3 has not answered for certain. */
@@ -200,7 +200,7 @@ export class OperatorSlot<Task extends SlotTask> {
     this.#begun = false;
     if (settle) {
       this.#settlingFor = task.commandId;
-      this.#options.persistSettling(task.sessionId);
+      this.#options.persistSettling(task);
     }
     this.#changed();
   }

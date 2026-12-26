@@ -130,6 +130,23 @@
   padding-inline-start: 0.7rem;
   color: var(--t3-danger-foreground);
 }
+.chat-send-again {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.chat-send-again p {
+  margin: 0.25rem 0 0;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.875rem;
+}
+.chat-timeline .chat-send-again button {
+  min-height: 2.75rem;
+  margin-inline-start: -0.6rem;
+  padding-inline: 0.6rem;
+  color: var(--t3-primary-text);
+  font-weight: 600;
+}
 .chat-prose {
   min-width: 0;
   font: inherit;

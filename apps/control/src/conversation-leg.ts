@@ -128,7 +128,8 @@ export function chooseLeg(
       FROM conversation_legs leg
       JOIN sessions s ON s.session_id = leg.session_id
       JOIN session_persona_snapshots p ON p.session_id = leg.session_id
-      JOIN operator_thread_bindings b ON b.voice_session_id = leg.session_id AND b.status = 'active'
+      JOIN operator_thread_bindings b ON b.voice_session_id = leg.session_id AND b.lane = 'work'
+        AND b.status = 'active'
       WHERE leg.conversation_id = ? AND s.android_device_id IS ? AND s.provider = ?
         AND ${isShownLeg("leg")}
         AND leg.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)

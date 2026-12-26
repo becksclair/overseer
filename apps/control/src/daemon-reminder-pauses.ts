@@ -333,19 +333,8 @@ class DaemonReminderChanges {
       return { state: "pending", row, taskId: scope.taskId, sameTitleCount };
     }
     if (!row.receipt_state) return null;
-    const generation = this.ledger.operatorGeneration(owner.sessionId);
-    const [, , , threadGeneration, contextEpoch] = JSON.parse(row.scope_key) as [
-      string,
-      string,
-      string,
-      number,
-      number,
-    ];
-    if (
-      generation?.threadGeneration !== threadGeneration ||
-      generation.contextEpoch !== contextEpoch
-    )
-      return null;
+    const [, , , threadGeneration] = JSON.parse(row.scope_key) as [string, string, string, number];
+    if (!this.ledger.isCurrentGeneration(owner.sessionId, threadGeneration)) return null;
     return {
       state: "resolved",
       row,

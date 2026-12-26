@@ -1,17 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import type { OperatorLane } from "@overseer/operator-contract";
 import { OperatorSlot } from "./operator-slot.ts";
 
 function slotWithLog() {
   const log: string[] = [];
-  const slot = new OperatorSlot<{ commandId: string; sessionId: string }>({
-    persistSettling: (sessionId) => log.push(`settling:${sessionId ?? "none"}`),
+  const slot = new OperatorSlot<{ commandId: string; sessionId: string; lane: OperatorLane }>({
+    persistSettling: (task) => log.push(`settling:${task?.sessionId ?? "none"}`),
     onIdle: () => log.push("idle"),
     onOrphanedAborts: () => log.push("orphaned"),
   });
   return { slot, log };
 }
 
-const task = { commandId: "c1", sessionId: "voice-1" };
+const task = { commandId: "c1", sessionId: "voice-1", lane: "work" as const };
 const reconcile = async () => undefined;
 
 describe("operator slot", () => {
@@ -34,7 +35,9 @@ describe("operator slot", () => {
   test("a second task cannot claim a held slot", () => {
     const { slot } = slotWithLog();
     slot.claim(task);
-    expect(() => slot.claim({ commandId: "c2", sessionId: "voice-1" })).toThrow(/claiming/);
+    expect(() => slot.claim({ commandId: "c2", sessionId: "voice-1", lane: "work" })).toThrow(
+      /claiming/,
+    );
   });
 
   test("an interrupt cannot overtake a send, and nothing is sent while one is pending", async () => {

@@ -840,7 +840,9 @@ test("P16 a routine run calls only its allowlist, and its call budget is never r
   const escalating = await brain.manager.createRoutine("escalate", MODEL, 2);
   const escalation = await brain.call(escalating, allowlist, "save_reminder", { title: MARKER });
   expect(escalation.requests[0]!.tools).toEqual(["fixture_read"]);
-  expect(escalation.requests.at(-1)!.toolOutputs).toEqual(["The tool failed"]);
+  expect(escalation.requests.at(-1)!.toolOutputs).toEqual([
+    "There is no such tool here, so nothing was done.",
+  ]);
   expect(reached).toEqual([]);
 
   const limited = await brain.manager.createRoutine("limited", MODEL, 1);

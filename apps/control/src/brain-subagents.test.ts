@@ -1314,7 +1314,7 @@ test("a helper is hidden from other sessions once any task that used it is kept 
       { target: reused, message: "Now the diary" },
       { toolCallId: "reuse" },
     );
-    refreshScopedPointers(ledger, "monday", 1);
+    refreshScopedPointers(ledger, "monday");
     const lent = () =>
       ledger.contextPointers
         .listPointers("friday")
@@ -1386,7 +1386,7 @@ test("what a helper found reaches the Brain and its pointer with what the helper
         data: { agentId: string };
       };
     const pointerOf = (agentId: string) => {
-      refreshScopedPointers(ledger, "monday", 1);
+      refreshScopedPointers(ledger, "monday");
       return ledger.contextPointers.getByRef("monday", "subagent", agentId);
     };
 
@@ -1470,7 +1470,7 @@ test("a request that a helper refused does not make it private", async () => {
         { toolCallId: taskId },
       );
     const isLent = () => {
-      refreshScopedPointers(ledger, "monday", 1);
+      refreshScopedPointers(ledger, "monday");
       return ledger.contextPointers.listPointers("friday").length === 1;
     };
 

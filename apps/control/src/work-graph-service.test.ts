@@ -367,7 +367,7 @@ test("bindOperatorTools wires deferred tool_search and gates node_repl strictly 
   }
 });
 
-test("BrainSubagentCoordinator.abortActiveForSession cascades abort and triggers onChanged", async () => {
+test("BrainSubagentCoordinator.abortActive cascades abort and triggers onChanged", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-wg-subagent-"));
   const ledger = new Ledger(":memory:");
   const changedSessions: string[] = [];
@@ -444,7 +444,7 @@ test("BrainSubagentCoordinator.abortActiveForSession cascades abort and triggers
     expect(spawned).toMatchObject({ kind: "untrusted" });
     await Bun.sleep(20);
 
-    const abortedCount = await coordinator.abortActiveForSession("sess-cascade");
+    const abortedCount = await coordinator.abortActive("sess-cascade", 1);
     expect(abortedCount).toBe(1);
     expect(abortDispatched).toBe(true);
     expect(changedSessions).toContain("sess-cascade");

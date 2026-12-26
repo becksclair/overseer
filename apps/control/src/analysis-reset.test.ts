@@ -47,7 +47,7 @@ async function call(look: { name: string; args: object }) {
       },
       inspectSubagent: (_: string, __: string, options: object) => void generations.push(options),
       closeForSession: async () => {},
-      abortActiveForSession: async () => {},
+      abortActive: async () => {},
       close: async () => {},
     } as never as BrainSubagentCoordinator,
     openAiRealtime: {

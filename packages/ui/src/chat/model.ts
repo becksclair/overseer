@@ -37,6 +37,12 @@ export interface ChatTimelineRow {
   verbatim?: true;
   /** Who said this if it was not the owner or the assistant, or what it is. */
   speaker?: string;
+  /** The owner typed this request. */
+  typed?: true;
+  /** On a typed request: the failed one that it sends again. */
+  repeats?: string;
+  /** On why a typed request failed: it can be sent again, or some of it may be done already. */
+  sendAgain?: "safe" | "check-first";
   /** The leg of the conversation it belongs to, and the event there that it is from. */
   sessionId?: string;
   sequence?: number;
@@ -86,6 +92,8 @@ export interface ChatTimelineOptions {
   onLostTable?: (markdown: string, because: string) => void;
   /** What is edited in tables now. The timeline keeps it. */
   tableEdits?: TableEdits;
+  /** Sends a failed typed request again, with its files. */
+  onSendAgain?: (request: SendableAgain) => void;
   /** Shows what was said without a way to change it or to send it again. */
   readOnly?: boolean;
   assistantName?: string;
@@ -175,6 +183,37 @@ export const foldText = (text: string) =>
     .replace(/ς/gu, "σ");
 
 export const cardId = ({ callId }: Pick<SessionCall, "callId">) => `call:${callId}`;
+
+/** A failed typed request that can be sent again, by the row that says why it failed. */
+export interface SendableAgain {
+  taskId: string;
+  text: string;
+  checkFirst: boolean;
+}
+
+/**
+ * The failures that still offer their request again: not one that was sent again, from this device
+ * or another, or that is on its way from here (`sending`).
+ */
+export function sendableAgain(
+  rows: readonly IdentifiedRow[],
+  sending: ReadonlySet<string>,
+): ReadonlyMap<string, SendableAgain> {
+  const offered = new Map<string, SendableAgain>();
+  if (!rows.some((row) => row.sendAgain)) return offered;
+  const words = new Map<string, string>();
+  const repeated = new Set(sending);
+  for (const { typed, taskId, text, repeats } of rows) {
+    if (typed && taskId) words.set(taskId, text);
+    if (repeats) repeated.add(repeats);
+  }
+  for (const { id, taskId, sendAgain } of rows) {
+    const text = taskId === undefined ? undefined : words.get(taskId);
+    if (sendAgain && text !== undefined && !repeated.has(taskId!))
+      offered.set(id, { taskId: taskId!, text, checkFirst: sendAgain === "check-first" });
+  }
+  return offered;
+}
 
 /** Whether the row shows what someone said or sent, and not only that work went on. */
 export const isMessage = ({ role, subagent, assets }: ChatTimelineRow) =>

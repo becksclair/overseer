@@ -188,12 +188,70 @@ test("an answer is booked at what the provider says it used", async () => {
   expect(desk.held().otherUsd).toBe(0);
 });
 
-test("a request that can cost more than is left does not go out", async () => {
+const CLAUDE = "https://api.anthropic.com/v1/messages";
+const claude = { provider: "anthropic", model: "claude-sonnet-5-6" };
+const question = chat({ model: claude.model });
+/** What Claude's answer begins with. Its count of the output is not the last one yet. */
+const begins = piece({
+  type: "message_start",
+  message: {
+    usage: {
+      input_tokens: 4,
+      cache_read_input_tokens: 17_000,
+      cache_creation_input_tokens: 500,
+      output_tokens: 1,
+    },
+  },
+});
+
+test.each([
+  ["only the output", { output_tokens: 260 }],
+  [
+    "no count of the input",
+    { input_tokens: null, cache_read_input_tokens: null, output_tokens: 260 },
+  ],
+  ["all of it again", { input_tokens: 4, cache_read_input_tokens: 17_000, output_tokens: 260 }],
+])("Claude's answer is booked from its beginning and its end, which has %s", async (_, usage) => {
+  const { desk, ask } = lab(
+    1,
+    () => new Response(begins + piece({ type: "message_delta", delta: {}, usage })),
+  );
+
+  await (await ask(CLAUDE, question)).text();
+
+  const { costUsd } = priceLlmUsage({
+    ...claude,
+    inputTokens: 4,
+    cachedInputTokens: 17_000,
+    cacheWriteTokens: 500,
+    outputTokens: 260,
+  });
+  expect(desk.spent.otherUsd).toBeCloseTo(costUsd, 8);
+  expect(desk.held().otherUsd).toBe(0);
+});
+
+test("Claude's answer without its end stands at the most it could cost", async () => {
+  const { desk, ask } = lab(1, () => new Response(begins));
+
+  await (await ask(CLAUDE, question)).text();
+
+  const bytes = Buffer.byteLength(question.body);
+  const most = mostUsd({
+    provider: "anthropic",
+    model: claude.model,
+    bytes,
+    maxOutput: 8192,
+    searches: 0,
+  });
+  expect(desk.spent.otherUsd).toBeCloseTo(most!, 8);
+});
+
+test("a request that can cost more than is left does not go out, and the lab says so", async () => {
   const { desk, refused, sent, ask } = lab(MOST / 2, () => answered({}));
 
-  const response = await ask(BRAIN, chat());
-
-  expect(response.status).toBe(402);
+  await expect(ask(BRAIN, chat())).rejects.toThrow(
+    /^The lab held a request to api\.fireworks\.ai back, and it was not sent: .*more than the limit leaves$/u,
+  );
   expect(sent).toEqual([]);
   expect(refused).toEqual([expect.stringContaining("more than the limit leaves")]);
   expect(desk.spent.otherUsd).toBe(0);
@@ -261,7 +319,7 @@ test("what has no price or no cap does not go out", async () => {
     ["https://models.invalid/v1/chat/completions", chat()],
     ["https://api.openai.com/v1/responses", searching],
   ] as const)
-    expect((await ask(url, request)).status).toBe(402);
+    await expect(ask(url, request)).rejects.toThrow("The lab held a request");
 
   expect(sent).toEqual([]);
   expect(refused).toEqual([
@@ -291,10 +349,7 @@ test("once shut, the desk lets nothing more go out", async () => {
   const { desk, sent, ask } = lab(1, () => answered({}));
   desk.shut("The run was cut short");
 
-  const response = await ask(BRAIN, chat());
-
-  expect(response.status).toBe(402);
-  expect(await response.text()).toContain("The run was cut short");
+  await expect(ask(BRAIN, chat())).rejects.toThrow("The run was cut short");
   expect(sent).toEqual([]);
 });
 
@@ -307,7 +362,7 @@ test("a desk that cannot keep its books lets nothing go out", async () => {
     },
   );
 
-  expect((await ask(BRAIN, chat())).status).toBe(402);
+  await expect(ask(BRAIN, chat())).rejects.toThrow("The record is locked");
   expect(sent).toEqual([]);
   expect(refused).toEqual([expect.stringContaining("The record is locked")]);
 });
@@ -322,13 +377,16 @@ test("a daemon started with a desk's address asks there before it sends", async 
       "--preload",
       join(import.meta.dir, "lab-spend-gate.ts"),
       "--eval",
-      `const response = await fetch("https://models.invalid/v1/responses", {
-         method: "POST", body: JSON.stringify({ model: "invented", max_output_tokens: 1 }) });
-       console.log(response.status);`,
+      `await fetch("https://models.invalid/v1/responses", {
+         method: "POST", body: JSON.stringify({ model: "invented", max_output_tokens: 1 }),
+       }).catch(() => {});`,
     ],
-    { env: { PATH: process.env.PATH, OVERSEER_LAB_SPEND_URL: desk.url }, stdout: "pipe" },
+    { env: { PATH: process.env.PATH, OVERSEER_LAB_SPEND_URL: desk.url }, stderr: "pipe" },
   );
 
-  expect(await new Response(child.stdout).text()).toBe("402\n");
+  // In the daemon's own log as well, where the request would seem to have failed at the provider.
+  expect(await new Response(child.stderr).text()).toStartWith(
+    "The lab held a request to models.invalid back",
+  );
   expect(refused).toEqual([expect.stringContaining("models.invalid")]);
 });

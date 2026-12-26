@@ -4,12 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
-import type {
-  OperatorAction,
-  OperatorContract,
-  OperatorEvent,
-  OperatorResult,
-  OperatorToolBinding,
+import {
+  NothingDoneError,
+  type OperatorAction,
+  type OperatorContract,
+  type OperatorEvent,
+  type OperatorResult,
+  type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { z } from "zod";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -400,6 +401,13 @@ describe("the trace of what was done", () => {
       throw new Error("The line went dead");
     };
     await call("note", { text: "lantern" });
+    slow = () => {
+      throw new NothingDoneError(new Error("No room for a lantern"));
+    };
+    await call("note", { text: "lantern" });
+    // It ended, and its answer cannot be passed on.
+    slow = () => 1n;
+    await call("note", { text: "lantern" });
     await ask("Thanks");
 
     reset(ledger, "source");
@@ -415,6 +423,16 @@ describe("the trace of what was done", () => {
       expect.stringContaining("user: Please go on"),
       trace(
         "Tools you called for the request above: note (unknown). As above, only their details were removed. Unknown means that it may or may not have taken effect.",
+      ),
+      "assistant: Done.",
+      expect.stringContaining("user: Please go on"),
+      trace(
+        "Tools you called for the request above: note (failed). As above, only their details were removed.",
+      ),
+      "assistant: Done.",
+      expect.stringContaining("user: Please go on"),
+      trace(
+        "Tools you called for the request above: note (finished). As above, only their details were removed.",
       ),
       "assistant: Done.",
       "user: Thanks",
@@ -983,7 +1001,7 @@ const traces = () =>
       ),
   );
 const helperPointer = (agentId: string) => {
-  refreshScopedPointers(ledger, "reader", 1);
+  refreshScopedPointers(ledger, "reader");
   return ledger.contextPointers.getByRef("reader", "subagent", agentId)!;
 };
 

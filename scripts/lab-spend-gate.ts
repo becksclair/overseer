@@ -84,14 +84,25 @@ function askFor(url: URL, text: string | undefined): Ask | undefined {
   };
 }
 
-/** The last usage an answer reports, whether it came whole or in pieces. */
+const stated = (usage: Record<string, any>) =>
+  Object.fromEntries(Object.entries(usage).filter(([, count]) => count !== null));
+
+/**
+ * The last usage an answer reports, whether it came whole or in pieces. Anthropic counts the input as
+ * the answer begins and the output as it ends, so an answer without its end has no usage yet.
+ */
 function usageIn(text: string): Used {
   let usage: Used = null;
+  let begun: Record<string, any> | undefined;
   for (const line of text.startsWith("{") ? [text] : text.split("\n")) {
     if (!line.includes('"usage"')) continue;
     try {
       const value = JSON.parse(line.startsWith("data:") ? line.slice(5) : line);
-      usage = value.usage ?? value.response?.usage ?? usage;
+      if (value.type === "message_start") begun = value.message?.usage;
+      else
+        usage = value.usage
+          ? { ...begun, ...stated(value.usage) }
+          : (value.response?.usage ?? usage);
     } catch {}
   }
   return usage;
@@ -163,11 +174,12 @@ export function gated(inner: typeof fetch, desk: string): typeof fetch {
 
     const signal = init?.signal ?? request?.signal;
     const room = await tell("/hold", ask, signal);
-    if (!room.ok)
-      return Response.json(
-        { error: { message: await room.text(), type: "spend_limit" } },
-        { status: 402 },
-      );
+    // Thrown, because any response would be read as the provider's own.
+    if (!room.ok) {
+      const why = `The lab held a request to ${url.hostname} back, and it was not sent: ${await room.text()}`;
+      console.error(why);
+      throw new Error(why);
+    }
     const { id } = (await room.json()) as { id: string };
     const done = (used: Used) =>
       tell("/settle", { id, used }).then(
@@ -211,19 +223,19 @@ export function mostUsd(ask: Priced) {
 
 /** What an answer did cost, or nothing where its account does not say. */
 function cost(ask: Priced, used: Record<string, any>): number | undefined {
-  const input = used.prompt_tokens ?? used.input_tokens;
+  const reported = used.prompt_tokens ?? used.input_tokens;
   const output = used.completion_tokens ?? used.output_tokens ?? (ask.maxOutput ? undefined : 0);
-  // Anthropic counts cached input apart and reports in pieces, so what was held stands.
-  if (ask.provider === "anthropic" || typeof input !== "number" || typeof output !== "number")
-    return;
+  if (typeof reported !== "number" || typeof output !== "number") return;
   const details = used.prompt_tokens_details ?? used.input_tokens_details;
-  const cached = details?.cached_tokens ?? 0;
-  const written = details?.cache_write_tokens ?? 0;
+  const cached = details?.cached_tokens ?? used.cache_read_input_tokens ?? 0;
+  const written = details?.cache_write_tokens ?? used.cache_creation_input_tokens ?? 0;
+  // Anthropic counts what the cache took apart from the rest of the input, the others within it.
+  const plain = ask.provider === "anthropic" ? reported : reported - cached - written;
   return (
     used.cost_usd ??
     priceLlmUsage({
       ...ask,
-      inputTokens: input - cached - written,
+      inputTokens: plain,
       cachedInputTokens: cached,
       cacheWriteTokens: written,
       outputTokens: output,

@@ -12,7 +12,7 @@ export function unsentForEach(store: UnsentStore): UnsentStore {
   let others: Kept[] | undefined;
   async function write(own: Kept[]) {
     if (!others) throw new Error("What is stored was not read yet");
-    await store.save(THIS_COMPUTER, [...others, ...own]);
+    return store.save(THIS_COMPUTER, [...others, ...own]);
   }
   return {
     async load(overseer) {

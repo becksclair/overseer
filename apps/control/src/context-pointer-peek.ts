@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type {
+  OperatorLane,
   OperatorToolBinding,
   TrustTier,
   VoiceQuote,
@@ -273,6 +274,8 @@ export type PhoneCallOnlyPluginsSource =
 export type ContextPointerToolBindingOptions = {
   store: ContextPointerStore;
   currentSessionId: string;
+  /** The lane of the request that asks, whose thread is told what is read. */
+  lane?: OperatorLane;
   trustTier?: TrustTier;
   isPhoneCallSession?: boolean;
   resolvers?: ContextPointerPeekResolvers;
@@ -797,7 +800,8 @@ function findQuotes(
          CASE WHEN json_extract(e.envelope_json, '$.ingestionPolicy') = 'eligible'
            THEN json_extract(e.envelope_json, '$.payload.text') END AS text
        FROM session_events e JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
-       WHERE e.session_id = ? AND b.status = 'active' AND e.sequence > b.context_start_sequence
+       WHERE e.session_id = ? AND b.lane = 'work' AND b.status = 'active'
+         AND e.sequence > b.context_start_sequence
          AND e.event_id GLOB 'voice:*:user:*' AND e.event_type = 'UserTurnFinal'
          AND json_extract(e.envelope_json, '$.source') = 'openai'
        ORDER BY e.sequence DESC`,
@@ -1900,11 +1904,11 @@ export function createContextPointerToolBinding(
 
       const nowMs = options.now?.() ?? Date.now();
       const extraSecrets = getSecrets();
-      const threadId = options.store.threadOf(options.currentSessionId);
+      const threadId = options.store.threadOf(options.currentSessionId, options.lane);
       /** Whether nobody waits for the answer any more. It must not count as read then. */
       const isOver = () =>
         call.signal?.aborted === true ||
-        options.store.threadOf(options.currentSessionId) !== threadId;
+        options.store.threadOf(options.currentSessionId, options.lane) !== threadId;
       const over: ContextPointerDeniedResult = { kind: "denied", reason: "This request is over." };
 
       if (name === PEEK_CONTEXT_TOOL_NAME) {
@@ -1926,7 +1930,7 @@ export function createContextPointerToolBinding(
         if (isSaidHandle(pointerId)) {
           if (isOver()) return over;
           const said = options.resolvers?.openSaid?.(
-            { sessionId: options.currentSessionId, threadId },
+            { sessionId: options.currentSessionId, lane: options.lane, threadId },
             pointerId,
             (text) => cutPassage(text, { from, focus, maxChars }),
           );

@@ -1,0 +1,371 @@
+/**
+ * With a chat of its own, a session has two threads: one for what the owner types, and one for what
+ * calls ask for. On the real daemon runtime with scripted models.
+ */
+import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import type { Ledger } from "./ledger.ts";
+import { reset } from "./main-conversation-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
+import { everyCommit } from "./test-support.ts";
+import { CARDS, type Step, startTypedWork, write } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const MAC = "mac";
+const count = (text: string, words: string) => text.split(words).length - 1;
+const laneRequests = (ledger: Ledger) =>
+  ledger.database
+    .query<{ n: number }, []>("SELECT count(*) AS n FROM task_dispatches WHERE lane = 'chat'")
+    .get()!.n;
+const laneOf = (ledger: Ledger, commandId: string) =>
+  ledger.taskDispatchForCommand(commandId)!.lane;
+
+/** A helper that notes something. The request goes on without it after a second. */
+const note = (text: string): Step => [
+  "spawn_agent",
+  { task_name: text, message: `Note ${text}`, plugins: ["messenger"], timeout_ms: 1_000 },
+];
+
+async function session({ isOn = true, isWithheld = false } = {}) {
+  const chatLane = { isOn };
+  const work = await startTypedWork(
+    {
+      openAiRealtime: new FakePhoneRealtime(),
+      isSessionExcludedFromHindsight: () => isWithheld,
+    },
+    chatLane,
+  );
+  /** On an app that can show every card. */
+  const owner = () => work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
+  const endings = () => outcomes(work.ledger, MAC).length;
+  const helpers = () =>
+    work.ledger.database
+      .query<{ id: string; name: string; status: string }, []>(
+        "SELECT agent_id AS id, task_name AS name, status FROM brain_subagents ORDER BY created_at",
+      )
+      .all();
+  const typed = async (words: string, says: string, steps: Step[] = []) => {
+    const { say } = await owner();
+    return say(crypto.randomUUID(), words, [], [...steps, { says }]);
+  };
+  const begin = async () => {
+    const { socket } = await owner();
+    await openCall(work.runtime, MAC, socket.epoch);
+    return {
+      socket,
+      hangUp: () =>
+        openAiCall(work.runtime, "DELETE", { sessionId: MAC, connectionEpoch: socket.epoch }),
+    };
+  };
+  return {
+    ...work,
+    work,
+    chatLane,
+    helpers,
+    begin,
+    owner,
+    /** Sends the owner's words, and returns the last request with all that the thread then holds. */
+    typed: async (...words: Parameters<typeof typed>) => (await typed(...words)).at(-1)!.text,
+    /** The same for work that a call asks for. */
+    async onCall(instruction: string, says: string, steps: Step[] = []) {
+      const { hangUp } = await begin();
+      const ended = endings();
+      work.follow([...steps, { says }]);
+      await work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: MAC,
+        providerSessionId: `rtc_${MAC}`,
+        providerCallId: crypto.randomUUID(),
+        name: "delegate_to_operator",
+        instruction,
+      });
+      await until(() => endings() > ended);
+      await hangUp();
+      return work.requests.at(-1)!.text;
+    },
+  };
+}
+
+describe("what one thread has", () => {
+  test("is told to the other once, also after a restart", async () => {
+    const { work, typed, onCall } = await session();
+    await typed("The ferns need water", "Noted.");
+    const called = await onCall("List what needs water", "Only the ferns do.");
+    expect(count(called, "Owner: The ferns need water")).toBe(1);
+    await work.restart();
+
+    const answered = await typed("And the cat?", "She is fed.");
+    expect(count(answered, "You: Only the ferns do.")).toBe(1);
+    // It is there as the request that it was, and is not told as well.
+    expect(count(answered, "The ferns need water")).toBe(1);
+    expect(answered).not.toContain("List what needs water");
+    const next = await onCall("Who was fed?", "The cat was.");
+    expect(count(next, "Owner: And the cat?")).toBe(1);
+    expect(count(next, "Owner: The ferns need water")).toBe(1);
+    expect(next).not.toContain("You: Only the ferns do.");
+  });
+
+  test("goes along into the first thread of the chat, and is not told as news", async () => {
+    const { work, chatLane, ledger, typed, onCall } = await session({ isOn: false });
+    await typed("The ferns need water", "Noted.");
+    await onCall("List what needs water", "Only the ferns do.");
+    await work.restart(() => (chatLane.isOn = true));
+
+    const first = await typed("And the cat?", "She is fed.");
+    for (const words of ["The ferns need water", "List what needs water"])
+      expect(count(first, words)).toBe(1);
+    expect(first).not.toContain("BEGIN WHAT WAS SAID ELSEWHERE");
+    expect(ledger.operatorGeneration(MAC, "chat")?.threadGeneration).toBe(2);
+    // The work goes on in its own thread, and only hears what is new.
+    const next = await onCall("Who was fed?", "The cat was.");
+    expect(count(next, "Owner: And the cat?")).toBe(1);
+    expect(count(next, "The ferns need water")).toBe(1);
+  });
+
+  test("is told with its end if it failed", async () => {
+    const { work, ledger, typed, onCall } = await session();
+    const { socket } = await work.owner(MAC);
+    work.follow(["fails", "fails"]);
+    socket.send({ ...task(MAC, socket.epoch, "lost", "Water the cactus"), source: "desktop" });
+    await until(() => outcomes(ledger, MAC).at(-1)?.type === "TaskFailed");
+    const told = "Owner: Water the cactus (This request failed.";
+    expect(count(await onCall("List what needs water", "Only the ferns do."), told)).toBe(1);
+    expect(count(await onCall("Is that all?", "It is."), told)).toBe(1);
+    const own = await typed("And the cat?", "She is fed.");
+    expect(own).not.toContain(told);
+    expect(count(own, "ended without an answer")).toBe(1);
+    expect(count(await typed("Good", "Yes."), "ended without an answer")).toBe(1);
+  });
+
+  test("is told to the other also in a session that no other one may know of", async () => {
+    const { ledger, typed, onCall } = await session();
+    await typed("The ferns need water", "Noted.");
+    ledger.conversation.withhold(MAC);
+    const called = await onCall("List what needs water", "Only the ferns do.");
+    expect(count(called, "Owner: The ferns need water")).toBe(1);
+    expect(count(await typed("And the cat?", "She is fed."), "You: Only the ferns do.")).toBe(1);
+  });
+
+  test.each([
+    ["typed", "on a call", false],
+    ["typed", "on a call", true],
+    ["on a call", "typed", false],
+    ["on a call", "typed", true],
+  ] as const)(
+    "is told to the other if nobody knows whether it was sent (%s, asked %s, kept private: %s)",
+    async (from, _, isWithheld) => {
+      const { work, owner: device, typed, onCall } = await session({ isWithheld });
+      const [sent, asked] = from === "typed" ? [typed, onCall] : [onCall, typed];
+      const [name, args] = write("See you at eight");
+      await sent("Write to Nora", "It waits for you.", [[name, { ...args, wait: false }]]);
+      const owner = await device();
+      const answer = work.holdAnswers();
+      owner.approve(await owner.card());
+      await until(() => work.notes.length === 1);
+      // A daemon that closes waits for the answer, which one that is killed never gets.
+      const atKill = work.ledger.database.serialize();
+      answer();
+      await work.kill(atKill);
+      const unknown = "No answer came back, so nobody knows whether it went through.";
+      expect(count(await asked("Did it go out?", "Nobody knows."), unknown)).toBe(1);
+      expect(work.notes).toHaveLength(1);
+    },
+  );
+
+  test("is gone from both with a Reset", async () => {
+    const { ledger, typed, onCall } = await session();
+    await typed("The ferns need water", "Noted.");
+    await onCall("List what needs water", "Only the ferns do.");
+    reset(ledger, MAC);
+    for (const text of [await typed("Hello", "Hello."), await onCall("Hello again", "Hello.")])
+      expect(text).not.toContain("ferns");
+  });
+});
+
+test("what is typed during a call goes to the thread that works for the call", async () => {
+  const { work, ledger, begin, typed } = await session();
+  await typed("The ferns need water", "Noted.");
+  const { socket, hangUp } = await begin();
+  const ended = outcomes(ledger, MAC).length;
+  socket.send({ ...task(MAC, socket.epoch, "during", "And the cat?"), source: "desktop" });
+  await until(() => outcomes(ledger, MAC).length > ended);
+  await hangUp();
+  expect(laneOf(ledger, "during")).toBe("work");
+  expect(count(work.requests.at(-1)!.text, "Owner: The ferns need water")).toBe(1);
+});
+
+describe("helpers", () => {
+  test("of both threads are known in each, and only their own one instructs them", async () => {
+    const { work, ledger, helpers, holdWorkers, typed, onCall } = await session();
+    const release = holdWorkers();
+    await typed("Note the ferns", "On it.", [note("Ferns")]);
+    await onCall("Note the cat", "Will do.", [note("Cat")]);
+    expect(work.runtime.openWork(MAC)!.map(({ what, by }) => [what, by])).toEqual(
+      expect.arrayContaining([
+        ["Ferns", "helper"],
+        ["Cat", "helper"],
+      ]),
+    );
+
+    const cat = helpers().find(({ name }) => name === "Cat")!.id;
+    const asked = await typed("How is it going?", "Well.", [
+      ["list_agents"],
+      ["send_input", { target: cat, message: "Hurry" }],
+      ["wait_agent", { targets: [cat] }],
+      ["close_agent", { target: cat }],
+    ]);
+    expect(asked).toContain("Your other thread of this session, which started it.");
+    expect(count(asked, "belongs to your other thread of this session")).toBe(3);
+    expect(helpers().map(({ status }) => status)).toEqual(["running", "running"]);
+
+    release();
+    await until(() => helpers().every(({ status }) => status === "completed"));
+    // Each thread is told of both once. The second time it only stands where it was told.
+    for (const ask of [typed, onCall])
+      for (const words of ["Is it done?", "Really?"]) {
+        const text = await ask(words, "Yes.");
+        for (const name of ["Ferns", "Cat"]) expect(count(text, `] ${name}. Finished`)).toBe(1);
+      }
+    expect(ledger.subagents.sessionsAtWork()).toEqual([]);
+  });
+
+  test("of the other thread are not said to wait for nothing while their card is up", async () => {
+    const { work, owner: device, helpers, typed, onCall } = await session();
+    const [name, args] = write("See you at eight");
+    await onCall("Write to Nora", "It is on your screen.", [[name, { ...args, wait: false }]]);
+    await (await device()).card();
+    const looked = await typed("Is anything waiting for me?", "The message to Nora.", [
+      ["list_agents"],
+    ]);
+    expect(looked).toContain("It is on your screen.");
+    expect(count(looked, "This worker has an approval card waiting for the owner's answer")).toBe(
+      1,
+    );
+    expect(looked).not.toContain("This worker has no card waiting");
+
+    const owner = await device();
+    owner.approve(await owner.card());
+    await until(() => helpers().every(({ status }) => status === "completed"));
+    expect(work.notes).toEqual(["send_message See you at eight"]);
+    const after = await typed("Did it go out?", "Yes.");
+    expect(count(after, 'through \\"messenger\\" and approved it there')).toBe(1);
+  });
+
+  test("of the other thread go on when a request is cancelled", async () => {
+    const { work, ledger, helpers, holdWorkers, onCall } = await session();
+    const release = holdWorkers();
+    await onCall("Note the cat", "Will do.", [note("Cat")]);
+    const owner = await work.owner(MAC);
+    work.follow([
+      ["spawn_agent", { task_name: "Ferns", message: "Note Ferns", plugins: ["messenger"] }],
+    ]);
+    owner.socket.send({
+      ...task(MAC, owner.socket.epoch, "ferns", "Note the ferns"),
+      source: "desktop",
+    });
+    await until(() => helpers().length === 2);
+    expect(laneOf(ledger, "ferns")).toBe("chat");
+    owner.cancel("ferns");
+    await until(() => work.state("ferns") === "cancelled");
+    expect(helpers().map(({ name, status }) => [name, status])).toEqual([
+      ["Cat", "running"],
+      ["Ferns", "cancelled"],
+    ]);
+    release();
+    await until(() => helpers()[0]!.status === "completed");
+  });
+});
+
+/** The same, and somebody can call on it. */
+async function sessionWithCaller() {
+  const all = await session();
+  const { runtime, ledger } = all.work;
+  return Object.assign(all, {
+    /** They leave a message on this session, and hang up. */
+    async leaveMessage() {
+      const line = await connect(
+        runtime.port!,
+        MAC,
+        {
+          type: ledger.operatorGeneration(MAC) ? "resume" : "start",
+          owner: "desktop",
+          sessionChannel: "phone_call",
+          callerNumber: "+34600111222",
+          callDirection: "inbound",
+        },
+        `client-${MAC}`,
+      );
+      onCleanup(() => line.close());
+      await openCall(runtime, MAC, line.epoch, { sessionChannel: "phone_call" });
+      const ended = outcomes(ledger, MAC).length;
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: MAC,
+        providerSessionId: `rtc_${MAC}`,
+        providerCallId: "message",
+        name: "delegate_to_operator",
+        instruction: "Please ask for a call back about the lemon trees.",
+      });
+      await until(() => outcomes(ledger, MAC).length > ended);
+      await openAiCall(runtime, "DELETE", { sessionId: MAC, connectionEpoch: line.epoch });
+    },
+  });
+}
+
+describe("somebody who calls", () => {
+  test("does not get to work in a session that has a chat of the owner", async () => {
+    const { ledger, requests, typed, onCall, leaveMessage } = await sessionWithCaller();
+    await typed("The ferns need water", "Noted.");
+    await leaveMessage();
+    expect(requests).toHaveLength(1);
+    expect(ledger.isCallersThread(MAC)).toBe(false);
+    expect(count(await typed("Any calls?", "One."), "about the lemon trees")).toBe(1);
+    // Nothing of this session is told elsewhere any more, but its two threads know of each other.
+    const next = await onCall("List what needs water", "Only the ferns do.");
+    expect(count(next, "Owner: The ferns need water")).toBe(1);
+    expect(count(await typed("Good", "Yes."), "You: Only the ferns do.")).toBe(1);
+    reset(ledger, MAC);
+    for (const text of [await typed("Hello", "Hello."), await onCall("Hello again", "Hello.")])
+      expect(text).not.toContain("ferns");
+  });
+
+  test("before the owner used the session leaves it with one thread, which knows of the call", async () => {
+    const { ledger, typed, leaveMessage } = await sessionWithCaller();
+    await leaveMessage();
+    expect(ledger.isCallersThread(MAC)).toBe(true);
+    expect(await typed("Who wants a call back?", "Somebody.")).toContain("about the lemon trees");
+    expect(ledger.operatorGeneration(MAC, "chat")).toBeUndefined();
+  });
+});
+
+test("a stop after any commit of the first typed request neither repeats nor loses anything", async () => {
+  const { work, chatLane, ledger, typed, onCall } = await session({ isOn: false });
+  await typed("The ferns need water", "Noted.");
+  await onCall("List what needs water", "Only the ferns do.");
+  await work.restart(() => (chatLane.isOn = true));
+  const { copies, stop } = everyCommit(ledger.database);
+  await typed("And the cat?", "She is fed.");
+  stop();
+
+  expect(copies.length).toBeGreaterThan(5);
+  const seen = new Set<number>();
+  for (const [index, copy] of copies.entries()) {
+    await work.kill(copy);
+    const isEnded = () =>
+      work.ledger.database
+        .query("SELECT 1 FROM task_dispatches WHERE state NOT IN ('completed', 'failed') LIMIT 1")
+        .get() === null;
+    const isAsked = laneRequests(work.ledger) > 0;
+    await typed("Good night", "Good night.");
+    await until(isEnded);
+    const { text } = work.requests.findLast((request) => request.text.includes("Good night"))!;
+    const words = ["The ferns need water", "List what needs water", "And the cat?"];
+    const counts = words.map((asked) => count(text, asked));
+    expect([index, ...counts]).toEqual([index, 1, 1, Number(isAsked)]);
+    seen.add(counts[2]!);
+  }
+  // The daemon was stopped before and after it had the request.
+  expect(seen.size).toBe(2);
+}, 120_000);

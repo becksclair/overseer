@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import {
-  type OperatorAction,
   operatorModelSelectionSchema,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { claudeBrainRoute } from "./anthropic-foreground.ts";
 import {
+  BRAIN_FAILURES,
   BrainOperatorManager,
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
@@ -19,12 +20,22 @@ import {
   type SseEvent,
   startAnthropicFixture,
 } from "./testing/anthropic-fixture.ts";
+import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { run, untilTerminal } from "./testing/operator-fixture.ts";
 
 const selection = (model = "claude-sonnet-5-6", effort = "high") => ({
   instanceId: "anthropic",
   model,
   options: [{ id: "reasoningEffort", value: effort }],
+});
+
+/** An attachment as the daemon hands one over, with its text or picture. */
+const attached = (filename: string, mime: string, content: string) => ({
+  filename,
+  mime,
+  sizeBytes: Buffer.byteLength(content),
+  dataBase64: Buffer.from(content).toString("base64"),
+  sha256: createHash("sha256").update(content).digest("hex"),
 });
 
 const BODY = {
@@ -125,6 +136,7 @@ test("a Claude Brain runs its tools and sends only the pinned request", async ()
       "tools",
     ]);
     expect(request.beta?.split(",").toSorted()).toEqual([
+      "inline-tools-2026-09-15",
       "mid-conversation-output-config-2026-07-01",
       "thinking-binding-controls-2026-08-01",
     ]);
@@ -162,7 +174,95 @@ test("a Claude Brain is told what it did before a cut, ahead of what it said abo
   ]);
 });
 
-test("a Claude Brain can pass an upload on, and is told that it cannot open one", async () => {
+/** A tool that can be there in one request and gone in the next. */
+const toolNamed = (...names: string[]): OperatorToolBinding => ({
+  tools: names.map((name) => ({
+    name,
+    description: name,
+    inputSchema: operatorModelSelectionSchema.partial(),
+  })),
+  invoke: async () => "found",
+});
+
+test("a change of tools leaves what Claude has cached as it was", async () => {
+  const { fixture, manager } = await setup();
+  const operator = await manager.create("voice", 1, selection());
+  const ask = async (commandId: string, tools: OperatorToolBinding) => {
+    const events = (await operator.events())[Symbol.asyncIterator]();
+    await operator.dispatch({ kind: "prompt", text: commandId, commandId }, { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  };
+  await ask("c1", toolNamed("lookup"));
+  await ask("c2", toolNamed("lookup", "note"));
+  await ask("c3", toolNamed("note"));
+  await ask("c4", toolNamed("note"));
+  // The marker for the cache moves on, and the effort is always the last message.
+  const sent = fixture.requests.map(({ messages }) =>
+    messages
+      .slice(0, -1)
+      .map((message) => JSON.stringify(message).replace(/,"cache_control":\{[^}]*\}/gu, "")),
+  );
+  for (const [index, request] of fixture.requests.entries()) {
+    expect(request.effort).toBe("high");
+    expect(request.tools).toEqual(fixture.requests[0]!.tools);
+    expect(request.system).toEqual(fixture.requests[0]!.system);
+    if (index) expect(sent[index]!.slice(0, sent[index - 1]!.length)).toEqual(sent[index - 1]!);
+  }
+  const last = sent.at(-1)!.join("\n");
+  expect(last.match(/"type":"tool_addition"/gu)).toHaveLength(1);
+  expect(last.match(/"type":"tool_removal"/gu)).toHaveLength(1);
+});
+
+test("Claude goes on from a thread of another provider, with the whole prompt", async () => {
+  const codex = startCodexSseFixture();
+  cleanup.push(() => codex.stop());
+  const history = new Map<string, BrainTranscriptRecord[]>();
+  const transcripts = {
+    load: (id: string) => history.get(id) ?? [],
+    commit: (id: string, record: BrainTranscriptRecord) =>
+      void history.set(id, [...(history.get(id) ?? []), record]),
+  };
+  const prompt = "How she talks. ".repeat(500);
+  const { fixture, manager } = await setup({
+    transcripts,
+    credentialsFile: await fixtureCredentials(true),
+    baseUrl: codex.baseUrl,
+    foregroundSystemPrompt: (threadId) => `${threadId}: ${prompt}`,
+  });
+  codex.sign();
+  codex.callToolFor("Look it up", "lookup");
+  codex.answerTools("It is by the pond.");
+  const first = await manager.create("voice", 1, {
+    instanceId: "openai-codex",
+    model: "gpt-6.1-terra",
+    options: [],
+  });
+  const calls: unknown[] = [];
+  const tools = lookupTool(calls);
+  const events = (await first.events())[Symbol.asyncIterator]();
+  await first.dispatch({ kind: "prompt", text: "Look it up", commandId: "c1" }, { tools });
+  await untilTerminal(events);
+  history.set("voice/2", manager.continuedRecords(history.get("voice/1")!, "voice/2").records);
+
+  const next = await manager.create("voice", 2, selection("claude-sonnet-5-6", "medium"));
+  await run(next, "And now?");
+  const request = fixture.requests.at(-1)!;
+  expect(calls).toEqual(["lookup"]);
+  expect(request.effort).toBe("medium");
+  expect(request.thinking).toMatchObject({ type: "adaptive" });
+  const [system, ...others] = request.system as { text: string }[];
+  expect(others).toEqual([]);
+  expect(system!.text).toStartWith(`voice/2: ${prompt}`);
+  expect(request.dialogue).toEqual([
+    "user: Look it up",
+    expect.stringMatching(/^user: \[System update: .* lookup \(finished\)\. /),
+    "assistant: It is by the pond.",
+    "user: And now?",
+  ]);
+  expect(JSON.stringify(request.messages)).not.toMatch(/tool_use|tool_result|thinking/u);
+});
+
+test("a Claude Brain opens an upload, and has no other tool once it has", async () => {
   const history: unknown[] = [];
   const { fixture, manager } = await setup({
     transcripts: { load: () => [], commit: (_id, record) => void history.push(record) },
@@ -179,16 +279,22 @@ test("a Claude Brain can pass an upload on, and is told that it cannot open one"
         files: [{ reference: "upload:1", filename: "a.txt", mime: "text/plain", sizeBytes: 1 }],
         open: async () => {
           calls.push("opened");
-          return [];
+          // Claude calls one all the same.
+          fixture.callToolOnce("lookup");
+          return [attached("a.txt", "text/plain", "Twelve")];
         },
       },
     },
   );
   expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
-  expect(calls).toEqual([]);
+  expect(calls).toEqual(["opened"]);
   expect(JSON.stringify(history)).toContain("upload:1");
-  expect(JSON.stringify(history)).toContain("Only a Fireworks Brain model can look inside files");
-  expect(fixture.requests.at(-1)?.fields).toContain("tools");
+  expect(JSON.stringify(fixture.requests.at(-1)?.lastUserContent)).toContain("Twelve");
+  // The list of tools stays in the cache, and what is in it is taken away again.
+  const removed = JSON.stringify(fixture.requests.at(-1)?.messages).match(
+    /"tool_removal","tool":\{"type":"tool_reference","name":"\w+"/gu,
+  );
+  expect(removed?.map((text) => text.split('"').at(-2))).toEqual(["lookup", "open_attachments"]);
 });
 
 test("an answer from another model fails before any of it is delivered", async () => {
@@ -406,17 +512,122 @@ test("the route refuses other models, efforts, fields and beta features", async 
   expect(requestedModel(BODY, "claude-opus-5-6")).toBeUndefined();
 });
 
-test("an attachment is refused with the reason: only Fireworks models take them", async () => {
+test("a Claude Brain is given the owner's files", async () => {
   const { fixture, manager } = await setup();
   const operator = await manager.create("voice", 1, selection());
-  const answer = await operator.dispatch({
+  const picture = attached("b.png", "image/png", "not really a picture");
+  const events = (await operator.events())[Symbol.asyncIterator]();
+  await operator.dispatch({
     kind: "prompt",
     text: "Look",
     commandId: "c1",
-    attachments: [{ name: "a.txt", mediaType: "text/plain", data: "aGk=" }],
-  } as unknown as OperatorAction);
-  expect(answer).toMatchObject({ kind: "rejected", reason: expect.stringContaining("Fireworks") });
+    attachments: [attached("a.txt", "text/plain", "hi"), picture],
+  });
+  expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  const sent = fixture.requests.at(-1)?.lastUserContent;
+  expect(sent).toContainEqual(
+    expect.objectContaining({ type: "text", text: expect.stringContaining('"hi"') }),
+  );
+  expect(sent).toContainEqual(
+    expect.objectContaining({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: picture.dataBase64 },
+    }),
+  );
+});
+
+test("a refused request tells the owner why, and none of Anthropic's words", async () => {
+  const { fixture, manager, diagnostics } = await setup();
+  const refusals: [number, object, string][] = [
+    [401, { type: "authentication_error" }, BRAIN_FAILURES.claudeKey],
+    [403, { type: "permission_error" }, BRAIN_FAILURES.claudeKey],
+    [402, { type: "billing_error" }, BRAIN_FAILURES.claudeBilling],
+    [404, { type: "not_found_error" }, BRAIN_FAILURES.claudeModel],
+    [429, { type: "rate_limit_error" }, BRAIN_FAILURES.claudeRateLimit],
+    [
+      429,
+      { type: "rate_limit_error", details: { error_code: "enforced_spend_limit_reached" } },
+      BRAIN_FAILURES.claudeSpendLimit,
+    ],
+    [400, { type: "invalid_request_error" }, BRAIN_FAILURES.claudeRejected],
+    [500, { type: "api_error" }, BRAIN_FAILURES.provider],
+  ];
+  for (const [index, [status, error, reason]] of refusals.entries()) {
+    const body = { type: "error", error: { ...error, message: "private echo" } };
+    fixture.fail(status, JSON.stringify(body));
+    const operator = await manager.create("voice", index + 1, selection());
+    expect((await run(operator, "Question")).at(-1)).toMatchObject({
+      kind: "failed",
+      message: reason,
+    });
+    expect(fixture.requests).toHaveLength(index + 1);
+  }
+  expect(JSON.stringify(diagnostics)).not.toContain("private echo");
+});
+
+test("an answer that fails after it began tells the owner why", async () => {
+  const { fixture, manager } = await setup();
+  const failures: [SseEvent, string][] = [
+    [["error", { error: { type: "overloaded_error" } }], BRAIN_FAILURES.claudeBusy],
+    [["error", { error: { type: "rate_limit_error" } }], BRAIN_FAILURES.claudeRateLimit],
+    [["error", { error: { type: "api_error" } }], BRAIN_FAILURES.provider],
+    [stopping("refusal"), BRAIN_FAILURES.claudeDeclined],
+  ];
+  for (const [index, [failure, reason]] of failures.entries()) {
+    fixture.editStream((events) => [events[0]!, failure, ["message_stop", {}]]);
+    const operator = await manager.create("voice", index + 1, selection());
+    expect((await run(operator, "Question")).at(-1)).toMatchObject({
+      kind: "failed",
+      message: reason,
+    });
+  }
+});
+
+test("without a usable key nothing is sent, and the reason says so", async () => {
+  const { fixture, manager } = await setup({ anthropicKeyFile: "/nonexistent/anthropic.json" });
+  const operator = await manager.create("voice", 1, selection());
+  expect(await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" })).toMatchObject({
+    kind: "rejected",
+    reason: BRAIN_FAILURES.claudeNoKey,
+    unavailable: "credential-missing",
+  });
   expect(fixture.requests).toHaveLength(0);
+});
+
+test("a long Claude thread is summarized by its own model", async () => {
+  const { fixture, manager } = await setup({
+    compaction: { compactAtTokens: 500, backgroundTriggerTokens: 450, keepRecentTokens: 40 },
+  });
+  fixture.answer((asked) =>
+    asked.startsWith("Conversation turns to summarize:") || asked.startsWith("Previous summary:")
+      ? "Synthetic summary."
+      : "Noted.",
+  );
+  // The reported size of the context is what starts a compaction.
+  fixture.editStream((events) =>
+    events.map(([type, data]) => [
+      type,
+      type === "message_start"
+        ? {
+            message: {
+              ...(data.message as object),
+              usage: { input_tokens: 600, output_tokens: 1 },
+            },
+          }
+        : data,
+    ]),
+  );
+  const operator = await manager.create("voice", 1, selection("claude-sonnet-5-6", "medium"));
+  for (const text of ["turn one ", "turn two ", "turn three "]) {
+    const events = (await operator.events())[Symbol.asyncIterator]();
+    await operator.dispatch({ kind: "prompt", text: text.repeat(120), commandId: text });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  }
+  const summary = fixture.requests.find((request) =>
+    request.lastUserText.includes("Conversation turns to summarize:"),
+  );
+  expect(summary).toMatchObject({ model: "claude-sonnet-5-6", effort: "medium" });
+  expect(fixture.requests.at(-1)?.dialogue.join()).toContain("Synthetic summary.");
 });
 
 test("an ambient Anthropic setting stops a Claude Brain before it sends", async () => {

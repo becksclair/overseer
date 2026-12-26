@@ -128,6 +128,8 @@ export const onCleanup = (cleanup: () => unknown) => void cleanups.push(cleanup)
 export async function daemonParts(
   authenticate?: OperatorRuntimeOptions["authenticate"],
   fastmail?: OperatorRuntimeOptions["fastmailRead"],
+  /** Other models that a chat can run, besides the one it begins with. */
+  otherModels: readonly string[] = [],
 ) {
   const directory = mkdtempSync(join(tmpdir(), "brain-driver-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -159,8 +161,14 @@ export async function daemonParts(
     ledger.retireLegacyOperators();
     wrapBrain?.(brain.manager);
     const runtime = await createOperatorRuntime({
-      operators: new OperatorDrivers(t3, brain, (voiceSessionId, threadGeneration) =>
-        ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
+      operators: new OperatorDrivers(
+        t3,
+        {
+          ...brain,
+          alternatives: () => otherModels.map((model) => ({ provider: "openai-codex", model })),
+        },
+        (voiceSessionId, threadGeneration) =>
+          ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
       ),
       ledger,
       authenticate,

@@ -105,6 +105,12 @@ The exit status is 0 only when all three passed. It is 1 if any failed and 2 if 
 
 The command accepts only an `emulator-NNNN` serial, so it can never reach a phone. The emulator must run with `-read-only`, which discards everything the checks install and leaves the AVD as it was. Its changes go to `ANDROID_TMP`, so keep several gigabytes free there. Without that variable they go to `/tmp`, which is often held in memory. An emulator that crashes leaves its `emulator-*` files behind: delete the ones you created. If `mise` cannot install the pinned Java on the host, set `MISE_JAVA_VERSION` to an installed Java 21.
 
+## Go back to a version from before the operator lanes
+
+Schema 90 gives the typed chat its own operator thread, and no older version can open such a ledger. Before that step the daemon writes a copy next to the ledger, named `<ledger>.v89-before-operator-lanes` after the schema it had. If the copy fails, for example because the disk is full, the ledger stays as it was and the daemon stops with the reason. An older version still opens it. The next start tries again.
+
+To go back, quit Overseer, move the ledger aside, copy that file to its name and install the older version. What was recorded since the upgrade is only in the ledger that you moved aside. The copy also keeps conversations that are deleted after the upgrade, so remove it once you no longer need it.
+
 ## First installation and verification
 
 Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. On Linux, run `bun run release:linux --publishable --install` (or download `Overseer-X.Y.Z-linux-x64.tar.gz` from `stable/linux-x64.json`, extract `Overseer/` into `~/.local/opt/overseer`, symlink `~/.local/bin/overseer`, and install `com.heliasar.overseer.desktop`). If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json`, the Linux tarball from `url` in `stable/linux-x64.json`, and the APK from `url` in `stable/android.json`. Extract the desktop archive before installing it.

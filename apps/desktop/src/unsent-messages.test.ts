@@ -51,3 +51,13 @@ test("nothing is written over what could not be read", async () => {
   await expect(unsentForEach(device).clear()).rejects.toThrow("not read");
   expect(await unsentForEach(device).load(HOME)).toHaveLength(1);
 });
+
+test("the outbox learns which files the device could not read", async () => {
+  const device = deviceStore();
+  const waiting = message("Check the tide");
+  const missing = new Map([[waiting.taskId, ["tide.txt"]]]);
+  device.save = async () => missing;
+  const store = unsentForEach(device);
+  await store.load(HOME);
+  expect(await store.save(HOME, [waiting])).toEqual(missing);
+});

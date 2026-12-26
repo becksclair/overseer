@@ -253,6 +253,24 @@ export class AttachmentStore {
     return { filename, mime, bytes: await this.bytes(record) };
   }
 
+  /**
+   * Uploads the files of a message again, as the owner sent them, for another command to bring.
+   * Returns their IDs. Unused copies expire like any upload that nothing brought.
+   */
+  async copy(
+    message: { sessionId: string; attachments: readonly AttachmentMetadata[] },
+    to: { sessionId: string; ownerId: string; epoch: number },
+  ): Promise<string[]> {
+    const copies: string[] = [];
+    for (const { id } of message.attachments) {
+      const file = await this.submitted(message.sessionId, id, true);
+      if (!file) throw new Error("A file of that message is gone");
+      const { filename, bytes } = file;
+      copies.push((await this.upload({ ...to, filename, body: new Response(bytes).body })).id);
+    }
+    return copies;
+  }
+
   /** Names files as the owner sent them: a HEIC photo itself, not the JPEG that stands in for it. */
   async describeSent(files: readonly AttachmentMetadata[]) {
     const described: OperatorUploads["files"][number][] = [];

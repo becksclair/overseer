@@ -26,6 +26,8 @@ export type HeldTask = {
   isEnding?: boolean;
   /** This device could not store its files, so they do not survive closing the app. */
   isLosingFiles?: boolean;
+  /** Files omitted from an otherwise successful save. */
+  unstoredFiles?: string[];
 };
 
 /**
@@ -163,6 +165,8 @@ export function createChatProjection() {
             ...key,
             id: event.eventId + ":submission",
             role: "user",
+            typed: true,
+            ...(event.payload.repeats && { repeats: event.payload.repeats }),
             text: submission.text,
             assets: submission.attachments.map(({ id, filename: title, mime }) => ({
               id,
@@ -236,11 +240,13 @@ export function createChatProjection() {
           ...finishTask(event.taskId),
           { ...activity(event.payload.reason || "Cancelled"), endsTask: true },
         ];
-      case "TaskFailed":
+      case "TaskFailed": {
+        const { message: text, sendAgain } = event.payload;
         return [
           ...finishTask(event.taskId),
-          { ...key, role: "error", text: event.payload.message, endsTask: true },
+          { ...key, role: "error", text, endsTask: true, ...(sendAgain && { sendAgain }) },
         ];
+      }
       case "SessionError":
         if (event.taskId) replies.delete(event.taskId);
         return [{ ...key, role: "error", text: event.payload.message }];

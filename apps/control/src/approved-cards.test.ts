@@ -107,8 +107,8 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
       };
     },
     /** The thread records a prompt. */
-    record: (commandId: string) =>
-      transcripts.commit(brainThreadId(SESSION, 1), {
+    record: (commandId: string, generation = 1) =>
+      transcripts.commit(brainThreadId(SESSION, generation), {
         kind: "message",
         payload: JSON.stringify({ commandId, message: { role: "user", content: "Hello" } }),
       }),
@@ -183,6 +183,28 @@ test("a prompt that never reached the thread counts as not told after a restart"
   third.news()!.accepted("read");
   at.record("read");
   expect(at.start().news()).toBeUndefined();
+});
+
+test("a thread that takes the place of another one is told only what it does not have", async () => {
+  const at = conversation();
+  const { approvals, approve } = at.start();
+  const send = async (text: string, by: string) => {
+    await approve(message(Promise.resolve("refused"), text));
+    await until(() => approvals.cards(SESSION, 1).every(({ state }) => state === "refused"));
+    approvals.news(SESSION, 1)!.accepted(by);
+  };
+  await send("In a prompt", "prompt");
+  await send("With a tool call", "call");
+  // The prompts of a thread go on in the next one, and its tool calls do not.
+  at.record("prompt");
+  at.record("prompt", 2);
+  approvals.goOn(SESSION, 1, 2);
+  expect(approvals.cards(SESSION, 1)).toEqual([]);
+  const cards = approvals.cards(SESSION, 2);
+  const news = approvals.news(SESSION, 2)!;
+  expect(cards.map(({ told }) => told?.by)).toEqual(["prompt", undefined]);
+  news.accepted("again");
+  expect(approvals.news(SESSION, 2)).toBeUndefined();
 });
 
 test.each<[string, Promise<OwnCallOutcome> | undefined, string]>([
@@ -422,7 +444,7 @@ describe("a card for what the owner approved before", () => {
     const at = conversation();
     const { send, approvals } = at.start();
     const pocket = conversation(at.ledger, "pocket").start(approvals);
-    const elsewhere = () => approvals.elsewhere("pocket").map(({ state }) => state);
+    const elsewhere = () => approvals.elsewhere("pocket", 1).map(({ state }) => state);
     const done = Promise.resolve("done" as const);
     const isDone = (count: number) =>
       until(() => approvals.cards(SESSION, 1).filter((c) => c.state === "done").length === count);
@@ -473,7 +495,7 @@ test.each([
     await approve({ isOwnTool: true, ownOutcome: Promise.resolve(state as OwnCallOutcome) });
     await until(() => approvals.cards(SESSION, 1)[0]?.state === state);
     approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
-    expect(approvals.elsewhere("pocket")).toMatchObject([{ state, isKnown }]);
+    expect(approvals.elsewhere("pocket", 1)).toMatchObject([{ state, isKnown }]);
   },
 );
 
@@ -482,9 +504,9 @@ test("another device is told of an unknown send until a later one was done", asy
   const pocket = conversation(at.ledger, "pocket");
   await at.start().send(never);
   const next = pocket.start();
-  const told = () => next.approvals.elsewhere("pocket").map(({ state }) => state);
+  const told = () => next.approvals.elsewhere("pocket", 1).map(({ state }) => state);
   expect(told()).toEqual(["unknown"]);
-  expect(next.approvals.elsewhere(SESSION)).toEqual([]);
+  expect(next.approvals.elsewhere(SESSION, 1)).toEqual([]);
   await next.send(Promise.resolve("done"));
   await until(() => next.approvals.cards("pocket", 1)[0]?.state === "done");
   expect(told()).toEqual([]);

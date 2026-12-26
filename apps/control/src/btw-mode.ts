@@ -113,7 +113,7 @@ export function readBtwContextSnapshot(
     .query<{ context_start_sequence: number | null }, [string]>(`
       SELECT context_start_sequence
       FROM operator_thread_bindings
-      WHERE voice_session_id = ? AND status = 'active'
+      WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
     `)
     .get(sessionId);
   let contextStartSequence: number;

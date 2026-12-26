@@ -179,6 +179,7 @@ async function played(how: Played) {
     cardIfShown: async () => ({ approve: () => {} }),
     drafts: () => [...made],
     toolCalls: () => [],
+    modelsUsed: () => [],
     refusedWhatsApp: () => 0,
     foreignEdits: async () => [],
     computerIdle: () => undefined,

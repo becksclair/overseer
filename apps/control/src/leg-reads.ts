@@ -81,6 +81,11 @@ const takers = new WeakMap<Database, Takers>();
 export const onWithdrawn = (database: Database, take: Takers): void =>
   void takers.set(database, take);
 
+/** What transactions failed with, each of which left nothing behind. */
+const undone = new WeakSet<object>();
+/** Whether this comes from a transaction that was taken back whole. */
+export const wasUndone = (error: unknown) => error instanceof Error && undone.has(error);
+
 /** One commit for everything a withdrawal changes. Running threads hear of it only afterwards. */
 export function inOneTransaction<T>(database: Database, work: () => T): T {
   if (database.inTransaction) return database.transaction(work)();
@@ -89,6 +94,7 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
     result = database.transaction(work).immediate();
   } catch (error) {
     untold.delete(database);
+    if (error instanceof Error) undone.add(error);
     throw error;
   }
   const withdrawn = untold.get(database);
@@ -109,12 +115,14 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
 /**
  * Records what a thread is about to open, together with what that work was given by others. Of what is
  * the session's own, only recaps and the words of its calls are recorded, which can be found to be
- * kept out later. What the work may never have been given stays uncertain.
+ * kept out later. What the work may never have been given stays uncertain. `beside` is the other
+ * thread of the session, if its answers are among what is opened: they can repeat what that one read.
  */
 export function recordLegReads(
   database: Database,
   { sessionId, threadId }: Thread,
   opened: readonly Opened[],
+  beside?: string,
 ): void {
   const slash = threadId.lastIndexOf("/");
   const { after } = database
@@ -144,6 +152,15 @@ export function recordLegReads(
         Number(isRecorded),
       );
     }
+    if (beside)
+      database
+        .query(`
+          INSERT INTO leg_reads
+          SELECT session_id, ?, ?, source_session_id, pointer_id, uncertain FROM leg_reads
+          WHERE thread_id = ?
+          ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
+        `)
+        .run(threadId, after, beside);
   })();
 }
 
