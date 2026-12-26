@@ -1969,6 +1969,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     locationDisabled?: boolean;
     pendingMotion?: PendingMotionUpdate;
     calendar?: DeviceCalendar;
+    /** When the device sent it. */
+    calendarAtMs?: number;
     /** Which of the device's calendars that covers. */
     calendarScope?: string;
   };
@@ -3951,6 +3953,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
+  /** Only what was asked on a call has a delegation. What the owner types during one has none. */
+  const isFromCall = (asked: Pick<TaskDispatch, "sessionId" | "taskId">) =>
+    ledger.delegationForTask(asked.sessionId, asked.taskId) !== null;
   const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
     const { sessionId } = task;
     const voice = currentVoice(sessionId);
@@ -3972,7 +3977,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
     if (scene) task.holdsOthersText = true;
-    const calendar = callCalendarContext(voice?.ambient?.slots, voiceNoteTag(sessionId));
+    const calendar = callCalendarContext(
+      voice?.ambient?.slots,
+      isFromCall(task) ? voiceNoteTag(sessionId) : undefined,
+    );
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
@@ -4022,7 +4030,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       listsInNotes: !!options.dashboardRead?.(),
       usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
       voiceHas: [...complete, ...partial],
-      voiceAnswersCalendar: heldCalendars(slots).length > 0,
+      voiceAnswersCalendar: isFromCall(task) && heldCalendars(slots).length > 0,
       ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
     });
     return { text, accepted };
@@ -6421,7 +6429,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             facts = turnSourceFacts(
               task,
               (rights === "held" && tools && task.requestTools?.names) || new Set(),
-              ledger.delegationForTask(task.sessionId, task.taskId) ? "read-only" : undefined,
+              isFromCall(task) ? "read-only" : undefined,
               !!tools && rights === "suspended",
             );
           const safeAction: Extract<OperatorAction, { kind: "prompt" }> = {
@@ -7727,6 +7735,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 return;
               const changed = snapshot !== null && intent.calendar !== undefined;
               intent.calendar = snapshot ?? undefined;
+              intent.calendarAtMs = Date.now();
               intent.calendarScope = scope;
               const connection = openAiConnections.get(sessionId);
               const ambient = creatingOpenAiCalls.get(sessionId)?.ambient ?? connection?.ambient;
@@ -11902,13 +11911,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
-        const { source, items, isNews } = message;
+        const { source, items, quoted, isNews } = message;
+        const about = [...items, ...quoted];
         const byText = new Map(items.map((item) => [item.text, item]));
         noteFading(
           connection,
           message.texts.map((text) => byText.get(text) ?? { text }),
         );
-        const found = ambientSources(ledger.database, sessionId, source, items);
+        const found = ambientSources(ledger.database, sessionId, source, about);
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
         const sources = isUnrecorded ? [] : found;
@@ -11940,7 +11950,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (
                 !withdraws &&
                 (message.trust !== "owner_memory" ||
-                  (source === "episodes" && tellsOutsideRecap(ledger.database, items)))
+                  (source === "episodes" && tellsOutsideRecap(ledger.database, about)))
               )
                 connection.privateStartup = true;
               return true;
@@ -12185,7 +12195,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const intent = androidCallIntents.get(sessionId);
     const snapshot = intent?.calendar;
     if (!snapshot || intent.ended) return;
-    const items = deviceCalendarItems(snapshot, locale ?? "en", timeZone);
+    const { calendarAtMs } = intent;
+    const items = deviceCalendarItems(snapshot, locale ?? "en", timeZone, Date.now(), calendarAtMs);
     slots.update({
       source: "deviceCalendar",
       outcome: snapshot.overflow ? "overflow" : snapshot.events.length ? "fresh" : "empty",

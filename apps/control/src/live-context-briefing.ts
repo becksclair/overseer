@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { isPrivatePersona } from "@overseer/personas";
-import { areNamed, type VoiceLocale } from "@overseer/protocol";
+import type { VoiceLocale } from "@overseer/protocol";
 import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import {
@@ -12,10 +12,11 @@ import {
   type CallEpisodeSummary,
 } from "./call-episodes.ts";
 import {
+  calendarNotCovered,
   googleCalendarReadToolName,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
-import { eventMarks, eventVersion, foldTitle, reachItem } from "./device-calendar.ts";
+import { eventMarks, eventVersion, foldTitle, reachItem, startOfDay } from "./device-calendar.ts";
 import type { EndedWork } from "./ended-work.ts";
 import {
   ownerCardEntries,
@@ -25,6 +26,9 @@ import {
 import {
   AmbientSlots,
   calendarOutdatesCalls,
+  isKnownOf,
+  isOwners,
+  isWhole,
   statedBy,
   type AmbientItem,
   type AmbientOutcome,
@@ -61,12 +65,42 @@ const LOCAL_NOTES_GRACE_MS = 25;
 const FAST_CACHE_TTL_MS = 60_000;
 const DOSSIER_CACHE_TTL_MS = 180_000;
 const CALENDAR_RANGE_MS = 36 * 60 * 60_000;
-/** Told with the plans. Without it nobody on the call knows that a gap between them is free. */
-const CALENDAR_REACH: Record<VoiceLocale, string> = {
-  en: "Besides the plans you have been told, her Google calendar shows nothing in the next 36 hours, except that focus and out-of-office blocks are never listed. Changes reach you by themselves, so nothing is left to check in it. What comes later is not known on this call.",
-  "es-ES":
-    "Aparte de los planes que ya te han dicho, su Google Calendar no muestra nada en las próximas 36 horas, aunque los bloques de concentración y de ausencia nunca salen. Los cambios te llegan solos, así que no queda nada que comprobar en él. Lo que viene después no se sabe en esta llamada.",
-};
+/**
+ * Told with the plans, so that it is known what a gap between them means. It claims only what a look
+ * found, and when.
+ */
+const calendarReach = {
+  en: {
+    read: (when, without) =>
+      `Read ${when}. In the 36 hours from then, the one Google calendar that Bex selected lists nothing besides the plans you have been told. It leaves out ${without}, so a gap in it is not known to be free. What comes later is unknown here too, and nothing on this call can look it up.`,
+    cut: (when) =>
+      `Read ${when}, but it was cut short. More events follow the plans you were given from it. What comes after them is unknown here, and nothing on this call can look it up.`,
+    cutAtOnce: (when) =>
+      `Read ${when}, but it was cut short before the first plan. There are more events, so what is in it is unknown here, not empty, and nothing on this call can look it up.`,
+    inDoubt: (when) =>
+      `Last read ${when}. Later tries failed, so what is in it now is unknown, not empty. What you were given from it may have changed since, and nothing on this call can look it up.`,
+    unread: () =>
+      "The Google calendar that Bex selected could not be read. What is in it is unknown here, not empty, and nothing on this call can look it up.",
+  },
+  "es-ES": {
+    read: (when, without) =>
+      `Leído ${when}. En las 36 horas siguientes, el único calendario de Google que eligió Bex no muestra nada aparte de los planes que ya te han dicho. No incluye ${without}, así que no se sabe si un hueco está libre. Lo que viene después tampoco se sabe aquí, y en esta llamada no hay nada con que consultarlo.`,
+    cut: (when) =>
+      `Leído ${when}, pero quedó cortado. Después de los planes que te dio hay más citas. Lo que viene luego no se sabe aquí, y en esta llamada no hay nada con que consultarlo.`,
+    cutAtOnce: (when) =>
+      `Leído ${when}, pero quedó cortado antes del primer plan. Hay más citas, así que no se sabe qué hay en él, no es que esté vacío, y en esta llamada no hay nada con que consultarlo.`,
+    inDoubt: (when) =>
+      `Leído por última vez ${when}. Los intentos posteriores fallaron, así que no se sabe qué hay en él ahora, no es que esté vacío. Lo que te dio puede haber cambiado, y en esta llamada no hay nada con que consultarlo.`,
+    unread: () =>
+      "No se ha podido leer el calendario de Google que eligió Bex. No se sabe qué hay en él, no es que esté vacío, y en esta llamada no hay nada con que consultarlo.",
+  },
+} satisfies Record<
+  VoiceLocale,
+  Record<
+    "read" | "cut" | "cutAtOnce" | "inDoubt" | "unread",
+    (when: string, without: string) => string
+  >
+>;
 
 export const STARTUP_HINDSIGHT_DOSSIER_QUERY =
   "Bex profile identity work projects people relationships preferences shorthand communication style ongoing priorities";
@@ -506,9 +540,7 @@ export function coveredAreas(knowledge: {
 const ownRecords = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "reminders"]);
 /** Her own memory and records, unless a memory repeats what someone else claimed. */
 const isTrusted = (source: AmbientSource, items: readonly AmbientItem[]) =>
-  items.every(({ isOwn }) => isOwn) ||
-  (ownRecords.has(source) &&
-    items.every(({ sources = [] }) => areNamed(sources) && sources.length === 0));
+  ownRecords.has(source) && items.every(isOwners);
 
 export type OwnerBriefing = {
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
@@ -1038,16 +1070,18 @@ function formatEventSpan(
 function calendarItems(
   events: readonly LiveContextCalendarEvent[],
   hasMore: boolean,
-  nowMs: number,
+  { nowMs, readAtMs }: { nowMs: number; readAtMs: number },
   timeZone: string | undefined,
   locale: VoiceLocale = "en",
 ): AmbientItem[] {
+  const instant = ({ allDay }: LiveContextCalendarEvent, at: string) =>
+    allDay ? startOfDay(at, timeZone) : Date.parse(at);
   const windowEndMs = nowMs + CALENDAR_RANGE_MS;
   const items = new Map<string, AmbientItem>();
   for (const event of events) {
     if (event.status === "cancelled") continue;
-    const startMs = Date.parse(event.start);
-    const endMs = event.endExclusive ? Date.parse(event.endExclusive) : startMs;
+    const startMs = instant(event, event.start);
+    const endMs = event.endExclusive ? instant(event, event.endExclusive) : startMs;
     const effectiveEnd = Number.isFinite(endMs) ? Math.max(startMs, endMs) : startMs;
     if (Number.isFinite(startMs) && (effectiveEnd < nowMs - 15 * 60_000 || startMs > windowEndMs))
       continue;
@@ -1070,19 +1104,14 @@ function calendarItems(
     });
   }
   const last = events.at(-1);
-  if (hasMore && last && !(Date.parse(last.start) > windowEndMs))
-    items.set("more", {
-      key: "more",
-      // It comes and goes with the page, which is not news.
-      sinceMs: Infinity,
-      untilMs: 0,
-      text:
-        locale === "es-ES"
-          ? "Después de estas hay más citas que no tienes. Lo que viene luego no se sabe en esta llamada."
-          : "More events follow these that you were not given. What comes after them is not known on this call.",
-    });
-  else items.set("reach", reachItem(CALENDAR_REACH[locale]));
-  return [...items.values()];
+  const isCut = hasMore && !(last && instant(last, last.start) > windowEndMs);
+  const say = calendarReach[locale];
+  const when = formatEventTime(new Date(readAtMs).toISOString(), false, timeZone, locale);
+  const without = new Intl.ListFormat(locale, { type: "conjunction" });
+  const reach = isCut
+    ? reachItem("calendar", "cut", (items.size ? say.cut : say.cutAtOnce)(when))
+    : reachItem("calendar", "read", say.read(when, without.format(calendarNotCovered[locale])));
+  return [...items.values(), reach];
 }
 
 function reminderItems(
@@ -1342,7 +1371,11 @@ export class LiveContextBriefingBuilder {
   ): ReadonlyMap<BriefingSource, Promise<void>> {
     const read = this.#context(call, call.signal, call.fresh);
     const tasks = new Map<BriefingSource, Promise<void>>();
-    const start = (source: BriefingSource, load: () => Loaded | Promise<Loaded>) => {
+    const start = (
+      source: BriefingSource,
+      load: () => Loaded | Promise<Loaded>,
+      onFailure?: () => readonly AmbientItem[],
+    ) => {
       if (call.sources && !call.sources.includes(source)) return;
       const startedAt = performance.now();
       const settle = (loaded: Loaded) =>
@@ -1357,9 +1390,10 @@ export class LiveContextBriefingBuilder {
         });
       tasks.set(
         source,
-        untilAborted((async () => load())(), read.signal).then(settle, () =>
-          settle({ outcome: failure(read.signal), items: [] }),
-        ),
+        untilAborted((async () => load())(), read.signal).then(settle, () => {
+          const outcome = failure(read.signal);
+          settle({ outcome, items: (outcome !== "cancelled" && onFailure?.()) || [] });
+        }),
       );
     };
 
@@ -1398,7 +1432,11 @@ export class LiveContextBriefingBuilder {
     start("groceries", () => list("groceries", "Groceries"));
     start("shopping", () => list("shopping", "Shopping"));
     start("recall", () => this.#recall(read));
-    start("calendar", () => this.#calendar(read));
+    start(
+      "calendar",
+      () => this.#calendar(read),
+      () => this.#calendarFailed(read),
+    );
     start("threads", () => this.#threads(read));
     start("rules", () => this.#rules(read));
     start("episodes", () => this.#episodes(read));
@@ -1556,13 +1594,18 @@ export class LiveContextBriefingBuilder {
     const told = statedBy(included.get("calendar") ?? []);
     const isKnown = (source: AmbientSource) => {
       const written = new Set(included.get(source)?.map(({ key }) => key));
-      return of(source).every(
-        ({ key, version, text }) =>
-          written.has(key) || (source === "deviceCalendar" && told.has(version ?? text)),
+      return (
+        isWhole(source, of(source)) &&
+        of(source).every(
+          ({ key, version, text }) =>
+            written.has(key) || (source === "deviceCalendar" && told.has(version ?? text)),
+        )
       );
     };
     const [complete, partial] = [true, false].map((all) =>
-      [...known.keys()].filter((source) => isKnown(source) === all),
+      [...known]
+        .filter(([source, items]) => isKnownOf(source, items) && isKnown(source) === all)
+        .map(([source]) => source),
     ) as [AmbientSource[], AmbientSource[]];
     const covered = coveredAreas({ complete, partial });
     const counts = [...known].map(
@@ -1573,7 +1616,9 @@ export class LiveContextBriefingBuilder {
     return {
       included,
       coveredAreas: covered,
-      hasUntrustedExternal: [...included].some(([source, items]) => !isTrusted(source, items)),
+      hasUntrustedExternal: [...included].some(
+        ([source, items]) => !isTrusted(source, items) && items.some(({ isOwn }) => !isOwn),
+      ),
       ...(instructionsBlock && {
         instructionsBlock,
         diagnosticSummary: `${Buffer.byteLength(instructionsBlock, "utf8")} B, covers=[${covered.join(",")}] (${counts.join(", ")})`,
@@ -1836,11 +1881,11 @@ export class LiveContextBriefingBuilder {
       fetchedAt?: number,
     ) => ({
       ...found(
-        calendarItems(events, hasMore, nowMs, zone, locale),
+        calendarItems(events, hasMore, { nowMs, readAtMs: fetchedAt ?? nowMs }, zone, locale),
         fetchedAt === undefined ? undefined : fetchedAt + FAST_CACHE_TTL_MS,
       ),
       // That there are no plans is told too, and is still nothing found.
-      ...(!events.length && { outcome: "empty" as const }),
+      ...(!events.length && !hasMore && { outcome: "empty" as const }),
       ...(hasMore && { reaches: events.at(-1)?.start ?? "" }),
     });
     if (fixture) return load({ events: fixture.calendarEvents, hasMore: false });
@@ -1878,6 +1923,15 @@ export class LiveContextBriefingBuilder {
     const value = { events, hasMore: data.hasMore === true || data.truncated === true };
     this.#calendarCache = latest(this.#calendarCache, { value, fetchedAt: nowMs });
     return load(value, nowMs);
+  }
+
+  /** What a look that failed says. Whoever holds what the last one found waits before they tell it. */
+  #calendarFailed({ zone, locale }: Read): readonly AmbientItem[] {
+    const readAtMs = this.#calendarCache?.fetchedAt;
+    const say = calendarReach[locale];
+    if (readAtMs === undefined) return [reachItem("calendar", "unread", say.unread())];
+    const when = formatEventTime(new Date(readAtMs).toISOString(), false, zone, locale);
+    return [reachItem("calendar", "unread", say.inDoubt(when))];
   }
 
   async #threads({ nowMs, signal, locale, fresh }: Read): Promise<Loaded> {

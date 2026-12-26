@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { VoiceLocale } from "@overseer/protocol";
 import type { AmbientItem } from "./ambient-context.ts";
+import { wallClock } from "./reminders.ts";
 
 const dayNumber = (s: string) => Date.parse(s) / 86_400_000;
 const day = z.iso.date();
@@ -96,20 +97,45 @@ export function timeUntilPlans(
     });
 }
 
-/** Told with the plans. Without it nobody on the call knows that a gap between them is free. */
-const REACH: Record<VoiceLocale, string> = {
-  en: "Besides the plans you have been told, the calendar of this device shows nothing from two days ago to three days ahead. Changes reach you by themselves, so nothing is left to check in it. Its other days are not known on this call.",
-  "es-ES":
-    "Aparte de los planes que ya te han dicho, el calendario de este dispositivo no muestra nada desde hace dos días hasta dentro de tres. Los cambios te llegan solos, así que no queda nada que comprobar en él. Sus otros días no se saben en esta llamada.",
+/**
+ * Told with the plans, so that it is known what a gap between them means. A locked phone holds
+ * changes back, so this says only what was sent, and when.
+ */
+const REACH: Record<VoiceLocale, (when: string) => string> = {
+  en: (when) =>
+    `This device sent its shared calendars on ${when}. From two days before that to three days after it, they showed nothing besides the plans you have been told. A later change can be missing. Their other days are unknown here, and nothing on this call can look them up.`,
+  "es-ES": (when) =>
+    `Este dispositivo envió los calendarios que comparte el ${when}. Desde dos días antes hasta tres días después no mostraban nada aparte de los planes que ya te han dicho. Puede faltar un cambio posterior. Sus otros días no se saben aquí, y en esta llamada no hay nada con que consultarlos.`,
 };
-/** How far a calendar reaches is no plan, so it is never told as new, moved or cancelled. */
-export const reachItem = (text: string): AmbientItem => ({
+/**
+ * How far a calendar was read, or why nobody knows. It is no plan, so it is never told as new, moved
+ * or cancelled, and only once while it stays the same.
+ */
+export const reachItem = (
+  source: "calendar" | "deviceCalendar",
+  how: "read" | "cut" | "unread",
+  text: string,
+): AmbientItem => ({
   key: "reach",
+  version: `${source} ${how}`,
   text,
   isOwn: true,
+  ...(how === "read" && { isReach: true }),
+  // That a read failed says nothing of what is held, so it does not go stale with it.
+  ...(how === "unread" && { freshUntilMs: Infinity }),
   sinceMs: Infinity,
   untilMs: 0,
 });
+
+/** When a date without a time begins where the owner is. */
+export function startOfDay(date: string, timeZone?: string): number {
+  const utc = Date.parse(date.slice(0, 10));
+  if (Number.isNaN(utc)) return utc;
+  const zone = timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const offsetAt = (instant: number) => Date.parse(`${wallClock(instant, zone)}Z`) - instant;
+  // The clocks can change between that instant in UTC and the one in the zone.
+  return utc - offsetAt(utc - offsetAt(utc));
+}
 
 /** Keep all-day dates in the device calendar's date domain, including across DST. */
 export function deviceCalendarItems(
@@ -117,6 +143,7 @@ export function deviceCalendarItems(
   locale: VoiceLocale,
   timeZone?: string,
   now = Date.now(),
+  sentAtMs = now,
 ): AmbientItem[] {
   if (snapshot.overflow) return [];
   const es = locale === "es-ES";
@@ -144,11 +171,12 @@ export function deviceCalendarItems(
   const format = (s: string) => date.format(Date.parse(s)) + " " + clock.format(Date.parse(s));
   const rows = snapshot.events
     .flatMap((event) => {
-      const start = Date.parse(event.start),
-        end = Date.parse(event.endExclusive);
+      const instant = (at: string) => (event.allDay ? startOfDay(at, timeZone) : Date.parse(at));
+      const start = instant(event.start),
+        end = instant(event.endExclusive);
       const first = event.allDay ? event.start : date.format(start);
       const last = event.allDay
-        ? new Date(end - 1).toISOString().slice(0, 10)
+        ? new Date(Date.parse(event.endExclusive) - 1).toISOString().slice(0, 10)
         : date.format(end - 1);
       if (dayNumber(first) > center + 3 || dayNumber(last) < center - 2) return [];
       const past = event.allDay ? last < today : end <= now;
@@ -199,5 +227,6 @@ export function deviceCalendarItems(
       untilMs: end,
     });
   }
-  return [...items.values(), reachItem(REACH[locale])];
+  const sentAt = format(new Date(sentAtMs).toISOString());
+  return [...items.values(), reachItem("deviceCalendar", "read", REACH[locale](sentAt))];
 }

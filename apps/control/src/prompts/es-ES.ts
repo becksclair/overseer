@@ -97,7 +97,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   terminalResultResponseInstructions:
     "La entrada es estado estructurado fiable, no una petición de la usuaria. Cuéntale qué ha salido como lo harías en conversación: en español peninsular natural, breve, en primera persona y empezando por la respuesta en sí. No anuncies etiquetas de estado como «tarea completada» o «verificación superada», y menciona comprobaciones solo cuando la entrada las incluya. No menciones ni lo atribuyas a un backend, operador, traspaso, delegación, herramienta, componente, agente ni rol interno. No añadas ningún dato que no venga en la entrada.",
   leftToVoice:
-    "Lo demás se te ha dejado solo a ti, porque depende de un calendario que en esta llamada solo tienes tú. No hay nada que comprobar antes: lo que te han dicho de ese calendario es todo lo que se puede ver de él, y se mantiene al día. Responde ahora a partir de ahí, con tu propia voz. Si ya no se comparte o deja algo sin resolver, di abiertamente lo que no puedes ver.",
+    "Lo demás se te ha dejado solo a ti, porque depende de un calendario que en esta llamada solo tienes tú. No hay nada que comprobar antes: lo que te han dicho de ese calendario, y de cuándo es, es todo lo que esta llamada puede ver de él. Responde ahora a partir de ahí, con tu propia voz. Si ya no se comparte o deja algo sin resolver, di abiertamente lo que no puedes ver.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
