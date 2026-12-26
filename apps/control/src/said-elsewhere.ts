@@ -24,7 +24,14 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { saidPiece } from "./said-reads.ts";
-import { eventSources, hiddenReplies, lentSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import {
+  eventSources,
+  hiddenReplies,
+  LATER_WORDS_NOT_SHOWN,
+  lentSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
+import { shownTurns } from "./spoken-order.ts";
 
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
@@ -115,7 +122,10 @@ type Entry = {
   place: string;
   /** Scrubbed, with who said it. */
   text: string;
-  /** How a request ended that has no answer. It stays when the text is shortened. */
+  /**
+   * How a request ended that has no answer, or that later words are missing. It stays when the text
+   * is shortened.
+   */
   note: string;
   /** Whether the words themselves are in it, and not only a note in their place. */
   isGiven: boolean;
@@ -293,6 +303,44 @@ const WATCHED = `${WATCHED_TURNS} OR e.event_type = 'TaskAccepted' AND NOT EXIST
     AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")}))`;
 
 /**
+ * The owner's turns that were told before and have been followed since, in these parts of the leg, by
+ * words that are not shown. They were told without a sign of that.
+ */
+function toldBeforeHidden(
+  database: Database,
+  { sessionId, archived }: Leg,
+  gaps: readonly Span[],
+  isOwn: boolean,
+) {
+  const isNew = (sequence: number) => gaps.some(([from, to]) => sequence > from && sequence <= to);
+  const hidden = new Set(
+    database
+      .query<{ sequence: number }, [string, string]>(`
+        SELECT e.sequence FROM json_each(?2) gap JOIN session_events e ON e.session_id = ?1
+          AND e.sequence > gap.value ->> 0 AND e.sequence <= gap.value ->> 1
+        WHERE e.event_type = 'UserTurnFinal' AND e.event_id GLOB 'voice:*'
+          AND json_extract(e.envelope_json, '$.ingestionPolicy') IS 'exclude'
+      `)
+      .all(sessionId, JSON.stringify(gaps))
+      .map(({ sequence }) => sequence),
+  );
+  const found: number[] = [];
+  if (hidden.size === 0) return found;
+  const turns = shownTurns(database, sessionId, {
+    cleared: readCleared(database, sessionId),
+    // The thread has what was typed in its own session, as it was typed.
+    withTyped: !isOwn,
+  });
+  for (const { sequence, hiddenAfter } of turns) {
+    const isNews = hiddenAfter.length > 0 && hiddenAfter.every(isNew) && !isNew(sequence);
+    if (isNews && sequence > archived) found.push(sequence);
+    for (const known of hiddenAfter) hidden.delete(known);
+    if (hidden.size === 0) break;
+  }
+  return found;
+}
+
+/**
  * The words of these messages as a reader may have them now. Nothing here waits. `unrecorded` is what
  * stands for a reply whose sources nobody recorded. Without it the reader gets the reply.
  */
@@ -321,11 +369,12 @@ function toEntries(
       .replaceAll("\n", "\n  ")
       .replaceAll(/-{3,}/gu, "-");
     if (message.role === "user") {
-      const note =
+      const state =
         type === "TaskAccepted" && taskId
           ? STATE_NOTES[requestState(database, sessionId, taskId)]
           : "";
-      return { ...entry, text: `Owner: ${words}`, note };
+      const later = message.laterWordsNotShown ? ` ${LATER_WORDS_NOT_SHOWN}` : "";
+      return { ...entry, text: `Owner: ${words}`, note: state + later };
     }
     if (message.isHidden) return { ...entry, text: `You: ${REPLY_NOT_SHOWN}`, isGiven: false };
     const drawn = eventSources(database, sessionId, [{ eventId, taskId }]);
@@ -599,8 +648,12 @@ export function readSaidElsewhere(
         ),
       );
     // They can lie far apart, and reading several takes everything between them.
-    for (const sequence of watched.told)
-      for (const turn of readSharedTurns(database, sessionId, { sequences: [sequence] }).turns) {
+    const again = new Set([...watched.told, ...toldBeforeHidden(database, leg, gaps, isOwn)]);
+    for (const sequence of again)
+      for (const turn of readSharedTurns(database, sessionId, {
+        sequences: [sequence],
+        spoken: isOwn || undefined,
+      }).turns) {
         const [entry] = read([turn]);
         // The answer to a request is a message of its own, so only another end of it is news.
         if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;

@@ -19,7 +19,12 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { forgetInObjectives } from "./objective-store.ts";
-import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import {
+  LATER_WORDS_NOT_SHOWN,
+  recordedSources,
+  recordSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
 
 type Recap = { summary: string; openLoops: string[]; topics: string[] };
 type Archive = { recaps: Recap[]; messages: SharedMessage[] };
@@ -84,11 +89,11 @@ export function readArchivedText(database: Database, sessionId: string): string 
   if (!leg) return undefined;
   const { recaps, messages } = readArchive(database, leg);
   // The stored text has the words, so that they can be found. A reader gets what it may be shown.
-  const shown = messages.map((message) =>
-    message.isHidden ? Object.assign(message, { text: REPLY_NOT_SHOWN }) : message,
-  );
+  for (const message of messages)
+    if (message.isHidden) message.text = REPLY_NOT_SHOWN;
+    else if (message.laterWordsNotShown) message.text += ` ${LATER_WORDS_NOT_SHOWN}`;
   return scrubPointerText(
-    passages({ recaps, messages: shown })
+    passages({ recaps, messages })
       .map(({ label, text }) => `${label}: ${text}`)
       .join("\n"),
     { preserveNewlines: true },

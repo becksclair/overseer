@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { voiceTurnLeg, type EventEnvelope } from "@overseer/protocol";
 import type { Cleared } from "./call-limits.ts";
-import { tableExists } from "./main-conversation.ts";
+import { EVENT_TASK, KEEPS_TASK_OUT_OF_RECAPS, tableExists } from "./main-conversation.ts";
 
 type Recorded = Pick<EventEnvelope, "eventId" | "sequence" | "createdAt">;
 type Leg = {
@@ -57,38 +57,63 @@ function readLeg(database: Database, sessionId: string, id: string): Leg | null 
   return { ...times, firstLater, zeroMs };
 }
 
+type ShownTurns = {
+  cleared?: Pick<Cleared, "hides"> | undefined;
+  /** Whether what the owner typed counts as a turn, for a reader that is given it as well. */
+  withTyped?: boolean;
+};
+
 /**
- * Which of these turns are the last of the owner's words before some that no model is shown. Whoever
- * reads such a turn has to know, as what is missing can correct it.
+ * The turns of a session that a model may be shown, the one said last first. `hiddenAfter` has the
+ * words that the owner spoke between this turn and their next one and that no model is shown.
+ * Whoever reads the turn has to know, as what is missing can correct it.
  */
+export function* shownTurns(
+  database: Database,
+  sessionId: string,
+  { cleared, withTyped = false }: ShownTurns = {},
+): Generator<{ eventId: string; sequence: number; hiddenAfter: readonly number[] }> {
+  const typed = `OR (e.event_type = 'TaskAccepted'
+    AND trim(json_extract(e.envelope_json, '$.payload.submission.text')) <> ''
+    AND NOT EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+      WHERE hidden.session_id = e.session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
+        AND ${EVENT_TASK("hidden")} = ${EVENT_TASK("e")}))`;
+  const rows = database
+    .query<Recorded & { type: string; isHidden: number }, [string]>(`
+      SELECT e.event_id AS eventId, e.sequence, e.created_at AS createdAt, e.event_type AS type,
+        json_extract(e.envelope_json, '$.ingestionPolicy') IS 'exclude' AS isHidden
+      FROM session_events e
+      WHERE e.session_id = ?
+        AND (e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal') ${withTyped ? typed : ""})
+      ORDER BY e.sequence DESC
+    `)
+    .iterate(sessionId);
+  let hidden: number[] = [];
+  for (const row of inSpokenOrder(database, sessionId, rows)) {
+    const { eventId, sequence } = row;
+    if (cleared?.hides(row)) continue;
+    if (row.type === "AssistantTurnFinal") {
+      if (!row.isHidden) yield { eventId, sequence, hiddenAfter: [] };
+    } else if (!row.isHidden) {
+      yield { eventId, sequence, hiddenAfter: hidden };
+      hidden = [];
+    } else if (voiceTurnLeg(eventId) !== undefined) hidden.push(sequence);
+  }
+}
+
+/** Which of these turns are the last of the owner's words before some that no model is shown. */
 export function ownerTurnsBeforeHidden(
   database: Database,
   sessionId: string,
   turnIds: Iterable<string>,
-  cleared?: Pick<Cleared, "hides">,
+  options?: ShownTurns,
 ): ReadonlySet<string> {
-  const rows = database
-    .query<Recorded & { type: string; isHidden: number }, [string]>(`
-      SELECT event_id AS eventId, sequence, created_at AS createdAt, event_type AS type,
-        json_extract(envelope_json, '$.ingestionPolicy') IS 'exclude' AS isHidden
-      FROM session_events
-      WHERE session_id = ? AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-      ORDER BY sequence DESC
-    `)
-    .iterate(sessionId);
   const found = new Set<string>();
   const waiting = new Set(turnIds);
-  let isLaterHidden = false;
-  for (const row of inSpokenOrder(database, sessionId, rows)) {
+  if (waiting.size === 0) return found;
+  for (const { eventId, hiddenAfter } of shownTurns(database, sessionId, options)) {
+    if (waiting.delete(eventId) && hiddenAfter.length > 0) found.add(eventId);
     if (waiting.size === 0) break;
-    const { eventId } = row;
-    const isAsked = waiting.delete(eventId);
-    if (row.type !== "UserTurnFinal" || cleared?.hides(row)) continue;
-    if (row.isHidden) isLaterHidden ||= voiceTurnLeg(eventId) !== undefined;
-    else {
-      if (isAsked && isLaterHidden) found.add(eventId);
-      isLaterHidden = false;
-    }
   }
   return found;
 }

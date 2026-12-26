@@ -7932,7 +7932,7 @@ export class Ledger {
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
-    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, cleared);
+    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, { cleared });
     return this.readTailInside(task.sessionId, turns, from, marked);
   }
 
@@ -8122,7 +8122,7 @@ export class Ledger {
       this.database,
       snapshot.voiceSessionId,
       turns.map(({ eventId }) => eventId),
-      cleared,
+      { cleared },
     );
     const sequences = new Set(
       turns.filter(({ eventId }) => marked.has(eventId)).map(({ sequence }) => sequence),

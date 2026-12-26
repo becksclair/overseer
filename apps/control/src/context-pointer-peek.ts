@@ -55,6 +55,7 @@ import {
   untitledTasks,
   lentSources,
   recordedSources,
+  LATER_WORDS_NOT_SHOWN,
   REPLY_NOT_SHOWN,
 } from "./source-labels.ts";
 import { inSpokenOrder } from "./spoken-order.ts";
@@ -911,7 +912,6 @@ function composePeek(
   return { text: text.join("\n"), omitted };
 }
 
-const LATER_WORDS_NOT_SHOWN = "(The owner said something after this that is not shown here.)";
 const turnLines = (turns: readonly (Omit<PeekTurn, "role"> & { role: string })[] = []) =>
   turns.map(
     (turn) =>
