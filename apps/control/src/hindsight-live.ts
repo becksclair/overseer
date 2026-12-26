@@ -82,14 +82,14 @@ export class HindsightSpeech {
     this.#isReady = tableExists(receipts.database, POSITIONS);
   }
 
-  /** The conversations with speech that is not saved yet. */
+  /** The conversations with speech that is not saved yet. It is saved with the thread for work. */
   pending(sessionId: string | null = null): HindsightScope[] {
     if (!this.#isReady) return [];
     return this.receipts.database
       .query<HindsightScope, [string | null]>(`
         SELECT b.voice_session_id AS sessionId, b.thread_generation AS threadGeneration
         FROM operator_thread_bindings b LEFT JOIN ${POSITIONS} p ON p.session_id = b.voice_session_id
-        WHERE b.status = 'active' AND (?1 IS NULL OR b.voice_session_id = ?1) AND EXISTS (
+        WHERE b.lane = 'work' AND b.status = 'active' AND (?1 IS NULL OR b.voice_session_id = ?1) AND EXISTS (
           SELECT 1 FROM session_events INDEXED BY session_events_type
           WHERE session_id = b.voice_session_id
             AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
@@ -107,7 +107,8 @@ export class HindsightSpeech {
         SELECT COALESCE(b.context_start_sequence, 0) AS reset,
                COALESCE(p.user_through, 0) AS user, COALESCE(p.assistant_through, 0) AS assistant
         FROM operator_thread_bindings b LEFT JOIN ${POSITIONS} p ON p.session_id = b.voice_session_id
-        WHERE b.voice_session_id = ? AND b.thread_generation = ? AND b.status = 'active'
+        WHERE b.voice_session_id = ? AND b.thread_generation = ? AND b.lane = 'work'
+          AND b.status = 'active'
       `)
       .get(sessionId, threadGeneration);
     if (!start) return;

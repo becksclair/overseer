@@ -12,6 +12,7 @@ import type { OperatorAssetSource } from "@overseer/operator-contract";
 import palette from "../../../packages/ui/src/theme.css" with { type: "text" };
 import artifactTheme from "./artifact-theme.css" with { type: "text" };
 import type { Ledger } from "./ledger.ts";
+import { LANES } from "./operator-lanes.ts";
 
 export type DisplayAssetRoots = {
   workspace: string;
@@ -176,7 +177,9 @@ export async function importDisplayAsset(
     if (generated && !mime?.startsWith("image/")) throw new Error("Unsupported generated image");
   }
   if (!mime) throw new Error("Unsupported display media type");
-  if (ledger.operatorBinding(sessionId)?.opencodeSessionId !== threadId)
+  if (
+    !LANES.some((lane) => ledger.operatorBinding(sessionId, lane)?.opencodeSessionId === threadId)
+  )
     throw new Error("Display asset belongs to another operator thread");
   const id = createHash("sha256")
     .update(sessionId)

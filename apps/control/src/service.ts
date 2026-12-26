@@ -180,6 +180,7 @@ import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
   operatorAvailabilitySchema,
   type OperatorAvailability,
+  type OperatorLane,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
@@ -392,7 +393,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { type WorkDone, watchForDone } from "./done-so-far.ts";
+import { stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
@@ -821,6 +822,8 @@ export type ControlServiceOptions = {
   decide?: CommandHandler;
   /** The events that hold a request the owner typed for its turn, or undefined to run it now. */
   holdTask?: (command: CommandEnvelope) => readonly EventDraft[] | undefined;
+  /** Which thread takes a request. Asked once, as it is saved. */
+  laneFor?: (command: CommandEnvelope) => OperatorLane;
   /** Tells where the voice said something on the call that is up which nobody else is shown. */
   lastHiddenReply?: (sessionId: string) => { hiddenBefore?: string } | undefined;
   /** The owner had this conversation open in front of them, up to this event. */
@@ -1970,10 +1973,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     sessionId: string,
     confirmingSocket?: ServerWebSocket<SocketData>,
     signalingPrincipal?: AuthPrincipal,
+    lane: OperatorLane = "work",
   ): OpenAiCallRequest["toolContext"] {
     const owner = daemonToolOwner(sessionId, confirmingSocket, signalingPrincipal);
     if (!owner) return;
-    const generation = ledger.operatorGeneration(sessionId);
+    const generation = ledger.operatorGeneration(sessionId, lane);
     if (!generation) return;
     return {
       ...owner,
@@ -1987,9 +1991,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     confirmingSocket?: ServerWebSocket<SocketData>,
   ): DaemonToolScope | undefined {
     const requestEpoch = keptRequestEpoch(sessionId, task.dispatchId);
+    // A request belongs to the thread of its own lane, whatever the other one does.
+    const lane = ledger.laneOf(task.dispatchId);
     const context =
-      daemonToolContext(sessionId, confirmingSocket) ??
-      (requestEpoch !== undefined && !confirmingSocket ? awayContext(sessionId) : undefined);
+      daemonToolContext(sessionId, confirmingSocket, undefined, lane) ??
+      (requestEpoch !== undefined && !confirmingSocket ? awayContext(sessionId, lane) : undefined);
     return (
       context && {
         ...context,
@@ -2016,9 +2022,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.isPhoneCallSession?.(sessionId) !== true &&
     (options.sessionTrustTier?.(sessionId) ?? "owner") === "owner";
   /** The device that owns the conversation, while it is not connected. */
-  function awayContext(sessionId: string): OpenAiCallRequest["toolContext"] {
+  function awayContext(sessionId: string, lane: OperatorLane): OpenAiCallRequest["toolContext"] {
     const session = ledger.actionSession(sessionId);
-    const generation = ledger.operatorGeneration(sessionId);
+    const generation = ledger.operatorGeneration(sessionId, lane);
     if (!session || !generation || targetFor(session, false)?.socket) return;
     return {
       sessionId,
@@ -2187,6 +2193,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
 
+  /** Gives the thread of another model what is open of the one before, apart from what is stored. */
+  function goOn(sessionId: string, from: number, to: number): void {
+    pluginApprovals.goOn(sessionId, from, to);
+    options.brainSubagents?.goOn(sessionId, from, to);
+    options.desktopAccess?.close(sessionId);
+    const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+    if (socket) attachDesktop(socket);
+    options.workGraph?.markDirty(sessionId);
+  }
+
   function approvalScreen(
     socket: ServerWebSocket<SocketData> | undefined,
     active: DaemonToolScope | undefined,
@@ -2248,7 +2264,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (listener) yield listener;
     }
   }
-  const cardOwner = (sessionId: string) => daemonToolOwner(sessionId) ?? awayContext(sessionId);
+  const cardOwner = (sessionId: string) =>
+    daemonToolOwner(sessionId) ?? awayContext(sessionId, "work");
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
   function openCards(sessionId: string): ConversationCard[] {
     const owner = isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
@@ -5350,7 +5367,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   JSON.parse(await readBoundedRequestBody(request, 8192)),
                 )
               : undefined;
+          const from = ledger.operatorGeneration(sessionId)?.threadGeneration;
           const result = await options.threadModel(sessionId, choice);
+          const to = ledger.operatorGeneration(sessionId)?.threadGeneration;
+          if (choice && from && to && from !== to) goOn(sessionId, from, to);
           if (request.method === "PATCH") notifySettingsChanged([sessionId]);
           return json(result);
         } catch (error) {
@@ -6961,6 +6981,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return await settleAnswer(socket, command, () => answerOperator(command, data));
           let foregroundToolScope: DaemonToolScope | undefined;
           let held: readonly EventDraft[] | undefined;
+          // Files belong to the command that brought them, so a message sent again gets copies. A
+          // command that is asked about again has them. This comes first, because the operator can get
+          // something else to do meanwhile.
+          const original =
+            command.type === "TaskSteer" &&
+            command.payload.repeats !== undefined &&
+            data.epoch === command.connectionEpoch &&
+            !ledger.taskDispatchForCommand(command.commandId)
+              ? ledger.typedRequest(command.payload.repeats)
+              : undefined;
+          const copies =
+            original &&
+            (await attachments.copy(original, {
+              sessionId: command.sessionId,
+              ownerId: data.clientId,
+              epoch: command.connectionEpoch,
+            }));
           if (command.type === "TaskSteer") {
             if (data.epoch !== command.connectionEpoch) {
               // An exact replay can receive its durable receipt across reconnects.
@@ -7003,11 +7040,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.clientId,
             {
               ...(held && { queued: true, needsOwner: true }),
+              lane: options.laneFor?.(command) ?? "work",
               afterHiddenQuestion: options.lastHiddenReply?.(command.sessionId),
+              ...(copies && { copies }),
             },
           );
           if (command.type === "TaskSteer") {
-            const { threadGeneration = 1 } = ledger.operatorGeneration(command.sessionId) ?? {};
+            const lane = ledger.laneOf(command.commandId);
+            const { threadGeneration = 1 } =
+              ledger.operatorGeneration(command.sessionId, lane) ?? {};
             webAddressesOf(command.sessionId, threadGeneration).typed(command.payload.instruction);
           }
           socket.send(
@@ -7018,6 +7059,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               outcome: result.outcome,
             }),
           );
+          // The thread of the chat can have begun with this request, so only now is its scope known.
+          if (foregroundToolScope && ledger.laneOf(command.commandId) === "chat")
+            foregroundToolScope = daemonToolScopeForDispatch(
+              command.sessionId,
+              foregroundToolScope,
+              socket,
+            );
           if (options.afterCommit)
             Promise.resolve(options.afterCommit(command, result, foregroundToolScope)).catch(
               (error) => options.onError?.(error),
@@ -7849,6 +7897,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.brainSubagents.bind({
               sessionId,
               threadGeneration: expected.threadGeneration,
+              otherGeneration: ledger.otherGeneration(sessionId, expected.threadGeneration),
               taskId: expected.taskId,
               isCurrent: reachesItsEnd,
               ephemeralReplay,
@@ -7887,6 +7936,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? createContextPointerToolBinding({
               store: ledger.contextPointers,
               currentSessionId: sessionId,
+              lane: ledger.laneOf(expected.dispatchId),
               trustTier: "owner",
               resolvers: createSqliteContextPointerResolvers({
                 database: ledger.database,
@@ -7906,7 +7956,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? createSessionPlanToolBinding({
               store: sessionPlans,
               voiceSessionId: sessionId,
-              threadGeneration: expected.threadGeneration,
+              // A session has one plan, which the owner sees and a call is told of.
+              threadGeneration:
+                ledger.operatorGeneration(sessionId)?.threadGeneration ?? expected.threadGeneration,
               isCurrent: isOwnerCurrent,
               allowUpdates: !ephemeralReplay,
             })
@@ -8258,7 +8310,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (pointers?.tools.some((tool) => tool.name === name)) {
             if (!pointerAccess()) return denied;
             try {
-              refreshScopedPointers(ledger, sessionId, expected.threadGeneration);
+              refreshScopedPointers(ledger, sessionId);
             } catch (error) {
               options.onError?.(error);
             }
@@ -8329,11 +8381,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       registry.invoke = (name, args, call) => {
         const ended = Promise.withResolvers<OwnCallOutcome>();
         outcomes.set(call, ended.promise);
-        const whatWasDone = watchForDone(
-          { reminders, rules: ledger.standingInstructions, watcher: options.t3Watcher },
-          name,
-          args,
-        );
+        const records = {
+          reminders,
+          rules: ledger.standingInstructions,
+          watcher: options.t3Watcher,
+        };
+        const whatWasDone = watchForDone(records, name, args);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
         const told = result.catch((error: unknown) => {
@@ -8344,7 +8397,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           try {
             const what = whatWasDone(outcome);
             const { taskId } = expected;
-            if (what) options.onWorkDone!({ sessionId, taskId, commandId: dispatchId, what });
+            if (what)
+              options.onWorkDone!({
+                sessionId,
+                taskId,
+                commandId: dispatchId,
+                what,
+                stillHolds: () => stillHolds(records, what),
+              });
           } catch (error) {
             // It is done all the same, and the request still gets its outcome.
             options.onError?.(error);
@@ -8652,7 +8712,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.news(...asked),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
     cutOff: (work: Parameters<PluginApprovals["cutOff"]>[0]) => pluginApprovals.cutOff(work),
-    ownerCardsElsewhere: (sessionId: string) => pluginApprovals.elsewhere(sessionId),
+    ownerCardsElsewhere: (...reader: Parameters<PluginApprovals["elsewhere"]>) =>
+      pluginApprovals.elsewhere(...reader),
     cardOutcomesSince: (...asked: Parameters<PluginApprovals["outcomesSince"]>) =>
       pluginApprovals.outcomesSince(...asked),
     cardToldOnCall: (...told: Parameters<PluginApprovals["toldOnCall"]>) =>

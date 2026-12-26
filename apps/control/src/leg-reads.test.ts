@@ -1001,7 +1001,7 @@ const traces = () =>
       ),
   );
 const helperPointer = (agentId: string) => {
-  refreshScopedPointers(ledger, "reader", 1);
+  refreshScopedPointers(ledger, "reader");
   return ledger.contextPointers.getByRef("reader", "subagent", agentId)!;
 };
 

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
+import { GOES_ON } from "./operator-lanes.ts";
 
 /**
  * Whether a record of a Brain thread asks for a secret. Once something else was taken out of the
@@ -125,11 +126,14 @@ export class SecretStretches {
     return asked;
   }
 
-  /** The events of each generation of a leg. One from before their start was kept has its time. */
+  /**
+   * The events of each generation of a leg, up to when a later one began anew. One that went on from
+   * the history of another covers the same events. One from before their start was kept has its time.
+   */
   #generations(sessionId: string): (SecretStretch & { generation: number })[] {
     const starts = this.#database
-      .query<{ generation: number; after: number }, [string]>(`
-        SELECT b.thread_generation AS generation, COALESCE(b.context_start_sequence, (
+      .query<{ generation: number; after: number; goesOn: number }, [string]>(`
+        SELECT b.thread_generation AS generation, ${GOES_ON("b")} AS goesOn, COALESCE(b.context_start_sequence, (
           SELECT COALESCE(max(sequence), 0) FROM session_events
           WHERE session_id = b.voice_session_id AND created_at <= b.created_at
         )) AS after
@@ -139,7 +143,7 @@ export class SecretStretches {
     return starts.map(({ generation, after }, index) => ({
       generation,
       after,
-      through: starts[index + 1]?.after ?? Infinity,
+      through: starts.find((next, at) => at > index && !next.goesOn)?.after ?? Infinity,
     }));
   }
 }

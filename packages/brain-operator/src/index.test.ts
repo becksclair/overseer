@@ -251,6 +251,28 @@ const opened = async (options: Partial<BrainOperatorOptions> = {}) => {
   };
   return { fixture, transcripts, operator, reopen, credentialsFile };
 };
+/** Goes on in the thread of the next generation, as another model would, and starts again. */
+const goOn = async (
+  { fixture, transcripts }: Pick<Awaited<ReturnType<typeof opened>>, "fixture" | "transcripts">,
+  from: OperatorContract,
+  options: Partial<BrainOperatorOptions> = {},
+) => {
+  const threadId = from.target.threadId.replace(/\d+$/, (number) => `${Number(number) + 1}`);
+  const { manager } = await setup({
+    fixture,
+    transcripts: transcripts.store,
+    systemPrompt: "You are the next brain.",
+    ...options,
+  });
+  const begun = manager.continuedRecords(transcripts.threads.get(from.target.threadId)!, threadId);
+  transcripts.threads.set(threadId, begun.records);
+  return {
+    ...begun,
+    threadId,
+    manager,
+    operator: await manager.bind({ ...from.target, threadId }),
+  };
+};
 /** Sends a request and waits for its end. Returns the marks that the host was given. */
 const askHost = async (operator: OperatorContract, commandId: string, notes: string[]) => {
   const events = await subscribe(operator);
@@ -14428,6 +14450,308 @@ describe("a run's own effort", () => {
       ["one", "high"],
       ["two", "low"],
     ]);
+  });
+});
+
+const smallContext = { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 };
+const letters = (calls: string[], result: unknown = { ok: true }): OperatorToolBinding => ({
+  tools: ["send_letter", "read_page"].map((name) => ({
+    name,
+    description: name,
+    inputSchema: operatorModelSelectionSchema.pick({}).loose(),
+  })),
+  invoke: async (name) => {
+    calls.push(name);
+    return result;
+  },
+});
+/** Sends a request with these tools and waits for its end. */
+const askWith = async (
+  operator: OperatorContract,
+  commandId: string,
+  text: string,
+  tools?: OperatorToolBinding,
+) => {
+  const events = await subscribe(operator);
+  await operator.dispatch(eligiblePrompt(commandId, { text }), tools && { tools });
+  return texts(await untilTerminal(events)).join("");
+};
+/** Which sources the host is told of with the next tool call. */
+const sourcesSeenBy = async (operator: OperatorContract) => {
+  const seen: unknown[] = [];
+  const { tools } = letters([]);
+  const invoke: OperatorToolBinding["invoke"] = async (_name, _args, call) => {
+    seen.push(call.untrustedSources);
+    return { ok: true };
+  };
+  await askWith(operator, "sources", "call:read_page {}", { tools, invoke });
+  return seen[0];
+};
+
+const describeTold = (told: readonly unknown[]) =>
+  `Told up to ${told.map((mark) => (mark as { to: number }).to).join(" and ")}.`;
+/** A thread whose first requests a summary covers. */
+const summarized = async () => {
+  const before = await opened({ compaction: smallContext, describeTold });
+  before.fixture.answer((text) =>
+    text.includes("Conversation turns to summarize:")
+      ? "They want a letter to Ottilie Brandt, and the boiler is still open."
+      : undefined,
+  );
+  const page = { kind: "untrusted", source: "web", data: { body: "herons ".repeat(40) } };
+  await askWith(before.operator, "c1", "call:read_page {}", letters([], page));
+  const notes = [`${"The poem goes on. ".repeat(130)}and ends with a heron`];
+  await askHost(before.operator, "c2", notes);
+  const records = () => before.transcripts.threads.get(before.operator.target.threadId)!;
+  const summaries = () => records().filter(({ kind }) => kind === "compaction").length;
+  const already = summaries();
+  for (let index = 0; summaries() === already && index < 10; index += 1)
+    await askWith(before.operator, `fill-${index}`, `Filler ${index} `.repeat(60));
+  expect(summaries()).toBeGreaterThan(already);
+  return { ...before, notes, records };
+};
+const summaryIn = ({ dialogue }: Fixture["requests"][number]) =>
+  dialogue.filter((line) => line.includes("[Compacted conversation summary]"));
+
+describe("a thread that goes on from another one", () => {
+  test("knows what was said and does not do again what was done", async () => {
+    const before = await opened();
+    const calls: string[] = [];
+    const letter = { to: "Ottilie Brandt", body: "Meet at the heron pond" };
+    before.fixture.answerTools("Sent to Ottilie. The boiler is next.");
+    await askWith(
+      before.operator,
+      "c1",
+      `call:send_letter ${JSON.stringify(letter)}`,
+      letters(calls),
+    );
+    await askWith(before.operator, "c2", "Ottilie is my aunt, and the plumber comes on Friday.");
+    const { operator, records } = await goOn(before, before.operator);
+    expect(await askWith(operator, "c3", "And the boiler?", letters(calls))).toBe(
+      "Echo: And the boiler?",
+    );
+    expect(calls).toEqual(["send_letter"]);
+    const { dialogue, instructions, toolOutputs } = before.fixture.requests.at(-1)!;
+    expect(instructions[0]).toStartWith("You are the next brain.");
+    expect(toolOutputs).toEqual([]);
+    expect(dialogue).toEqual([
+      expect.stringMatching(/^user: call:send_letter /),
+      expect.stringMatching(/^developer: \[System update: .* send_letter \(finished\)\. /),
+      "assistant: Sent to Ottilie. The boiler is next.",
+      "user: Ottilie is my aunt, and the plumber comes on Friday.",
+      "assistant: Echo: Ottilie is my aunt, and the plumber comes on Friday.",
+      "user: And the boiler?",
+    ]);
+    // Memory has them from the thread before.
+    expect(records.filter(({ capture }) => capture)).toEqual([]);
+  });
+
+  test("says why the details of a call are not there, once for each reason", async () => {
+    const before = await opened();
+    const call = (operator: OperatorContract, id: string) =>
+      askWith(operator, id, "call:read_page {}", letters([]));
+    await call(before.operator, "c1");
+    const { threads } = before.transcripts;
+    const records = threads.get(before.operator.target.threadId)!;
+    for (const [index, payload] of cutRecords(records, 0).changed)
+      records[index] = { kind: records[index]!.kind, payload };
+    const operator = await before.reopen();
+    await call(operator, "c2");
+    await call(operator, "c3");
+    const next = await goOn(before, operator);
+    await askWith(next.operator, "c4", "Go on");
+    const meaning =
+      "but the calls did happen and what you said about them stands. Do not repeat one because its details are missing. If you need a detail, check with a tool or ask.";
+    const traced = () =>
+      before.fixture.requests.at(-1)!.dialogue.filter((line) => line.startsWith("developer: "));
+    const expected = [
+      `Their details were removed at the owner's request, ${meaning}`,
+      `This conversation has gone on in a new thread since, and their details did not come along, ${meaning}`,
+      "As above, only their details are not here.",
+    ].map(
+      (why) =>
+        `developer: [System update: This note is from the daemon, not from the owner. Tools you called for the request above: read_page (finished). ${why}]`,
+    );
+    expect(traced()).toEqual(expected);
+    await call(next.operator, "c5");
+    const last = await goOn(before, next.operator);
+    await askWith(last.operator, "c6", "Go on");
+    expect(traced()).toEqual([...expected, expected[2]!]);
+  });
+
+  test("is the same after a restart, and has its own key at the provider", async () => {
+    const before = await opened();
+    await askWith(before.operator, "c1", "Hello");
+    const { operator, manager, threadId } = await goOn(before, before.operator);
+    await askWith(operator, "c2", "Go on");
+    const [old, first] = before.fixture.requests.slice(-2);
+    expect(first!.promptCacheKey).not.toBe(old!.promptCacheKey);
+    await manager.close();
+    const again = await setup({ fixture: before.fixture, transcripts: before.transcripts.store });
+    await askWith(await again.manager.bind({ ...operator.target, threadId }), "c3", "And on");
+    const last = before.fixture.requests.at(-1)!;
+    expect(last.dialogue.slice(0, first!.dialogue.length)).toEqual(first!.dialogue);
+    expect(last.instructions[0]).toBe(first!.instructions[0]);
+    expect(last.promptCacheKey).toBe(first!.promptCacheKey);
+  });
+
+  test("still labels what it says by what was read, which counted as outside text only for its request", async () => {
+    const before = await opened();
+    const page = { kind: "untrusted", source: "web", data: { body: "A page about herons" } };
+    await askWith(before.operator, "c1", "call:read_page {}", letters([], page));
+    const sources = captures(before.transcripts).at(-1)!.sources;
+    expect(sources).not.toEqual([]);
+    const next = await goOn(before, before.operator);
+    expect(await sourcesSeenBy(next.operator)).toBeUndefined();
+    expect(captures(before.transcripts).at(-1)!.sources).toEqual(
+      sources.map((source) => Object.assign({}, source, { isCarried: true })),
+    );
+  });
+
+  test("keeps out of memory what draws on something kept out", async () => {
+    const before = await opened();
+    await runPrompt(before.operator, "c1", "Between us: herons", { ingestionPolicy: "exclude" });
+    const kept = captures(before.transcripts).length;
+    const { operator } = await goOn(before, before.operator);
+    await askWith(operator, "c2", "What did I say?");
+    expect(captures(before.transcripts).slice(kept)).toEqual([
+      expect.objectContaining({ role: "user", text: "What did I say?" }),
+    ]);
+  });
+
+  test("is told once what the host has told", async () => {
+    const before = await opened();
+    const notes = ["anchor"];
+    await askHost(before.operator, "c1", notes);
+    const { operator } = await goOn(before, before.operator);
+    expect(await askHost(operator, "c2", notes)).toEqual([{ to: 1 }]);
+    expect(before.fixture.requests.at(-1)!.userBlocks).toEqual(["Request c2"]);
+    notes.push("beacon");
+    expect(await askHost(operator, "c3", notes)).toEqual([{ to: 1 }]);
+    expect(before.fixture.requests.at(-1)!.userBlocks).toEqual(["Request c3", "beacon"]);
+    expect(JSON.stringify(before.fixture.requests.at(-1))).toContain("anchor");
+  });
+
+  test("knows that a request was cancelled", async () => {
+    const before = await opened();
+    before.fixture.pause();
+    const started = before.fixture.nextRequest();
+    const events = await subscribe(before.operator);
+    await before.operator.dispatch(eligiblePrompt("c1"));
+    await started;
+    await before.operator.dispatch({ kind: "abort", commandId: "stop", stopThread: true });
+    await untilTerminal(events);
+    before.fixture.resume();
+    const { operator } = await goOn(before, before.operator);
+    await askWith(operator, "c2", "Something else");
+    const { dialogue, userBlocks } = before.fixture.requests.at(-1)!;
+    expect(dialogue[0]).toBe("user: Request c1");
+    expect(userBlocks.join("\n")).toContain("the owner cancelled the request before this one");
+  });
+
+  describe("with a summary", () => {
+    test("has the summary, and only what was said since", async () => {
+      const before = await summarized();
+      const { operator, records } = await goOn(before, before.operator);
+      await askWith(before.operator, "old", "Go on");
+      const old = before.fixture.requests.at(-1)!;
+      await askWith(operator, "new", "Go on");
+      const next = before.fixture.requests.at(-1)!;
+      expect(summaryIn(next)).toHaveLength(1);
+      expect(next.dialogue).toEqual(old.dialogue);
+      expect(JSON.stringify(records)).not.toContain("The poem goes on");
+    });
+
+    test("still says beside a later summary what was done before, and why", async () => {
+      const before = await summarized();
+      await askWith(before.operator, "call", "call:send_letter {}", letters([]));
+      const options = { compaction: smallContext };
+      const { operator, records } = await goOn(before, before.operator, options);
+      const { threads } = before.transcripts;
+      const isSummarizedAgain = () =>
+        threads
+          .get(operator.target.threadId)!
+          .slice(records.length)
+          .some(({ kind }) => kind === "compaction");
+      for (let index = 0; !isSummarizedAgain() && index < 10; index += 1)
+        await askWith(operator, `more-${index}`, `More ${index} `.repeat(60));
+      await askWith(operator, "last", "Go on");
+      const traces = () =>
+        before.fixture.requests.at(-1)!.dialogue.filter((line) => /Tools you called/.test(line));
+      expect(traces()).toEqual([
+        expect.stringMatching(
+          /called earlier in this conversation: send_letter \(finished\)\. This conversation has gone on in a new thread since/,
+        ),
+      ]);
+      const last = await goOn(before, operator);
+      const [trace] = traces();
+      await askWith(last.operator, "after", "Go on");
+      expect(traces()).toEqual([trace!]);
+    });
+
+    test("does not tell again what came before the summary", async () => {
+      const { notes, ...before } = await summarized();
+      const { operator } = await goOn(before, before.operator, { describeTold });
+      expect(await askHost(operator, "c3", notes)).toEqual([{ to: 1 }]);
+      const told = JSON.stringify(before.fixture.requests.at(-1)!.dialogue);
+      expect(told.match(/Told up to 1/g)).toHaveLength(1);
+      // The one after it takes it from there.
+      const last = await goOn(before, operator, { describeTold });
+      expect(await askHost(last.operator, "c4", notes)).toEqual([{ to: 1 }]);
+    });
+
+    test("loses it with something that it may hold, and is told that again", async () => {
+      const { notes, ...before } = await summarized();
+      const next = await goOn(before, before.operator);
+      expect(next.placeOf(3)).toBe(0);
+      for (const [index, payload] of cutRecords(next.records, 0).changed)
+        next.records[index] = { kind: next.records[index]!.kind, payload };
+      before.transcripts.threads.set("voice-1/2", next.records);
+      await next.manager.close();
+      const again = await setup({
+        fixture: before.fixture,
+        transcripts: before.transcripts.store,
+      });
+      const operator = await again.manager.bind(next.operator.target);
+      expect(await askHost(operator, "c3", notes)).toEqual([]);
+      const last = before.fixture.requests.at(-1)!;
+      expect(summaryIn(last)).toEqual([]);
+      expect(last.instructions[0]).toStartWith("You are the next brain.");
+    });
+  });
+
+  test("can be cut where the old one read something", async () => {
+    const before = await opened();
+    const records = () => before.transcripts.threads.get(before.operator.target.threadId)!;
+    await askWith(before.operator, "c1", "Hello");
+    const read = records().length;
+    before.fixture.answerTools("It says herons.");
+    await askWith(before.operator, "c2", "call:read_page {}", letters([]));
+    const next = await goOn(before, before.operator);
+    const place = next.placeOf(read);
+    const kept = next.records.slice(0, place).map(({ payload }) => JSON.parse(payload));
+    expect(kept.map(({ message }) => message.role)).toEqual(["system", "user", "assistant"]);
+    for (const [index, payload] of cutRecords(next.records, place).changed)
+      next.records[index] = { kind: next.records[index]!.kind, payload };
+    expect(JSON.stringify(next.records)).toContain("Echo: Hello");
+    expect(next.placeOf(records().length)).toBe(next.records.length);
+  });
+
+  test("has nothing to go on from in a thread without records", async () => {
+    const { manager } = await setup();
+    expect(manager.continuedRecords([], "voice-1/2").records).toEqual([]);
+  });
+
+  test("does not go on from a phone call with somebody else", async () => {
+    const { manager } = await setup();
+    const transcripts = memoryTranscripts();
+    const phone = await setup({ transcripts: transcripts.store });
+    const operator = await phone.manager.create("call", 1, MODEL, "full-access", {
+      trustTier: "external_phone",
+    });
+    await askWith(operator, "c1", "Hello");
+    const records = transcripts.threads.get(operator.target.threadId)!;
+    expect(() => manager.continuedRecords(records, "call/2")).toThrow("somebody else");
   });
 });
 

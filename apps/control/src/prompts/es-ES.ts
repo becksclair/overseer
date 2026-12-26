@@ -192,6 +192,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       (_, name) =>
         `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
     ),
+  doneNoLongerHolds:
+    "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   endingBrief: ({
     askedOn,
     request,
@@ -327,6 +329,18 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       "Ha necesitado más pasos de los que admite una petición y se ha detenido antes de terminar",
     noReply: "Ha terminado sin dar una respuesta",
     interrupted: "Se ha interrumpido antes de que hubiera una respuesta",
+    claudeNoKey: "No se ha podido usar Claude porque no hay una clave de Anthropic que funcione",
+    claudeKey: "No se ha podido usar Claude porque Anthropic ha rechazado la clave",
+    claudeBilling: "No se ha podido usar Claude porque Anthropic indica un problema de facturación",
+    claudeSpendLimit:
+      "No se ha podido usar Claude porque se ha alcanzado el límite de gasto de Anthropic",
+    claudeRateLimit:
+      "Se ha alcanzado el límite de peticiones de Claude. Puedes volver a pedirlo en un momento",
+    claudeModel: "No se ha podido usar Claude porque esta cuenta de Anthropic no tiene ese modelo",
+    claudeBusy: "Claude está sobrecargado. Puedes volver a pedirlo en un momento",
+    claudeRejected:
+      "Anthropic ha rechazado la petición. Puede deberse a un límite de gasto o a falta de saldo",
+    claudeDeclined: "Claude no ha querido responder",
   },
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
   visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",
