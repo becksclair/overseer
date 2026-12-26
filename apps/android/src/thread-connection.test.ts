@@ -177,7 +177,7 @@ test("two hangups during startup release once and fence the late media callback"
 });
 
 test("mobile scenes observe coverage, call activity and a fresh connection after refusal", () => {
-  let state = { connection: owner("phone", 7), onCall: false, covered: false };
+  const state = { connection: owner("phone", 7), onCall: false, covered: false };
   const activity = deviceSceneActivity(() => ({ ...state }));
   const initial = activity.read();
   const updates: unknown[] = [];
@@ -190,7 +190,7 @@ test("mobile scenes observe coverage, call activity and a fresh connection after
     { onCall: true },
     { connection: owner("phone", 8) },
   ]) {
-    state = { ...state, ...change };
+    Object.assign(state, change);
     activity.update();
     expect(updates.at(-1)).toEqual(state);
   }
