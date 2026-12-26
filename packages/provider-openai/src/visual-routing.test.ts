@@ -3484,6 +3484,37 @@ describe("OpenAiLiveGateway with the camera on", () => {
     gateway.closeAll();
   });
 
+  // Nobody asked for it, and she is told to react only if it helps, so silence is no missed answer.
+  test("an unasked look is given once, and not noted as unheard if she says nothing to it", async () => {
+    const { gateway, socket } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "none",
+      judgeBackground: async () => false,
+      onSilentVisualDelegation: async () => "Holding up a coffee mug labeled Demo.",
+      timing: { ...timing, missedDelegationMs: 40, orphanDelegationMs: 40 },
+    });
+    const given = () =>
+      socket.sent.filter(({ content }) => String(content).includes("coffee mug labeled Demo"));
+    handOff(socket, "del_unasked");
+    await until(() => given().length === 1);
+    socket.emit({
+      type: "session.commentary.appended",
+      client_event_id: given()[0]!.event_id,
+      start_ms: 5_000,
+    });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "later",
+      delta: "What a day.",
+      start_ms: 30_000,
+      end_ms: 31_000,
+    });
+    await Bun.sleep(240);
+    expect(given()).toHaveLength(1);
+    expect(silentNotes(socket).join("\n")).not.toContain("may not have heard");
+    gateway.closeAll();
+  });
+
   test("silent visual delegation releases cleanly with a concise visual note when no handler is wired", async () => {
     const { gateway, socket, functionCalls } = await setupCall({
       cameraOn: () => true,
