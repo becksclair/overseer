@@ -66,6 +66,8 @@ const heardSchema = z.object({
   spans: z.array(z.tuple([z.number().int().nonnegative(), sequenceSchema])),
   /** Events in them that may have to be told again: see `sortWatched`. */
   open: z.array(sequenceSchema).optional(),
+  /** What was told of the end of those among them that can end otherwise, as a hash. */
+  ends: z.record(z.string(), z.string()).optional(),
   /** Those of earlier prompts that this one told, or that nobody can be told any more. */
   settled: z.array(sequenceSchema).optional(),
 });
@@ -83,14 +85,18 @@ export type SaidMark = z.infer<typeof markSchema>;
  * it is missing here, whatever was told before and after it.
  */
 function readMarks(marks: readonly unknown[]) {
-  const heard = new Map<string, { spans: Span[]; open: Set<number> }>();
+  const heard = new Map<
+    string,
+    { spans: Span[]; open: Set<number>; ends: Record<string, string> }
+  >();
   const settled: [string, number[]][] = [];
   for (const mark of marks)
     for (const [sessionId, next] of Object.entries(markSchema.safeParse(mark).data?.said ?? {})) {
-      const known = heard.get(sessionId) ?? { spans: [], open: new Set() };
+      const known = heard.get(sessionId) ?? { spans: [], open: new Set(), ends: {} };
       heard.set(sessionId, known);
       known.spans.push(...next.spans);
       for (const sequence of next.open ?? []) known.open.add(sequence);
+      Object.assign(known.ends, next.ends);
       settled.push([sessionId, next.settled ?? []]);
     }
   for (const [sessionId, sequences] of settled)
@@ -127,8 +133,8 @@ type Entry = {
   /** Scrubbed, with who said it. */
   text: string;
   /**
-   * How a request ended that has no answer, or that later words are missing. It stays when the text
-   * is shortened.
+   * How a request ended that has no answer, or that later words are missing. When both are too long,
+   * it keeps at least half of the room.
    */
   note: string;
   /** Whether the words themselves are in it, and not only a note in their place. */
@@ -389,10 +395,10 @@ type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "task
 };
 /**
  * What a thread may have to hear of again, however old it is by then. A request without an end may
- * still fail or be cancelled, and more can be done for one that failed while a worker is still at
- * it. A turn of a call that is kept out, or a reply that is not shown, may only be waiting for the
- * verdict that it was not about a screen. Those are `open`. The ones in `told` can be told now, and
- * all others never will be.
+ * still fail or be cancelled. A turn of a call that is kept out, or a reply that is not shown, may
+ * only be waiting for the verdict that it was not about a screen. Those are `open`. The ones in
+ * `told` can be told now, and all others never will be. A request that failed while a worker is still
+ * at it is both, because more can be done for it.
  */
 function sortWatched(
   database: Database,
@@ -421,10 +427,10 @@ function sortWatched(
     const isRequest = event.type === "TaskAccepted" && event.taskId;
     if (!event.isShared && (isRequest || !event.isPending)) continue;
     const state = isRequest && requestState(database, sessionId, event.taskId!);
-    const isOpen = state
-      ? state === "open" || (event.isWorkedOn && (state === "failed" || state === "stopped"))
-      : !event.isShared || isHidden(event);
-    sorted[isOpen ? "open" : "told"].push(event.sequence);
+    const isOpen = state ? state === "open" : !event.isShared || isHidden(event);
+    if (!isOpen) sorted.told.push(event.sequence);
+    if (isOpen || (event.isWorkedOn && (state === "failed" || state === "stopped")))
+      sorted.open.push(event.sequence);
   }
   return sorted;
 }
@@ -552,10 +558,22 @@ export function beginning(text: string, limit: number, at: string, more: SaysMor
   const start = new TextDecoder().decode(Buffer.from(text).subarray(0, limit), { stream: true });
   return { text: `${start}…`, more: more(text.length - start.length, handleOf(at, at)) };
 }
+/** Without a record of what was done, a note is only a few fixed sentences. They are never cut. */
+const SHORT_NOTE_BYTES = 600;
 /** A message that is too long keeps its beginning, and says what is missing and how to read it. */
 function shorten(entry: Entry, limit: number, says: SaysMore) {
-  const { text, more } = beginning(entry.text, limit, entry.at, says);
-  return more ? { ...entry, text: `${text} (${more})` } : entry;
+  const cut = (whole: string, room: number) => {
+    const { text, more } = beginning(whole, room, entry.at, says);
+    return more ? `${text} (${more})` : text;
+  };
+  const size = bytes(entry.note);
+  if (size <= SHORT_NOTE_BYTES) return { ...entry, text: cut(entry.text, limit) };
+  const room = Math.max(SHORT_NOTE_BYTES, limit / 2, limit - bytes(entry.text));
+  return {
+    ...entry,
+    text: cut(entry.text, Math.max(limit / 2, limit - size)),
+    note: size > room ? `${cut(entry.note, room)})` : entry.note,
+  };
 }
 /** The thread has the whole message, so its beginning tells which one is meant. */
 const REMINDER_BYTES = 300;
@@ -633,6 +651,7 @@ const spanning = (a: Stretch, b: Stretch): Stretch => ({
   to: a.to > b.to ? a.to : b.to,
 });
 
+const hashOf = (note: string) => Bun.hash(note).toString(36);
 const sizeOf = ({ text, note }: Entry) => bytes(text) + bytes(note);
 
 /** Collects messages and keeps the newest that fit. */
@@ -815,7 +834,7 @@ export function readSaidElsewhere(
       if (signed.length > 0) said[sessionId] = heardSigned(signed);
       continue;
     }
-    const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
+    const { spans: known = [], open = new Set<number>(), ends } = heard.get(sessionId) ?? {};
     const gaps = gapsBetween(known, leg);
     const watched = sortWatched(
       database,
@@ -825,17 +844,19 @@ export function readSaidElsewhere(
     );
     for (const sequence of watched.open) open.delete(sequence);
     const settled = [...open];
-    if (gaps.length === 0 && settled.length === 0) continue;
+    if (gaps.length === 0 && settled.length === 0 && watched.told.length === 0) continue;
     // What is left out stays a gap for the next prompt.
     const left = isOwn ? unsigned.map((sequence): Span => [sequence - 1, sequence]) : [];
     const spans = left.length > 0 ? gapsBetween([...known, ...left], leg) : [...gaps];
-    const unsettled = spans.flatMap(
-      (span) =>
-        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span).open,
+    const inSpans = spans.map((span) =>
+      sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span),
     );
+    const unsettled = inSpans.flatMap((sorted) => sorted.open);
+    const endsNow: Record<string, string> = {};
     said[sessionId] = {
       spans,
-      ...(unsettled.length > 0 && { open: unsettled }),
+      open: unsettled,
+      ends: endsNow,
       ...(settled.length > 0 && { settled }),
     };
     if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
@@ -845,6 +866,20 @@ export function readSaidElsewhere(
       // The thread that had the request is told of its end by `failed-requests.ts`.
       return isOwn ? entries : withEnds(database, entries, turns);
     };
+    const readOne = (sequence: number, withTyped = true) => {
+      const { turns } = readSharedTurns(database, sessionId, {
+        sequences: [sequence],
+        spoken: withTyped ? undefined : true,
+      });
+      const [entry] = read(turns);
+      const { type, taskId } = turns[0]?.event ?? {};
+      // The answer to a request is a message of its own, so only another end of it is news.
+      return { entry: entry?.note || type !== "TaskAccepted" ? entry : undefined, taskId };
+    };
+    // Whole, and also of what is left out below, or only the shortening would look like news.
+    for (const sequence of inSpans.flatMap((sorted) => sorted.told))
+      if (unsettled.includes(sequence))
+        endsNow[sequence] = hashOf(readOne(sequence).entry?.note ?? "");
     for (const gap of gaps)
       newest.add(
         read(newest.read(leg, gap, isOwn || undefined)).map((entry) =>
@@ -858,20 +893,20 @@ export function readSaidElsewhere(
     for (const sequence of requests)
       if (!again.has(sequence) && !toldBeside?.has(sequence)) again.set(sequence, true);
     const inThread = requests.length > 0 ? requestsInThread(database, sessionId) : undefined;
-    for (const [sequence, withTyped] of again)
-      for (const turn of readSharedTurns(database, sessionId, {
-        sequences: [sequence],
-        spoken: withTyped ? undefined : true,
-      }).turns) {
-        const [entry] = read([turn]);
-        // The answer to a request is a message of its own, so only another end of it is news.
-        if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
-        if (isOwn && !entry.isSpoken) entry.place = "Typed in this thread";
-        const isHere = isOwn && !entry.isSpoken && inThread?.has(turn.event.taskId ?? "");
-        late.push(isHere ? shorten(entry, REMINDER_BYTES, moreHere) : entry);
-        // The prompt that covered it before may never have arrived, and then it is not told twice.
-        spans.push([sequence - 1, sequence]);
+    for (const [sequence, withTyped] of again) {
+      const { entry, taskId } = readOne(sequence, withTyped);
+      if (!entry || ends?.[sequence] === hashOf(entry.note)) continue;
+      // Should the prompt that told it before be cut, this one still says that it is open.
+      if (watched.open.includes(sequence)) {
+        unsettled.push(sequence);
+        endsNow[sequence] = hashOf(entry.note);
       }
+      if (isOwn && !entry.isSpoken) entry.place = "Typed in this thread";
+      const isHere = isOwn && !entry.isSpoken && inThread?.has(taskId ?? "");
+      late.push(isHere ? shorten(entry, REMINDER_BYTES, moreHere) : entry);
+      // The prompt that covered it before may never have arrived, and then it is not told twice.
+      spans.push([sequence - 1, sequence]);
+    }
   }
 
   const { omitted } = newest;

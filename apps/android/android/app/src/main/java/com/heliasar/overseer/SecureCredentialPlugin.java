@@ -896,7 +896,8 @@ public class SecureCredentialPlugin extends Plugin {
         int epoch = target.epoch;
         String callId = target.voiceCallId;
         stopCallCalendar();
-        callCalendar = CallCalendar.watch(getContext().getApplicationContext(), target.sessionId, epoch, (frame, shared) -> {
+        callCalendar = CallCalendar.watch(getContext().getApplicationContext(), target.sessionId, epoch,
+                target.calendarAnswers, (frame, shared) -> {
             synchronized (this) {
                 return currentPhoneAction(socket, generation, target, epoch) && callId.equals(target.voiceCallId)
                     && socket.send(frame);

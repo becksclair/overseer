@@ -447,10 +447,17 @@ export class FakeOpenAiRealtime {
     });
     return true;
   }
-  enqueueIdleNudge({ content }: { content: string | (() => string | undefined) }) {
+  enqueueIdleNudge({
+    content,
+    onSent,
+  }: {
+    content: string | (() => string | undefined);
+    onSent?: () => void;
+  }) {
     const text = typeof content === "string" ? content : content();
     if (!text) return false;
     this.nudges.push(text);
+    onSent?.();
     return true;
   }
 

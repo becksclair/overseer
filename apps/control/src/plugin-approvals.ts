@@ -697,6 +697,8 @@ export class PluginApprovals {
         plugin: string;
         server: string;
         mcpTool: string;
+        /** Whether it is a plugin's own tool that does not say that it only reads. */
+        mayChange: boolean;
         destructive: boolean;
         decision: "allow" | "require_approval";
         approved: boolean;
@@ -762,7 +764,7 @@ export class PluginApprovals {
       const settle = (outcome: PluginApprovalOutcome, approvalId?: string) => {
         const approved = outcome === "approved";
         if (outcome === "approved" || outcome === "declined") record(outcome);
-        if (outcome !== "approved") refuse?.(refusals[outcome]);
+        if (outcome !== "approved") refuse?.(refusals[outcome], outcome === "declined");
         if (decision === "require_approval")
           answered?.({
             outcome,
@@ -779,6 +781,7 @@ export class PluginApprovals {
           plugin,
           server,
           mcpTool: tool.name,
+          mayChange: !isOwnTool && tool.annotations?.readOnlyHint !== true,
           destructive,
           decision,
           approved,

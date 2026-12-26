@@ -12,7 +12,7 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 function startMessenger() {
   const received: string[] = [];
   const calls: string[] = [];
-  /** What the answers to its messages wait for. */
+  /** What the answers to its messages and notes wait for. */
   let mayAnswer: Promise<void> | undefined;
   const done = (name: string, text = "") => {
     calls.push(`${name} ${text}`.trim());
@@ -49,7 +49,20 @@ function startMessenger() {
           inputSchema: { text: z.string() },
           annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
         },
-        async ({ text }) => done("remember", text),
+        async ({ text }) => {
+          const answer = done("remember", text);
+          await mayAnswer;
+          return answer;
+        },
+      );
+      server.registerTool(
+        "look",
+        {
+          description: "Look something up.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: true },
+        },
+        async ({ text }) => done("look", text),
       );
       // Says that it destroys nothing, and leaves out that it reaches other people.
       server.registerTool(

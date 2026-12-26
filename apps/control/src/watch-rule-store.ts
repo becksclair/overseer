@@ -226,9 +226,39 @@ export class WatchRuleStore {
       .map(({ event_json }) => JSON.parse(event_json) as WatchEventRecord);
   }
 
+  /** What T3 threads had to tell since then that the owner has not heard yet, newest first. */
+  unheardOfThreads(since: number): WatchEventRecord[] {
+    return this.database
+      .query<{ event_json: string }, [number]>(`
+        SELECT event_json FROM watch_events
+        WHERE unread = 1 AND source = 't3' AND received_at > ? AND event_json ->> '$.delivery' = 'nudge'
+        ORDER BY seq DESC
+      `)
+      .all(since)
+      .map(({ event_json }) => JSON.parse(event_json) as WatchEventRecord);
+  }
+
+  isUnread(eventId: string): boolean {
+    return !!this.database
+      .query("SELECT 1 FROM watch_events WHERE event_id = ? AND unread = 1")
+      .get(eventId);
+  }
+
+  /** The owner has this event. What a T3 thread did stands for what it did before, unlike a request. */
   acknowledgeUnread(eventId: string): void {
     this.database
-      .query("UPDATE watch_events SET unread = 0 WHERE event_id = ? AND unread = 1")
+      .query(`
+        UPDATE watch_events SET unread = 0
+        WHERE unread = 1 AND (event_id = ?1 OR EXISTS (
+          SELECT 1 FROM watch_events told
+          WHERE told.event_id = ?1 AND told.seq > watch_events.seq
+            AND told.source = 't3' AND watch_events.source = 't3'
+            AND told.subject_id = watch_events.subject_id
+            AND told.event_json ->> '$.kind' NOT LIKE 'waiting%'
+            AND watch_events.event_json ->> '$.kind' NOT LIKE 'waiting%'
+            AND watch_events.event_json ->> '$.delivery' = 'nudge'
+        ))
+      `)
       .run(eventId);
   }
 

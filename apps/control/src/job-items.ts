@@ -5,6 +5,15 @@ import {
 } from "@overseer/protocol";
 import type { PhoneErrandStore } from "./phone-errand-store.ts";
 
+type Job = NonNullable<PhoneInboxItem["job"]>;
+export type JobStatus = Job["status"];
+
+const LOCK_SCREEN: Record<JobStatus, string> = {
+  needs_decision: "A job needs your decision.",
+  failed: "A job could not be finished.",
+  finished: "A job is finished.",
+};
+
 /** Puts what the owner has to know of a job into the inbox, from where it alerts their devices. */
 export function saveJobItem(
   store: PhoneErrandStore,
@@ -13,9 +22,15 @@ export function saveJobItem(
     dedupeKey,
     title,
     text,
-    ...job
+    status,
+    eventSequence,
   }: Pick<PhoneInboxItem, "dedupeKey" | "title"> &
-    NonNullable<PhoneInboxItem["job"]> & { sessionId: string; text: string },
+    Pick<Job, "eventSequence"> & {
+      sessionId: string;
+      text: string;
+      /** How the job stands. Without it, the apps only say that there is an update. */
+      status?: JobStatus | undefined;
+    },
 ): PhoneInboxItem {
   const itemId = crypto.randomUUID();
   const now = Date.now();
@@ -32,12 +47,8 @@ export function saveJobItem(
       PHONE_INBOX_SUMMARY_MAX,
       "…\n\nThis is only the beginning. The rest is in the conversation.",
     ),
-    job,
-    lockScreenSummary: {
-      needs_decision: "A job needs your decision.",
-      failed: "A job could not be finished.",
-      finished: "A job is finished.",
-    }[job.status],
+    ...(status && { job: { status, ...(eventSequence && { eventSequence }) } }),
+    lockScreenSummary: status ? LOCK_SCREEN[status] : "Open Overseer to review this update.",
     actions: [],
     deepLink: `overseer://phone-inbox/${itemId}`,
     createdAt: at,

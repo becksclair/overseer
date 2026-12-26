@@ -7,6 +7,7 @@ import { EVENT_TASK, tableExists } from "./main-conversation.ts";
 import { ownerCardBrief } from "./plugin-approvals.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { helperWorkSources, recordedSources } from "./source-labels.ts";
+import { SCENE_PLUGIN } from "./voice-scenes.ts";
 import { workerCardText } from "./worker-results.ts";
 
 /*
@@ -106,6 +107,28 @@ const WAS_APPROVED: ReadonlySet<WorkerCard["state"]> = new Set([
   "unreadable",
   "unknown",
 ]);
+
+/**
+ * Whether a worker may have written something in this thread, such as one of the owner's notes: a
+ * coding job, or a call of a plugin's tool that does not say that it only reads.
+ */
+export function haveWorkersWritten(database: Database, sessionId: string, generation: number) {
+  const inThread = (query: string, ...more: string[]) =>
+    database.query(query).get(sessionId, generation, ...more) !== null;
+  return (
+    (tableExists(database, "coding_worker_jobs") &&
+      inThread(
+        "SELECT 1 FROM coding_worker_jobs WHERE session_id = ? AND thread_generation = ?",
+      )) ||
+    (tableExists(database, "brain_subagent_events") &&
+      inThread(
+        `SELECT 1 FROM brain_subagents s JOIN brain_subagent_events e USING (agent_id)
+         WHERE s.voice_session_id = ? AND s.thread_generation = ? AND e.event_type = 'mcp_call'
+           AND e.detail_json ->> 'mayChange' AND e.detail_json ->> 'plugin' <> ?`,
+        SCENE_PLUGIN,
+      ))
+  );
+}
 
 /** Whether a worker is still at the request of an event, also once that has ended. */
 export const IS_WORKED_ON = (database: Database, event: string) =>

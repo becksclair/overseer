@@ -15,6 +15,7 @@ import {
   LiveSpeakingState,
   OpenAiLiveGateway,
   openAiPrompts,
+  phoneHandoffDialogue,
   type ActiveWork,
   type FunctionCall,
   type LiveGatewayOptions,
@@ -4434,6 +4435,7 @@ describe("Decisions judges", () => {
     const t3 = { source: "t3", kind: "waiting_approval", title: "Fix", summary: "Waiting." };
     expect(await triage(t3)).toBe("nudge");
     expect(await triage({ ...t3, kind: "moved" })).toBe("nudge");
+    expect(await triage({ ...t3, kind: "stopped" })).toBe("nudge");
     expect(verdict.bodies).toHaveLength(0);
     const build = { source: "build", kind: "log", title: "CI", summary: "Cache warmed." };
     expect(await triage(build)).toBe("badge");
@@ -4782,6 +4784,84 @@ describe("Decisions judges", () => {
     expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
     live.gateway.closeCall(target.voiceSessionId);
   });
+
+  test("a phone call gives all that was said on it, also once it is over", async () => {
+    const live = harness({ sessionChannel: "phone_call" });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.say("You have won a boat.");
+    live.reply("No, thank you. Goodbye.");
+    await until(() => live.turns.length === 2);
+    const request = live.gateway.phoneRequest(target)!;
+    live.say("Then tell them that Friday is off.");
+    // They are still being transcribed when the line goes.
+    await until(() => request().endsWith("Caller: Then tell them that Friday is off."));
+    live.gateway.closeCall("voice-1");
+    expect(phoneHandoffDialogue(request())!.split("\n")).toEqual([
+      "Caller: You have won a boat.",
+      "Assistant: No, thank you. Goodbye.",
+      "Caller: Then tell them that Friday is off.",
+    ]);
+    expect(live.gateway.phoneRequest(target)).toBeUndefined();
+  });
+
+  test("a request that is being made keeps its words when the conversation is reset", async () => {
+    const live = harness({ sessionChannel: "phone_call" });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.say("The boat can come on Friday.");
+    live.reply("I will tell them. Goodbye.");
+    await until(() => live.turns.length === 2);
+    const request = live.gateway.phoneRequest(target)!;
+    live.gateway.forgetConversation("voice-1");
+    live.say("Friday is off.");
+    await until(() => request().endsWith("Caller: Friday is off."));
+    expect(phoneHandoffDialogue(request())!.split("\n")).toEqual([
+      "Caller: The boat can come on Friday.",
+      "Assistant: I will tell them. Goodbye.",
+      "Caller: Friday is off.",
+    ]);
+    // The next one starts from there.
+    expect(live.gateway.phoneRequest(target)!()).not.toContain("The boat");
+    live.gateway.closeCall("voice-1");
+  });
+
+  test.each([
+    ["finds it closed", async () => false],
+    [
+      "fails",
+      async () => {
+        throw new Error("No answer");
+      },
+    ],
+  ])(
+    "somebody who still speaks when the wait is over is not cut off if the judge %s",
+    async (_, judge) => {
+      const live = harness({
+        sessionChannel: "phone_call",
+        // Their turn stays unfinished for the whole test.
+        timing: { userTurnGapMs: 5_000, callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 60 },
+        judgeHangup: (dialogue) => judge().catch(() => dialogue.length < 0),
+      });
+      const { providerSessionId } = await live.start();
+      const target = { voiceSessionId: "voice-1", providerSessionId };
+      await live.gateway.waitUntilConnected(target);
+      live.reply("Goodbye.");
+      live.push({ type: "session.input_audio.speech_started" });
+      live.say("And tell them that Friday");
+      const incoming = { ...target, isIncoming: true };
+      expect((await live.gateway.finishPhoneSpeech(incoming))?.at(-1)).toBe(
+        "Caller: And tell them that Friday",
+      );
+      // A call that the owner had placed ends as before.
+      expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
+      live.push({ type: "session.input_audio.speech_stopped" });
+      expect(await live.gateway.finishPhoneSpeech(incoming)).toBeUndefined();
+      live.gateway.closeCall(target.voiceSessionId);
+    },
+  );
 
   test("words spoken while a hangup is judged are judged too", async () => {
     const heard: string[] = [];

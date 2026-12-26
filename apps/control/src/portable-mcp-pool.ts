@@ -408,8 +408,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * about, without the version of it. For the host to know a later try by, never for a model.
    */
   subject?: readonly unknown[];
-  /** Says why the answer is no, so the model can report it instead of guessing. */
-  refuse?: (reason: string) => void;
+  /**
+   * Says why the answer is no, so the model can report it instead of guessing, and whether the owner
+   * gave it.
+   */
+  refuse?: (reason: string, isDeclined?: boolean) => void;
   /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
   answered?: (answer: OwnerAnswer) => void;
   /** Settles when the call is over, and never rejects. */

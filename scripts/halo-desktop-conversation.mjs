@@ -988,7 +988,7 @@ export async function proveSeen(page, { closeSettings }) {
       window.qaCall.receive = receive;
       return arrived;
     }, text);
-    const row = page.locator(".chat-timeline").getByText(text).first();
+    const row = page.locator(".chat-timeline").getByText(text.slice(0, 24)).first();
     await row.waitFor({ state: "attached" });
     return sequence;
   };
@@ -1017,24 +1017,31 @@ export async function proveSeen(page, { closeSettings }) {
     assert(await isSeen(sequence), `Seen after ${what}`);
   }
 
-  // Somebody who has just moved the chat reads it, also away from its end.
+  // Away from the end of the chat a result is seen once some of it is in view.
   const wheel = async (by) => {
-    const arrived = page.evaluate(
+    const scrolled = page.evaluate(
       () =>
-        new Promise((resolve) => window.addEventListener("wheel", () => resolve(), { once: true })),
+        new Promise((resolve) =>
+          window.addEventListener("scroll", () => resolve(), { once: true, capture: true }),
+        ),
     );
     await page.mouse.wheel(0, by);
-    await arrived;
+    await scrolled;
   };
   await page.locator(".chat-timeline").first().hover();
   await wheel(-900);
   await page.locator("#jump-latest").waitFor();
-  assert(await isSeen(await arrives("Came while they read")), "Seen by somebody who reads");
-  await passes(11_000);
-  const below = await arrives("Came below what they last read");
-  assert.equal(await isSeen(below), false, "Not seen further down than they are");
+  const below = await arrives(`Came below what they read. ${"It is a long answer. ".repeat(400)}`);
+  assert.equal(await isSeen(below), false, "Not seen by somebody who reads further up");
   await wheel(-100);
-  assert(await isSeen(below), "Seen once they go on reading");
+  assert.equal(await isSeen(below), false, "Not seen while they go on reading there");
+  await wheel(1_300);
+  assert(await isSeen(below), "Seen once its beginning is in view");
+  assert(await page.locator("#jump-latest").isVisible(), "The end of it is still further down");
+  const last = await arrives("Came below its end");
+  assert.equal(await isSeen(last), false, "Not seen below the long answer");
+  await wheel(100_000);
+  assert(await isSeen(last), "Seen at the end of the chat");
 
   // The app also starts again by itself, as after an update, and its window gets the focus.
   for (const presence of [

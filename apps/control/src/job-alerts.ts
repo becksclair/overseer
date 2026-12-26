@@ -59,6 +59,8 @@ type JobAlertsOptions = {
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
   mayBeSeen: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
+  /** Shows the owner what was left for the voice, which may not have come to it. */
+  leftForCall: (sessionId: string, note: string) => string;
   /** Decides which devices the saved outcome alerts, before any of them is woken. */
   onSaved?: (sessionId: string, dedupeKey: string) => void;
   onError?: (error: unknown) => void;
@@ -205,13 +207,13 @@ export class JobAlerts {
     if (workers.running) return;
     // The answer can only cover what the job had received by then.
     const later = workers.finished.filter(({ toldAt }) => !toldAt || toldAt > terminal.createdAt);
-    const answer = wholeReply(
+    const answer =
       stopped ||
-        (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
-        (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined),
-      "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined,
-    );
-    const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
+      (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
+      (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
+    const forVoice = "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
+    const withNote = (note: string | undefined) =>
+      [wholeReply(answer, note), ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const cleared = readCleared(this.#database, sessionId);
@@ -227,7 +229,7 @@ export class JobAlerts {
         : await this.options.judge?.(
             {
               request: this.#request(row),
-              result,
+              result: withNote(forVoice),
               said,
               asked,
               callPlaced: ledger.phoneErrands
@@ -248,7 +250,8 @@ export class JobAlerts {
       this.#save(
         this.#subject(row),
         status,
-        result || "The job finished without a written result.",
+        withNote(forVoice && this.options.leftForCall(sessionId, forVoice)) ||
+          "The job finished without a written result.",
         later.length ? undefined : terminalSequence,
       ),
     );
