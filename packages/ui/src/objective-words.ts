@@ -1,5 +1,6 @@
 import {
   areNamed,
+  fromStored,
   type Objective,
   type ObjectiveEvidence,
   type ObjectiveInterval,
@@ -107,8 +108,12 @@ export function stateText({ state, isPaused, waitingFor }: ObjectiveSummary | Ob
 export function sourcesText({ sources }: Pick<ObjectiveEvidence, "sources">): string {
   if (!areNamed(sources)) return "Kept out of memory";
   if (sources.length === 0) return "From your conversation";
-  return sources
-    .map(({ kind, name }) => (name ? `${SOURCE_NAMES[kind]}: ${name}` : SOURCE_NAMES[kind]))
+  return fromStored(sources)
+    .map(({ kind, name }) => {
+      const source = SOURCE_NAMES[kind];
+      // Words of someone whom nobody recorded are stored with "someone else" for a name.
+      return name && name.toLowerCase() !== source.toLowerCase() ? `${source}: ${name}` : source;
+    })
     .join(", ");
 }
 
