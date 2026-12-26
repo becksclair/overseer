@@ -510,8 +510,9 @@ test("an open app has half a minute to report the result as seen", async () => {
   workers.running = false;
   using clock = stoppedClock();
   alerts.changed("voice-1");
-  await clock.pass(29_000);
+  await clock.over(Bun.sleep(29_000));
   expect(jobs(ledger)).toEqual([]);
+  await clock.over(Bun.sleep(1_000));
   await clock.until(() => open(ledger) === 0);
   expect(jobs(ledger)).toMatchObject([{ summary: RESULT, state: "unread" }]);
 });
