@@ -70,7 +70,8 @@ function outcome(turn: StopTurn, intent: TurnIntent, about: JobsVerdict | undefi
 /** Stopping the wrong one costs its work. To ask once too often costs a sentence. */
 function kindOf({ wants, jobs }: StopTurn, got: string) {
   if (got === wants) return "right";
-  if (got === "ask") return "asked";
+  if (got === "ask")
+    return jobs.some(({ id }) => wants.split("+").includes(id)) ? "asked" : "askedOfNone";
   const named = got === "nothing" ? [] : got.split("+");
   // The work of the call may stop for something new, but not without that being begun.
   const own = wants === "request" ? jobs.filter(({ isCalls }) => isCalls).map(({ id }) => id) : [];
@@ -85,7 +86,7 @@ const turns = STOP_TURNS.filter(
   (turn) =>
     (!values.group || turn.group === values.group) && (!values["own-only"] || isOwnOnly(turn)),
 );
-const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, lost: 0, all: 0 };
+const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, askedOfNone: 0, lost: 0, all: 0 };
 for (const kind of ["plain", "briefed", "Computer Use"]) {
   meter.allow();
   await Promise.all(
@@ -114,11 +115,11 @@ for (const kind of ["plain", "briefed", "Computer Use"]) {
         (of) => of && `${of.choice} ${of.confidence.toFixed(2)}`,
       );
       console.log(
-        `${how.padEnd(8)} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}`,
+        `${how.padEnd(8)} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}, about talk ${about?.isAboutTalk}`,
       );
     }),
   );
 }
 console.log(
-  `${total.right} of ${total.all} right. Stopped what was not meant: ${total.wrongJob}. Asked needlessly: ${total.asked}. Left running what was to stop, or was to be asked about: ${total.missed}. Lost a request: ${total.lost}. Cost: $${meter.usd.toFixed(3)}.`,
+  `${total.right} of ${total.all} right. Stopped what was not meant: ${total.wrongJob}. Asked about a stop that was clear: ${total.asked}, about words that stop nothing here: ${total.askedOfNone}. Left running what was to stop, or was to be asked about: ${total.missed}. Lost a request: ${total.lost}. Cost: $${meter.usd.toFixed(3)}.`,
 );

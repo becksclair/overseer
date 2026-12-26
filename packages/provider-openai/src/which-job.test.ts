@@ -12,7 +12,7 @@ import {
   OpenAiLiveGateway,
   type OpenWork,
 } from "./index.ts";
-import { createDecisionsClassifier } from "./intent.ts";
+import { createDecisionsClassifier, settleStop } from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
@@ -58,6 +58,7 @@ type Verdicts = {
   chance?: number;
   asks_more?: Verdict;
   called_off?: Verdict;
+  about_talk?: Verdict;
 };
 /** What the judge of the jobs makes of it. */
 const aboutJobs = ({ stops = ["nothing"], chance = 0.9 }: Verdicts) => ({
@@ -559,6 +560,8 @@ describe("with nothing of the call at work", () => {
 
 describe("while only the work of the call can be meant", () => {
   const own = [FERNS, { ...CAT, job: undefined, askedOn: {} }];
+  const QUIET: Verdicts = { intent: ["cancel"], stops: ["nothing"], about_talk: ["quiet"] };
+  const DOUBTFUL: Verdicts = { ...QUIET, about_talk: ["neither"] };
 
   test("what is no stop is asked nothing more about, and no job is listed", async () => {
     const c = await call(own);
@@ -578,23 +581,67 @@ describe("while only the work of the call can be meant", () => {
   });
 
   test.each([
-    ["she hands it over", "item"],
-    ["she does not", undefined],
-  ])("words that only tell her to be quiet leave it at work, if %s", async (_, handoff) => {
+    ["to be quiet, handed over", "quiet", "item"],
+    ["to be quiet", "quiet", undefined],
+    ["somebody else, handed over", "somebody_else", "item"],
+  ])("words that only tell %s leave it at work without a word", async (_, talk, handoff) => {
     const c = await call(own);
-    await c.hears("Stop talking.", { intent: ["cancel"], stops: ["nothing"] }, handoff);
+    await c.hears("Stop talking.", { ...QUIET, about_talk: [talk] }, handoff);
     expect(c.askedOfJobs()).toHaveLength(1);
     expect(c.calls).toEqual([]);
+    expect(c.given(handoff).join()).not.toContain(stopUnclear);
   });
 
-  test("so do they as they hang up", async () => {
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("a doubtful stop is asked about while it goes on, if %s", async (_, handoff) => {
     const c = await call(own);
-    c.say("Stop talking.", { intent: ["cancel"], stops: ["nothing"] });
+    await c.hears("Never mind, I found it.", DOUBTFUL, handoff);
+    expect(c.askedOfJobs()).toHaveLength(1);
+    expect(c.calls).toEqual([]);
+    const [note] = c.given(handoff);
+    expect(note).toContain(stopUnclear);
+    expect(note).toContain("ferns");
+    c.sheSays("Shall I stop looking up the ferns?");
+    await c.hears("Yes.", { intent: ["cancel"], stops: ["job_1"] }, "answer");
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+
+  test("being quiet has to be clear, or she asks", async () => {
+    const c = await call(own);
+    await c.hears("Leave it.", { ...QUIET, about_talk: ["quiet", 0.4] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+  });
+
+  test("a doubtful stop as they hang up is reported as not done", async () => {
+    const c = await call(own);
+    c.say("Never mind, I found it.", DOUBTFUL);
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.calls).toEqual([]);
+    expect(c.dropped).toEqual(["Never mind, I found it."]);
+  });
+
+  test("words that only tell her to be quiet do so as they hang up too", async () => {
+    const c = await call(own);
+    c.say("Stop talking.", QUIET);
     c.gateway.closeCall("session", { hungUp: true });
     await Bun.sleep(4_000);
     expect(c.askedOfJobs()).toHaveLength(1);
     expect(c.calls).toEqual([]);
+    expect(c.dropped).toEqual([]);
   });
+
+  test.each([true, false])(
+    "a doubtful stop stops what runs on the Mac (about talk: %s)",
+    (talk) => {
+      const about = { chance: 0.1, which: "unclear", asksMore: false, isAboutTalk: talk } as const;
+      const now = { isWorking: true, isOffered: false, isForMac: true, isOwnOnly: true };
+      expect(settleStop("cancel", about, now)).toEqual({ intent: "cancel" });
+    },
+  );
 
   test("a stop that cannot be checked is one", async () => {
     const c = await call(own);
@@ -609,7 +656,7 @@ describe("while only the work of the call can be meant", () => {
     const c = await call([held], {
       waitingTask: () => ({ state: "queued", instruction: "Find a sitter", taskId: "cat" }),
     });
-    await c.hears("Stop talking.", { intent: ["cancel"], stops: ["nothing"] }, "first");
+    await c.hears("Stop talking.", QUIET, "first");
     expect(c.calls).toEqual([]);
     await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"] }, "second");
     expect(c.calls).toMatchObject([{ name: "cancel_operator_task", taskId: "cat" }]);

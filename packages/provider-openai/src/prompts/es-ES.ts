@@ -271,7 +271,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   offerUnclear:
     "No ha dado un sí claro a guardar la petición para más tarde. No se ha reservado nada. Pide una aclaración una vez.",
   stopUnclear:
-    "Quiere que se pare algo y no está claro a cuál de las cosas de abajo se refiere. No se ha parado nada y todo sigue en marcha. Pregúntale cuál, o si se refiere a todo.",
+    "Parece que quiere que se pare algo y no está claro a cuál de las cosas de abajo se refiere, ni si se refiere a ellas. No se ha parado nada y todo sigue en marcha. Pregúntale brevemente cuál, o si es todo. Si solo hay una, pregúntale si hay que pararla.",
   stopElsewhere: (canCancelThere) =>
     `Al menos una de las cosas que quiere parar la pidió en otro dispositivo, como muestra la lista de abajo. Esta llamada no puede pararla, así que sigue en marcha. Díselo${canCancelThere ? ", y dile que puede pararla con Cancelar en la aplicación de Overseer de ese dispositivo" : ""}. Nunca digas que se ha parado.`,
   acknowledged: {

@@ -241,7 +241,7 @@ export type OpenAiLivePrompts = {
   readonly contextSnapshotHeader: string;
   readonly waitingState: Readonly<Record<WaitingStatus, string>>;
   readonly offerUnclear: string;
-  /** She wants something stopped, and several things run. Followed by what is open. */
+  /** She may want something stopped, and it is in doubt what. Followed by what is open. */
   readonly stopUnclear: string;
   /** What she wants stopped is not in reach of the call. Followed by what is open. */
   readonly stopElsewhere: (canCancelThere: boolean) => string;
@@ -614,7 +614,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   offerUnclear:
     "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
   stopUnclear:
-    "She wants something stopped, and it is not clear which of the things below she means. Nothing was stopped, and all of it goes on. Ask her which one, or whether she means all of it.",
+    "She seems to want something stopped, and it is not clear which of the things below she means, or whether she means them at all. Nothing was stopped, and all of it goes on. Ask her briefly which one, or all of it. If there is only one, ask whether to stop it.",
   stopElsewhere: (canCancelThere) =>
     `At least one thing she wants stopped was asked for on another device, as the list below shows. This call cannot stop it, so it goes on. Tell her that${canCancelThere ? ", and that Cancel in the Overseer app on that device stops it" : ""}. Never say that it was stopped.`,
   acknowledged: {

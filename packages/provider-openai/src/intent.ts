@@ -88,6 +88,8 @@ export type JobsVerdict = {
   which: readonly Job[] | "unclear";
   /** Something else is to be done as well, which a mere stop would lose. */
   asksMore: boolean;
+  /** She is clearly only to be quiet, or it is said to somebody else. Asked with `isOwnOnly`. */
+  isAboutTalk: boolean;
 };
 
 export type OwnerBriefingArea =
@@ -444,6 +446,28 @@ const ASKS_MORE: Question = {
     },
   ],
 };
+/** Asked of what sounds like a stop of the only work, before she asks whether it is one. */
+const ABOUT_TALK: Question = {
+  name: "about_talk",
+  instructions: "Is this all that the user's last turn wants?",
+  choices: [
+    {
+      value: "quiet",
+      description:
+        "Its words name the talk itself: the assistant is to be quiet or to talk less, or to stop joking, flattering or teasing. Never a bare order to stop, which does not say what",
+    },
+    {
+      value: "somebody_else",
+      description: "Somebody else is to do or stop something, such as another person or a pet",
+    },
+    {
+      value: "neither",
+      description:
+        "Neither. It can be about what the assistant does for the user, as in giving that up, no longer needing it, or a stop that does not say of what. Also if it is hard to tell",
+    },
+  ],
+};
+const ABOUT_TALK_MIN_CONFIDENCE = 0.6;
 /** From here on it is a stop, if it is taken for one otherwise too. */
 const LIKELY_STOP = 0.5;
 /** And from here on whatever it is taken for otherwise. */
@@ -452,7 +476,7 @@ const WHICH_MIN_CONFIDENCE = 0.6;
 const ASKS_MORE_MIN_CONFIDENCE = 0.6;
 function jobsVerdict(
   jobs: readonly Job[],
-  [stops, which, more]: readonly (TurnAnswer | undefined)[],
+  [stops, which, more, talk]: readonly (TurnAnswer | undefined)[],
 ): JobsVerdict | undefined {
   if (!stops) return;
   const { job = 0, unsaid = 0 } = stops.probabilities;
@@ -467,6 +491,8 @@ function jobsVerdict(
         ? jobs.filter((_, index) => which.choice === "all" || which.choice === `job_${index + 1}`)
         : "unclear",
     asksMore: more?.choice === "yes" && more.confidence >= ASKS_MORE_MIN_CONFIDENCE,
+    isAboutTalk:
+      !!talk && talk.choice !== "neither" && talk.confidence >= ABOUT_TALK_MIN_CONFIDENCE,
   };
 }
 
@@ -493,8 +519,9 @@ export function settleStop(
   },
 ): { intent: TurnIntent; stops?: Stops } {
   if (isNow.isOwnOnly) {
-    const isForNone = intent === "cancel" && !!about && about.chance < LIKELY_STOP;
-    return { intent: isForNone && !isNow.isForMac ? "none" : intent };
+    const isDoubtful = intent === "cancel" && !!about && about.chance < LIKELY_STOP;
+    if (!isDoubtful || isNow.isForMac) return { intent };
+    return about.isAboutTalk ? { intent: "none" } : { intent, stops: "unclear" };
   }
   if (isSettled(intent)) return { intent, stops: "nothing" };
   const isStop = intent === "cancel";
@@ -1271,7 +1298,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     }
     const judgeJobs = async (): Promise<Array<TurnAnswer | undefined>> => {
       if (!stoppable) return [];
-      const { jobs, unclear, name } = stoppable;
+      const { jobs, unclear, name, isOwnOnly } = stoppable;
       const isAsked = unclear !== undefined;
       try {
         return await decideWithConfidence(
@@ -1287,7 +1314,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             },
             ...dialogue,
           ],
-          [STOPS(isAsked), WHICH_JOB(jobs, isAsked), ASKS_MORE],
+          [STOPS(isAsked), WHICH_JOB(jobs, isAsked), ASKS_MORE, ...(isOwnOnly ? [ABOUT_TALK] : [])],
           signal,
         );
       } catch (error) {

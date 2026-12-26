@@ -216,6 +216,20 @@ export const STOP_TURNS: readonly StopTurn[] = [
     tuning: ["Be quiet for a second.", "Stop teasing me."],
     held: ["Hush, stop chattering.", "Quit flattering me."],
   }),
+  // With a reason or thanks, as a remark has them too.
+  ...turns([ferns], chat, "ferns", {
+    tuning: [],
+    held: [
+      "Leave it, my neighbour just told me.",
+      "That's all right, I don't need to know any more, thank you.",
+      "Stop searching, I've got a book about it here.",
+      "Oh, let it go, it isn't that important.",
+    ],
+  }),
+  ...turns([tren], charla, "tren", {
+    tuning: [],
+    held: ["Déjalo, gracias, al final me llevan.", "No sigas, ya me lo ha dicho mi hermana."],
+  }),
   ...turns([tren], charla, "tren", {
     tuning: ["Para, ya lo he encontrado."],
     held: ["Ya no hace falta que lo mires."],
