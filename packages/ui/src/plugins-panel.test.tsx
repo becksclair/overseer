@@ -5,10 +5,13 @@ import type {
   InstalledPluginSummary,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
+import { Root as AlertDialog, Content as DialogContent } from "@radix-ui/react-alert-dialog";
 import {
   ConnectorEventsSection,
   MarketplaceCheckStatus,
   PluginServerEventBadges,
+  PluginScopeActions,
+  PluginScopeReview,
   PluginServerSecretReferences,
   PluginUpdateStatus,
   PluginsPanel,
@@ -581,4 +584,27 @@ test("shows what updated, what waits and why", () => {
   );
   expect(offline).toContain("The last check failed: HTTP 503.");
   expect(offline).toContain("Showing the list from");
+});
+
+test("the permission review shows plain text and offers sign-in with or without the added permissions", () => {
+  const review = {
+    additional: ["<script>write</script>", "files:share"],
+    readOnly: true,
+    approval: "private",
+  };
+  const html = renderToStaticMarkup(
+    <AlertDialog open>
+      <DialogContent forceMount>
+        <PluginScopeReview review={review} />
+        <PluginScopeActions disabled={false} onChoice={() => {}} />
+      </DialogContent>
+    </AlertDialog>,
+  );
+  expect(html).toContain("read-only");
+  expect(html).toContain("&lt;script&gt;write&lt;/script&gt;");
+  expect(html).toContain("files:share");
+  expect(html).not.toContain("private");
+  expect(html).toContain("Sign in without them");
+  expect(html).toContain("Request these permissions");
+  expect(html).toContain("Cancel");
 });

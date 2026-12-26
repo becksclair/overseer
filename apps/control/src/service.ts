@@ -399,6 +399,7 @@ import { changeReminder, deleteReminderTool, reminderChangeTools } from "./remin
 import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
   aboutCall,
+  brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
   refusedOnCard,
@@ -8424,8 +8425,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const whatWasDone = watchForDone(records, name, args);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
-        if (!whatWasDone || !options.onWorkDone) return result;
-        return result.then((outcome) => {
+        const told = result.catch((error: unknown) => {
+          throw isPortable(name) ? error : brokenOff(name, error);
+        });
+        if (!whatWasDone || !options.onWorkDone) return told;
+        return told.then((outcome) => {
           try {
             const what = whatWasDone(outcome);
             const { taskId } = expected;
@@ -9027,7 +9031,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         pushSent: false,
       };
     },
-    /** Notify connected clients that `end_voice_call` ended the active Overseer voice call. */
+    /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,
       input: { connectionEpoch?: number; reason?: string } = {},

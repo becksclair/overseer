@@ -1,6 +1,7 @@
 // Drives the call cards of a built client: a long call with typed messages around it, one that is
 // still going on, and one whose brief failed. `window.qaCall` stands in for the daemon.
 import assert from "node:assert/strict";
+import { resizeTo } from "./halo-page.mjs";
 
 const SESSION = "sample";
 const LINES = [
@@ -482,7 +483,7 @@ export async function proveCallsWithOthers(
   await setInbox(item("bikes", here), long);
   const longCard = chat.locator('[data-call-id="long-name"]');
   for (const width of [390, 320]) {
-    await page.setViewportSize({ width, height: size.height });
+    await resizeTo(page, { width, height: size.height });
     await longCard.scrollIntoViewIfNeeded();
     assert(await inside(longCard.locator(".chat-call-heading")), `The card fits at ${width} px`);
     await press(longCard.locator(".chat-call-open"));
@@ -492,7 +493,7 @@ export async function proveCallsWithOthers(
   }
   await longCard.scrollIntoViewIfNeeded();
   await shot("other-call-long");
-  await page.setViewportSize(size);
+  await resizeTo(page, size);
   await setInbox(item("bikes", here));
   await longCard.waitFor({ state: "detached" });
 
@@ -557,7 +558,7 @@ export const proveChatHead =
     await inbox.locator(".phone-inbox-drawer__badge").waitFor();
     const box = (selector) => page.locator(selector).boundingBox();
     for (const [width, height] of sizes) {
-      await page.setViewportSize({ width, height });
+      await resizeTo(page, { width, height });
       const isWide = await page.locator(".chat-drawer__heading").isVisible();
       assert.equal(isWide, width >= 700, `The title at ${width} px`);
       const row = [];

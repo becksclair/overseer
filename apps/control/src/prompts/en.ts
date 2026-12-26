@@ -108,6 +108,9 @@ export interface ControlPrompts {
   readonly failureWithoutReason: string;
   /** Why a run of the Brain failed, for its owner to read and to hear. */
   readonly brainFailures: Readonly<Record<keyof typeof BRAIN_FAILURES, string>>;
+  /** The reasons that pass, without "shortly", for when it is known how long Claude asked for. */
+  readonly passingFailures: Readonly<Record<"claudeRateLimit" | "claudeBusy", string>>;
+  readonly tryAgainIn: (seconds: number) => string;
   /** A request stopped by itself, because it had read something that its session then took back. */
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
@@ -595,6 +598,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       "Anthropic refused the request. A spend limit or a lack of credit can be the reason",
     claudeDeclined: "Claude declined to answer",
   },
+  passingFailures: {
+    claudeRateLimit: "Claude's rate limit was reached",
+    claudeBusy: "Claude is overloaded",
+  },
+  tryAgainIn: (seconds) =>
+    `Worth asking again in ${seconds < 120 ? `${seconds} s` : `about ${Math.ceil(seconds / 60)} minutes`}`,
   visualUnavailable: "Visual inspection is unavailable right now.",
   visualNoScreenText: "I couldn't read any text from that screen.",
   visualDesktopRequired:

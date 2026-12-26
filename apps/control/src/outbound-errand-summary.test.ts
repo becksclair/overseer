@@ -150,7 +150,7 @@ async function finish(call: {
     });
     expect(settled?.errandId).toBe(placed.errandId);
   }
-  const items = ledger.phoneErrands.listInboxItems();
+  const items = ledger.phoneErrands.listInboxItems({ nowIso: now });
   const inbox = items.find((item) => !call.callback || item.kind === "callback_update")!;
   return {
     message: messages.at(call.callback ? 1 : 0) ?? "",
