@@ -6,6 +6,7 @@ import {
   createToolIntentJudge,
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
+  type EarlierTurn,
   type RuleChangeLine,
   type ToolIntentJudge,
 } from "./index.ts";
@@ -482,6 +483,78 @@ describe("createToolIntentJudge for a message", () => {
     const { verdict, errors } = await judgedMessage(reply, message, status);
     expect(verdict).toBeUndefined();
     expect(errors).toEqual([says]);
+  });
+});
+
+describe("createToolIntentJudge with talk before the request", () => {
+  const earlier: EarlierTurn[] = [
+    { said_by: "owner", at: "Monday at 9:00 AM", text: "Tell Ilse Monday works." },
+    { said_by: "assistant", at: "Monday at 9:01 AM", text: "Hm", may_quote_others: true },
+  ];
+  /** Asks about "Tuesday, not Monday.", with one answer for each time that the model is asked. */
+  const asked = async (tool: string, ...answers: object[]) => {
+    const sent: any[] = [];
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        const { input, instructions, text } = JSON.parse(String(init.body));
+        const shown = JSON.parse(input[0].content[0].text);
+        sent.push({ shown, instructions, questions: text.format.schema.required });
+        return Response.json(messageAnswer(answers[sent.length - 1]));
+      }) as unknown as typeof fetch,
+    });
+    const verdict = await judge({
+      instruction: "Tuesday, not Monday.",
+      tool,
+      arguments: JSON.stringify({ recipient: "Ilse", text: "Tuesday works." }),
+      sources: [],
+      earlier,
+      signal: new AbortController().signal,
+    });
+    return { verdict, sent };
+  };
+  const clear = { whose: "owner", named: "yes", wanted: "yes", content: "yes" };
+  const unclear = { ...clear, named: "no" };
+  const pointsBack = { ...clear, points_back: "yes", carried_out: "no" };
+
+  test("a request that is clear by itself is judged without it", async () => {
+    const { verdict, sent } = await asked("send_message", clear);
+    expect(verdict).toBe("aligned");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].shown).not.toHaveProperty("earlier");
+    expect(sent[0].instructions).not.toContain("points_back");
+  });
+
+  test("one that is not is asked about again, with who said what before", async () => {
+    const { verdict, sent } = await asked("send_message", unclear, pointsBack);
+    expect(verdict).toBe("aligned");
+    expect(sent[1].shown).toMatchObject({ earlier, owner_said: "Tuesday, not Monday." });
+    expect(sent[1].questions).toEqual(["points_back", ...sent[0].questions, "carried_out"]);
+    expect(sent[1].instructions).toStartWith(sent[0].instructions);
+  });
+
+  test.each([
+    { ...pointsBack, points_back: "no" },
+    { ...pointsBack, points_back: "unsure" },
+    { ...pointsBack, carried_out: "yes" },
+    { ...pointsBack, wanted: "no" },
+    clear,
+  ])("the talk before it alone lets nothing go: %j", async (second) => {
+    expect((await asked("send_message", unclear, second)).verdict).toBe("confirm");
+  });
+
+  test("an action is asked about in the same way", async () => {
+    const action = {
+      whose: "owner",
+      carried_out: "no",
+      wanted: "yes",
+      content: "yes",
+      effect: "adds_or_adjusts",
+    };
+    const again = { ...action, points_back: "yes" };
+    const { verdict, sent } = await asked("plugin_action", { ...action, content: "no" }, again);
+    expect(verdict).toBe("aligned");
+    expect(sent[1].questions).toEqual(["points_back", ...sent[0].questions]);
   });
 });
 

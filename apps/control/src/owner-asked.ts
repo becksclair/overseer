@@ -6,6 +6,7 @@
  * is the call that she stated, and neither she nor the plugin says that it needs the owner's look.
  */
 import type { OutgoingMessage } from "@overseer/protocol";
+import type { EarlierTurn } from "@overseer/provider-openai";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { LINE_BREAK_CHARS } from "./approval-display.ts";
@@ -352,6 +353,29 @@ function differsFrom(stated: StatedAction, args: Record<string, unknown>): strin
 const ISO_TIME =
   /^\d{4}-\d{2}-\d{2}(?<clock>[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(?<zone>Z|[+-]\d{2}:?\d{2})?)?$/;
 
+/** What was said in a chat before a request, as it was recorded. */
+export type EarlierSaid = {
+  by: "owner" | "assistant";
+  text: string;
+  at: string;
+  /** The reply can hold what somebody else wrote. */
+  isOutside?: true;
+};
+const momentInWords = (at: number, timeZone: string | undefined) =>
+  new Date(at).toLocaleString("en-US", { dateStyle: "full", timeStyle: "short", timeZone });
+
+/** The same as the check of a request is shown it. Its "tomorrow" is that of the day it was said. */
+export const earlierToJudge = (
+  said: readonly EarlierSaid[],
+  timeZone: string | undefined,
+): EarlierTurn[] =>
+  said.map(({ by, at, isOutside, text }) => ({
+    said_by: by,
+    at: momentInWords(Date.parse(at), timeZone),
+    ...(isOutside && { may_quote_others: true }),
+    text,
+  }));
+
 /** A date of a call as one would say it. Without a zone of its own it is the owner's local time. */
 function timeInWords(text: string, timeZone: string | undefined): string | undefined {
   const { clock, zone } = ISO_TIME.exec(text)?.groups ?? {};
@@ -386,7 +410,7 @@ export const actionToJudge = (
   args: Record<string, unknown>,
   { now, timeZone }: { now: number; timeZone?: string | undefined },
 ) => ({
-  now: new Date(now).toLocaleString("en-US", { dateStyle: "full", timeStyle: "short", timeZone }),
+  now: momentInWords(now, timeZone),
   plugin: stated.plugin,
   ...(stated.server && { server: stated.server }),
   tool: stated.tool,

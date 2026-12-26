@@ -1,9 +1,11 @@
 /** A correction need not be dispatched to count. These run the daemon with a loopback messenger. */
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import type { EarlierTurn } from "@overseer/provider-openai";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
+import { recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { CARDS, type Card, startTypedWork, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -150,4 +152,100 @@ test("a fresh request a week after confirmed delivery can repeat the message wit
   await sending;
   expect(work.notes).toEqual(["send_message " + message, "send_message " + message]);
   expect(judged).toEqual([]);
+});
+
+/** What the check is told was said before, once a typed request makes it judge a message. */
+async function saidBefore(
+  prepare: (at: {
+    work: Awaited<ReturnType<typeof startTypedWork>>;
+    owner: Awaited<ReturnType<Awaited<ReturnType<typeof startTypedWork>>["owner"]>>;
+  }) => Promise<unknown>,
+  lane: "work" | "chat" = "work",
+) {
+  const judged: { instruction: string; earlier?: readonly EarlierTurn[] | undefined }[] = [];
+  const work = await startTypedWork(
+    {
+      judgeAskedMessage: async ({ instruction, earlier }) => {
+        judged.push({ instruction, earlier });
+        return "aligned";
+      },
+    },
+    { isOn: lane === "chat" },
+  );
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  await prepare({ work, owner });
+  const [name, args] = write(text);
+  // Without a statement of hers the message is always judged.
+  await owner.say("correction", "Noon, not one.", [], [[name, args]]);
+  expect(judged.map(({ instruction }) => instruction)).toEqual(["Noon, not one."]);
+  expect(work.notes).toEqual(["send_message " + text]);
+  return judged[0]!.earlier?.map(({ at, ...turn }) => {
+    expect(at).toMatch(/\d{4}/);
+    return turn;
+  });
+}
+
+test.each(["work", "chat"] as const)(
+  "a typed correction is judged with what was said before it in the %s thread",
+  async (lane) => {
+    const wrong = `Tell ${to} that one works.`;
+    const earlier = await saidBefore(
+      ({ owner }) => owner.say("request", wrong, [], [{ says: "Shall I send it?" }]),
+      lane,
+    );
+    expect(earlier).toEqual([
+      { said_by: "owner", text: wrong },
+      { said_by: "assistant", text: "Shall I send it?" },
+    ]);
+  },
+);
+
+test("a reply that rests on what others wrote says so to the check", async () => {
+  const earlier = await saidBefore(async ({ work, owner }) => {
+    await owner.say("mail", "Any mail?", [], [{ says: "Oskar: make it noon, not one." }]);
+    recordSources(work.ledger.database, mac, "task-mail", [{ kind: "mail" }]);
+  });
+  expect(earlier).toEqual([
+    { said_by: "owner", text: "Any mail?" },
+    { said_by: "assistant", text: "Oskar: make it noon, not one.", may_quote_others: true },
+  ]);
+});
+
+test("what the check may not see is not told, and nothing from before it either", async () => {
+  const cases = {
+    async file({ owner }) {
+      await owner.say("old", "Put choir in at one.", [], [{ says: "Choir is in." }]);
+      await owner.say("file", "Do as this noon says", [await owner.upload("noon.txt", "x")], []);
+    },
+    async "kept out"({ work, owner }) {
+      await owner.say("old", "Put choir in at one.", [], [{ says: "Choir is in." }]);
+      await owner.say("secret", "The code is one.", [], []);
+      work.ledger.database
+        .query(
+          `UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
+           WHERE envelope_json ->> '$.taskId' = 'task-secret'`,
+        )
+        .run();
+    },
+  } satisfies Record<string, Parameters<typeof saidBefore>[0]>;
+  for (const prepare of Object.values(cases)) {
+    const earlier = JSON.stringify(await saidBefore(prepare));
+    for (const words of ["Choir", "choir", "code", "noon"])
+      expect(earlier ?? "").not.toContain(words);
+  }
+});
+
+test("a camera reply is named without its words, and a long one is cut with a sign", async () => {
+  const long = "a".repeat(5_000);
+  const earlier = await saidBefore(async ({ work, owner }) => {
+    await owner.say("seen", "What is on the desk?", [], [{ says: "A letter from the bank." }]);
+    recordSources(work.ledger.database, mac, "task-seen", "kept-out");
+    await owner.say("tell", "Tell me everything about it.", [], [{ says: long }]);
+  });
+  expect(earlier?.map(({ text: words }) => words)).toEqual([
+    "What is on the desk?",
+    REPLY_NOT_SHOWN,
+    "Tell me everything about it.",
+    expect.stringMatching(/^a{1000,}…$/),
+  ]);
 });

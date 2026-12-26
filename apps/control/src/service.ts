@@ -164,6 +164,8 @@ import {
   statementKey,
   type AskedDoubt,
   type OwnerAsked,
+  earlierToJudge,
+  type EarlierSaid,
 } from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
@@ -8140,6 +8142,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
           const namesInFull = !isAction && needsNameCheck(proposed.to);
+          // On a call, what the owner said before is among the words that are judged.
+          const dispatch = allowVoicePlugins ? undefined : judgedDispatch(ledger, expected);
+          let earlier: EarlierSaid[] | undefined;
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
@@ -8168,7 +8173,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0)
             )
               return stillCurrent;
-            if (!isAction && namesInFull && !ownerGaveFullName(proposed.to, words.instruction))
+            earlier ??= dispatch ? ledger.saidBefore(dispatch) : [];
+            const ownWords = [
+              ...earlier.flatMap(({ by, text }) => (by === "owner" ? text : [])),
+              words.instruction,
+            ];
+            if (
+              !isAction &&
+              namesInFull &&
+              !ownWords.some((text) => ownerGaveFullName(proposed.to, text))
+            )
               return "I couldn't confirm the full name from your request.";
             const verdict = await options.judgeAskedMessage?.({
               instruction: words.instruction,
@@ -8188,6 +8202,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     },
               ),
               sources: sourceLabels(readFrom),
+              ...(earlier.length && { earlier: earlierToJudge(earlier, ownerClock.timeZone) }),
               signal,
             });
             if (!stillCurrent()) continue;

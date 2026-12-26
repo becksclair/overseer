@@ -132,10 +132,11 @@ import {
 import {
   CONVERSATION_HISTORY_DEFAULT_LIMIT,
   readConversationHistory,
+  readSharedTurns,
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import { HIDDEN_QUESTION } from "@overseer/provider-openai";
+import { HIDDEN_QUESTION, TOOL_INTENT_LIMITS } from "@overseer/provider-openai";
 import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
@@ -242,6 +243,7 @@ import {
   hasOperatorLanes,
   type NextThread,
   type ThreadOrigin,
+  IS_IN_LANE,
 } from "./operator-lanes.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
@@ -258,7 +260,10 @@ import {
   isHiddenTask,
   REPLY_NOT_SHOWN,
   type LaterCall,
+  areOnly,
+  OWNERS_OWN,
 } from "./source-labels.ts";
+import type { EarlierSaid } from "./owner-asked.ts";
 import { wholeReply } from "./voice-note.ts";
 
 export { SCHEMA_VERSION };
@@ -8531,6 +8536,54 @@ export class Ledger {
         if (turns.length === before) return;
       }
       return { instruction, revision: JSON.stringify([turns, instruction]), hasNewSpeech };
+    });
+  }
+
+  /**
+   * What was said in the same thread before a typed request, oldest first. A correction can be about
+   * any of it, so it begins after the last words of the owner that are not shown whole.
+   */
+  saidBefore({ sessionId, commandId, lane }: TaskDispatch): EarlierSaid[] {
+    return this.transaction(() => {
+      const db = this.database;
+      const accepted = this.sequenceOf(`accepted:${commandId}`);
+      if (accepted === undefined) return [];
+      const { turns } = readSharedTurns(db, sessionId, {
+        lane,
+        through: accepted - 1,
+        newest: CONVERSATION_HISTORY_DEFAULT_LIMIT,
+      });
+      const notWhole = db
+        .query<{ sequence: number }, [string, number, number]>(`
+        SELECT e.sequence FROM session_events e
+        WHERE e.session_id = ? AND e.sequence >= ? AND e.sequence < ?
+          AND e.event_type = 'TaskAccepted' AND ${IS_IN_LANE("e", lane)}
+          AND e.envelope_json ->> '$.payload.submission' IS NOT NULL
+          AND (json_array_length(e.envelope_json, '$.payload.submission.attachments') > 0
+            OR NOT ${isTypedMessage(db, "e")})
+        ORDER BY e.sequence DESC LIMIT 1
+      `)
+        .get(sessionId, turns[0]?.event.sequence ?? accepted, accepted)?.sequence;
+      const { earlierItems, earlierTurnBytes, earlierBytes } = TOOL_INTENT_LIMITS;
+      const said: EarlierSaid[] = [];
+      let room = earlierBytes;
+      for (const { event, message } of turns.toReversed()) {
+        const { role, isHidden, laterWordsNotShown, createdAt: at } = message;
+        const words = isHidden ? REPLY_NOT_SHOWN : message.text;
+        const text = cutUtf8(words, Math.min(room, earlierTurnBytes));
+        const isOwner = role === "user";
+        if (event.sequence <= (notWhole ?? 0) || said.length === earlierItems) break;
+        if (room <= 0 || (isOwner && (laterWordsNotShown || text !== words))) break;
+        const sources = eventSources(db, sessionId, [event]);
+        said.unshift({
+          by: isOwner ? "owner" : "assistant",
+          text,
+          at,
+          ...(!isOwner && !areOnly(sources, OWNERS_OWN) && { isOutside: true }),
+        });
+        room -= utf8Bytes(text);
+      }
+      return said;
     });
   }
 

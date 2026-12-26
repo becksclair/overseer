@@ -167,6 +167,7 @@ export {
   type RegisterJudge,
   type ReplyJudge,
   type TandemPicker,
+  type EarlierTurn,
   type ToolIntentJudge,
   type TurnClassifier,
   type TurnIntent,
