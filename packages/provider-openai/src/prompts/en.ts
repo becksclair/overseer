@@ -173,6 +173,8 @@ export type WorkState = {
   step?: { text: string; seconds: number };
   /** What it waits for from the owner, which counts for more than the step it is at. */
   waitsFor?: "answer" | "approval";
+  /** What still runs for it in the background, and how many more there are without a name. */
+  helpers?: { running: readonly string[]; unnamed: number };
   /** So many seconds ago she was given the same, and nothing else since. */
   sameSince?: number;
   /** She was just reminded of something besides it that they still wait to hear. */
@@ -402,6 +404,15 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
   return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer earlier changes or what stayed untouched. Omit blanket reassurances about other files, even if the report includes them. ${limit}`;
 }
 
+/** In quotes, because a name can be any words. `more` says what the count of the others is. */
+export const namesAndCount = (
+  { running, unnamed }: NonNullable<WorkState["helpers"]>,
+  more: string,
+): string =>
+  [...running.map((name) => JSON.stringify(name)), ...(unnamed ? [`${unnamed} ${more}`] : [])].join(
+    ", ",
+  );
+
 const each = (texts: readonly string[]) => texts.map((text) => `“${text}”`).join("; ");
 
 const EN_PROMPTS: OpenAiLivePrompts = {
@@ -538,8 +549,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   taskSequenceJoiner: ", then ",
   busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
-  stillWorking: ({ seconds, step, waitsFor, sameSince, isMoreOpen }) =>
-    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago${waitsFor ? ", which can be the one that waits" : ""}: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : "Another little sound, a word on where it stands, or something else: that is up to you."}`,
+  stillWorking: ({ seconds, step, waitsFor, helpers, sameSince, isMoreOpen }) =>
+    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago${waitsFor ? ", which can be the one that waits" : ""}: ${JSON.stringify(step.text)}. ` : ""}${helpers ? `Still running for it: ${namesAndCount(helpers, helpers.running.length ? "more" : "other")}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : "Another little sound, a word on where it stands, or something else: that is up to you."}`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:

@@ -1522,6 +1522,27 @@ describe("a Brain thread", () => {
     expect(item.sources).toEqual([...sources, { kind: "whatsapp", ref: "Bank" }]);
   });
 
+  test("does not count as running for it once it is filed, though the turn goes on", async () => {
+    const filed = Promise.withResolvers<void>();
+    const end = Promise.withResolvers<void>();
+    const { coordinator, call, results } = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, answered);
+      filed.resolve();
+      await end.promise;
+      return "filed";
+    });
+    const job = { task_name: "Bank", message: "Reconcile Oak", wait: false };
+    await call("spawn_agent", job, 1, "task-1");
+    await filed.promise;
+    const known = { isWorkedOn: () => false, nameSources: (): Sources => [{ kind: "notes" }] };
+    const [result] = results()!;
+    const interim = coordinator.interimOf(result!, SESSION, 1, known);
+    const running = coordinator.stillRunning("task-1", SESSION, 1, known.nameSources);
+    end.resolve();
+    expect(interim).toBeUndefined();
+    expect(running).toMatchObject({ running: [], unnamed: 0 });
+  });
+
   test("hears once that a result was withdrawn", async () => {
     const { coordinator, spawn, disable } = session(async (_id, _prompt, _turn, tools) => {
       await report(tools, answered);
@@ -2372,10 +2393,12 @@ describe("a result that the call is about to be given to say", () => {
     }
 
     test("is interim, and says what goes on for the request", async () => {
-      const { files, answer, places, last, line } = await searching();
+      const { call, files, answer, places, last, line } = await searching();
       expect(last(NOTHING)).toContain("still being worked on");
       expect(last(NOTHING)).toContain("still running for it: Key in the chats");
       expect(last(NOTHING)).toContain(`Looked and found nothing: ${NOTHING}`);
+      const { helpers } = call.runtime.activeWork(SESSION)!;
+      expect(helpers).toMatchObject({ running: ["Key in the chats"], unnamed: 0 });
 
       // The request ends before the other search does. What it answers is not the end of it either.
       answer("Nothing so far.");
@@ -2494,6 +2517,7 @@ describe("a result that the call is about to be given to say", () => {
 
     test("counts those whose names may not be told", async () => {
       const { call, use, files, places, last } = await delegated({ outcome: "empty" });
+      expect(call.runtime.activeWork(SESSION)!.helpers).toBeUndefined();
       const search = (task_name: string) =>
         use("spawn_agent", { task_name, message: "Where is the spare key?", wait: false });
       await search("Key in the notes");
@@ -2509,6 +2533,10 @@ describe("a result that the call is about to be given to say", () => {
       await until(() => places(NOTHING).length === 1);
       expect(last(NOTHING)).toContain("still running for it: Key in the chats, 1 more");
       expect(last(NOTHING)).not.toContain("clinic");
+      // So it is with what she hears as the wait goes on.
+      const { helpers } = call.runtime.activeWork(SESSION)!;
+      expect(helpers).toMatchObject({ running: ["Key in the chats"], unnamed: 1 });
+      expect(helpers!.sources).not.toBe("kept-out");
     });
   });
 

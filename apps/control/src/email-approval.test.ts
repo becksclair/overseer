@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import type { Sources } from "@overseer/protocol";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -818,11 +819,19 @@ test("a job only waits for the owner once none of its workers can go on without 
     for (const message of ["Look it up", "Send it"])
       await binding.invoke(
         "spawn_agent",
-        { agent_type: "plugin", task_name: "Mail", message, plugins: ["mail"], wait: false },
+        { agent_type: "plugin", task_name: message, message, plugins: ["mail"], wait: false },
         { toolCallId: message },
       );
     const card = await mail.card();
     expect(job()).toMatchObject({ running: true, onCard: false });
+    // The one on the card can find nothing more until they answer it.
+    const stillRunning = (nameSources: () => Sources | undefined) =>
+      coordinator.stillRunning("job", mail.binding.sessionId, 1, nameSources);
+    expect(stillRunning(() => [{ kind: "mail" }])).toMatchObject({
+      running: ["Look it up"],
+      unnamed: 0,
+    });
+    expect(stillRunning(() => undefined)).toMatchObject({ running: [], unnamed: 1 });
     finds();
     await until(() => job().onCard);
     expect(job().running).toBe(true);

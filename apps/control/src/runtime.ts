@@ -15752,9 +15752,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : awaitsApproval || service.waitingApproval(sessionId, task.taskId, task.commandId)
         ? "approval"
         : undefined;
+    const helpers = options.brainSubagents?.stillRunning(
+      task.taskId,
+      sessionId,
+      ledger.currentGenerations(sessionId),
+      (agentId) => helperNameSources({ ledger, service }, sessionId, agentId),
+    );
     return {
       ...(step && { step: { text: step.text, at: step.at } }),
       ...(waitsFor && { waitsFor }),
+      ...(helpers && helpers.running.length + helpers.unnamed > 0 && { helpers }),
       sources: recordedSources(ledger.database, sessionId, task.taskId),
     };
   }

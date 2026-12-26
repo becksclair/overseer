@@ -866,16 +866,47 @@ export class BrainSubagentCoordinator {
   ): Interim | undefined {
     const taskId = this.results.requestOf(handle);
     if (taskId === undefined) return;
-    const others = this.results
-      .forJob(voiceSessionId, generations, taskId)
-      .filter(({ agentId, running }) => running && agentId !== handle)
-      .map((other) => Object.assign(other, { isOnCard: this.isAwaitingApproval(other.agentId) }))
-      .filter(
-        (other) =>
-          outcome === "answered" ||
-          (!other.isOnCard && (!about || !other.about || isSameJob(about, other.about))),
-      );
+    const others = this.#runningFor(taskId, voiceSessionId, generations).filter(
+      (other) =>
+        other.agentId !== handle &&
+        (outcome === "answered" ||
+          (!other.isOnCard && (!about || !other.about || isSameJob(about, other.about)))),
+    );
     if (!others.length && !isWorkedOn(taskId)) return;
+    return { isWorkedOn: isWorkedOn(taskId), ...this.#namesOf(others, nameSources) };
+  }
+
+  /**
+   * The workers that can still find something for a request: neither those that have filed their
+   * result nor those that wait for an answer on a card.
+   */
+  stillRunning(
+    taskId: string,
+    voiceSessionId: string,
+    generations: Generations,
+    nameSources: (agentId: string) => Sources | undefined,
+  ): Omit<Interim, "isWorkedOn" | "onCard"> {
+    const running = this.#runningFor(taskId, voiceSessionId, generations);
+    return this.#namesOf(
+      running.filter(({ isOnCard, hasFiled }) => !isOnCard && !hasFiled),
+      nameSources,
+    );
+  }
+
+  #runningFor(taskId: string, voiceSessionId: string, generations: Generations) {
+    return this.results
+      .forJob(voiceSessionId, generations, taskId)
+      .filter(({ running }) => running)
+      .map((worker) =>
+        Object.assign(worker, { isOnCard: this.isAwaitingApproval(worker.agentId) }),
+      );
+  }
+
+  /** What they are called, as far as that may be told, and how many more there are. */
+  #namesOf(
+    others: readonly { agentId: string; isOnCard: boolean }[],
+    nameSources: (agentId: string) => Sources | undefined,
+  ): Omit<Interim, "isWorkedOn"> {
     const named = others.flatMap(({ agentId, isOnCard }) => {
       const worker = this.#options.store.get(agentId);
       const sources =
@@ -885,7 +916,6 @@ export class BrainSubagentCoordinator {
         : [];
     });
     return {
-      isWorkedOn: isWorkedOn(taskId),
       running: named.flatMap(({ name, isOnCard }) => (isOnCard ? [] : name)),
       onCard: named.flatMap(({ name, isOnCard }) => (isOnCard ? name : [])),
       unnamed: others.length - named.length,

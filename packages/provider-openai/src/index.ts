@@ -1094,6 +1094,11 @@ export type ActiveWork = {
   step?: { text: string; at: number };
   /** The owner has not answered its question yet, or has not decided what it asked approval for. */
   waitsFor?: "answer" | "approval";
+  /**
+   * What still runs for it in the background. She can have read that one of these found nothing, and
+   * would otherwise take that for the end of it. `sources` are those of the names.
+   */
+  helpers?: { running: readonly string[]; unnamed: number; sources: Sources };
   sources: Sources;
 };
 export { isUnconfirmedJob, type AskedOn, type OpenWorkState } from "./prompts/index.ts";
@@ -1511,8 +1516,8 @@ type ActiveCall = {
     cued?: {
       append: string;
       at: number;
-      /** What it said. */
-      about: Pick<ActiveWork, "waitsFor"> & { stepAt?: number };
+      /** What it told her, to see whether the next one has anything new. */
+      about: string;
       isGiven?: true;
       /** What she has said since, if nobody spoke over it. */
       said?: Spoken;
@@ -9523,25 +9528,40 @@ export class OpenAiLiveGateway {
     const { busySound, stillWorking } = openAiPrompts(call.locale);
     const isSound = !work.nudges && !alsoOpen.length;
     const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId);
-    const { step, waitsFor } = active ?? {};
+    const { step, waitsFor, helpers } = active ?? {};
     const { cued } = work;
-    const isSame = cued?.said && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
-    const cue = isSound
-      ? busySound
-      : stillWorking({
-          seconds: secondsSince(work.startedAt),
-          ...(waitsFor && { waitsFor }),
-          ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
-          ...(isSame && { sameSince: secondsSince(cued.at) }),
-          ...(alsoOpen.length && { isMoreOpen: true }),
-        });
+    const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
+    const isSame = cued?.said && cued.about === about;
+    const running = helpers?.running ?? [];
+    /** Names the first `count` of what still runs. The others are counted. */
+    const worded = (count: number) =>
+      stillWorking({
+        seconds: secondsSince(work.startedAt),
+        ...(waitsFor && { waitsFor }),
+        ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
+        ...(helpers && {
+          helpers: {
+            running: running.slice(0, count),
+            unnamed: helpers.unnamed + running.length - count,
+          },
+        }),
+        ...(isSame && { sameSince: secondsSince(cued.at) }),
+        ...(alsoOpen.length && { isMoreOpen: true }),
+      });
+    let named = running.length;
+    // The step and the names can be any words. For all else a token has two bytes or more.
+    const tokens = () =>
+      byteLength(worded(named) + [step?.text, ...running.slice(0, named)].join("")) / 2;
+    while (named && tokens() > APPEND_TOKENS) named -= 1;
+    const cue = isSound ? busySound : worded(named);
     this.noteOpen(call, "thinking", alsoOpen, noop);
-    const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
+    const sources = active ? joinSources([active.sources, helpers?.sources ?? []]) : [];
+    const isSent = this.append(call, kind, work.callId, cue, sources);
     if (isSent && !isSound)
       work.cued = {
         append: call.lastAppend!,
         at: Date.now(),
-        about: { waitsFor, stepAt: step?.at },
+        about,
       };
     work.nudges += 1;
   }

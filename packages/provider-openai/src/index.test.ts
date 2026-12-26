@@ -3818,6 +3818,84 @@ describe("OpenAiLiveGateway", () => {
       },
     );
 
+    test.each([
+      [
+        "en",
+        'Still running for it: "Paper in the \\"attic\\"", "Paper in the chats", 1 more.',
+        "1 other.",
+      ],
+      [
+        "es-ES",
+        'En marcha para ello: "Paper in the \\"attic\\"", "Paper in the chats", 1 más.',
+        "1 otro.",
+      ],
+    ] as const)("in %s, she hears what still runs for it", async (language, told, unnamed) => {
+      const call = await waitingCall({ language });
+      const runs = (...running: string[]) =>
+        void (call.state.activeWork = {
+          ...atStep("Waiting for the searches"),
+          helpers: { running, unnamed: 1, sources: [{ kind: "notes", ref: "Attic.md" }] },
+        });
+      const had = /already given|ya lo recibiste/;
+      try {
+        runs('Paper in the "attic"', "Paper in the chats");
+        const { step } = call.state.activeWork!;
+        await call.cueSaid();
+        expect(await call.cueSaid()).toContain(told);
+        const again = await call.cueSaid();
+        expect(again).toContain(told);
+        expect(again).toMatch(had);
+        // One of them is done, and the step is still the same.
+        runs();
+        Object.assign(call.state.activeWork!, { step });
+        const fewer = await call.cueSaid();
+        expect(fewer).toContain(unnamed);
+        expect(fewer).not.toContain("attic");
+        expect(fewer).not.toMatch(had);
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
+    test("what she says after the names counts as coming from where they do", async () => {
+      const call = await waitingCall();
+      const notes = [{ kind: "notes", ref: "Attic.md" }] as const;
+      try {
+        call.state.activeWork = { helpers: { running: ["Paper"], unnamed: 0, sources: notes } };
+        await call.cueSaid();
+        await call.cueSaid();
+        await call.cueSaid();
+        call.gateway.closeCall("voice-1");
+        const last = call.turns.findLast(({ role }) => role === "assistant")!;
+        expect(last.sources).toMatchObject(notes);
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
+    test("names that do not fit into one append are counted", async () => {
+      const call = await waitingCall();
+      const running = [1, 2, 3, 4, 5, 6].map((n) => `Search ${n} ${"é".repeat(100)}`);
+      try {
+        call.state.activeWork = {
+          ...atStep("Waiting for the searches"),
+          waitsFor: "approval",
+          helpers: { running, unnamed: 1, sources: [] },
+        };
+        await call.cueSaid();
+        const cue = await call.cueSaid();
+        const named = running.filter((name) => cue.includes(name));
+        expect(named.length).toBeGreaterThan(0);
+        expect(cue).toContain(`${7 - named.length} more. `);
+        expect(cue).toEndWith("that is up to you.");
+        expect(Buffer.byteLength(named.join(""))).toBeLessThanOrEqual(
+          roomWithin(named.reduce((rest, name) => rest.replace(name, ""), cue)),
+        );
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
     test("no time is negative once the clock was set back", async () => {
       const call = await waitingCall();
       try {
