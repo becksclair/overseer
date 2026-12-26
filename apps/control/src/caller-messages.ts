@@ -93,7 +93,7 @@ const WORK = {
  * then and nobody knows which of it that settled, so the owner gets every word.
  */
 const HELPED =
-  "Something that they asked for on this call was worked on, and the answer may stand below. Nobody has worked on anything else.";
+  "The assistant has already worked on an earlier part of this call, and its answer may stand below. Nobody has worked on the rest.";
 const WORK_BESIDE_HELP: typeof WORK = {
   untouched: HELPED,
   unfinished: WORK.unfinished,

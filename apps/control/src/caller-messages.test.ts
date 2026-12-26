@@ -848,7 +848,7 @@ describe("a call that its assistant wants to end while other work runs", () => {
     expect(line.requests).toHaveLength(1);
   });
 
-  const PARTLY = "Something that they asked for on this call was worked on";
+  const PARTLY = "already worked on an earlier part of this call";
   const NOBODY = "Nobody has worked on it.";
   const ASKS = "Caller: When does the shop open?";
 
