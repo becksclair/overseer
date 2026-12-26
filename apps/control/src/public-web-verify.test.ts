@@ -1124,10 +1124,11 @@ test("extractPlainTextFromHtml handles unclosed 256 KB comments and scripts quic
   for (const payload of [commentPayload, scriptPayload]) {
     expect(new TextEncoder().encode(payload).byteLength).toBe(PUBLIC_WEB_MAX_RESPONSE_BYTES);
     const extracted = extractPlainTextFromHtml(payload);
+    // Between 64 and 256 KB, getting the memory for the text can cost more than reading it.
     expect(
       await growth(
         (size) => extractPlainTextFromHtml(payload.slice(0, size)),
-        PUBLIC_WEB_MAX_RESPONSE_BYTES / 4,
+        PUBLIC_WEB_MAX_RESPONSE_BYTES / 16,
       ),
     ).toBeLessThan(8);
     expect(extracted.text).not.toContain(marker);
