@@ -538,3 +538,33 @@ test("a note the call was told stays the voice's for the judge after a hang-up",
     await run.close();
   }
 });
+
+test("the call is told whether a result holds nothing but what it is to answer itself", async () => {
+  for (const partial of [false, true])
+    for (const text of ["", "The kayak is dry."]) {
+      const run = await callWithTask({ partial });
+      await run.say(reply(first, text));
+      if (!partial) await run.finish();
+      await run.told();
+      expect(run.openAiRealtime.outputs[0]!.output).toEqual({
+        status: partial ? "partial" : "completed",
+        summary: [text, first].filter(Boolean).join("\n\n"),
+        ...(!text && { isLeftToVoice: true }),
+      });
+    }
+});
+
+test("the same is told of what came in after an earlier part", async () => {
+  const run = await callWithTask({ partial: true });
+  await run.say("The kayak is dry.");
+  await run.told();
+  operatorReply(run.operator, "last", reply(second, ""));
+  await run.finish();
+  await run.told(2);
+  expect(run.openAiRealtime.outputs.at(-1)!.output).toEqual({
+    status: "completed",
+    summary: second,
+    earlierPartsTold: true,
+    isLeftToVoice: true,
+  });
+});

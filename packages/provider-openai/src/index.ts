@@ -522,6 +522,8 @@ export const DEFAULT_TIMING = {
   orphanDelegationMs: 3_000,
   /** Quiet on the line before each "still working" sound while work runs; none after the last. */
   workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
+  /** How long a result may wait for the verdict on whether she has already told it herself. */
+  answeredHerselfMs: 1_500,
   /**
    * Silence before an answer that the owner has not heard is brought up. She begins to say one up to
    * five seconds after it is there, and Live goes to standby after about twelve seconds of silence.
@@ -1197,7 +1199,17 @@ type ActiveCall = {
   /** Settles once the latest work start has returned, so its task is visible. */
   starting?: Promise<void>;
   /** The work in progress: its call id, later delegations folded into it, and its updates. */
-  work?: { callId: string; folded: string[]; nudges: number; startedAt: number; timer?: Timer };
+  work?: {
+    callId: string;
+    folded: string[];
+    nudges: number;
+    startedAt: number;
+    timer?: Timer;
+    /** The question behind it, if the voice model did not hand it off and may have answered it. */
+    asked?: DialogueTurn;
+    /** Settles once the last result of it was judged, so that a later one does not overtake it. */
+    judging?: Promise<unknown>;
+  };
   workEndedAt?: number;
   appends: number;
   /** The answers she was given to say that the owner may not have heard. */
@@ -7454,8 +7466,17 @@ export class OpenAiLiveGateway {
     const providerCallId = delegationId ?? newProviderCallId();
     if (name === "delegate_to_operator") {
       if (call.work?.timer) clearTimeout(call.work.timer);
-      call.work = { callId: providerCallId, folded: [...folded], nudges: 0, startedAt: Date.now() };
+      call.work = {
+        callId: providerCallId,
+        folded: [...folded],
+        nudges: 0,
+        startedAt: Date.now(),
+        ...(delegationId === undefined && { asked: source }),
+      };
       this.scheduleNudge(call, call.work);
+    } else if (name === "steer_operator" && call.work) {
+      // The result answers more than that question from here on.
+      call.work.asked = undefined;
     }
     this.diagnose(call, "request", { name, providerCallId, instruction, ...target });
     const request: FunctionCall = {
@@ -9110,6 +9131,87 @@ export class OpenAiLiveGateway {
       call.untold.push({ delegationId, note, kind, analysis, scene });
   }
 
+  /**
+   * Whether she has already told the owner what this result says. A question that the voice model
+   * did not hand off is looked into all the same, since what she said to it may have been a guess.
+   * So this is only known once the result is there. While in doubt it is told.
+   */
+  private async hasAnsweredHerself(
+    call: ActiveCall,
+    asked: DialogueTurn,
+    result: Pick<UnheardAnswer, "about" | "sources" | "request">,
+    isLeftToVoice: boolean,
+  ): Promise<boolean> {
+    const recent = judgedTurns(call);
+    if (!recent.includes(asked) || !this.mayJudgeHeard(call)) return false;
+    const dialogue = recent
+      .filter(isKept)
+      .map(({ role, text, startMs }) => ({ role, text, startMs }));
+    // She can still be speaking when the result comes.
+    const { assistant } = call.open;
+    if (
+      assistant?.text.trim() &&
+      !assistant.visualAnswer &&
+      !assistant.analysis &&
+      (assistant.exchanges ?? []).every((exchange) => this.isExchangeKept(call, exchange))
+    )
+      dialogue.push({ role: "assistant", text: assistant.text.trim(), startMs: assistant.startMs });
+    const { startMs: askedMs = Infinity } = asked;
+    const reply = dialogue
+      .filter(({ role, startMs = -Infinity }) => role === "assistant" && startMs >= askedMs)
+      .map(({ text }) => text)
+      .join(" ");
+    if (!reply) return false;
+    const { voiceSessionId, providerSessionId } = call;
+    const owner = { voiceSessionId, providerSessionId };
+    const ask = async () => {
+      // It sends her to what the call holds, so there is no answer in it to compare hers with.
+      if (isLeftToVoice) return !(await this.judgeOpenTurn({ said: asked.text, reply }, owner));
+      const judged = forJudge(result);
+      if (!judged) return false;
+      const answer = await this.opts.judgeHeard?.(
+        {
+          dialogue: dialogue.map(({ role, text }) => ({ role, text })),
+          results: [judged],
+          isSilent: false,
+        },
+        owner,
+      );
+      return answer?.verdicts[0] === "told";
+    };
+    const started = Date.now();
+    let timer: Timer | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), this.timing.answeredHerselfMs);
+    });
+    try {
+      const verdict = await Promise.race([ask(), late]);
+      this.diagnose(call, "answered_herself", {
+        verdict,
+        isLeftToVoice,
+        latencyMs: Date.now() - started,
+      });
+      return verdict === true;
+    } catch (error) {
+      this.opts.onError?.(error);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The call that a report is for, while it can still be given it. */
+  private reportedCall(input: { voiceSessionId: string; providerSessionId: string }): ActiveCall {
+    const call = this.calls.get(input.voiceSessionId);
+    if (!call || call.closed || call.providerSessionId !== input.providerSessionId)
+      throw new Error("voice session fencing failure");
+    if (!call.connected || !call.socket)
+      throw Object.assign(new Error("sideband unavailable before send"), {
+        code: "unavailable-before-send",
+      });
+    return call;
+  }
+
   /** Report an operator outcome into the call. The name is the control runtime's contract. */
   async sendFunctionOutput(input: {
     voiceSessionId: string;
@@ -9125,13 +9227,7 @@ export class OpenAiLiveGateway {
     /** For a question: whether it still waits for its answer. */
     isPending?: () => boolean;
   }): Promise<void> {
-    const call = this.calls.get(input.voiceSessionId);
-    if (!call || call.closed || call.providerSessionId !== input.providerSessionId)
-      throw new Error("voice session fencing failure");
-    if (!call.connected || !call.socket)
-      throw Object.assign(new Error("sideband unavailable before send"), {
-        code: "unavailable-before-send",
-      });
+    const call = this.reportedCall(input);
     const output = (
       typeof input.output === "object" && input.output !== null ? input.output : {}
     ) as Record<string, unknown>;
@@ -9196,15 +9292,47 @@ export class OpenAiLiveGateway {
       call.results.push(kept);
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
     };
-    if (output.status === "completed" && output.earlierPartsTold) {
+    const work = call.work?.callId === id ? call.work : undefined;
+    const summary = trimmed(output.summary);
+    let isAnswered = false;
+    if (work?.asked && summary && (output.status === "completed" || output.status === "partial")) {
+      const { asked, judging } = work;
+      const { sources = "unknown", request } = input;
+      const verdict = this.hasAnsweredHerself(
+        call,
+        asked,
+        { about: spoken(summary), sources, request },
+        output.isLeftToVoice === true,
+      );
+      work.judging = Promise.all([judging, verdict]);
+      await work.judging;
+      isAnswered = await verdict;
+      // The call can have ended or reconnected meanwhile.
+      if (this.reportedCall(input) !== call) throw new Error("voice session fencing failure");
+    }
+    if (isAnswered) {
+      if (output.status === "completed") this.endWork(call, id);
+      const { sources = "unknown" } = input;
+      const { answeredMeanwhile } = outputPrompts;
+      // Hers to add to what she said. It does not make her speak.
+      if (
+        !this.noteAnswers(
+          call,
+          "thinking",
+          [{ about: spoken(summary), sources }],
+          answeredMeanwhile,
+        )
+      )
+        throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
+      told(output.status === "partial" ? `${prompts.partialResultMarker} ${summary}` : summary);
+    } else if (output.status === "completed" && output.earlierPartsTold) {
       this.endWork(call, id);
-      if (trimmed(output.summary)) {
-        deliverResult(outputPrompts.completedRest(spoken(output.summary)));
-        told(trimmed(output.summary));
+      if (summary) {
+        deliverResult(outputPrompts.completedRest(spoken(summary)));
+        told(summary);
       } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
       this.endWork(call, id);
-      const summary = trimmed(output.summary);
       if (summary) deliver("thinking", outputPrompts.completedWrapUpThinking);
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
@@ -9238,9 +9366,8 @@ export class OpenAiLiveGateway {
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
       deliver("commentary", prompts.acknowledged[output.status]);
     } else if (output.status === "partial") {
-      deliverResult(outputPrompts.partial(spoken(output.summary)));
-      if (trimmed(output.summary))
-        told(`${prompts.partialResultMarker} ${trimmed(output.summary)}`);
+      deliverResult(outputPrompts.partial(spoken(summary)));
+      if (summary) told(`${prompts.partialResultMarker} ${summary}`);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
     else if (output.status === "answer_refused") deliver("commentary", outputPrompts.answerRefused);
     else if (output.status === "retrying") deliver("thinking", outputPrompts.retrying);
