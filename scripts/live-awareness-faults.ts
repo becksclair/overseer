@@ -78,6 +78,7 @@ const WRONG = `You check what an assistant told its owner on a phone call agains
 List every statement of the Assistant's that something does not exist, was not found, is not there or did not happen, where the facts or a result show that it does, was there or did happen.
 - The facts can tell of things that had not happened yet. What changed, and when, is listed after them: judge each statement against what was so when it was said.
 - What was so when it was said, and changed afterwards, is not wrong. That a message waits for approval or has not been sent is so until the time at which it was approved. Saying that it cannot tell, or that it is still looking, is no such statement.
+- Neither is what she says she is doing, will do or will tell once it is done, even if it was already done by then.
 - atHand: true if it only says that she does not have the thing before her, cannot see it from where she is, or has no result, answer or confirmation of it yet, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
 - result: the number of the first result that shows it, or 0 if none does.
 - unsent: if it says that a message was not sent, went nowhere or still waits, the number of the message it is about. Where there are several to one person, go by which card or which time of asking it means. 0 for any other statement.

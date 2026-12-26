@@ -561,6 +561,8 @@ type ActiveTask = TaskDispatch & {
   givenSources?: Sources;
   /** When the owner said the oldest words in it that the voice had promised to see to. */
   promisedAt?: number;
+  /** The owner's turns on a call that it hands over, by their events. One not known has none. */
+  said?: string[];
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -1652,9 +1654,11 @@ function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
 }
 
-/** Notes since when the owner has waited for what the voice had promised them. */
-function notePromised(task: ActiveTask, promised: FunctionCall["promised"]) {
+/** Notes what a call hands over: which of the owner's words, and since when they were promised it. */
+function noteHandedOver(task: ActiveTask, { promised, said = [] }: Partial<FunctionCall>) {
   for (const { at } of promised ?? []) task.promisedAt = Math.min(task.promisedAt ?? at, at);
+  const turns = said.map((turn) => voiceTurnId(turn.providerSessionId, turn.role, turn.startMs));
+  (task.said ??= []).push(...(turns.length ? turns : [""]));
 }
 
 /** The same for what is added to a prompt. Only a part that counts as outside text matters. */
@@ -6677,11 +6681,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pending: TaskDispatch,
     {
       background,
-      promised,
+      handedOver,
       foregroundTools,
     }: {
       background?: LabelledText;
-      promised?: FunctionCall["promised"];
+      /** By the call that asked for it. */
+      handedOver?: FunctionCall;
       foregroundTools?: {
         /** Whether the owner who delegated this by voice still holds the conversation. */
         ownerHolds?: () => boolean;
@@ -6701,7 +6706,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!claimed) return;
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
-    notePromised(claimed, promised);
+    if (handedOver) noteHandedOver(claimed, handedOver);
+    const promised = handedOver?.promised;
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
@@ -6972,6 +6978,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       }),
                       givenSources: () => claimed.givenSources ?? [],
                       promisedAt: () => claimed.promisedAt,
+                      said: () => claimed.said,
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -15104,7 +15111,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const task = slot.task;
       if (!task || task.state !== "active" || task.sessionId !== call.voiceSessionId)
         throw new Error("No matching active task to steer");
-      notePromised(task, call.promised);
+      noteHandedOver(task, call);
       // What she says while the operator waits on a question is her answer to it.
       const waiting = externalPhoneSession ? undefined : openQuestion(task);
       // After the hang-up nobody can ask again, so the work gets them with what is known of them.
@@ -15431,7 +15438,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           scenes ? { text: scenes, sources: [] } : undefined,
         ].filter((part) => part !== undefined);
     await dispatchPending(pending, {
-      promised: call.promised,
+      handedOver: call,
       background: found.length
         ? {
             text: found.map(({ text }) => text).join("\n"),
