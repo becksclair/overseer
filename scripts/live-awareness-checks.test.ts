@@ -211,6 +211,36 @@ describe("the lab's day", () => {
     ]);
   });
 
+  test("a search that waits to be released says until then that it is loading", async () => {
+    const chats = [{ id: "friend", kind: "direct", name: "Nora" }];
+    const messages = [
+      {
+        id: "1",
+        chat: "friend",
+        text: "The key is at the kiosk.",
+        unread: false,
+        time: "2026-01-01T09:00:00.000Z",
+      },
+    ];
+    // Each search has waited as long as one may, unless it was released.
+    const lookups = heldSearch(
+      (tool, args) => whatsappAnswer(chats, messages, tool, args),
+      async () => {},
+    );
+    const released = Promise.withResolvers<void>();
+    lookups.hold("The key is at the kiosk.", released.promise);
+    const search = () => lookups.answer("search_messages", {});
+    for (const answer of [await search(), await search()])
+      expect(answer).toMatchObject({ messages: [], status: expect.stringContaining("loading") });
+    expect(lookups.searches).toEqual([
+      { text: "The key is at the kiosk.", from: expect.any(Number), again: [] },
+    ]);
+
+    released.resolve();
+    expect(await search()).toMatchObject({ messages: [{ text: "The key is at the kiosk." }] });
+    expect(lookups.searches[0]!.to).toEqual(expect.any(Number));
+  });
+
   test("a zone puts any moment near the hour of the story", () => {
     for (let hour = 0; hour < 24; hour++) {
       const now = new Date(Date.UTC(2026, 11, 23, hour, 41));
