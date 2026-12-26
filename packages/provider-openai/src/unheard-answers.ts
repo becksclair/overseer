@@ -11,6 +11,8 @@ export type KeptResult = {
   isUnheard?: boolean;
   /** It is only what had come in so far. */
   isPartial?: boolean;
+  /** Whether it still stands. One that was taken back is not restated. */
+  isPending?: (() => boolean) | undefined;
   /** Its parts, once they have heard one of them. */
   whole?: SplitAnswer;
 };
@@ -148,27 +150,29 @@ type SplitAnswer = UnheardAnswer & {
 
 /** Each part is judged on its own, so a result has only a few. */
 const MAX_PARTS = 4;
+const FENCE = /^\s*(?:```[^`]*|~~~.*)$/u;
+const isNumbered = (text = "") => /^\p{N}+[.)]\s/u.test(text);
 /**
- * Characters below which a paragraph, such as "Yes." or a rule, tells nothing by itself. The
- * shortest sentences that do have about as many. Joined wrongly, two are only followed as one.
+ * Says by its form that it is about what comes after it: a heading, a line that ends in a colon, a
+ * question that something follows, or a numbered title that is no item of a list.
  */
-const MIN_PART = 17;
-const wordsIn = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-const isShort = (text: string) => wordsIn(text).length < MIN_PART;
-/** It ends like a sentence or a block of code, and not like a title or an item of a list. */
-const isFinished = (text: string) => /(?:[.!…]["”’»)\]*_]*|```|~~~)$/u.test(text);
-/** A heading, or a line that announces what comes after it, says nothing by itself. */
-const isLeadIn = (text: string) =>
+const isLeadIn = (text: string, next?: string) =>
   /^(?:#{1,6}\s[^\n]*|\*\*[^\n*]+\*\*)$/u.test(text) ||
   /:\**$/u.test(text) ||
-  (isShort(text) && wordsIn(text) !== "" && !isFinished(text));
+  (next !== undefined &&
+    (/\?\**$/u.test(text) ||
+      (isNumbered(text) && !isNumbered(next) && !/[.!…]\W*$|\n/u.test(text))));
+const isRule = (text: string) => !/[\p{L}\p{N}]/u.test(text);
+/** Says by its form that it is about what comes before it: a rule, code, or a remark in brackets. */
+const isAside = (text: string) =>
+  isRule(text) || FENCE.test(text.split("\n", 1)[0]!) || /^\([^]*\)$/u.test(text);
 
 /** The text between blank lines. Those inside a block of code belong to it. */
 function paragraphsOf(text: string): string[] {
   const paragraphs = [""];
   let isCode = false;
   for (const line of text.split("\n")) {
-    if (/^\s*(?:```[^`]*|~~~.*)$/u.test(line)) isCode = !isCode;
+    if (FENCE.test(line)) isCode = !isCode;
     if (isCode || line.trim()) paragraphs[paragraphs.length - 1] += `${line}\n`;
     else paragraphs.push("");
   }
@@ -177,22 +181,24 @@ function paragraphsOf(text: string): string[] {
 
 /**
  * The parts of a result by its own blank lines. One text can answer several requests, and they can
- * hear one answer and not the next. What tells nothing by itself stays with a neighbour, and
- * neighbours are joined until there are few enough.
+ * hear one answer and not the next. However short, a paragraph is a part of its own unless its form
+ * ties it to a neighbour. Neighbours are joined until there are few enough.
  */
 export function partsOf(text: string): string[] {
   const parts: string[] = [];
   let leadIn = "";
   const addToLast = (more: string) => parts.push(`${parts.pop()}\n\n${more}`);
-  for (const paragraph of paragraphsOf(text)) {
-    const isTitle = isLeadIn(paragraph);
-    if (!leadIn && !isTitle && parts.length && isShort(paragraph)) {
-      addToLast(paragraph);
-      continue;
-    }
+  const paragraphs = paragraphsOf(text);
+  for (const [index, paragraph] of paragraphs.entries()) {
+    const next = paragraphs[index + 1];
     const part = leadIn ? `${leadIn}\n\n${paragraph}` : paragraph;
-    leadIn = isTitle || isShort(part) ? part : "";
-    if (!leadIn) parts.push(part);
+    if (!leadIn && parts.length && isAside(paragraph)) addToLast(paragraph);
+    else if (isLeadIn(paragraph, next) || isRule(paragraph) || (!leadIn && isAside(paragraph)))
+      leadIn = part;
+    else {
+      parts.push(part);
+      leadIn = "";
+    }
   }
   if (leadIn && parts.length) addToLast(leadIn);
   else if (leadIn) parts.push(leadIn);

@@ -61,6 +61,7 @@ async function call(
   options: Partial<LiveGatewayOptions> & {
     channel?: "phone_call";
     mayBegin?: () => boolean;
+    language?: "en" | "es-ES";
     /** What an earlier process had stored of this call, which goes on here. */
     stored?: StillUnheard;
   } = {},
@@ -68,7 +69,7 @@ async function call(
   const asked: Asked[] = [];
   const errors: unknown[] = [];
   let socket = new FakeSocket();
-  const { channel, mayBegin = () => true, stored, ...rest } = options;
+  const { channel, mayBegin = () => true, language = "en", stored, ...rest } = options;
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     fetch: async () =>
@@ -107,7 +108,12 @@ async function call(
       stillUnheard: stored && (() => stored),
       ...(analysisSwap && { analysisSwap }),
       ...(channel && { sessionChannel: channel }),
-      persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+      persona: {
+        effectiveLiveInstructions: "Be Kate.",
+        assistantName: "Kate",
+        voice: "marin",
+        language,
+      },
     });
   await connect(stored !== undefined);
   const push = (type: string, data: object = {}) =>
@@ -293,17 +299,21 @@ describe("a result that answers several requests", () => {
   test.each([
     ["a rule", [PLANTS, "---", KEY], [[0, 1], [2]]],
     ["a rule before all of it", ["---", PLANTS, KEY], [[0, 1], [2]]],
-    ["a word ahead of all of it", ["Here you go!", "Yes.", PLANTS, KEY], [[0, 1, 2], [3]]],
-    ["a caveat", [PLANTS, "(Only on weekdays.)", KEY], [[0, 1], [2]]],
-    ["a last word", [PLANTS, KEY, "Yes."], [[0], [1, 2]]],
+    ["a rule below a heading", [PLANTS, "# The key", "---", KEY], [[0], [1, 2, 3]]],
+    ["a remark in brackets", [PLANTS, "(Only on weekdays.)", KEY], [[0, 1], [2]]],
     ["an announcement of nothing", [PLANTS, KEY, "And then:"], [[0], [1, 2]]],
-    ["a plain title", [PLANTS, "1. The key", "In the shed.", DRAFT], [[0], [1, 2], [3]]],
-    ["a short question", [PLANTS, "And the key?", KEY], [[0], [1, 2]]],
-    ["titles alone", ["Milk", "Eggs", "Bread"], [[0, 1, 2]]],
-    ["code", [PLANTS, "```sh\nopen the-shed\n\n\ntake the-key\n```", KEY], [[0], [1], [2]]],
-    ["a short block of code", [PLANTS, "```\nls\n```", KEY], [[0, 1], [2]]],
-    ["code that does not end", [PLANTS, `~~~\n${KEY}\n\n${DRAFT}`], [[0], [1]]],
-    ["short facts", [PLANTS, "The shop is closed.", "It leaves at nine."], [[0], [1], [2]]],
+    ["a numbered title", [PLANTS, "1. The key", "In the shed.", DRAFT], [[0], [1, 2], [3]]],
+    ["a question and its answer", [PLANTS, "And the key?", KEY], [[0], [1, 2]]],
+    ["a question to them", [PLANTS, KEY, "Shall I send it?"], [[0], [1], [2]]],
+    ["the items of a list", ["1. Milk", "2. Eggs", "3. Bread"], [[0], [1], [2]]],
+    ["code", [PLANTS, "```sh\nopen the-shed\n\n\ntake the-key\n```", KEY], [[0, 1], [2]]],
+    ["code that does not end", [PLANTS, `~~~\n${KEY}\n\n${DRAFT}`], [[0, 1]]],
+    ["code ahead of all of it", ["```\nls\n```", PLANTS, KEY], [[0, 1], [2]]],
+    [
+      "short facts",
+      ["She said no", "The shop: closed", "Closed today.", "はい、明日です。"],
+      [[0], [1], [2], [3]],
+    ],
   ] as const)("keeps %s with what it belongs to", (_, paragraphs, parts) => {
     expect(partsOf(paragraphs.join("\n\n"))).toEqual(
       parts.map((each) => each.map((index) => paragraphs[index]).join("\n\n")),
@@ -428,6 +438,59 @@ describe("a result that answers several requests", () => {
     await turnEnds();
     expect(c.asked[0]!.results).toEqual([{ text: prompt }]);
   });
+
+  test("a short last point stays in the second reminder, after a long paragraph", async () => {
+    const c = await call(() => "awaited");
+    await c.result(`${KEY}${KEY}\n\nClosed today.`, 1_000, { request: REQUEST });
+    c.owner(2_000, 3_000, "So.");
+    await turnEnds();
+    const { length } = c.notes();
+    c.owner(6_000, 7_000, "So.");
+    await turnEnds();
+    const second = quoted(c.notes().slice(length));
+    expect(second).toContain("(This is only its start. You have already read all of it.)");
+    expect(second).toEndWith("Closed today.");
+  });
+
+  test("is not in the state after a compaction once it was taken back", async () => {
+    let isPending = true;
+    const c = await call(() => "awaited");
+    await c.result("", 1_000, {
+      output: { status: "partial", summary: ALL },
+      isPending: () => isPending,
+    });
+    await c.result(TULIPS, 1_000);
+    expect(c.compact()).toContain("(partial)");
+    isPending = false;
+    const state = c.compact();
+    expect(state).not.toContain(PLANTS.slice(0, 20));
+    expect(state).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+    expect(state).not.toContain("Not listed here");
+  });
+
+  for (const locale of ["en", "es-ES"] as const)
+    test(`fits the state after a compaction, with its end and some of every part (${locale})`, async () => {
+      const long = "Año tras año, señaló la niña, el jardín añade piñas. ".repeat(12);
+      const c = await call((text) => (text.startsWith("Told") ? "told" : "awaited"), {
+        activeTask: () => long,
+        language: locale,
+      });
+      for (const which of ["one", "two"])
+        await c.result(
+          ["Told", "First", "Second", "Third"]
+            .map((part) => `${part} ${which}. ${long}`)
+            .join("\n\n"),
+          1_000,
+          { request: long },
+        );
+      c.owner(2_000, 3_000, "So.");
+      await turnEnds();
+      const state = c.compact();
+      expect(Buffer.byteLength(state)).toBeLessThanOrEqual(1_600);
+      expect(state).toEndWith("\nstate>>>");
+      for (const part of ["Told", "First", "Second", "Third"])
+        for (const which of ["one", "two"]) expect(state).toContain(`${part} ${which}`);
+    });
 
   test("is told once the last part of it is, and not before", async () => {
     const stands = new Map<string, HeardVerdict>([[PLANTS, "told"]]);

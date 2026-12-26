@@ -221,6 +221,7 @@ const MAX_WATCH_FACTS = 16;
  * header and work line, so each is clipped. Updates go in one of their own.
  */
 const MAX_RESULTS_KEPT = 2;
+const KEPT_RESULT_CHARS = 300;
 
 type Socket = {
   readonly readyState?: number;
@@ -3512,32 +3513,42 @@ export class OpenAiLiveGateway {
     const others = byResult(call.unheard.awaited()).filter(
       ([part]) => !call.results.some((kept) => kept === (part!.whole ?? part!).result),
     ).length;
-    const state = (worded: (result: string) => string) =>
+    const results = call.results.filter(({ isPending }) => isPending?.() !== false);
+    /** Shows some of every one, so that none is missing without a word. */
+    const listed = (abouts: readonly string[], room: number) => {
+      const all = abouts.join("\n\n");
+      if (all.length <= room) return all;
+      const share = Math.floor(room / abouts.length);
+      return abouts.map((about) => clip(about, share, prompts.cutShort)).join("\n\n");
+    };
+    const state = (worded: (result: string) => string, requestRoom: number, resultRoom: number) =>
       prompts.compactionState([
         desktop && this.currentDesktopOwner(call, desktop)
           ? prompts.compactionDesktopOpen
           : work
-            ? prompts.compactionWorkInProgress(clip(work, 250, ""))
+            ? prompts.compactionWorkInProgress(clip(work, requestRoom, ""))
             : prompts.compactionNoWork(
                 waitingTask
                   ? {
                       state: waitingTask.state,
-                      instruction: clip(waitingTask.instruction, 250, ""),
+                      instruction: clip(waitingTask.instruction, requestRoom, ""),
                     }
                   : undefined,
               ),
-        ...call.results.flatMap(({ text, isPartial, isUnheard, whole }, index) => {
+        ...results.flatMap(({ text, isPartial, isUnheard, whole }, index) => {
           const marker = isPartial ? `${prompts.partialResultMarker} ` : "";
-          if (!isUnheard) return prompts.compactionResultTold(index, worded(`${marker}${text}`));
-          if (!whole) return prompts.compactionResultUnheard(index, worded(`${marker}${text}`));
-          // Each has half of the room that the whole had.
+          const all = () => worded(`${marker}${clip(text, resultRoom, prompts.cutShort)}`);
+          if (!isUnheard) return prompts.compactionResultTold(index, all());
+          if (!whole) return prompts.compactionResultUnheard(index, all());
           const half = (isTold: boolean) => {
             const parts = whole.parts.filter((part) => whole.told.has(part) === isTold);
-            const abouts = parts.map(({ about }) => about).join("\n\n");
-            return `${marker}${worded(clip(abouts, 150, prompts.cutShort))}`;
+            const abouts = parts.map(({ about }) => about);
+            return `${marker}${worded(listed(abouts, resultRoom / 2))}`;
           };
           const { request } = whole;
-          const asked = request ? prompts.functionOutput.forRequest(clip(request, 150, "")) : "";
+          const asked = request
+            ? prompts.functionOutput.forRequest(clip(request, Math.min(requestRoom, 150), ""))
+            : "";
           return [
             prompts.compactionResultTold(index, half(true)),
             prompts.compactionResultUnheard(index, `${asked}${half(false)}`),
@@ -3545,8 +3556,15 @@ export class OpenAiLiveGateway {
         }),
         ...(others ? [prompts.compactionOthersUnheard(others)] : []),
       ]);
-    const spoken = state((result) => withSpokenCodes(result, call.locale));
-    return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state((result) => result);
+    // It has to fit with its end marker. The requests give way first, then how codes are read out,
+    // and only then the results.
+    const spoken = (result: string) => withSpokenCodes(result, call.locale);
+    let content = state(spoken, 250, KEPT_RESULT_CHARS);
+    const isTooLong = () => byteLength(content) > MAX_APPEND_CHARS;
+    if (isTooLong()) content = state(spoken, 60, KEPT_RESULT_CHARS);
+    for (let room = KEPT_RESULT_CHARS; isTooLong() && room > 0; room -= 20)
+      content = state((result) => result, 60, room);
+    return content;
   }
 
   /**
@@ -10356,8 +10374,9 @@ export class OpenAiLiveGateway {
     };
     const told = (result: string) => {
       const kept: KeptResult = {
-        text: clip(result, 300, prompts.cutShort),
+        text: result,
         isPartial: output.status === "partial",
+        isPending: input.isPending,
       };
       if (answer) {
         kept.isUnheard = !answer.isPassing;
