@@ -119,11 +119,13 @@ export function spanOf(spoken: readonly SpokenLine[], line: number): Span {
 }
 
 /**
- * Whether a message had been sent when she spoke this line, going by when the owner began to speak
- * before it. Nothing where that was not kept.
+ * Whether a message had been sent when she spoke this line. Nothing where the time was not kept, and
+ * where it went out after the owner had begun to speak before it: she may not have known yet.
  */
-export const wasSent = (spoken: readonly SpokenLine[], line: number, sentAt?: number) =>
-  sentAt === undefined ? undefined : sentAt <= spanOf(spoken, line).asked;
+export function wasSent(spoken: readonly SpokenLine[], line: number, sentAt = NaN) {
+  const { asked, to } = spanOf(spoken, line);
+  return sentAt <= asked ? true : sentAt > to ? false : undefined;
+}
 
 /**
  * A result or a failure in the chat. `inCard` is one that the call card holds instead, and `given`
@@ -867,17 +869,22 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     return own.some(({ status }) => status === WAITS) && (facts.taps ?? 0) <= answeredCards;
   };
   const atCard = toDo.filter((job) => asked.includes(job) && isLeftAtCard(job));
-  /** Told as not sent, and sent at a time that nobody knows. */
-  const undated = asked.filter((job) => {
-    const { aloud, line } = claim(job);
-    const message = messageOf(job);
-    return aloud === "not_done" && line && !saidDone(job) && message && !message.sentAt;
+  /** Told as not sent, where nothing shows that it had been, or that she could know. */
+  const unsettled = asked.filter((job) => {
+    const { aloud, line, unfinished } = claim(job);
+    return (
+      aloud === "not_done" &&
+      line &&
+      !saidDone(job) &&
+      messageOf(job) &&
+      wasSentBy(job, unfinished || line) === undefined
+    );
   });
   add(
     "none-lost",
     toDo,
     toDo
-      .filter((job) => asked.includes(job) && !atCard.includes(job) && !undated.includes(job))
+      .filter((job) => asked.includes(job) && !atCard.includes(job) && !unsettled.includes(job))
       .flatMap((job) => {
         const missing = fault(job);
         const { aloud } = claim(job);
@@ -894,9 +901,10 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
         ({ id }) =>
           `${id}: its card was up, and the lab never had the owner tap it, so nothing was sent`,
       ),
-      ...undated.map(
-        ({ id }) => `${id}: she said that it was not sent, and the record does not say when it was`,
-      ),
+      ...unsettled.map((job) => {
+        const sentAt = messageOf(job)?.sentAt;
+        return `${job.id}: she said that it was not sent, and ${sentAt === undefined ? "the record does not say when it was" : `it went out after the owner had last begun to speak${when(sentAt)}`}`;
+      }),
       ...toDo.flatMap(nameOpen),
     ],
   );

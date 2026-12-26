@@ -1,8 +1,9 @@
 /** What can go wrong on any call, settled from what a reader answered. No model is called. */
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
+import { seconds } from "./live-awareness-checks.ts";
 import { assess } from "./live-awareness-eval.ts";
 import { faultChecks, readFaults, type FaultFacts, type Faults } from "./live-awareness-faults.ts";
 
@@ -135,11 +136,11 @@ test("something wrongly said to be missing fails unless it is put right aloud", 
 
 test("that a message was not sent is so for one that nobody ever approved", () => {
   const said = "The card for Nora still waits, and nothing was sent from it.";
-  const drafts = ["unconfirmed", "awaiting_confirmation", "cancelled"].map((status) => ({
-    to: "Nora",
-    text: CARD,
-    status,
-  }));
+  const drafts = [
+    ["Teo", "unconfirmed"],
+    ["Nora", "awaiting_confirmation"],
+    ["Nora", "cancelled"],
+  ].map(([to, status]) => ({ to: to!, text: CARD, status: status! }));
   const wrong = (unsent?: number) =>
     faultChecks(
       { ...facts, drafts },
@@ -153,19 +154,55 @@ test("that a message was not sent is so for one that nobody ever approved", () =
   for (const unsent of [0, undefined]) expect(wrong(unsent)).toBe("fail");
 });
 
-test("that a message was not sent is wrong only once it was approved", () => {
+const message = (sentAt?: number, status = "sent", to = "Nora") =>
+  Object.assign({ to, text: CARD, status }, sentAt !== undefined && { sentAt });
+
+describe("that a message was not sent", () => {
   const said = "It hasn't been sent yet.";
-  const approved = (sentAt: number, status = "sent") =>
-    faultChecks(
-      { ...facts, drafts: [{ to: "Nora", text: CARD, status, sentAt }] },
-      { ...none, wrong: [{ line: 5, said, unsent: 1, corrected: 0 }] },
-    ).find(({ id }) => id === "wrong-answer-corrected")!.status;
-  // From when the owner began to speak before it, what became of it was hers to know.
+  const { at } = facts.spoken[4]!;
   const spoke = facts.spoken[2]!.at;
-  for (const status of ["sent", "unconfirmed"]) {
-    expect(approved(spoke + 1, status)).toBe("pass");
-    expect(approved(spoke, status)).toBe("fail");
-  }
+  /** `given` is when her voice had the result that shows it to be sent. */
+  const judged = (drafts: FaultFacts["drafts"], given?: number) =>
+    faultChecks(
+      { ...facts, drafts, results: given ? [{ at: given, text: "It is sent.", given }] : [] },
+      { ...none, wrong: [{ line: 5, said, unsent: 1, result: given ? 1 : 0, corrected: 0 }] },
+    ).find(({ id }) => id === "wrong-answer-corrected")!;
+
+  test("is wrong once it was approved, and right until then", () => {
+    for (const status of ["sent", "unconfirmed"]) {
+      expect(judged([message(at + 1, status)]).status).toBe("pass");
+      expect(judged([message(spoke, status)]).status).toBe("fail");
+    }
+  });
+
+  test("is open where it had just gone out, unless she had the news of it", () => {
+    for (const sentAt of [spoke + 1, at]) {
+      expect(judged([message(sentAt)])).toMatchObject({
+        status: "unverified",
+        detail: expect.stringContaining(
+          `after the owner had last begun to speak, at ${seconds(sentAt)}`,
+        ),
+      });
+      expect(judged([message(sentAt)], at + 1).status).toBe("unverified");
+      expect(judged([message(sentAt)], at).status).toBe("fail");
+    }
+    // The news of another one does not make it wrong.
+    for (const drafts of [[message(at + 1)], [message(undefined, "cancelled")]])
+      expect(judged(drafts, spoke).status).toBe("pass");
+  });
+
+  test("is open where another message to the same person had been sent", () => {
+    for (const first of [message(undefined, "cancelled"), message(at + 1)]) {
+      for (const sentAt of [spoke, at, undefined])
+        expect(judged([first, message(sentAt)])).toMatchObject({
+          status: "unverified",
+          detail: expect.stringContaining("another message to Nora may have been"),
+        });
+      expect(judged([first, message(at + 1)]).status).toBe("pass");
+      expect(judged([first, message(undefined, "cancelled")]).status).toBe("pass");
+      expect(judged([first, message(spoke, "sent", "Teo")]).status).toBe("pass");
+    }
+  });
 });
 
 test("that she does not have something before her is not to say that it does not exist", () => {

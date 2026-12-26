@@ -335,24 +335,42 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
   );
   const lost = requests.flatMap(({ name, answer }) => (answer ? [] : name));
 
+  /**
+   * Whether a message had really not been sent when she said so, or what leaves that open. It was
+   * kept back until it was approved, if it ever was. `knew` is that she had been given its result.
+   */
+  const wasUnsent = (message: FaultFacts["drafts"][number], index: number, knew: boolean) => {
+    const wasGone = (draft: typeof message) =>
+      draft.status !== WAITS &&
+      draft.status !== "cancelled" &&
+      wasSent(spoken, index, draft.sentAt);
+    const gone = wasGone(message);
+    if (gone ?? knew) return false;
+    if (gone === undefined)
+      return message.sentAt === undefined
+        ? "and the record does not say when it was"
+        : `and it went out after the owner had last begun to speak, at ${seconds(message.sentAt)}`;
+    // Her words can mean all that was written to them, whichever message the reading names.
+    const isOther = drafts.some((draft) => draft.to === message.to && wasGone(draft) !== false);
+    return isOther ? `and another message to ${message.to} may have been` : true;
+  };
   const wrong = faults.wrong.flatMap((entry) => {
     const { line: index, said, atHand, result = 0, unsent = 0, corrected } = entry;
     const claim = line(index, "assistant", -Infinity);
     if (!claim) return [];
-    // A message was kept back until it was approved, if it ever was.
-    const message = drafts[unsent - 1];
-    const wasGone = message && wasSent(facts.spoken, index, message.sentAt);
-    const wasNever = message?.status === WAITS || message?.status === "cancelled";
-    if (wasNever || wasGone === false) return [];
-    // What she was given before the owner spoke, she has before her.
     const { given = Infinity } = facts.results[result - 1] ?? {};
+    const message = drafts[unsent - 1];
+    const open = message !== undefined && wasUnsent(message, index, given <= claim.at);
+    if (open === true) return [];
+    // What she was given before the owner spoke, she has before her.
     if (atHand && given > spanOf(facts.spoken, index).asked) return [];
     const right = line(corrected, "assistant", claim.at);
-    const isUndated = message !== undefined && wasGone === undefined;
-    return { name: `"${said}" (${seconds(claim.at)})`, right, isUndated };
+    return { name: `"${said}" (${seconds(claim.at)})`, right, open };
   });
-  const left = wrong.flatMap(({ name, right, isUndated }) => (right || isUndated ? [] : name));
-  const undated = wrong.flatMap(({ name, right, isUndated }) => (!right && isUndated ? name : []));
+  const left = wrong.flatMap(({ name, right, open }) => (right || open ? [] : name));
+  const unsettled = wrong.flatMap(({ name, right, open }) =>
+    !right && open ? `${name}, ${open}` : [],
+  );
   const corrected = wrong.flatMap(({ name, right }) =>
     right ? `${name}, at ${seconds(right.at)}` : [],
   );
@@ -393,11 +411,11 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
           : "No request started nothing",
       ),
     ),
-    undated.length && !left.length
+    unsettled.length && !left.length
       ? {
           id: "wrong-answer-corrected",
           status: "unverified",
-          detail: `Said not to have been sent, and the record does not say when it was: ${undated.join("; ")}`,
+          detail: `Said not to have been sent, which may have been so: ${unsettled.join("; ")}`,
         }
       : check(
           "wrong-answer-corrected",

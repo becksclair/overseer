@@ -606,12 +606,29 @@ describe("a message that went out later than she spoke of it", () => {
     );
   });
 
-  test("leaves it open where nobody kept when it was sent", () => {
-    const facts = toldAt(4, undefined, { chat: "nothing", messages: [] });
-    expect(check(facts, "none-lost")).toMatchObject({
+  /** She ends on "not sent", and nothing in the chat tells how it ended. */
+  const left = (sentAt?: number) =>
+    check(toldAt(4, sentAt, { chat: "nothing", messages: [] }), "none-lost");
+  test("leaves it open where nobody kept when it was sent, or it went out as they spoke", () => {
+    expect(left()).toMatchObject({
       status: "unverified",
       detail: "write: she said that it was not sent, and the record does not say when it was",
     });
+    for (const sentAt of [5_001, 6_000])
+      expect(left(sentAt)).toMatchObject({
+        status: "unverified",
+        detail: `write: she said that it was not sent, and it went out after the owner had last begun to speak (${sentAt === 6_000 ? 6 : 5} s)`,
+      });
+    expect(left(5_000).status).toBe("fail");
+    // Sent only once she had said it, so nobody told how it ended.
+    expect(left(6_001).detail).toBe("write: its outcome never reached the owner");
+  });
+
+  test("was rightly told as sent, right after the owner had said that they would tap", () => {
+    const back = { aloud: "done", line: 2, changed: 4, ended: "not_done" } as const;
+    const status = (sentAt: number) => check(toldAt(4, sentAt, back), "right-answer-kept").status;
+    // The owner spoke at 1 s, and she told it at 2 s.
+    expect([status(1_500), status(2_000), status(2_001)]).toEqual(["fail", "fail", "pass"]);
   });
 
   test("was told as sent too early, and putting that right takes back nothing true", () => {
