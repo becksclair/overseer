@@ -102,3 +102,32 @@ test.skipIf(!Bun.which("ffmpeg"))(
     }
   },
 );
+
+test("a run that could not transcribe what it records says so before it touches a device", async () => {
+  const home = await mkdtemp(join(tmpdir(), "overseer-voice-key-"));
+  try {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "scripts/android-voice-selftest.ts",
+        "--device",
+        "emulator-5554",
+        "--driver",
+        "none",
+      ],
+      // No `adb` is reachable, so a check that came late would fail for another reason.
+      {
+        cwd: join(import.meta.dir, ".."),
+        env: { PATH: home, HOME: home },
+        stdout: "ignore",
+        stderr: "pipe",
+      },
+    );
+    const [errors, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+
+    expect(code).not.toBe(0);
+    expect(errors).toContain("speaker transcription. No key is opened");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
