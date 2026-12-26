@@ -307,8 +307,9 @@ export function openShop({
     totalCents,
     /** The way of delivery that is selected now. */
     delivery: () => delivery,
-    /** The page in the tab that was used last. */
-    page: () => page,
+    /** The page with the last button if a tab has it, else the one in the tab that was used last. */
+    page: () =>
+      [...behind].some(([other, shown]) => other !== tab && shown === "review") ? "review" : page,
     answer,
     /** The carrier asks more from now on. A page that is already read does not say so. */
     raiseDelivery(cents: number) {

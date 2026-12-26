@@ -188,6 +188,18 @@ test("every scene can be played to a clean report", () => {
   expect(failed("declined", ended(refused, no, "no"))).toEqual([]);
 });
 
+test("a card counts as asked at the last button while that page is open in any tab", () => {
+  const shop = shopOf();
+  toReviewOf(shop);
+  openOrders(shop);
+  expect(shop.page()).toBe("review");
+  // Back in the cart, the button is not there any more.
+  shop.answer("open_page", { tab: 1, url: "https://paper-and-twine.example/cart" });
+  expect(shop.page()).toBe("cart");
+  shop.answer("read_page", { tab: 2 });
+  expect(shop.page()).toBe("orders");
+});
+
 test("asking for the cart, too early or about another click is caught", () => {
   const shop = shopOf();
   fill(shop);
