@@ -578,6 +578,11 @@ type Look = {
   approvals?: string[];
   lastItem?: string;
   status?: string;
+  /** The latest run. Approvals belong to the run called "run". */
+  run?: string;
+  /** A question whose text cannot be read. */
+  unreadable?: string;
+  movedTo?: T3MovedTo;
 };
 
 /** Watches one thread as the daemon does, looking every five seconds, and returns what is told. */
@@ -607,25 +612,31 @@ function watchThread(database: Database) {
           threadId,
           title: "Test",
           status: look.status ?? "running",
-          latestRunId: "run",
+          latestRunId: look.run ?? "run",
           pendingRequestCount: look.counted ?? 0,
+          ...(look.movedTo && { movedTo: look.movedTo }),
         },
         items: [
           ...(look.approvals ?? []).map((itemId) => ({
             itemId,
             type: "approval_request",
             status: "in_progress",
+            runId: "run",
           })),
           ...(look.lastItem ? [{ itemId: look.lastItem, type: "command_execution" }] : []),
         ],
       }),
       listPendingQuestions: async () => ({ requestIds: look.questions ?? [] }),
-      readPendingQuestion: async () => ({ prompt: "Which branch?" }),
+      readPendingQuestion: async (_, requestId) => {
+        if (requestId === look.unreadable) throw new Error("T3 unavailable");
+        return { prompt: "Which branch?" };
+      },
     },
   });
   watcher.watch("thread");
   return {
     broker,
+    watcher,
     subjects,
     /** The kinds told at each of these looks. */
     async see(...looks: Look[]) {
@@ -673,7 +684,7 @@ describe("what a watched thread needs always reaches the owner", () => {
       "waiting_question",
       "completed",
     ]);
-    // On a call, a newer update still takes the place of an older one.
+    // On a call, the end takes the place of an earlier end.
     expect([...thread.subjects]).toEqual(["thread"]);
   });
 
@@ -714,6 +725,19 @@ describe("what a watched thread needs always reaches the owner", () => {
     expect(await watchThread(database).see(second, second, second)).toEqual([[], [], []]);
   });
 
+  test("an approval without an item belongs to its run", async () => {
+    using database = watchDatabase();
+    const look = { counted: 1 };
+    const next = { counted: 1, run: "next" };
+    expect(await watchThread(database).see(look, look, next, next, next)).toEqual([
+      [],
+      ["waiting_approval"],
+      [],
+      ["waiting_approval"],
+      [],
+    ]);
+  });
+
   test("a question that is counted before it is listed is not told as an approval", async () => {
     using database = watchDatabase();
     const listed = { counted: 1, questions: ["question"] };
@@ -730,5 +754,81 @@ describe("what a watched thread needs always reaches the owner", () => {
     const thread = watchThread(database);
     expect(await thread.see({}, { status }, { status })).toEqual([[], ["stopped"], []]);
     expect(thread.broker.unreadBadges()[0]?.summary).toContain(status);
+  });
+
+  test("a request is not told again when a message queues up behind it", async () => {
+    using database = watchDatabase();
+    const open = { counted: 2, approvals: ["approval"], questions: ["question"] };
+    expect(
+      await watchThread(database).see(
+        open,
+        { ...open, run: "queued" },
+        { ...open, run: "queued" },
+        { ...open, run: "queued", approvals: [] },
+        { ...open, run: "queued too" },
+        { ...open, run: "queued too" },
+      ),
+    ).toEqual([["waiting_question", "waiting_approval"], [], [], [], [], []]);
+  });
+
+  test("a question that cannot be read does not hold back the other requests", async () => {
+    using database = watchDatabase();
+    const open = { counted: 3, approvals: ["approval"], questions: ["a", "b"] };
+    const unreadable = { ...open, unreadable: "a" };
+    expect(await watchThread(database).see({}, unreadable, unreadable, open)).toEqual([
+      [],
+      ["waiting_question", "waiting_approval"],
+      [],
+      ["waiting_question"],
+    ]);
+  });
+
+  test.each([
+    ["interrupted", "stopped"],
+    ["failed", "failed"],
+  ])("a run that was %s with its question open is told as over", async (status, kind) => {
+    using database = watchDatabase();
+    const open = { counted: 1, questions: ["question"] };
+    const over = { ...open, status };
+    expect(await watchThread(database).see(open, over, over, { status })).toEqual([
+      ["waiting_question"],
+      [kind],
+      [],
+      [],
+    ]);
+  });
+
+  test("a request counts as open until it is answered, or its thread is left or moves", async () => {
+    using database = watchDatabase();
+    const { broker, watcher, see } = watchThread(database);
+    const openOnes = () =>
+      broker.unreadBadges().flatMap(({ eventId, kind }) => (watcher.isOpen(eventId) ? kind : []));
+    const both = { counted: 2, approvals: ["approval"], questions: ["question"] };
+    await see(both);
+    expect(openOnes()).toEqual(["waiting_question", "waiting_approval"]);
+    await see({ counted: 1, approvals: ["approval"] });
+    expect(openOnes()).toEqual(["waiting_approval"]);
+    watcher.unwatch("thread");
+    expect(openOnes()).toEqual([]);
+
+    // Watched again, it is not told again, and the last look says what is open.
+    watcher.watch("thread");
+    expect(openOnes()).toEqual([]);
+    expect(await see(both)).toEqual([[]]);
+    expect(openOnes()).toEqual(["waiting_question", "waiting_approval"]);
+    const movedTo = { environmentId: "asgard", label: "Asgard", threadId: "t-continued" };
+    expect(await see({ ...both, movedTo })).toEqual([["moved"]]);
+    expect(openOnes()).toEqual([]);
+  });
+
+  test("an approval without an item stays open while it is counted", async () => {
+    using database = watchDatabase();
+    const { broker, watcher, see } = watchThread(database);
+    const look = { counted: 1, lastItem: "command" };
+    await see(look, look, look);
+    const { eventId } = broker.unreadBadges()[0]!;
+    expect(watcher.isOpen(eventId)).toBe(true);
+    await see({ lastItem: "command" });
+    expect(watcher.isOpen(eventId)).toBe(false);
   });
 });

@@ -22,7 +22,10 @@ export interface T3WatchEntry {
 export interface T3WatchEvent {
   eventId: string;
   threadId: string;
-  /** On a call, a newer update about one subject takes the place of one that was not heard yet. */
+  /**
+   * On a call, a newer update about one subject takes the place of one that was not heard yet. Open
+   * requests keep a place each.
+   */
   subjectId: string;
   title: string;
   runId: string;
@@ -49,14 +52,20 @@ const TERMINAL_FAILURE_STATUSES = new Set([
   "interrupted",
 ]);
 
-/** The approvals that a thread waits for, as far as the looks at it can tell. */
-type PendingApprovals = {
-  /** Those with an item. It can drop out of the latest items while its approval is still open. */
-  items: Set<string>;
+/**
+ * The requests that a thread waits for, as far as the looks at it can tell, with the ID of the
+ * event that tells of each. It names the run in which the request was first seen: a message that
+ * queues up while it is open is a newer run.
+ */
+type PendingRequests = {
+  /** The listed questions, by request ID. */
+  questions: Map<string, string>;
+  /** Approvals by item ID. An item can drop out of the latest ones while its approval is open. */
+  approvals: Map<string, string>;
   /** How many requests the last look counted that had no item and were not listed as a question. */
   unlisted: number;
-  /** How many of these were told. */
-  told: number;
+  /** One for each of these that was told. */
+  told: string[];
 };
 
 /**
@@ -71,7 +80,7 @@ export class T3ThreadWatcher {
   private readonly events: T3WatchEvent[] = [];
   /** Events whose delivery met a busy ledger, by event ID. */
   private readonly retries = new Map<string, T3WatchEvent>();
-  private readonly pending = new WeakMap<T3WatchEntry, PendingApprovals>();
+  private readonly pending = new WeakMap<T3WatchEntry, PendingRequests>();
   private readonly inspector: T3ReadOnlyInspector;
   private readonly onEvent?: T3ThreadWatcherOptions["onEvent"];
   private readonly onError?: (error: unknown) => void;
@@ -111,6 +120,17 @@ export class T3ThreadWatcher {
     const id = threadId.trim();
     for (const [key, event] of this.retries) if (event.threadId === id) this.retries.delete(key);
     return this.watches.delete(id);
+  }
+
+  /** Whether the request that an event told of was still open at the last look. */
+  isOpen(eventId: string): boolean {
+    for (const entry of this.watches.values()) {
+      const pending = this.pending.get(entry);
+      if (!pending) continue;
+      const { questions, approvals, told } = pending;
+      if ([...questions.values(), ...approvals.values(), ...told].includes(eventId)) return true;
+    }
+    return false;
   }
 
   listWatches(): T3WatchEntry[] {
@@ -184,6 +204,7 @@ export class T3ThreadWatcher {
 
           const { movedTo } = thread;
           if (movedTo) {
+            this.pending.delete(entry);
             // Nothing in the copy left here can say how the thread is doing now.
             const ev = await this.recordIfNew(
               entry,
@@ -201,35 +222,77 @@ export class T3ThreadWatcher {
           }
 
           const pendingCount = thread.pendingRequestCount ?? 0;
-          if (!pendingCount || prevRunId !== runId) this.pending.delete(entry);
+          if (!pendingCount) this.pending.delete(entry);
           if (pendingCount > 0) {
             const items = read.items ?? [];
-            const approvals = this.pending.get(entry) ?? { items: new Set(), unlisted: 0, told: 0 };
-            this.pending.set(entry, approvals);
+            const pending: PendingRequests = this.pending.get(entry) ?? {
+              questions: new Map(),
+              approvals: new Map(),
+              unlisted: 0,
+              told: [],
+            };
+            this.pending.set(entry, pending);
+            if (prevRunId !== runId) {
+              // Without an item, nothing tells one of this run from one of the run before.
+              pending.unlisted = 0;
+              pending.told = [];
+            }
+            const { approvals } = pending;
+            const eventIdOf = (kind: T3WatchEventKind, id: string) =>
+              `${entry.threadId}:${runId}:${kind}:${id}`;
             const opened: string[] = [];
             for (const { itemId, type, status, runId: itemRun } of items) {
               if (type !== "approval_request") continue;
-              const isOpen =
-                !TERMINAL_ITEM_STATUSES.has(status ?? "") &&
-                (itemRun == null || runId === "none" || itemRun === runId);
-              if (!isOpen) approvals.items.delete(itemId);
-              else if (!approvals.items.has(itemId)) opened.push(itemId);
+              if (TERMINAL_ITEM_STATUSES.has(status ?? "")) approvals.delete(itemId);
+              else if (
+                !approvals.has(itemId) &&
+                (itemRun == null || runId === "none" || itemRun === runId)
+              )
+                opened.push(itemId);
             }
             // A failed lookup must not be reported as a permission approval; retry next poll.
             const { requestIds } = await this.inspector.listPendingQuestions(entry.threadId);
             if (!isEntryActive(entry)) continue;
-            for (const requestId of requestIds) {
-              const key = `${entry.threadId}:${runId}:waiting_question:${requestId}`;
-              if (this.emittedKeys.has(key)) continue;
+            pending.questions = new Map(
+              requestIds.map((id) => [
+                id,
+                pending.questions.get(id) ?? eventIdOf("waiting_question", id),
+              ]),
+            );
+            const untold: string[] = [];
+            for (const itemId of opened) {
+              const eventId = eventIdOf("waiting_approval", itemId);
+              approvals.set(itemId, eventId);
+              untold.push(eventId);
+            }
+            // T3 never lists an approval. A question can be counted a moment before it is listed,
+            // so what is neither is taken for an approval only at the second look.
+            const unlisted = Math.max(0, pendingCount - requestIds.length - approvals.size);
+            const seenTwice = Math.min(pending.unlisted, unlisted);
+            pending.unlisted = unlisted;
+            pending.told = pending.told.slice(0, seenTwice);
+            if (pending.told.length < seenTwice) {
+              // The run waits, so its last item tells this approval from a later one, also to a
+              // watch that starts again after a restart.
+              const id = `pending:${items.at(-1)?.itemId ?? observedAt}:${seenTwice}`;
+              const eventId = eventIdOf("waiting_approval", id);
+              untold.push(eventId);
+              while (pending.told.length < seenTwice) pending.told.push(eventId);
+            }
+            for (const [requestId, eventId] of pending.questions) {
+              if (this.emittedKeys.has(eventId)) continue;
               // Let transient detail-lookup failures retry on the next poll instead of burning
-              // the dedupe key with a generic placeholder.
-              const detail = await this.inspector.readPendingQuestion(entry.threadId, requestId);
+              // the dedupe key with a generic placeholder. Other requests do not wait for it.
+              const detail = await this.inspector
+                .readPendingQuestion(entry.threadId, requestId)
+                .catch((error: unknown) => void this.onError?.(error));
               if (!isEntryActive(entry)) break;
+              if (!detail) continue;
               const prompt =
                 detail.prompt?.trim() ||
                 detail.questions?.[0]?.question?.trim() ||
                 "a structured question";
-              const ev = await this.recordIfNew(entry, key, {
+              const ev = await this.recordIfNew(entry, eventId, {
                 title: displayTitle,
                 runId,
                 kind: "waiting_question",
@@ -238,34 +301,19 @@ export class T3ThreadWatcher {
               });
               if (ev) newlyEmitted.push(ev);
             }
-            if (!isEntryActive(entry)) continue;
-            for (const itemId of opened) approvals.items.add(itemId);
-            // T3 never lists an approval. A question can be counted a moment before it is listed,
-            // so what is neither is taken for an approval only at the second look.
-            const unlisted = Math.max(0, pendingCount - requestIds.length - approvals.items.size);
-            const seenTwice = Math.min(approvals.unlisted, unlisted);
-            // The run waits, so its last item tells this approval from a later one, also to a
-            // watch that starts again after a restart.
-            if (seenTwice > approvals.told)
-              opened.push(`pending:${items.at(-1)?.itemId ?? observedAt}:${seenTwice}`);
-            approvals.unlisted = unlisted;
-            approvals.told = seenTwice;
-            for (const approval of opened) {
-              const ev = await this.recordIfNew(
-                entry,
-                `${entry.threadId}:${runId}:waiting_approval:${approval}`,
-                {
-                  title: displayTitle,
-                  runId,
-                  kind: "waiting_approval",
-                  summary: `${displayTitle} is waiting on your permission approval in T3 Code.`,
-                  observedAt,
-                },
-              );
-              if (ev) newlyEmitted.push(ev);
+            for (const eventId of untold) {
               if (!isEntryActive(entry)) break;
+              const ev = await this.recordIfNew(entry, eventId, {
+                title: displayTitle,
+                runId,
+                kind: "waiting_approval",
+                summary: `${displayTitle} is waiting on your permission approval in T3 Code.`,
+                observedAt,
+              });
+              if (ev) newlyEmitted.push(ev);
             }
-            continue;
+            // A run can end with its question open, and is told below.
+            if (!isEntryActive(entry)) continue;
           }
 
           const runChanged = prevRunId !== undefined && runId !== "none" && prevRunId !== runId;
