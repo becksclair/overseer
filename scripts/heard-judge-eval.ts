@@ -5,13 +5,13 @@
  * counts how often she would break a silence that she should not, and the other way round.
  *
  * Try a change on `--group tuning` alone, and ask the others once it is final.
- * Results with the wording of the evening of 26 December 2026. A second run gives the same:
+ * Results with the wording of the night of 26 December 2026. A second run gives the same:
  *
  *                      right   unsure   perhaps repeated   repeated   lost
- *   tuning  awaited    36      0        0                  0          0
+ *   tuning  awaited    46      0        0                  0          0
  *           told       17      4        0                  0          0
  *           done       2       1        0                  0          0
- *   held    awaited    19      0        0                  0          0
+ *   held    awaited    25      1        0                  0          0
  *           told       2       5        1                  0          0
  *           done       1       0        0                  0          0
  *   unseen  told       0       0        0                  2          0
@@ -22,16 +22,25 @@
  *           done       2       4        0                  0          1
  *           minor      1       1        0                  0          2
  *   passed  awaited    4       0        0                  0          0
- *           told       4       0        1                  0          0
- *           minor      1       0        0                  0          0
+ *           told       3       1        1                  0          0
+ *           minor      0       1        0                  0          0
+ *   left    awaited    7       0        0                  0          0
+ *           told       10      4        0                  0          0
+ *   saved   done       4       0        0                  0          0
+ *           told       0       2        1                  0          0
  *
- * One more of `added` that was done was read as awaited. Of the four lost, three are nothing that
+ * One more of `added` that was done was read as awaited, and two of `left` that are awaited as minor:
+ * she reads of these once more. What was asked of her is let go or left to her if the judge is
+ * unsure of it. Of the four lost, three are nothing that
  * they would miss: a greeting, an offer to do more, and a reminder that she had confirmed in
  * passing. The fourth is a lone "Yes.", which comes to exactly the threshold.
  *
  * Of the silences and replies she would have disturbed 0 of 12 in `tuning`, 2 of 9 in `held` and 2
  * of 5 in `added` that she should not have, and kept 2 of 40, 0 of 18 and 0 of 12 that were free.
- * All 6 results that prove her wrong were found with the right turn, and none of the 80 others.
+ * All 6 results that prove her wrong were found with the right turn, and none of the 80 others. Of
+ * those that came after a turn that was spoken over, it is 7 of 7 and none of 10. In `tuning` the
+ * share of a wrong one was 0.77 or more, and that of the others 0.28 or less. Asked among her other
+ * turns, a label that was cut off after its first word had come to 0.84 on a recorded call.
  *
  * Before, the judge was asked for the turn alone, and the rules stood after the call. That gave the
  * turns up to 0.79 in what she had not told at all: 41 of the 108 awaited ones were unsure and 3
@@ -41,7 +50,7 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved] [--limit 0.01] [--price]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
@@ -92,8 +101,10 @@ if (import.meta.main) {
     let failed = 0;
     /** By the name of the question. */
     let given = new Map<string, Answer>();
+    let day = "";
     const judge = createHeardJudge({
       apiKey,
+      today: () => day,
       onUsage: meter.observe,
       onError: (error) => {
         failed++;
@@ -113,10 +124,13 @@ if (import.meta.main) {
     const corrections: Array<{ expected: string; effect: string }> = [];
     const took: number[] = [];
     // One after the other, as on a call, or the times would say nothing.
-    for (const { group, language, name, moment, reply, dialogue, results } of asks) {
+    for (const asked of asks) {
+      const { group, language, name, today, moment, reply, dialogue, results, spokenOver } = asked;
+      const isCompared = group === "added" || spokenOver !== undefined;
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
       given = new Map();
+      day = today ?? "Monday, June 8, 2026";
       const started = performance.now();
       const judgement = await judge({
         dialogue,
@@ -133,10 +147,11 @@ if (import.meta.main) {
         isSilent: group !== "later" && group !== "added",
         isReplyDue: reply !== undefined,
         compare: results.map(({ known }) =>
-          group === "added" && !known?.isNoteToAssistant
+          isCompared && !known?.askedByUser
             ? dialogue.flatMap(({ role }, turn) => (role === "assistant" ? [turn] : []))
             : [],
         ),
+        spokenOver: spokenOver?.map((turn) => turn - 1),
       });
       const { verdicts, settledIn, doubtful, corrects, readings, mayBegin, mayAdd, isLeaving } =
         judgement;
@@ -183,15 +198,19 @@ if (import.meta.main) {
           `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${inPart?.toFixed(2)}, promised ${promised?.toFixed(2)}, missed ${missed?.toFixed(2)}`,
         );
       });
-      if (group === "added")
+      if (isCompared)
         results.forEach(({ corrects: wanted }, index) => {
           const found = corrects?.[index];
           const turn = found === undefined ? undefined : found + 1;
           let effect = turn === undefined ? "left unsaid" : wanted ? "OTHER TURN" : "UNFOUNDED";
           if (turn === wanted) effect = "right";
-          corrections.push({ expected: wanted ? "proves her wrong" : "does not", effect });
+          const of = spokenOver ? "spoken over, " : "";
+          corrections.push({
+            expected: `${of}${wanted ? "proves her wrong" : "does not"}`,
+            effect,
+          });
           console.log(
-            `${effect}: ${group} ${language} ${name}, result ${index + 1}: corrects ${wanted ?? "nothing"}, found ${turn ?? "nothing"}, ${readings?.[index]?.corrects?.toFixed(2)}`,
+            `${effect}: ${group} ${language} ${name}, result ${index + 1}: corrects ${wanted ?? "nothing"}, found ${turn ?? "nothing"}, ${readings?.[index]?.corrects?.toFixed(2)}, cut off ${readings?.[index]?.cutOff?.toFixed(2)}`,
           );
         });
     }
