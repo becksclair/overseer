@@ -92,7 +92,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **Done before the rest.** A request can save a reminder and then wait minutes for a card. Kate gets a
   silent note as soon as a tool has saved, changed or removed something: a reminder, a standing rule
   or the watch of a coding thread. It rests on the tool's own outcome and the records
-  (`done-so-far.ts`), so a refusal or a lookup gives none. A later change to the same thing replaces
+  (`done-so-far.ts`), so a lookup gives none, and neither does a refusal, except of a change to a
+  standing rule. The Brain has once answered "saved" to that, and its answer was all that the call
+  had. That note never quotes a new rule that was refused, as others can have written it. A later change to the same thing replaces
   its note. A call that starts while the request goes on gets the notes too, but not after a restart
   of the daemon. The result of the request can name the same again. The note says so, and that it is
   no news to an owner who has it from her. A note goes out only while the records still say the same,

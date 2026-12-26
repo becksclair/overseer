@@ -79,7 +79,10 @@ export interface ControlPrompts {
     /** What in the summary was left for her to deal with, and answers nothing for them. */
     leftToHer?: readonly string[];
   }) => string;
-  /** What a request has verifiably done, although it goes on. She is not to speak because of it. */
+  /**
+   * What a request has verifiably done or was refused, although it goes on. She is not to speak
+   * because of it.
+   */
   readonly workDoneBrief: (done: DoneThing) => string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
@@ -262,13 +265,13 @@ export const nameOfDone = (done: DoneThing) => {
     case "reminder":
       return done.reminder.title;
     case "rule":
-      return done.text;
+      return done.text ?? "";
     case "thread":
       return done.title ?? done.id;
   }
 };
 
-function doneInWords(done: DoneThing, name: string) {
+function doneInWords(done: Exclude<DoneThing, { did: "refused" }>, name: string) {
   switch (done.kind) {
     case "reminder": {
       const { did, reminder } = done;
@@ -497,10 +500,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     return `${forHer}${what} ${became}${left}`;
   },
   workDoneBrief: (done) =>
-    withQuotedNames(
-      ["", nameOfDone(done)],
-      (_, name) =>
-        `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
+    withQuotedNames(["", nameOfDone(done)], (_, name) =>
+      done.did === "refused"
+        ? `Refused for certain, while the request that it belongs to was still going on: ${done.text === undefined ? "a new standing rule, which is not saved" : `a change to the standing rule ${name}, which stays as it is`}. That is how it stands, even if the result of that request says otherwise. If it is saved after all, you are told here.`
+        : `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
     ),
   doneNoLongerHolds:
     "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
