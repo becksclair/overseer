@@ -179,6 +179,7 @@ import { SessionPlanStore } from "./session-plan-store.ts";
 import {
   type CallerNews,
   type CallerWork,
+  passedOnEventId,
   createCallerRequests,
   describeCallerMessages,
   endUnsent,
@@ -4393,7 +4394,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     append(
       task,
       {
-        eventId: `passed-on:${task.commandId}`,
+        eventId: passedOnEventId(task.commandId),
         source: "operator",
         ingestionPolicy: "exclude",
         type: "TaskCompleted",
@@ -13057,8 +13058,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : actOnFunctionCall(call, assertOpenAiCall(call));
   };
 
-  /** Requests of callers that are saved once the goodbye is over. The daemon waits for them to stop. */
-  const goodbyes = new Set<Promise<void>>();
+  /** Requests of callers that are not saved yet, some until a goodbye is over. A stop waits for them. */
+  const callerRequests = new Set<Promise<void>>();
 
   /**
    * Ends a phone call if its assistant wants nothing else, and only while the operator, who else does
@@ -13381,11 +13382,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               instruction,
             )
           : instruction;
-    let sanitizedDelegateInstruction = await sanitized(call.instruction);
+    const { voiceSessionId, providerSessionId } = call;
+    // There is one operator for everybody. A caller does not wait for other work, which may need the
+    // owner first, and hears nothing of it: their request goes to the owner as a message.
+    const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
+    let sanitizedDelegateInstruction = call.instruction;
+    let goodbye: Awaited<ReturnType<typeof endsCall>> | undefined;
+    const prepare = async () => {
+      sanitizedDelegateInstruction = await sanitized(sanitizedDelegateInstruction);
+      if (!isCaller || slot.free) return;
+      const request = options.openAiRealtime?.phoneRequest?.({ voiceSessionId, providerSessionId });
+      goodbye = await endsCall(call, connection, sanitizedDelegateInstruction);
+      // What was said meanwhile belongs to it. If the line is gone, nothing else brings it.
+      if (request) sanitizedDelegateInstruction = await sanitized(request());
+    };
+    const preparing = prepare();
+    if (isCaller) callerRequests.add(preparing);
+    await preparing.finally(() => callerRequests.delete(preparing));
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
-    const voiceSessionId = call.voiceSessionId;
-    const providerSessionId = connection.providerSessionId;
     const toolContext = connection.toolContext;
     const isCurrentCall = () =>
       openAiConnections.get(voiceSessionId) === connection &&
@@ -13405,21 +13420,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
-    // There is one operator for everybody. A caller does not wait for other work, which may need the
-    // owner first, and hears nothing of it: their request goes to the owner as a message.
-    const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
-    let goodbye: Awaited<ReturnType<typeof endsCall>> | undefined;
-    const takeLeave = async () => {
-      const request = options.openAiRealtime?.phoneRequest?.({ voiceSessionId, providerSessionId });
-      goodbye = await endsCall(call, connection, sanitizedDelegateInstruction);
-      // What was said meanwhile belongs to it. If the line is gone, nothing else brings it.
-      if (request) sanitizedDelegateInstruction = await sanitized(request());
-    };
-    if (isCaller && !slot.free) {
-      const leaving = takeLeave();
-      goodbyes.add(leaving);
-      await leaving.finally(() => goodbyes.delete(leaving));
-    }
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
@@ -14752,10 +14752,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       const settling = options.openAiRealtime?.closeAll();
-      if (settling || lastWords.size || goodbyes.size) {
+      if (settling || lastWords.size || callerRequests.size) {
         const earlier = [...lastWords.values()].map((words) => Promise.all(words.keys()));
         options.onStopDelayed?.(STOP_LAST_WORDS_WAIT_MS);
-        const words = Promise.all([settling, ...earlier, Promise.allSettled(goodbyes)]);
+        const words = Promise.all([settling, ...earlier, Promise.allSettled(callerRequests)]);
         await Promise.race([words, Bun.sleep(STOP_LAST_WORDS_WAIT_MS)]);
       }
       // Until here a call can still see something, and what it leaves undecided stays recorded.

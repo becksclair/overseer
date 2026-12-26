@@ -17,6 +17,7 @@ import { describeCallerMessages } from "./caller-messages.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
@@ -690,9 +691,14 @@ test.each([
 });
 
 /** Somebody calls while work of the owner runs. */
-async function busyLine(judgeCallEnd: OperatorRuntimeOptions["judgeCallEnd"], endCall = () => {}) {
+async function busyLine(
+  judgeCallEnd: OperatorRuntimeOptions["judgeCallEnd"],
+  endCall = () => {},
+  options: Partial<OperatorRuntimeOptions> = {},
+) {
   const ended: string[] = [];
   const line = await phoneLine({
+    ...options,
     judgeCallEnd,
     phoneCallControl: {
       endCall({ sessionId }) {
@@ -842,6 +848,54 @@ describe("a call that its assistant wants to end while other work runs", () => {
     expect(line.requests).toHaveLength(1);
   });
 
+  const PARTLY = "Something that they asked for on this call was worked on";
+  const NOBODY = "Nobody has worked on it.";
+  const ASKS = "Caller: When does the shop open?";
+
+  test("does not call a question untouched that was answered during the goodbye", async () => {
+    const line = await busyLine(async () => true);
+    line.goodbye([...LEAVES, ASKS], undefined, async () => {
+      line.free();
+      await until(() => line.state("own") === "completed");
+      await line.caller.ask(...LEAVES, ASKS);
+      await line.caller.ended();
+      await line.caller.hangUp();
+    });
+    await line.caller.ask(...LEAVES);
+    expect(line.requests.at(-1)!.text).toContain(ASKS);
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(PARTLY);
+    expect(messages[0]).not.toContain(NOBODY);
+    // Whether the operator also saw to the first request is not known, so all of it is there.
+    expect(messages[0]).toContain(MESSAGE);
+    expect(messages[0]).toEndWith(`> ${ASKS}`);
+  });
+
+  test("says so only until the owner was told, and not for what was just passed on", async () => {
+    const line = await busyLine(async () => false);
+    await line.caller.ask(...CALLER);
+    line.free();
+    await until(() => line.state("own") === "completed");
+    await line.caller.ask(ASKS);
+    await line.caller.ended(2);
+
+    const free = line.keepBusy();
+    line.mac.socket.send(task("mac", line.mac.socket.epoch, "later", "Any more news?"));
+    await until(() => line.requests.at(-1)!.text.includes("Any more news?"));
+    await line.caller.ask("Caller: And on Friday?");
+    // Nothing new, so the owner gets no message of this one.
+    await line.caller.ask();
+    await line.caller.ask("Caller: And on Sunday?");
+    const messages = await line.chat();
+    expect(messages).toHaveLength(3);
+    const about = (words: string) => messages.find((text) => text.endsWith(`> ${words}`));
+    expect(about(CALLER.at(-1)!)).toContain(NOBODY);
+    expect(about("Caller: And on Friday?")).toContain(PARTLY);
+    expect(about("Caller: And on Sunday?")).toContain(NOBODY);
+    free();
+  });
+
   test("brings only what is new after an earlier message", async () => {
     let isOver = false;
     const line = await busyLine(async () => isOver);
@@ -912,16 +966,28 @@ describe("a call that its assistant wants to end while other work runs", () => {
     free();
   });
 
-  test("leaves its message if the daemon stops during the goodbye", async () => {
-    const line = await busyLine(async () => true);
+  test.each([
+    ["during the goodbye", ADDED],
+    ["while its words are checked for the passphrase", LEAVES.at(-1)!],
+  ])("leaves its message if the daemon stops %s", async (when, last) => {
     const [begun, stopped] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-    line.voice.closeAll = () => stopped.resolve();
-    line.goodbye([...LEAVES, ADDED], undefined, async () => {
+    const untilStopped = async () => {
       begun.resolve();
       await stopped.promise;
       // The rest of a wait that the end of the call cuts short.
       await Bun.sleep(100);
-    });
+    };
+    const isGoodbye = when === "during the goodbye";
+    const phoneLinePassphrase = {
+      hasPassphrase: async () => false,
+      async scrubPassphrase(text: string) {
+        if (!isGoodbye) await untilStopped();
+        return text;
+      },
+    } as unknown as PhoneLinePassphraseStore;
+    const line = await busyLine(async () => isGoodbye, undefined, { phoneLinePassphrase });
+    line.voice.closeAll = () => stopped.resolve();
+    if (isGoodbye) line.goodbye([...LEAVES, ADDED], undefined, untilStopped);
     void line.caller.ask(...LEAVES);
     await begun.promise;
     let kept = 0;
@@ -936,7 +1002,7 @@ describe("a call that its assistant wants to end while other work runs", () => {
     expect(kept).toBe(1);
     const messages = await line.chat();
     expect(messages).toHaveLength(1);
-    expect(messages[0]).toEndWith(`> ${ADDED}`);
+    expect(messages[0]).toEndWith(`> ${last}`);
   });
 
   test("is left to the operator once it is free", async () => {
