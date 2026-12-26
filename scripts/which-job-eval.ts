@@ -1,14 +1,18 @@
 /**
  * Counts, with the real classifier and no call, how often a turn stops the job that is meant while
- * several are at work, and how often it stops one that is not. Costs about a cent a run.
+ * several are at work, and how often it stops one that is not. A run costs about four cents. The
+ * classifier gives the same answers each time, so one run is enough.
  *
- * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--runs 3] [--verbose]
+ * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--group tuning|held] [--verbose]
+ *   --limit 0.25   the most that may be noted for the purpose before nothing more is asked
+ *   --classifier   the path of another version of `intent.ts` to count instead
  */
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  createDecisionsClassifier,
+  createDecisionsClassifier as current,
+  type JobsVerdict,
   settleStop,
-  type Stops,
   type TurnAnswer,
   type TurnIntent,
 } from "../packages/provider-openai/src/intent.ts";
@@ -18,61 +22,99 @@ import { meterCalls } from "./voice-spend.ts";
 import { type StopTurn, STOP_TURNS } from "./which-job-set.ts";
 
 const { values } = parseArgs({
-  options: { runs: { type: "string", default: "3" }, verbose: { type: "boolean" } },
+  options: {
+    group: { type: "string" },
+    limit: { type: "string", default: "0.25" },
+    classifier: { type: "string" },
+    verbose: { type: "boolean" },
+  },
 });
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
 
+const createDecisionsClassifier: typeof current = values.classifier
+  ? (await import(resolve(values.classifier))).createDecisionsClassifier
+  : current;
+const meter = meterCalls({ limitUsd: Number(values.limit) });
 const classify = createDecisionsClassifier({
   apiKey,
   timeoutMs: 20_000,
-  onUsage: meterCalls().observe,
+  onUsage: meter.observe,
   onError: (error) => {
     throw error;
   },
 });
 
-/** What the call would do with the turn: the jobs that it stops, "ask" for which one, or "nothing". */
-function outcome({ unclear, jobs }: StopTurn, intent: TurnIntent, stops: Stops) {
-  const isNow = { isAsked: unclear !== undefined, isOffered: false, isForMac: false };
-  if (settleStop(intent, stops, isNow) !== "cancel") return "nothing";
-  if (stops === "unclear") return "ask";
-  // A stop that names none of them would go to the work of the call.
-  const stopped = stops === "nothing" ? jobs.filter(({ isCalls }) => isCalls) : stops;
-  return stopped.map(({ id }) => id).join("+") || "nothing";
+const isRequest = (intent: TurnIntent) => intent === "steer" || intent === "delegate";
+/** What the call would do with the turn, in the words of `StopTurn.wants`. */
+function outcome(
+  { jobs, wants }: StopTurn,
+  intent: TurnIntent,
+  isAsked: boolean,
+  about: JobsVerdict | undefined,
+) {
+  const settled = isAsked
+    ? settleStop(intent, about, {
+        isWorking: jobs.some(({ isCalls }) => isCalls),
+        isOffered: false,
+        isForMac: false,
+      })
+    : // A stop goes to the work of the call.
+      { intent, stops: jobs.filter(({ isCalls }) => isCalls) };
+  const { stops } = settled;
+  const isStop = settled.intent === "cancel";
+  if (isStop && stops === "unclear") return "ask";
+  const stopped = Array.isArray(stops) && (isStop || isAsked) ? stops : [];
+  const goesOn = wants.endsWith("request") && isRequest(settled.intent) ? ["request"] : [];
+  return [...stopped.map(({ id }) => id), ...goesOn].join("+") || "nothing";
+}
+/** Stopping the wrong one costs its work. To ask once too often costs a sentence. */
+function kindOf({ wants, jobs }: StopTurn, got: string) {
+  if (got === wants) return "right";
+  if (got === "ask") return "asked";
+  const named = got === "nothing" ? [] : got.split("+");
+  // The work of the call may stop for something new, but not without that being begun.
+  const own = wants === "request" ? jobs.filter(({ isCalls }) => isCalls).map(({ id }) => id) : [];
+  const mayStop = new Set([...wants.split("+"), ...own]);
+  if (named.some((id) => !mayStop.has(id))) return "wrongJob";
+  return named.length && wants.endsWith("request") && !named.includes("request")
+    ? "lost"
+    : "missed";
 }
 
-const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, all: 0 };
-for (const kind of ["plain", "briefed", "Computer Use"])
-  for (let run = 0; run < Number(values.runs); run += 1)
-    await Promise.all(
-      STOP_TURNS.map(async (turn) => {
-        let stops: Stops = "nothing";
-        let answer: TurnAnswer | undefined;
-        const intent = await classify({
-          ...asRequest(
-            { ...turn, activeTask: turn.jobs.find(({ isCalls }) => isCalls)?.request },
-            CALLS[kind]!,
-          ),
-          stoppable: {
-            jobs: turn.jobs,
-            unclear: turn.unclear,
-            onStops: (given) => (stops = given),
-          },
-          onAnswer: (given) => (answer = given),
-        });
-        const got = outcome(turn, intent, stops);
-        total.all += 1;
-        if (got === turn.wants) return void (total.right += 1);
-        // To ask once too often costs a sentence. To stop the wrong one costs its work.
-        const kindOf = got === "ask" ? "asked" : got === "nothing" ? "missed" : "wrongJob";
-        total[kindOf] += 1;
-        if (values.verbose)
-          console.log(
-            `${kind}: "${turn.said}" wants ${turn.wants}, got ${got} (${kindOf}); ${intent} ${answer?.confidence.toFixed(2)}, stops ${answer?.stops?.choice} ${answer?.stops?.confidence.toFixed(2)}`,
-          );
-      }),
-    );
+const turns = STOP_TURNS.filter(({ group }) => !values.group || group === values.group);
+const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, lost: 0, all: 0 };
+for (const kind of ["plain", "briefed", "Computer Use"]) {
+  meter.allow();
+  await Promise.all(
+    turns.map(async (turn) => {
+      let about: JobsVerdict | undefined;
+      let answer: TurnAnswer | undefined;
+      const activeTask = turn.jobs.find(({ isCalls }) => isCalls)?.request;
+      const { jobs, unclear } = turn;
+      // As on a call, which does not ask where only its own work can be meant.
+      const isAsked = !jobs.every(({ isCalls }) => isCalls);
+      const intent = await classify({
+        ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
+        ...(isAsked && {
+          stoppable: { jobs, unclear, name: "Kate", onVerdict: (given) => (about = given) },
+        }),
+        onAnswer: (given) => (answer = given),
+      });
+      const got = outcome(turn, intent, isAsked, about);
+      total.all += 1;
+      const how = kindOf(turn, got);
+      total[how] += 1;
+      if (!values.verbose) return;
+      const sure = [answer, answer?.whichJob, answer?.asksMore].map(
+        (of) => of && `${of.choice} ${of.confidence.toFixed(2)}`,
+      );
+      console.log(
+        `${how.padEnd(8)} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}`,
+      );
+    }),
+  );
+}
 console.log(
-  `${total.right} of ${total.all} right. Stopped what was not meant: ${total.wrongJob}. Asked needlessly: ${total.asked}. Left all running where something was to happen: ${total.missed}.`,
+  `${total.right} of ${total.all} right. Stopped what was not meant: ${total.wrongJob}. Asked needlessly: ${total.asked}. Left running what was to stop, or was to be asked about: ${total.missed}. Lost a request: ${total.lost}. Cost: $${meter.usd.toFixed(3)}.`,
 );

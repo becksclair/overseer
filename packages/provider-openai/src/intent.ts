@@ -80,6 +80,15 @@ export type Job = {
 };
 /** The jobs that a turn stops. `unclear` is one that stops something, but not which. */
 export type Stops = readonly Job[] | "unclear" | "nothing";
+/** What the judge of the jobs heard. */
+export type JobsVerdict = {
+  /** How likely it is that the turn stops any of them, from 0 to 1. */
+  chance: number;
+  /** The ones that it would be, or `unclear` if neither the words nor the conversation tell. */
+  which: readonly Job[] | "unclear";
+  /** Something else is to be done as well, which a mere stop would lose. */
+  asksMore: boolean;
+};
 
 export type OwnerBriefingArea =
   | "episodes"
@@ -104,7 +113,10 @@ export type TurnIntentRequest = {
   stoppable?: {
     jobs: readonly Job[];
     unclear?: string;
-    onStops: (stops: Stops) => void;
+    /** What the assistant is called, so that words to somebody else are told apart. */
+    name?: string;
+    /** Without a verdict if it could not be judged. */
+    onVerdict: (verdict: JobsVerdict | undefined) => void;
   };
   /** True only when the owning session offers screen inspection. */
   allowVisual?: boolean;
@@ -191,8 +203,10 @@ export type TurnAnswer = {
   asked?: { choice: string; confidence: number };
   /** What the turn calls off, if anything. */
   calledOff?: { choice: string; confidence: number };
-  /** Which of several jobs the turn stops, where it was asked. */
+  /** Whether the turn stops any of several jobs, which, and what else it asks for, where asked. */
   stops?: { choice: string; confidence: number };
+  whichJob?: { choice: string; confidence: number };
+  asksMore?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -334,73 +348,175 @@ const deviceText = ({ kind, name }: AskedOn) =>
     .join(" ");
 const jobText = ({ request, by, isHeld, askedOn }: Job) =>
   [
-    request === undefined ? "Something that is not told here" : JSON.stringify(request),
+    request === undefined ? "Work that is not told here" : JSON.stringify(request),
     by && "(a helper, still at it after the request ended)",
     isHeld && "(held, not started yet)",
-    askedOn && `(asked for on ${deviceText(askedOn)})`,
+    askedOn && `(begun on ${deviceText(askedOn)})`,
   ]
     .filter(Boolean)
     .join(" ");
+const jobsText = (jobs: readonly Job[], unclear: string | undefined) =>
+  `These jobs are at work or held for the user, each on its own:\n${jobs
+    .map((job, index) => `${index + 1}. ${jobText(job)}`)
+    .join("\n")}${
+    unclear === undefined
+      ? ""
+      : `\nThe user wanted something stopped and said ${JSON.stringify(unclear)}. That did not tell which job, so nothing was stopped and the assistant was to ask. A last turn that tells it now asks to stop that job.`
+  }`;
 /**
- * Asked beside the intent while more than one thing can be stopped, or one that the call did not
- * ask for. To stop the wrong one costs its work, so a doubt is asked about and stops nothing.
+ * Asked while more than one thing can be stopped, or one that the call did not ask for. To stop the
+ * wrong one costs its work, so a doubt is asked about and stops nothing. These are a request of their
+ * own, beside the one for the intent: what that one is told of the screen and the briefing made the
+ * clearest stop doubtful. Whether something is to stop and which are two questions, because as one
+ * they split the certainty of a bare "stop it" between them. `scripts/which-job-eval.ts` counts how
+ * it does.
  */
-const STOPS = (jobs: readonly Job[]): Question => ({
+const STOPS = (isAsked: boolean): Question => ({
   name: "stops",
-  instructions:
-    "Which of the listed jobs does the user's last turn stop, cancel or give up, if any? Go by its words and by the conversation.",
+  instructions: "What does the user's last turn stop, cancel, drop or give up, if anything?",
+  choices: [
+    {
+      value: "job",
+      description: `What the assistant does or holds for the user: one, several or all of the listed jobs, by its name or by what it is about, also in the same breath as a new request${isAsked ? ". Also by only naming the one that was to stop, or the one that is to go on" : ""}`,
+    },
+    {
+      value: "unsaid",
+      description:
+        "Something, but not a word says what: a bare order to the assistant to stop, drop, forget or leave it, with no more than a please or a sigh",
+    },
+    {
+      value: "talk",
+      description:
+        "Its words name the talk itself: the assistant is to be quiet, or to stop joking, flattering or teasing. Never a bare order to stop, which does not say what",
+    },
+    {
+      value: "reminder",
+      description:
+        "A reminder: its words name one, or say that the user is not to be reminded. One of the jobs can be about the same thing, and goes on",
+    },
+    {
+      value: "other",
+      description:
+        "An appointment or something else that its words name and that is none of the listed jobs",
+    },
+    {
+      value: "nothing",
+      description:
+        "Nothing that is the assistant's: a question, a new request, thanks, a remark, or words to somebody else, such as a child or a pet",
+    },
+  ],
+});
+const WHICH_JOB = (jobs: readonly Job[], isAsked: boolean): Question => ({
+  name: "which_job",
+  instructions: isAsked
+    ? "The user's last turn can tell what was to stop. Which of the listed jobs is it? If it rules one out, it is the other."
+    : "If the user's last turn is to stop or give up work, which of the listed jobs is it about?",
   choices: [
     ...jobs.map((job, index) => ({
       value: `job_${index + 1}`,
       description: `Only job ${index + 1}: ${jobText(job)}`,
     })),
     ...(jobs.length > 1
-      ? [
-          { value: "all", description: "Every one of them" },
-          {
-            value: "unclear",
-            description:
-              "Something is to stop, and neither the words nor the conversation tell which of them, or it is several but not all",
-          },
-        ]
+      ? [{ value: "all", description: "All of them, or everything that the assistant is doing" }]
       : []),
     {
-      value: "nothing",
+      value: "open",
       description:
-        "None of them. A question, a new request, a change or an addition, thanks, a remark, or calling off something that is not listed, such as an appointment, a reminder or a subject",
+        "The words do not say which, and the conversation before does not tell it either",
     },
   ],
 });
-const STOPS_MIN_CONFIDENCE = 0.6;
-function stopsOf(jobs: readonly Job[], answer: TurnAnswer | undefined): Stops {
-  // A stop without more is for what this call asked for.
+const ASKS_MORE: Question = {
+  name: "asks_more",
+  instructions: "Which of these does the user's last turn hold?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        "Something new for the assistant to do, look up, find, make, send or change, alone or beside something to stop",
+    },
+    {
+      value: "no",
+      description:
+        "Nothing new to do. It only stops, gives up or lets go on what there is, answers a question, or is a remark",
+    },
+  ],
+};
+/** From here on it is a stop, if it is taken for one otherwise too. */
+const LIKELY_STOP = 0.5;
+/** And from here on whatever it is taken for otherwise. */
+const SURE_STOP = 0.6;
+const WHICH_MIN_CONFIDENCE = 0.6;
+const ASKS_MORE_MIN_CONFIDENCE = 0.6;
+function jobsVerdict(
+  jobs: readonly Job[],
+  [stops, which, more]: readonly (TurnAnswer | undefined)[],
+): JobsVerdict | undefined {
+  if (!stops) return;
+  const { job = 0, unsaid = 0 } = stops.probabilities;
+  const isNamed = !!which && which.confidence >= WHICH_MIN_CONFIDENCE && which.choice !== "open";
+  // Where nothing else runs, a stop without more is for what this call asked for.
   const isPlain = jobs.length === 1 && jobs[0]!.isCalls === true;
-  if (!answer || (!isPlain && answer.confidence < STOPS_MIN_CONFIDENCE)) return "unclear";
-  if (answer.choice === "nothing" || answer.choice === "unclear") return answer.choice;
-  return jobs.filter((_, index) => answer.choice === "all" || answer.choice === `job_${index + 1}`);
+  return {
+    chance: job + unsaid,
+    which: isPlain
+      ? jobs
+      : isNamed
+        ? jobs.filter((_, index) => which.choice === "all" || which.choice === `job_${index + 1}`)
+        : "unclear",
+    asksMore: more?.choice === "yes" && more.confidence >= ASKS_MORE_MIN_CONFIDENCE,
+  };
 }
 
 /** Asks for nothing, as far as is known. */
 export const isAside = (intent: TurnIntent) =>
   intent === "none" || intent === "unsure" || intent === "desktop_comment";
-/** What a turn comes to, given which job it stops. */
+/** Answers something else that was open, or ends the call. */
+const isSettled = (intent: TurnIntent) =>
+  intent === "queue" || intent === "hangup" || intent.startsWith("analysis");
+/** What a turn comes to, and what it stops, given what it does to the jobs. */
 export function settleStop(
   intent: TurnIntent,
-  stops: Stops | undefined,
+  /** Not given if it could not be judged. */
+  about: JobsVerdict | undefined,
   isNow: {
-    /** She was to ask which one was meant. */
-    isAsked: boolean;
+    /** The call has work of its own running, which takes additions. */
+    isWorking: boolean;
     /** She has offered to hold a request. */
     isOffered: boolean;
     /** A stop that is for none of the jobs is for the Mac. */
     isForMac: boolean;
   },
-): TurnIntent {
-  // A bare name answers her question which one, whatever it would be taken for by itself.
-  if (isNow.isAsked && isAside(intent) && Array.isArray(stops)) return "cancel";
+): { intent: TurnIntent; stops: Stops } {
+  if (isSettled(intent)) return { intent, stops: "nothing" };
+  const isStop = intent === "cancel";
+  if (!about) return { intent, stops: isStop ? "unclear" : "nothing" };
+  const { chance, which, asksMore } = about;
   // It calls off something else, so the work goes on. Her no to an offer stays one.
-  const isForNone = intent === "cancel" && stops === "nothing";
-  return isForNone && !isNow.isOffered && !isNow.isForMac ? "none" : intent;
+  if (chance < LIKELY_STOP)
+    return {
+      intent: isStop && !isNow.isOffered && !isNow.isForMac ? "none" : intent,
+      stops: "nothing",
+    };
+  const isSure = isStop || chance >= SURE_STOP;
+  if (asksMore) {
+    const isRequest = !isNow.isForMac && (isStop || isAside(intent));
+    const goesOnAs = !isRequest ? intent : isNow.isWorking ? "steer" : "delegate";
+    // The work of the call is given the words, and with them what is no longer wanted of it.
+    const stops =
+      which === "unclear" || !isSure
+        ? []
+        : which.filter(({ isCalls }) => !(isCalls && goesOnAs === "steer"));
+    return { intent: goesOnAs, stops: stops.length ? stops : "nothing" };
+  }
+  if (which === "unclear") {
+    // Right after an offer, a bare no is for that. To ask costs little, unless it is asked in place
+    // of something that the words may ask for.
+    const asks = !isNow.isOffered && (isStop || (!isNow.isForMac && (isSure || isAside(intent))));
+    return { intent: asks ? "cancel" : intent, stops: asks ? which : "nothing" };
+  }
+  // Whoever names a job to stop means that, whatever the words would be taken for by themselves.
+  return isSure ? { intent: "cancel", stops: which } : { intent, stops: "nothing" };
 }
 
 /**
@@ -1143,6 +1259,38 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           "Asks for a specific fact from an earlier conversation beyond the broad decision or outstanding task, such as a location, identifier, quantity or exact wording. Includes a recap combined with even one such question. Excludes simple recaps and repeating what was just said.",
       });
     }
+    const judgeJobs = async (): Promise<Array<TurnAnswer | undefined>> => {
+      if (!stoppable) return [];
+      const { jobs, unclear, name } = stoppable;
+      const isAsked = unclear !== undefined;
+      try {
+        return await decideWithConfidence(
+          { ...options, owner },
+          [
+            {
+              role: "developer",
+              text: `A voice call between a user and her assistant${name ? `, ${name}` : ""}. While they talk, the assistant works on what the user has asked for. ${jobsText(jobs, unclear)}${
+                waitingTask?.state === "offered"
+                  ? `\n${WAITING_CONTEXT.offered} ${JSON.stringify(waitingTask.instruction)}. It is none of the jobs, and to turn that offer down stops none of them.`
+                  : ""
+              }`,
+            },
+            ...dialogue,
+          ],
+          [STOPS(isAsked), WHICH_JOB(jobs, isAsked), ASKS_MORE],
+          signal,
+        );
+      } catch (error) {
+        options.onError?.(error);
+        return [];
+      }
+    };
+    const tellVerdict = (answers: Awaited<ReturnType<typeof judgeJobs>>, isReminder = false) => {
+      if (!stoppable) return;
+      const verdict = jobsVerdict(stoppable.jobs, answers);
+      stoppable.onVerdict(verdict && isReminder ? { ...verdict, chance: 0 } : verdict);
+    };
+    const judgedJobs = judgeJobs();
     try {
       const [answer, ...additional] = await decideWithConfidence(
         { ...options, owner },
@@ -1165,13 +1313,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? [
                 {
                   role: "developer" as const,
-                  text: `These jobs are at work or held for the user, each on its own:\n${stoppable.jobs
-                    .map((job, index) => `${index + 1}. ${jobText(job)}`)
-                    .join("\n")}${
-                    stoppable.unclear === undefined
-                      ? ""
-                      : `\nThe user wanted something stopped and said ${JSON.stringify(stoppable.unclear)}. That did not tell which job, so nothing was stopped and the assistant was to ask. A last turn that tells it now asks to stop that job.`
-                  }`,
+                  text: jobsText(stoppable.jobs, stoppable.unclear),
                 },
               ]
             : []),
@@ -1343,14 +1485,16 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
-          ...(stoppable ? [STOPS(stoppable.jobs)] : []),
           CALLED_OFF,
         ],
         signal,
       );
       const calledOff = additional.pop();
-      const stops = stoppable && additional.pop();
-      stoppable?.onStops(stopsOf(stoppable.jobs, stops));
+      const isReminder =
+        calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
+      const aboutJobs = await judgedJobs;
+      const [stops, whichJob, asksMore] = aboutJobs;
+      tellVerdict(aboutJobs, isReminder);
       const asksState = onAsksNoState && additional.pop();
       if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
         onAsksNoState?.();
@@ -1390,17 +1534,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(asked && { asked: verdictOf(asked) }),
           ...(calledOff && { calledOff: verdictOf(calledOff) }),
           ...(stops && { stops: verdictOf(stops) }),
+          ...(whichJob && { whichJob: verdictOf(whichJob) }),
+          ...(asksMore && { asksMore: verdictOf(asksMore) }),
         },
       );
       if (!answer) return "unsure";
       // A request of its own, whatever it was taken for: it stops no other work. Unless it was said
       // to somebody else.
-      if (
-        calledOff?.choice === "reminder" &&
-        calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE &&
-        answer.choice !== "ambient"
-      )
-        return activeTask ? "steer" : "delegate";
+      if (isReminder && answer.choice !== "ambient") return activeTask ? "steer" : "delegate";
       if (LOOKED_INTO.has(answer.choice)) {
         if (shown?.choice === "phone_screen") {
           onOfferedScreen?.("yes");
@@ -1478,6 +1619,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       return choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);
+      tellVerdict(await judgedJobs);
       return "unsure";
     }
   };

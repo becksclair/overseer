@@ -64,7 +64,7 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 - **`ledger.ts`:** `lane` on `task_dispatches`, `operator_thread_bindings` and the settling state, with one index each per lane. One schema step, 90, in `operator-lanes.ts`. Existing rows are `work`. Built.
 - **`runtime.ts`:** most of the work. Each request goes to the thread of its lane. The daemon has two of the unchanged `OperatorSlot`. `handleOperatorEvent` finds the lane by thread ID. Queue, recovery and subscription run per lane. Built.
-- **`intent.ts` and `index.ts` in `provider-openai`:** the judge's list of jobs, its question which one is meant, and the ID on a stop. Built. `scripts/which-job-eval.ts` counts how the judge answers it.
+- **`intent.ts` and `index.ts` in `provider-openai`:** the judge's list of jobs, the ID on a stop, and three questions in a request of their own: whether the words stop something, which job, and whether they ask for anything else. A job that is named with certainty stops, whatever else the words are taken for. A stop that does not say which leads to her asking. Built. `scripts/which-job-eval.ts` counts how the judge answers them.
 - **`brain-subagents.ts`, `node-repl-worker.ts`, `service.ts`:** tool scope by lane, helpers of the other lane to look at, Cancel by task, kernels by lane and cards by task. Built.
 - **`brain-operator`:** opens a thread from saved history. Additions to a run also for typed messages.
 - **`specs/task-dispatch`:** a second lane in the model, a broken version in which both share a thread, and one in which recovery looks for the other lane's thread. Built.
