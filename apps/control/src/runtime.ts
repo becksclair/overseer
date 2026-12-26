@@ -177,14 +177,14 @@ import {
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import {
-  callerMessage,
   type CallerNews,
-  callerRequest,
+  type CallerWork,
   createCallerRequests,
   describeCallerMessages,
-  newestOwnerSession,
+  endUnsent,
   recordCallerRequest,
   recordCallersTold,
+  tellOwnerOfCaller,
 } from "./caller-messages.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -197,6 +197,7 @@ import {
   HeldByApproval,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
+  phoneHandoffDialogue,
 } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import type {
@@ -387,6 +388,7 @@ import {
   type CallDevice,
   type CallLocalContext,
   type DesktopLookup,
+  isDeniedToolResult,
   type OpenAiCallRequest,
   type PreparedSession,
   type RequestRights,
@@ -1134,6 +1136,8 @@ export type OperatorRuntimeOptions = Omit<
   judgeWhatsAppReply?: import("@overseer/provider-openai").WhatsAppReplyJudge;
   judgeCallback?: import("@overseer/provider-openai").ErrandJudge;
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
+  /** Whether a request on a phone call is only to end that call. */
+  judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
@@ -1294,6 +1298,14 @@ function decision(
       return [];
   }
 }
+
+const LINE_OPEN = "If it was to end this call: the call has not ended.";
+/** What the assistant on a call hears of a request that went to the owner instead. */
+const PASSED_ON: Record<CallerWork, string> = {
+  untouched: `This was passed on to the owner as a message. Nobody has worked on it or answered it. ${LINE_OPEN}`,
+  unfinished: `This could not be finished. It was passed on to the owner as a message. ${LINE_OPEN}`,
+  call_ended: "The call has ended.",
+};
 
 function controlAction(command: CommandEnvelope): OperatorAction | undefined {
   switch (command.type) {
@@ -1658,15 +1670,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const effortChoices = new TaskEffortChoices(ledger.database);
   try {
     ledger.prepareBrainEfforts();
+    createCallerRequests(ledger.database);
     // A choice settles before its task is sent, so a task whose choice a previous process was still
     // making was never sent: it ends as unsent (or waits again, if she held it), never in doubt.
     // Ended first, then abandoned, so a stop between the two repeats only what is left.
-    for (const { commandId, queued } of effortChoices.unsentReservations())
-      if (queued) ledger.requeueTaskDispatch(commandId);
-      else ledger.appendTaskEvent(commandId, endedBeforeSend({ commandId }), "failed");
-    // The choice is never asked about again.
-    effortChoices.abandonUnsettled();
-    recovered = ledger.recoverTaskDispatches();
+    recovered = endUnsent(
+      ledger,
+      { timeZone: options.ownerClock?.timeZone, onError: options.onError },
+      () => {
+        for (const { commandId, queued } of effortChoices.unsentReservations())
+          if (queued) ledger.requeueTaskDispatch(commandId);
+          else ledger.appendTaskEvent(commandId, endedBeforeSend({ commandId }), "failed");
+        // The choice is never asked about again.
+        effortChoices.abandonUnsettled();
+        return ledger.recoverTaskDispatches();
+      },
+    );
     recoveredActions = ledger.recoverOperatorActions();
     recoveredSteers = ledger.recoverDelegationSteers();
     if (recovered.length > 1)
@@ -2534,7 +2553,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const callRecords = new CallRecords(ledger.database);
-  createCallerRequests(ledger.database);
   /** Calls that ended while their last words, and so the request for a brief, are still to come. */
   const briefsDue = new Set<string>();
   /** Calls that a stop of the daemon cut short, or their brief, until it is known that they are over. */
@@ -4310,6 +4328,60 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
+  /** Tells the owner of a caller's request that no Brain finished. Returns whether they have it. */
+  const passOn = (task: TaskDispatch, work: CallerWork, reason: string): boolean => {
+    try {
+      const { publish } = service;
+      const timeZone = options.ownerClock?.timeZone;
+      if (!tellOwnerOfCaller(ledger, task, { work, timeZone, publish })) return false;
+      note("caller.passed_on", { session: task.sessionId, task: task.commandId, reason });
+      return true;
+    } catch (error) {
+      options.onError?.(error);
+      return false;
+    }
+  };
+
+  /**
+   * How a request ended, unless a caller asked for it and it stopped by itself. The owner then gets
+   * it as a message, and the caller hears that instead of the reason.
+   */
+  const endForCaller = (task: ActiveTask, event: EventDraft): EventDraft => {
+    if (event.type === "TaskFailed") {
+      const { code, message } = event.payload;
+      const work = code === "operator_unavailable" ? "untouched" : "unfinished";
+      if (!passOn(task, work, message)) return event;
+      return {
+        ...event,
+        payload: { ...event.payload, message: PASSED_ON[work], retryable: false },
+      };
+    }
+    if (event.type !== "TaskCancelled" || !event.payload.reason) return event;
+    if (!passOn(task, "unfinished", event.payload.reason)) return event;
+    return { ...event, payload: { ...event.payload, reason: PASSED_ON.unfinished } };
+  };
+
+  /** Ends a caller's request that no Brain has begun on as passed on, if the owner can be told. */
+  const endPassedOn = (
+    task: ActiveTask,
+    reason: string,
+    work: CallerWork = "untouched",
+  ): boolean => {
+    if (!passOn(task, work, reason)) return false;
+    append(
+      task,
+      {
+        eventId: `passed-on:${task.commandId}`,
+        source: "operator",
+        ingestionPolicy: "exclude",
+        type: "TaskCompleted",
+        payload: { summary: PASSED_ON[work] },
+      },
+      "completed",
+    );
+    return true;
+  };
+
   const append = (
     task: ActiveTask,
     event: EventDraft,
@@ -4333,6 +4405,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? notesOwed(task)
         : "";
     if (forVoice) event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
+    if (terminalState) event = endForCaller(task, event);
     const committed = ledger.appendTaskEvent(
       task.commandId,
       isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
@@ -5404,7 +5477,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(checks?.sources ?? []),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
-        ...(callers ? [OUTSIDE] : []),
+        ...(callers ? [callers.sources] : []),
       ]),
       /** `by` is the command of the prompt that carried it. */
       accepted(by: string) {
@@ -5940,7 +6013,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const deviceSources = (sessionId: string): Sources =>
     joinSources(surroundingSources(currentVoice(sessionId)?.surroundings));
 
-  const OUTSIDE: Sources = [{ kind: "outside" }];
   /** What callers wanted that no conversation of the owner has brought up yet. */
   const newsOfCallers = (sessionId: string, callId?: string) => {
     if (!isPrivateConversation(sessionId)) return;
@@ -5950,24 +6022,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // The next request or call tells it.
       options.onError?.(error);
     }
-  };
-
-  /**
-   * Tells the owner what somebody who called wanted, where no Brain could take it up: a caller's words
-   * never go to a thread of the owner. Calls that the owner had made report on themselves.
-   */
-  const tellOwnerOfCaller = (task: TaskDispatch): boolean => {
-    if (!ledger.isAskedByCaller(task.commandId)) return false;
-    const { number, isOutbound } = callerRequest(ledger.database, task.commandId);
-    if (isOutbound) return false;
-    const chat = newestOwnerSession(ledger.database) ?? task.sessionId;
-    ledger.appendEvent(
-      chat,
-      ledger.currentSessionConnection(chat)!.connectionEpoch,
-      callerMessage(task, number),
-      service.publish,
-    );
-    return true;
   };
 
   /** Records the operator's answer to the task's prompt. */
@@ -6034,28 +6088,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
       return;
     }
-    if (!unreached && tellOwnerOfCaller(claimed)) {
-      note("caller.passed_on", {
-        session: claimed.sessionId,
-        task: claimed.commandId,
-        reason: result.reason,
-      });
-      append(
-        claimed,
-        {
-          eventId: `passed-on:${claimed.commandId}`,
-          source: "operator",
-          ingestionPolicy: "exclude",
-          type: "TaskCompleted",
-          payload: {
-            summary:
-              "This was passed on to the owner as a message. Nobody has worked on it or answered it.",
-          },
-        },
-        "completed",
-      );
-      return slot.endTask(claimed);
-    }
+    if (endPassedOn(claimed, result.reason)) return slot.endTask(claimed);
     append(
       claimed,
       {
@@ -8641,7 +8674,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ambientSources(ledger.database, sessionId, about, items),
                   ),
                   typed?.sources ?? [],
-                  callers ? OUTSIDE : [],
+                  callers?.sources ?? [],
                 ];
                 isUnrecorded = parts.includes("unknown");
                 return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
@@ -12963,6 +12996,36 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : actOnFunctionCall(call, assertOpenAiCall(call));
   };
 
+  /**
+   * Ends a phone call if its assistant wants nothing else, and only while the operator, who else does
+   * that, is busy. Returns whether it did.
+   */
+  const endsCall = async (
+    { voiceSessionId, providerSessionId, providerCallId }: FunctionCall,
+    connection: OpenAiConnection,
+    instruction: string,
+  ): Promise<boolean> => {
+    const dialogue = phoneHandoffDialogue(instruction);
+    const usage = usageForLeg(voiceSessionId, providerSessionId);
+    if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return false;
+    // Her goodbye plays out first, and whoever called may answer it. They may still want something.
+    const target = { voiceSessionId, providerSessionId };
+    const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.(target);
+    if (unanswered?.length) return false;
+    // This also refuses if the caller hung up meanwhile.
+    const args = { reason: "The assistant ended the call" };
+    const result = await invokePhoneCallToolFor(
+      voiceSessionId,
+      connection,
+      endPhoneCallToolName,
+      args,
+      providerCallId,
+    );
+    if (isDeniedToolResult(result)) return false;
+    note("caller.call_ended", { session: voiceSessionId, call: providerCallId });
+    return true;
+  };
+
   const actOnFunctionCall = async (
     call: FunctionCall,
     connection: OpenAiConnection,
@@ -13267,7 +13330,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
-    const command: CommandEnvelope = {
+    // There is one operator for everybody. A caller does not wait for other work, which may need the
+    // owner first, and hears nothing of it: their request goes to the owner as a message.
+    const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
+    const hasEndedCall =
+      isCaller && !slot.free && (await endsCall(call, connection, sanitizedDelegateInstruction));
+    const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
       provider: "openai",
@@ -13295,19 +13363,27 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.isWithheldTask(holder.sessionId, holder.taskId);
       throw new HeldByApproval(holder.taskId, isElsewhere);
     }
-    ledger.commitCommand(command, decide, service.publish, {
-      delegationId,
-      sessionId: call.voiceSessionId,
-      taskId: delegatedTaskId,
-      commandId,
-      providerSessionId: call.providerSessionId,
-      providerCallId: call.providerCallId,
-    });
+    const isPassedOn = hasEndedCall || (isCaller && !slot.free);
+    ledger.commitCommand(
+      command,
+      isPassedOn ? () => [taskAccepted(command)] : decide,
+      service.publish,
+      {
+        delegationId,
+        sessionId: call.voiceSessionId,
+        taskId: delegatedTaskId,
+        commandId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+      },
+      undefined,
+      { queued: isPassedOn },
+    );
     if (externalPhoneSession)
       succeeds(() =>
         recordCallerRequest(ledger.database, commandId, {
           number: connection.callerNumber ?? null,
-          isOutbound: connection.callerNumber === undefined,
+          isOutbound: !isCaller,
         }),
       );
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
@@ -13316,6 +13392,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
+    // If the model was wrong about the wish to hang up, the owner still has what the caller said.
+    const became = hasEndedCall ? "call_ended" : "untouched";
+    if (isPassedOn && endPassedOn(pending, "Other work holds the operator", became)) return;
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
     const scenes = connection.scenes?.context();

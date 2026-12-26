@@ -25,6 +25,7 @@ import {
   createDecisionsClassifier,
   createJobJudge,
   createNarrationJudge,
+  createCallEndJudge,
   createHangupJudge,
   createRegisterJudge,
   createReplyJudge,
@@ -1491,6 +1492,7 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),
+    judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader({
       brain: brain.manager,
       model: (phoneSessionId) => businessCalls.model(phoneSessionId) ?? afterCallModel,

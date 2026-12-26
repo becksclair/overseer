@@ -168,6 +168,7 @@ export class FakePhoneRealtime implements Realtime {
   readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
 
   readonly active = new Set<string>();
+  finishPhoneSpeech?: Realtime["finishPhoneSpeech"];
   analysisModeCalls = 0;
 
   setAnalysisMode(): boolean {
