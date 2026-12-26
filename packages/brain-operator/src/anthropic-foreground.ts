@@ -221,13 +221,6 @@ export function claudeWait(reason: string, ms: number): string {
   return `${why}. Trying again in ${Math.ceil(ms / 1000)} s`;
 }
 
-/** To follow the reason why Claude did not answer: when another request is worth trying. */
-export function claudeLater(ms: number): string {
-  const seconds = Math.ceil(ms / 1000);
-  const when = seconds < 120 ? `${seconds} s` : `about ${Math.ceil(seconds / 60)} minutes`;
-  return `. Worth trying again in ${when}`;
-}
-
 /** `error.details.error_code` of the answers that say a spend limit was reached. */
 const SPEND_LIMITS = new Set<unknown>([
   "contract_spend_limit_reached",

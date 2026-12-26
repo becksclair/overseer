@@ -15,7 +15,8 @@
  *   daemon's own checks apply. A scene that keeps memory can also save to it, and finds that again.
  *   The profile card needs the production scope of the installed Mac app and cannot be served here.
  *
- * Nothing is simulated inside the daemon, and no fixture replaces a live source. A preload
+ * Nothing is simulated inside the daemon, and no fixture replaces a live source. A scene can have its
+ * ledger refuse to save new reminders, as a full disk would. A preload
  * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
 import type { Database } from "bun:sqlite";
@@ -31,6 +32,7 @@ import { HindsightReceipts } from "../apps/control/src/hindsight-receipts.ts";
 import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
+import { saveReminderTool } from "../apps/control/src/voice-reminders.ts";
 import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import {
@@ -595,6 +597,32 @@ export const takenAnswers = (ledger: Database) =>
     .all()
     .map(({ approvalId, decision, at }) => ({ approvalId, decision, at: Date.parse(at) }));
 
+/** From now on the daemon cannot save a new reminder. Those that it has still ring. */
+export function failReminderSaves(database: string) {
+  using ledger = labDatabase(database, { readonly: false });
+  // Its own routines, which have an action, are saved as before.
+  ledger.run(
+    `CREATE TRIGGER lab_fails_reminder_saves BEFORE INSERT ON routines WHEN NEW.action IS NULL
+     BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`,
+  );
+}
+
+/**
+ * How often saving a reminder has broken off since then. One that was refused with a reason, or held
+ * back for something the owner added, is an error in the record too, but in other words.
+ */
+export function failedReminderSaves(database: string, since: number) {
+  using ledger = labDatabase(database);
+  return ledger
+    .query<{ count: number }, [string, string]>(
+      `SELECT count(*) AS count FROM brain_transcript_entries
+        WHERE kind = 'message' AND committed_at >= ? AND payload ->> '$.message.role' = 'toolResult'
+          AND payload ->> '$.message.toolName' = ? AND payload ->> '$.message.isError'
+          AND payload ->> '$.message.content[0].text' LIKE 'The tool failed%'`,
+    )
+    .get(new Date(since).toISOString(), saveReminderTool.name)!.count;
+}
+
 /** Runs what closes a lab, the last opened first, and fails where the wall could not clean up. */
 export async function closeAll(closers: (() => unknown)[], daemon?: Pick<Walled, "exited">) {
   for (const end of closers.splice(0).toReversed())
@@ -958,7 +986,8 @@ export async function openLab(options: {
         provider: "openai" as const,
         connectionEpoch: session.connectionEpoch as number,
       };
-      const tapped = new Set<string>();
+      /** When the owner first tapped each card. */
+      const tapped = new Map<string, number>();
       /** The newest approval card on the owner's screen. */
       const newestCard = () => {
         const last = control.findLast(({ message }) => message.type === "action.approval");
@@ -969,7 +998,7 @@ export async function openLab(options: {
         if (!approval) return undefined;
         const { approvalId, taskId } = approval;
         const answer = (decision: "approve" | "deny") => () => {
-          if (decision === "approve") tapped.add(approvalId);
+          if (decision === "approve" && !tapped.has(approvalId)) tapped.set(approvalId, Date.now());
           socket.send(
             JSON.stringify(envelope(identity, "ApprovalRespond", { approvalId, decision }, taskId)),
           );
@@ -1061,6 +1090,8 @@ export async function openLab(options: {
       | Promise<{ text: string; outcome: string; from: number; to: number }>
       | undefined;
 
+    let savesFailFrom: number | undefined;
+
     return {
       home,
       changes,
@@ -1111,6 +1142,14 @@ export async function openLab(options: {
       },
       /** Each time that her work was waited for in vain. */
       workWentOn,
+      /** From now on no new reminder can be saved. */
+      failReminderSaves() {
+        failReminderSaves(database);
+        savesFailFrom = Date.now();
+      },
+      /** How often she tried in vain to save one, if saving was made to fail. */
+      failedReminderSaves: () =>
+        savesFailFrom === undefined ? undefined : failedReminderSaves(database, savesFailFrom),
       async setNote(note: Note, text: string, what: string, reaches: string[][]) {
         changed(note, what, reaches);
         await writeNote(note, text);

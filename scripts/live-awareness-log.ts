@@ -211,6 +211,27 @@ export function resultGiven(
     .find((given) => given >= at);
 }
 
+/**
+ * When the voice was given what a message in the chat tells, which stands there from `at`. The work
+ * writes it first, and its task is over a little later.
+ */
+export function messageGiven(
+  log: readonly LogEntry[],
+  ledger: readonly LedgerEvent[],
+  sessionId: string,
+  at: number,
+) {
+  const taskId = ledger.find((event) => event.at === at && event.taskId)?.taskId;
+  const end = ledger.find(
+    (event) =>
+      taskId !== undefined &&
+      event.taskId === taskId &&
+      event.at >= at &&
+      (event.type === "TaskCompleted" || event.type === "TaskFailed"),
+  );
+  return end && resultGiven(log, ledger, sessionId, end);
+}
+
 /** When the voice was told of a card, if it was: the first thing it was told of any work since. */
 export const cardGiven = (log: readonly LogEntry[], sessionId: string, at: number) => {
   const told = log.find(

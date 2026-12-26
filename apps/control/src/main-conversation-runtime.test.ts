@@ -909,6 +909,69 @@ test("the start of the next call says where words of the owner are not shown", a
   expect(JSON.stringify(stored)).not.toContain("laterWordsNotShown");
 });
 
+test("the start of the next call says where the voice said something private", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const { providerSessionId } = call;
+  const since = (startMs: number) => ({
+    ...call,
+    role: "user" as const,
+    sources: [],
+    afterHiddenQuestion: true as const,
+    ...(startMs !== 2_000 && {
+      hiddenBefore: { providerSessionId, role: "user" as const, startMs: 2_000 },
+    }),
+    startMs,
+  });
+  await say("assistant", "Shall I book the table for eight?", 1_000, []);
+  await runtime.recordVoiceTurn({ ...since(2_000), text: "Let me think." });
+  await runtime.recordVoiceTurn({ ...since(3_000), text: "Yes, do that." });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+
+  const sequence = expect.any(Number);
+  expect(realtime.created[1]!.contextSnapshot.dialogue.toReversed()).toEqual([
+    { sequence, role: "assistant", text: "Shall I book the table for eight?" },
+    { sequence, role: "user", text: "Let me think.", hiddenReplyBefore: true },
+    { sequence, role: "user", text: "Yes, do that." },
+  ]);
+  // An older version could not read a stored snapshot that says so.
+  const stored = ledger.database
+    .query<{ json: string }, []>("SELECT snapshot_json AS json FROM context_snapshots")
+    .all();
+  expect(stored.length).toBeGreaterThan(1);
+  expect(JSON.stringify(stored)).not.toContain("hiddenReplyBefore");
+
+  // On a later connection the place is still where it was.
+  await runtime.recordVoiceTurn({
+    ...since(100),
+    providerSessionId: realtime.providerSessionId,
+    text: "And the wine.",
+  });
+  expect(ledger.replay("voice-1", 0).events.at(-1)!.payload).toMatchObject({
+    text: "And the wine.",
+    hiddenBefore: `voice:${providerSessionId}:user:2000`,
+  });
+
+  // A call that no longer gets what was said then gets no line for it.
+  for (let turn = 1; turn <= 12; turn += 1)
+    await runtime.recordVoiceTurn({
+      ...since(100 + turn * 100),
+      providerSessionId: realtime.providerSessionId,
+      text: `More ${turn}.`,
+    });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_3";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const later = realtime.created[2]!.contextSnapshot.dialogue;
+  expect(later.at(-1)!.text).toBe("More 1.");
+  expect(JSON.stringify(later)).not.toContain("hiddenReplyBefore");
+});
+
 test("a new connection knows which turn of hers they spoke over", async () => {
   let connectionEpoch = await connect("voice-1");
   await openAiCall(runtime, "POST", { connectionEpoch });

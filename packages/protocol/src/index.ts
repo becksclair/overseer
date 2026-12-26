@@ -8,7 +8,7 @@ export * from "./objective.ts";
 
 /** Said when OpenAI refuses a call because the account has no credits left. */
 export const OPENAI_OUT_OF_CREDITS =
-  "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
+  "Calls stopped because your OpenAI account is out of credits. Top it up to call again. You can still type.";
 import { sourcesSchema } from "./source-labels.ts";
 import { sessionCallSchema } from "./call-card.ts";
 import { actionApprovalControlMessageSchema } from "./action-approval.ts";
@@ -806,6 +806,11 @@ const dialogueSnapshotItemSchema = z
     role: z.enum(["user", "assistant"]),
     text: z.string(),
     laterWordsNotShown,
+    /**
+     * The voice said something private before this that is not shown, and it may have been a
+     * question. Added when it is read, like the one above.
+     */
+    hiddenReplyBefore: z.literal(true).optional(),
     /** Written in the app. Added when it is read, like the one above. */
     typed: z.literal(true).optional(),
     /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
