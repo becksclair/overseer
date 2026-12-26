@@ -1025,6 +1025,27 @@ type DialogueTurn = {
   resets?: number;
 };
 type Dialogue = DialogueTurn[];
+/** What the judge is to be asked about a turn. Only `judge` hears the answers. */
+type TurnToJudge = Omit<TurnIntentRequest, "hiddenReply" | "onAsksNoState" | "stoppable"> & {
+  hiddenReply?: { before?: string };
+  /** Whether it is to say if the turn asks how things stand. */
+  asksState?: true;
+  stoppable?: Omit<NonNullable<TurnIntentRequest["stoppable"]>, "onVerdict">;
+};
+/**
+ * What one judgment heard of a turn. A turn can be judged again before that is over, so this is noted
+ * on the turn only at its end, and not at all if a later one has begun.
+ */
+type HeardOfTurn = Pick<
+  DialogueTurn,
+  | "about"
+  | "aboutJobs"
+  | "asksNoState"
+  | "knownPlans"
+  | "lookupMode"
+  | "offeredScreen"
+  | "sendsMessage"
+>;
 /**
  * What the caller said, once finished, and everything she said before the caller spoke again.
  * `empty`: no words came of it. `dropped`: there were words, but they were thrown away.
@@ -6455,7 +6476,7 @@ export class OpenAiLiveGateway {
     };
   }
 
-  private inspection(call: ActiveCall, turn: DialogueTurn, heard: Dialogue) {
+  private inspection(call: ActiveCall, turn: DialogueTurn, heard: Dialogue): TurnToJudge {
     const desktop = turn.provisionalVisual ? turn.desktopSpeech : undefined;
     const dialogue = [...heard];
     const hidden = hiddenReply(turn);
@@ -6478,18 +6499,8 @@ export class OpenAiLiveGateway {
         ? [...prior, turn.text].map((text) => ({ role: "user" as const, text }))
         : dialogue,
       allowVisual: turn.provisionalVisual === true,
-      ...(hidden && {
-        hiddenReply: {
-          ...(next >= 0 && { before: heard[next]!.text }),
-          onAnswersTo: (what: AnswersTo, isSure: boolean) =>
-            (turn.about = {
-              isShown: what === "itself" || (what === "asked_since" && !!turn.isSpokenSince),
-              isSure,
-            }),
-        },
-      }),
-      ...(this.opts.openWork &&
-        this.isOwnersCall(call) && { onAsksNoState: () => void (turn.asksNoState = true) }),
+      ...(hidden && { hiddenReply: next >= 0 ? { before: heard[next]!.text } : {} }),
+      ...(this.opts.openWork && this.isOwnersCall(call) && { asksState: true }),
       ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
       ...(call.ownerBriefingCovers?.length && !call.analysis && !this.isExternalPhone(call)
         ? { ownerBriefingCovers: call.ownerBriefingCovers }
@@ -6522,7 +6533,7 @@ export class OpenAiLiveGateway {
   private async judge(
     call: ActiveCall,
     turn: DialogueTurn,
-    request: TurnIntentRequest,
+    { hiddenReply: hidden, asksState, stoppable, ...request }: TurnToJudge,
   ): Promise<TurnIntent> {
     if (this.isForgotten(call, turn)) return "none";
     // Held once, and handed over all the same: her word outweighs that verdict, so it is not asked
@@ -6535,6 +6546,7 @@ export class OpenAiLiveGateway {
     turn.about = undefined;
     turn.asksNoState = undefined;
     const { attempt } = turn;
+    const heard: HeardOfTurn = {};
     let isLasting = false;
     turn.aboutJobs = undefined;
     turn.stops = undefined;
@@ -6543,18 +6555,31 @@ export class OpenAiLiveGateway {
       ...request,
       signal: this.untilReset(call.voiceSessionId),
       ...(kept && { kept }),
+      ...(hidden && {
+        hiddenReply: {
+          ...hidden,
+          onAnswersTo: (what: AnswersTo, isSure: boolean) =>
+            (heard.about = {
+              isShown: what === "itself" || (what === "asked_since" && !!turn.isSpokenSince),
+              isSure,
+            }),
+        },
+      }),
+      ...(asksState && { onAsksNoState: () => void (heard.asksNoState = true) }),
+      ...(stoppable && {
+        stoppable: { ...stoppable, onVerdict: (verdict) => void (heard.aboutJobs = verdict) },
+      }),
       onLasting: () => (isLasting = true),
-      onKnownPlans: () => {
+      onKnownPlans: () =>
         // What waits to be told may be that a plan moved, or that sharing ended.
-        turn.knownPlans =
-          this.flushFacts(call) && call.ownerBriefingCovers?.includes("calendar") === true;
-        return turn.knownPlans;
-      },
+        (heard.knownPlans =
+          this.flushFacts(call) && call.ownerBriefingCovers?.includes("calendar") === true),
       onLookupMode: (mode) => {
-        turn.lookupMode = mode;
+        heard.lookupMode = mode;
       },
       onOfferedScreen: (about) => {
-        turn.offeredScreen = about;
+        heard.offeredScreen = about;
+        request.onOfferedScreen?.(about);
       },
       onAnswer: (given) => {
         answer = given;
@@ -6565,7 +6590,7 @@ export class OpenAiLiveGateway {
         !this.isExternalPhone(call) && { askIfAsked: true }),
       ...(this.blockedSend(call) && {
         onSendsMessage: () => {
-          turn.sendsMessage = true;
+          heard.sendsMessage = true;
         },
       }),
       ...(this.analysisAvailable(call) && { analysis: "available" as const }),
@@ -6583,7 +6608,7 @@ export class OpenAiLiveGateway {
         const choice = answer?.choice;
         // The classifier reports its own failure as unsure, without an answer. With Computer Use
         // only able to look, it reports its own "unsure" as a possible screen request.
-        if (isPlaced(turn)) verdict &&= this.placedIntent(call, turn, verdict);
+        if (isPlaced(turn)) verdict &&= this.placedIntent(call, turn, heard, verdict);
         else if (!verdict || (verdict === "unsure" && choice === undefined))
           turn.unsettled = "failed";
         else if (verdict === "unsure" || choice === "unsure") turn.unsettled = "unsure";
@@ -6596,6 +6621,7 @@ export class OpenAiLiveGateway {
     if (this.isForgotten(call, turn)) return "none";
     // They were put to the judge again meanwhile, which says what they are taken for now.
     if (turn.attempt !== attempt) return judged;
+    Object.assign(turn, heard);
     const intent = this.settleStop(call, turn, input, judged);
     turn.isLasting = isLasting || undefined;
     turn.asksNothing =
@@ -6646,11 +6672,10 @@ export class OpenAiLiveGateway {
   /** What the owner can stop. */
   private stoppable(
     call: ActiveCall,
-    turn: DialogueTurn,
     { activeTask, waitingTask }: Pick<TurnIntentRequest, "activeTask" | "waitingTask">,
     /** What they asked for as the call ended, which nobody has begun yet. */
     unstarted?: Job,
-  ): Pick<TurnIntentRequest, "stoppable"> {
+  ): Pick<TurnToJudge, "stoppable"> {
     if (!this.isOwnersCall(call)) return {};
     const jobs = this.openJobs(call);
     if (unstarted) jobs.push(unstarted);
@@ -6674,7 +6699,6 @@ export class OpenAiLiveGateway {
         unclear,
         isOwnOnly: unclear === undefined && jobs.every(isKnown),
         name: call.assistantName,
-        onVerdict: (verdict) => void (turn.aboutJobs = verdict),
       },
     };
   }
@@ -6714,13 +6738,18 @@ export class OpenAiLiveGateway {
   }
 
   /** Words already placed on the screen are looked into, and never handed over as work. */
-  private placedIntent(call: ActiveCall, turn: DialogueTurn, verdict: TurnIntent): TurnIntent {
+  private placedIntent(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    { offeredScreen }: HeardOfTurn,
+    verdict: TurnIntent,
+  ): TurnIntent {
     const mayLook = turn.desktopSpeech?.mode !== "on" && !call.desktopWork;
     return isAboutScreen(verdict) ||
       verdict === "cancel" ||
       verdict === "hangup" ||
       verdict === "analysis" ||
-      turn.offeredScreen === "unclear" ||
+      offeredScreen === "unclear" ||
       (verdict === "unsure" && !mayLook)
       ? verdict
       : "visual";
@@ -7098,11 +7127,16 @@ export class OpenAiLiveGateway {
   private async judgeTurn(
     call: ActiveCall,
     turn: DialogueTurn,
-    input: TurnIntentRequest,
+    input: TurnToJudge,
     delegationId: string | undefined,
     folded: string[],
   ) {
-    const judge = () => this.judge(call, turn, input);
+    let offeredScreen: DialogueTurn["offeredScreen"];
+    const judge = () =>
+      this.judge(call, turn, {
+        ...input,
+        onOfferedScreen: (about) => void (offeredScreen = about),
+      });
     const speech = turn.desktopSpeech;
     if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
       return {
@@ -7115,7 +7149,7 @@ export class OpenAiLiveGateway {
     try {
       const intent = await judge();
       // For the Mac a look at the phone is only an aside.
-      speech.judgment?.verdict.resolve(turn.offeredScreen === "yes" ? "none" : intent);
+      speech.judgment?.verdict.resolve(offeredScreen === "yes" ? "none" : intent);
       delegationId ??= ids.shift();
       folded.push(...ids);
       return { intent: this.judgedForCamera(call, turn, input, intent), delegationId };
@@ -7128,7 +7162,7 @@ export class OpenAiLiveGateway {
   private judgedForCamera(
     call: ActiveCall,
     turn: DialogueTurn,
-    input: TurnIntentRequest,
+    input: TurnToJudge,
     intent: TurnIntent,
   ): TurnIntent {
     // Words about a Mac request mean nothing once it is gone.
@@ -7685,7 +7719,7 @@ export class OpenAiLiveGateway {
         const judged = await this.judgeTurn(
           call,
           request.turn,
-          { activeTask, ...inspection, ...this.stoppable(call, request.turn, { activeTask }) },
+          { activeTask, ...inspection, ...this.stoppable(call, { activeTask }) },
           delegationId,
           folded,
         );
@@ -7752,7 +7786,7 @@ export class OpenAiLiveGateway {
         const judged = await this.judgeTurn(
           call,
           request.turn,
-          { ...waiting, ...inspection, ...this.stoppable(call, request.turn, waiting) },
+          { ...waiting, ...inspection, ...this.stoppable(call, waiting) },
           delegationId,
           folded,
         );
@@ -8053,7 +8087,7 @@ export class OpenAiLiveGateway {
       const { intent, delegationId } = await this.judgeTurn(
         call,
         request.turn,
-        { ...waiting, ...inspection, ...this.stoppable(call, request.turn, waiting) },
+        { ...waiting, ...inspection, ...this.stoppable(call, waiting) },
         undefined,
         folded,
       );
@@ -12845,7 +12879,7 @@ export class OpenAiLiveGateway {
           // She already did.
           allowHangup: false,
           ...(activeTask !== undefined ? { activeTask } : waitingTask && { waitingTask }),
-          ...this.stoppable(call, turn, { activeTask, waitingTask }, unstarted),
+          ...this.stoppable(call, { activeTask, waitingTask }, unstarted),
         });
         if (this.isForgotten(call, turn)) continue;
         const offered = waitingTask?.state === "offered";

@@ -68,6 +68,8 @@ async function call(
     channel,
     judged,
     aboutScreen = {},
+    judges,
+    isReconnected = false,
     ...options
   }: Partial<LiveGatewayOptions> & {
     asked?: Verdict;
@@ -82,6 +84,10 @@ async function call(
     aboutScreen?: Record<string, Verdict>;
     /** Holds the judge's answer until it settles. */
     judged?: Promise<void>;
+    /** Answers for the judge, each request in its own time. What it leaves out is answered as told. */
+    judges?: (questions: string[]) => Promise<Record<string, Verdict>>;
+    /** It goes on from a connection of which nobody knows what she said last. */
+    isReconnected?: boolean;
   } = {},
 ) {
   const calls: FunctionCall[] = [];
@@ -108,21 +114,24 @@ async function call(
         );
         questions.push(names);
         await judged;
+        const given = await judges?.(names);
         return Response.json({
-          answers: names.map((name: string) =>
-            name === "intent"
-              ? typeof intent === "function"
-                ? intent()
-                : intent
-              : name === "asked"
-                ? asked
-                : name === "asks_state"
-                  ? state
-                  : name === "changes_kept"
-                    ? changesKept
-                    : name === "lasting_wish"
-                      ? lastingWish
-                      : (aboutScreen[name] ?? calledOff),
+          answers: names.map(
+            (name: string) =>
+              given?.[name] ??
+              (name === "intent"
+                ? typeof intent === "function"
+                  ? intent()
+                  : intent
+                : name === "asked"
+                  ? asked
+                  : name === "asks_state"
+                    ? state
+                    : name === "changes_kept"
+                      ? changesKept
+                      : name === "lasting_wish"
+                        ? lastingWish
+                        : (aboutScreen[name] ?? calledOff)),
           ),
         });
       }) as unknown as typeof fetch,
@@ -142,7 +151,7 @@ async function call(
       ...(channel && { sessionChannel: channel }),
       persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
     });
-  await connect();
+  await connect(isReconnected);
   const push = (type: string, data: object) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
   const given = (kind: "thinking" | "commentary", id: string) =>
@@ -1525,5 +1534,112 @@ describe("a wish in words about the screen of the Mac", () => {
       return { calls: c.calls, turns, told: c.told() };
     };
     expect(await come(verdict("yes", 0.4))).toEqual(await come(NO));
+  });
+});
+
+describe("words that are judged again as they hang up", () => {
+  const ITSELF = verdict("itself", 0.97);
+  const UNKNOWN = verdict("unknown", 0.97);
+  const STOPS = { stops: verdict("job", 0.97, { job: 0.97 }), which_job: verdict("job_1", 0.97) };
+  const NO_STOP = { stops: verdict("nothing", 0.97, { nothing: 0.97 }) };
+  const atWork: OpenWork[] = [
+    {
+      what: "Check the weather",
+      state: "running",
+      sources: [],
+      job: { id: "t", request: "Check the weather" },
+    },
+  ];
+  type Answers = Record<string, Verdict>;
+  /** `intent` stands for the judge of the turn, `jobs` for the one of the jobs. 0 is the earlier. */
+  const ORDERS = [
+    ["intent 0", "intent 1", "jobs 0", "jobs 1"],
+    ["intent 1", "intent 0", "jobs 0", "jobs 1"],
+    ["intent 0", "intent 1", "jobs 1", "jobs 0"],
+    ["intent 1", "intent 0", "jobs 1", "jobs 0"],
+    ["intent 1", "jobs 1", "intent 0", "jobs 0"],
+  ] as const;
+  const EACH = ORDERS.map((order) => [order.join(", "), order] as const);
+
+  /** What goes out for them if the judge's answers come in that order. */
+  const judgedTwice = async (
+    choice: string,
+    answers: Record<(typeof ORDERS)[number][number], Answers>,
+    order: (typeof ORDERS)[number],
+    { atMac = false, ...options }: Parameters<typeof call>[1] & { atMac?: boolean },
+  ) => {
+    const requests: Record<string, (given: Answers) => void> = {};
+    const count = { intent: 0, jobs: 0 };
+    const c = await call(verdict(choice, 0.97), {
+      openWork: () => atWork,
+      judges: (questions) => {
+        const kind = questions.includes("intent") ? "intent" : "jobs";
+        const { promise, resolve } = Promise.withResolvers<Answers>();
+        requests[`${kind} ${count[kind]++}`] = resolve;
+        return promise;
+      },
+      ...options,
+    });
+    if (atMac) c.saysAtMac("Yes please.");
+    else c.says("Yes please.");
+    c.sheHandsOver();
+    await Bun.sleep(5_000);
+    expect(Object.keys(requests).toSorted()).toEqual(["intent 0", "jobs 0"]);
+    c.hangsUp();
+    await Bun.sleep(1_000);
+    expect(Object.keys(requests).toSorted()).toEqual(["intent 0", "intent 1", "jobs 0", "jobs 1"]);
+    for (const name of order) {
+      requests[name]!(answers[name]);
+      await Bun.sleep(100);
+    }
+    await Bun.sleep(3_000);
+    expect(c.errors).toEqual([]);
+    return c.calls;
+  };
+
+  test.each(EACH)("answer her offer as the last judgment has it, with %s", async (_, order) => {
+    const answered = (choice: string, first: Verdict, last: Verdict) =>
+      judgedTwice(
+        choice,
+        {
+          "intent 0": { answers_to: first },
+          "intent 1": { answers_to: last },
+          "jobs 0": NO_STOP,
+          "jobs 1": NO_STOP,
+        },
+        order,
+        {
+          isReconnected: true,
+          waitingTask: () => ({ state: "offered", instruction: LETTER, offerId: "offer" }),
+        },
+      );
+    // Nobody can ask any more what the yes was to.
+    expect(await answered("queue", ITSELF, UNKNOWN)).toEqual([]);
+    expect(await answered("queue", UNKNOWN, ITSELF)).toMatchObject([
+      { name: "queue_operator_task", offerId: "offer" },
+    ]);
+    expect(await answered("delegate", ITSELF, UNKNOWN)).toMatchObject([
+      { name: "delegate_to_operator", afterHiddenQuestion: true, isUnclear: true },
+    ]);
+    const [known, ...more] = await answered("delegate", UNKNOWN, ITSELF);
+    expect(more).toEqual([]);
+    expect(known).toMatchObject({ name: "delegate_to_operator" });
+    expect(known).not.toHaveProperty("afterHiddenQuestion");
+    expect(known).not.toHaveProperty("isUnclear");
+  });
+
+  // There the last judgment waits for the one before.
+  test.each(EACH)("stop at the Mac what the last judgment heard, with %s", async (_, order) => {
+    const stopped = async (first: Answers, last: Answers) =>
+      (
+        await judgedTwice(
+          "none",
+          { "intent 0": {}, "intent 1": {}, "jobs 0": first, "jobs 1": last },
+          order,
+          { atMac: true, desktopMode: () => "on", judgeScreen: async () => "ordinary" },
+        )
+      ).map(({ name, taskId }) => [name, taskId]);
+    expect(await stopped(STOPS, NO_STOP)).toEqual([]);
+    expect(await stopped(NO_STOP, STOPS)).toEqual([["cancel_operator_task", "t"]]);
   });
 });
