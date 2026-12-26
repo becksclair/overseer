@@ -18,7 +18,13 @@ import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
 
-const { notWork } = openAiPrompts("en");
+const { notWork, answerHer, restStands } = openAiPrompts("en");
+const ASKS = "And, how is it going?";
+/** The note on held words says which they are. */
+const held = (words: string, language: "en" | "es-ES" = "en") => {
+  const prompts = openAiPrompts(language);
+  return `${prompts.heldWords(words)} ${prompts.notWork}`;
+};
 const FERRY = "Find a ferry to the island";
 const NOTHING = "nothing she asked for is running";
 const RUNNING = "asked for 2 minutes ago, running now, not finished yet";
@@ -104,7 +110,7 @@ async function call(
       sent.flatMap(({ type, delegation_id, content }) =>
         type === "session.commentary.append" && delegation_id === id ? [String(content)] : [],
       ),
-    async asks(words = "And, how is it going?", ...ids: string[]) {
+    async asks(words = ASKS, ...ids: string[]) {
       speaks("input", words);
       live.handsOff(...(ids.length ? ids : ["item"]));
       await Bun.sleep(3_000);
@@ -200,7 +206,7 @@ describe("when she answers herself", () => {
       ],
     });
     const told = await c.asks();
-    expect(told).toStartWith(`${openAiPrompts(language).notWork}\n`);
+    expect(told).toStartWith(`${held(ASKS, language)}\n`);
     expect(told).toContain(line);
     // It starts nothing.
     expect(c.calls).toEqual([]);
@@ -262,17 +268,22 @@ describe("when she answers herself", () => {
                 ? { choice: "none", confidence: 0.9 }
                 : name === "asks_state"
                   ? state
-                  : { choice: "nothing", confidence: 0.9 },
+                  : name === "asked"
+                    ? { choice: "no", confidence: 0.9 }
+                    : { choice: "nothing", confidence: 0.9 },
             ),
           });
         }) as unknown as typeof fetch,
       }),
     });
-    expect(await c.asks("Lovely morning.", "talk")).toBe(notWork);
+    // Nothing was asked for, so nothing is claimed about any work.
+    expect(await c.asks("Lovely morning.", "talk")).toBe(
+      `About her words “Lovely morning.”. ${answerHer} ${restStands}`,
+    );
     for (const [index, words] of ["Hm, all good?", "And the ferry?", "Well?"].entries())
       expect(await c.asks(words, `state-${index}`)).toContain(FERRY);
     // It is asked in the one request that every turn makes.
-    expect(questions).toEqual(answers.map(() => ["intent", "asks_state", "called_off"]));
+    expect(questions).toEqual(answers.map(() => ["intent", "asked", "asks_state", "called_off"]));
   });
 
   test("nothing open is said as that, and what is not known as not known", async () => {
@@ -295,10 +306,12 @@ describe("when she answers herself", () => {
   test("she reads it once for the same words, however many handoffs they had", async () => {
     const c = await call({ openWork: () => [work()] });
     expect(await c.asks("How is it going?", "first", "second")).toContain(FERRY);
-    expect(c.told("second")).toEqual([notWork]);
+    // Without the list, she is told that what runs is not meant.
+    const again = `About her words “How is it going?”. ${notWork} ${restStands}`;
+    expect(c.told("second")).toEqual([again]);
     c.handsOff("late");
     await Bun.sleep(3_000);
-    expect(c.told("late")).toEqual([notWork]);
+    expect(c.told("late")).toEqual([again]);
     // What they say next is asked anew.
     expect(await c.asks("And now?", "next")).toContain(FERRY);
   });
@@ -544,13 +557,15 @@ describe("when she answers herself", () => {
   });
 
   test.each([
-    ["a locked phone", { isPhoneAuthLocked: () => true, channel: "phone_call" }],
+    ["a locked phone", { isPhoneAuthLocked: () => true, channel: "phone_call" }, 0],
     [
       "somebody else on the phone",
       { isExternalPhoneSession: () => true, channel: "phone_call", activeTask: () => FERRY },
+      0,
     ],
-    ["a request that is only wished for", { classify: async () => "offer" as const }],
-  ] as const)("%s gets none of it", async (_name, options) => {
+    // Looked at only for whether anything is open, so that the note is not taken for it.
+    ["a request that is only wished for", { classify: async () => "offer" as const }, 1],
+  ] as const)("%s gets none of it", async (_name, options, looks) => {
     let looked = 0;
     const c = await call({
       openWork: () => {
@@ -561,6 +576,6 @@ describe("when she answers herself", () => {
     });
     const told = await c.asks();
     expect(String(told)).not.toContain(FERRY);
-    expect(looked).toBe(0);
+    expect(looked).toBe(looks);
   });
 });

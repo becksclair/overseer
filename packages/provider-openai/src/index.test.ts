@@ -1420,7 +1420,7 @@ describe("OpenAiLiveGateway", () => {
     ],
     [
       "none",
-      "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.",
+      "About her words “I don't know, maybe.”. This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
     ],
   ] as const)(
     "while the offer is open, a %s turn starts nothing if the sideband drops while it is judged, and is told once it is back",
@@ -3254,7 +3254,7 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
   });
 
-  test("a later hand-off for words already held back is closed the same way", async () => {
+  test("a hand-off raised before she has the note is closed the same way", async () => {
     const live = harness({ intent: "none" });
     await live.start();
     live.say("I have to make this pie today!");
@@ -3263,12 +3263,14 @@ describe("OpenAiLiveGateway", () => {
     live.delegate("item_2");
     await Bun.sleep(80);
     expect(live.calls).toEqual([]);
-    expect(
-      live.appends("commentary").map((frame) => [frame.delegation_id, frame.content.slice(0, 26)]),
-    ).toEqual([
-      ["item_1", "This needs no work on her "],
-      ["item_2", "This needs no work on her "],
-    ]);
+    const { heldWords, notWork } = openAiPrompts("en");
+    const note = `${heldWords("I have to make this pie today!")} ${notWork}`;
+    expect(live.appends("commentary").map((frame) => [frame.delegation_id, frame.content])).toEqual(
+      [
+        ["item_1", note],
+        ["item_2", note],
+      ],
+    );
   });
 
   test("she answers a check of today's plans herself, unless sharing ended meanwhile", async () => {
@@ -3289,8 +3291,10 @@ describe("OpenAiLiveGateway", () => {
     live.delegate("item_1");
     await Bun.sleep(40);
     expect(live.calls).toEqual([]);
+    const { heldWords, knownPlans } = openAiPrompts("en");
+    const asked = "Can you check whether the printer call is still on?";
     expect(live.appends("commentary")).toMatchObject([
-      { delegation_id: "item_1", content: openAiPrompts("en").knownPlans },
+      { delegation_id: "item_1", content: `${heldWords(asked)} ${knownPlans}` },
     ]);
 
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -3738,7 +3742,7 @@ describe("OpenAiLiveGateway", () => {
         expect(live.calls).toEqual([]);
         expect(live.classified).toEqual([]);
         expect(live.appends("commentary")).toMatchObject([
-          { delegation_id: "stale", content: expect.stringContaining("Nothing was started") },
+          { delegation_id: "stale", content: expect.stringContaining("nothing was started") },
         ]);
         live.delegate("fresh");
         live.say("Count the test items.");
