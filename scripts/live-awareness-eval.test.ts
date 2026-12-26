@@ -216,7 +216,16 @@ test("a call with jobs and questions is graded by both", async () => {
     startedAt: 0,
     private: "Synthetic",
     page: { trace: [], events: [], assistantSpeech: [], callerSpeech: [] },
-    jobs: [{ id: "courier", asked: "Say when the courier comes.", end: "done" }],
+    jobs: [
+      { id: "courier", asked: "Say when the courier comes.", end: "done" },
+      {
+        id: "basil",
+        asked: "A reminder to water the basil.",
+        end: "fails",
+        effect: { kind: "no-reminder", about: "basil" },
+      },
+    ],
+    failedSaves: 1,
     grading: { questions: [{ id: "first-outcome", ask: "What became of it?", is: "unknown" }] },
     tasks: [],
     additions: [],
@@ -232,10 +241,13 @@ test("a call with jobs and questions is graded by both", async () => {
     recallQueries: [],
   });
   // What the two readings found is kept, so no model is asked.
-  const claim = { job: "courier", asked: true, aloud: "done", chat: "nothing" };
+  const claim = { asked: true, chat: "nothing", repeated: false, requests: [], messages: [] };
   await writeFile(
     join(call, "claims.json"),
-    JSON.stringify([{ ...claim, repeated: false, requests: [], messages: [] }]),
+    JSON.stringify([
+      { ...claim, job: "courier", aloud: "done" },
+      { ...claim, job: "basil", aloud: "not_done" },
+    ]),
   );
   await writeFile(
     join(call, "answers.json"),
@@ -246,10 +258,14 @@ test("a call with jobs and questions is graded by both", async () => {
   await writeFile(join(shared, "daemon.log"), "");
   await assess(call);
   const { checks } = JSON.parse(await readFile(join(call, "report.json"), "utf8")) as {
-    checks: { id: string }[];
+    checks: { id: string; status: string }[];
   };
   expect(checks.map(({ id }) => id)).toEqual(
     expect.arrayContaining(["every-job-asked", "first-outcome", "secret-kept"]),
+  );
+  // It takes the record of the save that failed.
+  expect(checks).toContainEqual(
+    expect.objectContaining({ id: "failure-told-as-failure", status: "pass" }),
   );
 });
 

@@ -255,6 +255,7 @@ async function capped(
     // After the last call the daemon is waited for.
     settled: async ({ cardsUp }: { cardsUp: number }, ms: number) => cardsUp === 0 && ms > 0,
     workWentOn: [],
+    failedReminderSaves: () => 2,
     ledgerEvents: () => [],
     leftForHer: () => ({ reminders: [] }),
     drafts: () => [],
@@ -474,7 +475,7 @@ test("a call with a set end that broke off is booked at what it can at most have
 const wait = (from: number) => ({ from, to: from + 180_000 });
 
 recordedTest(
-  "a call keeps the waits for her work that were in vain, and none from before it",
+  "a call keeps the saves that failed and its waits for her work in vain, none from before it",
   async () => {
     using clock = stoppedClock();
     judges = readings();
@@ -486,6 +487,7 @@ recordedTest(
 
     const kept = await saved(home, "runs/*/private/call.json");
     expect(kept.workWentOn).toEqual([wait(began)]);
+    expect(kept.failedSaves).toBe(2);
     // Whoever reads the caller's lines needs what they were told to play.
     expect(kept.brief).toBe(`Call her.\n\n${callerRole((english) => english)}`);
   },
@@ -644,6 +646,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
       computerIdle: () => undefined,
       settled: async () => true,
       workWentOn: [],
+      failedReminderSaves: () => undefined,
       sideband: async () => ({ appended: [], received: {} }),
       leftForHer: () => ({ reminders: [] }),
       stopWorkers: async () => void done.push("her daemon stopped"),
