@@ -18,11 +18,12 @@ import {
   LiveContextBriefingBuilder,
   MAX_OWNER_BRIEFING_BYTES,
   matchFixtureHindsightRecall,
-  normalizeBriefFingerprint,
+  noteTold,
   summarizeNowFollowups,
   summarizePersonalReference,
   liveContextFixtureSchema,
   type LiveContextFixture,
+  type ToldTimes,
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 
@@ -719,7 +720,8 @@ profile>>>`,
     // Formatted memory bullets deduplicate cleanly against raw memory text.
     const formatted = formatHindsightMemories(hits);
     expect(formatted).toHaveLength(1);
-    const seen = new Set(formatted.map(({ text }) => normalizeBriefFingerprint("- " + text)));
+    const seen: ToldTimes = new Map();
+    noteTold(seen, formatted);
     expect(formatHindsightMemories(hits, { exclude: seen })).toEqual([]);
   });
 
@@ -1109,7 +1111,8 @@ test("a startup memory of what someone else claimed makes the briefing outside d
   );
   // It is still known as told, whatever it is marked with.
   const [item] = formatHindsightMemories([claim]);
-  const exclude = new Set([normalizeBriefFingerprint("- " + item!.text)]);
+  const exclude: ToldTimes = new Map();
+  noteTold(exclude, [item!]);
   expect(formatHindsightMemories([claim], { exclude })).toEqual([]);
 });
 

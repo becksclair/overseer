@@ -15,6 +15,7 @@ import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { append, reset, tick } from "./main-conversation-fixture.ts";
+import { resetCommand } from "./runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
 afterEach(() => void setSystemTime());
@@ -38,6 +39,8 @@ async function daemon(ledger = new Ledger(":memory:")) {
   const judged: string[] = [];
   let opening: Promise<void> | undefined;
   let lastWords: Promise<void> | undefined;
+  let connecting: Promise<void> | undefined;
+  let connects = 0;
   let observer: MemoryObserver | undefined;
   /** What the call was each time that memory heard of new words. */
   const spoke: ("open" | "closed")[] = [];
@@ -60,6 +63,8 @@ async function daemon(ledger = new Ledger(":memory:")) {
         persona: { effectiveLiveInstructions: string };
         contextSnapshot?: { dialogue: readonly { text: string }[] };
       }) {
+        connects++;
+        await connecting;
         instructions.push(start.persona.effectiveLiveInstructions);
         histories.push(
           (start.contextSnapshot?.dialogue ?? []).map(({ text }) => text).toReversed(),
@@ -154,6 +159,9 @@ async function daemon(ledger = new Ledger(":memory:")) {
       observer!.turnsSettled({ voiceSessionId: SESSION, providerSessionId: `live_${leg}` }),
     exclude: (sessionId: string) => excluded.add(sessionId),
     lastWordsAfter: (settled: Promise<void>) => (lastWords = settled),
+    /** The calls that start from now on take until then to connect. */
+    connectsAfter: (ready: Promise<void> | undefined) => (connecting = ready),
+    connects: () => connects,
     replyWith: (next: (request: string) => Promise<unknown>) => (reply = next),
     /** The Brain takes until then to open the thread for a recap. */
     opensAfter: (ready: Promise<void>) => (opening = ready),
@@ -1367,6 +1375,54 @@ describe("a daemon that stopped before a brief was written", () => {
     },
   );
 
+  test("is not said to write anything after a Reset during the wait", async () => {
+    const { ledger, attempt, recaps, start } = await stopped("still up");
+    using timers = stoppedClock();
+    const next = await start();
+    const owner = await next.connect("resume");
+    expect(owner.card()!.brief).toEqual({ state: "writing" });
+    jest.advanceTimersByTime(1);
+    owner.send(resetCommand(SESSION, owner.epoch));
+    await timers.until(() => owner.messages.some(({ type }) => type === "command"));
+    expect(owner.card()!.brief).toEqual({ state: "none" });
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.pass(5);
+    expect(next.requests).toEqual([]);
+    expect(recaps()).toEqual([]);
+    expect(new CallRecords(ledger.database).briefsDue()).toEqual([]);
+
+    // The call can still go on, and has its brief of what is said from now on.
+    await timers.through(owner.call("POST", attempt));
+    next.say("user", "Which tulips should I plant?");
+    next.say("assistant", "The striped ones.");
+    await timers.through(owner.call("DELETE", attempt));
+    await timers.until(() => owner.card()!.brief.state === "ready");
+    expect(owner.card()!.brief).toEqual({ state: "ready", text: NOTE });
+  });
+
+  test("has it written although a new connection failed and its hang-up is unconfirmed", async () => {
+    const { attempt, recaps, start } = await stopped("still up");
+    using timers = stoppedClock();
+    const next = await start();
+    const owner = await next.connect("resume");
+    const refused = Promise.reject(
+      Object.assign(new Error("Provider call close failed"), {
+        code: "provider-hangup-unconfirmed",
+        retryHangup: async () => {
+          throw new Error("Still offline");
+        },
+      }),
+    );
+    refused.catch(() => {});
+    next.connectsAfter(refused);
+    await timers.through(owner.call("POST", attempt).catch(() => {}));
+    expect(next.connects()).toBe(1);
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => owner.card()!.brief.state === "ready");
+    expect(next.requests).toHaveLength(1);
+    expect(recaps()).toEqual([RECAP]);
+  });
+
   test("takes a recap for outside text if no recap says what the call was told", async () => {
     const { ledger, start } = await stopped("still up");
     using timers = stoppedClock();
@@ -1891,8 +1947,8 @@ describe("after a Reset", () => {
 describe("after a Reset of another session", () => {
   const OTHER = "sess-other";
   /** A call in the main session was recapped, and one in another session is up. */
-  const twoCalls = async (firstCall?: (host: Daemon) => void) => {
-    const host = await daemon();
+  const twoCalls = async (firstCall?: (host: Daemon) => void, ledger?: Ledger) => {
+    const host = await daemon(ledger);
     const owner = await host.connect();
     await owner.call("POST");
     talk(host);
@@ -1924,6 +1980,150 @@ describe("after a Reset of another session", () => {
     } finally {
       await stop(host);
     }
+  });
+
+  /** The daemon stops while the other call is up, which was told of the ferry. */
+  const cutOff = async (before?: (host: Daemon) => void) => {
+    const ledger = new Ledger(":memory:");
+    const { host, other } = await twoCalls(undefined, ledger);
+    onTestFinished(() => ledger.close());
+    expect(toldAtStart(host)).toMatch(FERRY);
+    const attempt = { desktopAttemptId: crypto.randomUUID() };
+    await other.call("DELETE");
+    await until(() => ended(other.card()));
+    await other.call("POST", attempt);
+    host.say("user", "And the garden path?", OTHER);
+    host.say("assistant", "Gravel is best.", OTHER);
+    before?.(host);
+    await host.runtime.close();
+    const recaps = () =>
+      ledger.database
+        .query<{ summary: string }, [string]>(
+          "SELECT summary FROM call_episode_summaries WHERE voice_session_id = ?",
+        )
+        .all(OTHER)
+        .map(({ summary }) => summary);
+    const start = async () => {
+      const next = await daemon(ledger);
+      onTestFinished(() => next.runtime.close());
+      next.replyWith(async () => ({ summary: "They chose gravel.", ownerBrief: "Gravel." }));
+      return next;
+    };
+    return { ledger, attempt, recaps, start };
+  };
+
+  test.each(["first", "second", "first, with only the card left to write"])(
+    "a call that a stop of the daemon cut short keeps its recap (%s start)",
+    async (which) => {
+      const { ledger, recaps, start } = await cutOff();
+      if (which.endsWith("write"))
+        ledger.database
+          .query(
+            `UPDATE call_episode_summaries SET source = 'synthesized', summary = ?
+             WHERE voice_session_id = ?`,
+          )
+          .run("They chose gravel.", OTHER);
+      using timers = stoppedClock();
+      if (which === "second") {
+        const first = await start();
+        const gate = Promise.withResolvers<void>();
+        first.replyWith(async () => (await gate.promise, written()));
+        jest.advanceTimersByTime(RECOVERY_MS);
+        await timers.until(() => first.requests.length === 1);
+        const closed = first.runtime.close();
+        gate.resolve();
+        await closed;
+      }
+      const next = await start();
+      const other = await next.connect("resume", OTHER);
+      jest.advanceTimersByTime(RECOVERY_MS);
+      await timers.until(() => other.card()!.brief.state === "ready");
+      expect(recaps()).toContain("They chose gravel.");
+      jest.advanceTimersByTime(1);
+      reset(ledger, SESSION);
+      expect(recaps()).toContain("They chose gravel.");
+    },
+  );
+
+  test("a call that was cut short and is coming back is still reached by it", async () => {
+    const { ledger, attempt, start } = await cutOff();
+    using timers = stoppedClock();
+    const next = await start();
+    const [owner, other] = [await next.connect("resume"), await next.connect("resume", OTHER)];
+    const ready = Promise.withResolvers<void>();
+    next.connectsAfter(ready.promise);
+    const comesBack = other.call("POST", attempt);
+    await timers.until(() => next.connects() === 1);
+    // Meanwhile a call in the main session is up first.
+    next.connectsAfter(undefined);
+    await timers.through(owner.call("POST"));
+    expect(next.requests).toEqual([]);
+    ready.resolve();
+    await timers.through(comesBack);
+    jest.advanceTimersByTime(1);
+    reset(ledger, SESSION);
+    next.say("user", "And the hedge?", OTHER);
+    next.say("assistant", "Trim it before the ferry.", OTHER);
+    await timers.through(other.call("DELETE", attempt));
+    await timers.until(() => ended(other.card()));
+    expect(next.requests).toEqual([]);
+    expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
+  });
+
+  test("a call that comes back after its late recap is reached again", async () => {
+    const { ledger, attempt, recaps, start } = await cutOff(repeat);
+    using timers = stoppedClock();
+    const next = await start();
+    const other = await next.connect("resume", OTHER);
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => other.card()!.brief.state === "ready");
+    // The recap of the ferry is too old to be told again at the return, but this call knows it.
+    ledger.database
+      .query("UPDATE call_episode_summaries SET ended_at = ? WHERE voice_session_id = ?")
+      .run(new Date(Date.now() - 73 * 3_600_000).toISOString(), SESSION);
+    await timers.through(other.call("POST", attempt));
+    expect(next.instructions.at(-1)).not.toMatch(FERRY);
+
+    const asked = next.requests.length;
+    jest.advanceTimersByTime(1);
+    reset(ledger, SESSION);
+    expect(recaps()).toEqual([]);
+    next.say("user", "When do we leave again?", OTHER);
+    next.say("assistant", "With the nine o'clock ferry to Port Ellen.", OTHER);
+    await timers.through(other.call("DELETE", attempt));
+    await timers.until(() => ended(other.card()));
+    expect(next.requests).toHaveLength(asked);
+    expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
+    for (const session of [SESSION, OTHER]) {
+      const later = await next.connect("resume", session);
+      await timers.through(later.call("POST"));
+      expect(toldAtStart(next)).not.toMatch(FERRY);
+      await timers.through(later.call("DELETE"));
+    }
+  });
+
+  test("a call that lost its media is reached also once the owner had its brief written", async () => {
+    const { host, other } = await twoCalls();
+    onTestFinished(() => stop(host));
+    using timers = stoppedClock();
+    await timers.through(other.call("DELETE", { reason: "media-recovery" }));
+    jest.advanceTimersByTime(RECOVERY_MS);
+    repeat(host);
+    await timers.until(() => ended(other.card()));
+    const { callId } = other.card()!;
+    other.send({ type: "session.call.brief", sessionId: OTHER, callId });
+    await timers.until(() => other.card()!.brief.state === "ready");
+
+    const asked = host.requests.length;
+    jest.advanceTimersByTime(1);
+    reset(host.ledger, SESSION);
+    await timers.through(other.call("POST"));
+    host.say("user", "When was that again?", OTHER);
+    host.say("assistant", "The ferry leaves at nine.", OTHER);
+    await timers.through(other.call("DELETE"));
+    await timers.until(() => ended(other.card()));
+    expect(host.requests).toHaveLength(asked);
+    expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
   });
 
   test("one that was told nothing of it, or had ended, is recapped as always", async () => {

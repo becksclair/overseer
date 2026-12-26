@@ -18,7 +18,13 @@ import {
   type PeekContextUntrustedResult,
 } from "./context-pointer-peek.ts";
 import { type ContextPointer, ContextPointerStore } from "./context-pointers.ts";
-import { pointerTools } from "./main-conversation-fixture.ts";
+import {
+  append,
+  exchange,
+  pointerTools,
+  reset,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { scheduleLearning } from "./learning-executor-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { BASE_NOW_MS, hasLoneSurrogate, isoOffset } from "./context-pointer-fixture.ts";
@@ -252,6 +258,7 @@ test("words that were judged late are found where they were said", async () => {
 });
 
 const WHEN = { createdAt: expect.any(String) };
+const typed = (text: string) => ({ ...WHEN, text, typed: true as const });
 const inThisCall = (text: string) => ({ ...WHEN, text, fromThisCall: true as const });
 
 describe("quotes for a request from a long call", () => {
@@ -315,6 +322,7 @@ describe("quotes for a request from a long call", () => {
       database: ledger.database,
       store: ledger.contextPointers,
       sessionId: "chat",
+      threadId: "chat/1",
       instruction: QUESTION,
       current: { providerSessionId: "next", userTurns },
     });
@@ -322,7 +330,12 @@ describe("quotes for a request from a long call", () => {
       const { database, store, sessionId, instruction, current } = from(...userTurns);
       return recallVoiceTurns(database, store, sessionId, instruction, current);
     };
-    return { ledger, connect, say, from, recall, [Symbol.dispose]: () => ledger.close() };
+    /** A request that is typed a moment later, with its answer. */
+    const type = (text: string, sessionId = "chat") => {
+      now += 100;
+      exchange(ledger, sessionId, text, "Noted.", { at: at(now) });
+    };
+    return { ledger, connect, say, type, from, recall, [Symbol.dispose]: () => ledger.close() };
   }
 
   test("the request holds only the end of the call, so the quotes come with all of it", () => {
@@ -433,6 +446,135 @@ describe("quotes for a request from a long call", () => {
     mayRecall = false;
     expect(again.isCurrent()).toBe(false);
     expect(await again.again()).toBeUndefined();
+  });
+
+  test("what was typed since goes along, in its place, from any session", () => {
+    using call = calls();
+    startSession(call.ledger, "phone");
+    call.type("The mural paint went to locker nine.");
+    call.type("I meant locker ten.", "phone");
+    call.say("Good morning.");
+    call.type("Or was it eleven?", "phone");
+    call.say(QUESTION);
+    const [nine, ten, eleven] = [
+      typed("The mural paint went to locker nine."),
+      typed("I meant locker ten."),
+      typed("Or was it eleven?"),
+    ];
+    expect(call.recall("Good morning.", QUESTION)).toEqual([earlier, nine, ten, eleven]);
+    expect(call.recall(QUESTION)).toEqual([
+      earlier,
+      nine,
+      ten,
+      inThisCall("Good morning."),
+      eleven,
+      inThisCall(QUESTION),
+    ]);
+  });
+
+  test("what the thread of the request has already is left out, until a summary may cover it", () => {
+    using call = calls();
+    const text = "The mural paint went to locker nine.";
+    call.type(text);
+    call.say(QUESTION);
+    expect(call.recall(QUESTION)).toEqual([earlier, typed(text)]);
+
+    const { database } = call.ledger;
+    const { taskId, sessionId, at } = database
+      .query<{ taskId: string; sessionId: string; at: string }, []>(`
+        SELECT json_extract(envelope_json, '$.taskId') AS taskId, session_id AS sessionId,
+          created_at AS at
+        FROM session_events WHERE event_type = 'TaskAccepted' ORDER BY sequence DESC LIMIT 1
+      `)
+      .get()!;
+    // The receipt of its command does not matter here.
+    database.run("PRAGMA foreign_keys = OFF");
+    database.run(
+      `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+         state, created_at, updated_at) VALUES ('sent', ?, ?, 1, ?, 'completed', ?4, ?4)`,
+      [sessionId, taskId, text, at],
+    );
+    const record = (sequence: number, kind: string, payload: object) =>
+      database.run(
+        `INSERT INTO brain_transcript_entries
+           (voice_session_id, thread_generation, sequence, kind, payload, committed_at)
+         VALUES (?, 1, ?, ?, ?, ?)`,
+        [sessionId, sequence, kind, JSON.stringify(payload), at],
+      );
+    record(1, "admission", { commandId: "sent", message: { content: [{ type: "text", text }] } });
+    expect(call.recall(QUESTION)).toEqual([earlier]);
+    record(2, "compaction", {});
+    expect(call.recall(QUESTION)).toEqual([earlier, typed(text)]);
+  });
+
+  test("what was typed since says if words followed it that are not shown", () => {
+    using call = calls();
+    startSession(call.ledger, "phone");
+    call.type("I meant locker ten.", "phone");
+    append(call.ledger, "phone", {
+      eventId: "voice:other:user:1",
+      source: "openai",
+      ingestionPolicy: "exclude",
+      type: "UserTurnFinal",
+      payload: { turnId: "voice:other:user:1", text: "No, locker twelve." },
+    });
+    call.say(QUESTION);
+    expect(call.recall(QUESTION)).toEqual([
+      earlier,
+      { ...typed("I meant locker ten."), laterWordsNotShown: true },
+    ]);
+  });
+
+  test("a Reset takes back what another session lent to a quote", async () => {
+    using call = calls();
+    startSession(call.ledger, "phone");
+    call.type("The mural paint went to locker nine.");
+    call.type("I meant locker ten.", "phone");
+    call.say(QUESTION);
+    const read = (await readVoiceRecall({
+      ...call.from(QUESTION),
+      canRecall: () => true,
+      scrub: (text) => text,
+    }))!;
+    expect(read.turns).toHaveLength(3);
+    const lent = () =>
+      call.ledger.database.query("SELECT source_session_id AS source FROM leg_reads").all();
+    expect(lent()).toEqual([{ source: "phone" }]);
+
+    reset(call.ledger, "phone");
+    expect(lent()).toEqual([]);
+    expect(read.isCurrent()).toBe(false);
+    expect((await read.again())!.turns.map(({ text }) => text)).toEqual([
+      ORIGINAL,
+      "The mural paint went to locker nine.",
+    ]);
+  });
+
+  test("if too much was typed since, the quote says that something follows", () => {
+    using call = calls();
+    call.type("The mural paint went to locker nine.");
+    call.type("Well, ".repeat(2_100));
+    call.say(QUESTION);
+    expect(call.recall(QUESTION)).toEqual([{ ...earlier, laterWordsNotShown: true }]);
+  });
+
+  test("words that are kept out once they were read are not sent", async () => {
+    using call = calls();
+    for (const text of ["It moved to locker amber.", QUESTION]) call.say(text);
+    const read = (await readVoiceRecall({
+      ...call.from(QUESTION),
+      canRecall: () => true,
+      scrub: (text) => text,
+    }))!;
+    expect(read.turns).toHaveLength(3);
+    expect(read.isCurrent()).toBe(true);
+    call.ledger.database.run(`
+      UPDATE session_events
+      SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
+      WHERE json_extract(envelope_json, '$.payload.text') LIKE '%amber%'
+    `);
+    expect(read.isCurrent()).toBe(false);
+    expect((await read.again())!.turns).toEqual([{ ...earlier, laterWordsNotShown: true }]);
   });
 
   test("quotes that cannot be read again are left out, and the request still goes", async () => {

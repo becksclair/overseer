@@ -80,6 +80,8 @@ export type AmbientItem = {
   sources?: Sources;
   /** What `noteTold` notes of it, if the text is not the whole. */
   toldAs?: string;
+  /** When it was said, for a fact that can hold again after another one took its place. */
+  saidAtMs?: number;
 };
 
 export type AmbientState = {

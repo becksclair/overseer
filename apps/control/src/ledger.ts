@@ -1,4 +1,4 @@
-import { inSpokenOrder, ownerTurnsBeforeHidden } from "./spoken-order.ts";
+import { inSpokenOrder, isTypedMessage, ownerTurnsBeforeHidden } from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
 import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
 import { Database } from "bun:sqlite";
@@ -548,6 +548,18 @@ type DialogueSnapshotRow = { envelope_json: string };
 type Turn = Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }>;
 const isTurn = (event: EventEnvelope): event is Turn =>
   event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal";
+/** What the owner typed reads as a turn of theirs. */
+const asTurn = (event: EventEnvelope): Turn | undefined => {
+  if (isTurn(event)) return event;
+  const text = event.type === "TaskAccepted" && event.payload.submission?.text;
+  if (!text) return;
+  return { ...event, type: "UserTurnFinal", payload: { turnId: event.eventId, text } };
+};
+/** Whether an event belongs to the dialogue that a call starts with. */
+const isDialogue = (database: Database) => `(
+  e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal') OR ${isTypedMessage(database, "e")})
+  AND json_extract(e.envelope_json, '$.ingestionPolicy') IS NOT 'exclude'`;
+type TurnsRead = { cleared?: Cleared | undefined; withTyped?: boolean };
 type TaskSnapshotRow = {
   task_id: string;
   latest_sequence: number;
@@ -1013,6 +1025,22 @@ function truncateUtf8(value: string, maximum: number): string {
   while (end > 0 && (encoded[end]! & 0xc0) === 0x80) end -= 1;
   return new TextDecoder("utf-8", { fatal: true }).decode(encoded.slice(0, end));
 }
+
+const CUT = "…";
+/** The same with a sign where something is missing, for a model that reads it. */
+function cutUtf8(value: string, maximum: number): string {
+  if (utf8Bytes(value) <= maximum) return value;
+  const start = truncateUtf8(value, maximum - utf8Bytes(CUT));
+  return start && start + CUT;
+}
+
+const TITLE_CHARS = 120;
+/** The beginning of a request, with the same sign if there is more of it. */
+export const requestTitle = (instruction: string): string =>
+  instruction.length > TITLE_CHARS
+    ? // Half of a character is none.
+      instruction.slice(0, TITLE_CHARS - CUT.length).replace(/[\uD800-\uDBFF]$/u, "") + CUT
+    : instruction;
 
 export class SessionAuthorizationError extends Error {}
 
@@ -5070,6 +5098,19 @@ export class Ledger {
     });
   }
 
+  /** Whether an outside caller asked for it. Only their requests say that no transcript goes along. */
+  isAskedByCaller(commandId: string): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM command_receipts
+          WHERE command_id = ? AND envelope_json ->> '$.source' = 'openai'
+            AND envelope_json ->> '$.payload.includeTranscriptTail' = 0
+        `)
+        .get(commandId) !== null
+    );
+  }
+
   taskDispatchForCommand(commandId: string): TaskDispatch | null {
     return this.taskDispatch(commandId);
   }
@@ -7838,7 +7879,7 @@ export class Ledger {
       binding.context_start_sequence,
       capturedThroughSequence,
       TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-      readCleared(this.database, sessionId, isSpoken ? callId : undefined),
+      { cleared: readCleared(this.database, sessionId, isSpoken ? callId : undefined) },
     );
     const eligibleCount = this.database
       .query<{ count: number }, [string, number, number]>(`
@@ -7932,7 +7973,7 @@ export class Ledger {
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
-    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, cleared);
+    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, { cleared });
     return this.readTailInside(task.sessionId, turns, from, marked);
   }
 
@@ -7953,6 +7994,7 @@ export class Ledger {
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(request.voiceSessionId);
       const { session, boundary } = this.assertContextSnapshotRequest(request);
+      const cleared = later && readCleared(this.database, request.voiceSessionId, later.callId);
       const existing = this.database
         .query<ContextSnapshotRow, [string]>(`
           SELECT request_hash, snapshot_json FROM context_snapshots WHERE snapshot_id = ?
@@ -7963,17 +8005,19 @@ export class Ledger {
           throw new Error(`snapshot_id_reuse: ${request.snapshotId}`);
         return {
           duplicate: true,
-          snapshot: contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
+          snapshot: this.markTurns(
+            contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
+            cleared,
+          ),
         };
       }
 
-      const cleared = later && readCleared(this.database, request.voiceSessionId, later.callId);
       const dialogueRows = this.newestTurnsInside(
         request.voiceSessionId,
         boundary,
         session.last_event_sequence,
         CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
-        cleared,
+        { cleared, withTyped: true },
       );
       // What is left may still hold what a camera or a screen showed.
       if (later) {
@@ -7985,10 +8029,9 @@ export class Ledger {
       }
       const dialogueCount = this.database
         .query<{ count: number }, [string, number, number]>(`
-          SELECT COUNT(*) AS count FROM session_events
-          WHERE session_id = ? AND sequence > ? AND sequence <= ?
-            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+          SELECT COUNT(*) AS count FROM session_events e
+          WHERE e.session_id = ? AND e.sequence > ? AND e.sequence <= ?
+            AND ${isDialogue(this.database)}
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");
@@ -8096,8 +8139,50 @@ export class Ledger {
           JSON.stringify(snapshot),
           new Date().toISOString(),
         );
-      return { duplicate: false, snapshot, allTasksTerminal: taskState.outstanding === 0 };
+      return {
+        duplicate: false,
+        snapshot: this.markTurns(snapshot, cleared),
+        allTasksTerminal: taskState.outstanding === 0,
+      };
     });
+  }
+
+  /**
+   * Says after which words of the owner some are missing, and what was typed. The stored snapshot
+   * does not, because an older version could not read it.
+   */
+  private markTurns(snapshot: ContextSnapshot, cleared?: Cleared): ContextSnapshot {
+    const turns = this.database
+      .query<{ eventId: string; sequence: number; isTyped: number }, [string, string]>(`
+        SELECT event_id AS eventId, sequence,
+          event_type = 'TaskAccepted' OR event_type = 'AssistantTurnFinal'
+            AND event_id NOT GLOB 'voice:*' AND ${EVENT_TASK("session_events")} IS NOT NULL AS isTyped
+        FROM json_each(?2) turn
+        JOIN session_events ON session_id = ?1 AND sequence = turn.value
+      `)
+      .all(
+        snapshot.voiceSessionId,
+        JSON.stringify(snapshot.dialogue.map(({ sequence }) => sequence)),
+      );
+    const marked = ownerTurnsBeforeHidden(
+      this.database,
+      snapshot.voiceSessionId,
+      turns.map(({ eventId }) => eventId),
+      { cleared, withTyped: true },
+    );
+    const events = new Map(turns.map((turn) => [turn.sequence, turn]));
+    return {
+      ...snapshot,
+      dialogue: snapshot.dialogue.map((turn) => {
+        const { eventId, isTyped } = events.get(turn.sequence)!;
+        return Object.assign(
+          {},
+          turn,
+          marked.has(eventId) && { laterWordsNotShown: true },
+          isTyped && { typed: true },
+        );
+      }),
+    };
   }
 
   restoreContextSnapshot(input: unknown, resumedConnectionEpoch?: number): ContextSnapshot {
@@ -8160,23 +8245,29 @@ export class Ledger {
 
   /**
    * The turns that are part of the conversation after one event and up to another, the one said last
-   * first.
+   * first. With `withTyped`, what the owner typed is there as well.
    */
-  private *turnsInside(sessionId: string, after: number, through: number, cleared?: Cleared) {
+  private *turnsInside(
+    sessionId: string,
+    after: number,
+    through: number,
+    { cleared, withTyped = false }: TurnsRead,
+  ) {
     const rows = this.database
       .query<DialogueSnapshotRow, [string, number, number]>(`
-        SELECT envelope_json FROM session_events
-        WHERE session_id = ? AND sequence > ? AND sequence <= ?
-          AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-        ORDER BY sequence DESC
+        SELECT e.envelope_json FROM session_events e
+        WHERE e.session_id = ? AND e.sequence > ? AND e.sequence <= ? AND ${isDialogue(this.database)}
+          ${withTyped ? "" : "AND e.event_type <> 'TaskAccepted'"}
+        ORDER BY e.sequence DESC
       `)
       .iterate(sessionId, after, through);
     const events = function* () {
       for (const row of rows) yield parseEventEnvelope(JSON.parse(row.envelope_json));
     };
-    for (const event of inSpokenOrder(this.database, sessionId, events()))
-      if (isTurn(event) && !cleared?.hides(event)) yield event;
+    for (const event of inSpokenOrder(this.database, sessionId, events())) {
+      const turn = asTurn(event);
+      if (turn && !cleared?.hides(event)) yield turn;
+    }
   }
 
   /** The newest of them. */
@@ -8185,10 +8276,10 @@ export class Ledger {
     after: number,
     through: number,
     limit: number,
-    cleared?: Cleared,
+    read: TurnsRead,
   ): Turn[] {
     const newestFirst: Turn[] = [];
-    for (const turn of this.turnsInside(sessionId, after, through, cleared))
+    for (const turn of this.turnsInside(sessionId, after, through, read))
       if (newestFirst.push(turn) >= limit) break;
     return newestFirst;
   }
@@ -8199,10 +8290,10 @@ export class Ledger {
     sessionId: string,
     after: number,
     through: number,
-    cleared?: Cleared,
+    read: TurnsRead,
   ): Turn | undefined {
     let isBefore = false;
-    for (const event of this.turnsInside(sessionId, after, through, cleared)) {
+    for (const event of this.turnsInside(sessionId, after, through, read)) {
       if (isBefore && event.type === "UserTurnFinal") return event;
       isBefore ||= event.sequence === turn;
     }
@@ -8224,7 +8315,7 @@ export class Ledger {
     for (const event of dialogueEvents.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
       const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
       if (remaining <= 0) break;
-      const text = truncateUtf8(event.payload.text, remaining);
+      const text = cutUtf8(event.payload.text, remaining);
       if (!text && event.payload.text) break;
       const item = {
         sequence: event.sequence,
@@ -8245,14 +8336,14 @@ export class Ledger {
         request.voiceSessionId,
         boundary,
         capturedThroughSequence,
-        cleared,
+        { cleared, withTyped: true },
       );
     if (question) {
       const { maxItems, maxUtf8Bytes } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
       const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
       if (oldestUser >= 0) dialogue.length = oldestUser + 1;
       else {
-        const text = truncateUtf8(question.payload.text, maxUtf8Bytes / 2);
+        const text = cutUtf8(question.payload.text, maxUtf8Bytes / 2);
         const asked = { sequence: question.sequence, role: "user" as const, text };
         if (text !== question.payload.text) shortened.add(asked);
         dialogue.length = Math.min(dialogue.length, maxItems - 1);
@@ -8263,7 +8354,7 @@ export class Ledger {
         while (room < 0) {
           const answer = dialogue.pop()!;
           room += utf8Bytes(answer.text);
-          const start = truncateUtf8(answer.text, room);
+          const start = cutUtf8(answer.text, room);
           if (!start) continue;
           const item = { ...answer, text: start };
           shortened.add(item);
@@ -8305,13 +8396,13 @@ export class Ledger {
       };
       let clipped = false;
       if (candidate.title !== null && remaining > 0) {
-        const title = truncateUtf8(candidate.title, remaining);
+        const title = cutUtf8(candidate.title, remaining);
         item.title = title;
         remaining -= utf8Bytes(title);
         clipped ||= title !== candidate.title;
       }
       if (candidate.summary !== null && remaining > 0) {
-        const summary = truncateUtf8(candidate.summary, remaining);
+        const summary = cutUtf8(candidate.summary, remaining);
         item.summary = summary;
         remaining -= utf8Bytes(summary);
         clipped ||= summary !== candidate.summary;

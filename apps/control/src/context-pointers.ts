@@ -10,6 +10,7 @@ import {
 import { z } from "zod";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
+import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import {
   hasLegs,
@@ -476,6 +477,8 @@ export type RenderPointerIndexOptions = {
   extraSecrets?: readonly string[];
   /** Whose index this is. What other legs lend it shows as a bare handle unless it is trusted. */
   viewerSessionId?: string;
+  /** A sentence on what ended of the work of a call since. Empty if nothing did. */
+  endedSince?: (pointer: ContextPointer) => string;
 };
 
 export type RenderedPointerIndex = {
@@ -1596,6 +1599,9 @@ export function renderPointerIndex(
   const warmRanked = ranked.filter((item) => item.salience.tier === "warm");
   const fadedCount = ranked.length - hotRanked.length - warmRanked.length;
 
+  /** Another leg's recap has no loops here. */
+  const sinceOf = (pointer: ContextPointer) =>
+    isLent(pointer) ? "" : (options.endedSince?.(pointer) ?? "");
   const defaultHeader =
     surface === "brain"
       ? "Context Pointers (active/warm handles; call peek_context(pointerId) for details or search_pointers(query) for faded history):"
@@ -1606,6 +1612,8 @@ export function renderPointerIndex(
 
   const candidateLines: Array<{
     text: string;
+    /** What ended since is news of its own, so it does not make a line one that changed. */
+    since?: string;
     tier?: "hot" | "warm";
     pointer?: ContextPointer;
     isChrome?: boolean;
@@ -1618,11 +1626,14 @@ export function renderPointerIndex(
     if (hotRanked.length > 0) {
       candidateLines.push({ text: "Hot:", isChrome: true });
       for (const item of hotRanked) {
+        const since = sinceOf(item.pointer);
+        const line = formatHotPointerLine(item.pointer, {
+          locale,
+          extraSecrets: options.extraSecrets,
+        });
         candidateLines.push({
-          text: formatHotPointerLine(item.pointer, {
-            locale,
-            extraSecrets: options.extraSecrets,
-          }),
+          text: line + since,
+          since,
           tier: "hot",
           pointer: item.pointer,
         });
@@ -1631,12 +1642,15 @@ export function renderPointerIndex(
     if (warmRanked.length > 0) {
       candidateLines.push({ text: "Warm:", isChrome: true });
       for (const item of warmRanked) {
+        const since = sinceOf(item.pointer);
+        const line = formatWarmPointerLine(item.pointer, {
+          nowMs,
+          locale,
+          extraSecrets: options.extraSecrets,
+        });
         candidateLines.push({
-          text: formatWarmPointerLine(item.pointer, {
-            nowMs,
-            locale,
-            extraSecrets: options.extraSecrets,
-          }),
+          text: line + since,
+          since,
           tier: "warm",
           pointer: item.pointer,
         });
@@ -1669,6 +1683,7 @@ export function renderPointerIndex(
       if (!line) continue;
       room -= added(line);
       entry.text = line;
+      entry.since = "";
       titled.add(pointer.pointerId);
     }
   }
@@ -1695,7 +1710,11 @@ export function renderPointerIndex(
       trust: entry.pointer.trust,
       tier: entry.tier,
       updatedAt: entry.pointer.updatedAt,
-      contentHash: contentHashOf(entry.pointer, entry.tier, entry.text),
+      contentHash: contentHashOf(
+        entry.pointer,
+        entry.tier,
+        entry.text.slice(0, entry.text.length - (entry.since?.length ?? 0)),
+      ),
       line: entry.text,
     });
   }
@@ -1920,6 +1939,15 @@ export class ContextPointerStore {
     if (options.ensureSchema !== false) {
       migrateContextPointers(database);
     }
+  }
+
+  /** What ended of the work of a call since, if the pointer has the recap of one. */
+  endedSince(pointer: ContextPointer, locale?: VoiceLocale): EndedWork[] {
+    const call = recappedCall(pointer);
+    const ended = call ? endedSince(this.#database, call, locale) : [];
+    return isUntrustedPointerTrust(pointer.trust)
+      ? ended.map(({ title, end }) => ({ title: scrubPointerText(title), end }))
+      : ended;
   }
 
   /**

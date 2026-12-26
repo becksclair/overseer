@@ -3731,7 +3731,10 @@ describe("operator runtime", () => {
         openAiRealtime.created[0]!.contextSnapshot.snapshotId,
       );
       expect(openAiRealtime.created[1]!.contextSnapshot).toMatchObject({
-        dialogue: [{ role: "assistant", text: "New context" }],
+        dialogue: [
+          { role: "assistant", text: "New context" },
+          { role: "user", text: "Report readiness" },
+        ],
         tasks: [{ status: "completed", title: "Report readiness", summary: "New context" }],
       });
       inbox.socket.close();
@@ -4891,7 +4894,9 @@ describe("operator runtime", () => {
         contextEpoch: 1,
         dialogue: [
           { role: "assistant", text: "A resumed" },
+          { role: "user", text: "Report readiness" },
           { role: "assistant", text: "A ready" },
+          { role: "user", text: "Report readiness" },
         ],
         tasks: [
           { status: "completed", title: "Report readiness", summary: "A resumed" },

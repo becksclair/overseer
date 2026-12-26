@@ -9,6 +9,7 @@ import {
   type BtwBrainFactory,
 } from "./btw-mode.ts";
 import { Ledger } from "./ledger.ts";
+import { append, exchange, startSession } from "./main-conversation-fixture.ts";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
@@ -506,6 +507,39 @@ describe("BtwCoordinator", () => {
       { role: "assistant", text: "Working on the retry logic now." },
     ]);
   });
+});
+
+test("a side question knows where words of the owner are not shown", () => {
+  const ledger = new Ledger(":memory:");
+  startSession(ledger, "side");
+  const sayAs = (id: string, text: string, ingestionPolicy: "eligible" | "exclude" = "eligible") =>
+    append(ledger, "side", {
+      eventId: `voice:first:user:${id}`,
+      source: "openai",
+      ingestionPolicy,
+      type: "UserTurnFinal",
+      payload: { turnId: `voice:first:user:${id}`, text },
+    });
+  ledger.usage.upsertVoiceUsage({
+    voiceSessionId: "side",
+    providerSessionId: "first",
+    logicalCallId: "call",
+    seconds: 1,
+  });
+  sayAs("1", "The paint is in locker lilac.");
+  sayAs("2", "No, it is in locker nine.", "exclude");
+  sayAs("3", "Thank you.");
+  exchange(ledger, "side", "Water the ferns.", "Done.");
+  sayAs("4", "And the palm.", "exclude");
+
+  const SIGN = "(Something was said after this that is not shown here.)";
+  expect(readBtwContextSnapshot(ledger.database, "side")).toEqual([
+    { role: "user", text: `The paint is in locker lilac. ${SIGN}` },
+    { role: "user", text: "Thank you." },
+    { role: "user", text: `Water the ferns. ${SIGN}` },
+    { role: "assistant", text: "Done." },
+  ]);
+  ledger.close();
 });
 
 function startCodexFixture() {

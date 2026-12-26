@@ -866,12 +866,83 @@ test("a request and a look at the call say where words of the owner are not show
   for (const reader of ["voice-1", "friday"]) {
     const opened = JSON.stringify(await pointerTools(ledger, reader).peek(pointerId));
     expect(opened).toContain(
-      "user: The mural paint is in locker lilac. (The owner said something after this that is not shown here.)",
+      "user: The mural paint is in locker lilac. (Something was said after this that is not shown here.)",
     );
     expect(opened).not.toMatch(/nine|brush/u);
     // Nothing tells how much it was, or marks what has nothing after it.
     expect(opened.match(/not shown here/gu)).toHaveLength(1);
   }
+});
+
+test("the start of the next call says where words of the owner are not shown", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "The mural paint is in locker lilac.", 1_000, []);
+  await say("assistant", "Lilac, noted.", 1_500, []);
+  const hidden = { ...call, role: "user" as const, visual: true, sources: [] };
+  await runtime.recordVoiceTurn({ ...hidden, text: "Look, it is in nine.", startMs: 2_000 });
+  await say("user", "Thank you.", 3_000, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+
+  const { contextSnapshot } = realtime.created[1]!;
+  const sequence = expect.any(Number);
+  expect(contextSnapshot.dialogue.toReversed()).toEqual([
+    {
+      sequence,
+      role: "user",
+      text: "The mural paint is in locker lilac.",
+      laterWordsNotShown: true,
+    },
+    { sequence, role: "assistant", text: "Lilac, noted." },
+    { sequence, role: "user", text: "Thank you." },
+  ]);
+  expect(JSON.stringify(contextSnapshot)).not.toContain("nine");
+  // An older version could not read a stored snapshot that says so.
+  const stored = ledger.database
+    .query<{ json: string }, []>("SELECT snapshot_json AS json FROM context_snapshots")
+    .all();
+  expect(stored.length).toBeGreaterThan(1);
+  expect(JSON.stringify(stored)).not.toContain("laterWordsNotShown");
+});
+
+test("the start of the next call has what was typed since, whole and in its place", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "The mural paint is in locker lilac.", 1_000, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  const typed = `${"By the way, before I forget it again. ".repeat(5)}The paint is in locker nine now.`;
+  exchange(ledger, "voice-1", typed, "Nine, noted.");
+  const look = exchange(ledger, "voice-1", "What is in the picture?", "A marzipan submarine.");
+  excludeTask(ledger, "voice-1", look);
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+
+  const { contextSnapshot } = realtime.created[1]!;
+  const sequence = expect.any(Number);
+  expect(contextSnapshot.dialogue.toReversed().slice(0, 3)).toEqual([
+    { sequence, role: "user", text: "The mural paint is in locker lilac." },
+    { sequence, role: "user", text: typed, typed: true },
+    { sequence, role: "assistant", text: "Nine, noted.", typed: true },
+  ]);
+  expect(JSON.stringify(contextSnapshot)).not.toContain("picture");
+  // An older version could not read a stored snapshot that says so.
+  const stored = ledger.database.query("SELECT snapshot_json FROM context_snapshots").all();
+  expect(JSON.stringify(stored)).toContain("locker nine");
+  expect(JSON.stringify(stored)).not.toContain('typed\\":true');
+});
+
+test("what was just typed does not make a new call look like one that reconnects", async () => {
+  const connectionEpoch = await connect("voice-1");
+  exchange(ledger, "voice-1", "The paint is in locker nine.", "Nine, noted.");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[0]!.contextSnapshot.dialogue).toHaveLength(2);
+  expect(realtime.created[0]!).not.toHaveProperty("priorDialogueAgeMs");
 });
 
 /** Hangs up after the look, and connects the next call. */
@@ -898,7 +969,7 @@ test("a task asked for before the new call has a saved turn gets nothing of the 
 
 test("a call on the phone line gets nothing of what an earlier call saw", async () => {
   await callAgain({ sessionChannel: "phone_call" });
-  expect(dialogueOf(1)).toContain(NOT_SHOWN);
+  expect(realtime.created[1]!.contextSnapshot).toBeUndefined();
   expect(JSON.stringify(realtime.created[1])).not.toContain("submarine");
 });
 

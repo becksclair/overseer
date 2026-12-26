@@ -15,6 +15,8 @@ import {
 } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
+import { endedSentence, shortEnded } from "./call-episodes.ts";
+import type { EndedWork } from "./ended-work.ts";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
 import { readCleared } from "./call-limits.ts";
 import {
@@ -42,12 +44,13 @@ import {
   type PointerSalienceTier,
 } from "./context-pointers.ts";
 import { readArchivedText } from "./conversation-archive.ts";
+import { recordLegReads, type Opened } from "./leg-reads.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT_OF_RECAPS } from "./main-conversation.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { objectiveText } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { isSaidHandle, openSaid } from "./said-elsewhere.ts";
+import { isSaidHandle, openSaid, readTypedSince } from "./said-elsewhere.ts";
 import {
   callOf,
   isHiddenReply,
@@ -55,6 +58,7 @@ import {
   untitledTasks,
   lentSources,
   recordedSources,
+  LATER_WORDS_NOT_SHOWN,
   REPLY_NOT_SHOWN,
 } from "./source-labels.ts";
 import { inSpokenOrder } from "./spoken-order.ts";
@@ -156,7 +160,7 @@ type PeekTurn = {
   role: "user" | "assistant";
   text: string;
   createdAt?: string;
-  /** As in a quote: the owner said something after this that is kept out of memory. */
+  /** As in a quote: something was said after this that is kept out of memory. */
   laterWordsNotShown?: true;
 };
 
@@ -665,7 +669,9 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
 
     const loops =
       pointer.openLoops.length > 0 ? ` Open loops: ${pointer.openLoops.join("; ")}.` : "";
-    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}]${recapOrigin(pointer)} ${pointer.title} — ${pointer.summary}${loops}`;
+    // First, and with room of its own: what follows can be cut and does not know of it.
+    const ended = endedSentence(input.store.endedSince(pointer));
+    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}]${recapOrigin(pointer)}${ended} ${pointer.title} — ${pointer.summary}${loops}`;
 
     let excerpt: string;
     let fenceNonce: string | undefined;
@@ -673,14 +679,14 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       const fenced = fenceUntrustedPointerExcerpt(rawExcerpt, {
         trust: trust as "untrusted_external" | "fenced_phone_caller",
         extraSecrets: input.extraSecrets,
-        maxChars: 340,
+        maxChars: 340 + ended.length,
       });
       excerpt = fenced.fenced;
       fenceNonce = fenced.nonce;
     } else {
       excerpt = scrubOwnerPointerText(rawExcerpt, {
         extraSecrets: input.extraSecrets,
-        maxChars: 360,
+        maxChars: 360 + ended.length,
       });
     }
 
@@ -721,7 +727,10 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   };
 }
 
-/** More than an owner says in a call. Beyond it no quote is given: a cut could hide a correction. */
+/**
+ * More than an owner says in a call. Beyond it no quote is given: a cut could hide a correction. What
+ * they typed since has its place in what is left of it, or else a sign that it is missing.
+ */
 const CURRENT_CALL_MAX_CHARS = 12_000;
 
 /** Look only for details missing from a directly matched call summary. Never fall back
@@ -730,16 +739,38 @@ const CURRENT_CALL_MAX_CHARS = 12_000;
  * memory leave only a mark on what was said before them.
  *
  * Anything said since can correct a quote. If the request, `current`, lacks any of what the owner
- * said on its call, all of that follows the quotes, so that the order is plain. */
-export function recallVoiceTurns(
+ * said on its call, all of that follows the quotes, so that the order is plain. What they typed since,
+ * in any session, is in between. */
+export const recallVoiceTurns = (...request: Parameters<typeof findQuotes>): VoiceQuote[] =>
+  findQuotes(...request).quotes;
+
+type Quotes = { quotes: VoiceQuote[]; given: readonly Opened[] };
+const NO_QUOTES: Quotes = { quotes: [], given: [] };
+
+/** Puts what the owner typed after the first of these quotes where it was typed. */
+function withTyped(database: Database, sessionId: string, quotes: VoiceQuote[]): Quotes {
+  const { typed, given } = readTypedSince(database, sessionId, quotes[0]!.createdAt);
+  if (typed.length === 0) return { quotes, given: [] };
+  const chars = [...quotes, ...typed].reduce((sum, { text }) => sum + text.length, 0);
+  if (chars <= CURRENT_CALL_MAX_CHARS) {
+    const marked = typed.map((words) => Object.assign(words, { typed: true as const }));
+    const all = [...quotes, ...marked];
+    return { quotes: all.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt)), given };
+  }
+  for (const { createdAt } of typed)
+    quotes.findLast((quote) => quote.createdAt < createdAt)!.laterWordsNotShown = true;
+  return { quotes, given: [] };
+}
+
+function findQuotes(
   database: Database,
   store: ContextPointerStore,
   sessionId: string,
   instruction: string,
   current?: { providerSessionId: string; userTurns: readonly string[] },
-): VoiceQuote[] {
+): Quotes {
   const query = tokenizePointerSearchText(instruction);
-  if (query.length < 3) return [];
+  if (query.length < 3) return NO_QUOTES;
   const pointer = store.getLatestCompletedEpisode(sessionId);
   const leg = pointer?.providerSessionId;
   if (
@@ -750,14 +781,14 @@ export function recallVoiceTurns(
     leg === current?.providerSessionId ||
     readCleared(database, sessionId).legs.has(leg)
   )
-    return [];
+    return NO_QUOTES;
   const known = new Set(
     tokenizePointerSearchText(
       [pointer.title, pointer.summary, ...pointer.topics, ...pointer.openLoops].join(" "),
     ),
   );
   const topic = query.filter((token) => known.has(token));
-  if (topic.length < 2 || topic.length === query.length) return [];
+  if (topic.length < 2 || topic.length === query.length) return NO_QUOTES;
 
   const missing = query.filter((token) => !known.has(token));
   const rows = database
@@ -811,7 +842,7 @@ export function recallVoiceTurns(
     if (!topic.some((token) => words.has(token))) break;
     if (query.filter((token) => words.has(token)).length < 2) break;
     chars += text.length;
-    if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
+    if (chars > DEFAULT_PEEK_MAX_CHARS) return NO_QUOTES;
     suffix.push({
       pointerId: pointer.pointerId,
       createdAt: (next = createdAt),
@@ -821,13 +852,13 @@ export function recallVoiceTurns(
     isLaterHidden = false;
     if (missing.some((token) => words.has(token))) through = suffix.length;
   }
-  if (through === 0) return [];
+  if (through === 0) return NO_QUOTES;
   const quotes = suffix.slice(0, through).toReversed();
-  if (isIncomplete)
-    return sinceChars > CURRENT_CALL_MAX_CHARS ? [] : [...quotes, ...sinceThen.toReversed()];
+  if (isIncomplete && sinceChars > CURRENT_CALL_MAX_CHARS) return NO_QUOTES;
+  if (isIncomplete) quotes.push(...sinceThen.toReversed());
   // The request has the rest of the call, but not that something in it is missing.
-  if (isAnyHidden) quotes.at(-1)!.laterWordsNotShown = true;
-  return quotes;
+  else if (isAnyHidden) quotes.at(-1)!.laterWordsNotShown = true;
+  return withTyped(database, sessionId, quotes);
 }
 
 /**
@@ -838,27 +869,24 @@ export async function readVoiceRecall(options: {
   database: Database;
   store: ContextPointerStore;
   sessionId: string;
+  threadId: string;
   instruction: string;
   current: { providerSessionId: string; userTurns: readonly string[] };
   canRecall: () => boolean;
   scrub: (text: string) => string | Promise<string>;
 }): Promise<VoiceRecall | undefined> {
-  const { database, store, sessionId, instruction, current, canRecall, scrub } = options;
+  const { database, store, sessionId, threadId, instruction, current, canRecall, scrub } = options;
   if (!canRecall()) return;
-  const newest = () =>
-    database
-      .query<{ sequence: number | null }, [string]>(
-        `SELECT max(sequence) AS sequence FROM session_events
-         WHERE session_id = ? AND event_type = 'UserTurnFinal'`,
-      )
-      .get(sessionId)!.sequence;
-  const read = newest();
-  const turns = recallVoiceTurns(database, store, sessionId, instruction, current);
+  const { quotes: turns, given } = findQuotes(database, store, sessionId, instruction, current);
   if (!turns.length) return;
+  recordLegReads(database, { sessionId, threadId }, given);
+  const read = () => recallVoiceTurns(database, store, sessionId, instruction, current);
+  // Words can also be kept out after they were read, or their call cleared.
+  const asRead = JSON.stringify(turns);
   for (const turn of turns) turn.text = await scrub(turn.text);
   return {
     turns,
-    isCurrent: () => canRecall() && newest() === read,
+    isCurrent: () => canRecall() && JSON.stringify(read()) === asRead,
     // A request goes without its quotes rather than not at all.
     again: () => readVoiceRecall(options).catch(() => undefined),
   };
@@ -916,7 +944,6 @@ function composePeek(
   return { text: text.join("\n"), omitted };
 }
 
-const LATER_WORDS_NOT_SHOWN = "(The owner said something after this that is not shown here.)";
 const turnLines = (turns: readonly (Omit<PeekTurn, "role"> & { role: string })[] = []) =>
   turns.map(
     (turn) =>
@@ -925,6 +952,7 @@ const turnLines = (turns: readonly (Omit<PeekTurn, "role"> & { role: string })[]
 
 const composeEpisode = (
   pointer: ContextPointer,
+  endedAfterCall: readonly EndedWork[],
   slice: PeekEpisodeSlice | undefined,
   focus: string | undefined,
 ): PeekText =>
@@ -936,6 +964,7 @@ const composeEpisode = (
       pointer.parentPointerId && `Parent pointer: ${pointer.parentPointerId}`,
       pointer.providerSessionId && `Provider session: ${pointer.providerSessionId}`,
       pointer.openLoops.length > 0 && `Open loops: ${pointer.openLoops.join("; ")}`,
+      endedSentence(endedAfterCall, "en", { whole: true }).trim(),
       slice?.note && `Note: ${slice.note}`,
       {
         title: "Task outcomes:",
@@ -1512,8 +1541,14 @@ export function createSqliteContextPointerResolvers(options: {
         taskParams.push(window.startedAt);
       }
       if (window?.endedAt) {
-        taskClauses.push("created_at <= ?");
-        taskParams.push(window.endedAt);
+        // Work that was taken up in this time is followed to its end.
+        taskClauses.push(`(created_at <= ? OR (event_type <> 'TaskAccepted' AND EXISTS (
+          SELECT 1 FROM session_events accepted INDEXED BY session_events_task_projection
+          WHERE accepted.session_id = session_events.session_id
+            AND accepted.event_type = 'TaskAccepted'
+            AND ${EVENT_TASK("accepted")} = ${EVENT_TASK("session_events")}
+            AND accepted.created_at >= ? AND accepted.created_at <= ?)))`);
+        taskParams.push(window.endedAt, window.startedAt ?? "", window.endedAt);
       }
       const taskRows = options.database
         .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
@@ -1951,7 +1986,7 @@ export function createContextPointerToolBinding(
           case "episode":
           case "live_fork": {
             const slice = resolvers?.readEpisode?.(pointer, read);
-            opened = composeEpisode(pointer, slice, focus);
+            opened = composeEpisode(pointer, options.store.endedSince(pointer), slice, focus);
             if (slice?.sources)
               sources = joinSources([
                 sources,
@@ -2122,6 +2157,7 @@ export function createContextPointerToolBinding(
           const trust = judge(match.pointer, helpers.get(match.pointer.pointerId));
           if (trust === "foreign" || trust === "phone-call-only") continue;
           read.push(match.pointer);
+          const endedAfterCall = shortEnded(options.store.endedSince(match.pointer));
           sources.add(
             sourcesOfPointer(
               match.pointer,
@@ -2151,6 +2187,11 @@ export function createContextPointerToolBinding(
               openLoops: match.pointer.openLoops
                 .map((loop) => scrubPointerText(loop, { extraSecrets, maxChars: 140 }))
                 .filter(Boolean),
+              ...(endedAfterCall.length > 0 && {
+                endedAfterCall: endedAfterCall.map((work) =>
+                  scrubPointerText(work, { extraSecrets }),
+                ),
+              }),
               topics: match.pointer.topics
                 .map((topic) => scrubPointerText(topic, { extraSecrets, maxChars: 48 }))
                 .filter(Boolean),
@@ -2170,6 +2211,7 @@ export function createContextPointerToolBinding(
             title: match.pointer.title,
             summary: match.pointer.summary,
             openLoops: match.pointer.openLoops,
+            ...(endedAfterCall.length > 0 && { endedAfterCall }),
             topics: match.pointer.topics,
             lastTouchedAt: match.pointer.lastTouchedAt,
           });

@@ -61,9 +61,11 @@ async function startDay(
     card?: OwnerCardEntries;
     refresh?: () => Promise<OwnerCardRefresh>;
     calendarShared?: boolean;
+    /** Her phone also answers the phone line, so a caller can come up on her session. */
+    isPhoneLine?: boolean;
   } = {},
 ) {
-  const { persona = "sky", calendarShared = true } = options;
+  const { persona = "sky", calendarShared = true, isPhoneLine = false } = options;
   setSystemTime(morning);
   trackLooks();
   const root = mkdtempSync(join(tmpdir(), "day-"));
@@ -92,7 +94,12 @@ async function startDay(
     chats: [] as Chat[],
     whatsappEnabled: true,
     /** Holds an answer back until it settles. */
-    hold: {} as { google?: Promise<void>; whatsapp?: Promise<void>; chat?: Promise<void> },
+    hold: {} as {
+      google?: Promise<void>;
+      whatsapp?: Promise<void>;
+      chat?: Promise<void>;
+      recall?: Promise<void>;
+    },
     memories: [] as string[],
     card: options.card ?? [],
     reads: { google: 0, whatsapp: 0, card: 0, recall: 0, refused: 0 },
@@ -104,6 +111,10 @@ async function startDay(
   // Only a session from before public personas left the owner's settings can have one.
   const earlier = persona === "kate-public";
   if (earlier) ledger.startSessionConnection("day", "openai", "android", settings, "phone-a");
+  if (isPhoneLine) {
+    const line = ledger.phoneLineSettings();
+    ledger.setPhoneLineSettings(line.revision, { ...line, fullLineDeviceId: "phone-a" });
+  }
   const legs: { id: string; frames: Frame[]; receive: (event: object) => void }[] = [];
   const asked: string[] = [];
   /** What the voice model's handoffs came to. */
@@ -250,6 +261,7 @@ async function startDay(
       },
       recallBackground: async () => {
         world.reads.recall++;
+        await world.hold.recall;
         return world.memories.map((text) => ({ text }));
       },
       ownerCard: {
@@ -293,6 +305,8 @@ async function startDay(
       connectionEpoch: socket!.epoch,
       shared: false,
     });
+  /** Who is on the line, if the call is on the phone line. */
+  let caller: object = {};
   const connectCall = async (again?: "recovery" | "enter" | "exit") => {
     if (again === "enter" || again === "exit")
       expect(gateway.setAnalysisMode("day", again === "enter")).toBe(true);
@@ -300,6 +314,7 @@ async function startDay(
       connectionEpoch: socket!.epoch,
       voiceCallId,
       sdp: "v=0\r\n",
+      ...caller,
       ...(again && again !== "recovery" && { analysisSwap: again }),
     });
     expect(response.status).toBe(200);
@@ -339,7 +354,11 @@ async function startDay(
     setRefresh: (next: typeof refresh) => (refresh = next),
     connectCall,
     settled,
-    async call() {
+    /** Without a number it is the owner who calls, in the app. */
+    async call(callerNumber?: string) {
+      caller = callerNumber
+        ? { sessionChannel: "phone_call", callDirection: "inbound", callerNumber }
+        : {};
       voiceCallId = crypto.randomUUID();
       await open();
       if (calendarShared) shareCalendar(world.google);
@@ -445,6 +464,16 @@ async function startDay(
       });
       await until(() => asked.length > 0);
       return asked.splice(0).join("\n");
+    },
+    /** The voice model has a quiet look taken at what the conversation is about. */
+    async wonder(instruction: string) {
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: sessionId,
+        providerSessionId: leg().id,
+        providerCallId: crypto.randomUUID(),
+        name: "prepare_context",
+        instruction,
+      });
     },
     given,
     /** Lets time go by until the voice model was given this. */
@@ -1107,6 +1136,57 @@ describe("who hears about it", () => {
     const heard = day.take().filter(({ content }) => !content?.includes("blue scarf"));
     expect(words(heard)).not.toMatch(/Lunch|Running late|Desk lamp|Vigo/u);
     expect(day.world.reads.recall).toBe(recall);
+  });
+
+  const STRANGER = "+34600000002";
+
+  test.each([
+    ["the owner is told", undefined, true],
+    ["a caller on the session is not", STRANGER, false],
+  ])("of a reminder that comes due during a call, %s", async (_, callerNumber, isTold) => {
+    const day = await startDay({ calendarShared: false, isPhoneLine: true });
+    await day.call();
+    await day.settled();
+    await day.hangUp();
+    await day.call(callerNumber);
+    await day.settled();
+    day.take();
+    const { reminders } = day.ledger;
+    const dueAt = morning + 5 * 60_000;
+    reminders.create(
+      { title: "Water the lemon tree", dueAt: new Date(dueAt).toISOString() },
+      Date.now(),
+    );
+    setSystemTime(dueAt);
+    expect(reminders.fireDue(dueAt, morning)).toHaveLength(1);
+    // Her day is looked at again when somebody speaks, and told again when the call is shortened.
+    await day.speak();
+    day.compact();
+    await day.settled();
+    expect(day.given().includes("Water the lemon tree")).toBe(isTold);
+  });
+
+  test.each([
+    ["the call it was for", undefined, true],
+    ["a caller who is on the session by then", STRANGER, false],
+  ])("what a quiet look-up finds is told to %s", async (_, callerNumber, isTold) => {
+    const day = await startDay({ calendarShared: false, isPhoneLine: true });
+    await day.call();
+    await day.settled();
+    const found = Promise.withResolvers<void>();
+    day.world.hold.recall = found.promise;
+    day.world.memories = ["Lives in Vigo"];
+    const { recall } = day.world.reads;
+    await day.wonder("Her: I have to update my address.");
+    expect(day.world.reads.recall).toBe(recall + 1);
+    if (callerNumber) {
+      await day.hangUp();
+      await day.call(callerNumber);
+      await day.settled();
+    }
+    found.resolve();
+    await day.settled();
+    expect(day.given().includes("Lives in Vigo")).toBe(isTold);
   });
 
   test("a message waiting for a quiet moment is only read out to whoever it was for", async () => {

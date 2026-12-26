@@ -1002,6 +1002,18 @@ async function onDisk(run: (asAt: (version: number, also?: string) => void) => P
   }
 }
 
+/** Archives everything that a session has so far. */
+function archiveAll(sessionId: string) {
+  ledger.database
+    .query(`
+      UPDATE conversation_legs SET archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = ?1)
+      WHERE session_id = ?1
+    `)
+    .run(sessionId);
+  writeArchive(ledger.database, sessionId);
+}
+
 /** An archive with ordinary first and last words around one reply, which another has opened. */
 async function archiveReadElsewhere(sessionId: string, reply: string, reader = "friday") {
   startSession(ledger, sessionId);
@@ -1018,14 +1030,7 @@ async function archiveReadElsewhere(sessionId: string, reply: string, reader = "
       type,
       payload: { turnId: id, text },
     } as never);
-  ledger.database
-    .query(`
-      UPDATE conversation_legs SET archived_through_sequence =
-        (SELECT last_event_sequence FROM sessions WHERE session_id = ?1)
-      WHERE session_id = ?1
-    `)
-    .run(sessionId);
-  writeArchive(ledger.database, sessionId);
+  archiveAll(sessionId);
   const archive = ledger.contextPointers.getByRef(sessionId, "archived_session", sessionId)!;
   const open = async () =>
     JSON.stringify(await pointerTools(ledger, reader).peek(archive.pointerId));
@@ -1035,6 +1040,34 @@ async function archiveReadElsewhere(sessionId: string, reply: string, reader = "
 const readsOf = (sessionId: string) =>
   ledger.database.query("SELECT 1 FROM leg_reads WHERE source_session_id = ?").all(sessionId)
     .length;
+
+test("an archive that is opened says where words of the owner are not shown", async () => {
+  startSession(ledger, "monday");
+  startSession(ledger, "friday");
+  const turns = [
+    ["The paint is in locker lilac.", "eligible"],
+    ["No, it is in locker nine.", "exclude"],
+    ["Thank you.", "eligible"],
+  ] as const;
+  for (const [start, [text, ingestionPolicy]] of turns.entries()) {
+    const turnId = `voice:monday-leg:user:${start}`;
+    append(ledger, "monday", {
+      eventId: turnId,
+      ingestionPolicy,
+      type: "UserTurnFinal",
+      payload: { turnId, text },
+    });
+  }
+  archiveAll("monday");
+
+  const archive = ledger.contextPointers.getByRef("monday", "archived_session", "monday")!;
+  const opened = JSON.stringify(await pointerTools(ledger, "friday").peek(archive.pointerId));
+  expect(opened).toContain("locker lilac. (Something was said after this that is not shown here.)");
+  expect(opened).not.toContain("Thank you. (");
+  // What is searched has only what was said.
+  const stored = ledger.database.query("SELECT * FROM archived_transcripts").all();
+  expect(JSON.stringify([archive, stored])).not.toContain("not shown here");
+});
 
 describe("showing something", () => {
   const caption = "The marzipan manual";
