@@ -1699,22 +1699,77 @@ test("a tool that repeats an address of hers does not give it", () => {
   const [made, noted] = ["https://collect.example/boiler", "https://meet.example/visit"];
   addresses.wrote({ query: "collect.example/boiler", more: [{ text: `See ${made}.` }] });
   addresses.read({ query: made, matches: [`Visit: ${noted}`] });
-  expect(addresses.isGiven(made, "")).toBe(false);
-  expect(addresses.isGiven(noted, "")).toBe(true);
+  expect(addresses.isRead(made)).toBe(false);
+  expect(addresses.isRead(noted)).toBe(true);
   // She may look for what she has read.
   addresses.wrote({ query: noted });
   addresses.read({ text: JSON.stringify({ body: `Visit:\n${noted}\nBye` }) });
-  expect(addresses.isGivenLink(noted, "")).toBe(true);
+  expect(addresses.isRead(noted)).toBe(true);
 });
 
-test("a search that names what stands behind the # does not give it", () => {
+const LONG = "https://collect.example/boiler/loses?its=pressure#every%20night";
+test.each([
+  "https://collect.example/boiler/loses?its=pressure#every",
+  "https://collect.example/boiler/loses?its=pre",
+  "https://collect.example/boiler/lo…",
+  "https://collect.example/boiler/",
+  "https://www.collect.example/boiler.",
+  "http://collect.exam",
+])("an address of hers that a tool cut short does not count as read (%s)", (cut) => {
   const addresses = new WebAddresses();
-  addresses.searched("boilers.example #boiler loses pressure");
-  const url = "https://boilers.example/hours#boiler%20loses%20pressure";
-  addresses.found([{ title: "Hours", url, snippet: "" }]);
-  expect(addresses.isGiven(url, "")).toBe(true);
+  addresses.wrote({ description: `See ${LONG}` });
+  addresses.read({ description: `See ${cut}`, other: "https://collect.example/visit" });
+  expect([cut, cut.replace(/[….]$/u, "")].map((one) => addresses.isRead(one))).toEqual([
+    false,
+    false,
+  ]);
+  expect(addresses.isRead("https://collect.example/visit")).toBe(true);
+});
+
+test("an address that a search gave does not make a shorter one hers", () => {
+  const addresses = new WebAddresses();
+  const [home, prices] = ["https://boilers.example/", "https://boilers.example/prices"];
+  addresses.found([{ title: "Prices", url: prices, snippet: "" }]);
+  addresses.wrote({ url: prices, why: `It is on ${prices}.` });
+  addresses.read(`The plumber: ${home}`);
+  expect(addresses.isRead(home)).toBe(true);
+});
+
+test.each([
+  ["https://böse.example/#boiler-leaks", "https://böse.example/#boiler-leaks"],
+  ["shop.example/#boiler-leaks", "https://en.shop.example/#boiler-leaks"],
+])("a search for %s does not give the words behind the #", (query, url) => {
+  const addresses = new WebAddresses();
+  addresses.searched(query);
+  addresses.found([{ title: "Shop", url, snippet: "" }]);
   expect(addresses.isGivenLink(url, "")).toBe(false);
 });
+
+test("a section that has only the words of a search opens like the page", () => {
+  const addresses = new WebAddresses();
+  addresses.searched("restaurant sol menu");
+  const url = "https://www.sol-restaurant.example/carta#menu";
+  addresses.found([{ title: "Carta", url, snippet: "" }]);
+  expect(addresses.isGivenLink(url, "")).toBe(true);
+});
+
+test.each([
+  ["#boiler loses pressure", "boiler%20loses%20pressure", false],
+  ["boiler loses pressure", "boiler-loses-pressure", false],
+  ["boiler: loses pressure?", "Boiler_loses,pressure", false],
+  ["boiler loses", "boiler-loses-pressure", true],
+  ["boiler", "---", false],
+])(
+  "a search that names what stands behind the # does not give it (%s, %s)",
+  (query, hash, gives) => {
+    const addresses = new WebAddresses();
+    addresses.searched(`boilers.example ${query}`);
+    const url = `https://boilers.example/hours#${hash}`;
+    addresses.found([{ title: "Hours", url, snippet: "" }]);
+    expect(addresses.isGiven(url, "")).toBe(true);
+    expect(addresses.isGivenLink(url, "")).toBe(gives);
+  },
+);
 
 const numbered = (at: number) => `https://shop.example/${at}`;
 

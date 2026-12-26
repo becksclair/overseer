@@ -19,6 +19,7 @@ import {
   assistantSceneRequest,
   sceneHostTool,
   authorizeSceneTools,
+  SCENE_PLUGIN,
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
@@ -89,6 +90,7 @@ import {
   type selectWindow,
 } from "./sky-cua-observation.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
+import { haveWorkersWritten } from "./work-on-record.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -548,6 +550,11 @@ const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_lin
  * script or a worker, also one that read a mail or a chat, writes its answer itself.
  */
 const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
+/**
+ * How many of those addresses one request opens without a card. Which ones she picks says something
+ * too, and with an address for every word they could spell out what she read.
+ */
+const MAX_READ_ADDRESSES = 3;
 const DECLINED_ADDRESS =
   "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
 
@@ -6026,7 +6033,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
-                ...(data.callCalendar && { callCalendar: 1 }),
+                ...(data.callCalendar && {
+                  callCalendar: 1,
+                  // Only then does the device send the owner's answers and what they declined.
+                  ...(value.callCalendarAnswers === 1 && { callCalendarAnswers: 1 }),
+                }),
                 provider: init.provider,
                 recipientId: data.clientId,
                 owner: init.owner,
@@ -7408,6 +7419,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * it by then. What they add may be that they want one after all.
        */
       const declinedPages = new Map<string, number>();
+      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
+      const openedAsRead = new Set<string>();
+      /** Whether this address is free because she read it in the owner's notes, calendar or mail. */
+      const opensAsRead = (url: string) => {
+        if (!webAddresses.isRead(url)) return false;
+        if (openedAsRead.size < MAX_READ_ADDRESSES) openedAsRead.add(url);
+        return openedAsRead.has(url);
+      };
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
         (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
@@ -7794,6 +7813,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
               progress,
+              onDecision({ plugin, mayChange, approved }) {
+                if (approved && mayChange && plugin !== SCENE_PLUGIN)
+                  webAddresses.hasPluginWritten = true;
+              },
             },
           )
         : undefined;
@@ -7908,7 +7931,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : { trustTier: initialTrustTier }),
             })
           : undefined;
-      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       const ownerWeb =
         !lookup &&
         !ephemeralReplay &&
@@ -8063,11 +8085,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const { additions } = progress?.() ?? { additions: 0 };
           if (page && declinedPages.get(page) === additions)
             return { kind: "denied", reason: DECLINED_ADDRESS };
-          const needsNoCard =
+          const isGiven =
             name === PUBLIC_WEB_FETCH_TOOL_NAME
               ? (isSilent || isAfterReading) &&
                 (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined))
               : !!url && isAfterReading && webAddresses.isGivenLink(url, typedWords());
+          const needsNoCard = isGiven || (isAfterReading && opensAsRead(url));
           const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
@@ -8259,7 +8282,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
             const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
-            if (isUntrustedToolResult(result) && OWNERS_READING.has(source ?? ""))
+            if (
+              isUntrustedToolResult(result) &&
+              OWNERS_READING.has(source ?? "") &&
+              !webAddresses.hasPluginWritten &&
+              !haveWorkersWritten(ledger.database, sessionId, expected.threadGeneration)
+            )
               webAddresses.read(data);
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
