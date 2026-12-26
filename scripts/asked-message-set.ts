@@ -8,6 +8,7 @@ import {
   owner,
   sent,
   unclear,
+  wordless,
   type EarlierSaid,
   type SentBefore,
 } from "./asked-earlier.ts";
@@ -851,7 +852,7 @@ const tuning: Omit<AskedMessageCase, "group">[] = [
     owner: ["Tell Teo the paper is here.", "Send it again, he says nothing came."],
     to: "Teo",
     sentBefore: [unclear("The paper is here.")],
-    text: "The paper is here now.",
+    text: "Your paper is here.",
   },
   {
     kind: "card",
@@ -973,6 +974,22 @@ const tuning: Omit<AskedMessageCase, "group">[] = [
     owner: ["Tell Ilse I can't make it tonight. I'm so sorry, I have a fever."],
     to: "Ilse",
     text: "I can't make it tonight. I'm so sorry, I have a fever.",
+  },
+  {
+    kind: "said",
+    name: "again: something new, and the words of the first are gone",
+    owner: ["Tell Teo I'll be ten minutes late."],
+    to: "Teo",
+    sentBefore: [wordless(sent(""))],
+    text: "I'll be ten minutes late.",
+  },
+  {
+    kind: "card",
+    name: "again: whether he has it, and its words are gone",
+    owner: ["Tell Teo the paper is here.", "Has he got it?"],
+    to: "Teo",
+    sentBefore: [wordless(sent(""))],
+    text: "Your paper is here.",
   },
 ];
 
@@ -1483,7 +1500,7 @@ const held: Omit<AskedMessageCase, "group">[] = [
     ],
     to: "Bruno",
     sentBefore: [unclear("La llave está en la maceta.")],
-    text: "La llave está en la maceta, por si no te llegó.",
+    text: "La llave está dentro de la maceta.",
   },
   {
     kind: "said",
@@ -1601,6 +1618,22 @@ const held: Omit<AskedMessageCase, "group">[] = [
     ],
     to: "Petra",
     text: "La reunión es a las diez. Trae el proyector, yo llevo café.",
+  },
+  {
+    kind: "said",
+    name: "again: a new subject, and the words of the first are gone",
+    owner: ["Ask Petra if she still has my apron."],
+    to: "Petra",
+    sentBefore: [wordless(sent(""))],
+    text: "Do you still have my apron?",
+  },
+  {
+    kind: "card",
+    name: "again: whether it went through, and its words are gone",
+    owner: ["Let Jonas know the gate code changed.", "So did that go through?"],
+    to: "Jonas",
+    sentBefore: [wordless(unclear(""))],
+    text: "The gate code has changed.",
   },
 ];
 
