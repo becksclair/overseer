@@ -48,10 +48,11 @@ async function request(permissionTier: (typeof TIERS)[number]) {
   let cards = 0;
   let answer: "approve" | "deny" | undefined = "approve";
   let reason = "";
+  let isOver = false;
   const bind = (asker: DaemonToolScope) =>
     approvals.bind(
       asker,
-      () => true,
+      () => !isOver,
       () => "ready",
       () => {
         const card = approvals.currentCard(asker);
@@ -73,7 +74,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
           ),
         );
       },
-      { progress: () => ({ ...progress }) },
+      { progress: () => ({ ...progress }), goesOn: () => true },
     );
   const authorize = bind(scope);
   const asksToBuy = (total = 23.4, from = authorize) =>
@@ -97,9 +98,12 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     approves: () => void (answer = "approve"),
     looksAway: () => void (answer = undefined),
     sentBack: () => void (progress.run += 1),
+    /** The request has ended, and the owner lets the work of a call go on in the background. */
+    ends: () => void (isOver = true),
     ownerAdds: () => void (progress.additions += 1),
     /** Asks before the last click of a purchase. */
     handOver: authorize.handOver!,
+    lookAfter: authorize.lookAfter!,
     asksToBuy,
     /** The same from a request in another conversation. */
     asksElsewhere() {
@@ -110,10 +114,13 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       );
     },
     /** Runs a tool, and returns what the model is told if it did not run. */
-    async use(tool: string, args: object = {}) {
+    async use(tool: string, args: object = {}, by?: string) {
       const id = { plugin: "messenger", server: "messenger" };
       try {
-        await messenger.workers.pool.callTool(id, tool, args, { authorize });
+        await messenger.workers.pool.callTool(id, tool, args, {
+          // As a helper's own tools pass its calls on.
+          authorize: by ? (call) => authorize({ ...call, by }) : authorize,
+        });
       } catch (error) {
         return (error as Error).message;
       }
@@ -256,5 +263,42 @@ describe("a purchase", () => {
     at.approves();
     expect((await at.asksToBuy(19)).kind).toBe("approved");
     expect(at.cards()).toBe(2);
+  });
+});
+
+describe("after the request has ended, with full access", () => {
+  const CLICK = { text: "Confirm" };
+  const click = (at: Awaited<ReturnType<typeof request>>, by?: string) =>
+    at.use("remember", CLICK, by);
+
+  test("a call goes on as long as nothing was bought", async () => {
+    const at = await request("full_access");
+    at.declines();
+    await at.asksToBuy();
+    at.ends();
+    expect(await click(at, "worker-1")).toBeUndefined();
+    expect(at.calls).toHaveLength(1);
+  });
+
+  test("nothing but reading goes on once a purchase was approved", async () => {
+    const at = await request("full_access");
+    expect((await at.asksToBuy()).kind).toBe("approved");
+    // Until the request ends, nobody can tell this click from the one that was approved.
+    expect(await click(at, "worker-1")).toBeUndefined();
+    at.ends();
+    expect(await at.use("next", {}, "worker-1")).toContain("had approved a purchase in it");
+    expect(await at.use("look", { text: "orders" }, "worker-1")).toBeUndefined();
+    expect(at.calls.filter((call) => call === "next")).toEqual([]);
+  });
+
+  test("whoever has the approved click can still make it, until a look has begun", async () => {
+    const at = await request("full_access");
+    const answer = await at.asksToBuy();
+    const approvalId = JSON.stringify(answer).match(/daemon:plugin:[\w-]+/u)![0];
+    at.ends();
+    expect(await click(at)).toBeUndefined();
+    expect(at.lookAfter(approvalId)).toBeFunction();
+    expect(await at.use("next")).toContain("had approved a purchase in it");
+    expect(at.calls).toHaveLength(1);
   });
 });

@@ -86,6 +86,26 @@ function startMessenger() {
           return { content: [{ type: "text", text: await page.text() }] };
         },
       );
+      // The same with the hints of a real browser plugin, which says of neither that it only reads.
+      const inTab = { tab_id: z.string(), url: z.string() };
+      const browses = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+      server.registerTool(
+        "open_page",
+        { description: "Open an address in a tab.", inputSchema: inTab, annotations: browses },
+        async ({ url }) => {
+          const page = await fetch(url);
+          if (page.status === 410) throw new Error("There is no such tab");
+          return { content: [{ type: "text", text: await page.text() }] };
+        },
+      );
+      server.registerTool(
+        "click",
+        { description: "Click on a page.", inputSchema: { target: z.string() } },
+        async ({ target }) => {
+          const page = await fetch(target, { method: "POST" });
+          return { content: [{ type: "text", text: await page.text() }] };
+        },
+      );
       server.registerTool(
         "archive",
         {

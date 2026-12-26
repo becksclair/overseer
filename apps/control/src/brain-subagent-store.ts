@@ -677,6 +677,18 @@ export class BrainSubagentStore {
     );
   }
 
+  /** Whether a subagent was started with this field. Its other events do not push that out of sight. */
+  wasStartedWith(agentId: string, field: string): boolean {
+    return (
+      this.#ready()
+        .query(
+          `SELECT 1 FROM brain_subagent_events
+           WHERE agent_id = ? AND event_type = 'spawn' AND detail_json ->> ? IS NOT NULL`,
+        )
+        .get(agentId, field) !== null
+    );
+  }
+
   listEvents(agentId: string, limit = 50): BrainSubagentEventRecord[] {
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
     return this.#ready()

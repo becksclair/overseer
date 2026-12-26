@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   pluginMcpApprovalSchema,
   SHORT_APPROVAL_SUMMARY,
@@ -44,6 +45,7 @@ import type {
   PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
+import { lookLimits, openingOf, reopenable, type Opening } from "./purchase-look.ts";
 import { mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
@@ -252,6 +254,11 @@ const CAN_BE_HANDED = " If that job has not made the click, it can hand the appr
 const WAS_HANDED =
   " It was handed over to that job, and an approval is handed over only once. If the click was not made, tell the owner, and ask again when they have answered.";
 
+const NO_SUCH_PURCHASE = "This request has no approval of a purchase with that ID.";
+
+const AFTER_PURCHASE =
+  "The request this call belonged to is over, and the owner had approved a purchase in it. Nobody can tell whether this call would pay again, so nothing more goes without a card. Report what you have, and that this was not done.";
+
 /** Every field that tells one order from another, and `changed` does not. */
 const HOW_TO_CHANGE =
   "ask again with it in the field it belongs to: `shop`, `items`, `total`, `currency`, `delivery`, `pay_with` or `commits_to`. Say in `changed` what is different, but not only there.";
@@ -441,7 +448,11 @@ type Acted = {
     knownTo: Set<string | undefined>;
     /** How often who got the click was told to show in the fields what has changed. */
     compared: number;
+    /** A later look at what became of it has begun, so its click counts as made. */
+    isLookedAfter?: true;
   };
+  /** The address that it opened, if it did no more than that. */
+  opens?: Opening;
   state: "approved" | "declined" | AllowedCallOutcome;
   /** The action that she had stated for it, if she had, or each that it can have been. */
   asked?: string[];
@@ -972,7 +983,7 @@ export class PluginApprovals {
   ): PortableMcpCallAuthorization {
     const isOf =
       ({ plugin, server, tool }: ToolOfServer) =>
-      (what: Acted) =>
+      (what: Pick<Acted, "plugin" | "server" | "tool">) =>
         what.plugin === plugin && what.server === server && what.tool === tool.name;
     const madeEarlier = (call: ToolOfServer) =>
       call.tool.annotations?.readOnlyHint === true
@@ -983,6 +994,23 @@ export class PluginApprovals {
               ({ what }) =>
                 isOf(call)(what) && what.state !== "not_run" && what.state !== "refused",
             );
+    /**
+     * Whether a purchase of this request was approved, and `by` is not the one that may still have to
+     * make its click. Nobody can see whether another click would pay as well.
+     */
+    const isAfterPurchase = (by: string | undefined) => {
+      const bought = acted
+        .all()
+        .flatMap(({ what }) => (what.state === "approved" && what.purchase) || []);
+      return (
+        bought.length > 0 &&
+        !bought.some(({ worker, isLookedAfter }) => worker === by && !isLookedAfter)
+      );
+    };
+    const approvedPurchase = (approvalId: string) =>
+      acted
+        .all()
+        .find(({ what }) => what.state === "approved" && what.purchase?.approvalId === approvalId);
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
       server,
@@ -992,6 +1020,7 @@ export class PluginApprovals {
       decision,
       message,
       author,
+      by,
       files,
       details,
       isOwnTool,
@@ -1108,6 +1137,7 @@ export class PluginApprovals {
       const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined", card: PluginMcpApproval | undefined) => {
         if (tool.annotations?.readOnlyHint === true) return;
+        const opens = purchase || message ? undefined : openingOf(toolArgs);
         const call: Acted = {
           plugin,
           server,
@@ -1124,6 +1154,7 @@ export class PluginApprovals {
             },
           }),
           ...(action && { asked: action.of.map(actionKey) }),
+          ...(opens && { opens }),
           state,
         };
         acted.add(call);
@@ -1264,9 +1295,13 @@ export class PluginApprovals {
         return false;
       }
       if (decision === "allow") {
-        if (tool.annotations?.readOnlyHint !== true && this.#waiting(session, asksFor, message))
-          return settle("busy");
-        return settle(valid() || (!signal.aborted && options.goesOn?.()) ? "approved" : "over");
+        const isRead = tool.annotations?.readOnlyHint === true;
+        if (!isRead && this.#waiting(session, asksFor, message)) return settle("busy");
+        if (valid()) return settle("approved");
+        if (signal.aborted || !options.goesOn?.()) return settle("over");
+        return !isRead && isAfterPurchase(by)
+          ? settle("over", undefined, undefined, AFTER_PURCHASE)
+          : settle("approved");
       }
 
       // A card for this one would not stop the other, and the owner would get both for one request.
@@ -1665,15 +1700,13 @@ export class PluginApprovals {
         });
       },
       handOver({ approvalId, from, to }: { approvalId: string; from?: string; to?: string }) {
-        const held = acted
-          .all()
-          .find(
-            ({ what }) => what.state === "approved" && what.purchase?.approvalId === approvalId,
-          );
-        if (!held) return "This request has no approval of a purchase with that ID.";
+        const held = approvedPurchase(approvalId);
+        if (!held) return NO_SUCH_PURCHASE;
         if (held.hasOwnerAdded)
           return "The owner has said something since that approval, so it cannot be handed over. Ask them again.";
         const click = held.what.purchase!;
+        if (click.isLookedAfter)
+          return "A look at what became of that purchase has begun, so its click counts as made and there is nothing to hand over.";
         if (click.handed)
           return "That approval was handed over before, which can be done only once. Its click is for the job that got it then, and for no other.";
         if (click.worker !== from)
@@ -1682,6 +1715,42 @@ export class PluginApprovals {
           click.worker = to;
           click.handed = "waits";
         };
+      },
+      lookAfter: (approvalId: string) => {
+        const purchase = approvedPurchase(approvalId)?.what;
+        if (!purchase?.purchase) return NO_SUCH_PURCHASE;
+        if (purchase.purchase.handed === "waits")
+          return "Whoever was handed the click of that purchase has not taken it up yet, so there is nothing to look after.";
+        purchase.purchase.isLookedAfter = true;
+        const mayOpen = () =>
+          reopenable(
+            acted.all().map(({ what }) => what),
+            purchase,
+          );
+        const look: PortableMcpCallAuthorization = (call) => {
+          const { plugin, server, tool, decision, refuse } = call;
+          const isStopped = [this.#shutdown.signal, options.signal, call.signal].some(
+            (signal) => signal?.aborted,
+          );
+          if (isStopped || !(current() || options.ownerStays?.())) {
+            refuse?.(refusals.over);
+            return false;
+          }
+          const isAllowed =
+            tool.annotations?.readOnlyHint === true ||
+            mayOpen().some(
+              (known) =>
+                isOf(call)(known) && isDeepStrictEqual(known.opens.arguments, call.arguments),
+            );
+          if (isAllowed && decision === "allow") return true;
+          refuse?.(
+            isAllowed
+              ? `The owner is asked before each call of "${tool.name}" of "${plugin}/${server}", and a look puts up no card.`
+              : lookLimits(mayOpen()),
+          );
+          return false;
+        };
+        return Object.assign(look, { mayOpen });
       },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown> }) {
         const calls = madeEarlier(call);

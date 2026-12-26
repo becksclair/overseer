@@ -329,7 +329,7 @@ const jobAlerts = new JobAlerts({
   ledger,
   callActive: () => false,
   mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
-  workers: () => ({ running: false, onCard: false, finished: [] }),
+  workers: () => ({ running: false, onCard: false, onlyLooks: false, finished: [] }),
   leftForCall: (_sessionId, note) => note,
   onSaved(sessionId, dedupeKey) {
     report({ saved: dedupeKey });

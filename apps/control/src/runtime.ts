@@ -6338,7 +6338,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sessionId,
         ledger.currentGenerations(sessionId),
         jobId,
-      ) ?? { running: false, onCard: false, finished: [] },
+      ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     tell: (work) => ownPosts.offer(work),
     isOutOfReach: (work) => isOwnerOnCall() && callsFor(work).length === 0,
     itemSources: ({ errandId, dedupeKey, sessionId }) => {

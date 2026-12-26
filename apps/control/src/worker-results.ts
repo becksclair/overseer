@@ -455,10 +455,12 @@ export class WorkerResultStore {
       taskId?: string;
       /** A follow-up without it goes on with what the worker was started for. */
       about?: string;
+      /** What to tell of this turn if nobody records how it ended. */
+      ifBrokenOff?: string;
     } = {},
   ): number {
     const { agentId, voiceSessionId, threadGeneration } = worker;
-    const { source, profile, requestedTier, taskId, about } = options;
+    const { source, profile, requestedTier, taskId, about, ifBrokenOff } = options;
     if (profile)
       this.#db().run("INSERT OR IGNORE INTO brain_profile_workers (thread_id) VALUES (?)", [
         `subagent:${agentId}`,
@@ -466,8 +468,8 @@ export class WorkerResultStore {
     const { lastInsertRowid } = this.#db().run(
       `INSERT INTO brain_worker_runs
        (agent_id, voice_session_id, thread_generation, state, project, profile, requested_tier,
-        task_id, about, started_at)
-       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, COALESCE(?, (SELECT about FROM brain_worker_runs
+        task_id, error, about, started_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, COALESCE(?, (SELECT about FROM brain_worker_runs
          WHERE agent_id = ? ORDER BY seq DESC LIMIT 1)), ?)`,
       [
         agentId,
@@ -477,6 +479,7 @@ export class WorkerResultStore {
         profile ?? null,
         requestedTier ?? null,
         taskId ?? null,
+        ifBrokenOff ?? null,
         clean(about),
         agentId,
         new Date().toISOString(),
@@ -530,7 +533,7 @@ export class WorkerResultStore {
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, decision = ?, reference = ?, uncertain = ?,
-         sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
+         error = NULL, sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
       [
         report.outcome,
         clean(report.decision),

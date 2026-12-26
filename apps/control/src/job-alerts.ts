@@ -58,6 +58,8 @@ export type JobWorkers = {
   running: boolean;
   /** All that still run wait for the owner to answer a card, which can take them long. */
   onCard: boolean;
+  /** All that still run look later at what became of a purchase, which can take them long too. */
+  onlyLooks: boolean;
   /** Oldest first. Workers that were stopped on purpose are left out. */
   finished: ReadonlyArray<{
     at: string;
@@ -312,7 +314,7 @@ export class JobAlerts {
     const readWorkers = () => this.options.workers(sessionId, key);
     const workers = readWorkers();
     // The answer is not complete while they work, and their end brings this back here.
-    if (workers.running && !workers.onCard) return;
+    if (workers.running && !workers.onCard && !workers.onlyLooks) return;
     // What finished in this very millisecond could not be told from what follows it.
     if (workers.running && workers.finished.some(({ at }) => at === checkedAt)) {
       await Bun.sleep(1);
@@ -404,9 +406,11 @@ export class JobAlerts {
     // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
     const outcome = (reports: string[]) =>
       [hasFailed && wholeReply(answer, forVoice), ...reports].filter(Boolean).join("\n\n");
-    const stillOpen = workers.running
+    const stillOpen = workers.onCard
       ? "Another part of it waits for the owner to answer a card."
-      : undefined;
+      : workers.running
+        ? "A worker still looks at what became of the purchase, and tells what it finds by itself."
+        : undefined;
     const readable = isReadable();
     const offered = stateOf(workers.finished);
     this.options.tell({
@@ -429,6 +433,7 @@ export class JobAlerts {
           readable === isReadable() &&
           now.running === workers.running &&
           now.onCard === workers.onCard &&
+          now.onlyLooks === workers.onlyLooks &&
           !callActive(sessionId) &&
           stateOf(now.finished) === offered &&
           // What was said on a call since then may have told it, which the next check finds out.

@@ -43,6 +43,7 @@ import {
   evaluatePluginToolPermission,
   type PortableMcpCallAuthorization,
   type PortableMcpPool,
+  type PurchaseLook,
 } from "./portable-mcp-pool.ts";
 import {
   defaultPortablePluginRoots,
@@ -51,7 +52,8 @@ import {
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
 import { CLICK_HANDED } from "./purchase.ts";
-import { HAND_OVER_FIELD } from "./purchase-order.ts";
+import { LOOK_BROKE_OFF } from "./purchase-look.ts";
+import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
@@ -187,6 +189,20 @@ const handOverSchema = z
     `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click: after a click there is nothing to hand over, and never do it if you cannot tell. It can be done once, and the click is only that worker's then.`,
   );
 
+const lookSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .optional()
+  .describe(
+    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. That worker can only read. It waits between its looks for as long as it decides, also after this request or call has ended, and its report reaches the owner. It always runs in the background.`,
+  );
+
+const noLook = (reason: string) => ({
+  kind: "denied" as const,
+  reason: `No look was started. ${reason}`,
+});
+
 const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
   message: z
@@ -224,6 +240,7 @@ const spawnAgentArgsSchema = z.strictObject({
       "The material this job is about. It binds the result to that project, and a later revision marks earlier results out of date.",
     ),
   [HAND_OVER_FIELD]: handOverSchema,
+  [LOOK_FIELD]: lookSchema,
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -475,6 +492,10 @@ type LiveSubagent = {
   namedFrom?: Sources;
   /** Its results go through `report_result`. */
   files: boolean;
+  /** What it may do for as long as it lives, if it only looks at what became of a purchase. */
+  look?: PurchaseLook | undefined;
+  /** Overseer or its plugin stops, and nobody has called the job off. */
+  isBrokenOff?: boolean;
   /** The row of its last run, if it files results. */
   runId?: number | undefined;
   /** The request that gave it its present instruction. It belongs to that one alone. */
@@ -989,10 +1010,12 @@ export class BrainSubagentCoordinator {
     const workers = this.results.forJob(voiceSessionId, generations, taskId);
     const results = this.workerResults(voiceSessionId, generations) ?? [];
     const running = workers.filter((worker) => worker.running);
+    const others = running.filter(({ agentId }) => !this.#live.get(agentId)?.look);
+    const isOnCard = others.every(({ agentId }) => this.isAwaitingApproval(agentId));
     return {
       running: running.length > 0,
-      onCard:
-        running.length > 0 && running.every(({ agentId }) => this.isAwaitingApproval(agentId)),
+      onCard: others.length > 0 && isOnCard,
+      onlyLooks: running.length > 0 && others.length === 0,
       finished: workers
         .flatMap(({ agentId }) => {
           const result = results.find(({ handle }) => handle === agentId);
@@ -1003,7 +1026,10 @@ export class BrainSubagentCoordinator {
             ...(result.drafts ?? []).map(draftText),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
-            result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
+            result.outcome === "failed" &&
+              (result.error === LOOK_BROKE_OFF
+                ? LOOK_BROKE_OFF
+                : `A part of it failed. ${result.error ?? ""}`.trim()),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
@@ -1620,7 +1646,7 @@ export class BrainSubagentCoordinator {
     void this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
-    await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+    await Promise.all(matching.map((entry) => this.#breakOff(entry)));
     for (const session of this.results.sessionsWithPlugin(pluginName)) this.#notifyChanged(session);
   }
 
@@ -1628,7 +1654,7 @@ export class BrainSubagentCoordinator {
     void this.invalidatePluginInventory();
     this.#allPluginsCloseEpoch += 1;
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.length > 0);
-    await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+    await Promise.all(matching.map((entry) => this.#breakOff(entry)));
     for (const session of this.results.sessionsWithPlugin()) this.#notifyChanged(session);
   }
 
@@ -1639,7 +1665,7 @@ export class BrainSubagentCoordinator {
     void this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
-    await Promise.all(all.map((entry) => this.#closeLive(entry, true)));
+    await Promise.all(all.map((entry) => this.#breakOff(entry, true)));
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
@@ -2066,6 +2092,20 @@ export class BrainSubagentCoordinator {
       };
     }
 
+    const purchase = input[LOOK_FIELD];
+    let look: PurchaseLook | undefined;
+    if (purchase) {
+      if (agentType !== "plugin")
+        return noLook("It needs a plugin that can read the page, named in `plugins`.");
+      if (input[HAND_OVER_FIELD]) return noLook("A worker either makes the click or looks later.");
+      if (!mayRead) return noLook("Its report could not reach the owner from this session.");
+      const allowed = authorizePluginCall?.lookAfter?.(purchase);
+      if (typeof allowed !== "function")
+        return noLook(allowed ?? "There are no approval cards in this session.");
+      look = allowed;
+    }
+    const authorizeCalls = look ?? authorizePluginCall;
+
     // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
     this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
     const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
@@ -2182,12 +2222,13 @@ export class BrainSubagentCoordinator {
           store: this.#options.store,
           authorize: authorizeWorker(
             () => liveRef,
-            authorizePluginCall,
+            authorizeCalls,
             () => this.#notifyChanged(sessionId),
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
+          look,
         });
         if (isSpawnInvalidated()) {
           await pluginRuntime.close().catch(() => undefined);
@@ -2229,7 +2270,8 @@ export class BrainSubagentCoordinator {
         ),
         operator,
         pluginRuntime,
-        currentAuthorize: authorizePluginCall,
+        currentAuthorize: authorizeCalls,
+        look,
         checking: 0,
         awaitingApproval: new Set(),
         awaitingTurn: new Set(),
@@ -2247,6 +2289,7 @@ export class BrainSubagentCoordinator {
         taskName: input.task_name,
         agentType,
         plugins: requestedPlugins,
+        ...(look && { [LOOK_FIELD]: purchase }),
         ...(handed.length > 0 && { files: handed.map(({ ref }) => ref) }),
         ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
         model: `${model.instanceId}/${model.model}`,
@@ -2279,7 +2322,7 @@ export class BrainSubagentCoordinator {
             : { name, failed: noPhoto },
         );
       const madeCopies = photoCopies.length > 0 && { photoCopies };
-      if (input.wait === false) {
+      if (input.wait === false || look) {
         const record = this.#options.store.get(agentId);
         if (!record)
           return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -2448,7 +2491,7 @@ export class BrainSubagentCoordinator {
         };
       }
 
-      live.currentAuthorize = authorizePluginCall;
+      live.currentAuthorize = live.look ?? authorizePluginCall;
       const approvalId = input[HAND_OVER_FIELD];
       const kept = approvalId && handClick(live, approvalId);
       if (kept) return { kind: "denied" as const, reason: `Not delivered. ${kept}${gone()}` };
@@ -2565,6 +2608,10 @@ export class BrainSubagentCoordinator {
         denied: `Subagent "${agentId}" is ${record.status} and cannot be resumed. Spawn a new one with spawn_agent.`,
       };
     }
+    if (this.#options.store.wasStartedWith(agentId, LOOK_FIELD))
+      return {
+        denied: `Subagent "${agentId}" only looked at what became of a purchase. That ended with the approval, so it cannot be resumed.`,
+      };
     if (this.#closed) return { denied: `Subagent "${agentId}" is no longer active.` };
 
     const activeCount = [...this.#live.values()].filter(
@@ -2807,12 +2854,15 @@ export class BrainSubagentCoordinator {
   }
 
   /** Ends the turn's row. A result the worker filed stands, even when the turn then broke off. */
-  #settleRun(agentId: string, run: number) {
+  #settleRun({ agentId, look, isBrokenOff }: LiveSubagent, run: number) {
     const record = this.#options.store.get(agentId);
     if (!record) return;
     const { status, lastError } = record;
-    const state = status === "completed" ? "unfiled" : status === "failed" ? "failed" : "cancelled";
-    const settled = this.results.settle(run, state, lastError ?? undefined);
+    // Nobody called a look off that broke off, and the owner still waits for its answer.
+    const hasFailed = status === "failed" || (look && isBrokenOff && status !== "completed");
+    const state = status === "completed" ? "unfiled" : hasFailed ? "failed" : "cancelled";
+    const error = look && hasFailed ? LOOK_BROKE_OFF : (lastError ?? undefined);
+    const settled = this.results.settle(run, state, error);
     if (!settled && status === "failed")
       this.#options.store.updateStatus(agentId, "completed", { lastError: null });
   }
@@ -2832,7 +2882,13 @@ export class BrainSubagentCoordinator {
       live.files && source
         ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
         : request;
-    const runId = live.files ? this.results.begin(live, details) : undefined;
+    const runId = live.files
+      ? this.results.begin(live, {
+          ...details,
+          // It stands if the daemon is gone before it can record how this ended.
+          ...(live.look && { ifBrokenOff: LOOK_BROKE_OFF }),
+        })
+      : undefined;
     live.runId = runId;
     live.taskId = details.taskId;
     const tools =
@@ -2975,7 +3031,7 @@ export class BrainSubagentCoordinator {
       } finally {
         live.pluginRuntime?.resetTurn();
         await iterator?.return?.(undefined).catch(() => undefined);
-        if (runId !== undefined) this.#settleRun(live.agentId, runId);
+        if (runId !== undefined) this.#settleRun(live, runId);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
         this.#notifyChanged(live.voiceSessionId);
@@ -3051,6 +3107,12 @@ export class BrainSubagentCoordinator {
       deadline.clear();
       parentSignal?.removeEventListener("abort", onParentAbort);
     }
+  }
+
+  /** Closes a worker although nobody has called its job off. */
+  #breakOff(live: LiveSubagent, resumable = false): Promise<void> {
+    live.isBrokenOff = true;
+    return this.#closeLive(live, resumable);
   }
 
   async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {

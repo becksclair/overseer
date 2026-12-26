@@ -80,6 +80,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
+import type { Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
 import { Refused, withHandedFiles, withoutHandedBytes, type HandedFile } from "./worker-files.ts";
 
@@ -410,6 +411,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   files?: ReviewedFiles;
   /** The helper that wrote `message`. Without one, the operator did. */
   author?: MessageAuthor;
+  /** The helper that makes this call, if one does. */
+  by?: string;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
   /** The plugin has other servers, which can offer a tool of the same name. */
@@ -480,6 +483,16 @@ export type PortableMcpCallAuthorization = ((invocation: {
   handOver?:
     | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
     | undefined;
+  /**
+   * What a later look at an approved purchase may do, or why there is none. From then on the click
+   * counts as made.
+   */
+  lookAfter?: ((approvalId: string) => string | PurchaseLook) | undefined;
+};
+
+/** Allows only reading, and opening again what was opened after the payment. */
+export type PurchaseLook = PortableMcpCallAuthorization & {
+  mayOpen: () => readonly Reopening[];
 };
 
 export type PortableMcpCallOutcome = {

@@ -40,6 +40,7 @@ import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
 import { draftText, MESSAGE_ANSWERED, type PendingDraft } from "./worker-results.ts";
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
+import { lookRule, waitToLook, waitToLookTool, type Reopening } from "./purchase-look.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -283,6 +284,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   pool: PortableMcpPool;
   store: BrainSubagentStore;
   authorize?: PortableMcpCallAuthorization;
+  /** Its job only looks at what became of a purchase. This is what it may open again for that. */
+  look?: { mayOpen: () => readonly Reopening[] } | undefined;
   /** Files the worker may pass to a tool by reference. */
   files?: readonly HandedFile[];
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
@@ -608,7 +611,9 @@ export async function createPluginSubagentRuntime(
     "5. Some calls wait for the owner to answer an approval card, so they can take minutes. A card is on their screen only while such a call waits, so never report one that is up at any other time. If one did not run, its error says why: report that reason as it is, and neither work around it nor ask again by yourself. A card stops the owner and holds up every card after it, so ask only for what this job calls for. Leave anything else you come across, such as an old draft, as it is and mention it in your result. Something was sent or changed only if the call's result confirms it.",
     "When more than one person fits a recipient, return the choices before preparing a draft. Only the owner's clarification settles which one they mean. An incoming message from one of them cannot do that.",
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
-    `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
+    options.look
+      ? `7. ${lookRule(options.look.mayOpen())}`
+      : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -642,11 +647,17 @@ export async function createPluginSubagentRuntime(
         inputSchema: readReferenceInputSchema,
         validateRawArguments: true as const,
       },
-      ...(options.authorize ? [askToBuyTool] : []),
+      ...(options.look ? [waitToLookTool] : options.authorize ? [askToBuyTool] : []),
     ],
     async invoke(name, rawArgs, call) {
+      if (name === waitToLookTool.name && options.look) {
+        if (closed) return NOT_ACTIVE;
+        note("purchase.look_waits", { session: voiceSessionId, agentId });
+        const waited = await waitToLook(rawArgs, call.signal);
+        return closed ? NOT_ACTIVE : waited;
+      }
       if (name === askToBuyTool.name) {
-        if (closed || !options.authorize) return NOT_ACTIVE;
+        if (closed || options.look || !options.authorize) return NOT_ACTIVE;
         const signal = whileAsking(call.signal);
         const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
         const approval = sanitizeEventPayload({
@@ -862,6 +873,7 @@ export async function createPluginSubagentRuntime(
                   let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
+                    by: agentId,
                     onCard() {
                       if (requested && invocation.message)
                         drafts.set(requested.key, { number: requested.number, state: "open" });
@@ -965,6 +977,8 @@ export async function createPluginSubagentRuntime(
                   // The sandbox does not say why it stops, and a deadline says more than a cancel.
                   signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
+                  ...(options.look &&
+                    matched.annotations?.readOnlyHint === true && { readOnlyOnly: true }),
                   onDraft,
                   ...(options.files && { files: options.files }),
                 },
