@@ -117,14 +117,18 @@ If nothing was read for a reply, `read` is empty and the line says so. Otherwise
 
 Title and summary show on calls for the owner's own calls whose sources are known, and for `owner_memory` pointers. Everything else stays a handle. The titles have their own budget of 2,400 bytes on top of the one for handles, so they displace none. A title from another session lends its kinds to the call, as carried labels without names or IDs.
 
-**Recaps by source.** Almost every call knows a calendar entry, a note or a place, so calling the whole recap outside text would leave nothing of any call. A recap of a call with the owner that has a list of labels says instead what it draws on, as in "(from calendar, notes)". `isNamedRecap` decides that. It changes four things:
+**Recaps by source.** Almost every call knows a calendar entry, a note or a place, so calling the whole recap outside text would leave nothing of any call. A recap of a call with the owner that has a list of labels says instead what it draws on, as in "(from calendar, notes)". `isNamedRecap` decides that. It changes three things:
 
 - **Lists.** Its line on a call has those kinds in place of `[UNTRUSTED external]`. The list is still sent as outside background, inside the fence of the connection.
 - **Quick look-up.** What is looked up unasked for a call also finds such recaps of other sessions, each inside its own fence. Recaps that cannot say what they draw on, and everything else from outside, are found only when asked for.
-- **Typed requests** get its words among the recaps of what was too much to repeat. The thread counts them as `background`, as it does a reply that read those sources.
-- **The call that is told of it** takes over its labels and is not made private by it. It is still no fork checkpoint (`heardOutside`), because the recording holds what it was told.
+- **Typed requests** get its words among the recaps of what was too much to repeat. The thread counts them as `background` if the recap is outside text, whatever its labels name.
 
-It stays outside text in every other way: a recap that can hold someone else's words has the trust `untrusted_external`, whatever its call began with (`holdsOutsideText`: any label except `memory` and `session`), so opening it fences it and counts as outside text for the request. Recaps that are `kept-out` or `unknown`, from before labels, or of a call with someone else are handled as before. What the owner said on the last call of a session (`recallVoiceTurns`) is found whatever else that call heard, because nothing but the owner's own words is given.
+It stays outside text in every other way, so opening it fences it. Two things give a recap the trust `untrusted_external`:
+
+- **Its labels**, if they name anything except `memory` and `session` (`holdsOutsideText`). Recaps that were saved before this rule are marked when the ledger is opened.
+- **Its call**, if that was told outside text, also in the recap of an earlier call (`tellsOutsideRecap`). Labels alone would lose this. A memory that someone else wrote is still a `memory`, and its writer's name ends with the turn. The title of a job can repeat what a recap said before any reply has a label.
+
+So a recap can be outside text without naming anything outside. It then says "(may repeat something from outside whose source was not recorded)". A call that is told such a recap is no fork checkpoint either, because the recording holds what it was told. Recaps that are `kept-out` or `unknown`, from before labels, or of a call with someone else are handled as before. What the owner said on the last call of a session (`recallVoiceTurns`) is found whatever else that call heard, because nothing but the owner's own words is given.
 
 The Brain keeps today's handles, byte for byte. Its titles move to stage 3. Today it does legwork for the voice and has handles, peek and search. The index matters to it once it is the main thread, which gets its own shape then. Showing titles now would mean blanking inputs and reasoning run by run after a withdrawal, the piecemeal editing that #612 abandoned because it kept leaking. It would also add approval cards and block `node_repl`.
 

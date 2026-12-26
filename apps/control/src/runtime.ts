@@ -138,8 +138,6 @@ import {
 } from "./context-pointer-peek.ts";
 import {
   computePointerIndexDelta,
-  isNamedRecap,
-  isUntrustedPointerTrust,
   pointerSources,
   saysUnknown,
   pointersToldInIndex,
@@ -312,8 +310,8 @@ import {
   recordedSources,
   recordSources,
   snapshotSources,
+  tellsOutsideRecap,
   hiddenReplies,
-  holdsOutsideText,
   isHiddenTask,
   askedSources,
   recapLinks,
@@ -2013,11 +2011,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     privateStartup?: boolean;
     /** Until it hung up it was told what is in another session, which that session can take back. */
     heardOthers?: boolean;
-    /**
-     * It was told a recap that draws on outside sources, so no other call goes on with its
-     * recording. Its labels say which, so this alone does not make its own recap outside text.
-     */
-    heardOutside?: boolean;
     /** What her turns until now drew on. */
     spoken: ContextSources;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
@@ -3529,7 +3522,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !connection.closedAtMs ||
       connection.privateStartup ||
       connection.heardOthers ||
-      connection.heardOutside ||
       connection.providerSessionId !== id ||
       readCleared(ledger.database, sessionId).legs.has(id) ||
       !canPeekContext(sessionId)
@@ -8143,15 +8135,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const privateStartup = Boolean(
                 surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
+                tellsOutsideRecap(ledger.database, ownerBriefing?.included.get("episodes")) ||
                 (typed && drawsOnOutside(typed.sources)) ||
                 existingConnection?.privateStartup ||
                 recoveringMediaConnection?.privateStartup ||
                 analysisSwap !== undefined,
-              );
-              const heardOutside = Boolean(
-                existingConnection?.heardOutside ||
-                recoveringMediaConnection?.heardOutside ||
-                tellsOutsideRecap(sessionId, ownerBriefing?.included.get("episodes")),
               );
               const effectiveToolContext = existingConnection?.toolContext ?? toolContext;
               let connection: OpenAiConnection;
@@ -8176,7 +8164,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 standardOwner &&
                 !evalSource &&
                 !privateStartup &&
-                !heardOutside &&
                 captured.allTasksTerminal &&
                 !!effectiveToolContext &&
                 canPeekContext(sessionId);
@@ -8450,7 +8437,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       providerSessionId: call.providerSessionId,
                       providerSessionIds: mergedProviderSessionIds,
                       privateStartup,
-                      heardOutside,
                       sessionChannel: resolvedSessionChannel,
                       state: "ready",
                       standby: false,
@@ -8479,7 +8465,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       lastTurnAtMs: recoveringMediaConnection?.lastTurnAtMs,
                       ambient,
                       privateStartup,
-                      heardOutside,
                       spoken: recoveringMediaConnection?.spoken ?? new ContextSources(),
                       ...(recoveringMediaConnection?.lastKnownRegister
                         ? { lastKnownRegister: recoveringMediaConnection.lastKnownRegister }
@@ -11259,12 +11244,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               return false;
             const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
             if (tellable.size === named.length)
-              return noteWords(
-                connection,
-                call,
-                worded,
-                worded.filter(({ trust }) => isUntrustedPointerTrust(trust)),
-              );
+              return noteWords(connection, call, worded, { isPrivate: index.hasUntrusted });
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
               delete connection.pointerSnapshot;
@@ -11303,27 +11283,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const limitUnrecorded = (sessionId: string, providerSessionId: string) =>
     setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, "unrecorded"));
 
-  /** Asked of each recap by itself, since one that is unknown would hide what the others say. */
-  const tellsOutsideRecap = (sessionId: string, items: readonly AmbientItem[] = []) =>
-    items.some((item) =>
-      holdsOutsideText(ambientSources(ledger.database, sessionId, "episodes", [item])),
-    );
-
   /**
    * Asked last before the words of pointers are sent, since what is never sent makes no call private
    * and limits nothing. Always true, so that it can end a check of whether to send.
-   *
-   * Outside text makes the call private, except in a recap that says what it draws on: the call
-   * takes over those labels.
    */
   const noteWords = (
     connection: OpenAiConnection,
     { voiceSessionId, providerSessionId }: CallIdentity,
     pointers: readonly ContextPointer[],
-    outside: readonly ContextPointer[],
+    { isPrivate }: { isPrivate: boolean },
   ): true => {
-    if (outside.length > 0) connection.heardOutside = true;
-    if (!outside.every(isNamedRecap)) connection.privateStartup = true;
+    if (isPrivate) connection.privateStartup = true;
     if (pointers.some(saysUnknown)) limitUnrecorded(voiceSessionId, providerSessionId);
     return true;
   };
@@ -11405,9 +11375,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             if (isCurrent()) {
               // Only now is it sure to be sent, and a limit holds for the whole call.
               if (isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
-              if (!withdraws && message.trust !== "owner_memory") connection.privateStartup = true;
-              if (!withdraws && source === "episodes" && tellsOutsideRecap(sessionId, items))
-                connection.heardOutside = true;
+              if (
+                !withdraws &&
+                (message.trust !== "owner_memory" ||
+                  (source === "episodes" && tellsOutsideRecap(ledger.database, items)))
+              )
+                connection.privateStartup = true;
               return true;
             }
             // What it was made from is outdated, perhaps only in part.
@@ -11754,7 +11727,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (hits.length === 0) return;
     const key = JSON.stringify(hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]));
     if (connection.deliveredPeeks?.has(key)) return;
-    const outside = hits.filter((hit) => hit.privateContext).map(({ pointer }) => pointer);
+    const isPrivate = hits.some((hit) => hit.privateContext);
     const found = hits.map(({ pointer }) => pointer);
     const { pointerBinding } = connection;
     options.openAiRealtime?.addBackground?.({
@@ -11766,7 +11739,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         )
           return false;
         const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, found);
-        if (tellable.size === found.length) return noteWords(connection, call, found, outside);
+        if (tellable.size === found.length)
+          return noteWords(connection, call, found, { isPrivate });
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
           queueMicrotask(() =>
@@ -11783,7 +11757,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       brief: fastPeekText(hits),
       restsOn: { pieces: found },
       volatile: true,
-      trust: outside.length > 0 ? "untrusted" : "owner_memory",
+      trust: isPrivate ? "untrusted" : "owner_memory",
       sources: joinSources(
         toldPointers(found).map((pointer) =>
           sourcesOfPointer(pointer, pointer.trust, pointer.parentSessionId !== call.voiceSessionId),

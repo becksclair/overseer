@@ -131,6 +131,22 @@ export function ambientSources(
 }
 
 /**
+ * Whether a briefing with these recaps tells someone else's words. That goes by the trust of each
+ * recap, because its labels do not always say so: a memory that someone else wrote is a memory.
+ */
+export const tellsOutsideRecap = (
+  database: Database,
+  items: readonly Pick<AmbientItem, "key">[] = [],
+): boolean =>
+  database
+    .query(`
+      SELECT 1 FROM context_pointers
+      WHERE kind IN ('episode', 'live_fork') AND trust != 'owner_memory'
+        AND ref_id IN (SELECT value FROM json_each(?)) LIMIT 1
+    `)
+    .get(JSON.stringify(items.map(({ key }) => key))) !== null;
+
+/**
  * The outside sources behind each task, spoken turn, helper and saved Brain message. Pointers keep
  * the sources of the work they stand for, because a call reads many of them.
  */
