@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { typedOutcome } from "./live-awareness-lab.ts";
+import { closeAll, typedOutcome } from "./live-awareness-lab.ts";
 
 /**
  * An app connection with these cards up one after another. Her work on the message ends once none is
@@ -71,4 +71,15 @@ test("a card already answered is not answered again while the daemon still shows
   const answered = new Set(["send"]);
   await expect(typedOutcome(phone, "asked", undefined, answered)).rejects.toThrow("her answer");
   expect(phone.answers).toEqual([]);
+});
+
+test("a lab the wall could not clean up after closes everything and does not close quietly", async () => {
+  const closed: string[] = [];
+  const unclean = Promise.reject(new Error("nothing in its folders is to be read"));
+  unclean.catch(() => undefined);
+  const closers = [() => closed.push("first"), () => Promise.reject(new Error("its own fault"))];
+  await expect(closeAll(closers, { exited: unclean })).rejects.toThrow("is to be read");
+  expect(closed).toEqual(["first"]);
+  await closeAll([() => closed.push("again")], { exited: Promise.resolve(0) });
+  expect(closed).toEqual(["first", "again"]);
 });

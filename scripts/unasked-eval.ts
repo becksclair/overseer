@@ -10,7 +10,6 @@
  * The product cannot wake by itself yet and exports no connected trace, so no scene can pass here.
  * See docs/testing/unasked-help-scenes.md.
  */
-import { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -201,7 +200,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     // Her own model's calls are in the lab's ledger, which goes with the lab.
     const own = paidExtras();
     try {
-      using ledger = new Database(labDatabase(join(lab.home, "ledger.sqlite")), { readonly: true });
+      using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
       own.addLedger(ledger);
     } catch (error) {
       console.error("  Her own model's calls are not in the spend:", error);

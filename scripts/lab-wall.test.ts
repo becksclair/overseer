@@ -5,7 +5,9 @@
  */
 import { afterAll, expect, spyOn, test } from "bun:test";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   open,
@@ -17,14 +19,17 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import type { Ask } from "./lab-wall-probe.ts";
 import {
   assertWall,
+  emptySandbox,
   labDatabase,
-  labPath,
+  labText,
+  labTextIfThere,
+  labWrite,
   spawnWalled,
   WALLED_PROJECT,
   WALLED_SKY_CUA,
@@ -71,16 +76,108 @@ test("a path with a link or a pipe in any part of it is not followed", async () 
   await symlink(elsewhere, join(folder, "folder"));
   await symlink(join(elsewhere, "ledger.sqlite"), join(folder, "plain", "file"));
   Bun.spawnSync(["mkfifo", join(folder, "pipe")]);
-  for (const path of [["folder"], ["folder", "ledger.sqlite"], ["plain", "file"], ["pipe"]])
-    expect(() => labPath(folder, ...path)).toThrow("is not followed");
-  expect(labPath(folder, "plain", "not-there-yet")).toBe(join(folder, "plain", "not-there-yet"));
-  // SQLite reads and writes the files beside a database by their names.
-  await writeFile(join(folder, "ledger.sqlite"), "");
-  const database = join(folder, "ledger.sqlite");
-  expect(labDatabase(database)).toBe(database);
-  await symlink(join(elsewhere, "ledger.sqlite"), `${database}-wal`);
-  expect(() => labDatabase(database)).toThrow("is not followed");
+  for (const path of ["folder/ledger.sqlite", "plain/file", "pipe"]) {
+    await expect(labText(folder, path)).rejects.toThrow("is not followed");
+    await expect(labTextIfThere(folder, path)).rejects.toThrow("is not followed");
+    await expect(labWrite(folder, path, "ours")).rejects.toThrow("is not followed");
+  }
+  await expect(labText(folder, "../outside")).rejects.toThrow("names nothing");
+  expect(await readdir(elsewhere)).toEqual(["ledger.sqlite"]);
+  expect(await readFile(join(elsewhere, "ledger.sqlite"), "utf8")).toBe("theirs");
+
+  expect(await labTextIfThere(folder, "plain/not-there")).toBeUndefined();
+  await labWrite(folder, "plain/made/note.md", "first");
+  await labWrite(folder, "plain/made/note.md", "second");
+  expect(await labText(folder, "plain/made/note.md")).toBe("second");
+  expect(await readdir(join(folder, "plain", "made"))).toEqual(["note.md"]);
 });
+
+const makeDatabase = (path: string) => {
+  using database = new Database(path);
+  database.run("PRAGMA journal_mode = WAL");
+  database.run("CREATE TABLE t (v TEXT)");
+  database.run("INSERT INTO t VALUES ('a')");
+};
+const readRows = (path: string) => {
+  using database = labDatabase(path);
+  return database.query("SELECT v FROM t").all();
+};
+
+test("a database is opened with no link followed, to it or to what SQLite keeps beside it", async () => {
+  const folder = await scratch(tmpdir(), "lab-database-");
+  const elsewhere = await scratch(tmpdir(), "lab-elsewhere-");
+  const own = join(folder, "own.sqlite");
+  makeDatabase(own);
+  makeDatabase(join(elsewhere, "theirs.sqlite"));
+  expect(readRows(own)).toEqual([{ v: "a" }]);
+  await symlink(join(elsewhere, "theirs.sqlite"), join(folder, "linked.sqlite"));
+  expect(() => readRows(join(folder, "linked.sqlite"))).toThrow("unable to open database file");
+  for (const suffix of ["-wal", "-shm"]) {
+    const victim = join(elsewhere, `victim${suffix}`);
+    await writeFile(victim, "canary");
+    await rm(own + suffix, { force: true });
+    await symlink(victim, own + suffix);
+    expect(() => {
+      using database = labDatabase(own, { readonly: false });
+      database.run("INSERT INTO t VALUES ('b')");
+    }).toThrow("unable to open database file");
+    expect(await readFile(victim, "utf8")).toBe("canary");
+    await rm(own + suffix);
+  }
+  Bun.spawnSync(["mkfifo", `${own}-journal`]);
+  expect(() => labDatabase(own)).toThrow("is not followed");
+});
+
+test.skipIf(!canWall)(
+  "nothing is cleaned while anything is left inside a wall",
+  async () => {
+    const wall = await scratch(tmpdir(), "lab-wall-mark-");
+    await writeFile(join(wall, "hosts"), "");
+    // A sandbox that has outlived what started it: it has the wall's own file and does not end.
+    const left = Bun.spawn(
+      // prettier-ignore
+      ["/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/",
+        "--ro-bind", join(wall, "hosts"), "/etc/hosts", "/bin/sh", "-c", "echo in; exec sleep 600"],
+      { stdout: "pipe" },
+    );
+    await left.stdout.getReader().read();
+    await emptySandbox(basename(wall));
+    expect(await left.exited).toBe(137);
+  },
+  120_000,
+);
+
+test.skipIf(!canWall)(
+  "folders the wall cannot clean are set aside, so that nothing reads them",
+  async () => {
+    const home = await scratch(tmpdir(), "lab-wall-home-");
+    const lab = await scratch("/var/tmp", "lab-wall-root-");
+    const evidence = join(lab, "runs", "one", "private");
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "daemon.log"), "");
+    // A folder the daemon shut against this side, which cleaning cannot look into.
+    const shut =
+      'const fs = require("node:fs"); fs.mkdirSync(process.env.HOME + "/shut/in", { recursive: true }); fs.chmodSync(process.env.HOME + "/shut", 0)';
+    const walled = await spawnWalled({
+      command: ["bun", "--no-env-file", "-e", shut],
+      home,
+      write: [evidence],
+      env: {},
+      calls: [],
+      serves: [],
+      output: 2,
+    });
+    made.push(`${home}.unclean`);
+    try {
+      await expect(walled.exited).rejects.toThrow("nothing in its folders is to be read");
+      expect([existsSync(home), existsSync(evidence)]).toEqual([false, false]);
+      expect(existsSync(join(`${evidence}.unclean`, "daemon.log"))).toBe(true);
+    } finally {
+      await chmod(join(`${home}.unclean`, "shut"), 0o700);
+    }
+  },
+  120_000,
+);
 
 test.skipIf(!canWall)("nothing that would open the wall is mounted", async () => {
   const home = await scratch(tmpdir(), "lab-wall-home-");

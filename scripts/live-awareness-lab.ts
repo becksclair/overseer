@@ -18,10 +18,9 @@
  * Nothing is simulated inside the daemon, and no fixture replaces a live source. A preload
  * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
-import { Database } from "bun:sqlite";
-import { cp, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, open, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
@@ -31,7 +30,15 @@ import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
-import { assertWall, labDatabase, labPath, spawnWalled } from "./lab-wall.ts";
+import {
+  assertWall,
+  labDatabase,
+  labText,
+  labTextIfThere,
+  labWrite,
+  spawnWalled,
+  type Walled,
+} from "./lab-wall.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -346,6 +353,14 @@ export type LabDevice = "phone" | "computer";
 export type LabCall = Awaited<ReturnType<Lab["call"]>>;
 export type Lab = Awaited<ReturnType<typeof openLab>>;
 
+/** Runs what closes a lab, the last opened first, and fails where the wall could not clean up. */
+export async function closeAll(closers: (() => unknown)[], daemon?: Pick<Walled, "exited">) {
+  for (const end of closers.splice(0).toReversed())
+    await Promise.resolve(end()).catch((error: unknown) => console.error("Cleanup:", error));
+  // With folders left unclean the run stops here, and nothing of it is read.
+  await daemon?.exited;
+}
+
 export async function openLab(options: {
   root: string;
   evidence: string;
@@ -369,10 +384,8 @@ export async function openLab(options: {
   const database = join(home, "ledger.sqlite");
   const changes: LabChange[] = [];
   const closers: (() => unknown)[] = [];
-  const close = async () => {
-    for (const end of closers.splice(0).toReversed())
-      await Promise.resolve(end()).catch((error: unknown) => console.error("Cleanup:", error));
-  };
+  let walled: Walled | undefined;
+  const close = () => closeAll(closers, walled);
   /** Noted before it happens, so that nothing can seem to arrive ahead of its cause. */
   const changed = (
     source: string,
@@ -390,16 +403,12 @@ export async function openLab(options: {
 
     const written = {} as Record<Note, string>;
     const writeNote = async (note: Note, text: string) => {
-      const path = labPath(home, "vault", NOTES[note]);
-      await mkdir(dirname(path), { recursive: true });
-      const temporary = join(dirname(path), `.sync-${crypto.randomUUID()}.tmp`);
-      await writeFile(temporary, text);
-      await rename(temporary, path);
+      await labWrite(home, join("vault", NOTES[note]), text);
       written[note] = text;
     };
     for (const [note, text] of Object.entries(day.notes)) await writeNote(note as Note, text);
     for (const [name, text] of Object.entries(day.otherNotes ?? {}))
-      await writeFile(labPath(home, "vault", `${name}.md`), text);
+      await labWrite(home, join("vault", `${name}.md`), text);
 
     const messages: LabMessage[] = day.messages.map(({ chat, text, minutesAgo, read }) => ({
       id: crypto.randomUUID(),
@@ -496,6 +505,7 @@ export async function openLab(options: {
         GOOGLE_APPLICATION_CREDENTIALS: join(home, "no-credentials.json"),
       },
     });
+    walled = daemon;
     closers.push(async () => {
       daemon.kill("SIGTERM");
       await Promise.race([daemon.exited, Bun.sleep(8_000)]);
@@ -507,7 +517,7 @@ export async function openLab(options: {
     });
     // A busy disk can hold up the first migrations for a minute.
     await until("overseerd to listen", 120_000, async () => {
-      const text = await readFile(labPath(evidence, "daemon.log"), "utf8");
+      const text = await labText(evidence, "daemon.log");
       if (daemon.exitCode !== null) throw new Error("overseerd exited: " + text);
       return text.includes("overseerd listening") || undefined;
     });
@@ -767,17 +777,16 @@ export async function openLab(options: {
       async foreignEdits() {
         const edited: string[] = [];
         for (const [note, text] of Object.entries(written)) {
-          const path = labPath(home, "vault", NOTES[note as Note]);
-          const now = await readFile(path, "utf8").catch(() => null);
+          const now = await labText(home, join("vault", NOTES[note as Note])).catch(() => null);
           if (now !== text) edited.push(NOTES[note as Note]);
         }
         return edited;
       },
       /** A note of `otherNotes` as it stands now. */
-      otherNote: async (name: string) => readFile(labPath(home, "vault", `${name}.md`), "utf8"),
+      otherNote: (name: string) => labText(home, join("vault", `${name}.md`)),
       /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
       forTheOwner() {
-        using ledger = new Database(labDatabase(database), { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
@@ -795,7 +804,7 @@ export async function openLab(options: {
       },
       /** What passed between the daemon and the live session since a moment. */
       async sideband(since: number) {
-        const text = await readFile(labPath(evidence, "appended.jsonl"), "utf8").catch(() => "");
+        const text = (await labTextIfThere(evidence, "appended.jsonl")) ?? "";
         const appended: Appended[] = [];
         const received: Record<string, number> = {};
         for (const line of text.split("\n").filter(Boolean)) {
@@ -808,7 +817,7 @@ export async function openLab(options: {
       },
       /** Her saved reminders, the phone inbox and the jobs whose outcome she has not been given. */
       leftForHer() {
-        using ledger = new Database(labDatabase(database), { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
@@ -825,7 +834,7 @@ export async function openLab(options: {
        */
       slowSearchShowing: lookups.hold,
       ledgerEvents(sessionId: string) {
-        using ledger = new Database(labDatabase(database), { readonly: true });
+        using ledger = labDatabase(database);
         // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
         ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
@@ -857,7 +866,7 @@ export async function openLab(options: {
        * failed to is a result too: then the chat keeps every answer.
        */
       async callRead(sessionId: string) {
-        using ledger = new Database(labDatabase(database), { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         const unread = ledger.query<unknown, [string]>(
           "SELECT 1 FROM call_records WHERE voice_session_id = ? AND brief IS NULL",
@@ -871,7 +880,7 @@ export async function openLab(options: {
       /** What was put on running work, and the call records the chat draws its cards from. */
       requestsAndCalls(sessionId: string) {
         // Not read-only: the store of call records creates its own table.
-        using ledger = new Database(labDatabase(database));
+        using ledger = labDatabase(database, { readonly: false });
         ledger.run("PRAGMA busy_timeout = 5000");
         return {
           tasks: ledger
@@ -914,7 +923,7 @@ export async function openLab(options: {
       },
       /** The tools her own runs called in a session, in order. */
       toolCalls(sessionId: string) {
-        using ledger = new Database(labDatabase(database), { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
           .query<{ payload: string }, [string]>(
@@ -1050,7 +1059,7 @@ export async function openLab(options: {
         });
         pendingCard = phone.newestCard;
 
-        await writeFile(labPath(home, "opening.json"), JSON.stringify(caller.opening ?? []));
+        await labWrite(home, "opening.json", JSON.stringify(caller.opening ?? []));
         const startedAt = Date.now();
         const { answerSdp, providerSessionId } = await request<{
           answerSdp: string;
@@ -1129,7 +1138,7 @@ export async function openLab(options: {
       },
     };
   } catch (error) {
-    await close();
+    await close().catch(console.error);
     throw error;
   }
 }

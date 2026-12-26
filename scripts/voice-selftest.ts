@@ -92,10 +92,10 @@
 import { APPARITION_PORT, setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
 import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
-import { readFileSync } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   SUPPORTED_VOICE_LOCALES,
   dbToLinearGain,
@@ -140,7 +140,11 @@ import {
   assertWall,
   isCodexBrainModel,
   labDatabase,
-  labPath,
+  labOpen,
+  labRead,
+  labText,
+  labTextIfThere,
+  labWrite,
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
@@ -1532,7 +1536,7 @@ const SNAPSHOT = `({
 export function createTimeline(database: string, assistantName: string) {
   const seen = new Map<string, TimelineEntry>();
   return (rows: Snapshot["entries"]): TimelineEntry[] => {
-    const ledger = new Database(labDatabase(database), { readonly: true });
+    const ledger = labDatabase(database);
     let events: { id: string; type: string; spoken: string | null }[];
     try {
       // The daemon goes on writing during the call.
@@ -2449,7 +2453,7 @@ export async function copySignIns(from: string, into: string, plugins: readonly 
 export async function readBrainEvidence(scratch: string, database: string) {
   const log: { seq: number }[] = [];
   for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
-    for (const line of (await readFile(labPath(scratch, path), "utf8")).split("\n")) {
+    for (const line of (await labText(scratch, path)).split("\n")) {
       try {
         if (line) log.push(JSON.parse(line));
       } catch {
@@ -2457,7 +2461,7 @@ export async function readBrainEvidence(scratch: string, database: string) {
       }
     }
   }
-  const ledger = new Database(labDatabase(database), { readonly: true });
+  const ledger = labDatabase(database);
   // The daemon still writes. A locked ledger must not cost the evidence of a whole call.
   ledger.run("PRAGMA busy_timeout = 5000");
   try {
@@ -2590,6 +2594,8 @@ export async function placeCall(
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
   const scratch = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-"));
   const database = join(scratch, "ledger.sqlite");
+  // For what this side writes while the daemon runs, and the daemon has no business with.
+  const aside = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-aside-"));
   if (walled) mergedEnv.HOME = scratch;
   const callbackPhone =
     resolvedFixturePhoneTools &&
@@ -2620,6 +2626,9 @@ export async function placeCall(
   let rehearsal: RehearsalLine | undefined;
   let dialedAt: number | undefined;
   const extras = paidExtras();
+  const removeFolders = async () => {
+    for (const folder of [scratch, aside]) await rm(folder, { recursive: true, force: true });
+  };
   const stopChildren = async () => {
     for (const child of children.toReversed()) {
       child.kill("SIGTERM");
@@ -2634,7 +2643,7 @@ export async function placeCall(
   const onSignal = () => {
     page?.close();
     void stopChildren()
-      .then(() => rm(scratch, { recursive: true, force: true }))
+      .then(removeFolders)
       .finally(() => process.exit(1));
   };
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onSignal);
@@ -2692,7 +2701,7 @@ export async function placeCall(
     }
     const token = crypto.randomUUID();
     const daemonPath = join(evidence, "daemon.log");
-    const daemonLog = async () => readFile(labPath(evidence, "daemon.log"), "utf8");
+    const daemonLog = () => labText(evidence, "daemon.log");
     await using daemonOutput = await open(daemonPath, "w", 0o600);
     const preload = rehearsal
       ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")]
@@ -2967,14 +2976,20 @@ export async function placeCall(
         default: string;
       }
     ).default;
-    await using desktopOutput = await open(labPath(evidence, "desktop.log"), "w", 0o600);
+    const { O_WRONLY, O_CREAT, O_TRUNC } = constants;
+    await using desktopOutput = await labOpen(
+      evidence,
+      "desktop.log",
+      O_WRONLY | O_CREAT | O_TRUNC,
+      0o600,
+    );
     children.push(
       Bun.spawn(
         [
           electron,
           resolve(projectRoot, "apps/desktop"),
           ...(process.platform === "linux" ? ["--no-sandbox"] : []),
-          `--user-data-dir=${join(scratch, "electron")}`,
+          `--user-data-dir=${join(aside, "electron")}`,
           `--remote-debugging-port=${debugPort}`,
           "--synthetic-mic",
           ...(selected.apparitionLab || options?.fixturePlugin ? ["--offscreen-lab"] : []),
@@ -2984,7 +2999,7 @@ export async function placeCall(
           cwd: projectRoot,
           env: {
             ...inherited,
-            ...(options?.isolatedHome ? { HOME: scratch } : {}),
+            ...(options?.isolatedHome ? { HOME: aside } : {}),
             ELECTRON_RUN_AS_NODE: undefined,
             OVERSEER_CONTROL_URL: `ws://127.0.0.1:${controlPort}/v1/control`,
             OVERSEER_CONTROL_TOKEN: token,
@@ -3183,7 +3198,7 @@ export async function placeCall(
       // `say` and Siri are only on a Mac.
       const clip =
         process.platform === "darwin" || selected.voice
-          ? await synthesize(text, labPath(scratch, `say-${index}.wav`), selected.voice)
+          ? await synthesize(text, join(aside, `say-${index}.wav`), selected.voice)
           : Buffer.from(
               await readAloud(text, {
                 locale: personaLocale,
@@ -3295,7 +3310,7 @@ export async function placeCall(
             else if ((path === "/say" || path === "/play") && text) {
               const clip =
                 path === "/say"
-                  ? await synthesize(text, labPath(scratch, `say-${clips++}.wav`), selected.voice)
+                  ? await synthesize(text, join(aside, `say-${clips++}.wav`), selected.voice)
                   : Buffer.from(await readFile(text)).toString("base64");
               // Like a person, wait for her to finish rather than talk over her.
               await until(
@@ -3383,7 +3398,7 @@ export async function placeCall(
             break;
           }
           if (selected.dtmfPartnerBridge && phoneToolsLogPath) {
-            const raw = await readFile(phoneToolsLogPath, "utf8").catch(() => "");
+            const raw = (await labTextIfThere(scratch, basename(phoneToolsLogPath))) ?? "";
             const digitsList = parseDtmfDigitsFromTelemetry(raw);
             for (const digits of digitsList.slice(dtmfNotified)) {
               await sendPartnerInstruction(
@@ -3574,38 +3589,42 @@ export async function placeCall(
         return found.length >= expectedSegments ? found : undefined;
       }).catch(() => listWavs())) ?? [];
     if (wavs.length > 0) {
-      const segmentPaths = wavs.map((file) => labPath(evidence, file));
-      const stereoSegments = await Promise.all(segmentPaths.map((file) => readFile(file)));
+      const segmentPaths = wavs.map((file) => join(evidence, file));
+      const stereoSegments = await Promise.all(wavs.map((file) => labRead(evidence, file)));
       const stereo = concatStereoWavs(stereoSegments);
       const reportPersona = report.persona as { outputGainDb?: number } | undefined;
       const rightGainDb =
         typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
-      const mono = labPath(scratch, "recording-mono.wav");
+      const mono = join(aside, "recording-mono.wav");
       const phone = !!selected.partner && selected.partner.audio.profile !== "clean";
       const mixed = mixToMono(stereo, { rightGainDb, phone });
       await writeFile(mono, mixed);
-      const recording = labPath(evidence, "recording.m4a");
-      const converted = convertWavToM4a(mono, recording);
+      /** Converts the mix where the daemon cannot write, and puts the result with the evidence. */
+      const keepAsM4a = async (name: string) => {
+        if (!convertWavToM4a(mono, join(aside, name))) return;
+        await labWrite(evidence, name, await readFile(join(aside, name)));
+        return join(evidence, name);
+      };
+      const converted = await keepAsM4a("recording.m4a");
       if (converted) {
-        report.recording = recording;
+        report.recording = converted;
       } else if (segmentPaths.length > 1) {
-        const stitchedWav = labPath(evidence, "recording.wav");
-        await writeFile(stitchedWav, stereo);
-        report.recording = stitchedWav;
+        await labWrite(evidence, "recording.wav", stereo);
+        report.recording = join(evidence, "recording.wav");
       } else {
         report.recording = segmentPaths[0];
       }
       if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
       if (selected.conversePort !== undefined) {
-        const tight = labPath(evidence, "recording-tight.m4a");
         await writeFile(mono, trimPauses(mixed, 700));
-        if (convertWavToM4a(mono, tight)) report.recordingTight = tight;
+        const tight = await keepAsM4a("recording-tight.m4a");
+        if (tight) report.recordingTight = tight;
       }
       report.recordingAnalysis = analyzeRecording(stereo);
     } else report.recordingError = "No recording arrived within 90 seconds";
   }
   try {
-    const ledger = new Database(labDatabase(database), { readonly: true });
+    const ledger = labDatabase(database);
     extras.addLedger(ledger);
     note?.settle({ usd, seconds, ...extras.spent });
     Object.assign(report.voices as object, extras.spent);
@@ -3834,7 +3853,7 @@ export async function placeCall(
     if (phoneToolsLogPath) {
       report.phoneTools = await readPhoneToolsTelemetrySummary(phoneToolsLogPath);
     }
-    await rm(scratch, { recursive: true, force: true });
+    await removeFolders();
     report.finishedAt = new Date().toISOString();
     const safeReport = redactSecretFromReport(report, selected.ownerPassphrase);
     Object.assign(report, safeReport);

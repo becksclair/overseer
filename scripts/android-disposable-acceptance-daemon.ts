@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { APPARITION_PORT, setupApparitionLab } from "./apparition-lab.ts";
-import { assertWall, labDatabase, spawnWalled } from "./lab-wall.ts";
+import { assertWall, spawnWalled } from "./lab-wall.ts";
 
 function secret() {
   return randomBytes(32).toString("base64url");
@@ -283,10 +283,8 @@ export async function startDisposableAndroidAcceptanceDaemon(
       throw new Error("Disposable enrollment artifact is invalid");
     return {
       enrollmentPayload: envelope.payload,
-      /** The daemon writes it while it runs, so each use refuses a link where it lies. */
-      get database() {
-        return labDatabase(database);
-      },
+      /** The daemon writes it while it runs: open it with `labDatabase`, which follows no link. */
+      database,
       daemonPort,
       diagnostics: () => tail(log.fd),
       cleanup,

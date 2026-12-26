@@ -7,15 +7,29 @@
  * Where the wall cannot be set up, nothing starts.
  *
  * What the daemon leaves in its folders is not trusted either. A link there points wherever it was
- * told to, so this side takes a path there through `labPath` while the daemon runs, and everything
- * but plain files and folders is gone once it has ended.
+ * told to, so while the daemon runs this side opens what is there through `labOpen` and the helpers
+ * beside it. Once the daemon has ended and nothing is left inside, everything but plain files and
+ * folders is taken out. Where that fails, the folders are set aside unread.
  *
  * Inside: `/usr`, the project's sources and packages at `/opt/lab/project`, the image library, the
  * key files the daemon is given by name, and the lab's own folders. Those are all the daemon has, so
  * a worker can read them too.
  */
-import { existsSync, lstatSync } from "node:fs";
-import { mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { Database, constants as sqlite } from "bun:sqlite";
+import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import {
+  type FileHandle,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, networkInterfaces, tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { brainCatalog } from "../packages/brain-operator/src/index.ts";
@@ -177,29 +191,134 @@ async function mountable(path: string, use: "read" | "write") {
   return [real, walledPath(resolve(path))] as const;
 }
 
-/**
- * A path in a folder a walled daemon writes, for this side to use while the daemon runs. A link in
- * any part of it would lead this side wherever the daemon pointed it, so it is refused, as is all
- * else that is neither file nor folder. What is not there yet passes.
- */
-export function labPath(folder: string, ...path: string[]) {
-  const full = join(folder, ...path);
-  let at = folder;
-  for (const part of relative(folder, full).split(sep)) {
-    at = join(at, part);
-    const entry = lstatSync(at, { throwIfNoEntry: false });
-    if (!entry) break;
-    if (!entry.isFile() && !entry.isDirectory())
-      throw new Error(`${at} is neither file nor folder, so it is not followed`);
+const notFollowed = (at: string, cause?: unknown) =>
+  new Error(`${at} is a link or no plain file or folder, so it is not followed`, { cause });
+
+/** What the kernel opens as `name` in the folder a handle holds, as openat(2) would. */
+const held = (folder: FileHandle, name: string) => `/proc/self/fd/${folder.fd}/${name}`;
+
+const unless = (code: string) => (error: NodeJS.ErrnoException) => {
+  if (error.code !== code) throw error;
+  return undefined;
+};
+
+async function follow(folder: FileHandle, name: string, at: string, flags: number, mode?: number) {
+  try {
+    // Without waiting, so that a pipe cannot hold this side up.
+    const careful = flags | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    return await open(held(folder, name), careful, mode);
+  } catch (error) {
+    const { code = "" } = error as NodeJS.ErrnoException;
+    if (["ELOOP", "ENOTDIR", "ENXIO"].includes(code)) throw notFollowed(at, error);
+    throw error;
   }
-  return full;
 }
 
-/** `labPath` of a database and of the files SQLite keeps beside it. */
-export function labDatabase(database: string) {
-  for (const suffix of ["", "-wal", "-shm", "-journal"])
-    labPath(dirname(database), basename(database) + suffix);
-  return database;
+/**
+ * The handle of the folder that `path` names something in, and that name. Each part is opened from
+ * the handle of the one before, following no link, so nothing the daemon puts or swaps in under a
+ * name leads this side elsewhere. `folder` is one the daemon cannot swap: a folder the wall was
+ * given, or one the daemon does not write.
+ */
+async function holder(folder: string, path: string, make = false) {
+  const parts = relative(folder, join(folder, path)).split(sep);
+  const name = parts.pop()!;
+  if (!name || name === ".." || parts[0] === "..")
+    throw new Error(`${path} names nothing in ${folder}`);
+  let at = await open(folder, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    for (const [index, part] of parts.entries()) {
+      if (make) await mkdir(held(at, part)).catch(unless("EEXIST"));
+      const full = join(folder, ...parts.slice(0, index + 1));
+      const next = await follow(at, part, full, constants.O_RDONLY | constants.O_DIRECTORY);
+      await at.close();
+      at = next;
+    }
+  } catch (error) {
+    await at.close();
+    throw error;
+  }
+  return { at, name, full: join(folder, path) };
+}
+
+/** Opens a plain file in a walled daemon's folder. */
+export async function labOpen(folder: string, path: string, flags: number, mode?: number) {
+  const { at, name, full } = await holder(folder, path);
+  await using parent = at;
+  const file = await follow(parent, name, full, flags, mode);
+  if ((await file.stat()).isFile()) return file;
+  await file.close();
+  throw notFollowed(full);
+}
+
+export async function labRead(folder: string, path: string) {
+  await using file = await labOpen(folder, path, constants.O_RDONLY);
+  return await file.readFile();
+}
+
+export const labText = async (folder: string, path: string) =>
+  (await labRead(folder, path)).toString("utf8");
+
+/** `labText`, or nothing where nothing has the name yet. A link there is still refused. */
+export const labTextIfThere = (folder: string, path: string) =>
+  labText(folder, path).catch(unless("ENOENT"));
+
+/** Puts a whole file there under the name, making the folders on the way. */
+export async function labWrite(folder: string, path: string, data: string | Uint8Array) {
+  const { at, name, full } = await holder(folder, path, true);
+  await using parent = at;
+  const there = await lstat(held(parent, name)).catch(unless("ENOENT"));
+  if (there && !there.isFile()) throw notFollowed(full);
+  // Renaming onto a name replaces what has it and follows nothing.
+  const temporary = held(parent, `.sync-${crypto.randomUUID()}.tmp`);
+  await writeFile(temporary, data, { flag: "wx" });
+  await rename(temporary, held(parent, name));
+}
+
+/**
+ * A database that lies directly in a walled daemon's folder. SQLite opens it and the files beside it
+ * by name itself, and is told to follow no link for any of them. A pipe under one of those names
+ * would hold it up, so what is neither file nor link is refused here.
+ */
+export function labDatabase(database: string, { readonly = true } = {}) {
+  // A link above the folder is this side's own.
+  const path = join(realpathSync(dirname(database)), basename(database));
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const entry = lstatSync(path + suffix, { throwIfNoEntry: false });
+    if (entry && !entry.isFile() && !entry.isSymbolicLink()) throw notFollowed(path + suffix);
+  }
+  const use = readonly ? sqlite.SQLITE_OPEN_READONLY : sqlite.SQLITE_OPEN_READWRITE;
+  return new Database(path, use | sqlite.SQLITE_OPEN_NOFOLLOW);
+}
+
+/** The processes that have the wall's own files mounted, which are those inside one wall. */
+async function heldBy(mark: string) {
+  const found: number[] = [];
+  for (const name of await readdir("/proc")) {
+    if (!Number(name)) continue;
+    // One that has just gone, or is past its file system, can write nothing any more.
+    const mounts = await readFile(`/proc/${name}/mountinfo`, "utf8").catch(() => "");
+    if (mounts.includes(`/${mark}/`)) found.push(Number(name));
+  }
+  return found;
+}
+
+/**
+ * Returns once nothing is inside the wall that `mark` names, ending what still is. The kernel ends a
+ * sandbox with its launcher; this makes sure of it before anything there is cleaned or read.
+ */
+export async function emptySandbox(mark: string, patience = 60_000) {
+  const giveUp = Date.now() + patience;
+  for (let left = await heldBy(mark); left.length; left = await heldBy(mark)) {
+    if (Date.now() > giveUp) throw new Error(`Processes ${left.join(", ")} did not end`);
+    for (const pid of left)
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (error) {
+        unless("ESRCH")(error as NodeJS.ErrnoException);
+      }
+    await Bun.sleep(20);
+  }
 }
 
 /** Takes out of a folder all that is neither file nor folder, such as a link the daemon made. */
@@ -259,7 +378,11 @@ export const isCodexBrainModel = (model: string | undefined): boolean =>
   !model || brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
 
 export type Walled = {
-  /** Settled once the daemon has ended and its folders hold only plain files and folders. */
+  /**
+   * Settled once the daemon has ended, nothing is left inside and its folders hold only plain files
+   * and folders. Rejected where that could not be done: the folders are then renamed to
+   * `*.unclean`, and what is in them is not to be read.
+   */
   readonly exited: Promise<number>;
   readonly exitCode: number | null;
   /** Any signal but `SIGKILL` asks the daemon to end as `SIGTERM` does. */
@@ -397,11 +520,30 @@ export async function spawnWalled(options: {
   );
   let exitCode: number | null = null;
   const exited = child.exited.then(async (code) => {
-    for (const folder of [home, ...write]) await keepPlain(folder);
+    try {
+      await emptySandbox(basename(etc));
+      for (const folder of [home, ...write]) await keepPlain(folder);
+    } catch (error) {
+      // What the daemon left may not be what it looks like, so nothing finds it under its own name.
+      const aside: string[] = [];
+      for (const folder of [...write, home])
+        aside.push(
+          await rename(folder, `${folder}.unclean`).then(
+            () => `${folder}.unclean`,
+            (stuck: Error) => `${folder} (not renamed: ${stuck.message})`,
+          ),
+        );
+      throw new Error(
+        `The wall could not clean up after the daemon, so nothing in its folders is to be read: ${aside.join(", ")}`,
+        { cause: error },
+      );
+    }
     await rm(etc, { recursive: true, force: true });
     exitCode = code;
     return code;
   });
+  // Whoever awaits it sees a rejection; a daemon that ends on its own must not take the lab down.
+  exited.catch((error: unknown) => console.error(error));
   return {
     exited,
     get exitCode() {
