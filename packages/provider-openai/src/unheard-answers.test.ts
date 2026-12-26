@@ -1266,6 +1266,8 @@ test("the same words of a watch are known again after Analysis Mode", async () =
     await turnEnds();
     c.she(at, at + 500, "Oh, the parcel is here.");
     await turnEnds();
+    c.owner(at + 600, at + 900, "Good.");
+    await turnEnds();
     return c.contents("commentary").at(-1);
   };
   expect(await update(1_000)).not.toContain("already given");

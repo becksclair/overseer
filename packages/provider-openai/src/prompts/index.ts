@@ -18,6 +18,7 @@ export type {
   OpenAiLivePrompts,
   OpenWorkLine,
   OpenWorkState,
+  ReconnectUpdate,
   WaitingStatus,
   WorkState,
 } from "./en.ts";

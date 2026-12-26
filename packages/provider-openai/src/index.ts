@@ -81,6 +81,7 @@ import {
   type DesktopHostLabelInput,
   type OpenAiLivePrompts,
   type OpenWorkLine,
+  type ReconnectUpdate,
 } from "./prompts/index.ts";
 import type { DesktopPhrase } from "./desktop-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
@@ -924,7 +925,9 @@ type WatchFact = {
   append?: string;
   /** When Live first took it, on whichever connection of the call. */
   givenAt?: number;
-  /** She has since finished a turn that nobody spoke over, so she had it in mind on this call. */
+  /** When Live took it on this connection. */
+  takenAt?: number;
+  /** She had it in mind on this call. `noteTakenIn` says what shows that. */
   isTakenIn?: boolean;
   /** She was given it to say. "heard" once a judge found it in what she said. */
   said?: "unsure" | "heard";
@@ -934,22 +937,27 @@ type WatchGiven = {
   words: string;
   append?: string;
   givenAt?: number;
+  takenAt?: number;
   isTakenIn?: boolean;
   /** When she last had these same words in mind before this, with nothing else about it between. */
   sameAt?: number;
 };
 /**
- * For a new connection, which names its appends from the start again. One that Live has not taken by
- * then must not pass for given when it takes another of the same name.
+ * For a new connection, which has been given none of them. It names its appends from the start
+ * again, so an update must not pass for given there when Live takes another of the same name.
  */
-function forNewConnection<Update extends { append?: string; givenAt?: number }>(
+function forNewConnection<Update extends { append?: string; takenAt?: number }>(
   updates: ReadonlyMap<string, Update>,
 ): Map<string, Update> {
   const kept = new Map<string, Update>();
   for (const [key, update] of updates)
-    kept.set(key, update.givenAt === undefined ? { ...update, append: undefined } : update);
+    kept.set(key, { ...update, append: undefined, takenAt: undefined });
   return kept;
 }
+/** When somebody spoke, on the clock of the connection. */
+type Spoken = Pick<OpenTurn, "startMs" | "endMs">;
+const areOver = (one: Spoken, other: Spoken) =>
+  one.startMs < other.endMs && other.startMs < one.endMs;
 /** How far something she watches has got on a call. */
 export type FactReach =
   /** It waits for its moment, or it was sent and nothing shows that it arrived. */
@@ -1317,8 +1325,8 @@ type ActiveCall = {
       /** What it said. */
       about: Pick<ActiveWork, "waitsFor"> & { stepAt?: number };
       isGiven?: true;
-      /** She has since finished a turn that nobody spoke over. */
-      isTakenIn?: true;
+      /** What she has said since, if nobody spoke over it. */
+      said?: Spoken;
     };
     startedAt: number;
     timer?: Timer;
@@ -1342,6 +1350,8 @@ type ActiveCall = {
   unheardJudgedIn?: OpenTurn;
   unheardTimer?: Timer;
   lastUserTurn?: { startMs: number; endMs: number };
+  /** What she has said without them speaking over it, and they have said nothing after it yet. */
+  unanswered: (Spoken & Pick<OpenTurn, "startedAt">)[];
   /** The register in force, the last verdict, and a register line waiting for her to finish. */
   register: {
     current: Register;
@@ -1971,6 +1981,7 @@ export class OpenAiLiveGateway {
     call.initialTasks = undefined;
     call.asked = undefined;
     call.replies = [];
+    call.unanswered = [];
     call.lateRequest = undefined;
     call.recentDesktopAction = undefined;
     // A turn that waited for its delegation would take the one of the next request.
@@ -2613,6 +2624,7 @@ export class OpenAiLiveGateway {
         open: {},
         dialogue,
         replies: [],
+        unanswered: [],
         delegations: new Map(),
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
@@ -4729,7 +4741,9 @@ export class OpenAiLiveGateway {
       call.lastUserTurn = { startMs: turn.startMs, endMs: turn.endMs };
       this.noteResultsOverSpeech(call, call.lastUserTurn);
     }
-    if (role === "assistant" && route) this.noteTakenIn(call, turn);
+    // Also their words at the very end of a connection.
+    if (role === "user") this.noteTakenIn(call, turn);
+    if (role === "assistant" && route) this.noteHerTurn(call, turn);
     const context = this.contextOf(call, turn);
     const armedCapture =
       role === "user"
@@ -8215,7 +8229,7 @@ export class OpenAiLiveGateway {
         const { step, waitsFor } = active ?? {};
         const { cued } = work;
         const isSame =
-          cued?.isTakenIn && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
+          cued?.said && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
         const cue = work.nudges
           ? stillWorking({
               seconds: secondsSince(work.startedAt),
@@ -8244,18 +8258,33 @@ export class OpenAiLiveGateway {
     const cued = call.work?.cued;
     if (cued && cued.append === append) cued.isGiven = true;
     for (const update of [...call.watchFacts.values(), ...call.watchGiven.values()])
-      if (update.append === append) update.givenAt ??= Date.now();
+      if (update.append === append) {
+        update.takenAt ??= Date.now();
+        update.givenAt ??= update.takenAt;
+      }
   }
 
-  /** What she had been given when she began this turn, unless their words cut into it. */
-  private noteTakenIn(call: ActiveCall, turn: OpenTurn): void {
-    const isOver = (theirs: Pick<OpenTurn, "startMs" | "endMs"> | undefined) =>
-      theirs !== undefined && theirs.startMs < turn.endMs && turn.startMs < theirs.endMs;
-    if (isOver(call.open.user) || isOver(call.lastUserTurn)) return;
+  private noteHerTurn(call: ActiveCall, turn: OpenTurn): void {
+    const { lastUserTurn, work } = call;
+    if (work?.cued?.isGiven && work.cued.at < turn.startedAt) work.cued.said = turn;
+    call.unanswered.push(turn);
+    if (lastUserTurn) this.noteTakenIn(call, lastUserTurn);
+  }
+
+  /**
+   * She had in mind what this connection had given her before she said something that they did not
+   * speak over, once they say something after it: a line can be dead for a while before it drops,
+   * and then neither got through.
+   */
+  private noteTakenIn(call: ActiveCall, theirs: Spoken): void {
     const cued = call.work?.cued;
-    if (cued?.isGiven && cued.at < turn.startedAt) cued.isTakenIn = true;
+    if (cued?.said && areOver(cued.said, theirs)) cued.said = undefined;
+    const answered = call.unanswered.findLast(({ endMs }) => endMs <= theirs.startMs);
+    call.unanswered = call.unanswered.filter(({ startMs }) => startMs >= theirs.endMs);
+    if (!answered) return;
     for (const update of [...call.watchFacts.values(), ...call.watchGiven.values()])
-      if (update.givenAt !== undefined && update.givenAt < turn.startedAt) update.isTakenIn = true;
+      if (update.takenAt !== undefined && update.takenAt < answered.startedAt)
+        update.isTakenIn = true;
   }
 
   /** What came of the owner's own request, unlike news from outside, goes with a Reset. */
@@ -9605,38 +9634,49 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * What she had on an earlier connection of this call goes to a new one together, as what it is
-   * and not as news. One that she may never have told, or that one append cannot carry whole, is
+   * What she had on an earlier connection of this call goes to a new one together and in the order
+   * in which she was given it, as what it is and not as news. One that she may never have told is
    * left to go like any other. Returns false if not all of it went out.
    */
   private restateTakenIn(call: ActiveCall): boolean {
     const { reconnectUpdates } = openAiPrompts(call.locale);
-    const write = (facts: readonly WatchFact[]) =>
-      reconnectUpdates(
-        facts.map(({ brief, givenAt }) => ({
-          // On a line of its own, so that none can pass for another.
-          text: brief.replace(/\s+/gu, " "),
-          seconds: secondsSince(givenAt!),
-        })),
-      );
-    const fits = (facts: readonly WatchFact[]) => byteLength(write(facts)) <= MAX_APPEND_CHARS;
-    const known = [...call.watchFacts].filter(
-      ([key, fact]) =>
-        call.watchPending.has(key) &&
-        fact.isTakenIn &&
-        !fact.toSay &&
-        fact.said !== "unsure" &&
-        fits([fact]),
-    );
-    while (known.length) {
+    const bytes = (lines: readonly ReconnectUpdate[]) => byteLength(reconnectUpdates(lines));
+    const known = [...call.watchFacts]
+      .filter(
+        ([key, fact]) =>
+          call.watchPending.has(key) && fact.isTakenIn && !fact.toSay && fact.said !== "unsure",
+      )
+      .toSorted(([, one], [, other]) => one.givenAt! - other.givenAt!);
+    const lines = known.flatMap(([key, { brief, givenAt, sources }]) => {
+      const seconds = secondsSince(givenAt!);
+      // On a line of its own, so that none can pass for another.
+      const text = brief.replace(/\s+/gu, " ");
+      const whole = { text, seconds };
+      const parts =
+        bytes([whole]) <= MAX_APPEND_CHARS
+          ? [whole]
+          : splitText(
+              text,
+              MAX_APPEND_CHARS - bytes([{ text: "", seconds, part: { number: 99, of: 99 } }]),
+            ).map((part, index, { length }) => ({
+              text: part,
+              seconds,
+              part: { number: index + 1, of: length },
+            }));
+      return parts.map((line, index) => ({ line, sources, key, isLast: !parts[index + 1] }));
+    });
+    while (lines.length) {
       let count = 1;
-      while (count < known.length && fits(known.slice(0, count + 1).map(([, fact]) => fact)))
+      while (
+        count < lines.length &&
+        bytes(lines.slice(0, count + 1).map(({ line }) => line)) <= MAX_APPEND_CHARS
+      )
         count += 1;
-      const part = known.splice(0, count);
-      const facts = part.map(([, fact]) => fact);
-      const sources = joinSources(facts.map((fact) => fact.sources));
-      if (!this.append(call, "thinking", undefined, write(facts), sources)) return false;
-      for (const [key] of part) call.watchPending.delete(key);
+      const block = lines.splice(0, count);
+      const content = reconnectUpdates(block.map(({ line }) => line));
+      const sources = joinSources(block.map((line) => line.sources));
+      if (!this.append(call, "thinking", undefined, content, sources)) return false;
+      for (const { key, isLast } of block) if (isLast) call.watchPending.delete(key);
     }
     return true;
   }
