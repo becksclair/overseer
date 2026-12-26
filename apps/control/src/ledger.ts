@@ -225,7 +225,12 @@ import {
   whatHoldsThread,
   writeHistory,
 } from "./continued-thread.ts";
-import { addOperatorLanes, type NextThread, type ThreadOrigin } from "./operator-lanes.ts";
+import {
+  addOperatorLanes,
+  hasOperatorLanes,
+  type NextThread,
+  type ThreadOrigin,
+} from "./operator-lanes.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
@@ -1250,6 +1255,20 @@ export class Ledger {
       } catch (error) {
         this.conversationMove = { error };
       }
+    // No older version can open a ledger with lanes, and this one cannot work without them. The
+    // copy for the move serves as well.
+    const isCopied = !hasMainConversation(this.database) && !this.conversationMove.error;
+    if (version > 0 && path !== ":memory:" && !isCopied && !hasOperatorLanes(this.database)) {
+      const copy = `${path}.v${version}-before-operator-lanes`;
+      try {
+        backupLedger(this.database, copy);
+      } catch (error) {
+        throw new Error(
+          `The ledger stays at schema ${version}: it could not be copied to ${copy} before the upgrade to schema ${SCHEMA_VERSION}, which no older version can open. ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+    }
 
     if (version === 0)
       this.transaction(() => {

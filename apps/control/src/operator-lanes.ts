@@ -79,6 +79,10 @@ const hasColumn = (database: Database, table: string, column: string) =>
     .all()
     .some(({ name }) => name === column);
 
+/** Whether the ledger has the lanes, also one that keeps an older version after a failed move. */
+export const hasOperatorLanes = (database: Database): boolean =>
+  hasColumn(database, "operator_runtime_state", "lane");
+
 /**
  * Schema 90: what the owner types and all other work each get a thread and one unfinished task.
  * Everything from before is `work`. It can run again on a ledger that already has it.
@@ -110,7 +114,7 @@ export function addOperatorLanes(database: Database): void {
           WHERE p.voice_session_id = b.voice_session_id
             AND p.thread_generation = b.predecessor) = 't3' THEN 'move' END;
     `);
-  if (!hasColumn(database, "operator_runtime_state", "lane"))
+  if (!hasOperatorLanes(database))
     database.exec(`
       CREATE TABLE operator_runtime_state_v90 (
         lane TEXT PRIMARY KEY CHECK (lane IN ('chat', 'work')),
