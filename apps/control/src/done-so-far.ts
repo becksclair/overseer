@@ -19,6 +19,8 @@ export type WorkDone = {
   taskId: string;
   commandId: string;
   what: DoneThing;
+  /** Whether the records still say so. The owner can have changed it since, as in the app. */
+  stillHolds: () => boolean;
 };
 
 type Records = {
@@ -55,6 +57,24 @@ const ifDone =
     const said = fields(result);
     return said[field] === true ? done(said) : undefined;
   };
+
+/** Whether the thing is still as this left it. */
+export function stillHolds(records: Records, what: DoneThing): boolean {
+  switch (what.kind) {
+    case "reminder": {
+      const now = allReminders(records).find(({ id }) => id === what.reminder.id);
+      return what.did === "deleted" ? !now : Bun.deepEquals(now, what.reminder);
+    }
+    case "rule": {
+      const now = records.rules.list().find(({ id }) => id === what.id);
+      return what.did === "deleted" ? !now : now?.text === what.text;
+    }
+    case "thread": {
+      const watches = records.watcher?.listWatches() ?? [];
+      return watches.some(({ threadId }) => threadId === what.id) === (what.did === "watched");
+    }
+  }
+}
 
 /**
  * Looks at a tool call before it runs, and returns what reads its result: what was done, or nothing

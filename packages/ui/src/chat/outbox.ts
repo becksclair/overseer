@@ -19,6 +19,8 @@ export type UnsentMessage = MessageIds & {
   lostFiles?: string[];
   /** The only leg that may get it, because it changes something that came from there. */
   sessionId?: string;
+  /** The failed request that this one sends again. The daemon has its files. */
+  repeats?: string;
   /**
    * The command it was sent with. It can have arrived although nobody said so, and the daemon
    * confirms exactly this one.
@@ -453,8 +455,12 @@ export function createOutbox(options: {
       return before;
     },
     /** With a `sessionId` no other leg may get it. `ids` are those that its draft had. */
-    add(text: string, files: File[], { sessionId, ids = newMessageIds() }: AddOptions = {}) {
-      const message: UnsentMessage = { ...ids, text, files, sessionId };
+    add(
+      text: string,
+      files: File[],
+      { sessionId, repeats, ids = newMessageIds() }: AddOptions = {},
+    ) {
+      const message: UnsentMessage = { ...ids, text, files, sessionId, repeats };
       messages.push(message);
       // First of all, so that nothing is lost and nothing has another ID later.
       keep();
@@ -462,6 +468,14 @@ export function createOutbox(options: {
       void flush();
       changed();
       return message;
+    },
+    /**
+     * Sends a failed request again, never twice at once, also before its button is gone. The daemon
+     * has its files.
+     */
+    sendAgain(taskId: string, text: string) {
+      if (!messages.some(({ repeats }) => repeats === taskId))
+        this.add(text, [], { repeats: taskId });
     },
     /** Sends what can go now. */
     flush,
@@ -497,6 +511,8 @@ export function createOutbox(options: {
     unstored,
     /** Nothing waits, and nothing is on its way. */
     isEmpty: () => messages.length === 0,
+    /** The failed requests that are on their way to be sent again. */
+    repeating: (): ReadonlySet<string> => new Set(messages.flatMap(({ repeats }) => repeats ?? [])),
     waiting: (): HeldTask[] =>
       messages
         .filter((message) => waited.has(message) && !arrived(message))
@@ -509,7 +525,7 @@ export function createOutbox(options: {
         })),
   };
 }
-type AddOptions = { sessionId?: string; ids?: MessageIds };
+type AddOptions = { sessionId?: string; repeats?: string; ids?: MessageIds };
 
 /** The storage has failed if it does not answer for so long. */
 const ANSWER_MS = 5_000;

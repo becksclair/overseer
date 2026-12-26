@@ -22,6 +22,7 @@ import {
   getSupportedThinkingLevels,
   normalizeContext,
   type AssistantMessage,
+  type AssistantMessageEvent,
   type Model,
   type MutableModels,
   type Provider,
@@ -138,6 +139,7 @@ import {
   CLAUDE_FAILURES,
   claudeBrainRoute,
   claudeFailure,
+  claudeLater,
   claudeWait,
   isClaudeBrainModel,
   isClaudeBrainSelection,
@@ -1407,6 +1409,14 @@ type ClaudeStandIn = {
   answered(): void;
 };
 
+/** Why another model is taking a run over, and what Claude answered. */
+type Takeover = {
+  reason: string;
+  /** Follows the reason if it stands after all. */
+  later: string;
+  refusal: Extract<AssistantMessageEvent, { type: "error" }>;
+};
+
 /** The tier a Codex request asks for. The standard one is asked for by naming none. */
 const codexTier = (speed: BrainSpeed | undefined) => (speed === "standard" ? undefined : speed);
 
@@ -1590,8 +1600,12 @@ class BrainOperator implements OperatorContract {
   #isChat: OperatorDispatchContext["isChat"];
   /** Set for the rest of a run once another model has taken it over from Claude. */
   #standingIn: StandInRoute | undefined;
+  /** Claude's refusal, until the model that takes over has begun to answer. */
+  #takeover: Takeover | undefined;
   /** How long this run has waited for Anthropic. */
   #heldMs = 0;
+  /** Follows Claude's reason when it is known from when another request is worth trying. */
+  #tryLater = "";
   #transcript: Batch["transcript"];
   #attachments: Batch["attachments"];
   readonly #pendingReviews = new Map<string, { text: string; review: string }>();
@@ -2593,7 +2607,9 @@ class BrainOperator implements OperatorContract {
     this.#standingInstructions = standingInstructions;
     this.#isChat = isChat;
     this.#standingIn = undefined;
+    this.#takeover = undefined;
     this.#heldMs = 0;
+    this.#tryLater = "";
     this.#transcript = transcript;
     this.#attachments = attachments;
     this.#outsideText.begin(reading.request);
@@ -3056,13 +3072,16 @@ class BrainOperator implements OperatorContract {
           this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
           // The provider's own error text can echo the request, so it stays in the transcript.
+          const why = this.#isClaude ? claudeFailure(last.errorMessage) : undefined;
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : (this.#isClaude && claudeFailure(last.errorMessage)) || BRAIN_FAILURES.provider,
+                : why
+                  ? why + this.#tryLater
+                  : BRAIN_FAILURES.provider,
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -3299,13 +3318,15 @@ class BrainOperator implements OperatorContract {
       if (text) {
         const answer = await this.#requestSummary(system, text, summary, limit);
         if (!answer.text) {
-          if (limit.aborted) return extract(messages.slice(place.index), summary);
           // The estimate was too low for this text.
-          if (isContextOverflowError(answer.error) && share > 1 / 8) {
+          if (!limit.aborted && isContextOverflowError(answer.error) && share > 1 / 8) {
             share /= 2;
             continue;
           }
-          if (!canRetry || isRetry) return extract(messages.slice(place.index), summary);
+          // Only a model keeps what matters, so the messages wait until one can be asked.
+          if (answer.isPutOff) return undefined;
+          if (limit.aborted || !canRetry || isRetry)
+            return extract(messages.slice(place.index), summary);
           isRetry = true;
           continue;
         }
@@ -3317,8 +3338,34 @@ class BrainOperator implements OperatorContract {
     return summary ?? extract(messages, undefined);
   }
 
-  /** The complete answer to one part, or why there is none. */
+  /**
+   * The complete answer to one part, or why there is none. While Anthropic refuses the account, the
+   * stand-in writes it for what the owner typed. `isPutOff` if it got none that way.
+   */
   async #requestSummary(
+    system: string,
+    turns: string,
+    summary: string | undefined,
+    signal: AbortSignal,
+  ): Promise<{ text?: string; error?: unknown; isPutOff?: true }> {
+    const standIn = this.#isChat ? this.#deps.standIn : undefined;
+    let route = standIn && this.#standingIn;
+    let answer = await this.#summaryBy(route, system, turns, summary, signal);
+    if (answer.text || !this.#isClaude) return answer;
+    if (!route) {
+      if (signal.aborted) return answer;
+      const error = typeof answer.error === "string" ? answer.error : undefined;
+      const reason = await this.#claudeReason(error);
+      if (!reason || !refusesTheAccount(reason)) return answer;
+      route = await standIn?.route();
+      if (route) answer = await this.#summaryBy(route, system, turns, summary, signal);
+    }
+    return answer.text ? answer : { ...answer, isPutOff: true };
+  }
+
+  /** One request for a summary, to this thread's model or to `route` in its place. */
+  async #summaryBy(
+    route: StandInRoute | undefined,
     system: string,
     turns: string,
     summary: string | undefined,
@@ -3339,24 +3386,29 @@ class BrainOperator implements OperatorContract {
           },
         ],
       });
+      const tier = route ? route.tier() : this.#deps.serviceTier?.();
+      const model = route?.model ?? this.#deps.model;
       const summaryOptions: SimpleStreamOptions = {
-        transport: "sse",
-        ...(this.#defaultEffort !== "off" && { reasoning: this.#defaultEffort }),
-        sessionId: this.#sessionId,
-        ...(this.#deps.fetch && { fetch: this.#deps.fetch }),
-        ...(this.#deps.streamOptions as Partial<SimpleStreamOptions>),
+        ...(route
+          ? this.#standInOptions(route, tier, { sessionId: this.#sessionId })
+          : {
+              transport: "sse",
+              ...(this.#defaultEffort !== "off" && { reasoning: this.#defaultEffort }),
+              sessionId: this.#sessionId,
+              ...(this.#deps.fetch && { fetch: this.#deps.fetch }),
+              ...(this.#deps.streamOptions as Partial<SimpleStreamOptions>),
+            }),
         signal,
       };
       let fee: number | undefined;
       observeFee(summaryOptions, (usd) => {
         fee = usd;
       });
-      const tier = this.#deps.serviceTier?.();
       const stream = requestTier.run(tier, () =>
-        this.#deps.models.streamSimple(this.#deps.model, summaryContext, summaryOptions),
+        (route?.models ?? this.#deps.models).streamSimple(model, summaryContext, summaryOptions),
       );
       const reply = await stream.result();
-      if (this.#deps.model.provider === FOREGROUND_PROVIDER) {
+      if (model.provider === FOREGROUND_PROVIDER) {
         separateFireworksAnswer(reply);
       }
       this.#emitUsage(reply, "compaction", fee, tier);
@@ -3596,6 +3648,25 @@ class BrainOperator implements OperatorContract {
     return unavailable && isChat && (await this.#deps.standIn?.route()) ? undefined : unavailable;
   }
 
+  /** What a request to the stand-in is sent with, from what was asked for before any route's own. */
+  #standInOptions(
+    route: StandInRoute,
+    tier: BrainSpeed | undefined,
+    asked: SimpleStreamOptions | undefined,
+  ): SimpleStreamOptions {
+    return {
+      ...asked,
+      transport: "sse",
+      reasoning: route.reasoning,
+      ...(route.fetch && { fetch: route.fetch }),
+      ...route.streamOptions,
+      ...(tier &&
+        route.model.provider === BRAIN_PROVIDER && {
+          onPayload: withServiceTier(asked?.onPayload, tier),
+        }),
+    };
+  }
+
   /**
    * One request of a run. What the owner typed goes to the stand-in once Anthropic refuses the
    * account. It is the refused request that is sent again, so nothing the run has done is repeated.
@@ -3613,23 +3684,11 @@ class BrainOperator implements OperatorContract {
     if (!standIn) return direct();
     const instead = (route: StandInRoute) => {
       const tier = route.tier();
-      const sent: SimpleStreamOptions = {
-        ...asked,
-        transport: "sse",
-        reasoning: route.reasoning,
-        ...(route.fetch && { fetch: route.fetch }),
-        ...route.streamOptions,
-        ...(tier &&
-          route.model.provider === BRAIN_PROVIDER && {
-            onPayload: withServiceTier(asked?.onPayload, tier),
-          }),
-        ...more?.(route),
-      };
+      const sent = { ...this.#standInOptions(route, tier, asked), ...more?.(route) };
       this.#requestTier = tier;
       this.#observeCost(sent);
       return requestTier.run(tier, () => route.models.streamSimple(route.model, context, sent));
     };
-    if (this.#standingIn) return instead(this.#standingIn);
     const wrapper = createAssistantMessageEventStream();
     /** What Anthropic asked to wait when it last refused. */
     let retryAfterMs: number | undefined;
@@ -3644,72 +3703,103 @@ class BrainOperator implements OperatorContract {
       }) as typeof globalThis.fetch,
     };
     void (async () => {
-      for (;;) {
-        let answer = this.#deps.models.streamSimple(model, context, watched ?? options);
+      while (!this.#standingIn) {
+        const answer = this.#deps.models.streamSimple(model, context, watched ?? options);
         let started = false;
-        let again = false;
+        let isRefused = false;
         for await (const event of answer) {
           if (event.type === "start") started = true;
           else if (event.type === "done") standIn.answered();
           else if (event.type === "error" && !started && !options?.signal?.aborted) {
-            const next = await this.#afterRefusal(
-              standIn,
-              event.error.errorMessage,
-              retryAfterMs,
-              options?.signal,
-            );
-            if (next === "again") {
-              again = true;
-              break;
-            }
+            const next = await this.#afterRefusal(standIn, event, retryAfterMs, options?.signal);
+            // Sent again, to Claude after a wait or to the stand-in that now has the run.
             if (next) {
-              answer = instead(next);
-              for await (const other of answer) wrapper.push(other);
+              isRefused = true;
               break;
             }
           }
           wrapper.push(event);
         }
-        if (!again) return wrapper.end(await answer.result());
+        if (!isRefused) return wrapper.end(await answer.result());
       }
+      const answer = instead(this.#standingIn);
+      for await (const event of answer) {
+        if (event.type !== "error") {
+          if (event.type !== "start") this.#sayTakeover(standIn);
+        } else if (this.#takeover && !options?.signal?.aborted) {
+          const { refusal, later } = this.#takeover;
+          // The other model failed too, so Claude's reason stands: the owner can act on it.
+          // A text too long for that model is not such a failure: it is condensed and sent again.
+          if (!isContextOverflowError(event.error.errorMessage)) {
+            this.#standingIn = this.#takeover = undefined;
+            this.#tryLater = later;
+            wrapper.push(refusal);
+            return wrapper.end(refusal.error);
+          }
+        }
+        wrapper.push(event);
+      }
+      wrapper.end(await answer.result());
     })().catch(failInto(wrapper, model, options?.signal));
     return wrapper;
   }
 
   /**
-   * What becomes of a request that Claude refused before it answered: another route takes the run
-   * over, it goes to Claude `again` after a wait, or, with neither, the refusal stands.
+   * Says that another model answers, now that it does. That Anthropic is busy is no news to the
+   * owner: only the log counts it.
+   */
+  #sayTakeover(standIn: ClaudeStandIn) {
+    if (!this.#takeover) return;
+    const { reason } = this.#takeover;
+    this.#takeover = undefined;
+    const news = refusesTheAccount(reason) && standIn.refused(reason);
+    this.#emit({ kind: "progress", ...this.#ids(), text: reason, trouble: { news } });
+  }
+
+  /** Why Claude did not answer, if the reason is one this route knows. */
+  async #claudeReason(errorMessage: string | undefined) {
+    // A key that went missing fails before Anthropic is asked.
+    return (
+      claudeFailure(errorMessage) ??
+      ((await this.#deps.checkAuth()) ? CLAUDE_FAILURES.claudeNoKey : undefined)
+    );
+  }
+
+  /**
+   * What becomes of a request that Claude refused before it answered. True if it is to be sent
+   * again, after a wait or to the model that now takes the run over. Otherwise the refusal stands.
    */
   async #afterRefusal(
     standIn: ClaudeStandIn,
-    errorMessage: string | undefined,
+    refusal: Takeover["refusal"],
     retryAfterMs: number | undefined,
     signal: AbortSignal | undefined,
-  ): Promise<StandInRoute | "again" | undefined> {
-    // A key that went missing fails before Anthropic is asked.
-    const reason =
-      claudeFailure(errorMessage) ??
-      ((await this.#deps.checkAuth()) ? CLAUDE_FAILURES.claudeNoKey : undefined);
-    if (!reason) return;
+  ): Promise<boolean> {
+    const reason = await this.#claudeReason(refusal.error.errorMessage);
+    if (!reason) return false;
     const isAccount = refusesTheAccount(reason);
-    if (!isAccount && !passesInTime(reason)) return;
+    if (!isAccount && !passesInTime(reason)) return false;
     const wait = Math.max(1_000, retryAfterMs ?? (this.#heldMs || FIRST_HOLD_MS));
-    if (isAccount || this.#heldMs + wait > HOLD_LIMIT_MS) {
+    const heldMs = this.#heldMs + wait;
+    const later = !isAccount && retryAfterMs !== undefined ? claudeLater(wait) : "";
+    if (isAccount || heldMs > HOLD_LIMIT_MS) {
       const route = await standIn.route();
       if (route) {
         this.#standingIn = route;
-        // That Anthropic is busy is no news to the owner: only the log counts it.
-        const news = isAccount && standIn.refused(reason);
-        this.#emit({ kind: "progress", ...this.#ids(), text: reason, trouble: { news } });
-        return route;
+        this.#takeover = { reason, later, refusal };
+        return true;
       }
-      // Without another model, only a wait that Anthropic asks for is worth it.
-      if (isAccount || retryAfterMs === undefined) return;
+      // Without another model, only a wait that Anthropic asks for is worth it, and not a long one.
+      if (isAccount || retryAfterMs === undefined) return false;
+      if (heldMs > ALONE_LIMIT_MS) {
+        this.#tryLater = later;
+        return false;
+      }
     }
     this.#emit({ kind: "progress", ...this.#ids(), text: claudeWait(reason, wait) });
     await waitForClaude(wait, signal);
-    this.#heldMs += wait;
-    return "again";
+    this.#heldMs = heldMs;
+    return true;
   }
 
   /** Notes what the request sent with `options` reports of its price and how it was served. */
@@ -4971,6 +5061,8 @@ const RECOVERY_RETRY_MS = 250;
 const HOLD_LIMIT_MS = 10_000;
 /** The first wait if Anthropic names none. The next is as long as all before it. */
 const FIRST_HOLD_MS = 2_000;
+/** With no other model, a longer wait ends the request. It can be sent again. */
+const ALONE_LIMIT_MS = 60_000;
 
 const TERMINAL_KINDS = new Set(["completed", "failed", "cancelled"]);
 const isEnding = (
