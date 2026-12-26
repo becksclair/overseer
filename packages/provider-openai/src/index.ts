@@ -8893,6 +8893,8 @@ export class OpenAiLiveGateway {
       send(kind, id, content, []);
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
+    // Someone on the telephone line has no chat to read.
+    const hasChat = call.sessionChannel !== "phone_call";
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
@@ -8925,13 +8927,20 @@ export class OpenAiLiveGateway {
     if (output.status === "completed" && output.earlierPartsTold) {
       this.endWork(call, id);
       if (trimmed(output.summary)) {
+        if (hasChat) deliver("thinking", outputPrompts.completedKeeps);
         deliverResult(outputPrompts.completedRest(spoken(output.summary)));
         told(trimmed(output.summary));
       } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
       this.endWork(call, id);
       const summary = trimmed(output.summary);
-      if (summary) deliver("thinking", outputPrompts.completedWrapUpThinking);
+      if (summary)
+        deliver(
+          "thinking",
+          hasChat
+            ? `${outputPrompts.completedWrapUpThinking} ${outputPrompts.completedKeeps}`
+            : outputPrompts.completedWrapUpThinking,
+        );
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {

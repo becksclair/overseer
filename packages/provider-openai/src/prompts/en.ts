@@ -86,6 +86,8 @@ export type FunctionOutputPrompts = {
   readonly cameWhileTalking: (about: string) => string;
   readonly completedAlreadyHeard: string;
   readonly completedWrapUpThinking: string;
+  /** Goes with a result on a call that has a chat: where the result is, and that it keeps. */
+  readonly completedKeeps: string;
   readonly completedDefault: string;
   readonly failedWithReason: (reason: string) => string;
   readonly failedNoReason: string;
@@ -547,6 +549,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "That work has now finished. She has already heard the whole answer. Do not repeat it.",
     completedWrapUpThinking:
       "If the result ends with a wrap-up question for the caller, give the result, including when it takes effect, and ask that one question. End your turn on the question and wait silently. If the caller declines, say only a brief goodbye. If they ask for something else, help with that.",
+    completedKeeps:
+      "The whole result is also in her chat, and you still have it for the rest of the call. If she moves on before you have said all of it, the rest is not lost. It can come up later if it matters to her. She cannot know yet about anything that went wrong or that she still has to do.",
     completedDefault: "It is done.",
     failedWithReason: (reason) =>
       `It failed, and it will not be tried again. The reason given: ${reason}`,
