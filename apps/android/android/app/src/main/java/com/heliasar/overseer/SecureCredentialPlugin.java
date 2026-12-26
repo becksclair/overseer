@@ -82,6 +82,8 @@ public class SecureCredentialPlugin extends Plugin {
     private static final int MAX_OPENAI_SDP_CHARS = 1_000_000;
     private static final int OPENAI_WEBRTC_DATA_CHANNEL_ID = 4;
     private static final int MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
+    // A scene can include three 160,000-character inline images plus text.
+    private static final int MAX_SCENE_RESPONSE_BYTES = 1_000_000;
     private static final int MAX_CALL_LATENCY_BYTES = 16 * 1024;
     private static final Set<String> COMMAND_TYPES = Set.of(
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit", "QuestionRespond",
@@ -103,6 +105,7 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
+        static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
         static final OkHttpClient PREVIEW = REQUEST.newBuilder()
             .readTimeout(20, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).build();
     }
@@ -554,6 +557,11 @@ public class SecureCredentialPlugin extends Plugin {
         return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
     }
 
+    private synchronized void requireForegroundSession(String sessionId, Integer epoch) throws IOException {
+        if (!foreground || resume == null || !resume.sessionId.equals(sessionId) || epoch == null || resume.epoch != epoch)
+            throw new IOException("Control session changed");
+    }
+
     @PluginMethod
     public void uploadChatAttachment(PluginCall call) {
         String sessionId = call.getString("sessionId");
@@ -566,10 +574,7 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         runHttp(call, () -> {
-            synchronized (this) {
-                if (!foreground || resume == null || !resume.sessionId.equals(sessionId) || resume.epoch != epoch)
-                    throw new IOException("Control session changed");
-            }
+            requireForegroundSession(sessionId, epoch);
             DeviceConfig device = config();
             Request request = new Request.Builder()
                 .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/attachments"))
@@ -1074,6 +1079,16 @@ public class SecureCredentialPlugin extends Plugin {
     private void readConversation(PluginCall call, String path) {
         if (path == null) call.reject("Invalid conversation request", "INVALID_ARGUMENT");
         else readCatalog(call, path);
+    }
+
+    @PluginMethod
+    public void requestScene(PluginCall call) {
+        // An interaction can wait for an approval card. Keep signaling and other scenes free.
+        runHttp(call, Clients.SCENE.dispatcher().executorService(), () -> {
+            requireForegroundSession(call.getString("sessionId"), call.getInt("connectionEpoch"));
+            return executeRequest(Clients.SCENE, config(), "/v1/plugins/apparition/scene", "POST",
+                call.getData(), MAX_SCENE_RESPONSE_BYTES);
+        });
     }
 
     @PluginMethod

@@ -66,7 +66,7 @@ function setup({
     page: (request) => reach(() => readPage(request)),
     updates: (after) => reach(() => updates(after)),
     onNewest: (...page) => newest.push(page),
-    onReceived: (...event) => received.set(...event),
+    onReceived: (sessionId, sequence) => received.set(sessionId, sequence),
     onMissed: ({ type }) => missed.push(type),
     onReach: (next) => void (next !== reaches.at(-1) && reaches.push(next)),
   });

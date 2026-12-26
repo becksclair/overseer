@@ -35,8 +35,7 @@ import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { chooseAppearance, initialAppearance } from "./appearance.ts";
 import { keepFocusedFieldVisible } from "./focused-field.ts";
-
-type Panel = "settings" | "history" | "plugins" | "standing" | "workers" | "usage";
+import { setPanel, type Panel } from "./panel.ts";
 
 type PluginsNativeBridge = {
   listPlugins(): Promise<unknown>;
@@ -70,12 +69,6 @@ document.documentElement.dataset.appearance = initialAppearance();
 onAppearanceChoice(chooseAppearance);
 
 keepFocusedFieldVisible();
-
-function setPanel(panel?: Panel) {
-  if (panel) document.documentElement.dataset.panel = panel;
-  else delete document.documentElement.dataset.panel;
-  document.dispatchEvent(new CustomEvent("overseer-panel-change", { detail: panel }));
-}
 
 function readActivePanel(): Panel | undefined {
   const value = document.documentElement.dataset.panel;

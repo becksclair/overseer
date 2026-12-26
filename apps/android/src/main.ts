@@ -38,6 +38,7 @@ import {
   type CallConnectLatencySample,
   type CallConnectSurface,
   type ConversationLeg,
+  type DeviceSceneRequest,
   type DefaultSettingsRecord,
   type VoicePreviewRequest,
   type EventEnvelope,
@@ -59,6 +60,8 @@ import {
   createCommandSender,
   PendingCleanup,
 } from "./control.ts";
+import { setPanel } from "./panel.ts";
+import { deviceSceneActivity, deviceScenes } from "./device-scenes.ts";
 import { currentAppearance } from "./appearance.ts";
 import {
   AcceptanceTaskEventProjection,
@@ -230,6 +233,7 @@ type NativeBridge = {
   revoke(options?: { local: boolean }): Promise<{ revoked: boolean }>;
   getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<unknown>;
   getSessionCatalogStatus(): Promise<unknown>;
+  requestScene(options: DeviceSceneRequest): Promise<unknown>;
   getConversationPage(options: { limit: number; before?: string }): Promise<unknown>;
   getConversationUpdates(options: { after: string }): Promise<unknown>;
   previewHistoryDeletion(options: { scope: HistoryScope }): Promise<unknown>;
@@ -427,6 +431,7 @@ enhanceNativeSelects(document);
 const thread = new AndroidThreadConnection({
   onReady: onConnected,
   onLost() {
+    sceneActivity.update();
     isCaughtUp = false;
     chat.lost();
     ownerCards.disconnected();
@@ -885,6 +890,7 @@ window.addEventListener("keydown", (event) => {
 });
 
 function onVoicePhaseChanged() {
+  sceneActivity.update();
   callShell.setPhase(voiceCall.phase);
   renderActivity();
   renderConnectionBadge();
@@ -1181,7 +1187,13 @@ const attention = createAttentionReporter({
   cards: () => (isChatInView() ? [...ownCards(), ...ownerCards.shown().cards] : []),
   send: sendControl,
 });
+const sceneActivity = deviceSceneActivity(() => ({
+  connection: thread.ready ? thread.identity : undefined,
+  covered: !!document.documentElement.dataset.panel,
+  onCall: voiceCall.phase === "active",
+}));
 document.addEventListener("overseer-panel-change", () => {
+  sceneActivity.update();
   seenReporter.check();
   attention.check();
 });
@@ -1190,6 +1202,12 @@ const chatTimeline = mountChatTimeline(conversation, {
   composer: taskForm,
   searchButton: $("#search-chat"),
   resolveAssetUrl: assetUrl,
+  apparition: deviceScenes(
+    thread,
+    (body) => Native.requestScene(body),
+    () => voiceCall.phase === "active",
+  ),
+  sceneActivity,
   downloadAsset: (asset, sessionId) => {
     if (!sessionId) return;
     void Native.saveChatAsset({
@@ -1244,7 +1262,10 @@ const chat = createConversation({
     seenReporter.clear();
     updateComposer();
   },
-  onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
+  onReceived(sessionId, sequence, type) {
+    seenReporter.received(sessionId, sequence);
+    if (type) sceneActivity.received(type);
+  },
   onMissed: applyToOwnWork,
   onReach(reach) {
     chatReach = reach;
@@ -1262,8 +1283,7 @@ const legConnection = createLegConnection({
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 function closePanel() {
-  delete document.documentElement.dataset.panel;
-  document.dispatchEvent(new CustomEvent("overseer-panel-change"));
+  setPanel();
 }
 function assistantNameForPersona(personaId?: string, displayName?: string): string {
   if (personaId === "base") return "Overseer";
@@ -2454,6 +2474,7 @@ function connectedVoiceLabel() {
 
 /** The connection is ready, whoever made it. */
 function onConnected(session: OwningClientSession) {
+  sceneActivity.update();
   // An answer names its own part, so any connection will do.
   ownerCards.connected(session.sessionId);
   attention.connected();
@@ -3333,7 +3354,7 @@ if (isIPad) {
       return;
     if (event.key === ",") {
       event.preventDefault();
-      document.documentElement.dataset.panel = "settings";
+      setPanel("settings");
     } else if (event.key.toLowerCase() === "j") {
       event.preventDefault();
       closePanel();

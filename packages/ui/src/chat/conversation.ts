@@ -55,8 +55,8 @@ export interface ConversationOptions {
   onMissed?: (event: EventEnvelope) => void;
   /** What the chat says about its connection, so that nothing beside it says something else. */
   onReach?: (reach: Reach) => void;
-  /** The chat has everything of this leg up to this event. */
-  onReceived?: (sessionId: string, sequence: number) => void;
+  /** The chat has everything up to this sequence. A page reports its cursor without a new event. */
+  onReceived?: (sessionId: string, sequence: number, type?: EventEnvelope["type"]) => void;
 }
 
 const LOADING = "Loading your conversation…";
@@ -317,7 +317,7 @@ export function createConversation(options: ConversationOptions) {
     remember([event]);
     follow(event);
     for (const row of project(projections, event)) timeline.append(row);
-    options.onReceived?.(event.sessionId, event.sequence);
+    options.onReceived?.(event.sessionId, event.sequence, event.type);
     return true;
   }
   function remember(events: readonly EventEnvelope[]) {

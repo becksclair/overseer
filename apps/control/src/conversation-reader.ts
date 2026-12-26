@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
+  apparitionMarker,
   CONVERSATION_PAGE_DEFAULT_LIMIT,
   eventEnvelopeSchema,
   type ConversationCall,
@@ -824,6 +825,44 @@ export class ConversationReader {
       sessionId,
       (read) => read.legs.flatMap((leg) => read.callsNamed(leg, [callId]))[0],
     );
+  }
+
+  /** Only a marker in an assistant message this device can read opens an inline scene. */
+  showsScene(reader: Reader, sessionId: string, eventId: string, id: string): boolean {
+    return this.#reading(reader, sessionId, (read) => {
+      const [leg] = read.legs;
+      if (!leg || !this.isOwnersDevice(reader)) return false;
+      const view = read.view(leg);
+      if (view && !view.isShown(eventId)) return false;
+      const row = this.#options.database
+        .query<{ envelope: string }, [string, string]>(
+          "SELECT envelope_json AS envelope FROM session_events WHERE session_id = ? AND event_id = ?",
+        )
+        .get(sessionId, eventId);
+      if (!row) return false;
+      const event = eventEnvelopeSchema.safeParse(JSON.parse(row.envelope)).data;
+      if (!event) return false;
+      let text: string | undefined;
+      switch (event.type) {
+        case "AssistantTurnFinal":
+          if (event.payload.displayed) return false;
+          text = event.payload.text;
+          break;
+        case "TaskDisplay":
+          text = event.payload.text;
+          break;
+        case "TaskCompleted":
+          text = event.payload.summary;
+          break;
+        case "TaskQuestion":
+        case "TaskApprovalRequired":
+          text = event.payload.prompt;
+          break;
+      }
+      for (const match of (text ?? "").matchAll(apparitionMarker))
+        if (match[1]!.toLowerCase() === id) return true;
+      return false;
+    });
   }
 
   /** Whether an event that the reader's chat shows names this file. */
