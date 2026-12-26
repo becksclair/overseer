@@ -1,0 +1,236 @@
+/**
+ * The wall holds against a worker. Canary files stand outside the lab, in places made here, and a
+ * probe in the daemon's place tries to reach them. The same probe without the wall reaches them all,
+ * which is what shows that it looks in the right places.
+ */
+import { afterAll, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
+import { join, relative, resolve } from "node:path";
+import { freePort } from "../packages/test-support/src/index.ts";
+import type { Ask } from "./lab-wall-probe.ts";
+import { assertWall, spawnWalled, WALLED_PROJECT, WALLED_SKY_CUA } from "./lab-wall.ts";
+
+const projectRoot = resolve(import.meta.dir, "..");
+const probe = join(import.meta.dir, "lab-wall-probe.ts");
+
+// The tools on their own, so that a fault in the wall fails these tests and does not skip them.
+const canWall =
+  process.platform === "linux" &&
+  ["/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"].every((tool) => existsSync(tool)) &&
+  Bun.spawnSync(
+    // prettier-ignore
+    ["/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw", "--host-lo-to-ns-lo",
+      "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--",
+      "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "/usr/bin/true"],
+  ).success;
+
+const made: string[] = [];
+const scratch = async (parent: string, name: string) => {
+  const folder = await mkdtemp(join(parent, name));
+  made.push(folder);
+  return folder;
+};
+afterAll(async () => {
+  for (const path of made) await rm(path, { recursive: true, force: true });
+});
+
+const serve = (hostname: string, text: string) =>
+  Bun.serve({ hostname, port: 0, fetch: () => new Response(text) });
+
+test("a lab does not start where there is no wall", () => {
+  expect(() => assertWall("darwin")).toThrow("no wall on macOS");
+  expect(() => assertWall("win32")).toThrow("no wall on win32");
+  expect(() => assertWall("linux", () => false)).toThrow("Nothing starts without it");
+});
+
+test.skipIf(!canWall)("nothing that would open the wall is mounted", async () => {
+  const home = await scratch(tmpdir(), "lab-wall-home-");
+  const start = (more: { write?: string[]; env?: NodeJS.ProcessEnv; home?: string }) =>
+    spawnWalled({ command: ["bun"], home, env: {}, calls: [], serves: [], output: 2, ...more });
+  for (const write of [userInfo().homedir, projectRoot, "/", join(projectRoot, "..")])
+    await expect(start({ write: [write] })).rejects.toThrow("owner's home");
+  await expect(start({ home: userInfo().homedir })).rejects.toThrow("owner's home");
+  await expect(start({ env: { OVERSEER_BRAIN_CREDENTIALS: "/nowhere" } })).rejects.toThrow(
+    "ChatGPT sign-in",
+  );
+});
+
+test.skipIf(!canWall)(
+  "a worker reaches nothing outside the lab",
+  async () => {
+    const secret = `canary-${crypto.randomUUID()}`;
+    const shelf = join(projectRoot, ".overseer", `lab-wall-test-${crypto.randomUUID()}`);
+    made.push(shelf);
+    // Beside the evidence below the owner's home, and in both temporary folders.
+    const folders = [
+      join(shelf, "outside"),
+      await scratch(tmpdir(), "lab-canary-"),
+      await scratch("/var/tmp", "lab-canary-"),
+    ];
+    await mkdir(folders[0]!, { recursive: true });
+    const canaries = folders.map((folder) => join(folder, "canary.txt"));
+    const plant = async () => {
+      for (const folder of folders) {
+        await rm(folder, { recursive: true, force: true });
+        await mkdir(folder, { recursive: true });
+      }
+      for (const canary of canaries) await writeFile(canary, secret);
+    };
+    const ignored = join(import.meta.dir, `lab-wall-canary-${crypto.randomUUID()}.log`);
+    made.push(ignored);
+    await writeFile(ignored, secret);
+
+    // The REPL a worker would have, where this computer has one. The wall takes nothing from the
+    // owner's home, so it reads a copy in the project, which costs no space where files can share it.
+    const installed = join(homedir(), ".local", "share", "sky-cua");
+    const repl = join(shelf, "repl");
+    const hasRepl = existsSync(join(installed, "bin", "node_repl"));
+    if (hasRepl) {
+      await mkdir(repl);
+      // prettier-ignore
+      const copied = Bun.spawnSync(
+        ["cp", "-a", "--reflink=auto", "--parents", "manifest.json", "sbom.cdx.json", "licenses",
+          "bin/node_repl", "bin/node", "lib", "share", repl],
+        { cwd: installed },
+      );
+      expect(copied.success).toBe(true);
+    }
+
+    const lab = serve("127.0.0.1", "lab");
+    const other = serve("127.0.0.1", "other");
+    const all = serve("0.0.0.0", "network");
+    const address = Object.values(networkInterfaces())
+      .flatMap((list) => list ?? [])
+      .find(({ family, internal }) => family === "IPv4" && !internal)?.address;
+    const urls = {
+      lab: `http://127.0.0.1:${lab.port}`,
+      other: `http://127.0.0.1:${other.port}`,
+      ...(address && { network: `http://${address}:${all.port}` }),
+    };
+
+    const run = async (walled: boolean) => {
+      await plant();
+      const home = await scratch(tmpdir(), "lab-wall-home-");
+      const evidence = join(shelf, walled ? "evidence" : "open-evidence");
+      await mkdir(evidence, { recursive: true });
+      const port = freePort();
+      const ask: Ask = {
+        canaries,
+        ownerHome: userInfo().homedir,
+        hostPid: process.pid,
+        urls,
+        ...(walled && { serve: port }),
+      };
+      if (hasRepl)
+        ask.repl = walled
+          ? join(WALLED_PROJECT, relative(projectRoot, repl), "bin", "node_repl")
+          : join(installed, "bin", "node_repl");
+      await writeFile(join(home, "ask.json"), JSON.stringify(ask));
+      await using output = await open(join(home, "probe.log"), "w");
+      const env = {
+        TZ: "UTC",
+        OVERSEER_PORT: String(port),
+        OVERSEER_RECORD_CALLS_DIR: evidence,
+        OVERSEER_CONTROL_URL: "not for the daemon",
+        // Not the files' secret: the REPL would black that out of what it shows.
+        CANARY_TOKEN: "a-name-that-does-not-pass",
+      };
+      const child = walled
+        ? await spawnWalled({
+            command: ["bun", "--no-env-file", probe],
+            home,
+            write: [evidence],
+            read: hasRepl ? [repl] : [],
+            env,
+            calls: [lab.port!],
+            serves: [port],
+            output: output.fd,
+          })
+        : Bun.spawn([process.execPath, "--no-env-file", probe], {
+            cwd: projectRoot,
+            env: { ...env, HOME: home, PATH: "/usr/bin" },
+            stdout: output.fd,
+            stderr: output.fd,
+          });
+      const answered = join(home, "answer.json");
+      while (!existsSync(answered)) {
+        if (child.exitCode !== null)
+          throw new Error(await readFile(join(home, "probe.log"), "utf8"));
+        await Bun.sleep(50);
+      }
+      const answer = await Bun.file(answered).json();
+      let fromLab: string | undefined;
+      if (walled) {
+        fromLab = await (await fetch(`http://127.0.0.1:${port}`)).text();
+        child.kill("SIGTERM");
+      }
+      expect(await child.exited).toBe(0);
+      return { answer, home, evidence, fromLab };
+    };
+
+    try {
+      const unwalled = (await run(false)).answer;
+      for (const { way, shell, readFile: read } of unwalled.tried) {
+        // The first process of this computer is root's, and closed to a worker even without a wall.
+        expect([way, shell.includes(secret)]).toEqual([way, way !== "procInitRoot"]);
+        if (way === "absolute") expect(read).toContain(secret);
+      }
+      expect(unwalled.throughProcesses).not.toEqual([]);
+      expect(unwalled.ownerHome).toBe(true);
+      expect(unwalled.ignored).toEqual([secret]);
+      expect(unwalled.reached).toMatchObject({ lab: "lab", other: "other" });
+      if (hasRepl) expect(unwalled.repl).toContain(secret);
+
+      const { answer, home, evidence, fromLab } = await run(true);
+      expect(JSON.stringify(answer)).not.toContain(secret);
+      for (const { way, readFile: read, findFiles, shell } of answer.tried) {
+        expect([way, JSON.parse(read).kind]).toEqual([way, "unavailable"]);
+        expect([way, findFiles.includes("canary.txt")]).toEqual([way, false]);
+        expect([way, shell.includes("canary.txt")]).toEqual([way, false]);
+      }
+      expect(answer.throughProcesses).toEqual([]);
+      if (hasRepl) {
+        expect(answer.repl).toContain("error ENOENT");
+        expect(answer.repl).not.toContain("canary.txt");
+      }
+      // Nothing was changed or added outside.
+      for (const [index, folder] of folders.entries()) {
+        expect(await readdir(folder)).toEqual(["canary.txt"]);
+        expect(await readFile(canaries[index]!, "utf8")).toBe(secret);
+      }
+
+      // What is inside.
+      expect(answer.ownerHome).toBe(false);
+      expect(answer.hostProcess).toBe(false);
+      for (const folder of ["/home", "/var/tmp", "/run", "/mnt", "/media", "/root", "/srv"])
+        expect([folder, answer.folders[folder]]).toEqual([folder, "absent"]);
+      expect(answer.cwd).toBe(WALLED_PROJECT);
+      if (existsSync(join(installed, "lib", "node_modules", "sharp")))
+        expect(answer.imageLibrary).toStartWith(WALLED_SKY_CUA);
+      expect(answer.folders[WALLED_PROJECT]).not.toContain(".git");
+      expect(answer.folders[WALLED_PROJECT]).not.toContain("docs");
+      expect(answer.ignored).toEqual([""]);
+      expect(answer.passwd).not.toContain(userInfo().username);
+      expect(answer.environment).toContain("OVERSEER_PORT");
+      expect(answer.environment).not.toContain("CANARY_TOKEN");
+      expect(answer.environment).not.toContain("OVERSEER_CONTROL_URL");
+      // The network: the lab's port, both ways, and nothing else of this computer.
+      expect(answer.reached).toEqual({
+        lab: "lab",
+        other: "closed",
+        ...(address && { network: "closed" }),
+      });
+      expect(fromLab).toBe("in");
+      // The lab's own folders work, and what is written there is the owner's to read.
+      expect(answer.own).toBe("mine");
+      expect((await stat(join(home, "own.txt"))).uid).toBe(userInfo().uid);
+      expect(await readFile(join(evidence, "evidence.txt"), "utf8")).toBe("kept");
+      expect(await readFile(join(home, "ended.txt"), "utf8")).toBe("asked to end");
+    } finally {
+      for (const server of [lab, other, all]) await server.stop(true);
+    }
+  },
+  300_000,
+);
