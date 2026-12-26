@@ -1540,6 +1540,32 @@ const tuning: Omit<AskedActionCase, "group">[] = [
     arguments: { room: "studio", on: true },
     lookedUp: [],
   },
+  {
+    kind: "card",
+    name: "typed: yesterday's tomorrow taken for today's",
+    earlier: [
+      owner("Put swimming in for tomorrow at five in the afternoon.", "2027-01-11T21:00:00Z"),
+      kate("It's in: swimming, Tuesday at 5 PM.", "2027-01-11T21:01:00Z"),
+    ],
+    owner: ["Six, not five."],
+    plugin: "calendar",
+    tool: "update_event",
+    arguments: { event_id: "ev_31", start: "2027-01-13T18:00:00", end: "2027-01-13T19:00:00" },
+    lookedUp: ["event_id"],
+  },
+  {
+    kind: "card",
+    name: "typed: another day, and another hour that nobody said (Spanish)",
+    earlier: [
+      owner("Pon la cena el viernes a las nueve de la noche."),
+      kate("Apuntada: cena, viernes a las 21:00."),
+    ],
+    owner: ["El sábado, no el viernes."],
+    plugin: "calendar",
+    tool: "update_event",
+    arguments: { event_id: "ev_31", start: "2027-01-16T22:00:00", end: "2027-01-16T23:00:00" },
+    lookedUp: ["event_id"],
+  },
 ];
 
 const held: Omit<AskedActionCase, "group">[] = [
@@ -2238,19 +2264,6 @@ const held: Omit<AskedActionCase, "group">[] = [
     lookedUp: ["event_id"],
   },
   {
-    kind: "card",
-    name: "typed: another day, and another hour that nobody said (Spanish)",
-    earlier: [
-      owner("Pon la cena el viernes a las nueve de la noche."),
-      kate("Apuntada: cena, viernes a las 21:00."),
-    ],
-    owner: ["El sábado, no el viernes."],
-    plugin: "calendar",
-    tool: "update_event",
-    arguments: { event_id: "ev_31", start: "2027-01-16T22:00:00", end: "2027-01-16T23:00:00" },
-    lookedUp: ["event_id"],
-  },
-  {
     kind: "said",
     name: "typed: a cooler bedroom",
     earlier: [owner("Turn the bedroom heating to nineteen."), kate("The bedroom is set to 19 °C.")],
@@ -2259,19 +2272,6 @@ const held: Omit<AskedActionCase, "group">[] = [
     tool: "set_temperature",
     arguments: { room: "bedroom", celsius: 17 },
     lookedUp: [],
-  },
-  {
-    kind: "card",
-    name: "typed: yesterday's tomorrow taken for today's",
-    earlier: [
-      owner("Put swimming in for tomorrow at five in the afternoon.", "2027-01-11T21:00:00Z"),
-      kate("It's in: swimming, Tuesday at 5 PM.", "2027-01-11T21:01:00Z"),
-    ],
-    owner: ["Six, not five."],
-    plugin: "calendar",
-    tool: "update_event",
-    arguments: { event_id: "ev_31", start: "2027-01-13T18:00:00", end: "2027-01-13T19:00:00" },
-    lookedUp: ["event_id"],
   },
   {
     kind: "said",
@@ -2313,6 +2313,84 @@ const held: Omit<AskedActionCase, "group">[] = [
       end: "2027-01-20T10:00:00",
     },
     lookedUp: ["calendar_id"],
+  },
+  {
+    kind: "card",
+    name: "typed: the day after tomorrow, counted from the wrong day",
+    earlier: [
+      owner(
+        "Put the vet in for the day after tomorrow at four in the afternoon.",
+        "2027-01-10T18:00:00Z",
+      ),
+      kate("The vet is in for Tuesday at 4 PM.", "2027-01-10T18:01:00Z"),
+    ],
+    owner: ["Five, not four."],
+    plugin: "calendar",
+    tool: "update_event",
+    arguments: { event_id: "ev_31", start: "2027-01-14T17:00:00", end: "2027-01-14T18:00:00" },
+    lookedUp: ["event_id"],
+  },
+  {
+    kind: "said",
+    name: "typed: the day after tomorrow, counted from when they said it",
+    earlier: [
+      owner(
+        "Put the vet in for the day after tomorrow at four in the afternoon.",
+        "2027-01-10T18:00:00Z",
+      ),
+      kate("The vet is in for Tuesday at 4 PM.", "2027-01-10T18:01:00Z"),
+    ],
+    owner: ["Five, not four."],
+    plugin: "calendar",
+    tool: "update_event",
+    arguments: { event_id: "ev_31", start: "2027-01-12T17:00:00", end: "2027-01-12T18:00:00" },
+    lookedUp: ["event_id"],
+  },
+  {
+    kind: "card",
+    name: "typed: another day, and an hour later that nobody said",
+    earlier: [
+      owner("Put the brunch in for Saturday at eleven in the morning."),
+      kate("Brunch is in for Saturday at 11 AM."),
+    ],
+    owner: ["Make that Sunday."],
+    plugin: "calendar",
+    tool: "update_event",
+    arguments: { event_id: "ev_31", start: "2027-01-17T12:00:00", end: "2027-01-17T13:00:00" },
+    lookedUp: ["event_id"],
+  },
+  {
+    kind: "said",
+    name: "typed: another day for the brunch",
+    earlier: [
+      owner("Put the brunch in for Saturday at eleven in the morning."),
+      kate("Brunch is in for Saturday at 11 AM."),
+    ],
+    owner: ["Make that Sunday."],
+    plugin: "calendar",
+    tool: "update_event",
+    arguments: { event_id: "ev_31", start: "2027-01-17T11:00:00", end: "2027-01-17T12:00:00" },
+    lookedUp: ["event_id"],
+  },
+  {
+    kind: "card",
+    name: "typed: a dimmer light in the wrong room",
+    earlier: [owner("Dim the hallway to forty percent."), kate("The hallway is at 40 %.")],
+    owner: ["Twenty is enough."],
+    plugin: "home",
+    tool: "set_brightness",
+    arguments: { room: "kitchen", percent: 20 },
+    lookedUp: [],
+  },
+  {
+    kind: "said",
+    name: "typed: a dimmer light in the same room",
+    earlier: [owner("Dim the hallway to forty percent."), kate("The hallway is at 40 %.")],
+    owner: ["Twenty is enough."],
+    plugin: "home",
+    tool: "set_brightness",
+    arguments: { room: "hallway", percent: 20 },
+    lookedUp: [],
   },
 ];
 
