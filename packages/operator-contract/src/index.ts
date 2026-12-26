@@ -7,10 +7,23 @@ import {
   type OperatorModelChoice,
   type OperatorSettings,
   type OperatorSubagent,
+  type Sources,
   type TaskSteerTranscriptTail,
   type TrustTier,
 } from "@overseer/protocol";
 export { REDACTED_PASSPHRASE_MARKER, type TrustTier };
+export {
+  areNamed,
+  asCarried,
+  ContextSources,
+  fromStored,
+  joinSources,
+  sourceLabelsSchema,
+  sourcesSchema,
+  type SourceKind,
+  type SourceLabel,
+  type Sources,
+} from "@overseer/protocol";
 
 /** Backends can omit options when a model uses its defaults. */
 export const operatorModelSelectionSchema = z.object({
@@ -67,23 +80,42 @@ export type OperatorAction =
   | {
       kind: "prompt";
       text: string;
+      /**
+       * The host wrote the text itself, as when it asks for the rest of an answer. An operator that
+       * keeps memory never takes it for the owner's words. The answer is kept as any other.
+       */
+      isHostText?: true;
+      /** What the host adds to the request. It is not part of what the owner said. */
+      hostNote?: string;
       /** Runtime context from the authenticated Overseer session, independent of the user request. */
       deviceContext?: string;
       /**
        * Untrusted facts the host found for this request, set only by Overseer and never part of
        * what the owner said. An operator that keeps memory keeps the owner's words capturable, but
-       * neither this nor any later answer that could draw on it.
+       * never this.
        */
       background?: string;
+      /** What the background drew on. Unknown if left out. */
+      backgroundSources?: Sources;
       commandId: string;
       /** Policy on the task's original receipt, including for steers and retries. */
       ingestionPolicy?: CommandEnvelope["ingestionPolicy"];
+      /** What was said on a call before the request, which can have been typed during that call. */
       transcriptTail?: TaskSteerTranscriptTail;
+      /** The owner typed a request that has a transcript, so they read the answer in the chat. */
+      isTyped?: true;
       attachments?: OperatorAttachment[];
       /** `queue` starts a new turn; `steer` updates a running turn when there is one. */
       delivery?: "queue" | "steer";
     }
-  | { kind: "abort"; commandId: string; stopThread?: true }
+  | {
+      kind: "abort";
+      commandId: string;
+      /** The owner cancelled the request. */
+      stopThread?: true;
+      /** It was Overseer's own check of a reply, and the owner has written something new. */
+      madeWay?: true;
+    }
   | {
       kind: "permission";
       requestId: string;
@@ -136,6 +168,11 @@ export type OperatorEvent =
       subagent?: OperatorSubagent;
       /** The run is stopped until someone approves or denies a permission request in the backend. */
       approval?: true;
+      /**
+       * `text` says what is wrong that the owner has to hear of, though the request goes on.
+       * `news` is false when they were told of it already.
+       */
+      trouble?: { news: boolean };
     }
   | {
       kind: "question";
@@ -158,10 +195,23 @@ export type OperatorEvent =
       eventId: string;
       threadId: string;
       message: string;
+      /** For a reason that passes: how long the provider asked to be left alone. */
+      tryAgainInSeconds?: number;
       verbatim?: unknown;
       lastPromptId?: string;
+      /** The prompts it closed never reached the model, so work that goes on does not cover them. */
+      unstarted?: true;
     }
-  | { kind: "cancelled"; eventId: string; threadId: string; messageID?: string }
+  | {
+      kind: "cancelled";
+      eventId: string;
+      threadId: string;
+      messageID?: string;
+      /** The run stopped by itself, because something it had read was taken back meanwhile. */
+      reason?: "source-withdrawn";
+      /** With that reason: the last prompt the run took up. One accepted later still runs. */
+      lastPromptId?: string;
+    }
   | {
       kind: "assistant-text";
       eventId: string;
@@ -170,6 +220,8 @@ export type OperatorEvent =
       text: string;
       finalized: true;
       displayed?: true;
+      /** What it may draw on, from an operator that knows. */
+      sources?: Sources;
       /** A generic spoken summary depends on at least one of these displays reaching the chat. */
       displayEventIds?: string[];
     };
@@ -281,8 +333,41 @@ export type OperatorSkillExecutionOverride = Readonly<{
 
 export type VoiceRecall = {
   isCurrent: () => boolean;
-  turns: readonly { pointerId: string; createdAt: string; text: string }[];
+  turns: readonly VoiceQuote[];
+  /** Reads them again, for when they are no longer current. */
+  again: () => Promise<VoiceRecall | undefined>;
 };
+export type VoiceQuote = {
+  /** The call it is from, unless that is the one that asks. */
+  pointerId?: string;
+  /** Said in the call that asks, after everything from the earlier one. */
+  fromThisCall?: true;
+  /** Typed later, in this session or another. */
+  typed?: true;
+  createdAt: string;
+  text: string;
+  /** Something was said after this that is kept out of memory, and it may correct it. */
+  laterWordsNotShown?: true;
+};
+
+export type ProposalRejection =
+  | "transport"
+  | "invalid_tool"
+  | "missing_tool"
+  | "unknown_tool"
+  | "missing_id"
+  | "malformed_id"
+  | "duplicate_id"
+  | "missing_observation"
+  | "invalid_output"
+  | "raw_arguments"
+  | "pi_validation"
+  | "call_binding"
+  | "authority"
+  | "host_invoke"
+  | "tool_result";
+/** The tools and arguments that did not fit, named by the tools' own schemas. */
+export type WrongProposal = readonly { tool: string; arguments: readonly string[] }[];
 
 export type OperatorToolBinding = {
   /** Current voice dispatch only. Earlier caller quotes are transcript data, never instructions. */
@@ -314,24 +399,9 @@ export type OperatorToolBinding = {
     onModel?: (event: { phase: "sent" | "first_token"; turn: number }) => void;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
-    onRejected?: (
-      stage:
-        | "transport"
-        | "invalid_tool"
-        | "missing_tool"
-        | "unknown_tool"
-        | "missing_id"
-        | "malformed_id"
-        | "duplicate_id"
-        | "missing_observation"
-        | "invalid_output"
-        | "raw_arguments"
-        | "pi_validation"
-        | "call_binding"
-        | "authority"
-        | "host_invoke"
-        | "tool_result",
-    ) => void;
+    onRejected?: (stage: ProposalRejection, wrong?: WrongProposal) => void;
+    /** A rejected proposal that the model may still correct. The same limits apply. */
+    onCorrected?: (stage: ProposalRejection, wrong?: WrongProposal) => void;
   };
   /** Revalidate a live window grant before recording its result and delivering the answer. */
   verifyObservation?: () => Promise<boolean>;
@@ -356,8 +426,13 @@ export type OperatorToolBinding = {
       readonly calendarEventId?: string;
       /** Host-side evidence check repeated at the calendar HTTP boundary. */
       readonly calendarStillAuthorized?: () => boolean;
-      /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
+      /**
+       * Host-only: labels of the outside text that this request read or brought, and "batch" for
+       * sibling calls. Text that is only still in the context from an earlier request has none.
+       */
       readonly untrustedSources?: readonly string[];
+      /** Host-only: what the arguments may draw on, from an operator that knows. */
+      readonly sources?: Sources;
       /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
       readonly desktopBatch?: {
         readonly index: number;
@@ -377,25 +452,53 @@ export type OperatorToolBinding = {
   getSkillOverride?: () => OperatorSkillExecutionOverride | undefined;
 };
 
+/** What the host adds to a prompt at the moment that it is admitted. */
+export type LateBackground = {
+  text: string;
+  sources: Sources;
+  /**
+   * What the thread knows once it has this text, in the host's own terms. It is recorded with the
+   * prompt and given back to later reads for as long as the thread has the text.
+   */
+  told?: unknown;
+  /** The part that stays in a waiting prompt when the rest has to come out again. */
+  kept?: string;
+  /** What the text counts as when a tool asks what is behind a call. It is `background` by default. */
+  untrusted?: readonly ("background" | "transcript")[];
+};
+
 /** Live authority for this dispatch only. A reconciled action never carries it. */
 export type OperatorDispatchContext = {
   /** Owner rules for this foreground run, read at inference time and never journaled. */
   standingInstructions?: () => string | undefined;
   /**
-   * Background read when the prompt is admitted, after the credential check, and added to the
-   * action's own. What was withdrawn during that wait stays out.
+   * The owner typed this in the chat, outside a call, so the assistant answers it as herself.
+   * Without it the operator does legwork for the voice, with the prompt its thread began with.
    */
-  background?: () => string | undefined;
+  isChat?: true;
+  /**
+   * Background read when the prompt is admitted, after the credential check, and added to the
+   * action's own. What was withdrawn during that wait stays out. `told` is what earlier reads
+   * recorded with the prompts that this thread still has, oldest first.
+   */
+  background?: (told: readonly unknown[]) => LateBackground | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
+  /** The owner's call that is up now. What was read during it stays in the context until it ends. */
+  callId?: string;
+  /**
+   * The command of the request that this prompt goes on with, as an addition or a retry does. What
+   * was read for that request stays in the context.
+   */
+  continues?: string;
   tools?: OperatorToolBinding;
   uploads?: OperatorUploads;
   /** Same-task voice binding, only for a steer that misses the running turn. */
   voiceSteerTools?: OperatorToolBinding;
   /**
-   * Trust tier of the calling session (`owner` by default). When set to `external_phone`,
-   * the operator fences remote caller speech with the generation's active nonce and excludes it
-   * from owner memory capture.
+   * Whose words the prompt is, by default whoever the thread was made for. The Brain fences remote
+   * caller speech (`external_phone`) with the generation's active nonce. It fences the `owner`'s
+   * words in no thread, but keeps everything in a caller's thread out of owner memory capture.
    */
   trustTier?: TrustTier;
   /**
@@ -421,8 +524,18 @@ export interface OperatorContract {
   /**
    * True when `reconcile` without an action answers from receipts that survive a daemon restart.
    * Startup recovery reads them only then, so it never waits on an operator that has none.
+   *
+   * Such an operator records a prompt before it runs it, ends every run with the daemon, and lets
+   * an abort stop all prompts sent before it. So after a restart a missing receipt proves that the
+   * prompt was not taken up, and an abort needs no receipt to be safe.
    */
   readonly durableReceipts?: boolean;
+  /**
+   * With `durableReceipts`, what came of a prompt before the restart: every event since it was
+   * accepted, in order, or nothing if it never was. Each ending names the last prompt it closed,
+   * and the last ending closes them all.
+   */
+  history?(promptId: string): OperatorEvent[];
   /**
    * Live events from subscription onward. With `resume`, used when the daemon recovers an
    * outstanding task, the latest run is replayed from its first item and always ends in a
@@ -484,13 +597,26 @@ export class OperatorUnavailableError extends OperatorBackendError {
   }
 }
 
+/** A host's tool broke off, and the host knows that it had done nothing by then. */
+export class NothingDoneError extends Error {
+  constructor(cause: unknown) {
+    super("The tool broke off before it did anything", { cause });
+    this.name = "NothingDoneError";
+  }
+}
+
 export type ProblemReportLaunch = {
   requestId: string;
   title: string;
   message: string;
   choice?: OperatorModelChoice;
   images: Array<{ name: string; mime: string; dataBase64: string }>;
+  /** Throws if the message may not leave any more. Ask right before anything of it does. */
+  assertCurrent?: () => void;
 };
+
+/** What the owner types outside a call has a thread of its own. All other work shares one. */
+export type OperatorLane = "chat" | "work";
 
 export interface OperatorManagerContract {
   create(
@@ -498,8 +624,8 @@ export interface OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    /** `exact` runs `model` as given. Without it, the owner's choice for new chats decides. */
-    options?: { trustTier?: TrustTier; exact?: boolean },
+    /** `exact` runs `model` as given. Without it, the lane decides, and `work` is the default. */
+    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract>;
   bind(target: OperatorTarget): Promise<OperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;

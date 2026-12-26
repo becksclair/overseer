@@ -188,6 +188,14 @@ export async function startService(socketPath: string) {
     act: (_action: Action, _peer: Socket): Answer | Promise<Answer> => undefined,
     /** The receipt of a checked press. */
     receipt: (_request: Json): Json | undefined => verifiedReceipt(1),
+    /** The menu bar as the service lists it. Commands are pressed by their position. */
+    menus: {
+      menu_id: "menu-1",
+      focused: true,
+      complete: true,
+      commands: [] as Json[],
+    },
+    menu: (_request: Json): Answer => undefined,
     /** Runs a sequence. `left` resolves once the caller closes its sending side. */
     sequence: (_plan: Json, _left: Promise<void>): Answer | Promise<Answer> => undefined,
     copy(prefix: string) {
@@ -259,6 +267,17 @@ export async function startService(socketPath: string) {
             snapshot_id: request.snapshot_id,
             outcome: completed,
             ...(request.effect && { effect: fake.receipt(request) }),
+          }
+        );
+      case "mac_menu":
+        if (request.snapshot_id !== fake.newest) return stale;
+        return (
+          fake.menu(request) ?? {
+            type: "mac_menu",
+            session_id: request.context.session_id,
+            turn_id: request.context.turn_id,
+            snapshot_id: request.snapshot_id,
+            menu: fake.menus,
           }
         );
       case "mac_sequence": {
@@ -362,12 +381,6 @@ export async function startService(socketPath: string) {
 export const invoke = (name: string, args: object, signal?: AbortSignal, isCurrent = () => true) =>
   desktop.invoke(name, args, { ...(signal && { signal }), isCurrent });
 
-export async function timed(work: () => Promise<SkyDesktopResult>) {
-  const from = performance.now();
-  const { kind } = await work();
-  return { kind, ms: performance.now() - from };
-}
-
 export async function observe(args: object = {}) {
   const result = await invoke("desktop_observe", args);
   if (result.kind !== "observation") throw new Error(JSON.stringify(result));
@@ -464,14 +477,6 @@ export const manyWindows = (count: number) =>
     focused: false,
     hidden: false,
   }));
-
-export async function until(condition: () => boolean) {
-  for (let i = 0; i < 400; i++) {
-    if (condition()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("Timed out");
-}
 
 export const owner = {
   sessionId: "session",

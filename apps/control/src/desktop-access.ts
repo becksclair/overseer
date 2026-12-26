@@ -136,6 +136,12 @@ export class DesktopAccess {
     if (wasEnabled) this.options.onState?.(c.owner.sessionId);
   }
 
+  /** Whether the owner has handed the Mac over in this session. */
+  isOn(sessionId: string): boolean {
+    const c = this.#connection;
+    return c?.owner.sessionId === sessionId && c.enabled && this.#active(c);
+  }
+
   mode(owner?: DesktopOwner): DesktopMode | undefined {
     const c = this.#connection;
     if (!c || !owner || !matches(c.owner, owner) || !this.#active(c)) return;

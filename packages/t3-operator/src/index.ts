@@ -32,8 +32,12 @@ export * from "./worker-host.ts";
 /** A known project or workspace conflict cannot be reconciled by retrying the same binding. */
 export class CodingTargetRejected extends Error {}
 
+/** Where a moved thread continues. The copy left here keeps an out-of-date status. */
+export type T3MovedTo = { environmentId: string; label: string; threadId: string };
+
 export interface T3ReadOnlyInspector {
-  listThreads(input?: { limit?: number; projectId?: string }): Promise<{
+  /** The newest first. `titleContains` is a search that T3 does itself. */
+  listThreads(input?: { limit?: number; projectId?: string; titleContains?: string }): Promise<{
     threads: Array<{
       threadId: string;
       projectId?: string;
@@ -43,8 +47,11 @@ export interface T3ReadOnlyInspector {
       pendingRequestCount?: number;
       archived?: boolean;
       settled?: boolean;
+      movedTo?: T3MovedTo;
       updatedAt?: string;
     }>;
+    /** Where the rest begins, if there is more. */
+    nextCursor?: number | null;
   }>;
   readThreadActivity(
     threadId: string,
@@ -61,6 +68,8 @@ export interface T3ReadOnlyInspector {
       pendingRequestCount?: number;
       archived?: boolean;
       settled?: boolean;
+      movedTo?: T3MovedTo;
+      updatedAt?: string;
     };
     items: Array<{
       itemId: string;
@@ -69,6 +78,7 @@ export interface T3ReadOnlyInspector {
       title?: string | null;
       text?: string | null;
       runId?: string | null;
+      updatedAt?: string;
     }>;
   }>;
   listPendingQuestions(threadId: string): Promise<{ requestIds: string[] }>;
@@ -221,6 +231,7 @@ export class T3OperatorManager {
         this.#client.call("t3_thread_list", {
           limit: Math.min(50, Math.max(1, input.limit ?? 20)),
           ...(input.projectId ? { projectId: input.projectId } : { allProjects: true }),
+          ...(input.titleContains && { titleContains: input.titleContains }),
         }),
       readThreadActivity: (threadId, limit = 20) =>
         this.#client.call("t3_thread_read", {
@@ -344,19 +355,24 @@ export class T3OperatorManager {
       message =
         "Read overseer-report.txt in full. It contains the report, requested workflow and session evidence.";
     }
+    input.assertCurrent?.();
     const attachments = await uploadAttachments(this.#client, files);
-    const result = await retryAmbiguous(() =>
-      this.#client.call<{ projectId: string; threadId: string; link: string }>("t3_thread_launch", {
-        clientRequestId: `overseer-report:${input.requestId}`,
-        projectId: project.id,
-        title: input.title,
-        interactionMode: "default",
-        message,
-        workspaceStrategy,
-        ...(modelSelection ? { modelSelection } : {}),
-        ...(attachments.length ? { attachments } : {}),
-      }),
-    );
+    const result = await retryAmbiguous(async () => {
+      input.assertCurrent?.();
+      return this.#client.call<{ projectId: string; threadId: string; link: string }>(
+        "t3_thread_launch",
+        {
+          clientRequestId: `overseer-report:${input.requestId}`,
+          projectId: project.id,
+          title: input.title,
+          interactionMode: "default",
+          message,
+          workspaceStrategy,
+          ...(modelSelection ? { modelSelection } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        },
+      );
+    });
     if (result.projectId !== project.id || !result.threadId || !result.link)
       throw new Error("T3 did not return the report thread in the Overseer source project");
     return { threadId: result.threadId, link: result.link };

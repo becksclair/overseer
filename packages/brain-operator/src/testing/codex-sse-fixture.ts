@@ -7,6 +7,8 @@
  */
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
+import { answerPause } from "./answer-pause.ts";
 import { freshTestDirectory } from "./test-directory.ts";
 
 type Item = Record<string, unknown>;
@@ -36,21 +38,28 @@ export type FixtureRequest = {
   serviceTier: string | undefined;
   /** Signed reasoning items replayed in the input, by their encrypted content, oldest first. */
   signedReasoning: string[];
+  /** Each message in the input after the system prompt, as `role: text`. */
+  dialogue: string[];
+  /** Everything the request sent, apart from what the assistant said before. */
+  unspoken: string;
 };
 
 export function startCodexSseFixture() {
   const requests: FixtureRequest[] = [];
   const firstCancellation = Promise.withResolvers<void>();
-  let delayMs = 0;
+  const pause = answerPause();
   let responses = 0;
   let cancelled = 0;
   let completed = 0;
   let redirectTo: string | undefined;
-  let failure: { status: number; body: string } | undefined;
+  let failure:
+    | { status: number; body: string; when?: (lastUserText: string) => boolean }
+    | undefined;
   let held: string | undefined;
   let signed = false;
   let reported: Item | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
+  let toolAnswer: string | undefined;
   const toolCalls = new Map<string, { name: string; args: string }[]>();
   const started: Array<() => void> = [];
   const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
@@ -58,10 +67,18 @@ export function startCodexSseFixture() {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // A paused answer waits as long as the test does.
+    idleTimeout: 0,
     async fetch(req) {
       // Test-only progress probe, so a compiled client can wait for its request to land.
       if (new URL(req.url).pathname === "/backend-api/__state") {
         return Response.json({ requests: requests.length, cancelled });
+      }
+      // The same client's handles on `pause` and `resume`.
+      const control = /^\/backend-api\/__(pause|resume)$/.exec(new URL(req.url).pathname)?.[1];
+      if (control) {
+        pause.controls[control as "pause" | "resume"]();
+        return new Response();
       }
       // Stand-in for the OAuth token endpoint; each refresh rotates to the same fixed token.
       if (new URL(req.url).pathname === "/oauth/token" && req.method === "POST") {
@@ -120,9 +137,15 @@ export function startCodexSseFixture() {
         signedReasoning: input
           .filter((i) => i.type === "reasoning" && typeof i.encrypted_content === "string")
           .map((i) => i.encrypted_content as string),
+        dialogue: input.slice(1).flatMap((item) => {
+          const text = item.role && lastUser([{ ...item, role: "user" }]);
+          return text ? [`${item.role}: ${text}`] : [];
+        }),
+        unspoken: JSON.stringify(input.filter((i) => i.role !== "assistant")),
       });
       // Recorded first, so a request the provider refuses still shows what it asked for.
-      if (failure) return new Response(failure.body, { status: failure.status });
+      if (failure && (failure.when?.(lastUserText) ?? true))
+        return new Response(failure.body, { status: failure.status });
       started.shift()?.();
       const id = `${++responses}`;
       // Pi ends the input with its reasoning settings; the turn is the item before them.
@@ -133,7 +156,7 @@ export function startCodexSseFixture() {
       // "(no reply)" ends the response without any output text.
       const events =
         last?.type === "function_call_output"
-          ? script(id, `Echo: ${outputText(last)}`)
+          ? script(id, toolAnswer ?? `Echo: ${outputText(last)}`)
           : calls.length && last?.role === "user"
             ? callScript(id, calls)
             : script(
@@ -142,7 +165,8 @@ export function startCodexSseFixture() {
                   (lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`),
                 signed,
               );
-      const pace = delayMs;
+      const pausing = pause.next();
+      const end = events.findLastIndex((event) => event.type === "response.output_item.done");
       const hold = held === lastUserText;
       const disconnected = Promise.withResolvers<void>();
       let sent = 0;
@@ -150,6 +174,7 @@ export function startCodexSseFixture() {
         async start(controller) {
           try {
             for (const event of events) {
+              if (sent === end) await pausing?.();
               if (reported && event.type === "response.completed")
                 Object.assign(event.response as Item, reported);
               sent++;
@@ -157,11 +182,10 @@ export function startCodexSseFixture() {
               if (sent === events.length) completed++;
               // Bounded, so a client that never disconnects still gets its whole answer.
               if (hold && sent === 1) {
-                const deadline = setTimeout(disconnected.resolve, 10_000);
+                const deadline = setTimeout(disconnected.resolve, GIVE_UP_MS);
                 await disconnected.promise;
                 clearTimeout(deadline);
               }
-              if (pace) await Bun.sleep(pace);
             }
             controller.close();
           } catch {
@@ -206,6 +230,10 @@ export function startCodexSseFixture() {
     answer(answer: (lastUserText: string) => string | undefined) {
       answerWith = answer;
     },
+    /** Answers a request that carries a tool's output with this text instead of the output. */
+    answerTools(text: string) {
+      toolAnswer = text;
+    },
     /** Request a tool for an exact, application-defined prompt without changing the recorded input. */
     callToolFor(prompt: string, name: string, args: Record<string, unknown> = {}) {
       toolCalls.set(prompt, [{ name, args: JSON.stringify(args) }]);
@@ -216,9 +244,9 @@ export function startCodexSseFixture() {
         calls.map(({ name, args }) => ({ name, args: JSON.stringify(args) })),
       );
     },
-    /** Answers every request with `status` and `body`, as a provider error would. */
-    fail(status: number, body: string) {
-      failure = { status, body };
+    /** Answers requests with `status` and `body`, as a provider error would: all, or those `when` picks. */
+    fail(status: number, body: string, when?: (lastUserText: string) => boolean) {
+      failure = { status, body, ...(when && { when }) };
     },
     /**
      * Streams the first event of the answer to `text`, then holds the rest until the client
@@ -239,10 +267,7 @@ export function startCodexSseFixture() {
         ...(model && { model }),
       };
     },
-    /** Milliseconds between streamed events. */
-    pace(ms: number) {
-      delayMs = ms;
-    },
+    ...pause.controls,
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
     stop: () => server.stop(true),

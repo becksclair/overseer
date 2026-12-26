@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -6,6 +6,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { stableDesktopWindowId } from "@overseer/protocol";
 import {
   captureDesktopRegionSnapshot,
@@ -1443,6 +1444,12 @@ describe("mapLogicalRectToPhysicalCrop and defaultCropPng", () => {
 });
 
 describe("readLinuxSelectedText", () => {
+  let timers: ReturnType<typeof stoppedClock>;
+  beforeEach(() => {
+    timers = stoppedClock();
+  });
+  afterEach(() => timers[Symbol.dispose]());
+
   test("fails closed when sky-cua cannot verify the focused window before reading", async () => {
     let execCalls = 0;
     const result = await readLinuxSelectedText({

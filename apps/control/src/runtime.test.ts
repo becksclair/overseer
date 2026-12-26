@@ -5,6 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { arrival, until } from "@overseer/test-support";
 import { z } from "zod";
 import type {
   OperatorAction,
@@ -22,7 +23,6 @@ import {
   SPOKEN_FAREWELL_RULE,
 } from "@overseer/personas";
 import {
-  actionApprovalControlMessageSchema,
   DEFAULT_VOICE_SETTINGS,
   draftCardControlMessageSchema,
   type ContextSnapshot,
@@ -43,8 +43,6 @@ import { BrainOperatorManager } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
-import { WatchRulesBroker } from "./watch-rules.ts";
-import { WatchRuleStore } from "./watch-rule-store.ts";
 import {
   cleanUpRuntimeDatabases,
   runtimeTemporaryDirectories,
@@ -59,7 +57,6 @@ import {
   DeferredAbortOperator,
   DeferredPromptOperator,
   HeldSendOperator,
-  until,
   Inbox,
   FakeOpenAiRealtime,
   taskCommand,
@@ -81,6 +78,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { reset } from "./main-conversation-fixture.ts";
 
 cleanUpRuntimeDatabases();
 
@@ -174,19 +172,12 @@ class StaleOnAbortOperator extends FakeOperator {
   }
 }
 
-async function nextMessage(socket: WebSocket): Promise<Record<string, any>> {
-  return await Promise.race([
-    new Promise<Record<string, any>>((resolve) => {
-      socket.addEventListener(
-        "message",
-        (event) => resolve(JSON.parse(String(event.data)) as Record<string, any>),
-        { once: true },
-      );
-    }),
-    Bun.sleep(2_000).then(() => {
-      throw new Error("websocket timeout");
-    }),
-  ]);
+function nextMessage(socket: WebSocket): Promise<Record<string, any>> {
+  const { promise, resolve } = Promise.withResolvers<Record<string, any>>();
+  socket.addEventListener("message", (event) => resolve(JSON.parse(String(event.data))), {
+    once: true,
+  });
+  return arrival(promise, "a websocket message");
 }
 
 class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
@@ -868,7 +859,7 @@ describe("local context at call startup", () => {
           worker,
           "unread-result",
           [
-            "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+            "Irma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
             "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
           ].join("\n"),
         );
@@ -876,7 +867,7 @@ describe("local context at call startup", () => {
         await until(() => gateway.backgrounds.length === 1);
         expect(gateway.backgrounds[0]!.brief).toContain("Unread WhatsApp messages (checked ");
         expect(gateway.backgrounds[0]!.brief).toContain(
-          "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+          "Irma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
         );
         expect(gateway.backgrounds[0]!.brief).toContain(
           "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
@@ -888,7 +879,7 @@ describe("local context at call startup", () => {
           providerSessionId: "rtc_voice_1",
           providerCallId: "delegate-after-unread",
           name: "delegate_to_operator",
-          instruction: "Draft a reply to Inma",
+          instruction: "Draft a reply to Irma",
         });
         await until(() => operator.actions.length > 0);
         const delegated = operator.actions[0];
@@ -897,15 +888,15 @@ describe("local context at call startup", () => {
         // T3 reads the background after her words; the brain gets it as separate host metadata,
         // so memory can keep her words without it. The saved task is her words either way.
         const background = driver === "brain" ? delegated.background! : delegated.text;
-        expect(delegated.text.startsWith("Draft a reply to Inma")).toBeTrue();
+        expect(delegated.text.startsWith("Draft a reply to Irma")).toBeTrue();
         if (driver === "brain") {
-          expect(delegated.text).toBe("Draft a reply to Inma");
+          expect(delegated.text).toBe("Draft a reply to Irma");
           expect(background.startsWith("--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ")).toBeTrue();
         } else {
           expect(delegated.background).toBeUndefined();
           expect(
             delegated.text.startsWith(
-              "Draft a reply to Inma\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ",
+              "Draft a reply to Irma\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ",
             ),
           ).toBeTrue();
         }
@@ -915,7 +906,7 @@ describe("local context at call startup", () => {
         expect(background).toContain("Mom (1 missed voice call, 14:35) (WhatsApp missed call)");
         expect(delegated.ingestionPolicy).toBe("eligible");
         expect(fixture.ledger.taskDispatchForCommand(delegated.commandId)?.instruction).toBe(
-          "Draft a reply to Inma",
+          "Draft a reply to Irma",
         );
       } finally {
         await fixture.close();
@@ -971,6 +962,55 @@ describe("local context at call startup", () => {
       await other.call("DELETE", epoch, id);
     } finally {
       await other.dropControl();
+      await fixture.close();
+    }
+  });
+
+  test("after a Reset the judge of the next message reads nothing said before it", async () => {
+    const read: string[][] = [];
+    const fixture = await localCallFixture({
+      whatsappRead: async (tool) => {
+        const time = new Date().toISOString();
+        const base = { chat_id: "dm", time, kind: "text", from_me: false };
+        return tool === "search_messages"
+          ? {
+              chats: [{ id: "dm", kind: "direct", name: "Nora" }],
+              messages: [
+                { ...base, id: "first", text: "Thursday" },
+                { ...base, id: "second", text: "Or Friday" },
+                {
+                  ...base,
+                  id: "out",
+                  text: "When?",
+                  from_me: true,
+                  origin: "connector",
+                  send_outcome: "accepted",
+                },
+              ],
+            }
+          : { chats: [] };
+      },
+      judgeWhatsAppReply: async ({ ownerTurns }) => {
+        if (read.push([...ownerTurns]) === 1) reset(fixture.ledger, "voice-1");
+        return true;
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      fixture.runtime.recordVoiceTurn({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        role: "user",
+        text: "Ask Nora about the kayak",
+        startMs: 10,
+      });
+      await fixture.runtime.whatsappActivity(
+        { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+        new Date().toISOString(),
+      );
+      expect(read).toEqual([["Ask Nora about the kayak"], []]);
+    } finally {
       await fixture.close();
     }
   });
@@ -1134,6 +1174,9 @@ describe("local context at call startup", () => {
         text: "Read this private screen",
         visual: true,
       });
+      // A Reset clears what the owner said before it on the same call.
+      runtime.recordVoiceTurn({ ...turn, startMs: 60, text: "Meet at the old mill?" });
+      reset(ledger, "voice-1");
       runtime.recordVoiceTurn({ ...turn, visual: true });
       gateway.waitForTurnEligibility = async () => {
         runtime.recordVoiceTurn({ ...turn, visual: false });
@@ -1360,7 +1403,7 @@ describe("local context at call startup", () => {
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
         }),
-        beginLiveCapture: () => () => {},
+        spoke() {},
         ownerCard: { refresh: () => delayed.promise, current: () => entries },
       },
     });
@@ -1529,11 +1572,11 @@ describe("local context at call startup", () => {
       // The recovered call must still run its startup unread check and subsequent caller checks.
       expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
       await until(() => worker.actions.filter((action) => action.kind === "prompt").length === 2);
-      operatorReply(worker, "unread-recovered", "Inma (1 unread, 15:10): on my way (WhatsApp)");
+      operatorReply(worker, "unread-recovered", "Irma (1 unread, 15:10): on my way (WhatsApp)");
       operatorFinish(worker, "unread-recovered-done");
       await until(() => gateway.backgrounds.length === 1);
       expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_2");
-      expect(gateway.backgrounds[0]!.brief).toContain("Inma (1 unread, 15:10)");
+      expect(gateway.backgrounds[0]!.brief).toContain("Irma (1 unread, 15:10)");
       inbox.socket.close();
     } finally {
       releaseAbort.resolve();
@@ -2488,6 +2531,7 @@ describe("operator runtime", () => {
         providerSessionId: "rtc_voice_1",
         role: "assistant",
         text: "You're on your Galaxy Watch.",
+        sources: [],
         startMs: 1000,
       });
       await runtime.handleOpenAiFunctionCall({
@@ -2549,6 +2593,41 @@ describe("operator runtime", () => {
       expect((await call("POST", epoch, id)).ok).toBeTrue();
       expect(gateway.created[0]!.contextSnapshot.dialogue[0]?.text).toBe("Still with me?");
       expect(gateway.created[0]).toHaveProperty("isMediaReconnect", true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a reply that is kept back is one line for the owner and nothing for anyone else", async () => {
+    const { control, call, gateway, runtime, close } = await androidVoiceFixture();
+    const id = crypto.randomUUID();
+    const line = "(This reply is not shown here.)";
+    try {
+      const epoch = await control("start", id);
+      expect((await call("POST", epoch, id)).ok).toBeTrue();
+      const turn = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
+      runtime.recordVoiceTurn({ ...turn, role: "user", text: "What a day.", startMs: 1_000 });
+      runtime.recordVoiceTurn({
+        ...turn,
+        role: "assistant",
+        text: "",
+        startMs: 3_000,
+        visual: true,
+        isNotShown: true,
+        sources: "kept-out",
+      });
+      const { messages } = runtime.ledger.sessionChatMessages("voice-1");
+      expect(messages.map(({ text }) => text)).toEqual(["What a day.", line]);
+      const event = runtime.ledger
+        .replay("voice-1", 0)
+        .events.find(({ type }) => type === "AssistantTurnFinal");
+      expect(event).toMatchObject({ ingestionPolicy: "exclude", payload: { text: line } });
+
+      expect((await call("DELETE", epoch, id, { reason: "media-recovery" })).ok).toBeTrue();
+      expect((await call("POST", epoch, id)).ok).toBeTrue();
+      expect(gateway.created[1]!.contextSnapshot.dialogue.map(({ text }) => text)).toEqual([
+        "What a day.",
+      ]);
     } finally {
       await close();
     }
@@ -3311,14 +3390,14 @@ describe("operator runtime", () => {
   });
 
   test("a packaged Mac without the native route never passes a window to the legacy model", async () => {
-    const delivered: string[] = [];
+    const delivered: { summary: string; failed?: boolean }[] = [];
     let inspections = 0;
     const snapshots = new SnapshotStore({ maxPerSession: 1 });
     const runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       openAiRealtime: Object.assign(new FakeOpenAiRealtime(), {
-        deliverVisualAnswer({ summary }: { summary: string }) {
-          delivered.push(summary);
+        deliverVisualAnswer({ summary, failed }: { summary: string; failed?: boolean }) {
+          delivered.push({ summary, failed });
           return true;
         },
       }),
@@ -3369,9 +3448,10 @@ describe("operator runtime", () => {
       };
       await runtime.handleVisualQuestion({ ...question, trigger: "armed", snapshotId });
       expect(inspections).toBe(0);
-      expect(delivered).toEqual([expect.stringContaining("Fireworks Brain")]);
+      const refusal = { summary: expect.stringContaining("Fireworks Brain"), failed: true };
+      expect(delivered).toEqual([refusal]);
       await runtime.handleVisualQuestion({ ...question, trigger: "voice", turnId: "visual-2" });
-      expect(delivered[1]).toContain("Fireworks Brain");
+      expect(delivered[1]).toEqual(refusal);
       expect(inspections).toBe(0);
       inbox.socket.close();
     } finally {
@@ -3445,10 +3525,20 @@ describe("operator runtime", () => {
     }
   });
 
-  test.each([true, false])(
-    "a spoken visual question gives the vision lane the selection and same-call captures up to the current one (capture ok: %p)",
-    async (captureOk) => {
-      const gateway = new FakeOpenAiRealtime();
+  test.each([
+    { captureOk: true, selected: true },
+    { captureOk: false, selected: true },
+    { captureOk: false, selected: false },
+  ])(
+    "a spoken visual question gives the vision lane the selection and same-call captures up to the current one (%p)",
+    async ({ captureOk, selected }) => {
+      const delivered: { summary: string; failed?: boolean }[] = [];
+      const gateway = Object.assign(new FakeOpenAiRealtime(), {
+        deliverVisualAnswer({ summary, failed }: { summary: string; failed?: boolean }) {
+          delivered.push({ summary, ...(failed && { failed }) });
+          return true;
+        },
+      });
       const snapshots = new SnapshotStore({ maxPerSession: 3 });
       const inspected: string[][] = [];
       const runtime = await createT3OperatorRuntime({
@@ -3516,11 +3606,12 @@ describe("operator runtime", () => {
           );
         const selection = await inbox.type("phone.action");
         expect(selection.action.kind).toBe("read_selection");
-        reply(selection.requestId, {
-          status: "selected_text",
-          text: "synthetic selection",
-          appName: "Fixture",
-        });
+        reply(
+          selection.requestId,
+          selected
+            ? { status: "selected_text", text: "synthetic selection", appName: "Fixture" }
+            : { status: "unavailable", message: "Nothing is highlighted." },
+        );
         const shot = await inbox.type("phone.action");
         expect(shot.action.kind).toBe("capture_window_snapshot");
         reply(
@@ -3530,8 +3621,18 @@ describe("operator runtime", () => {
             : { status: "unavailable", message: "Capture failed." },
         );
         await reading;
-        expect(inspected).toEqual([
-          captureOk ? ["earlier", "current", "synthetic selection"] : ["synthetic selection"],
+        expect(inspected).toEqual(
+          captureOk
+            ? [["earlier", "current", "synthetic selection"]]
+            : selected
+              ? [["synthetic selection"]]
+              : [],
+        );
+        // With nothing to look at, the voice hears that the look failed, not an answer.
+        expect(delivered).toEqual([
+          inspected.length
+            ? { summary: "Sample answer" }
+            : { summary: "Capture failed.", failed: true },
         ]);
         inbox.socket.close();
       } finally {
@@ -3662,7 +3763,10 @@ describe("operator runtime", () => {
         openAiRealtime.created[0]!.contextSnapshot.snapshotId,
       );
       expect(openAiRealtime.created[1]!.contextSnapshot).toMatchObject({
-        dialogue: [{ role: "assistant", text: "New context" }],
+        dialogue: [
+          { role: "assistant", text: "New context" },
+          { role: "user", text: "Report readiness" },
+        ],
         tasks: [{ status: "completed", title: "Report readiness", summary: "New context" }],
       });
       inbox.socket.close();
@@ -4364,10 +4468,13 @@ describe("operator runtime", () => {
         {
           voiceSessionId: "voice-1",
           providerSessionId: "rtc_voice_1",
+          request: "Inspect readiness",
           providerCallId: "call_voice_1",
           output: { status: "completed", summary: "Everything is ready" },
           responseInstructions:
             "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
+          // A T3 worker repeats only what it was told, and this call held nothing from a source.
+          sources: [],
         },
       ]);
       expect(runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState).toBe(
@@ -4820,7 +4927,9 @@ describe("operator runtime", () => {
         contextEpoch: 1,
         dialogue: [
           { role: "assistant", text: "A resumed" },
+          { role: "user", text: "Report readiness" },
           { role: "assistant", text: "A ready" },
+          { role: "user", text: "Report readiness" },
         ],
         tasks: [
           { status: "completed", title: "Report readiness", summary: "A resumed" },
@@ -5831,7 +5940,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
     const authorization = "Bearer voice-lookup-fixture";
     const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
     const original = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
-    const replacement = await Inbox.open(url, { authorization, "x-client-id": "next-owner" });
+    const replacement = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
     const sessionId = "watch-lookup-voice";
     const session = { sessionId, provider: "openai", owner: "desktop" };
     const reconnectSideband = async () => {
@@ -5917,6 +6026,9 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "update_standing_instruction",
         "delete_standing_instruction",
         "save_reminder",
+        "change_reminder",
+        "delete_reminder",
+        "list_reminders",
         "show_in_conversation",
         "end_voice_call",
         "peek_context",
@@ -5935,10 +6047,10 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       );
       original.socket.close();
       await closed;
+      // The job goes on while the app is away, until another connection takes the call's place.
       expect(
         await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
-      ).toMatchObject({ kind: "denied" });
-      // The job goes on without the call, so it can still look up its own context.
+      ).toEqual({ kind: "result", rules: rule ? [rule] : [] });
       expect(
         await foreground.invoke("search_pointers", { query: "watch" }, { toolCallId: "ongoing" }),
       ).toMatchObject({ kind: "ok" });
@@ -6677,7 +6789,10 @@ test.each([
             async invoke() {
               expect(isCurrent()).toBe(true);
               portableCalls++;
-              return { kind: "result", value: { trust: "untrusted", data } };
+              return {
+                kind: "result",
+                value: { trust: "untrusted", plugin: "fixture", data },
+              };
             },
           };
         },
@@ -6723,7 +6838,12 @@ test.each([
       const call = { toolCallId: "fixture-read-call" };
       const result = await foregroundTools.invoke(name, {}, call);
       if (name === "fixture_read_status") {
-        expect(result).toEqual({ kind: "untrusted", source: "portable-mcp", data });
+        expect(result).toEqual({
+          kind: "untrusted",
+          source: "portable-mcp",
+          sourceLabels: [{ kind: "connector", ref: "fixture" }],
+          data,
+        });
         expect(portableCalls).toBe(1);
       } else {
         expect(portableCalls).toBe(0);
@@ -6860,14 +6980,15 @@ test("the first operator tool call waits for its own foreground admission", asyn
       () => runtime.ledger.taskDispatchForCommand(first.commandId)?.state === "completed",
     );
 
+    // Another connection holds the session, and this one is not closed yet.
+    const takenEpoch = runtime.ledger.resumeSessionConnection(sessionId, "openai", "desktop");
+    original.socket.send(JSON.stringify(taskCommand(sessionId, takenEpoch, "forged-task")));
+    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
+    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
+
     replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    original.socket.send(
-      JSON.stringify(taskCommand(sessionId, resumed.connectionEpoch, "forged-task")),
-    );
-    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
-    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
 
     const next = {
       ...taskCommand(sessionId, resumed.connectionEpoch, "next-tool-task"),
@@ -6887,35 +7008,9 @@ test("the first operator tool call waits for its own foreground admission", asyn
       rules: [rule],
     });
 
-    // A removal keeps the model's call open until the owner decides, then reports the outcome.
-    let decided = false;
-    const removal = current
-      .invoke("remove_watch_rule", { ruleId: rule.id }, toolCall)
-      .finally(() => (decided = true));
-    const pending = () =>
-      runtime.ledger.database
-        .query<{ approval_id: string }, []>(
-          "SELECT approval_id FROM daemon_tool_approvals WHERE status = 'pending'",
-        )
-        .get();
-    await until(() => !!pending());
-    const proposal = pending()!;
-    await Bun.sleep(150);
-    expect(decided).toBe(false);
-    replacement.socket.send(
-      JSON.stringify({
-        ...next,
-        commandId: "approve-removal",
-        eventId: "event-approve-removal",
-        type: "ApprovalRespond",
-        payload: { approvalId: proposal.approval_id, decision: "approve" },
-      }),
-    );
-    expect(await replacement.type("command")).toMatchObject({ commandId: "approve-removal" });
-    expect(await removal).toEqual({
-      kind: "approval",
-      approvalId: proposal.approval_id,
-      outcome: "removed",
+    expect(await current.invoke("remove_watch_rule", { ruleId: rule.id }, toolCall)).toEqual({
+      kind: "result",
+      removed: rule,
     });
 
     replacement.socket.send(JSON.stringify(next));
@@ -7075,22 +7170,23 @@ test("a draft card sends only the owner's exact revision through the configured 
       outcome: "sent",
     });
 
-    // Another client taking the session revokes the open draft for everyone.
-    const revoked = tools.invoke("draft_message", { ...message, body: "Second draft." }, toolCall);
+    // The draft stays open when the desktop app comes back on another connection.
+    const kept = tools.invoke("draft_message", { ...message, body: "Second draft." }, toolCall);
     let second = await readDraftCard(owner);
     while (second?.state !== "pending") second = await readDraftCard(owner);
     other.socket.send(JSON.stringify({ type: "resume", ...session }));
     const resumed = await other.type("session");
-    expect(await readDraftCard(other)).toBeNull();
-    expect(await revoked).toEqual({ kind: "denied", reason: "Tool binding is no longer active" });
+    expect(await readDraftCard(other)).toEqual(second);
     const secondSend = {
       draftId: second.draftId,
       revision: 1,
       revisionHash: second.revisionHash,
       action: "send",
     };
-    owner.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
-    expect(await answerTo(owner, "send-after-handoff")).toMatchObject({ type: "error" });
+    // Under the connection that is gone.
+    other.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
+    expect(await answerTo(other, "send-after-handoff")).toMatchObject({ type: "error" });
+    expect(deliveries).toHaveLength(1);
     other.socket.send(
       JSON.stringify({
         ...respond("send-from-other", secondSend),
@@ -7098,10 +7194,11 @@ test("a draft card sends only the owner's exact revision through the configured 
       }),
     );
     expect(await answerTo(other, "send-from-other")).toMatchObject({
-      type: "error",
-      error: { message: expect.stringContaining("stale") },
+      type: "command",
+      outcome: { status: "succeeded" },
     });
-    expect(deliveries).toHaveLength(1);
+    expect(await kept).toMatchObject({ kind: "draft", outcome: "sent" });
+    expect(deliveries).toHaveLength(2);
   } finally {
     owner.socket.close();
     other.socket.close();
@@ -7229,9 +7326,8 @@ test("a client that reconnects during Send sees the settled draft outcome", asyn
     second = await Inbox.open(url, headers);
     second.socket.send(JSON.stringify({ type: "resume", ...session }));
     await second.type("session");
-    // The model's call ends with the old connection; only the send's settlement can update the card.
-    expect(await waiting).toMatchObject({ kind: "denied" });
     held.resolve();
+    expect(await waiting).toMatchObject({ kind: "draft", outcome: "sent" });
     let seen = await readDraftCard(second);
     while (seen?.state !== "resolved" || seen.outcome !== "sent")
       seen = await readDraftCard(second);
@@ -7250,7 +7346,7 @@ test("a client that reconnects during Send sees the settled draft outcome", asyn
   }
 });
 
-test("thread creation cannot transfer the submitting socket's tool authority", async () => {
+test("the desktop app keeps its tools when it reconnects during thread creation", async () => {
   const context = Promise.withResolvers<OperatorDispatchContext | undefined>();
   class CapturingOperator extends FakeOperator {
     override async dispatch(action: OperatorAction, dispatchContext?: OperatorDispatchContext) {
@@ -7278,7 +7374,7 @@ test("thread creation cannot transfer the submitting socket's tool authority", a
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
     manager.gate.resolve();
-    expect(await context.promise).toBeUndefined();
+    expect((await context.promise)?.tools).toBeDefined();
     await until(() => runtime.ledger.taskDispatchForCommand(command.commandId)?.state === "active");
   } finally {
     manager.gate.resolve();
@@ -7321,9 +7417,13 @@ test("another command's acceptance never releases foreground tool authority", as
   }
 });
 
-test.each(["replaced", "revoked"])(
-  "an enrolled Android reminder binding is denied once its owner is %s",
-  async (change) => {
+test.each([
+  ["reconnected", "untrusted"],
+  ["handed over and back", "denied"],
+  ["revoked", "denied"],
+])(
+  "a reminder read typed on an enrolled phone, once its owner is %s, is %s",
+  async (change, kind) => {
     const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
     const admit = Promise.withResolvers<void>();
     class ReminderOperator extends FakeOperator {
@@ -7387,7 +7487,15 @@ test.each(["replaced", "revoked"])(
       expect(await early).toMatchObject({ kind: "untrusted", source: "reminders" });
       expect(reads).toHaveBeenCalledTimes(1);
 
-      if (change === "replaced") {
+      if (change !== "revoked") {
+        if (change === "handed over and back")
+          runtime.appendEvent(sessionId, connectionEpoch, {
+            eventId: "handed-over",
+            source: "system",
+            ingestionPolicy: "eligible",
+            type: "SessionOwnerChanged",
+            payload: { owner: "none" },
+          });
         second = await Inbox.open(url, headers);
         second.socket.send(JSON.stringify({ type: "resume", ...session, lastSeenSequence: 0 }));
         expect((await second.type("session")).connectionEpoch).toBeGreaterThan(connectionEpoch);
@@ -7396,11 +7504,9 @@ test.each(["replaced", "revoked"])(
         expect(first.socket.readyState).toBe(WebSocket.OPEN);
       }
       expect(
-        await reminderBinding.invoke("list_reminders", {}, { toolCallId: "stale-read" }),
-      ).toMatchObject({
-        kind: "denied",
-      });
-      expect(reads).toHaveBeenCalledTimes(1);
+        await reminderBinding.invoke("list_reminders", {}, { toolCallId: "later-read" }),
+      ).toMatchObject({ kind });
+      expect(reads).toHaveBeenCalledTimes(kind === "denied" ? 1 : 2);
     } finally {
       admit.resolve();
       first.socket.close();
@@ -7410,352 +7516,3 @@ test.each(["replaced", "revoked"])(
     }
   },
 );
-
-test.each(["desktop", "android"] as const)(
-  "authenticated %s watch approval cards never dispatch as T3 permissions",
-  async (owner) => {
-    const operator = new FakeOperator();
-    const authorization = "Bearer test-daemon-tool-token";
-    const ledger = t3Ledger(":memory:");
-    const credential = "a".repeat(43);
-    const deviceId = crypto.randomUUID();
-    if (owner === "android") {
-      const issued = ledger.createAndroidEnrollmentTicket({
-        origin: "https://overseer.example.test/",
-        displayName: "Approval fixture",
-      });
-      ledger.enrollAndroidDevice({
-        ticket: JSON.parse(issued.payload).ticket,
-        deviceId,
-        credential,
-        displayName: "Approval fixture",
-      });
-    }
-    const runtime = await createT3OperatorRuntime({
-      ledger,
-      operators: new FakeOperatorManager(operator),
-      watchRules: new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) }),
-      authenticate: (request) => {
-        const supplied = request.headers.get("authorization");
-        if (supplied === authorization) return true;
-        const device =
-          supplied && ledger.authenticateAndroidDevice(supplied.replace(/^Bearer /u, ""));
-        return device ? { kind: "device", deviceId: device.deviceId } : false;
-      },
-    });
-    const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
-    const headers = {
-      authorization: owner === "android" ? `Bearer ${credential}` : authorization,
-      "x-client-id": "daemon-tool-owner",
-    };
-    const inbox = await Inbox.open(url, headers);
-    const readCard = async () =>
-      actionApprovalControlMessageSchema.parse(await inbox.type("action.approval")).approval;
-    let resumed: Inbox | undefined;
-    try {
-      const sessionId = "watch-tool-session";
-      const session = { sessionId, provider: "openai", owner, actionApprovalCards: 1 };
-      inbox.socket.send(JSON.stringify({ type: "start", ...session }));
-      const { connectionEpoch } = await inbox.type("session");
-      expect(await readCard()).toBeNull();
-      const dispatch = {
-        ...taskCommand(sessionId, connectionEpoch, "watch-tool-dispatch"),
-        source: owner,
-      };
-      inbox.socket.send(JSON.stringify(dispatch));
-      await inbox.type("command");
-      await until(
-        () => runtime.ledger.taskDispatchForCommand(dispatch.commandId)?.state === "active",
-      );
-
-      const rulesUrl = `http://127.0.0.1:${runtime.port}/v1/watch-rules`;
-      async function addRule(name: string) {
-        const response = await fetch(rulesUrl, {
-          method: "POST",
-          headers: { authorization, "content-type": "application/json" },
-          body: JSON.stringify({ name, action: "badge" }),
-        });
-        expect(response.status).toBe(201);
-        return (await response.json()).rule;
-      }
-      const rule = await addRule("Synthetic alert");
-      const keep = await addRule("Keep this rule");
-      const bound = runtime.bindDaemonTools(sessionId, dispatch.commandId, "user");
-      expect(bound.invoke("list_watch_rules", {})).toMatchObject({
-        kind: "result",
-        rules: [rule, keep],
-      });
-      async function propose(target: { id: string; name: string }) {
-        const proposal = bound.invoke("remove_watch_rule", { ruleId: target.id });
-        if (proposal.kind !== "approval-required") throw new Error("Missing native approval");
-        expect(await readCard()).toEqual({
-          ...proposal.approval,
-          state: "pending",
-          taskId: dispatch.taskId,
-          reason: "Stop this rule from matching future events.",
-          ruleName: target.name,
-          args: { ruleId: target.id },
-        });
-        return proposal.approval.approvalId;
-      }
-      const reply = (
-        commandId: string,
-        approvalId: string,
-        decision: "approve" | "deny" = "approve",
-      ) =>
-        ({
-          ...dispatch,
-          commandId,
-          eventId: `event-${commandId}`,
-          type: "ApprovalRespond",
-          payload: { approvalId, decision },
-        }) as const;
-
-      const stale = reply("stale-read", await propose(rule));
-      const decline = reply("decline", await propose(keep), "deny");
-      inbox.socket.send(JSON.stringify(stale));
-      expect(await inbox.type("error")).toMatchObject({
-        commandId: stale.commandId,
-        error: { message: expect.stringContaining("stale") },
-      });
-      expect(await readCard()).toMatchObject({
-        state: "pending",
-        approvalId: decline.payload.approvalId,
-      });
-      inbox.socket.send(JSON.stringify(decline));
-      expect(await inbox.type("command")).toMatchObject({
-        commandId: decline.commandId,
-        duplicate: false,
-      });
-      expect(await readCard()).toMatchObject({
-        state: "resolved",
-        outcome: "denied",
-        args: { ruleId: keep.id },
-      });
-
-      const expired = reply("expired", await propose(rule));
-      ledger.database
-        .query("UPDATE daemon_tool_approvals SET expires_at = 1 WHERE approval_id = ?")
-        .run(expired.payload.approvalId);
-      inbox.socket.send(JSON.stringify(expired));
-      expect(await inbox.type("error")).toMatchObject({
-        commandId: expired.commandId,
-        error: { message: expect.stringContaining("expired") },
-      });
-      expect(await readCard()).toBeNull();
-
-      const confirm = reply("native-confirm", await propose(rule));
-      expect(() => runtime.ledger.commitCommand(confirm)).toThrow(/authenticated control/);
-      inbox.socket.send(JSON.stringify({ ...confirm, commandId: dispatch.commandId }));
-      expect(await inbox.type("error")).toMatchObject({
-        commandId: dispatch.commandId,
-        error: { message: expect.stringContaining("command_id_reuse") },
-      });
-      expect(await readCard()).toMatchObject({
-        state: "pending",
-        approvalId: confirm.payload.approvalId,
-      });
-      inbox.socket.send(JSON.stringify(confirm));
-      inbox.socket.send(JSON.stringify({ ...confirm, commandId: "second-confirm" }));
-      expect(await inbox.type("command")).toMatchObject({
-        commandId: confirm.commandId,
-        duplicate: false,
-        outcome: { status: "succeeded" },
-      });
-      const removed = await readCard();
-      expect(removed).toEqual({
-        state: "resolved",
-        outcome: "removed",
-        tool: "remove_watch_rule",
-        approvalId: confirm.payload.approvalId,
-        args: { ruleId: rule.id },
-      });
-      expect(await inbox.type("error")).toMatchObject({
-        commandId: "second-confirm",
-        error: { message: expect.stringContaining("consumed") },
-      });
-      expect(await readCard()).toEqual(removed);
-
-      inbox.socket.send(
-        JSON.stringify({
-          ...dispatch,
-          commandId: "release-owner",
-          eventId: "event-release-owner",
-          type: "SessionRelease",
-          payload: {},
-        }),
-      );
-      expect(await inbox.type("command")).toMatchObject({
-        commandId: "release-owner",
-        duplicate: false,
-      });
-      inbox.socket.close();
-      resumed = await Inbox.open(url, headers);
-      resumed.socket.send(
-        JSON.stringify({
-          type: "resume",
-          ...session,
-          afterSequence: 0,
-        }),
-      );
-      const reconnected = await resumed.type("session");
-      expect(reconnected.connectionEpoch).toBeGreaterThan(connectionEpoch);
-      expect(
-        actionApprovalControlMessageSchema.parse(await resumed.type("action.approval")).approval,
-      ).toEqual(removed);
-      resumed.socket.send(JSON.stringify({ type: "client.command.lookup", command: confirm }));
-      expect(await resumed.type("command")).toMatchObject({
-        commandId: confirm.commandId,
-        duplicate: true,
-        outcome: { status: "succeeded" },
-      });
-      resumed.socket.send(JSON.stringify(confirm));
-      expect(await resumed.type("error")).toMatchObject({
-        commandId: confirm.commandId,
-        error: { message: expect.stringContaining("outside the current task") },
-      });
-      expect(await (await fetch(rulesUrl, { headers: { authorization } })).json()).toMatchObject({
-        rules: [keep],
-      });
-      expect(operator.actions.map(({ kind }) => kind)).toEqual(["prompt"]);
-    } finally {
-      inbox.socket.close();
-      resumed?.socket.close();
-      await runtime.close();
-      ledger.close();
-    }
-  },
-);
-
-test("a resumed socket needs a fresh approval, and another client's session sees no card", async () => {
-  const operator = new FakeOperator();
-  const ledger = t3Ledger();
-  const deviceId = crypto.randomUUID();
-  const ticket = ledger.createAndroidEnrollmentTicket({
-    origin: "https://overseer.example.test/",
-    displayName: "Approval fixture",
-  });
-  ledger.enrollAndroidDevice({
-    ticket: JSON.parse(ticket.payload).ticket,
-    deviceId,
-    credential: "a".repeat(43),
-    displayName: "Approval fixture",
-  });
-  const runtime = await createOperatorRuntime({
-    ledger,
-    operators: managerFor(operator),
-    authenticate: (request) => {
-      switch (request.headers.get("authorization")) {
-        case "fixture-desktop":
-          return true;
-        case "fixture-android":
-          return { kind: "device", deviceId };
-        default:
-          return false;
-      }
-    },
-  });
-  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
-  const desktop = await Inbox.open(url, {
-    authorization: "fixture-desktop",
-    "x-client-id": "desktop-owner",
-  });
-  const android = await Inbox.open(url, { authorization: "fixture-android" });
-  const resumed = await Inbox.open(url, {
-    authorization: "fixture-desktop",
-    "x-client-id": "desktop-owner",
-  });
-  const sessionId = "watch-handoff";
-  const session = { sessionId, provider: "openai", actionApprovalCards: 1, owner: "desktop" };
-  try {
-    android.socket.send(
-      JSON.stringify({
-        type: "start",
-        ...session,
-        sessionId: "android-separate",
-        owner: "android",
-      }),
-    );
-    const phone = await android.type("session");
-    expect(await android.type("action.approval")).toMatchObject({ approval: null });
-    desktop.socket.send(JSON.stringify({ type: "start", ...session }));
-    const { connectionEpoch } = await desktop.type("session");
-    expect(await desktop.type("action.approval")).toMatchObject({ approval: null });
-    const dispatch = taskCommand(sessionId, connectionEpoch, "handoff-watch-task");
-    desktop.socket.send(JSON.stringify(dispatch));
-    await desktop.type("command");
-    await until(() => ledger.taskDispatchForCommand(dispatch.commandId)?.state === "active");
-
-    const rule = runtime.watchRules.addRule({ name: "Synthetic alert", action: "badge" });
-    const bound = runtime.bindDaemonTools(sessionId, dispatch.commandId, "user");
-    const proposed = bound.invoke("remove_watch_rule", { ruleId: rule.id });
-    if (proposed.kind !== "approval-required") throw new Error("Missing native approval");
-    expect(await desktop.type("action.approval")).toMatchObject({ approval: { state: "pending" } });
-
-    resumed.socket.send(JSON.stringify({ type: "resume", ...session }));
-    const current = await resumed.type("session");
-    expect(current.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    expect(await desktop.type("action.approval")).toMatchObject({ approval: null });
-    expect(await resumed.type("action.approval")).toMatchObject({ approval: null });
-
-    const confirm = {
-      ...dispatch,
-      commandId: "delayed-confirm",
-      eventId: "event-delayed-confirm",
-      type: "ApprovalRespond",
-      payload: { approvalId: proposed.approval.approvalId, decision: "approve" },
-    };
-    desktop.socket.send(JSON.stringify(confirm));
-    expect(await desktop.type("error")).toMatchObject({ commandId: confirm.commandId });
-    expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
-    android.socket.send(
-      JSON.stringify({
-        ...confirm,
-        source: "android",
-        sessionId: phone.sessionId,
-        connectionEpoch: phone.connectionEpoch,
-      }),
-    );
-    expect(await android.type("error")).toMatchObject({
-      error: { message: expect.stringContaining("outside the current task") },
-    });
-    expect(await android.type("action.approval")).toMatchObject({ approval: null });
-    expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
-
-    const fresh = runtime
-      .bindDaemonTools(sessionId, dispatch.commandId, "user")
-      .invoke("remove_watch_rule", { ruleId: rule.id });
-    if (fresh.kind !== "approval-required") throw new Error("Missing fresh approval");
-    expect(fresh.approval.approvalId).not.toBe(proposed.approval.approvalId);
-    expect(await resumed.type("action.approval")).toMatchObject({
-      approval: {
-        state: "pending",
-        approvalId: fresh.approval.approvalId,
-        args: { ruleId: rule.id },
-      },
-    });
-    resumed.socket.send(
-      JSON.stringify({
-        ...confirm,
-        commandId: "fresh-confirm",
-        eventId: "event-fresh-confirm",
-        connectionEpoch: current.connectionEpoch,
-        payload: { ...confirm.payload, approvalId: fresh.approval.approvalId },
-      }),
-    );
-    expect(await resumed.type("command")).toMatchObject({
-      commandId: "fresh-confirm",
-      duplicate: false,
-    });
-    expect(await resumed.type("action.approval")).toMatchObject({
-      approval: { outcome: "removed" },
-    });
-    expect(runtime.watchRules.findRule(rule.id)).toBeUndefined();
-  } finally {
-    desktop.socket.close();
-    android.socket.close();
-    resumed.socket.close();
-    await runtime.close();
-    ledger.close();
-  }
-});

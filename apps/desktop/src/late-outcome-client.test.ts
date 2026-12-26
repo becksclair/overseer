@@ -33,6 +33,7 @@ describe("desktop late-outcome client", () => {
         setItem: (key, value) => void records.set(key, value),
       },
       render: (information) => events.push(information),
+      reenter: () => undefined,
     });
     const response = client.begin("request-1");
     const requestId = client.apply(delivery());
@@ -47,6 +48,7 @@ describe("desktop late-outcome client", () => {
     const client = createLateOutcomeClient({
       storage: { getItem: () => null, setItem: () => undefined },
       render: () => undefined,
+      reenter: () => undefined,
     });
     const empty = client.begin("empty");
     client.resolveEmpty("empty");
@@ -56,7 +58,7 @@ describe("desktop late-outcome client", () => {
     await expect(disconnected).rejects.toThrow("disconnected");
   });
 
-  test("labels and injects automatic re-entry exactly once", () => {
+  test("gives the voice an automatic re-entry exactly once, and leaves the chat as it is", () => {
     const records = new Map<string, string>();
     const rendered: string[] = [];
     const injected: string[] = [];
@@ -70,7 +72,7 @@ describe("desktop late-outcome client", () => {
     });
     client.apply(automaticDelivery());
     client.apply(automaticDelivery());
-    expect(rendered).toEqual(["Continuing with completed result: The build passed."]);
+    expect(rendered).toEqual([]);
     expect(injected).toEqual(["The build passed."]);
   });
 });

@@ -11,6 +11,7 @@ import {
   type CodeModeDiscoveryCatalog,
   type CodeModeTool,
 } from "../codemode.ts";
+import { noticeLingering } from "./linger.ts";
 
 const catalog: CodeModeDiscoveryCatalog = {
   namespaces: [
@@ -107,7 +108,7 @@ try {
       oom: oom.ok ? { ok: true } : { ok: false, kind: oom.error.kind, message: oom.error.message },
     })}`,
   );
-  console.log("SETTLED");
+  noticeLingering();
 } finally {
   await sandbox.close();
 }

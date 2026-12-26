@@ -1,14 +1,15 @@
-import type {
-  PhoneDecisionReplyRequest,
-  PhoneDecisionReplyResponse,
-  PhoneInboxAction,
-  PhoneInboxActionKind,
-  PhoneInboxItem,
-  PhoneInboxItemKind,
-  PhoneInboxItemState,
-  PhoneInboxPriority,
-  PhoneInboxSnapshot,
-  PhoneLineTranscriptEntry,
+import {
+  alertedCard,
+  type PhoneDecisionReplyRequest,
+  type PhoneDecisionReplyResponse,
+  type PhoneInboxAction,
+  type PhoneInboxActionKind,
+  type PhoneInboxItem,
+  type PhoneInboxItemKind,
+  type PhoneInboxItemState,
+  type PhoneInboxPriority,
+  type PhoneInboxSnapshot,
+  type PhoneLineTranscriptEntry,
 } from "@overseer/protocol";
 import {
   AlertTriangle,
@@ -40,6 +41,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { Button } from "./button.tsx";
 import { ChatMarkdown } from "./chat/timeline.tsx";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
+import { TRANSCRIPT_ROLE_LABELS } from "./outside-calls.ts";
 import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
 
 export type PhoneInboxActionResult = {
@@ -74,7 +76,6 @@ export type PhoneInboxItemCardProps = {
   onOpenDecisionCard?: PhoneInboxLinkHandler;
   /** Opens the conversation that a job belongs to. */
   onOpenConversation?: PhoneInboxLinkHandler;
-  hasConversation?: (sessionId: string) => boolean;
   openLink?: (url: string) => void;
   onDraftReply?: DraftWhatsAppReply;
   onLoadAudio?: LoadWhatsAppClip;
@@ -127,13 +128,6 @@ const STATE_LABELS: Record<PhoneInboxItemState, string> = {
   expired: "Expired",
 };
 
-const TRANSCRIPT_ROLE_LABELS: Record<PhoneLineTranscriptEntry["role"], string> = {
-  caller: "Caller",
-  assistant: "Assistant",
-  whisper: "Whisper",
-  system: "System",
-};
-
 type ItemOperation =
   | { kind: "action"; action: PhoneInboxAction }
   | { kind: "review" }
@@ -179,11 +173,6 @@ function incomingWhatsApp(item: PhoneInboxItem) {
 
 function unreadWhatsAppUpdate(item: PhoneInboxItem) {
   return item.kind === "whatsapp" && item.state === "unread" && !isPast(item.expiresAt);
-}
-
-function previewText(item: PhoneInboxItem) {
-  const transcript = item.whatsappAudio?.transcript;
-  return transcript?.status === "complete" ? `${item.summary}: ${transcript.text}` : item.summary;
 }
 
 function WhatsAppReply({
@@ -320,13 +309,12 @@ export function PhoneInboxItemCard({
   onOpenNowFollowup,
   onOpenDecisionCard,
   onOpenConversation,
-  hasConversation,
   openLink,
   onDraftReply,
   onLoadAudio,
 }: PhoneInboxItemCardProps) {
-  const canOpenConversation =
-    item.job && item.sessionId && onOpenConversation && (hasConversation?.(item.sessionId) ?? true);
+  const isClosedCard = item.state === "acted" && alertedCard(item) !== undefined;
+  const canOpenConversation = item.job && item.sessionId && onOpenConversation;
   const [busyOperation, setBusyOperation] = useState<"action" | "review" | "delete" | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [error, setError] = useState<ItemError | null>(null);
@@ -454,7 +442,9 @@ export function PhoneInboxItemCard({
         <div className="phone-inbox__item-title-group">
           <span className="phone-inbox__kind" data-kind={item.kind}>
             {kindIcon(item.kind)}
-            <span>{item.job ? JOB_LABELS[item.job.status] : KIND_LABELS[item.kind]}</span>
+            <span>
+              {item.job && !isClosedCard ? JOB_LABELS[item.job.status] : KIND_LABELS[item.kind]}
+            </span>
           </span>
           <span className="phone-inbox__priority" data-priority={item.priority}>
             {PRIORITY_LABELS[item.priority]}
@@ -476,7 +466,11 @@ export function PhoneInboxItemCard({
       <h3 className="phone-inbox__item-title" dir="auto">
         {item.title}
       </h3>
-      {item.job ? (
+      {isClosedCard ? (
+        <p className="phone-inbox__summary">
+          This does not wait for you any more. It was answered, or it ended without an answer.
+        </p>
+      ) : item.job ? (
         <JobResult text={item.summary} openLink={openLink} />
       ) : (
         <p className="phone-inbox__summary" dir="auto">
@@ -538,7 +532,7 @@ export function PhoneInboxItemCard({
               onClick={() => onOpenConversation!(item, item.sessionId!)}
             >
               <MessageSquare size={14} aria-hidden="true" />
-              <span>Open conversation</span>
+              <span>Show in conversation</span>
             </Button>
           )}
           {item.linkedCalendarEventId && onOpenCalendarEvent && (
@@ -805,7 +799,7 @@ export type PhoneInboxDrawerProps = {
   focusedCardId: string | null;
   historyOpen: boolean;
   focusToken: number;
-  onToggle: (itemId?: string) => void;
+  onToggle: () => void;
   onRefresh: () => void;
   onClose: () => void;
   onToggleHistory: () => void;
@@ -814,7 +808,6 @@ export type PhoneInboxDrawerProps = {
   onDelete: PhoneInboxItemHandler;
   onOpenDecisionCard: PhoneInboxLinkHandler;
   onOpenConversation?: PhoneInboxLinkHandler;
-  hasConversation?: (sessionId: string) => boolean;
   openLink?: (url: string) => void;
   chatOpen?: boolean;
   onOpenChat?: () => void;
@@ -844,7 +837,6 @@ export function PhoneInboxDrawer({
   onDelete,
   onOpenDecisionCard,
   onOpenConversation,
-  hasConversation,
   openLink,
   chatOpen = true,
   onOpenChat,
@@ -876,7 +868,6 @@ export function PhoneInboxDrawer({
     if (unreadWhatsAppUpdate(item)) unreadWhatsApp.push(item);
     else history.push(item);
   }
-  const latest = unreadWhatsApp[0];
   const stale = Boolean(error && snapshot);
   const triggerLabel = snapshot
     ? `Phone inbox, ${unreadCount} unread${
@@ -963,7 +954,7 @@ export function PhoneInboxDrawer({
   };
 
   if (!chatOpen) {
-    return latest ? (
+    return unreadWhatsApp.length > 0 ? (
       <button
         className="phone-inbox-drawer__trigger phone-inbox-arrival"
         type="button"
@@ -978,28 +969,8 @@ export function PhoneInboxDrawer({
     ) : null;
   }
 
-  const preview = !open && latest;
   return (
     <div className="phone-inbox-drawer-mount" data-open={String(open)} onKeyDown={handleKeyDown}>
-      {preview && (
-        <div className="phone-inbox-preview">
-          <button
-            type="button"
-            className="phone-inbox-preview__detail"
-            onClick={() => onToggle(preview.itemId)}
-            aria-controls={panelId}
-          >
-            <strong dir="auto">{preview.title}</strong>
-            <span dir="auto">{previewText(preview)}</span>
-          </button>
-          <WhatsAppReply
-            key={preview.itemId}
-            item={preview}
-            disabled={stale}
-            onDraftReply={onDraftReply}
-          />
-        </div>
-      )}
       <button
         ref={triggerRef}
         type="button"
@@ -1007,13 +978,13 @@ export function PhoneInboxDrawer({
         aria-expanded={open}
         aria-controls={panelId}
         aria-label={triggerLabel}
+        title="Phone inbox"
         data-open={String(open)}
         data-unread-count={unreadCount}
         data-pending-count={pendingCount}
-        onClick={() => onToggle()}
+        onClick={onToggle}
       >
         <Phone size={15} aria-hidden="true" />
-        <span className="phone-inbox-drawer__trigger-label">Phone inbox</span>
         {pendingCount > 0 && (
           <span className="phone-inbox-drawer__pending-dot" aria-hidden="true" />
         )}
@@ -1197,7 +1168,6 @@ export function PhoneInboxDrawer({
                               onLoadAudio={onLoadAudio}
                               onOpenDecisionCard={linked ? onOpenDecisionCard : undefined}
                               onOpenConversation={onOpenConversation}
-                              hasConversation={hasConversation}
                               openLink={openLink}
                               onAction={async (_, action) => {
                                 const kind = action.kind === "cancel" ? "no" : "other";
@@ -1297,11 +1267,11 @@ type InboxChat = {
   open(): void;
   input: HTMLTextAreaElement;
   hasAttachments(): boolean;
-  /** Opens another conversation, if this app can from here. */
-  openConversation?(sessionId: string): void;
-  /** Whether this app knows that conversation. A job from another device can belong to one it lacks. */
-  hasConversation?(sessionId: string): boolean;
+  /** Goes to where this item belongs in the conversation. */
+  openConversation?(sessionId: string, item: PhoneInboxItem): void;
   openLink?(url: string): void;
+  /** What the inbox shows from now on, or nothing once this device may no longer see it. */
+  onSnapshot?(snapshot: PhoneInboxSnapshot | null): void;
 };
 
 export function mountPhoneInbox(
@@ -1336,10 +1306,7 @@ export function mountPhoneInbox(
         focusedCardId={state.focusedCardId}
         historyOpen={state.historyOpen}
         focusToken={state.focusToken}
-        onToggle={(itemId) => {
-          if (state.open) close();
-          else open(itemId ? { itemId } : undefined);
-        }}
+        onToggle={() => (state.open ? close() : open())}
         onRefresh={() => {
           void refresh();
         }}
@@ -1354,16 +1321,21 @@ export function mountPhoneInbox(
         onDelete={handleRemove}
         onOpenDecisionCard={handleOpenDecisionCard}
         openLink={chat?.openLink}
-        hasConversation={chat?.hasConversation}
         onOpenConversation={
           chat?.openConversation &&
-          ((_item, sessionId) => {
+          ((item, sessionId) => {
             close();
-            chat.openConversation!(sessionId);
+            chat.openConversation!(sessionId, item);
           })
         }
         chatOpen={chat?.isOpen()}
-        onOpenChat={chat?.open}
+        onOpenChat={
+          chat &&
+          (() => {
+            chat.open();
+            open();
+          })
+        }
         onDraftReply={chat ? handleDraftReply : undefined}
         onLoadAudio={clips.load}
       />,
@@ -1389,6 +1361,7 @@ export function mountPhoneInbox(
         focusedItemId: focus.focusedItemId,
       };
       render();
+      chat?.onSnapshot?.(next);
     } catch (failure) {
       if (disposed || seq !== requestSeq) return;
       state = {
@@ -1475,6 +1448,7 @@ export function mountPhoneInbox(
     rootInstance?.unmount();
     clips.keep(new Set());
     rootInstance = null;
+    chat?.onSnapshot?.(null);
   };
 
   async function handleReply(

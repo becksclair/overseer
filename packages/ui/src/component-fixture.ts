@@ -43,12 +43,16 @@ const reactInternals = (React as unknown as Record<string, { H: unknown }>)[
 /**
  * Run a component's own state and handlers without a DOM. Only the rendering host is stubbed:
  * effects run only with `effects`, and never clean up. With `nested`, components inside it keep
- * state too, one set per type.
+ * state too, one set per type, except those in `whole`, which need more of React than this has.
  */
 export function mountComponent<P extends object>(
   component: (props: P) => React.ReactNode,
   initialProps: P,
-  { nested = false, effects = false } = {},
+  {
+    nested = false,
+    effects = false,
+    whole = [],
+  }: { nested?: boolean; effects?: boolean; whole?: readonly unknown[] } = {},
 ) {
   let props = initialProps;
   let tree: React.ReactNode = null;
@@ -76,6 +80,21 @@ export function mountComponent<P extends object>(
       const slot = cursor++;
       if (!(slot in cells)) cells[slot] = { current: initial };
       return cells[slot] as { current: T };
+    },
+    useMemo<T>(make: () => T, deps: unknown[]): T {
+      const slot = cursor++;
+      const last = cells[slot] as { deps: unknown[]; value: T } | undefined;
+      if (last && deps.every((value, index) => Object.is(value, last.deps[index])))
+        return last.value;
+      const value = make();
+      cells[slot] = { deps, value };
+      return value;
+    },
+    useCallback: <T>(handler: T, deps: unknown[]): T => dispatcher.useMemo(() => handler, deps),
+    useSyncExternalStore<T>(watch: (changed: () => void) => () => void, read: () => T): T {
+      const slot = cursor++;
+      if (!(slot in cells)) cells[slot] = watch(() => {});
+      return read();
     },
     useId: () => "component-under-test",
     useEffectEvent: <T>(handler: T) => handler,
@@ -110,7 +129,12 @@ export function mountComponent<P extends object>(
   const expand = (node: React.ReactNode): React.ReactNode => {
     if (Array.isArray(node)) return node.map(expand);
     if (!isElement(node)) return node;
+    if (whole.includes(node.type)) return node;
     if (typeof node.type === "function") {
+      if (node.type.prototype?.isReactComponent) {
+        const type = node.type as new (props: NodeProps) => React.Component;
+        return expand(new type(node.props).render());
+      }
       return call(node.type as (props: NodeProps) => React.ReactNode, node.props);
     }
     if (!("children" in node.props)) return node;
@@ -129,6 +153,7 @@ export function mountComponent<P extends object>(
   render();
 
   return {
+    tree: () => tree,
     markup: () => renderToStaticMarkup(tree),
     element: (className: string) => findElement(tree, className),
     elements: (className: string) => findElements(tree, className),

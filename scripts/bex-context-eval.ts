@@ -30,6 +30,7 @@ import { parseEnv } from "node:util";
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import type { LiveContextFixture } from "../apps/control/src/live-context-briefing.ts";
 import { freshDesktop } from "./desktop-freshness.ts";
+import { NO_PURPOSE, opensKeys } from "./project-env.ts";
 import {
   assessmentForm,
   readAssessment,
@@ -163,7 +164,7 @@ export function buildBexAttunedFixture(lang: VoiceLocale = "en"): LiveContextFix
         "",
         "## Perfil",
         "- Nombre: Bex (Rebecca Clair). Ingeniera principal en Brave; además construye Overseer, T3 Code y Sky Box.",
-        "- Ubicación: Madrid, España. Pareja: Inma.",
+        "- Ubicación: Madrid, España. Pareja: Irma.",
         "- Ritual de mañana: cortado con bebida de avena antes de ponerse con el código.",
         "",
         "## Comunicación y estilo",
@@ -279,7 +280,7 @@ export function buildBexAttunedFixture(lang: VoiceLocale = "en"): LiveContextFix
       "",
       "## Profile",
       "- Name: Bex (Rebecca Clair). Principal engineer working at Brave and building Overseer, T3 Code, and Sky Box.",
-      "- Location: Madrid, Spain. Partner: Inma.",
+      "- Location: Madrid, Spain. Partner: Irma.",
       "- Morning ritual: oat-milk cortado before diving into code.",
       "",
       "## Communication & Style",
@@ -630,7 +631,8 @@ export function scoreBexAttunedRun(input: {
   };
 }
 
-async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, string>> {
+export async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, string>> {
+  if (!opensKeys()) throw new Error(NO_PURPOSE);
   const merged: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) merged[key] = value;

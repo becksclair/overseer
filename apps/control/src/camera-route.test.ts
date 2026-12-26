@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { createFakeVision, DEFAULT_SFACE_MODEL_NAME } from "@overseer/camera-vision";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
 import { CameraSessions, type CameraNote, type CameraUpload } from "./camera-sessions.ts";
@@ -223,7 +224,7 @@ describe("camera route", () => {
     const { request, disconnected, epoch, socket } = await setup();
     await request("POST");
     socket.close();
-    await Bun.sleep(50);
+    await until(() => disconnected.includes(epoch), "the end of the connection");
     expect(disconnected).toContain(epoch);
   });
 

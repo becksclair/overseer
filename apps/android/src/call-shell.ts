@@ -135,7 +135,9 @@ export function mountCallShell(options: {
   }
 
   function renderAttention() {
-    const next = options.attention.find(({ element }) => !element.hidden)?.kind;
+    const next = options.attention.find(
+      ({ element }) => !element.hidden && element.dataset.visible !== "false",
+    )?.kind;
     if (next === attention) return;
     attention = next;
     options.drawer.setAttention(next);
@@ -146,7 +148,7 @@ export function mountCallShell(options: {
   window.addEventListener("resize", resize);
   const cards = new MutationObserver(renderAttention);
   for (const { element } of options.attention)
-    cards.observe(element, { attributes: true, attributeFilter: ["hidden"] });
+    cards.observe(element, { attributes: true, attributeFilter: ["hidden", "data-visible"] });
 
   document.addEventListener("overseer-usage-updated", (event) => {
     const cost = currentCallCost(

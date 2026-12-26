@@ -26,9 +26,13 @@ Each file is JSON Lines, one event per line, named
 - **Conversation.** Each turn of both speakers in full, turns started over the
   other speaker, words that were dropped, call start, end, standby and
   reconnection, and everything the voice model was told to say or note.
+  `call.result_given` says when it was given a result, and to which request
+  (`delegationId`), also if it was only noted.
 - **Judging and routing.** The text judged, the verdict with its confidence,
   probabilities and latency, the chosen route and its reason, and turns that
   did not become work. Requests and answers of the smaller judges too.
+  `judge.reply` holds only the verdict on whether a reply covered its request
+  (`complete`, `partial` or `failed`), so that they can be counted.
 - **Computer Use.** On, off, held, resumed, stopped or unavailable, with the
   reason.
 - **Brain runs.** The request, the offered tools, every model request with its
@@ -46,6 +50,7 @@ call, and do not attach one to a public issue.
 - Image and sound bytes, WebRTC session descriptions, request headers and
   environment variables.
 - What the camera shows. The log has that a scene note was sent and its length.
+  The same goes for a note that an answer from a look may not have been heard.
   A spoken question about the camera and its answer stay, like any other words.
 - API keys, bearer tokens, cookies and other recognizable credentials, which
   are replaced with `[redacted]`.

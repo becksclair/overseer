@@ -1,5 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type ReminderItem } from "@overseer/protocol";
+import {
+  alertedCard,
+  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  type PhoneInboxItem,
+  type ReminderItem,
+} from "@overseer/protocol";
 import type { PhoneErrandStore } from "./phone-errand-store.ts";
 
 /**
@@ -21,7 +26,12 @@ export const TAKE_DOWN_DELAY_MS = 5_000;
 const MAX_WAKE_TTL_SECONDS = 28 * 24 * 60 * 60;
 
 type Entry = { key: string; expiresAt?: string };
-type Recipient = { deviceId: string; token: string | null };
+type Recipient = {
+  deviceId: string;
+  token: string | null;
+  /** It gets the cards that wait for the owner, but none of the errands, decisions and reminders. */
+  onlyCards?: boolean;
+};
 
 /** What was already sent to one push token. It says nothing about another phone or token. */
 type Wakes = {
@@ -50,8 +60,10 @@ export class PhoneInboxDelivery {
       store: PhoneErrandStore;
       /** Due reminders that no client has marked done. */
       dueReminders?: () => readonly ReminderItem[];
-      /** The enrolled phones that may read the owner's errands, with their push tokens. */
+      /** The enrolled phones that alert the owner, with their push tokens. */
       recipients: () => readonly Recipient[];
+      /** Whether an entry alerts this device, and not only another one of the owner's. */
+      isFor?: (item: PhoneInboxItem, deviceId: string) => boolean;
       push?: PhoneInboxPush;
       takeDownDelayMs?: number;
       onError?: (error: unknown) => void;
@@ -64,14 +76,22 @@ export class PhoneInboxDelivery {
    */
   pending(deviceId: string) {
     const posted = this.#posted(deviceId);
-    const reminders = this.options.dueReminders?.() ?? [];
-    const { items, pendingDecisions } = this.options.store.getInboxSnapshot();
+    const onlyCards = this.options.recipients().some((r) => r.deviceId === deviceId && r.onlyCards);
+    const reminders = onlyCards ? [] : (this.options.dueReminders?.() ?? []);
+    const snapshot = this.options.store.getInboxSnapshot();
+    const pendingDecisions = onlyCards ? [] : snapshot.pendingDecisions;
+    const items = onlyCards
+      ? snapshot.items.filter((item) => alertedCard(item) !== undefined)
+      : snapshot.items;
     const results = items.filter(
       (item) =>
-        (item.errandId || item.job) &&
+        (item.errandId || item.kind === "job_result" || item.kind === "device_health") &&
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&
+        (this.options.isFor?.(item, deviceId) !== false ||
+          // A result stays where it is until it was read, also through a restart of the daemon.
+          (alertedCard(item) === undefined && posted.has(itemKey(item)))) &&
         (item.priority === "high" || item.priority === "critical"),
     );
     return {
@@ -119,6 +139,16 @@ export class PhoneInboxDelivery {
     return pending;
   }
 
+  /** The devices that have reported that they posted the notification of this item. */
+  postedBy(item: PhoneInboxItem): string[] {
+    return this.options.database
+      .query<{ id: string }, [string]>(
+        "SELECT device_id AS id FROM phone_inbox_notifications WHERE entry_key = ?",
+      )
+      .all(itemKey(item))
+      .map(({ id }) => id);
+  }
+
   /** Records the notifications this device reports as posted. Returns how many were new. */
   acknowledge(deviceId: string, keys: readonly string[], now = new Date()): number {
     const known = this.#posted(deviceId);
@@ -139,10 +169,12 @@ export class PhoneInboxDelivery {
     return posted.length - late.length;
   }
 
-  /** Whether what is saved here can alert the owner's phone while Overseer is closed there. */
+  /** Whether a saved result can alert the owner's phone while Overseer is closed there. */
   get reachesPhone(): boolean {
     return Boolean(
-      !this.#closed && this.options.push && this.options.recipients().some(({ token }) => token),
+      !this.#closed &&
+      this.options.push &&
+      this.options.recipients().some(({ token, onlyCards }) => token && !onlyCards),
     );
   }
 

@@ -46,7 +46,8 @@ final class CallCalendar {
 
     // Ties need a fixed order, or the same calendar would look changed.
     private static final String ORDER = Instances.BEGIN + " ASC, " + Instances.END + " ASC, " +
-        Instances.ALL_DAY + " ASC, " + Instances.TITLE + " ASC";
+        Instances.ALL_DAY + " ASC, " + Instances.TITLE + " ASC, " + Instances.SELF_ATTENDEE_STATUS + " ASC, " +
+        Instances.AVAILABILITY + " ASC";
 
     static boolean permitted(Context app) {
         return app.checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED;
@@ -73,14 +74,43 @@ final class CallCalendar {
                 after.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli());
         }
 
-        JSONObject event(String title, long begin, long finish, boolean allDay, int status, int response)
-                throws JSONException {
-            if (status == Instances.STATUS_CANCELED || response == Attendees.ATTENDEE_STATUS_DECLINED ||
+        /**
+         * {@code own} says whether the calendar is the account's own. In one that somebody shares with the owner,
+         * the answer is that person's and is not sent. A declined event is sent only with the owner's own answer,
+         * because without it the event would be told as one they go to.
+         */
+        JSONObject event(String title, long begin, long finish, boolean allDay, int status, int response, boolean own,
+                Integer availability, boolean answers) throws JSONException {
+            if (status == Instances.STATUS_CANCELED ||
+                !(answers && own) && response == Attendees.ATTENDEE_STATUS_DECLINED ||
                 finish <= begin || finish <= (allDay ? dateStart : start) || begin >= (allDay ? dateEnd : end))
                 return null;
-            return new JSONObject().put("title", title == null ? "" : title)
+            JSONObject event = new JSONObject().put("title", title == null ? "" : title)
                 .put("start", format(begin, allDay)).put("endExclusive", format(finish, allDay))
                 .put("allDay", allDay);
+            // Putting null adds nothing, which means unknown.
+            return answers
+                ? event.put("responseStatus", own ? answer(response) : null).put("availability", time(availability))
+                : event;
+        }
+
+        private static String answer(int response) {
+            return switch (response) {
+                case Attendees.ATTENDEE_STATUS_ACCEPTED -> "accepted";
+                case Attendees.ATTENDEE_STATUS_DECLINED -> "declined";
+                case Attendees.ATTENDEE_STATUS_INVITED -> "needsAction";
+                case Attendees.ATTENDEE_STATUS_TENTATIVE -> "tentative";
+                default -> null;
+            };
+        }
+
+        private static String time(Integer availability) {
+            if (availability == null) return null;
+            return switch (availability) {
+                case Instances.AVAILABILITY_BUSY -> "busy";
+                case Instances.AVAILABILITY_FREE -> "free";
+                default -> null;
+            };
         }
 
         private static String format(long millis, boolean allDay) {
@@ -121,10 +151,10 @@ final class CallCalendar {
         return rows;
     }
 
-    private static JSONObject read(Context app) throws JSONException {
+    private static JSONObject read(Context app, boolean answers) throws JSONException {
         ZoneId zone = ZoneId.systemDefault();
         String device = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.ANDROID_ID);
-        return read(device, zone, () -> visible(app), () -> events(app, zone));
+        return read(device, zone, () -> visible(app), () -> events(app, zone, answers));
     }
 
     private static List<Long> visible(Context app) {
@@ -136,18 +166,20 @@ final class CallCalendar {
         return calendars;
     }
 
-    private static JSONArray events(Context app, ZoneId zone) throws JSONException {
+    private static JSONArray events(Context app, ZoneId zone, boolean answers) throws JSONException {
         Window window = Window.around(LocalDate.now(zone), zone);
         var uri = Instances.CONTENT_URI.buildUpon();
         ContentUris.appendId(uri, Math.min(window.start, window.dateStart));
         ContentUris.appendId(uri, Math.max(window.end, window.dateEnd));
         String[] columns = {Instances.TITLE, Instances.BEGIN, Instances.END, Instances.ALL_DAY,
-            Instances.STATUS, Instances.SELF_ATTENDEE_STATUS};
+            Instances.STATUS, Instances.SELF_ATTENDEE_STATUS, Instances.IS_PRIMARY,
+            Instances.AVAILABILITY};
         JSONArray events = new JSONArray();
         try (Cursor rows = query(app, uri.build(), columns, Instances.VISIBLE + " = 1", ORDER)) {
             while (rows.moveToNext()) {
                 JSONObject event = window.event(rows.getString(0), rows.getLong(1), rows.getLong(2),
-                    rows.getInt(3) != 0, rows.getInt(4), rows.getInt(5));
+                    rows.getInt(3) != 0, rows.getInt(4), rows.getInt(5), rows.getInt(6) != 0,
+                    rows.isNull(7) ? null : rows.getInt(7), answers);
                 if (event != null) events.put(event);
             }
         }
@@ -180,8 +212,9 @@ final class CallCalendar {
     }
 
     /** Runs until stopped. */
-    static CallCalendarWatch watch(Context app, String sessionId, int epoch, CallCalendarWatch.Sender sender) {
-        ProviderDevice device = new ProviderDevice(app);
+    static CallCalendarWatch watch(Context app, String sessionId, int epoch, boolean answers,
+            CallCalendarWatch.Sender sender) {
+        ProviderDevice device = new ProviderDevice(app, answers);
         CallCalendarWatch watch = new CallCalendarWatch(device, sessionId, epoch, sender);
         device.closed = () -> LIVE.remove(watch);
         LIVE.add(watch);
@@ -191,14 +224,16 @@ final class CallCalendar {
 
     private static final class ProviderDevice implements CallCalendarWatch.Device {
         private final Context app;
+        private final boolean answers;
         private final HandlerThread thread = new HandlerThread("call-calendar");
         private final Handler handler;
         private ContentObserver events;
         private BroadcastReceiver clock;
         private Runnable closed;
 
-        ProviderDevice(Context app) {
+        ProviderDevice(Context app, boolean answers) {
             this.app = app;
+            this.answers = answers;
             thread.start();
             handler = new Handler(thread.getLooper());
         }
@@ -240,7 +275,7 @@ final class CallCalendar {
 
         @Override public JSONObject read() {
             try {
-                return CallCalendar.read(app);
+                return CallCalendar.read(app, answers);
             } catch (RuntimeException | JSONException unavailable) {
                 Log.w("CallCalendar", "Calendar unavailable: " + unavailable.getClass().getSimpleName());
                 return null;

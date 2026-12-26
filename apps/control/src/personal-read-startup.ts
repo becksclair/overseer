@@ -6,7 +6,9 @@ import { fastmailApiUrl, fastmailRead, type FastmailReadBinding } from "./fastma
 import { daemonToolScopeKey, type DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import {
+  calendarReadOnce,
   googleCalendarReadToolName,
+  unreadCalendar,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -287,7 +289,10 @@ function googleTokens<T extends GoogleGrant>(
   const fetchTokens = dependencies.fetch ?? fetch;
   const now = dependencies.now ?? (() => performance.now());
   let cached: { token: string; until: number } | undefined;
+  let isRefused = false;
   return {
+    /** Whether Google turned the last exchange down, so that only a new sign-in helps. */
+    refused: () => isRefused,
     /** Google may reject a cached token before its stated expiry; exchange afresh next time. */
     drop: () => void (cached = undefined),
     async accessToken(signal: AbortSignal) {
@@ -295,6 +300,7 @@ function googleTokens<T extends GoogleGrant>(
       if (!grant || signal.aborted) return;
       if (cached && now() < cached.until) return cached.token;
       cached = undefined;
+      isRefused = false;
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(tokenDeadlineMs)]);
       try {
         const response = await fetchTokens(tokenUrl, {
@@ -315,6 +321,7 @@ function googleTokens<T extends GoogleGrant>(
           credentials: "omit",
           cache: "no-store",
         });
+        isRefused = response.status === 400 || response.status === 401;
         const reply = await readTokenReply(response, requestSignal);
         if (!reply || requestSignal.aborted || current() !== grant) return;
         const scopes = reply.scope.split(" ").filter(Boolean);
@@ -336,6 +343,11 @@ const sameGoogleGrant = (initial: GoogleGrant, current: GoogleGrant) =>
   current.clientId === initial.clientId &&
   current.clientSecret === initial.clientSecret &&
   current.refreshToken === initial.refreshToken;
+
+const revokedCalendar = unreadCalendar(
+  "failed because its sign-in or selection was changed or removed after Overseer started, and " +
+    "Overseer has to be restarted to use another one",
+);
 
 /**
  * The selected Calendar read, only when the owner names a private config file holding an
@@ -366,6 +378,8 @@ export function configureGoogleCalendarRead(
   return {
     bind(isAuthorized) {
       const binding = read.bind(() => isAuthorized() === true && current() !== undefined);
+      /** The request may still ask, so it is told that nothing was read, and why. */
+      const isRevoked = () => isAuthorized() === true && current() === undefined;
       let attempted = false;
       return {
         tools: binding.tools,
@@ -373,13 +387,16 @@ export function configureGoogleCalendarRead(
           // A malformed request is refused by the adapter without using this binding's read.
           const request = name === googleCalendarReadToolName && emptyArguments.safeParse(args);
           if (!request || !request.success) return binding.invoke(name, args, call);
-          // The service's Calendar result type admits only the adapter's own denials.
-          if (attempted)
-            return { kind: "denied", reason: "Calendar read is no longer authorized" } as const;
+          if (isRevoked()) return revokedCalendar;
+          if (attempted) return calendarReadOnce;
           attempted = true;
           const result = await binding.invoke(name, args, call);
-          if (result.kind === "unavailable") tokens.drop();
-          return result;
+          if (isRevoked()) return revokedCalendar;
+          if (result.kind !== "unavailable") return result;
+          tokens.drop();
+          return tokens.refused()
+            ? unreadCalendar("failed because Google refused the sign-in")
+            : result;
         },
       } satisfies OperatorToolBinding;
     },

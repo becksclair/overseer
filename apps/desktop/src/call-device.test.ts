@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { desktopCallDevice, systemTimeZone, watchTimeZone } from "./call-device.ts";
+
+ownClock();
 
 type ExecCall = { file: string; args: string[]; opts: { timeout: number } };
 

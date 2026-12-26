@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseEditableMarkdownTable } from "@overseer/protocol";
+import { mountComponent, settle } from "./component-fixture.ts";
 import { EditableTableCard } from "./editable-table-card.tsx";
+import { createTableEdits } from "./table-edits.ts";
 
 const table = parseEditableMarkdownTable(
   [
@@ -43,6 +45,30 @@ test("disables submitting when the host did not wire a callback and shows access
   expect(html).toMatch(
     /<button[^>]*title="Submitting tables is unavailable here"[^>]*>Submit to Kate<\/button>/,
   );
+});
+
+test("what is edited is there again on a new card, and can be reset and submitted", async () => {
+  const sent: string[] = [];
+  const props = {
+    table,
+    edits: createTableEdits(),
+    place: { key: "row:0" },
+    onSubmit: (markdown: string) => void sent.push(markdown),
+  };
+  const first = mountComponent(EditableTableCard, props);
+  first.element("editable-table-card__remove").props.onClick();
+  const second = mountComponent(EditableTableCard, props);
+  expect(second.markup()).not.toContain('value="Book"');
+  expect(second.markup()).toContain('value="Pack"');
+  second.fire("editable-table-card__submit", "onClick");
+  await settle();
+  second.render();
+  expect(sent).toEqual([expect.stringContaining("| Pack |")]);
+  expect(sent[0]).not.toContain("Book");
+  expect(second.markup()).toContain("Submitted</span>");
+  props.edits.reset("row:0");
+  second.render();
+  expect(second.markup()).toContain('value="Book"');
 });
 
 test("editable table card CSS is theme-aware with no hardcoded colors", async () => {

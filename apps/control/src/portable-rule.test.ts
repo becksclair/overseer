@@ -99,7 +99,7 @@ test("offline preview and explicit copy are separate from daemon selection", asy
     expect(result.out).toBe("");
   }
   expect(await Bun.file(join(f.home, "state.sqlite")).exists()).toBe(false);
-}, 15000);
+});
 
 test("preview rejects unsafe or ambiguous bytes, undeclared defaults and linked sources", async () => {
   await using f = await fixture();
@@ -138,7 +138,7 @@ test("preview rejects unsafe or ambiguous bytes, undeclared defaults and linked 
     JSON.stringify({ name: "private-name", rules: "other.md" }),
   );
   expect(f.preview().exit).toBe(1);
-}, 15000);
+});
 
 test("the snapshot must survive removal of the package, even through an alias", async () => {
   await using f = await fixture();

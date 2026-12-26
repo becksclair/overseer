@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { PluginListenerHandle } from "@capacitor/core";
 import type { PhoneLineCallCommandAck, PhoneLineCallStateEvent } from "@overseer/protocol";
 import {
@@ -8,7 +9,9 @@ import {
   type NativePhoneLineControlPlugin,
   type PhoneLineBridgeStatus,
 } from "./phone-line-controller.ts";
-import { callState as callStateEvent } from "@overseer/test-support";
+import { callState as callStateEvent, until } from "@overseer/test-support";
+
+ownClock();
 
 const TIMESTAMP = "2026-12-18T10:00:00.000Z";
 const PHONE_NUMBER = "+34669910242";
@@ -183,14 +186,6 @@ function createMockPlugin(options: MockPluginOptions = {}) {
 }
 
 const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-
-async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
-  }
-}
 
 async function startController(
   options: {
@@ -467,7 +462,7 @@ describe("PhoneLineController stream recovery", () => {
       reconnectAttempt: 1,
     });
 
-    await waitFor(() => mock.callCount("connectCommandStream") === 2);
+    await until(() => mock.callCount("connectCommandStream") === 2);
     expect(controller.status()).toMatchObject({
       connectionState: "connecting",
       lastError: "network lost",
@@ -484,7 +479,7 @@ describe("PhoneLineController stream recovery", () => {
     });
     await new Promise<void>((resolve) => setTimeout(resolve, 150));
     expect(mock.callCount("connectCommandStream")).toBe(2);
-    await waitFor(() => mock.callCount("connectCommandStream") === 3);
+    await until(() => mock.callCount("connectCommandStream") === 3);
 
     mock.emit("commandStreamStatus", { state: "connected" });
     await flushAsync();
@@ -618,7 +613,7 @@ describe("PhoneLineController.syncSettings", () => {
 
     mock.setDialerRole(HELD_DIALER_ROLE);
     mock.emit("dialerRoleChanged", HELD_DIALER_ROLE);
-    await waitFor(() => mock.configureAutoAnswerCalls.length === 2);
+    await until(() => mock.configureAutoAnswerCalls.length === 2);
     expect(mock.configureAutoAnswerCalls).toEqual([
       { enabled: false, answerRingDelay: 2 },
       { enabled: true, answerRingDelay: 2 },
@@ -698,7 +693,7 @@ describe("PhoneLineController call-state upload retries", () => {
     mock.failNextPostCallState(1);
     const active = callStateEvent({ state: "active", callId: "call-2", direction: "inbound" });
     mock.emit("callStateChanged", active);
-    await waitFor(() => controller.status().connectionState === "local_failsafe");
+    await until(() => controller.status().connectionState === "local_failsafe");
     expect(controller.status()).toMatchObject({
       connectionState: "local_failsafe",
       lastError: "Socket timeout",
@@ -706,7 +701,7 @@ describe("PhoneLineController call-state upload retries", () => {
     });
     expect(mock.postCallStateCalls.at(-1)).toEqual(initial);
 
-    await waitFor(() => mock.postCallStateCalls.at(-1)?.callId === "call-2");
+    await until(() => mock.postCallStateCalls.at(-1)?.callId === "call-2");
     expect(controller.status()).toMatchObject({
       connectionState: "connected",
       lastError: null,
@@ -740,7 +735,7 @@ describe("PhoneLineController call-state upload retries", () => {
     mock.failNextPostCallState(1);
     const active = callStateEvent({ state: "active", callId: "call-2", direction: "inbound" });
     mock.emit("callStateChanged", active);
-    await waitFor(() => controller.status().connectionState === "local_failsafe");
+    await until(() => controller.status().connectionState === "local_failsafe");
     const attemptsAfterFailure = mock.callCount("postCallStateToDaemon");
 
     const newerIdle = callStateEvent({
@@ -751,7 +746,7 @@ describe("PhoneLineController call-state upload retries", () => {
       timestamp: "2026-12-18T10:00:05.000Z",
     });
     mock.emit("callStateChanged", newerIdle);
-    await waitFor(() => controller.status().connectionState === "connected");
+    await until(() => controller.status().connectionState === "connected");
 
     expect(controller.status().callState).toEqual(newerIdle);
     expect(mock.postCallStateCalls).toEqual([initial, initial, newerIdle]);

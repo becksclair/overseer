@@ -36,7 +36,7 @@ import { createRoot } from "react-dom/client";
 import { chooseAppearance, initialAppearance } from "./appearance.ts";
 import { keepFocusedFieldVisible } from "./focused-field.ts";
 
-type Panel = "sessions" | "settings" | "plugins" | "standing" | "workers" | "usage";
+type Panel = "settings" | "history" | "plugins" | "standing" | "workers" | "usage";
 
 type PluginsNativeBridge = {
   listPlugins(): Promise<unknown>;
@@ -79,8 +79,8 @@ function setPanel(panel?: Panel) {
 
 function readActivePanel(): Panel | undefined {
   const value = document.documentElement.dataset.panel;
-  return value === "sessions" ||
-    value === "settings" ||
+  return value === "settings" ||
+    value === "history" ||
     value === "plugins" ||
     value === "standing" ||
     value === "workers" ||
@@ -266,5 +266,6 @@ document.addEventListener("click", (event) => {
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-standing]")) setPanel("standing");
   else if (target.closest("[data-open-workers]")) setPanel("workers");
+  else if (target.closest("[data-open-history]")) setPanel("history");
   else if (target.closest("[data-open-usage]")) setPanel("usage");
 });

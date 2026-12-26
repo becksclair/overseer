@@ -31,6 +31,36 @@ A result filed before a turn breaks off stands. A report may have any length, an
 One that lacks its evidence, or that names another project, is refused with the reason, so the worker
 can correct it.
 
+When a worker found nothing, or could not settle it, the line also says which sources answered its
+tools, such as `Sources it used: whatsapp-mcp.` That comes from its tool calls and not from its own
+account, so Kate can tell a place that was searched from one that was not. A source whose calls were all
+refused or failed follows as `Tried without success`, and one where only some did is marked. If one of
+them asked for a place that is closed to workers, the line says so. What the
+worker used only before its last instruction is named apart: that can be an earlier job, or the same one
+if the instruction came in the middle of it. A source that answered then and only failed since is named
+as both. The owner's notes are named as notes if the file or folder
+it asked for is in the notes folder. A search that starts above that folder counts as files. An answer
+names its records instead.
+
+A worker cannot see the owner's screen. If one of its calls needed an approval card, the line opens
+with Overseer's own record of it, ahead of what the worker says:
+
+```text
+[ag_3d0f623c2dbd] Write to Mara. Overseer's own record, not the worker's: on 2026-12-25 18:32 UTC
+the owner was shown a card with the message to "Mara" through "mail" and approved it there. The
+plugin answered the call. If it says that the message was sent, that means accepted for sending.
+That answer does not say whether it arrived or was read. Answered: Sent, word for word. …
+```
+
+The record comes from the `owner_card` events of that worker, so it survives a restart. It also says
+when the owner declined, did not answer or was never asked, and when an approved call came to
+nothing. If the daemon ended during an approved call, nobody knows whether it went through, and the
+record says so. The worker itself reads the same answers under `ownerApprovals` in the result of its run.
+
+Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
+means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
+and `ownerApprovals` say what is known, and neither tells anyone how to word it.
+
 ## Who holds what
 
 | Part                             | Job                                                                      |
@@ -43,10 +73,130 @@ There is one copy of each result, so a correction or a withdrawal has one place 
 results into the pointers would add a second copy, and that index deliberately carries no content.
 
 The Brain gets a result from the tool call that waited for it. If the worker ran in the background,
-the next Brain turn carries it in `background`, which is untrusted and stays out of memory capture.
+the next Brain turn carries it in `background`, which is untrusted. Memory capture never saves it.
 It is read when the turn is admitted, after the sign-in check, so a result withdrawn during that wait
 stays out. It counts as told only after the Brain accepts the turn, and that survives a restart.
 
+- **On a call, the line comes first.** When the request that the call waits for has just been given a
+  result, its answer is about to say it. The call then gets that result among what it knows only after
+  the answer, or Kate would tell it twice. It gets it at once if the request goes on working, still
+  waits for another worker, never waited for this one, or stopped waiting before it was done. If the
+  answer fails, is stopped or cannot be handed over, the result follows right away. After a hang-up
+  the next call has it.
+- **Sent back for the rest.** Such a request already has an answer that says the result. The first
+  thing it looks up holds the result back as before, and whatever it does after that does not.
+- **Not behind a slow call.** An approval card or a phone errand can take minutes. Once any other
+  tool call of the request has taken three seconds, the call gets the result without its line. Kate
+  may then hear of it twice, which is better than saying "not yet" about something that is done.
+- **Done before the rest.** A request can save a reminder and then wait minutes for a card. Kate gets a
+  silent note as soon as a tool has saved, changed or removed something: a reminder, a standing rule
+  or the watch of a coding thread. It rests on the tool's own outcome and the records
+  (`done-so-far.ts`), so a refusal or a lookup gives none. A later change to the same thing replaces
+  its note. A call that starts while the request goes on gets the notes too, but not after a restart
+  of the daemon. The result of the request can name the same again. The note says so, and that it is
+  no news to an owner who has it from her. A note goes out only while the records still say the same,
+  as the owner can have changed the thing in the app. Something typed that is private is not noted,
+  nor is a secret on another device. If an earlier note was about the same thing, one that names
+  nothing takes its place. A change of a standing rule is always noted on a call that has the rules,
+  which is given each change of them anyway. What waits for a card is told with that card instead.
+- **Asked for on another device.** If such a request ends during a call, typed or said on a call that
+  is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
+  It is only for her to know, and corrects what the call had as still open. Of something private she
+  learns only that it has ended. What a caller asked for is not told, nor does a caller hear of the
+  owner's requests. A coding job that ends later than the request that started it is not in this.
+- **More than one worker.** The request says with `about` what a worker is to look up, and gives those
+  the same words that look for the same thing in different places. A worker that found nothing
+  is interim while another may still find it. One for something else, or one that waits for the owner's
+  answer on a card, does not count. An answer is never interim for the sake of another worker: its
+  line only names what is still open beside it.
+- **After the answer to its request.** What comes in later is followed until the owner has heard it,
+  like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
+  `about`, and between markers as text from outside. It is not followed if the owner called the
+  request off, or if a worker found nothing or failed at what another one of the request has found.
+  That goes only for one that looked something up. If it had a card or called a tool that can change
+  something, the owner hears that it failed, and one that is unsure can contradict the other.
+- **Which request it is to.** One run can take on several requests, and nothing says which of them a
+  result answers. A judge is asked that for each part of it. A reminder names the one that it is sure
+  of, and none before. What she reads of the call after a compaction names all of them until then, or
+  none if they do not fit.
+- **What Kate reads of one that stays open.** The judge reads each part of an answer by itself: what
+  its blank lines and the items of its lists set apart.
+  - Told needs a turn that says it. The judge has the last turns of the call as context and names the
+    one that settles the part: one of hers that says it, or one of theirs that shows that they need no
+    word of it. It chooses only among turns that nobody has read for that part yet, also those from
+    before the result came. So each turn is read once, and what they go on to talk about closes
+    nothing that nobody has said. If it finds the part told and cannot name a turn, all of these
+    turns stay in doubt. That she said she would do it or look for it does not say that it is done or
+    what came of it. The judge has an answer of its own for that, which closes nothing.
+  - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
+    words that they were only finishing, and on a new connection every turn that it still shows. A
+    doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
+    they may have heard it, and no cue follows until they leave. A turn of hers that they spoke over leaves such a
+    doubt and does not close the part. That is kept with the turn, so it holds on a new connection
+    too. Less than half a second over hers does not count, since it is a sound of listening or the
+    edge of a turn.
+  - If she gave only some of a part, that stays known and the judge reads it with later turns. The
+    rest is owed like any other. She reads that they may not have heard all of it.
+  - Each part has a note of its own, with what was asked for.
+  - She reads whether they asked for it and still want to know. She also reads that it came after her
+    last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
+    only a clear verdict closes it.
+  - A result that says what she had already told them by herself is given to her silently. If she had
+    finished and they had not talked over her, it is closed with that, and no later reading opens it
+    again. One in several parts stays open until each part is found told, and one text that answers
+    several requests until she has given each answer in it.
+  - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
+    given to her to say as the owner finishes. The judge first reads the words that they are
+    finishing, in the pause that ends the turn. If these settle it, it is closed as they end, unless
+    more words came after that. If something keeps them from listening, or the judge is unsure or
+    late, the third note is silent as well. So it is if the words may be for the camera or, with
+    Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
+    that. If several are open, only the last of them is the cue, and a line ahead says that they are
+    there to choose from, not to read out.
+  - If they end the call with these words, there is no later reply. So all that is open is given to
+    her to say then, however few notes she has read of it, with one cue. To hear something twice costs
+    them less than never to hear it. So that goes also for what she has perhaps or probably told, if
+    they would miss it (`missed` of at least a half) and it was not brought up before. She reads that
+    they may not have heard it, ahead of what is surely open. Whether they leave is also asked in the
+    pause that ends each of their turns while such a part is open, and changes nothing if they stay.
+    Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
+    result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once,
+    or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
+    then, she is not interrupted, and what is open is left to the chat.
+  - That something small they asked for was done, such as a reminder set, is owed to them as well. It
+    has the same notes and the same cue in her reply. No silence is broken for it alone, and with
+    others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
+    and then left to her.
+  - What is open goes with the call over a restart of the daemon. The ledger keeps only IDs and states
+    of it, and a Reset or the end of the call takes them, also of one that hangs up while it has no
+    connection. A late result, which the device gives her itself, is followed as open from the moment
+    the device has taken it.
+  - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
+    still hers to deal with, not that the owner has not heard it. It is never given to her to say.
+  - If a result shows that something she said is wrong, she reads all that she had said in that turn
+    ahead of it, once for all results that show it. Until then it does not count as perhaps told,
+    since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result
+    that only says that something was not found or could not be looked up proves nothing wrong, and
+    neither does one on something that she had only promised to do.
+  - The log event `unheard` names the parts of an answer by number (`part` of `parts`), with the
+    probabilities that the judge gave for each (`closed`, `inPart`, `promised`, `missed`, `done` and
+    `corrects`), and holds none of their words. `unread` counts the turns that were new to a
+    part. `settledIn` and `correctsTurn` are places among the turns that the judge read, from zero.
+    `settledAtMs` and `correctsAtMs` are the starts of these turns on the clock of the connection, and
+    missing for a turn from an earlier one. `unheard.settled` says that a part was closed by that.
+- **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,
+  `partly` or `no` for what a worker says now, from the ledger. That Kate has it among what she knows
+  is a `no`, and so is a correction of what they have heard. An answer that they heard counts only as
+  `partly` for what its workers had found: it can be "it is on your screen" and leave the finding
+  out. `yes` takes the result itself, followed after the answer. The verdict on her last words can come
+  after the hang-up. The job alerts of that conversation are looked at again then.
+- **Other words are no news.** A result counts as told by the facts it states, not by its text, so
+  an update that words it differently neither tells the thread again nor alerts the owner. Every
+  field of `WorkerResult` that the text states is a fact, a new one too. A result that was told
+  before facts were kept is judged by its text once, and by its facts from then on.
+  A recheck that files the same answer again is no news for the thread either, but the owner is
+  still alerted that it is done if the job ended without it. An earlier release does not know this
+  and tells the results of recent jobs once more after a rollback.
 - **Correction.** Only the change is sent. The old result is named by handle and number and its text
   is not repeated.
 - **Newer revision.** `source` binds a job to an exact project and revision. A later job on that
@@ -66,9 +216,25 @@ A general worker of the owner's private session finds and reads files itself, wi
 is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, or
 `OVERSEER_OBSIDIAN_VAULT_ROOT`).
 
-- **Everything the daemon's user can open,** including text, exports in the old Windows character
-  set and PDFs that hold text. There is no list of allowed folders and no filter for private files.
-  What a worker reads goes to the provider of its model.
+- **What the daemon's user can open,** including text, exports in the old Windows character set and
+  PDFs that hold text. There is no list of allowed folders and no filter for private files. What a
+  worker reads goes to the provider of its model.
+- **Some places are closed** (`closed-places.ts`), also to `spawn_agent({ files })` and
+  `show_in_conversation`: `~/.overseer`, the app's data folders, the ledger in use with Overseer's own files beside it,
+  the files that the daemon's settings name for keys, sign-ins and configuration, `/proc` and `/dev`,
+  the profiles of common browsers, and stores that exist to hold keys or sign-ins, such as `~/.ssh`,
+  keychains, password managers and the credential files of cloud and command-line tools. The refusal
+  says that the place is closed, and a search from above names it under `closedToWorkers`. A symbolic
+  link or another spelling leads to the same answer, and the check is made on the file that is open. A
+  hard link is recognized only where the file itself is named here or is a `*.token` file right beside
+  the ledger. A hard link or a copy elsewhere of a file inside a closed folder stays readable. Nothing is
+  guessed from a file's name: a key that the owner keeps among their documents, or a project's own
+  `.env`, stays readable. If `OVERSEER_DATABASE` puts the ledger elsewhere, only the ledger, the files
+  Overseer keeps beside it and the `*.token` files below that folder are closed, not the folder, unless
+  it is a project's `.overseer`. A local plugin's data folder
+  (`PLUGIN_DATA`) lies beside the ledger too and can hold its sign-in, so it is closed: what such a
+  plugin saves for the owner belongs in a folder of theirs, such as Downloads. This does not cover `js`
+  (`node_repl`), which runs with the rights of the daemon's user.
 - **Read only.** It has no tool that changes, sends or runs anything.
 - **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
   `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It
@@ -92,12 +258,33 @@ says can only end up in her answer.
 
 ## After the call
 
-`JobAlerts` watches each job that the owner delegated on an app voice call, once no call is up. It
-waits until the job and its background workers are done, and adds a worker's result only if the job
-ended before receiving it. If the owner has not had the outcome on a screen, a judge compares the
-result with what was said on the call. A question is settled once they answer it on the call. If they only heard it, it still alerts them.
-Whatever they were not told becomes one `job_result` item in
-the phone inbox, which alerts the companion phone, the iPad and the Mac. "Delivered" is recorded for
+`JobAlerts` watches each job that the owner delegated on an app voice call or typed on any device,
+once no call is up. It waits until the job and its background workers are done, and adds a worker's
+result only if the job ended before receiving it. An open app that shows the conversation gets half
+a minute to report that the owner had the outcome in front of them. Without one nothing is waited for,
+and one that is closed or loses its connection meanwhile has three seconds to come back. The newest message has to be in view, of a long one at least its
+beginning. Somebody who reads further up has not seen it. If two came, both count once the newer one is in view, and neither before. The desktop app reports that only
+if its window has the focus, nothing covers the chat, the screen is not locked, and there was input in
+the last minute, or on a call input or a word from the owner in the last five. When the app starts or
+its window gets the focus, it asks the computer for both, because neither needs anybody to be there.
+Input from before the app started does not count, because the screen may have been locked since. The
+app can also start behind the lock screen, as after an update. So the Mac app asks macOS after the
+start whether the screen is locked, and again each time it needs to know, until macOS says no or the
+owner unlocks it. It may have missed the unlock, and a Mac that slept without a lock screen counts as
+locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
+on the call. A question is settled once they answer it on the call. If they only heard it, it still
+alerts them. The judge also says whether the result asks the owner something. It is not asked about a
+job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
+the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
+or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
+they are at no other device. If no device has confirmed the notification by then, the next one that
+they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it, and a phone that can be woken later gets it then if it is still unread. A Mac says when it is locked, so it does not count as in use from then on. If several jobs have ended when they are back at the Mac, its app shows one alert for all of them. A click opens one that is still unread, and the alert goes once all are read.
+
+A restart of the daemon, as with an update, alerts no device a second time. A result that a phone has
+confirmed stays where it is until it is read. One that only another device has confirmed goes on to
+the phone after another 20 seconds, or later once a phone can be woken. One that no device has confirmed takes the same way once more, ten
+seconds after the start, when the devices have said whether the owner is at them and what they had
+already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call

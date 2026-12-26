@@ -1,30 +1,29 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { WaiterRegistry, sharedWaiterRegistry, waitForChange } from "./approval-waiters.ts";
-import { fastestOf } from "./fastest-of.ts";
+
+ownClock();
 
 test("a notify wakes every waiter on its key at once and leaves nothing registered", async () => {
-  const fastest = await fastestOf(async () => {
-    const waiters = new WaiterRegistry();
-    const outcomes: string[] = [];
-    const woken = (outcome: string) => void outcomes.push(outcome);
-    void waiters.wait("a", { timeoutMs: 60_000 }).then(woken);
-    void waiters.wait("a").then(woken);
-    const other = waiters.wait("b", { timeoutMs: 60_000 });
-    expect(waiters.size()).toBe(3);
+  const waiters = new WaiterRegistry();
+  const outcomes: string[] = [];
+  const woken = (outcome: string) => void outcomes.push(outcome);
+  void waiters.wait("a", { timeoutMs: 60_000 }).then(woken);
+  void waiters.wait("a").then(woken);
+  const other = waiters.wait("b", { timeoutMs: 60_000 });
+  expect(waiters.size()).toBe(3);
 
-    waiters.notify("a");
-    expect(waiters.size()).toBe(1);
-    // One microtask later both have resolved, so no timer or poll delays a decision.
-    await Promise.resolve();
-    expect(outcomes).toEqual(["notified", "notified"]);
+  waiters.notify("a");
+  expect(waiters.size()).toBe(1);
+  // One microtask later both have resolved, so no timer or poll delays a decision.
+  await Promise.resolve();
+  expect(outcomes).toEqual(["notified", "notified"]);
 
-    // A notify with nobody waiting is not remembered for a later wait.
-    waiters.notify("missing");
-    waiters.notifyAll();
-    expect(await other).toBe("notified");
-    expect(waiters.size()).toBe(0);
-  });
-  expect(fastest).toBeLessThan(5);
+  // A notify with nobody waiting is not remembered for a later wait.
+  waiters.notify("missing");
+  waiters.notifyAll();
+  expect(await other).toBe("notified");
+  expect(waiters.size()).toBe(0);
 });
 
 test("a timeout or abort ends one wait and removes its timer and listener", async () => {

@@ -7,7 +7,7 @@ describe("Android / iPadOS Analysis Mode control bridge", () => {
     let nextId = 0;
     const control = createAnalysisModeControl(
       async (message) => {
-        sent.push(JSON.parse(message) as Record<string, unknown>);
+        sent.push(message);
       },
       { createId: () => `req-${++nextId}`, timeoutMs: 2_000 },
     );

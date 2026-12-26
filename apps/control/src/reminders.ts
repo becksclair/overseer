@@ -4,6 +4,8 @@ import {
   closeInterruptedRun,
   hasOpenExecution,
   executionStatus,
+  OBJECTIVE_EXECUTOR,
+  OPEN_STATES,
   RoutineRunner,
   validAction,
   type RoutineAction,
@@ -28,6 +30,8 @@ export const LAST_REMINDER_INSTANT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 const MAX_TITLE_LENGTH = 500;
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
 const FOREGROUND_LIST_LIMIT = 5;
+/** What the model cannot find, the owner cannot have changed. The byte limit still holds. */
+const FOREGROUND_REMINDER_LIMIT = 25;
 const FOREGROUND_TITLE_LIMIT = 120;
 const FOREGROUND_LIST_BYTES = 16 * 1024;
 /** Re-check the clock at least this often so a sleeping host catches up soon after waking. */
@@ -157,6 +161,8 @@ export type ReminderUpdate = {
   /** false pauses; true enables a paused reminder from its next slot after now. */
   enabled?: boolean;
   title?: string;
+  /** One-shots only: the new instant, still ahead. A paused one stays paused until enabled. */
+  dueAt?: number;
   cron?: string;
   timezone?: string;
   missedRunPolicy?: string;
@@ -182,6 +188,14 @@ type RoutineRow = {
   /** The run whose unknown outcome paused this routine, until it is enabled again. */
   paused_by_run: string | null;
 };
+
+/** A one-time run has no later slot to make up for it, so it waits while the last one is open. */
+const IS_FREE = `NOT (kind = 'once' AND action IS NOT NULL AND EXISTS (
+  SELECT 1 FROM routine_executions e
+  WHERE e.routine_id = routines.routine_id AND e.state IN ${OPEN_STATES}))`;
+
+/** Objectives show their own checks. */
+const IS_ROUTINE = `json_extract(action, '$.executor') <> '${OBJECTIVE_EXECUTOR}'`;
 
 const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, missed_run_policy,
   timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at, action, paused_by_run`;
@@ -262,15 +276,50 @@ function foregroundTitle(title: string) {
   return { title: clipped, ...(clipped !== title && { titleTruncated: true }) };
 }
 
-function foregroundPage<Row, Entry>(rows: Row[], project: (row: Row) => Entry) {
-  return {
-    entries: rows.slice(0, FOREGROUND_LIST_LIMIT).map(project),
-    hasMore: rows.length > FOREGROUND_LIST_LIMIT,
-  };
+function foregroundPage<Row, Entry>(
+  rows: Row[],
+  project: (row: Row) => Entry,
+  limit = FOREGROUND_LIST_LIMIT,
+) {
+  return { entries: rows.slice(0, limit).map(project), hasMore: rows.length > limit };
 }
 
-function foregroundDefinition({ id, title, kind, dueAt, timezone }: ReminderDefinition) {
-  return { id, ...foregroundTitle(title), kind, dueAt, timezone };
+/** The wall-clock time at an instant in a zone, as `2026-12-24T18:00:00`. */
+export function wallClock(instant: number, timeZone: string) {
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone,
+    dateStyle: "short",
+    timeStyle: "medium",
+  })
+    .format(instant)
+    .replace(" ", "T");
+}
+
+/** The instant in the reminder's own zone, as a change has to write it: `2026-12-24T18:00:00+01:00`. */
+function zonedIso(at: string, timeZone: string): string {
+  const instant = Date.parse(at);
+  try {
+    const offset = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" })
+      .formatToParts(instant)
+      .find(({ type }) => type === "timeZoneName")!.value;
+    return wallClock(instant, timeZone) + (offset.slice("GMT".length) || "+00:00");
+  } catch {
+    // One row with a zone this machine cannot read must not cost the owner the whole list.
+    return at;
+  }
+}
+
+function foregroundDefinition(reminder: ReminderDefinition) {
+  const { id, revision, title, kind, dueAt, cron, timezone } = reminder;
+  return {
+    id,
+    revision,
+    ...foregroundTitle(title),
+    kind,
+    dueAt: dueAt && zonedIso(dueAt, timezone),
+    cron,
+    timezone,
+  };
 }
 
 /** With the `u` flag a valid surrogate pair is one code point, so this matches only lone halves. */
@@ -652,6 +701,7 @@ export class ReminderStore {
       .query<RoutineRow, []>(
         `SELECT ${ROUTINE_COLUMNS} FROM routines
           WHERE paused_at IS NOT NULL AND action IS NOT NULL AND paused_by_run IS NOT NULL
+            AND ${IS_ROUTINE}
           ORDER BY paused_at DESC, routine_id ASC`,
       )
       .all()
@@ -962,19 +1012,23 @@ export class ReminderStore {
     return { status: "created", reminderId };
   }
 
-  /** Saves the one-off reminder an owner asked for, once: asking for the same one again is a repeat. */
+  /**
+   * Saves the one-off reminder an owner asked for, once. `exists` if another request saved one with
+   * the same title and time before.
+   */
   saveOnce(
     reminder: { title: string; runAt: number; timezone: string; requestId: string },
     now: number,
-  ): "created" | "elapsed" | "collision" {
+  ): "created" | "exists" | "elapsed" | "collision" {
     return this.#transaction(() => {
       const existing = this.#database
-        .query(
-          `SELECT 1 FROM routines
+        .query<{ client_request_id: string | null }, [string, number]>(
+          `SELECT client_request_id FROM routines
             WHERE kind = 'once' AND action IS NULL AND title = ? AND next_due_at = ?`,
         )
         .get(reminder.title, reminder.runAt);
-      return existing ? "created" : this.createBound(reminder, now).status;
+      if (!existing) return this.createBound(reminder, now).status;
+      return existing.client_request_id === reminder.requestId ? "created" : "exists";
     });
   }
 
@@ -1031,10 +1085,10 @@ export class ReminderStore {
   }
 
   /**
-   * Edits an active or paused reminder at `revision`. Only a new cron or time zone, or enabling,
-   * moves its next due time; run history and a due time the clock advanced concurrently are never
-   * overwritten. Pausing clears the next due time; enabling a recurring reminder resumes from its
-   * next slot after now, so slots that passed while paused are neither delivered nor missed.
+   * Edits an active or paused reminder at `revision`. Only a new due time, cron or time zone, or
+   * enabling, moves its next due time; run history and a due time the clock advanced concurrently
+   * are never overwritten. Pausing clears the next due time; enabling a recurring reminder resumes
+   * from its next slot after now, so slots that passed while paused are neither delivered nor missed.
    */
   update(id: string, patch: ReminderUpdate, now: number): ReminderDefinition {
     return this.#transaction(() => {
@@ -1044,6 +1098,11 @@ export class ReminderStore {
         throw new ReminderConflictError(`Reminder is at revision ${row.revision}`);
       if (row.kind === "once" && (patch.cron !== undefined || patch.missedRunPolicy !== undefined))
         throw new Error("cron and missedRunPolicy apply only to recurring reminders");
+      if (patch.dueAt !== undefined) {
+        if (row.kind !== "once") throw new Error("dueAt applies only to one-off reminders");
+        if (patch.dueAt <= now) throw new Error("dueAt must be in the future");
+      }
+      const runAt = patch.dueAt ?? row.run_at;
       const title = patch.title === undefined ? row.title : validTitle(patch.title);
       const timezone = patch.timezone === undefined ? row.timezone : validTimezone(patch.timezone);
       const cron = patch.cron === undefined ? row.cron : validCron(patch.cron);
@@ -1058,9 +1117,9 @@ export class ReminderStore {
         nextDueAt = null;
         pausedAt ??= now;
       } else if (row.kind === "once") {
-        if (pausedAt !== null && row.run_at! <= now)
+        if (pausedAt !== null && runAt! <= now)
           throw new Error("dueAt has passed; create a new reminder instead");
-        nextDueAt = row.run_at;
+        nextDueAt = runAt;
         pausedAt = null;
       } else if (pausedAt !== null || cron !== row.cron || timezone !== row.timezone) {
         const next = nextSlot(cron!, now, timezone);
@@ -1072,11 +1131,11 @@ export class ReminderStore {
         throw new Error("cron never fires");
       this.#database
         .query(
-          `UPDATE routines SET title = ?, timezone = ?, cron = ?, missed_run_policy = ?,
+          `UPDATE routines SET title = ?, timezone = ?, run_at = ?, cron = ?, missed_run_policy = ?,
              next_due_at = ?, paused_at = ?, revision = revision + 1
            WHERE routine_id = ?`,
         )
-        .run(title, timezone, cron, policy, nextDueAt, pausedAt, id);
+        .run(title, timezone, runAt, cron, policy, nextDueAt, pausedAt, id);
       return reminderDefinition(this.#routine(id)!);
     });
   }
@@ -1084,12 +1143,15 @@ export class ReminderStore {
   /**
    * Cancels a one-shot reminder that has not fired, or stops a recurring one. Items it already
    * delivered, including manual runs, stay readable and acknowledgeable. A cancelled reminder's
-   * request ID is remembered so a replay of its create cannot bring it back.
+   * request ID is remembered so a replay of its create cannot bring it back. With a `revision`,
+   * only that version is cancelled.
    */
-  cancel(id: string, now: number): boolean {
+  cancel(id: string, now: number, revision?: number): boolean {
     return this.#transaction(() => {
       const row = this.#routine(id);
       if (!live(row)) return false;
+      if (revision !== undefined && row.revision !== revision)
+        throw new ReminderConflictError(`Reminder is at revision ${row.revision}`);
       if (row.client_request_id !== null)
         this.#database
           .query("INSERT INTO reminder_request_tombstones VALUES (?, ?, ?)")
@@ -1222,6 +1284,7 @@ export class ReminderStore {
       .query<Pick<RoutineRow, "paused_at" | "next_due_at">, [number]>(
         `SELECT paused_at, next_due_at FROM routines
           WHERE action IS NOT NULL AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)
+            AND ${IS_ROUTINE}
           ORDER BY created_at DESC, routine_id ASC LIMIT ?`,
       )
       .all(FOREGROUND_LIST_LIMIT + 1);
@@ -1234,16 +1297,17 @@ export class ReminderStore {
 
   /** Current reminder state for the foreground tool, with no scheduler side effects. */
   foregroundList() {
-    const fetchLimit = FOREGROUND_LIST_LIMIT + 1;
+    const page = (reminders: ReminderDefinition[]) =>
+      foregroundPage(reminders, foregroundDefinition, FOREGROUND_REMINDER_LIMIT);
     const result = {
-      reminders: foregroundPage(this.scheduled(fetchLimit), foregroundDefinition),
-      pausedReminders: foregroundPage(this.paused(fetchLimit), foregroundDefinition),
+      reminders: page(this.scheduled(FOREGROUND_REMINDER_LIMIT + 1)),
+      pausedReminders: page(this.paused(FOREGROUND_REMINDER_LIMIT + 1)),
       items: foregroundPage(
-        this.unacknowledged({ limit: fetchLimit, includeRoutineAlerts: false }),
+        this.unacknowledged({ limit: FOREGROUND_LIST_LIMIT + 1, includeRoutineAlerts: false }),
         ({ id, title, dueAt, timezone, overdue }) => ({
           id,
           ...foregroundTitle(title),
-          dueAt,
+          dueAt: zonedIso(dueAt, timezone),
           timezone,
           overdue,
         }),
@@ -1273,7 +1337,9 @@ export class ReminderStore {
   nextDueAt(): number | undefined {
     return (
       this.#database
-        .query<{ due: number | null }, []>("SELECT min(next_due_at) AS due FROM routines")
+        .query<{ due: number | null }, []>(
+          `SELECT min(next_due_at) AS due FROM routines WHERE ${IS_FREE}`,
+        )
         .get()?.due ?? undefined
     );
   }
@@ -1293,7 +1359,7 @@ export class ReminderStore {
       const due = this.#database
         .query<RoutineRow, [number]>(
           `SELECT ${ROUTINE_COLUMNS} FROM routines
-            WHERE next_due_at IS NOT NULL AND next_due_at <= ?
+            WHERE next_due_at IS NOT NULL AND next_due_at <= ? AND ${IS_FREE}
             ORDER BY next_due_at ASC, routine_id ASC`,
         )
         .all(now);
@@ -1510,8 +1576,8 @@ export class ReminderClock {
     return reminder;
   }
 
-  cancel(id: string): boolean {
-    const cancelled = this.#store.cancel(id, this.#now());
+  cancel(id: string, revision?: number): boolean {
+    const cancelled = this.#store.cancel(id, this.#now(), revision);
     this.#tick(true);
     return cancelled;
   }

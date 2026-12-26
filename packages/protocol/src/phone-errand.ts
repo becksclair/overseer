@@ -205,6 +205,9 @@ export const phoneErrandMandateSchema = z.strictObject({
 });
 export type PhoneErrandMandate = z.infer<typeof phoneErrandMandateSchema>;
 
+/** Room for seven different days with split hours, plus special dates. */
+export const PHONE_ERRAND_OPENING_HOURS_MAX_CHARS = 600;
+
 /** Scrubbed operational brief persisted with an errand; zero secrets, passphrases, or raw audio. */
 export const phoneErrandBriefSnapshotSchema = z
   .object({
@@ -218,7 +221,7 @@ export const phoneErrandBriefSnapshotSchema = z
     orderOrDetails: boundedSafeString(1_000),
     theUsual: boundedSafeString(600).optional(),
     preferredTime: boundedSafeString(160).optional(),
-    openingHours: boundedSafeString(240).optional(),
+    openingHours: boundedSafeString(PHONE_ERRAND_OPENING_HOURS_MAX_CHARS).optional(),
     venueAddress: boundedSafeString(240).optional(),
     officialBusiness: z.boolean(),
     clientNameForExternalParty: boundedSafeString(120),

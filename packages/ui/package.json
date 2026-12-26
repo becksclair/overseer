@@ -25,6 +25,12 @@
     "./voice-defaults-form": "./src/voice-defaults-form.ts",
     "./call-cost": "./src/call-cost.ts",
     "./chat": "./src/chat/timeline.tsx",
+    "./conversation": "./src/chat/conversation.ts",
+    "./leg-connection": "./src/chat/leg-connection.ts",
+    "./draft": "./src/chat/draft.ts",
+    "./outbox": "./src/chat/outbox.ts",
+    "./own-work": "./src/chat/own-work.ts",
+    "./attention": "./src/chat/attention.ts",
     "./seen-reporter": "./src/chat/seen-reporter.ts",
     "./web-link": "./src/chat/web-link.ts",
     "./waiting-messages": "./src/waiting-messages.ts",
@@ -38,6 +44,7 @@
     "@radix-ui/react-slot": "1.5.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
+    "cronstrue": "3.38.0",
     "highlight.js": "11.12.0",
     "katex": "0.19.1",
     "lucide-react": "1.76.0",
@@ -50,6 +57,7 @@
     "tailwind-merge": "3.7.1"
   },
   "devDependencies": {
+    "@overseer/operator-contract": "workspace:*",
     "@overseer/test-support": "workspace:*",
     "@types/hast": "3.0.5",
     "@types/react": "19.3.0",

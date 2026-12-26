@@ -11,7 +11,7 @@ import { cliLedgerPath, overseerLedgerPath } from "./project-directory.ts";
 
 const usage =
   "Usage: overseerd plugins mcp grants\n" +
-  "Usage: overseerd plugins mcp enable|disable|tools|connect|disconnect PLUGIN SERVER [--root DIRECTORY ...] [--read-only] [--force] [--no-open]";
+  "Usage: overseerd plugins mcp enable|disable|tools|connect|disconnect PLUGIN SERVER [--root DIRECTORY ...] [--read-only] [--approve-scopes ID] [--force] [--no-open]";
 
 async function listGrants() {
   const path = await realpath(cliLedgerPath(process.env)).catch((error) => {
@@ -68,7 +68,8 @@ export async function portableMcpCommand(args: string[]) {
         allowPositionals: true,
         options: {
           root: { type: "string", multiple: true },
-          "read-only": { type: "boolean", default: false },
+          "read-only": { type: "boolean" },
+          "approve-scopes": { type: "string" },
           force: { type: "boolean", default: false },
           "no-open": { type: "boolean", default: false },
         },
@@ -113,8 +114,11 @@ export async function portableMcpCommand(args: string[]) {
         return;
       }
 
-      const { isSafeAuthorizationUrl, startPortableMcpOAuthConnect } =
-        await import("./portable-mcp-oauth.ts");
+      const {
+        isSafeAuthorizationUrl,
+        startPortableMcpOAuthConnect,
+        PortableMcpScopeReviewRequired,
+      } = await import("./portable-mcp-oauth.ts");
       const session = await startPortableMcpOAuthConnect({
         stateDirectory,
         id,
@@ -122,6 +126,15 @@ export async function portableMcpCommand(args: string[]) {
         oauth: resolved.target.oauth,
         readOnly: parsed.values["read-only"],
         force: parsed.values.force,
+        scopeApproval: parsed.values["approve-scopes"],
+      }).catch((error: unknown) => {
+        if (!(error instanceof PortableMcpScopeReviewRequired)) throw error;
+        const { additional, approval } = error.review;
+        console.error("The server requests additional permissions that may allow changes.");
+        console.error(JSON.stringify(additional));
+        throw new PortableMcpError(
+          `To accept, repeat the command with --approve-scopes ${approval}`,
+        );
       });
       if (!session.alreadyAuthorized && session.authorizationUrl) {
         if (!isSafeAuthorizationUrl(new URL(session.authorizationUrl))) {

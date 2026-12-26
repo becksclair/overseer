@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { arrival, roundTrip, until } from "@overseer/test-support";
 import type { OperatorContract } from "@overseer/operator-contract";
-import { intentSnapshot, OpenAiLiveGateway, type CausalObserver } from "@overseer/provider-openai";
+import {
+  HIDDEN_QUESTION,
+  intentSnapshot,
+  OpenAiLiveGateway,
+  type CausalObserver,
+} from "@overseer/provider-openai";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { CameraSessions } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
 import { FakeOperator, FakeOperatorManager, OPERATOR_MODEL } from "./runtime-fixture.ts";
@@ -196,19 +205,11 @@ test.each(["exit", "forget", "reconnect"])(
     await started.promise;
     const frames: Record<string, any>[] = [];
     const resumed = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      headers: { "x-client-id": "desktop-replay-next" },
+      headers: { "x-client-id": "desktop-replay" },
     } as never);
     closers.unshift(async () => resumed.close());
-    const waitFrame = async (predicate: (msg: Record<string, any>) => boolean) => {
-      for (let i = 0; i < 200; i++) {
-        const frame = frames.findLast(predicate);
-        if (frame) return frame;
-        await Bun.sleep(5);
-      }
-      throw new Error(
-        "Missing frame: " + JSON.stringify(frames.map((m) => [m.type, m.ok, m.reason, m.revision])),
-      );
-    };
+    const waitFrame = (predicate: (msg: Record<string, any>) => boolean) =>
+      until(() => frames.findLast(predicate), "a frame");
     resumed.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
     if (change === "reconnect") {
       await new Promise((resolve) => resumed.addEventListener("open", resolve, { once: true }));
@@ -300,6 +301,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     let providerSeq = 0;
     let holdNextOffer: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+    const offerHeld = Promise.withResolvers<void>();
 
     let runtimeRef: Awaited<ReturnType<typeof createOperatorRuntime>> | undefined;
     const { gateway } = liveGateway("custom", {
@@ -310,6 +312,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         if (holdNextOffer) {
           const gate = holdNextOffer;
           holdNextOffer = undefined;
+          offerHeld.resolve();
           await Promise.race([
             gate.promise,
             new Promise<void>((_resolve, reject) => {
@@ -402,7 +405,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     // Enter Analysis Mode via HTTP endpoint -> publishes VoiceAnalysisModeChanged with swap: "enter".
     const enterToggle = await desktop.setAnalysis({ active: true });
     expect(enterToggle.status).toBe(200);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(modeEvents).toContainEqual({ active: true, swap: "enter", swapGeneration: 1 });
 
     // Perform Enter WebRTC hot-swap -> new provider session live_rt_2, zero session teardown!
@@ -426,7 +429,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     // Exit Analysis Mode -> publishes VoiceAnalysisModeChanged with swap: "exit".
     const exitToggle = await desktop.setAnalysis({ active: false, forget: false });
     expect(exitToggle.status).toBe(200);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(modeEvents).toContainEqual({ active: false, swap: "exit", swapGeneration: 2 });
 
     // Perform Exit WebRTC hot-swap -> new clean normal session live_rt_3, still zero teardown!
@@ -462,7 +465,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       analysisSwap: "enter",
       swapGeneration: 3,
     });
-    await Bun.sleep(20);
+    await arrival(offerHeld.promise, "the offer");
     const hangupRes = await desktop.endCall();
     expect(hangupRes.status).toBe(200);
     expect(await hangupRes.json()).toEqual({ closed: true });
@@ -479,6 +482,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
   });
 
   test("defers late-outcome delivery during Analysis Mode until Exit swap completes and exposes formatted callCost in inspect_session_state", async () => {
+    using timers = stoppedClock();
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const operator = new FakeOperator();
@@ -601,7 +605,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       name: "delegate_to_operator",
       instruction: "Run background check",
     });
-    await Bun.sleep(25);
+    await timers.pass(25, desktop.socket);
     expect(operator.actions.some((action) => action.kind === "prompt")).toBe(true);
 
     // Enter Analysis Mode & swap to bare Dolores session (live_defer_2).
@@ -624,7 +628,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       start_ms: 100,
       end_ms: 400,
     });
-    await Bun.sleep(35);
+    await timers.pass(35, desktop.socket);
     analysisSocket.emit({
       type: "session.input_transcript.delta",
       event_id: "ev-dolores-q",
@@ -632,7 +636,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       start_ms: 600,
       end_ms: 900,
     });
-    await Bun.sleep(45);
+    await timers.pass(45, desktop.socket);
     const callCost = (capturedSessionState as { callCost?: Record<string, unknown> } | undefined)
       ?.callCost;
     expect(callCost?.callCostFormatted).toBe("0 cents");
@@ -665,7 +669,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       start_ms: 1000,
       end_ms: 1200,
     });
-    await Bun.sleep(35);
+    await timers.pass(35, desktop.socket);
 
     // Complete the pre-Analysis operator task while still in Analysis Mode!
     operator.emit({
@@ -681,7 +685,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       eventId: "ev-op-done-1",
       threadId: operator.target.threadId,
     });
-    await Bun.sleep(40);
+    await timers.pass(40, desktop.socket);
     // Must NOT deliver into bare Dolores while Analysis Mode is active!
     expect(deliveries).toEqual([]);
 
@@ -695,11 +699,12 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       swapGeneration: 2,
     });
     expect(exitSwap.status).toBe(200);
-    await Bun.sleep(40);
+    await timers.pass(40, desktop.socket);
     expect(deliveries.length).toBeGreaterThanOrEqual(1);
   });
 
   test("defers pre-Enter-swap terminal callback until Enter swap materializes it and Exit swap delivers it", async () => {
+    using timers = stoppedClock();
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const operator = new FakeOperator();
@@ -764,7 +769,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       name: "delegate_to_operator",
       instruction: "Check staging logs",
     });
-    await Bun.sleep(25);
+    await timers.pass(25, desktop.socket);
 
     // Enter Analysis Mode, then complete the task BEFORE the Enter swap POST runs!
     expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
@@ -782,7 +787,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       eventId: "ev-pre-done-1",
       threadId: operator.target.threadId,
     });
-    await Bun.sleep(40);
+    await timers.pass(40, desktop.socket);
     // Must NOT speak into the muted/outgoing pre-swap session!
     expect(
       sockets[0]!.sent
@@ -803,7 +808,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         })
       ).status,
     ).toBe(200);
-    await Bun.sleep(30);
+    await timers.pass(30, desktop.socket);
     expect(lateDeliveries).toEqual([]);
 
     // Exit Analysis Mode & Exit swap -> now delivered cleanly!
@@ -817,7 +822,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         })
       ).status,
     ).toBe(200);
-    await Bun.sleep(40);
+    await timers.pass(40, desktop.socket);
     expect(lateDeliveries.length).toBeGreaterThanOrEqual(1);
   });
 
@@ -841,6 +846,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     "discard-one",
   ]);
   exits("broadcasts analysis-mode.readout before commentary and wires %s exit", async (mode) => {
+    using timers = stoppedClock();
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const operator = new FakeOperator();
@@ -852,6 +858,8 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     const diagnostics: unknown[] = [];
     let failNext = false;
+    const failing = Promise.withResolvers<void>();
+    const failure = Promise.withResolvers<void>();
     const checkVideo = ["lazy-park", "sealed-timeout", "slow-failure"].includes(mode);
     let videoClock = 1_000;
     const camera = new CameraSessions({
@@ -899,7 +907,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         }
         if (failNext) {
           failNext = false;
-          if (mode === "slow-failure") await Bun.sleep(85);
+          if (mode === "slow-failure") {
+            failing.resolve();
+            await failure.promise;
+          }
           return new Response("", { status: 500 });
         }
         const id = `live_rt_readout_${++providerSeq}`;
@@ -921,6 +932,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         throw new Error(message);
       },
     )!;
+    const speech = new HindsightSpeech(new HindsightReceipts(ledger.database));
     const pinChanges: string[] = [];
     const ephemeralBrain = {
       target: { threadId: "ephemeral-readout" },
@@ -951,7 +963,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "fixture" }),
         }),
-        beginLiveCapture: (id) => memory.beginLiveCapture(id),
+        spoke: (id) => memory.spoke(id),
       },
       analysisMode: {
         model: OPERATOR_MODEL,
@@ -995,7 +1007,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     }
     expect(entry.status).toBe(200);
     expect((await offer("enter", 1)).status).toBe(200);
-    await Bun.sleep(20);
+    await timers.pass(20, desktop.socket);
 
     const analysisSocket = sockets.at(-1)!;
     analysisSocket.emit({
@@ -1006,7 +1018,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       delta: "Inspect private-query-41.",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
-    await Bun.sleep(80);
+    await timers.pass(80, desktop.socket);
 
     analysisSocket.emit({
       type: "session.output_transcript.delta",
@@ -1014,7 +1026,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       end_ms: 221,
       delta: "private-diagnosis-52",
     });
-    await Bun.sleep(35);
+    await timers.pass(35, desktop.socket);
     expect(readoutSignals).toHaveLength(1);
     expect(readoutSignals[0]).toMatchObject({
       type: "analysis-mode.readout",
@@ -1072,15 +1084,15 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         failNext = true;
         expect((await offer("enter", 2)).ok).toBe(false);
       }
-      await Bun.sleep(60);
+      await timers.pass(60, desktop.socket);
       expect(readoutSignals).toHaveLength(1);
       speak("input", 270, "STALE-CANARY delayed input");
-      await Bun.sleep(60);
+      await timers.pass(60, desktop.socket);
       expect(readoutSignals).toHaveLength(1);
       expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
       expect((await offer("enter", 2)).ok).toBe(true);
       speak("input", 300, "fresh question");
-      await Bun.sleep(65);
+      await timers.pass(65, desktop.socket);
       expect(readoutSignals).toHaveLength(2);
       expect(runtime.getAnalysisExitTakeaway(sessionId)).toContain("fresh question");
       assertClean();
@@ -1116,7 +1128,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
             },
           }),
         );
-        await Bun.sleep(15);
+        await roundTrip(desktop.socket);
       };
       await stats(1, 10);
       expect(camera.isVideoTransmitting(sessionId)).toBeTrue();
@@ -1140,7 +1152,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
               swapGeneration: 3,
             }),
           );
-          await Bun.sleep(20);
+          await roundTrip(desktop.socket);
           expect(runtime.analysisCompanion.isActive(sessionId)).toBeFalse();
           expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
         } finally {
@@ -1149,12 +1161,16 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       } else if (mode === "slow-failure") {
         analysisSocket.emit({ type: "session.closed" });
         failNext = true;
-        expect((await offer("exit", 2)).ok).toBeFalse();
+        const offered = offer("exit", 2);
+        await failing.promise;
+        await timers.pass(85);
+        failure.resolve();
+        expect((await offered).ok).toBeFalse();
         // The failed offer grants a fresh gateway window, not a restorable peer.
-        await Bun.sleep(30);
+        await timers.pass(100, desktop.socket);
         expect(gateway.hasPendingAnalysisSwap(sessionId)).toBeTrue();
       } else {
-        await Bun.sleep(130);
+        await timers.pass(130, desktop.socket);
       }
       expect(camera.getVideoSenderState(sessionId)?.paused).toBeTrue();
       const billed = camera.videoActiveSeconds(sessionId, provider);
@@ -1186,7 +1202,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       }
       expect(runtime.analysisCompanion.isActive(sessionId)).toBeTrue();
       analysisSocket.emit({ type: "session.closed" });
-      if (mode === "parked") await Bun.sleep(90);
+      if (mode === "parked") await timers.pass(90, desktop.socket);
       expect(runtime.analysisCompanion.isActive(sessionId)).toBeFalse();
       expect(runtime.analysisScratchpad!.listPins(sessionId)).toEqual([]);
       expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
@@ -1198,7 +1214,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       speak("input", 240, "Kate, exit analysis mode and forget this.");
       speak("output", 245, "FORGET-CANARY");
       if (mode === "forget-hangup") gateway.closeCall(sessionId);
-      await Bun.sleep(50);
+      await timers.pass(50, desktop.socket);
       assertClean();
       if (mode === "forget-hangup") return;
     } else {
@@ -1221,7 +1237,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         expect((await offer("enter", 3)).ok).toBe(false);
       }
       speak("input", 250, "STALE-CANARY");
-      await Bun.sleep(65);
+      await timers.pass(65, desktop.socket);
       expect(runtime.getAnalysisExitTakeaway(sessionId)).toBeUndefined();
       expect(readoutSignals).toHaveLength(1);
       expect((await offer("enter", 3)).ok).toBe(true);
@@ -1242,7 +1258,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     if (mode === "selected" || mode === "ordinary" || mode === "discard-one") {
       speak("input", 300, "What labeled findings did we keep?");
-      await Bun.sleep(55);
+      await timers.pass(55, desktop.socket);
       expect(ledger.replay(sessionId, 0).events.at(-1)?.payload).toMatchObject({
         swap: "exit",
         swapGeneration: 3,
@@ -1259,7 +1275,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         arguments: { reason: "private-action-85" },
       });
       speak("output", 305, "private-paraphrase-74");
-      await Bun.sleep(55);
+      await timers.pass(55, desktop.socket);
       expect(ledger.replay(sessionId, 0).events.at(-1)?.payload).toMatchObject({
         swap: "exit",
         swapGeneration: 4,
@@ -1272,11 +1288,11 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(
       ledger.database.query("SELECT COUNT(*) AS n FROM brain_transcript_entries").get(),
     ).toEqual({ n: 0 });
-    expect(ledger.database.query("SELECT * FROM hindsight_live_queue").all()).toEqual([]);
+    expect(speech.pending()).toEqual([]);
     speak("input", 400, "ordinary-weather-96");
-    await Bun.sleep(45);
+    await timers.pass(45, desktop.socket);
     speak("output", 420, "ordinary-sunny-107");
-    await Bun.sleep(45);
+    await timers.pass(45, desktop.socket);
     const ordinary = ledger
       .replay(sessionId, 0)
       .events.filter(
@@ -1286,13 +1302,19 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       "ordinary-weather-96",
       "ordinary-sunny-107",
     ]);
-    // The existing post-swap policy allows only the caller into automatic Hindsight
-    // capture. Both ordinary turns still belong in the task tail and reconnect snapshot.
     gateway.closeCall(sessionId);
-    expect(ledger.database.query("SELECT sequence FROM hindsight_live_queue").all()).toEqual([
-      { sequence: ordinary[0]!.sequence },
-    ]);
     const binding = ledger.operatorGeneration(sessionId)!;
+    // What she says after Analysis Mode can still draw on it, so only the caller's words are saved.
+    const { threadGeneration } = binding;
+    expect(speech.next({ sessionId, threadGeneration })).toMatchObject({
+      role: "user",
+      text: "ordinary-weather-96",
+    });
+    expect(
+      ledger.database
+        .query("SELECT labels FROM source_labels WHERE source = ?")
+        .get(ordinary[1]!.eventId),
+    ).toEqual({ labels: '"kept-out"' });
     const { snapshot } = runtime.captureContextSnapshot({
       snapshotId: "openai-reconnect:clean",
       voiceSessionId: sessionId,
@@ -1320,11 +1342,13 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         payload: { instruction: "Continue the plan", includeTranscriptTail: true },
       }),
     );
-    for (let i = 0; i < 100 && !operator.actions.length; i++) await Bun.sleep(10);
+    await until(() => operator.actions.length, "the steer");
+    // That something was said in Analysis Mode shows, since a yes may be to that. None of it does.
     expect(operator.actions[0]).toMatchObject({
       kind: "prompt",
       transcriptTail: {
         items: [
+          { role: "assistant", text: HIDDEN_QUESTION },
           { role: "user", text: "ordinary-weather-96" },
           { role: "assistant", text: "ordinary-sunny-107" },
         ],
@@ -1338,6 +1362,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
   });
 
   test("Neon review regressions (P0 #1, P0 #2, P1 #4): swap failure/retry/restore rollback, media-recovery swapGeneration reset, and screen-only disconnect/compaction/camera->screen sync", async () => {
+    using timers = stoppedClock();
     const ledger = new Ledger(":memory:");
     const manager = new FakeOperatorManager(new FakeOperator());
 
@@ -1417,7 +1442,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     // Start initial call on provider leg live_neon_1.
     expect((await desktop.offerCall({ supportsAnalysisSwap: true })).status).toBe(200);
-    await Bun.sleep(15);
+    await timers.pass(15, desktop.socket);
 
     const sendStats = (
       socket: WebSocket,
@@ -1451,29 +1476,29 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     // Stream screen video on initial call (swapGeneration: 0).
     sendStats(desktop.socket, connectionEpoch, 0, "screen", 15_000, 10);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
 
     // P0 #1 (a): Enter Analysis Mode triggers swap, but Desktop fails BEFORE calling /v1/openai/calls.
     // Gateway swapParkTimeoutMs (70ms) expires -> fires onAnalysisSwapCancelled -> clears swapInProgress & paused!
     expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
-    await Bun.sleep(20);
+    await timers.pass(20, desktop.socket);
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
     expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(true);
 
-    await Bun.sleep(90);
+    await timers.pass(90, desktop.socket);
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(false);
     expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(false);
 
     // Resumed stats at swapGeneration: 0 MUST be accepted and meter cleanly!
     clock = 5_000;
     sendStats(desktop.socket, connectionEpoch, 0, "screen", 45_000, 30);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
 
     // Exit requires a clean peer even if an older client asks to resume the private one.
     expect((await desktop.setAnalysis({ active: false, forget: true })).status).toBe(200);
-    await Bun.sleep(20);
+    await timers.pass(20, desktop.socket);
     // A stale restore must not reopen a sealed source or its video metering.
     desktop.socket.send(
       JSON.stringify({
@@ -1483,7 +1508,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         swapGeneration: 2,
       }),
     );
-    await Bun.sleep(10);
+    await roundTrip(desktop.socket);
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
     expect(cameras.getVideoSenderState(sessionId)?.paused).toBe(true);
     expect(gateway.hasPendingAnalysisSwap(sessionId)).toBe(true);
@@ -1497,13 +1522,13 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     clock = 9_000;
     sendStats(desktop.socket, connectionEpoch, 2, "screen", 80_000, 50);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
 
     // P0 #1 (b): Attempt 1 of /v1/openai/calls fails (500) during swap -> pendingSwap stays active so
     // preSwapSnapshot & swapInProgress are NOT clobbered during retry backoff -> attempt 2 succeeds!
     expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
-    await Bun.sleep(15);
+    await timers.pass(15, desktop.socket);
     failNextCallCreate = true;
     const failedAttempt = await desktop.offerCall({
       supportsAnalysisSwap: true,
@@ -1527,7 +1552,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         swapGeneration: 1,
       }),
     );
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(gateway.hasPendingAnalysisSwap(sessionId)).toBe(true);
     expect(cameras.isAnalysisSwapInProgress(sessionId)).toBe(true);
     expect(cameras.inspectLiveVideo(sessionId).preSwapSnapshot).not.toBeNull();
@@ -1559,18 +1584,18 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect((await desktop.endCall({ reason: "media-recovery" })).status).toBe(200);
     // Simulate a late pre-recovery packet repopulating liveVideoTelemetry with swapGeneration: 4.
     sendStats(desktop.socket, connectionEpoch, 4, "screen", 120_000, 75);
-    await Bun.sleep(20);
+    await roundTrip(desktop.socket);
     expect((await desktop.offerCall({ supportsAnalysisSwap: true })).status).toBe(200);
-    await Bun.sleep(15);
+    await timers.pass(15, desktop.socket);
     const recoveredSocket = sockets.at(-1)!;
     expect(cameras.getVideoSenderState(sessionId)?.swapGeneration).toBe(0);
 
     clock = 15_000;
     sendStats(desktop.socket, connectionEpoch, 0, "screen", 12_000, 6);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     clock = 20_000;
     sendStats(desktop.socket, connectionEpoch, 0, "screen", 52_000, 26);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(cameras.isVideoTransmitting(sessionId)).toBe(true);
     expect(
       cameras.videoActiveSeconds(sessionId, runtime.activeOpenAiProviderSessionId(sessionId)),
@@ -1593,7 +1618,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     });
     clock = 23_000;
     sendStats(desktop.socket, connectionEpoch, 0, "screen", 90_000, 45);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(
       thinkingTexts(recoveredSocket).filter((t) => t.includes("live screen share is now on"))
         .length,
@@ -1629,7 +1654,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     // Screen stats arrive BEFORE DELETE camera -> camera is still ON so screenVideoOnNote is deferred.
     clock = 25_000;
     sendStats(desktop.socket, connectionEpoch, 0, "screen", 110_000, 55);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     const onBeforeDelete = thinkingTexts(recoveredSocket).filter((t) =>
       t.includes("live screen share is now on"),
     ).length;
@@ -1653,7 +1678,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     // Next steady-state screen stats packet syncs screenVideoOnNote!
     clock = 27_000;
     sendStats(desktop.socket, connectionEpoch, 0, "screen", 130_000, 65);
-    await Bun.sleep(25);
+    await roundTrip(desktop.socket);
     expect(
       thinkingTexts(recoveredSocket).filter((t) => t.includes("live screen share is now on"))
         .length,
@@ -1661,10 +1686,10 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
 
     // Disconnect control WS -> MUST stop video sender and send screenVideoOffNote!
     desktop.socket.close();
-    await Bun.sleep(40);
+    await until(
+      () => thinkingTexts(recoveredSocket).some((t) => t.includes("live screen share is now off")),
+      "the end of the screen share",
+    );
     expect(cameras.isVideoTransmitting(sessionId)).toBe(false);
-    expect(
-      thinkingTexts(recoveredSocket).some((t) => t.includes("live screen share is now off")),
-    ).toBe(true);
   });
 });

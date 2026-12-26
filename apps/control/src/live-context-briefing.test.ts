@@ -2,24 +2,31 @@ import { afterEach, beforeEach, describe, expect, jest, setSystemTime, test } fr
 import { mkdir, mkdtemp, rm, writeFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
+import type { VoiceLocale } from "@overseer/protocol";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { calendarCoverage } from "./personal-read-fixture.ts";
+import { reachItem } from "./device-calendar.ts";
+import { calendarNotCovered } from "./google-calendar-read.ts";
 import {
   configurePersonalReferenceRead,
   PERSONAL_REFERENCE_NOTE_PATH,
 } from "./personal-reference-tool.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
+import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
 import {
   formatHindsightMemories,
   LiveContextBriefingBuilder,
   MAX_OWNER_BRIEFING_BYTES,
   matchFixtureHindsightRecall,
-  normalizeBriefFingerprint,
+  noteTold,
   summarizeNowFollowups,
   summarizePersonalReference,
   liveContextFixtureSchema,
   type LiveContextFixture,
+  type ToldTimes,
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 
@@ -103,6 +110,20 @@ async function arrivals(sources: OwnerBriefingSources, texts: string[], compacte
     jest.useRealTimers();
   }
 }
+
+const recapOf = (episodeId: string, summary: string) => ({
+  episodeId,
+  voiceSessionId: episodeId,
+  providerSessionId: `leg-${episodeId}`,
+  startedAt: "2026-12-18T22:40:00.000Z",
+  endedAt: "2026-12-18T23:10:00.000Z",
+  registerArc: "friendly" as const,
+  summary,
+  openLoops: [],
+  topics: [],
+  turnCount: 2,
+  source: "synthesized" as const,
+});
 
 describe("no source waits for another", () => {
   test("a cached card opens the call while its unchanged refresh takes 950 ms", async () => {
@@ -239,6 +260,21 @@ describe("a repeated recall", () => {
   });
 });
 
+/** An event of one hour in the owner's calendar. */
+const invitation = (
+  title: string,
+  responseStatus: "accepted" | "declined" | null,
+  availability: "busy" | "free",
+) => ({
+  title,
+  responseStatus,
+  availability,
+  status: "confirmed" as const,
+  allDay: false,
+  start: "2026-12-19T11:00:00+01:00",
+  endExclusive: "2026-12-19T12:00:00+01:00",
+});
+
 describe("owner Live startup briefing", () => {
   test("only private Kate and Marta receive the whole owner card", async () => {
     let reads = 0;
@@ -277,6 +313,8 @@ profile>>>`,
   });
 
   test("local notes are read again only after an edit, for another session or after a reset", async () => {
+    // However long the disk takes, the call does not start without the notes.
+    using _ = stoppedClock();
     const root = await mkdtemp(join(tmpdir(), "owner-brief-"));
     const ref = join(root, PERSONAL_REFERENCE_NOTE_PATH),
       now = join(root, NOW_FOLLOWUP_NOTE_PATH);
@@ -325,7 +363,7 @@ profile>>>`,
 # Personal Reference
 ## Profile
 - Name: Bex, principal engineer working on Brave and Overseer.
-- Partner: Inma.
+- Partner: Irma.
 ## Banking
 - IBAN: ES9121000418450200051332
 ## Vaultwarden
@@ -380,6 +418,7 @@ profile>>>`,
           source: "synthesized",
         },
       ],
+      recapPointer: () => ({ kind: "episode", trust: "owner_memory", sources: [] }),
       recallHindsight: async () => [
         { text: "Shared fact about Vesper backups.", domain: "shared" },
         {
@@ -421,12 +460,15 @@ profile>>>`,
               observedAt: "2026-12-19T08:45:00.000Z",
               timeZone: "Europe/Madrid",
               coverage: "unknown" as const,
+              ...calendarCoverage,
               hasMore: false,
               truncated: false,
               events: [
                 {
                   title: "Brave Architecture Sync",
                   status: "confirmed" as const,
+                  availability: "busy" as const,
+                  responseStatus: null,
                   allDay: false,
                   start: "2026-12-19T10:30:00+01:00",
                   endExclusive: "2026-12-19T11:15:00+01:00",
@@ -452,6 +494,14 @@ profile>>>`,
               title: "Archived old thread",
               status: "completed",
               archived: true,
+            },
+            {
+              threadId: "t-3",
+              projectId: "overseer",
+              title: "Tidy the release notes",
+              status: "waiting",
+              pendingRequestCount: 2,
+              movedTo: { environmentId: "asgard", label: "Asgard", threadId: "t-continued" },
             },
           ],
         }),
@@ -534,6 +584,9 @@ profile>>>`,
     expect(block).toContain("Check Brave nightly crash regression");
     expect(block).toContain("Fix auth middleware fallback (1 waiting for approval/input)");
     expect(block).not.toContain("Archived old thread");
+    // The copy a moved thread leaves behind says nothing about whether it still waits on her.
+    expect(block).toContain("[moved to Asgard] overseer / Tidy the release notes");
+    expect(block).not.toContain("2 waiting for approval/input");
     expect(block).toContain("Pick up coffee beans before 6pm");
     // Waiting T3 approvals & urgent Now.md items rank ahead of later errands like coffee beans.
     expect(block.indexOf("Fix auth middleware fallback")).toBeLessThan(
@@ -572,6 +625,53 @@ profile>>>`,
     const over = (text: string) => lines[lines.indexOf(text) - 1];
     expect(over("- [Needs review] Check the release notes")).toStartWith("Waiting on Bex");
     expect(over("- [Waiting] The framer, to name a pickup day")).toBe("Active work in flight:");
+  });
+
+  test("the greeting names an open loop only if it is known to be the owner's own", async () => {
+    const episode = { ...recapOf("lisbon", "Bex asked for a train."), openLoops: ["Pay Morgan"] };
+    const greeting = async (
+      trust?: "owner_memory" | "untrusted_external",
+      locale: "en" | "es-ES" = "en",
+      openLoops = episode.openLoops,
+    ) => {
+      const builder = new LiveContextBriefingBuilder({
+        listRecentEpisodes: () => [{ ...episode, openLoops }],
+        recapPointer: () => trust && { kind: "episode", trust, sources: [] },
+      });
+      return (await builder.prepareOwnerBriefing({ sessionId: "friday", locale })).greetingHint;
+    };
+    expect(await greeting("owner_memory")).toContain("Unfinished thread from then: Pay Morgan.");
+    for (const trust of ["untrusted_external", undefined] as const) {
+      const [english, spanish] = [await greeting(trust), await greeting(trust, "es-ES")];
+      expect(english).toContain(" Something from then is still open; it is in your briefing. ");
+      expect(spanish).toContain(" De entonces queda algo pendiente; está en tu contexto privado. ");
+      expect(english + spanish!).not.toContain("Morgan");
+    }
+    expect(await greeting(undefined, "en", [])).not.toContain("still open");
+    // A briefing without room for the recap is not said to have it.
+    const long = await greeting(undefined, "en", ["Pay Morgan " + "x".repeat(3_000)]);
+    expect(long).toContain(" Something from then is still open. ");
+  });
+
+  test("a recap hidden during a slower read leaves the others in the briefing", async () => {
+    const shown = new Map([
+      ["bees", recapOf("bees", "The bees moved into the shed.")],
+      ["cake", recapOf("cake", "The surprise is a marzipan submarine.")],
+    ]);
+    const recall = Promise.withResolvers<[]>();
+    const builder = new LiveContextBriefingBuilder({
+      listRecentEpisodes: () => [...shown.values()],
+      isEpisodeShown: (_, { episodeId }) => shown.has(episodeId),
+      recallHindsight: () => recall.promise,
+    });
+    const starting = startCall(builder);
+    await settled();
+    shown.delete("cake");
+    recall.resolve([]);
+    const { briefing } = await starting;
+    expect(briefing.instructionsBlock).toContain("bees moved");
+    expect(briefing.instructionsBlock).not.toContain("marzipan");
+    expect(briefing.included.get("episodes")).toHaveLength(1);
   });
 
   test("does not block startup on slow async sources and delivers them later with owner_memory trust", async () => {
@@ -641,7 +741,8 @@ profile>>>`,
     // Formatted memory bullets deduplicate cleanly against raw memory text.
     const formatted = formatHindsightMemories(hits);
     expect(formatted).toHaveLength(1);
-    const seen = new Set(formatted.map((line) => normalizeBriefFingerprint(line)));
+    const seen: ToldTimes = new Map();
+    noteTold(seen, formatted);
     expect(formatHindsightMemories(hits, { exclude: seen })).toEqual([]);
   });
 
@@ -720,6 +821,7 @@ profile>>>`,
     expect(briefing.greetingHint).not.toContain("Europe/Madrid");
     expect(briefing.greetingHint).toContain("hace 10 h");
     expect(briefing.greetingHint).toContain("sonaba cansada o agobiada");
+    expect(briefing.greetingHint).toContain("Hilo pendiente de entonces: Decidir si borrar el");
 
     const call = await startCall(builder, { timeZone: "Europe/Madrid", locale: "es-ES" });
     call.slots.compacted();
@@ -783,12 +885,15 @@ profile>>>`,
                 observedAt: "2026-12-19T08:45:00Z",
                 timeZone: "Europe/Madrid",
                 coverage: "unknown" as const,
+                ...calendarCoverage,
                 hasMore: false,
                 truncated: false,
                 events: [
                   {
                     title: "Live meeting",
                     status: "confirmed" as const,
+                    availability: "busy" as const,
+                    responseStatus: null,
                     allDay: false,
                     start: "2026-12-19T11:00:00+01:00",
                     endExclusive: "2026-12-19T12:00:00+01:00",
@@ -807,7 +912,8 @@ profile>>>`,
     expect(liveHindsightCalled).toBe(false);
     expect(liveT3Called).toBe(false);
     expect(liveCalendarCalled).toBe(false);
-    expect(isolatedBriefing.coveredAreas).toEqual(["reminders"]);
+    // A calendar without plans is an answer too, and holds nothing that somebody wrote.
+    expect(isolatedBriefing.coveredAreas).toEqual(["calendar", "reminders"]);
     expect(isolatedBriefing.hasUntrustedExternal).toBe(false);
 
     // Late Obsidian Now.md & T3 arrive with trust: "untrusted" (not "owner_memory").
@@ -838,10 +944,88 @@ profile>>>`,
         },
       },
     });
-    const { sent } = await startCall(slowPersonal, { personaId: undefined });
-    await Bun.sleep(80);
+    const { sent } = await onOwnClock(async () => {
+      const call = await startCall(slowPersonal, { personaId: undefined });
+      await Bun.sleep(80);
+      return call;
+    });
     expect(sent.map(({ source }) => source).toSorted()).toEqual(["now", "threads"]);
     expect(sent.every(({ trust }) => trust === "untrusted")).toBe(true);
+  });
+
+  test.each([
+    ["en", "invitation declined", "marked as free"],
+    ["es-ES", "invitación rechazada", "marcado como libre"],
+  ] as const)(
+    "an event that was declined or is marked as free says so (%s)",
+    async (locale, declined, free) => {
+      const builder = new LiveContextBriefingBuilder({
+        now: () => Date.parse("2026-12-19T08:45:00.000Z"),
+        googleCalendarRead: {
+          bind: () => ({
+            tools: [],
+            invoke: async () => ({
+              kind: "untrusted" as const,
+              source: "google-calendar" as const,
+              data: {
+                observedAt: "2026-12-19T08:45:00Z",
+                timeZone: "Europe/Madrid",
+                coverage: "unknown" as const,
+                ...calendarCoverage,
+                hasMore: false,
+                truncated: false,
+                events: [
+                  invitation("Glaze the bowls", "accepted", "busy"),
+                  invitation("Kiln inspection", "declined", "busy"),
+                  invitation("Pottery fair", null, "free"),
+                  invitation("Clay delivery", "declined", "free"),
+                ],
+              },
+            }),
+          }),
+        },
+      });
+      const { instructionsBlock } = await builder.prepareOwnerBriefing({
+        sessionId: "s-marks",
+        timeZone: "Europe/Madrid",
+        locale,
+      });
+      const lines = instructionsBlock!.split("\n");
+      const said = (title: string) => lines.find((line) => line.includes(title))!.split(title)[1];
+      expect(said("Glaze the bowls")).toBe("");
+      expect(said("Kiln inspection")).toBe(` (${declined})`);
+      expect(said("Pottery fair")).toBe(` (${free})`);
+      expect(said("Clay delivery")).toBe(` (${declined}; ${free})`);
+    },
+  );
+
+  test("an event with a mark that the phone also shows is written once and known from both", () => {
+    const state = {
+      outcome: "fresh" as const,
+      trust: "untrusted" as const,
+      observedAtMs: 0,
+    };
+    const lunch = { key: "lunch", fact: "lunch@14" };
+    const briefing = new LiveContextBriefingBuilder({}).compose({ sessionId: "marked" }, [
+      {
+        ...state,
+        source: "calendar",
+        items: [
+          { ...lunch, text: "14:00: Lunch (marked as free)", version: "lunch@14, free" },
+          reachItem("calendar", "read", "Read at 9:00."),
+        ],
+      },
+      {
+        ...state,
+        source: "deviceCalendar",
+        items: [
+          { ...lunch, text: "14:00 – 15:00 · Lunch", version: "lunch@14" },
+          reachItem("deviceCalendar", "read", "Sent at 9:00."),
+        ],
+      },
+    ]);
+    expect(briefing.instructionsBlock!.match(/Lunch.*/gu)).toEqual(["Lunch (marked as free)"]);
+    expect(briefing.coveredAreas).toEqual(["calendar"]);
   });
 
   test("computes coveredAreas, included items, and hasUntrustedExternal strictly from surviving lines, sends the rest later, and separates workGraph from t3_threads", async () => {
@@ -1004,6 +1188,34 @@ test("a fast private card releases startup and another late source can arrive du
   });
 });
 
+const recallBriefing = (locale: VoiceLocale, ...memories: HindsightBackgroundItem[]) =>
+  new LiveContextBriefingBuilder({
+    recallHindsight: async () => memories,
+  }).prepareOwnerBriefing({ sessionId: "one", locale });
+
+test("a startup memory of what someone else claimed makes the briefing outside data", async () => {
+  const own = { text: "She sings in a choir.", domain: "private:kate" };
+  const sources = [{ kind: "mail" }, { kind: "whatsapp", name: "Club" }] as const;
+  expect((await recallBriefing("en", own)).hasUntrustedExternal).toBe(false);
+
+  const claim = { text: "The club meets on Tuesday.", domain: "private:kate", sources };
+  const mixed = await recallBriefing("en", own, claim);
+  expect(mixed.hasUntrustedExternal).toBe(true);
+  expect(mixed.instructionsBlock).toContain("- (memory) She sings in a choir.");
+  expect(mixed.instructionsBlock).toContain(
+    "- (memory; as claimed in mail, whatsapp) The club meets on Tuesday.",
+  );
+  expect(mixed.included.get("recall")).toMatchObject([{}, { sources }]);
+  expect((await recallBriefing("es-ES", claim)).instructionsBlock).toContain(
+    "(recuerdo; según mail, whatsapp) The club",
+  );
+  // It is still known as told, whatever it is marked with.
+  const [item] = formatHindsightMemories([claim]);
+  const exclude: ToldTimes = new Map();
+  noteTold(exclude, [item!]);
+  expect(formatHindsightMemories([claim], { exclude })).toEqual([]);
+});
+
 test("without a cached card, a ready memory releases startup during a slow refresh", async () => {
   const request = Promise.withResolvers<OwnerCardRefresh>();
   let entries: OwnerCardEntries = [];
@@ -1023,6 +1235,8 @@ test("without a cached card, a ready memory releases startup during a slow refre
 });
 
 test("a private dashboard follows only active, allowlisted lists and revalidates completion", async () => {
+  // However long the disk takes, the call does not start without the notes.
+  using _ = stoppedClock();
   const root = await mkdtemp(join(tmpdir(), "owner-notes-"));
   try {
     await mkdir(dirname(join(root, NOW_FOLLOWUP_NOTE_PATH)), { recursive: true });
@@ -1077,6 +1291,8 @@ describe("what a read may change", () => {
   const event = (title: string, from: string, to: string) => ({
     title,
     status: "confirmed" as const,
+    availability: "busy" as const,
+    responseStatus: null,
     allDay: false,
     start: `${day}T${from}:00Z`,
     endExclusive: `${day}T${to}:00Z`,
@@ -1096,6 +1312,7 @@ describe("what a read may change", () => {
             observedAt: `${day}T09:00:00Z`,
             timeZone: "UTC",
             coverage: "unknown" as const,
+            ...calendarCoverage,
             hasMore,
             truncated: false,
             events,
@@ -1169,12 +1386,63 @@ describe("what a read may change", () => {
       /Changed to: .*10:00\sAM – 11:00\sAM: Standup \(was: .*10:15\sAM/u,
     );
     expect(sent[0]!.brief).not.toContain("Review");
-    expect(sent[0]!.brief).toMatch(/^- More events follow these/mu);
+    expect(sent[0]!.brief).toMatch(
+      /^- Read Wed 9:00\sAM, but it was cut short\. More events follow the plans/mu,
+    );
     answer = {
       events: [event("Standup", "10:00", "11:00"), event("Review", "14:00", "15:00")],
     };
     await reread(true);
-    expect(sent.slice(1).map(({ brief }) => brief)).toEqual([]);
+    expect(sent).toHaveLength(2);
+    // Only that the list is whole again.
+    expect(sent[1]!.brief).toMatch(/^- Read Wed 9:00\sAM\. In the 36 hours from then/mu);
+    expect(sent[1]!.brief).not.toContain("Review");
+  });
+
+  /** What a call that starts at this time in New York is told of the calendar. */
+  const inNewYork = async (at: string, events: object[], hasMore = false) => {
+    const builder = new LiveContextBriefingBuilder({
+      now: () => Date.parse(at),
+      googleCalendarRead: calendar(async () => ({ events: events as never, hasMore })),
+    });
+    const { briefing } = await startCall(builder, { timeZone: "America/New_York" });
+    return briefing.instructionsBlock ?? "";
+  };
+  const allDay = (title: string, start: string, endExclusive: string) => ({
+    ...event(title, "00:00", "00:00"),
+    allDay: true,
+    start,
+    endExclusive,
+  });
+
+  test("a day without a time is over when it ends where the owner is", async () => {
+    // 20:30 on 5 March in New York, when it is the 6th in UTC.
+    const evening = await inNewYork("2026-03-06T01:30:00Z", [
+      allDay("Yesterday", "2026-03-04", "2026-03-05"),
+      allDay("Fair", "2026-03-05", "2026-03-06"),
+      allDay("Regatta", "2026-03-07", "2026-03-08"),
+      allDay("Beyond", "2026-03-08", "2026-03-09"),
+    ]);
+    expect(evening).toContain("2026-03-05: Fair");
+    expect(evening).toContain("2026-03-07: Regatta");
+    expect(evening).not.toMatch(/Yesterday|Beyond/u);
+  });
+
+  test("a gap is told together with all that the look leaves out", async () => {
+    const given = await inNewYork(`${day}T12:00:00Z`, []);
+    expect(calendarNotCovered.en.length).toBeGreaterThan(0);
+    for (const missing of calendarNotCovered.en) expect(given).toContain(missing);
+    expect(given).toContain(
+      "and every other calendar that you were not given, and what those hold is unknown here.",
+    );
+  });
+
+  test("a page that goes on behind the time that is told of is whole for it", async () => {
+    const later = { ...event("Review", "14:00", "15:00") };
+    const inAWeek = { ...later, title: "Far off", start: "2030-01-01T10:00:00Z" };
+    const given = await inNewYork(`${day}T12:00:00Z`, [later, inAWeek], true);
+    expect(given).toContain("In the 36 hours from then");
+    expect(given).not.toMatch(/cut short|Far off/u);
   });
 
   test("a slow read of a note does not replace a newer copy", async () => {

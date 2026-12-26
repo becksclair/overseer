@@ -2,6 +2,8 @@ import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import type { PhoneInboxItem } from "@overseer/protocol";
 import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush } from "./handoff-push.ts";
@@ -145,6 +147,18 @@ describe("phone inbox delivery to a closed app", () => {
     expect(itemIds(inbox.pending(deviceId))).toEqual(["needs_decision"]);
   });
 
+  test("offers an update that is no result of a job, for which an app has general words", () => {
+    const ledger = openLedger();
+    const deviceId = phone(ledger, "Phone");
+    const { inbox } = delivery(ledger, async () => {}, deviceId);
+    ledger.phoneErrands.upsertInboxItem(
+      result("moved", { kind: "job_result", errandId: undefined }),
+    );
+    const { items } = inbox.pending(deviceId);
+    expect(items).toMatchObject([{ itemId: "moved" }]);
+    expect(items[0]!.job).toBeUndefined();
+  });
+
   test("offers unshown results and decisions without private text, and nothing else", () => {
     const ledger = openLedger();
     const { inbox } = delivery(ledger, async () => {});
@@ -166,19 +180,22 @@ describe("phone inbox delivery to a closed app", () => {
     expect(JSON.stringify(pending)).not.toContain("PRIVATE");
   });
 
-  test("a busy chat cannot push an unread result out of the inbox", () => {
+  test("a busy chat cannot push an unread result or a device alert out of the inbox", () => {
     const ledger = openLedger();
     const { inbox } = delivery(ledger, async () => {});
     errand(ledger).upsertInboxItem(result("finished", { updatedAt: inHours(-1) }));
+    errand(ledger).upsertInboxItem(
+      result("renewal", { kind: "device_health", errandId: undefined, updatedAt: inHours(-2) }),
+    );
     for (let index = 0; index < 220; index++)
       errand(ledger).upsertInboxItem(
         result(`chat-${index}`, { kind: "whatsapp", errandId: undefined, priority: "normal" }),
       );
-    expect(itemIds(inbox.pending("phone-1"))).toEqual(["finished"]);
+    expect(itemIds(inbox.pending("phone-1")).toSorted()).toEqual(["finished", "renewal"]);
     const { items } = ledger.phoneErrands.getInboxSnapshot();
     expect(items).toHaveLength(200);
     // Still the oldest of them: only the selection changed, not the order.
-    expect(items.at(-1)!.itemId).toBe("finished");
+    expect(items.slice(-2).map(({ itemId }) => itemId)).toEqual(["finished", "renewal"]);
   });
 
   test("lists what may stay on the phone, so a replaced or answered entry is taken down", () => {
@@ -422,6 +439,8 @@ describe("phone inbox delivery to a closed app", () => {
   });
 });
 
+const TAKEN_DOWN_AFTER_MS = 50;
+
 function start() {
   const ledger = openLedger();
   const device = phone(ledger, "Phone");
@@ -430,7 +449,7 @@ function start() {
   const service = createControlService({
     ledger,
     phoneInboxPush: async (token) => void pushes.push(token),
-    phoneInboxTakeDownDelayMs: 50,
+    phoneInboxTakeDownDelayMs: TAKEN_DOWN_AFTER_MS,
     prepareSession: async () => ({ commit() {}, rollback() {} }),
     authenticate(request) {
       const identity = request.headers.get("authorization");
@@ -541,6 +560,16 @@ describe("errand results in the owner's chats", () => {
     });
     expect(texts(ledger, "line-chat")).toEqual([]);
     expect(texts(ledger, "mac-chat")).toEqual(["result"]);
+    // The apps show it by these marks, which keep it out of what she and other clients read back.
+    expect(
+      ledger.replay("mac-chat", 0).events.find(({ type }) => type === "AssistantTurnFinal"),
+    ).toMatchObject({
+      eventId: "owner-msg:turn:result",
+      source: "system",
+      ingestionPolicy: "exclude",
+      payload: { displayed: true },
+    });
+    expect(ledger.sessionChatMessages("mac-chat").messages).toEqual([]);
     // Anything else, such as a question before a call, still goes to the chat it came from.
     expect(await deliver("before")).toMatchObject({ delivered: true, sessionId: "line-chat" });
   });
@@ -686,8 +715,7 @@ describe("a question from a call in progress", () => {
 
 /** Taking a notification down waits a moment for others. */
 async function waitForPushes(pushes: readonly unknown[], count: number) {
-  const deadline = Date.now() + 2_000;
-  while (pushes.length < count && Date.now() < deadline) await Bun.sleep(20);
+  await until(() => pushes.length >= count, `push ${count}`);
   expect(pushes).toHaveLength(count);
 }
 
@@ -699,6 +727,7 @@ describe("alerts on the iPad and the desktop app", () => {
   const acknowledge = (path: string) => path.replace(ALERTS, `${ALERTS}/ack`);
 
   test("a due reminder reaches both once, and done on one takes it down on the other", async () => {
+    using timers = stoppedClock();
     const { ledger, other: iPad, pushes, call } = start();
     const dueAt = new Date(Date.now() + 300).toISOString();
     const { reminder } = await json(
@@ -711,8 +740,8 @@ describe("alerts on the iPad and the desktop app", () => {
     );
     const scheduled = [{ reminderId: reminder.id, title: "Call the vet", dueAt }];
     expect(await json(call(iPad, ALERTS))).toMatchObject({ due: [], reminders: [], scheduled });
-    for (let tries = 0; !ledger.reminders.unacknowledged().length && tries < 100; tries++)
-      await Bun.sleep(10);
+    await timers.pass(300);
+    await until(() => ledger.reminders.unacknowledged().length, "the reminder to be due");
     const [{ id }] = ledger.reminders.unacknowledged() as unknown as [{ id: string }];
     for (const [identity, path] of [
       [iPad, ALERTS],
@@ -761,6 +790,42 @@ describe("alerts on the iPad and the desktop app", () => {
   });
 });
 
+describe("a device that needs the owner", () => {
+  const REPORT = "/v1/phone-inbox/device-health";
+  const desktop = `/v1/alerts?desktop=${crypto.randomUUID()}`;
+
+  test("a report reaches the owner once, and goes when it is settled", async () => {
+    const { ledger, other: iPad, call } = start();
+    const alert = {
+      title: "Overseer on Skadi cannot be renewed",
+      summary: "Sign into your Apple account in Xcode.",
+      expiresAt: inHours(48),
+    };
+    const report = (body: object, identity = "admin") =>
+      call(identity, REPORT, "POST", { key: "ipad-renewal:account", ...body });
+    const items = () => ledger.phoneErrands.getInboxSnapshot().items;
+
+    expect((await report({ alert }, iPad)).status).toBe(403);
+    expect((await report({ alert: { title: "Only a title" } })).status).toBe(400);
+    expect((await report({ alert })).status).toBe(200);
+    expect(items()).toMatchObject([
+      { kind: "device_health", priority: "high", state: "unread", ...alert },
+    ]);
+    const [{ itemId }] = items() as [PhoneInboxItem];
+    expect((await json(call("admin", desktop))).items).toEqual([
+      expect.objectContaining({ itemId }),
+    ]);
+
+    // Saying it again is not a second alert.
+    await report({ alert });
+    expect(items()).toMatchObject([{ itemId }]);
+
+    expect((await report({ alert: null })).status).toBe(200);
+    expect(items()).toEqual([]);
+    expect((await json(call("admin", desktop))).current).toEqual([]);
+  });
+});
+
 describe("phone inbox notification requests", () => {
   const NOTIFICATIONS = "/v1/android/devices/self/inbox-notifications";
   const TOKEN = "/v1/android/devices/self/handoff-token";
@@ -801,6 +866,7 @@ describe("phone inbox notification requests", () => {
   });
 
   test("a reminder wakes the companion phone when it is due and again once it is done", async () => {
+    using timers = stoppedClock();
     const { ledger, device, pushes, call, setCompanion } = start();
     await call(device, TOKEN, "PUT", { token: "token-1" });
     await setCompanion(device);
@@ -812,7 +878,8 @@ describe("phone inbox notification requests", () => {
     });
     expect(created.status).toBe(201);
     expect(pushes).toEqual([]);
-    for (let tries = 0; !pushes.length && tries < 100; tries++) await Bun.sleep(10);
+    await timers.pass(400);
+    await until(() => pushes.length, "the first push");
     expect(pushes).toEqual(["token-1"]);
     const { reminders } = await (await call(device, NOTIFICATIONS)).json();
     expect(reminders).toEqual([{ id: expect.any(String), title: "Call the vet" }]);
@@ -821,12 +888,14 @@ describe("phone inbox notification requests", () => {
     expect((await (await call(device, NOTIFICATIONS)).json()).reminders).toEqual([]);
 
     expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
+    await timers.pass(TAKEN_DOWN_AFTER_MS);
     await waitForPushes(pushes, 2);
     expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
     expect(ledger.reminders.unacknowledged()).toEqual([]);
   });
 
   test("takes down a reminder that was marked done while the phone was posting it", async () => {
+    using timers = stoppedClock();
     const { device, pushes, call, setCompanion } = start();
     await call(device, TOKEN, "PUT", { token: "token-1" });
     await setCompanion(device);
@@ -836,11 +905,13 @@ describe("phone inbox notification requests", () => {
       timezone: "Europe/Madrid",
       clientRequestId: "vet",
     });
-    for (let tries = 0; !pushes.length && tries < 100; tries++) await Bun.sleep(10);
+    await timers.pass(100);
+    await until(() => pushes.length, "the first push");
     const [{ id }] = (await (await call(device, NOTIFICATIONS)).json()).reminders;
     expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
     expect(pushes).toHaveLength(1);
     await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [`reminder:${id}`] });
+    await timers.pass(TAKEN_DOWN_AFTER_MS);
     await waitForPushes(pushes, 2);
     expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
     // Nothing is left to take down.
@@ -865,6 +936,7 @@ describe("phone inbox notification requests", () => {
       errand(ledger);
       ledger.phoneErrands.updateErrand("errand-1", { state: "active" });
       const other = result(`keep-${how}`, {
+        kind: "job_result",
         errandId: undefined,
         sessionId: "owner-2",
         job: { status: "finished" },

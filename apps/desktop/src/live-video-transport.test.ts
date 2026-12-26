@@ -963,9 +963,7 @@ describe("desktop live video and screen share page wiring", () => {
     expect(html.indexOf('id="screen-share-toggle"')).toBeGreaterThan(
       html.indexOf('id="camera-toggle"'),
     );
-    expect(html.indexOf('id="screen-share-toggle"')).toBeLessThan(
-      html.indexOf('id="operator-picker-root"'),
-    );
+    expect(html.indexOf('id="screen-share-toggle"')).toBeLessThan(html.indexOf('id="send-task"'));
     expect(html).toContain('id="screen-share-panel"');
     expect(html).toContain('id="screen-share-stop"');
     expect(css).toContain('.icon-button--screen-share[aria-pressed="true"]::after');

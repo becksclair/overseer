@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { EventEmitter } from "node:events";
 import { createInputRegionController, getCompatibility } from "electron-wayland-clickthrough";
+
+ownClock();
 
 function fakeWindow(nativeCalls: Array<unknown>) {
   const windowEvents = new EventEmitter();

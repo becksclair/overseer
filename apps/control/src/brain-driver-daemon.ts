@@ -128,6 +128,8 @@ export const onCleanup = (cleanup: () => unknown) => void cleanups.push(cleanup)
 export async function daemonParts(
   authenticate?: OperatorRuntimeOptions["authenticate"],
   fastmail?: OperatorRuntimeOptions["fastmailRead"],
+  /** Other models that a chat can run, besides the one it begins with. */
+  otherModels: readonly string[] = [],
 ) {
   const directory = mkdtempSync(join(tmpdir(), "brain-driver-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -159,8 +161,14 @@ export async function daemonParts(
     ledger.retireLegacyOperators();
     wrapBrain?.(brain.manager);
     const runtime = await createOperatorRuntime({
-      operators: new OperatorDrivers(t3, brain, (voiceSessionId, threadGeneration) =>
-        ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
+      operators: new OperatorDrivers(
+        t3,
+        {
+          ...brain,
+          alternatives: () => otherModels.map((model) => ({ provider: "openai-codex", model })),
+        },
+        (voiceSessionId, threadGeneration) =>
+          ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
       ),
       ledger,
       authenticate,
@@ -186,15 +194,7 @@ export function reset(
   } as const;
 }
 
-export async function until(read: () => boolean, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(10);
-  }
-}
-
-export function enrollPhone(ledger: Ledger, deviceId: string) {
+export function enrollPhone(ledger: Ledger, deviceId: string, credential = "a".repeat(43)) {
   const enrollment = ledger.createAndroidEnrollmentTicket({
     origin: "https://fixture.invalid",
     displayName: "Fixture",
@@ -202,7 +202,7 @@ export function enrollPhone(ledger: Ledger, deviceId: string) {
   ledger.enrollAndroidDevice({
     ticket: JSON.parse(enrollment.payload).ticket,
     deviceId,
-    credential: "a".repeat(43),
+    credential,
     displayName: "Fixture",
   });
 }

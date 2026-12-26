@@ -362,65 +362,11 @@ button:active:not(:disabled) {
 .chat-drawer:not([data-open="true"]) #unlock-phone-call {
   display: none;
 }
-#phone-inbox-root {
-  position: absolute;
-  top: calc(var(--grip-height, 2.75rem) + 0.35rem);
-  right: max(0.75rem, env(safe-area-inset-right));
-  z-index: 26;
-  width: min(38rem, calc(100% - 1.5rem));
-  bottom: 0.65rem;
-  pointer-events: none;
-}
-#phone-inbox-root[hidden],
-#phone-inbox-root:empty,
-.chat-drawer[data-open="false"] #phone-inbox-root:not(:has(.phone-inbox-arrival)) {
-  display: none;
-}
-.chat-drawer[data-open="false"] #phone-inbox-root {
-  inset-block: auto calc(100% + 0.6rem);
-  width: auto;
-}
-.chat-drawer[data-open="true"]:has(.phone-inbox-preview) .thread-feed {
-  margin-top: 3.75rem;
-}
-#phone-inbox-root .phone-inbox-drawer-mount {
-  justify-items: end;
-}
-#phone-inbox-root .phone-inbox-drawer__trigger,
-#phone-inbox-root .phone-inbox-drawer {
-  pointer-events: auto;
-}
-.chat-drawer[data-open="true"]:not([data-mode="split"]) .plan-checklist-host {
-  top: 4px;
-  left: max(0.75rem, env(safe-area-inset-left));
-  right: auto;
-  max-height: calc(100% - 8px);
-  overflow: auto;
-  scrollbar-width: none;
-}
-.chat-drawer:not([data-mode="split"]) .plan-checklist[data-collapsed] {
-  max-width: calc(50vw - 3.25rem);
-}
 .chat-drawer[data-open="true"]:not([data-mode="split"]) #unlock-phone-call {
   position: static;
   flex: none;
   align-self: flex-start;
   margin: 0 var(--drawer-content-left) 0.35rem;
-}
-.chat-drawer[data-open="true"]:not([data-mode="split"]):not(:has(.phone-inbox-preview))
-  #phone-inbox-root {
-  top: 4px;
-}
-#phone-inbox-root .phone-inbox-drawer__trigger {
-  min-width: 44px;
-  min-height: 44px;
-  justify-content: center;
-}
-@media (max-width: 380px) {
-  #phone-inbox-root .phone-inbox-drawer__trigger-label {
-    position: absolute;
-    clip-path: inset(50%);
-  }
 }
 .chat-drawer__content {
   --drawer-content-left: max(0.7rem, env(safe-area-inset-left));
@@ -435,11 +381,12 @@ button:active:not(:disabled) {
   visibility: hidden;
   pointer-events: none;
 }
-.chat-drawer[data-open="false"] :is(#action-approval-root, #draft-card-root) {
+.chat-drawer[data-open="false"] :is(#action-approval-root, #draft-card-root, #owner-cards-root) {
   display: none;
 }
 #action-approval-root,
-#draft-card-root {
+#draft-card-root,
+#owner-cards-root {
   grid-column: 1 / -1;
   margin: 0.25rem;
 }
@@ -469,7 +416,7 @@ button:active:not(:disabled) {
 .task-form:focus-within {
   border-color: var(--t3-focus);
 }
-.task-form textarea {
+.task-form > textarea {
   field-sizing: content;
   box-sizing: border-box;
   resize: none;
@@ -487,10 +434,10 @@ button:active:not(:disabled) {
   font-size: 0.9375rem;
   line-height: 1.35;
 }
-.task-form textarea:focus {
+.task-form > textarea:focus {
   outline: none;
 }
-.task-form textarea::placeholder {
+.task-form > textarea::placeholder {
   color: var(--t3-placeholder);
   font-size: 0.875rem;
 }
@@ -537,13 +484,6 @@ button:active:not(:disabled) {
   color: var(--t3-danger-foreground);
   background: var(--t3-danger);
 }
-#operator-picker-root {
-  display: flex;
-  align-items: center;
-  align-self: end;
-  height: var(--composer-row-height, 2.5rem);
-}
-
 .panel-backdrop {
   position: fixed;
   inset: 0;
@@ -553,26 +493,16 @@ button:active:not(:disabled) {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
-#sessions-panel:not([hidden]),
 #settings-panel:not([hidden]),
 .plugins-panel,
 .usage-panel {
   display: none;
 }
-:root[data-panel="sessions"] #sessions-panel:not([hidden]) {
-  position: fixed;
-  z-index: 73;
-  inset: 0;
-  display: block;
-  padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right))
-    max(20px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-  overflow: auto;
-  overscroll-behavior: contain;
-}
 :root[data-panel="settings"] #settings-panel:not([hidden]),
 :root[data-panel="plugins"] .plugins-panel,
 :root[data-panel="standing"] .standing-panel,
 :root[data-panel="workers"] .worker-panel,
+:root[data-panel="history"] .history-panel,
 :root[data-panel="usage"] .usage-panel {
   position: fixed;
   top: calc(var(--titlebar-height) + 0.75rem);
@@ -591,11 +521,6 @@ button:active:not(:disabled) {
   margin: 0.25rem 0 0;
   color: var(--t3-foreground-secondary);
   font-size: 0.74rem;
-}
-.session-list {
-  display: grid;
-  gap: 0.25rem;
-  margin-top: 1rem;
 }
 .panel-close {
   color: var(--t3-foreground-secondary);
@@ -654,7 +579,10 @@ button:active:not(:disabled) {
   display: flex;
   align-items: center;
   inset-inline: 1rem;
-  bottom: calc(5.6rem + env(safe-area-inset-bottom));
+  /* Above the composer, also when files or several lines make it higher. */
+  bottom: calc(
+    max(5.6rem, var(--drawer-composer-height, 0px) + 1.6rem) + env(safe-area-inset-bottom)
+  );
   width: fit-content;
   max-width: min(34rem, calc(100% - 2rem));
   margin: 0 auto;
@@ -719,6 +647,10 @@ button:active:not(:disabled) {
   flex-wrap: wrap;
   gap: 0.3rem;
   grid-column: 1 / -1;
+}
+#picked-files .is-lost {
+  border-style: dashed;
+  color: var(--t3-danger-foreground);
 }
 
 .attachment-popup {
@@ -921,10 +853,6 @@ button:active:not(:disabled) {
 .call-location-setting input {
   order: 1;
 }
-#sessions-panel #delete-all-sessions {
-  float: right;
-  color: var(--halo-red);
-}
-:root[data-platform="ipad"] .task-form textarea {
+:root[data-platform="ipad"] .task-form :is(textarea, .question-card input[type="text"]) {
   font-size: 1rem;
 }

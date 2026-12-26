@@ -27,7 +27,7 @@ test("the turn judge names a simple command in the same request as the intent", 
   ]);
   expect(await classify(request((phrase) => named.push(phrase)))).toBe("desktop");
   expect(bodies).toHaveLength(1);
-  expect(bodies[0]!.questions.map(({ name }) => name)).toEqual(["intent", "instant"]);
+  expect(bodies[0]!.questions.map(({ name }) => name)).toEqual(["intent", "instant", "called_off"]);
   expect(bodies[0]!.questions[1]!.choices.map(({ value }) => value)).toEqual([
     "none",
     ...Object.keys(DESKTOP_PHRASES),
@@ -59,8 +59,8 @@ test("commands are only asked about when the host can run them", async () => {
     desktopPhrases: true,
   });
   expect(bodies.map(({ questions }) => questions.map(({ name }) => name))).toEqual([
-    ["intent"],
-    ["intent"],
+    ["intent", "called_off"],
+    ["intent", "called_off"],
   ]);
 });
 test.each(["ordinary", "fresh", "poll"] as const)(
@@ -75,6 +75,11 @@ test.each(["ordinary", "fresh", "poll"] as const)(
     await classify({ ...request(() => {}), onLookupMode: (choice) => modes.push(choice) });
     expect(modes).toEqual([mode]);
     expect(bodies).toHaveLength(1);
-    expect(bodies[0]?.questions.map((q) => q.name)).toEqual(["intent", "instant", "lookup"]);
+    expect(bodies[0]?.questions.map((q) => q.name)).toEqual([
+      "intent",
+      "instant",
+      "lookup",
+      "called_off",
+    ]);
   },
 );

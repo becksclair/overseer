@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { MAX_SNAPSHOT_AX_CHARS, MAX_SNAPSHOT_BYTES, SnapshotStore } from "./snapshot-store.ts";
 import { VALID_PNG } from "./test-support.ts";
+
+ownClock();
 
 describe("SnapshotStore", () => {
   test("stores valid PNG snapshots in memory and purges cleanly on Clear, disconnect, TTL, and clearAll", () => {

@@ -72,6 +72,7 @@ export { mountProblemReporter } from "./problem-reporter";
 export { mountReminderStrip } from "./reminder-strip";
 export { mountActionApprovalCard } from "./action-approval-card";
 export { createApprovalFiles } from "./approval-files";
+export { mountOwnerCards, type OwnCard } from "./owner-cards";
 export { mountDraftCard, type DraftCardActions } from "./draft-card";
 export { mountReminderPauseCard } from "./reminder-pause-card";
 export { mountReminderCreateCard } from "./reminder-create-card";
@@ -122,6 +123,8 @@ export {
   type PlanChecklistPanelApi,
   type PlanChecklistPanelProps,
 } from "./plan-checklist-panel.tsx";
+export type { ObjectivesPanelApi } from "./objectives-api.ts";
+export { ObjectivesPanel } from "./objectives-panel.tsx";
 export { callCostReceipt, dismissCallReceipt } from "./call-cost.ts";
 export {
   UsagePanel,
@@ -151,6 +154,7 @@ export {
   type PhoneInboxProps,
   type PhoneInboxTarget,
 } from "./phone-inbox.tsx";
+export { showOutsideCalls } from "./outside-calls.ts";
 export {
   describePhoneDecisionUrgency,
   PhoneDecisionCard,
@@ -162,5 +166,11 @@ export {
   StandingInstructionsPanel,
   type StandingInstructionsApi,
 } from "./standing-instructions.tsx";
+export {
+  mountHistoryPanel,
+  type HistoryApi,
+  type HistoryChange,
+  type HistoryScope,
+} from "./history-panel.tsx";
 export { WorkerProfilesPanel, type WorkerProfilesApi } from "./worker-profiles.tsx";
 export { lastPersona, rememberPersona } from "./last-persona.ts";

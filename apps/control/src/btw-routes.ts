@@ -19,6 +19,8 @@ export type BtwEndpoint = {
     sessionId: string;
     requestId?: string;
   }): { cancelled: boolean } | Promise<{ cancelled: boolean }>;
+  /** Whether an answer is still on its way. */
+  isActive?(): boolean;
 };
 
 export const BTW_HTTP_BODY_MAX_BYTES = 16 * 1024;

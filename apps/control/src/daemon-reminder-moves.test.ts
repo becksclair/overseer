@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,8 @@ import {
 } from "./daemon-reminder-pauses.ts";
 import { Ledger } from "./ledger.ts";
 import { scope } from "./daemon-tool-fixture.ts";
+
+ownClock();
 
 const current = () => scope;
 const MINUTE = 60_000;

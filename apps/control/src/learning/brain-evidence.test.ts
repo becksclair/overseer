@@ -19,6 +19,8 @@ import {
   results,
   search,
 } from "./brain-test-fixture.ts";
+import { reset } from "../main-conversation-fixture.ts";
+import { recordSources } from "../source-labels.ts";
 import { correctionRecorded, markCorrectionToolName as mark } from "./brain-learning-tools.ts";
 import { procedureDiscovery } from "./discovery.ts";
 import { markReviewed, nextEvidence, writeLearnedSkill } from "./history.ts";
@@ -78,6 +80,35 @@ test("a stamped readiness recheck survives restart and all review paths share th
   expect(await nextBrainEvidence(db, { ...latest, beforeDispatchId })).toBeNull();
   expect(await nextEvidence(db, "local")).toBeNull();
   expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 35 });
+});
+
+test("a Brain task that is kept out of what later models read is not learned from", async () => {
+  const { db, ledger, run } = setup();
+  await run("Check the session voice", [voice]);
+  expect(await nextBrainEvidence(db, latest)).not.toBeNull();
+  const { task_id: taskId } = ledger.database
+    .query<{ task_id: string }, []>("SELECT task_id FROM task_dispatches")
+    .get()!;
+  recordSources(ledger.database, sessionId, taskId, "kept-out");
+  expect(await nextBrainEvidence(db, latest)).toBeNull();
+});
+
+test("after a Reset, work from before it and work that is kept out are both not learned from", async () => {
+  const { db, ledger, run } = setup();
+  const told = await run("Check the session voice", [voice]);
+  const keptOut = await run("Check the current model", [model]);
+  const { task_id: taskId } = ledger.database
+    .query<{ task_id: string }, [string]>(
+      "SELECT task_id FROM task_dispatches WHERE command_id = ?",
+    )
+    .get(keptOut)!;
+  recordSources(ledger.database, sessionId, taskId, "kept-out");
+  const all = { sessionId, ownerId };
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: keptOut })).toBeNull();
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: told })).not.toBeNull();
+  reset(ledger, sessionId);
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: keptOut })).toBeNull();
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: told })).toBeNull();
 });
 
 test("the stamped reads stand for the request, in recorded order, whatever the wording", async () => {
@@ -142,6 +173,43 @@ test("a Brain-marked owner correction counts only when the record grounds it", a
       .query("SELECT tool FROM brain_learning_actions WHERE dispatch_id = ? ORDER BY tool")
       .all(dispatchId),
   ).toEqual([{ tool: model }, { tool: `${mark}:${voice}` }]);
+});
+
+test("a refused correction neither blocks the one that is recorded nor counts as one", async () => {
+  const { db, run } = setup();
+  const refused = { kind: "denied", reason: "Nothing was learned or recorded" };
+  const args = [marked(health), marked(voice)];
+  await run("Check the session voice", [voice]);
+  const corrected = await run("Not that. The other thing.", [mark, mark, model], {
+    sequence: [refused, correctionRecorded, results[model]],
+    args,
+  });
+  expect(await nextBrainEvidence(db, { dispatchId: corrected })).toMatchObject({
+    correction: { earlier: { tool: voice }, verified: { tool: model } },
+  });
+
+  await run("Check the session voice", [voice]);
+  const plain = await run("And the model", [mark, model], {
+    sequence: [refused, results[model]],
+    args,
+  });
+  const packet = await nextBrainEvidence(db, { dispatchId: plain });
+  expect(packet).toMatchObject({ requestedTools: [model], recovered: false });
+  expect(packet).not.toHaveProperty("correction");
+});
+
+test("a typed request is on record also if what was said on a call was stored with it", async () => {
+  const { db, run, ledger } = setup();
+  await run("Check the session voice", [voice], { isAfterPrivate: true });
+  const dispatchId = await run("Not that. The other thing.", [mark, model], {
+    sequence: [correctionRecorded, results[model]],
+    args: [marked(voice)],
+    isAfterPrivate: true,
+  });
+  expect(ledger.taskDispatchForCommand(dispatchId)!.transcriptTail).toBeDefined();
+  expect(await nextBrainEvidence(db, { dispatchId, recoveryOnly: true })).toMatchObject({
+    correction: { basis: "owner correction" },
+  });
 });
 
 test.each([

@@ -23,9 +23,13 @@ import {
   createCodeJudge,
   createLastWordsJudge,
   createDecisionsClassifier,
+  createOpenTurnJudge,
+  createScreenJudge,
   createJobJudge,
   createNarrationJudge,
+  createCallEndJudge,
   createHangupJudge,
+  createHeardJudge,
   createRegisterJudge,
   createReplyJudge,
   createWatchTriage,
@@ -40,6 +44,7 @@ import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { createBookingReader } from "./booking-reader.ts";
 import { BusinessCallModels } from "./business-calls.ts";
@@ -83,6 +88,7 @@ import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
+import { recalledSources } from "./hindsight-recall.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
@@ -100,10 +106,12 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
+import { openAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
 import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
+import { isWithheldFromMemory } from "./private-memory.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
@@ -124,12 +132,14 @@ import {
   anthropicBrainKeyFromEnvironment,
   anthropicFromEnvironment,
   brainFromEnvironment,
+  chatLaneFromEnvironment,
   fireworksKeyFromEnvironment,
   fireworksServiceTierFromEnvironment,
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
-import { brainPointerIndex } from "./context-pointer-sources.ts";
+import { LANES } from "./operator-lanes.ts";
+import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { fcmHandoffPush, fcmPhoneInboxPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
@@ -203,6 +213,9 @@ async function loadDaemonEnv(): Promise<NodeJS.ProcessEnv> {
   return memory;
 }
 
+/** The desktop app waits a little longer than this, and than what `onStopDelayed` adds. */
+const DESKTOP_STOP_MS = 3_000;
+
 export async function runDaemon(args: string[]): Promise<void> {
   if (args.length === 1 && args[0] === "--brain-sign-in") {
     // Before the daemon's signal handlers, so Ctrl-C cancels the sign-in and its cleanup runs.
@@ -216,11 +229,18 @@ export async function runDaemon(args: string[]): Promise<void> {
   const signIn = args.length === 1 && args[0] === "--t3-sign-in";
   let close: (() => Promise<void>) | undefined;
   let stopping = false;
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  // T3 or a client can be unresponsive while an active session is shutting down.
+  const exitWithin = (ms: number) => {
+    if (!desktopOwned) return;
+    clearTimeout(guard);
+    guard = setTimeout(() => process.exit(0), ms);
+    guard.unref();
+  };
   const stop = async () => {
     if (stopping) return;
     stopping = true;
-    // T3 or a client can be unresponsive while an active session is shutting down.
-    if (desktopOwned) setTimeout(() => process.exit(0), 3000).unref();
+    exitWithin(DESKTOP_STOP_MS);
     try {
       await close?.();
     } finally {
@@ -260,6 +280,7 @@ export async function runDaemon(args: string[]): Promise<void> {
       enrollmentQr,
       desktopOwned && (process.platform === "darwin" || process.platform === "linux"),
       installedMemory,
+      (ms) => exitWithin(ms + DESKTOP_STOP_MS),
       desktopInstance,
     );
   } catch (error) {
@@ -273,6 +294,7 @@ async function startDaemon(
   enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
   macAppOwned: boolean,
   installedMemory: NodeJS.ProcessEnv,
+  onStopDelayed: (ms: number) => void,
   desktopInstance?: string,
 ) {
   const selection = process.env.OVERSEER_BRAIN_RULE;
@@ -311,7 +333,7 @@ async function startDaemon(
   if (fastmailRead)
     console.log("The desktop Brain can search subjects in the selected Fastmail mailbox");
   if (googleCalendarRead)
-    console.log("The desktop Brain can list upcoming events in the selected Google calendar");
+    console.log("Typed chat can list upcoming events in the selected Google calendar");
   if (googleContactsRead)
     console.log("The desktop Brain can look up names within the selected Google contact group");
   if (googleDriveRead)
@@ -443,6 +465,16 @@ async function startDaemon(
     throw new StartupError(errorMessage(error), { cause: error });
   }
 
+  // Decided before the ledger opens, and after what stops a start, so that a start that fails says
+  // only why it failed.
+  const chatLane = await chatLaneFromEnvironment(process.env);
+  if (chatLane.problem)
+    console.error("Chat configuration", `The chat lane is off: ${chatLane.problem}`);
+  else if (chatLane.model) {
+    const { model, options } = chatLane.model;
+    console.log(`The chat lane is on: ${model} at ${options![0]!.value} effort`);
+  }
+
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   const memoryProfile =
     process.platform === "darwin"
@@ -460,6 +492,16 @@ async function startDaemon(
   });
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  if (ledger.conversationMove.error)
+    console.error(
+      "Sessions were not joined into the main conversation. Overseer works as before, each session on its own, and tries again at the next start:",
+      errorMessage(ledger.conversationMove.error),
+    );
+  if (ledger.conversationMove.unreadableSessions)
+    console.error(
+      "These sessions joined the main conversation, but their events cannot be read there:",
+      ledger.conversationMove.unreadableSessions,
+    );
   for (const { sessionId, reason } of ledger.retireLegacyOperators())
     console.warn(
       "Legacy T3 session quarantined. Start a new session. Migration is blocked",
@@ -570,14 +612,21 @@ async function startDaemon(
     listPhoneErrands: (sessionId, generation) =>
       ledger.phoneErrands.listWorkItems(sessionId, generation),
     getForegroundTask: (sessionId) => voice?.foregroundTaskSnapshot(sessionId) ?? null,
+    // The owner sees one session, whichever of its threads started a worker.
     listSubagents: (sessionId, threadGeneration) =>
-      ledger.subagents
-        .listForSession(sessionId, { threadGeneration, includeClosed: false })
+      ledger
+        .currentGenerations(sessionId)
+        .flatMap((generation) =>
+          ledger.subagents.listForSession(sessionId, {
+            threadGeneration: generation,
+            includeClosed: false,
+          }),
+        )
         .map((record) => ({
           agentId: record.agentId,
           taskName: record.taskName,
           status: record.status,
-          threadGeneration: record.threadGeneration,
+          threadGeneration,
           summary: record.summary ?? undefined,
           plugins: record.plugins,
           startedAt: record.createdAt,
@@ -585,47 +634,27 @@ async function startDaemon(
           waitingReason: record.lastError ?? undefined,
         })),
     listCodingThreads: (sessionId) => {
-      const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-      const rows =
-        generation === undefined
-          ? ledger.database
-              .query<
-                {
-                  job_id: string;
-                  namespace: string;
-                  project_id: string;
-                  model: string;
-                  thread_id: string | null;
-                  state: string;
-                  created_at: number;
-                },
-                [string]
-              >(
-                `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
-                 FROM coding_worker_jobs
-                 WHERE session_id = ? AND state IN ('launching', 'open', 'cancelling')
-                 ORDER BY created_at ASC`,
-              )
-              .all(sessionId)
-          : ledger.database
-              .query<
-                {
-                  job_id: string;
-                  namespace: string;
-                  project_id: string;
-                  model: string;
-                  thread_id: string | null;
-                  state: string;
-                  created_at: number;
-                },
-                [string, number]
-              >(
-                `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
-                 FROM coding_worker_jobs
-                 WHERE session_id = ? AND thread_generation = ? AND state IN ('launching', 'open', 'cancelling')
-                 ORDER BY created_at ASC`,
-              )
-              .all(sessionId, generation);
+      const generations = ledger.currentGenerations(sessionId);
+      const rows = ledger.database
+        .query<
+          {
+            job_id: string;
+            namespace: string;
+            project_id: string;
+            model: string;
+            thread_id: string | null;
+            state: string;
+            created_at: number;
+          },
+          [string, string | null]
+        >(
+          `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
+           FROM coding_worker_jobs
+           WHERE session_id = ?1 AND state IN ('launching', 'open', 'cancelling')
+             AND (?2 IS NULL OR thread_generation IN (SELECT value FROM json_each(?2)))
+           ORDER BY created_at ASC`,
+        )
+        .all(sessionId, generations.length ? JSON.stringify(generations) : null);
       return rows.map((row) => ({
         threadId: row.thread_id ?? row.job_id,
         label: `${row.namespace} (${row.model})`,
@@ -793,7 +822,13 @@ async function startDaemon(
         // Compaction drops worker results together with the pointers, so both are told again.
         reset() {
           index.reset();
-          brainSubagents.forgetTold(threadId);
+          const slash = threadId.lastIndexOf("/");
+          const sessionId = threadId.slice(0, slash);
+          const other = ledger.otherGeneration(sessionId, Number(threadId.slice(slash + 1)));
+          brainSubagents.forgetTold(
+            threadId,
+            other === undefined ? undefined : brainThreadId(sessionId, other),
+          );
         },
       };
     },
@@ -803,7 +838,7 @@ async function startDaemon(
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
   ledger.subagents.abandonUnsettled();
-  const hindsightExcludedScopes = new Set<string>();
+  refreshOpenPointers(ledger);
   const onePassword = new OnePasswordSecretPlane({
     configPath: join(dirname(ledgerPath), "onepassword.json"),
     defaultTokenPath: join(dirname(ledgerPath), "1password-sa.token"),
@@ -896,6 +931,7 @@ async function startDaemon(
     unavailable,
     ...(brain.speed && { brainSpeed: brain.speed }),
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     notesFolder:
       process.env.OVERSEER_AMBIENT_VAULT_ROOT ?? process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
@@ -999,12 +1035,17 @@ async function startDaemon(
   });
   const operators = new OperatorDrivers(
     t3Operators,
-    brain,
+    { ...brain, chat: chatLane.model },
     (voiceSessionId, threadGeneration) =>
       ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
     (id, generation) => {
-      const current = ledger.operatorBinding(id);
-      if (current?.threadGeneration === generation) return current.providerId;
+      for (const lane of LANES) {
+        const current = ledger.operatorBinding(id, lane);
+        if (current?.threadGeneration === generation) return current.providerId;
+      }
+      // It has begun, but no request has been sent to it yet.
+      if (ledger.operatorGeneration(id, "chat")?.threadGeneration === generation)
+        return chatLane.model?.instanceId;
       return businessCalls.model(id)?.instanceId;
     },
     savedOperatorOptions,
@@ -1031,7 +1072,8 @@ async function startDaemon(
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
-        | "activeTaskStep"
+        | "activeWork"
+        | "openWork"
         | "waitingTask"
         | "offerPassed"
         | "recordVoiceTurn"
@@ -1044,6 +1086,7 @@ async function startDaemon(
         | "handleSilentVisualDelegation"
         | "activeOpenAiProviderSessionId"
         | "hasActiveCall"
+        | "openCall"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
@@ -1055,6 +1098,7 @@ async function startDaemon(
         | "phoneTrustGate"
         | "outboundErrands"
         | "canHoldWorkerResults"
+        | "ownerCardNews"
         | "workerResultsChanged"
       >
     | undefined;
@@ -1079,13 +1123,17 @@ async function startDaemon(
       console.error("Usage event could not be recorded", errorMessage(error));
     }
   };
-  const classifier = createDecisionsClassifier({ apiKey: openAiApiKey, onUsage: onAuxiliaryUsage });
+  const checks = openAiChecks((line) => console.error(line));
   const decisions = {
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
-    fetch: notedJudgeFetch(),
-    onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
+    fetch: checks.wrap(notedJudgeFetch()),
+    onError: checks.report((error) =>
+      console.error("Decisions request failed", errorMessage(error)),
+    ),
   };
+  const liveDecisions = { ...decisions, fetch: checks.wrap() };
+  const classifier = createDecisionsClassifier(liveDecisions);
   const judgeToolIntent =
     codingWorkers && process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1"
       ? createToolIntentJudge(decisions)
@@ -1163,7 +1211,9 @@ async function startDaemon(
     log: (message) => console.log(message),
   });
   const openAiRealtime = new OpenAiLiveGateway({
-    onDecisionUsage: onAuxiliaryUsage,
+    classify: classifier,
+    judgeScreen: createScreenJudge(liveDecisions),
+    judgeOpenTurn: createOpenTurnJudge(liveDecisions),
     apiKey: openAiApiKey,
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
     async onFunctionCall(call) {
@@ -1206,10 +1256,12 @@ async function startDaemon(
     videoTransmitting: (voiceSessionId) => camera?.isVideoTransmitting(voiceSessionId) ?? false,
     onSilentVisualDelegation: (delegation) => voice?.handleSilentVisualDelegation(delegation),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
-    activeStep: (voiceSessionId) => voice?.activeTaskStep(voiceSessionId),
+    activeWork: (voiceSessionId) => voice?.activeWork(voiceSessionId),
+    openWork: (voiceSessionId) => voice?.openWork(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     judgeHangup: createHangupJudge(decisions),
+    judgeHeard: createHeardJudge(decisions),
     // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
     ...(process.env.OVERSEER_REGISTER_ROUTING === "0"
       ? {}
@@ -1226,6 +1278,7 @@ async function startDaemon(
       ? {}
       : {
           codeEar: createCodeEar({
+            fetch: checks.wrap(),
             apiKey: openAiApiKey,
             isCode: createCodeJudge(decisions),
             onUsage: onAuxiliaryUsage,
@@ -1344,11 +1397,14 @@ async function startDaemon(
           console.error("Call recording could not be saved", errorMessage(error)),
         );
     },
-    onError(error) {
+    onError: checks.report((error) => {
       note("error", { source: "live", error });
       console.error("OpenAI Live call operation failed", errorMessage(error));
+    }),
+    onDiagnostic(event) {
+      if (event.type === "session.started") checks.recovered();
+      noteLive(event);
     },
-    onDiagnostic: noteLive,
   });
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
@@ -1364,10 +1420,11 @@ async function startDaemon(
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     model: process.env.OVERSEER_VISION_MODEL,
-    onError(error) {
+    fetch: checks.wrap(),
+    onError: checks.report((error) => {
       note("error", { source: "vision", error });
       console.error("Vision lane request failed", errorMessage(error));
-    },
+    }),
   });
   if (localDesktop)
     void sweepSkyCuaObservations().catch(() => {
@@ -1393,6 +1450,7 @@ async function startDaemon(
     onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
   });
   const runtime = await createOperatorRuntime({
+    onStopDelayed,
     ownerClock,
     phoneCallLearning,
     generateVoicePreview: (voiceId, language) =>
@@ -1463,6 +1521,7 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),
+    judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader({
       brain: brain.manager,
       model: (phoneSessionId) => businessCalls.model(phoneSessionId) ?? afterCallModel,
@@ -1619,6 +1678,7 @@ async function startDaemon(
                         return {
                           kind: "untrusted",
                           source: "hindsight",
+                          sourceLabels: recalledSources(res.value.results),
                           data: { results: res.value.results, ...res.value.page },
                         };
                       }
@@ -1652,7 +1712,7 @@ async function startDaemon(
         },
       };
     },
-    ownerWeb: (sessionId) => {
+    ownerWeb: (sessionId, addresses) => {
       if (sessionId && memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
         return createFixturePublicWebVerifyBinding(
           phoneToolsFixture,
@@ -1662,6 +1722,7 @@ async function startDaemon(
       const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
       return createPublicWebVerifyBinding({
         ownerResearch: true,
+        addresses,
         voiceRequest: !!sessionId,
         openAiApiKey,
         onUsage: onAuxiliaryUsage,
@@ -1782,12 +1843,11 @@ async function startDaemon(
       await pluginMcpPool.evictAll();
       await pluginManager.notifyChanged().catch(() => undefined);
     },
-    excludeSessionFromHindsight: (sessionId, threadGeneration) => {
-      hindsightExcludedScopes.add(`${sessionId}/${threadGeneration}`);
-      return true;
-    },
+    // The runtime has withheld the conversation. A secret is read only if that is on record.
+    excludeSessionFromHindsight: (sessionId, threadGeneration) =>
+      isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
-      hindsightExcludedScopes.has(`${sessionId}/${threadGeneration}`),
+      isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
@@ -1961,8 +2021,7 @@ async function startDaemon(
         ledger,
         hindsight,
         () => console.error("Hindsight capture failed"),
-        ({ sessionId, threadGeneration }) =>
-          hindsightExcludedScopes.has(`${sessionId}/${threadGeneration}`),
+        (sessionId) => voice?.openCall(sessionId),
       )
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);

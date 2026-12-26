@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,8 @@ import {
   type DiscoveredVocalisEndpoint,
   type VocalisDiscoveryAdapter,
 } from "./discovery.ts";
+
+ownClock();
 
 const tempDirs: string[] = [];
 

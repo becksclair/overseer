@@ -26,7 +26,7 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
     let gateway: Awaited<ReturnType<typeof startFakeGateway>>;
     beforeAll(async () => {
       gateway = await startFakeGateway("overseer-skyphone-e2e");
-    }, 60_000);
+    });
     afterAll(() => gateway?.stop());
 
     it("enforces TLS 1.3 + SNI vocalis.local + pinned SPKI SHA-256 and fails closed with zero application bytes on mismatch", async () => {
@@ -374,6 +374,6 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
         await bridge.stop();
         overseerStub.stop(true);
       }
-    }, 30_000);
+    });
   },
 );

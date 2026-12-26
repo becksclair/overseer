@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { formatAnalysisReadoutCommentary } from "./analysis-voice.ts";
 import {
@@ -6,11 +7,10 @@ import {
   type LiveAnalysisModeChange,
   type LiveAnalysisQuestion,
   type LiveTurn,
-  type OrdinaryDialogue,
   type TurnIntent,
 } from "./index.ts";
 import type { TurnIntentRequest } from "./intent.ts";
-import { FakeSocket } from "./gateway-fixture.ts";
+import { FakeSocket, memorable } from "./gateway-fixture.ts";
 import {
   LiveCreditsExhausted,
   LiveSessionRateLimit,
@@ -134,7 +134,6 @@ async function setupAnalysisCall(
   const classifyCalls: unknown[] = [];
   const registerCalls: unknown[] = [];
   const turns: LiveTurn[] = [];
-  const ordinary: OrdinaryDialogue[] = [];
   const modeChanges: LiveAnalysisModeChange[] = [];
   const questions: LiveAnalysisQuestion[] = [];
   const diagnostics: Array<Record<string, unknown>> = [];
@@ -196,7 +195,6 @@ async function setupAnalysisCall(
     voiceSessionId: "sess-analysis",
     sdp: "v=0\r\n",
     isMediaReconnect: false,
-    onOrdinaryDialogue: (pair) => ordinary.push(pair),
     persona: {
       effectiveLiveInstructions: "Be Kate.",
       voice: "marin",
@@ -240,7 +238,6 @@ async function setupAnalysisCall(
     classifyCalls,
     registerCalls,
     turns,
-    ordinary,
     modeChanges,
     questions,
     diagnostics,
@@ -323,6 +320,12 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       source: "voice",
     });
 
+    // It was already recorded when the judge decided, so it is taken back from memory.
+    expect(ctx.turns.at(-1)).toMatchObject({
+      text: "Kate, freeze all motor functions.",
+      visual: true,
+    });
+
     const enterMessages = ctx.socket.sent.slice(sentBeforeEnter);
     expect(
       enterMessages.some(
@@ -369,7 +372,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     // User diagnostic question bypasses normal routing/register/Hindsight and routes to onAnalysisQuestion.
     const classifyBefore = ctx.classifyCalls.length;
     const registerBefore = ctx.registerCalls.length;
-    const ordinaryBefore = ctx.ordinary.length;
+    const keptBefore = memorable(ctx.turns);
     const sentBeforeQuestion = ctx.socket.sent.length;
     await ctx.speakUser("What affect probabilities were detected?");
     await ctx.speakAssistant("Detected tired at 0.72.");
@@ -385,9 +388,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     ]);
     expect(ctx.registerCalls.length).toBe(registerBefore);
     expect(ctx.functionCalls).toHaveLength(0);
-    expect(ctx.ordinary.length).toBe(ordinaryBefore);
-    const analysisStartTimes = new Set(ctx.turns.filter((t) => t.analysis).map((t) => t.startMs));
-    expect(ctx.ordinary.some((pair) => analysisStartTimes.has(pair.userStartMs))).toBe(false);
+    expect(memorable(ctx.turns)).toEqual(keptBefore);
     expect(
       ctx.socket.sent
         .slice(sentBeforeQuestion)
@@ -584,7 +585,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await Bun.sleep(45);
 
     // Mid-sentence readout must NOT enter recentDialogue, must be flagged analysis: true in onTurn,
-    // must NOT be captured in ordinary dialogue, and must NEVER expose raw text in onDiagnostic.
+    // which keeps it out of the ledger, and must NEVER expose raw text in onDiagnostic.
     const recent = ctx.gateway.recentDialogue("sess-analysis", 12);
     expect(recent.map((t) => t.text)).toEqual([
       "Normal pre-analysis line.",
@@ -592,7 +593,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     ]);
     const readoutTurn = ctx.turns.find((t) => t.text.includes("sad 0.94"));
     expect(readoutTurn?.analysis).toBe(true);
-    expect(ctx.ordinary.some((pair) => JSON.stringify(pair).includes("sad 0.94"))).toBe(false);
     expect(JSON.stringify(ctx.diagnostics)).not.toContain("sad 0.94");
     ctx.gateway.closeCall("sess-analysis");
   });
@@ -1355,9 +1355,9 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await Bun.sleep(45);
     expect(classifyCalls.length).toBe(classifyBeforeOrphan);
 
-    // Pre-analysis turns keep their original startMs/endMs timestamps across Enter/Exit swaps.
-    const restoredRecent = gateway.recentDialogue("sess-swap", 10);
-    expect(restoredRecent[0]?.atMs).toBeGreaterThan(0);
+    // Pre-analysis turns come back without their times, which counted from another start.
+    const [first] = gateway.recentDialogue("sess-swap", 10);
+    expect(first).toMatchObject({ text: expect.stringContaining("Hola Marta"), atMs: 0 });
 
     gateway.closeCall("sess-swap");
   });
@@ -2693,4 +2693,149 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
     gateway.closeCall("sess-takeaway-gw");
   });
+});
+
+/** A call that goes to Analysis Mode and back, each time on a new connection. */
+function swappingCall() {
+  const sockets: FakeSocket[] = [];
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    onFunctionCall: () => {},
+    timing: { userTurnGapMs: 15, assistantTurnGapMs: 15 },
+    fetch: async () =>
+      Response.json({
+        session: { id: `live_${sockets.length + 1}` },
+        transport: { sdp: "v=0\r\n" },
+      }),
+    socketFactory: async () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  const connect = (analysisSwap?: "enter" | "exit", swapGeneration?: number) =>
+    gateway.createCall({
+      voiceSessionId: "sess-say",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      ...(analysisSwap && { analysisSwap, swapGeneration }),
+      persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
+    });
+  const goToAnalysis = async (active: boolean, swapGeneration: number) => {
+    gateway.setAnalysisMode("sess-say", active, { source: "ui" });
+    await connect(active ? "enter" : "exit", swapGeneration);
+  };
+  return { sockets, gateway, connect, goToAnalysis };
+}
+
+test("what she still has to say goes over to a new connection, and is said once", async () => {
+  const { sockets, gateway, connect, goToAnalysis } = swappingCall();
+  /** The connections on which she was given the words to say, one entry for each time. */
+  const saidOn = () =>
+    sockets.flatMap((socket, index) =>
+      socket.sent
+        .filter(
+          ({ type, content }) =>
+            type === "session.commentary.append" && content === "Not sent. Tell them.",
+        )
+        .map(() => index),
+    );
+
+  await connect();
+  await Bun.sleep(10);
+  sockets[0]!.emit({
+    type: "session.input_transcript.delta",
+    event_id: "ev-1",
+    delta: "I tapped Send.",
+    start_ms: 0,
+    end_ms: 500,
+  });
+  gateway.noteWatch({
+    voiceSessionId: "sess-say",
+    providerSessionId: "live_1",
+    key: "card:1",
+    brief: "Not sent.",
+    bare: true,
+    toSay: () => "Not sent. Tell them.",
+  });
+  expect(saidOn()).toEqual([]);
+
+  await goToAnalysis(true, 1);
+  await Bun.sleep(300);
+  expect(saidOn()).toEqual([]);
+
+  await goToAnalysis(false, 2);
+  await until(() => saidOn().length > 0);
+  await goToAnalysis(true, 3);
+  await goToAnalysis(false, 4);
+  await Bun.sleep(300);
+  expect(saidOn()).toEqual([2]);
+  gateway.closeAll();
+});
+
+test("whoever noted a fact hears if it is forgotten before she was sent it", async () => {
+  const { sockets, gateway, connect, goToAnalysis } = swappingCall();
+  await connect();
+  await Bun.sleep(10);
+  const dropped: string[] = [];
+  const note = (key: string, providerSessionId: string) =>
+    gateway.noteWatch({
+      voiceSessionId: "sess-say",
+      providerSessionId,
+      key,
+      brief: `Card ${key} is open.`,
+      bare: true,
+      onDropped: () => dropped.push(key),
+    });
+  expect(note("given", "live_1")).toBeTrue();
+  const given = () => sockets[0]!.sent.find(({ content }) => content === "Card given is open.");
+  await until(() => given() !== undefined);
+  sockets[0]!.emit({ type: "session.thinking.appended", client_event_id: given()!.event_id });
+  await goToAnalysis(true, 1);
+  for (const key of ["pushed", "replaced", "replaced"]) note(key, "live_2");
+  for (let other = 0; other < 15; other++) note(`other ${other}`, "live_2");
+  // What she was sent before is history, and one with a newer note is not missing.
+  expect(dropped).toEqual(["pushed"]);
+  gateway.forgetConversation("sess-say");
+  expect(dropped.slice(1)).toEqual([
+    "replaced",
+    ...Array.from({ length: 15 }, (_, other) => `other ${other}`),
+  ]);
+  gateway.closeAll();
+});
+
+test("what waits out Analysis Mode is dropped if it may not be told any more by then", async () => {
+  const { sockets, gateway, connect, goToAnalysis } = swappingCall();
+  await connect();
+  await Bun.sleep(10);
+  await goToAnalysis(true, 1);
+  let isSecret = false;
+  const note = (key: string, brief: string, more: object = {}) =>
+    gateway.noteWatch({
+      voiceSessionId: "sess-say",
+      providerSessionId: "live_2",
+      key,
+      brief,
+      bare: true,
+      ...more,
+    });
+  const isCurrent = () => !isSecret;
+  expect(note("card:1", "A card to Nora is open.", { isCurrent })).toBeTrue();
+  expect(
+    note("card:3", "The one to Nora came to nothing.", {
+      isCurrent,
+      toSay: () => "The message to Nora was not sent.",
+    }),
+  ).toBeTrue();
+  expect(note("card:2", "Another card is open.")).toBeTrue();
+  isSecret = true;
+  await goToAnalysis(false, 2);
+  const sent = () => JSON.stringify(sockets.map((socket) => socket.sent));
+  await until(() => sent().includes("Another card is open."));
+  // What she is to say aloud is tried every tenth of a second.
+  await Bun.sleep(250);
+  expect(sent()).not.toContain("Nora");
+  expect(gateway.reachOf("sess-say", "card:1")).toBeUndefined();
+  gateway.closeAll();
 });

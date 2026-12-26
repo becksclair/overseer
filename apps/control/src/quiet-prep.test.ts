@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
+import { arrival } from "@overseer/test-support";
 import type { OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
@@ -14,7 +15,7 @@ import {
 } from "./quiet-prep.ts";
 
 const excerpt = [
-  "Her: Inma's birthday is on Saturday the 29th.",
+  "Her: Irma's birthday is on Saturday the 29th.",
   "Kate: Lovely, anything planned?",
   "Her: Dinner at Casa Lumbre at 8, and I still need a frame for the ticket.",
 ].join("\n");
@@ -117,20 +118,20 @@ describe("quiet prep child", () => {
 
   test("only exact quotes of the excerpt are kept, labelled as the conversation", () => {
     const reply = [
-      '"Inma\'s birthday is on Saturday the 29th."',
+      '"Irma\'s birthday is on Saturday the 29th."',
       "- “Dinner at Casa Lumbre at 8”",
       // Not verbatim: spacing that differs, or text joined across two lines of the excerpt.
       '"Dinner at Casa  Lumbre at 8"',
       '"on Saturday the 29th. Kate: Lovely, anything planned?"',
       // A paraphrase, a claimed source, an invented fact and a fragment are dropped.
-      '"Inma turns 30 on Saturday"',
+      '"Irma turns 30 on Saturday"',
       '"a frame for the ticket" (calendar)',
       "Her birthday dinner is booked (calendar)",
       '"at 8"',
     ].join("\n");
     expect(groundedBrief(reply, excerpt, [])).toBe(
       [
-        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
         'From the conversation: "Dinner at Casa Lumbre at 8" (conversation)',
       ].join("\n"),
     );
@@ -138,10 +139,10 @@ describe("quiet prep child", () => {
 
   test("quotes already reported or repeated are dropped, and nothing left means no brief", () => {
     const earlier = [
-      'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+      'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
     ];
     const reply = [
-      '"Inma\'s birthday is on Saturday the 29th."',
+      '"Irma\'s birthday is on Saturday the 29th."',
       '"I still need a frame for the ticket"',
       '"I still need a frame for the ticket"',
     ].join("\n");
@@ -149,7 +150,7 @@ describe("quiet prep child", () => {
       'From the conversation: "I still need a frame for the ticket" (conversation)',
     );
     expect(
-      groundedBrief('"Inma\'s birthday is on Saturday the 29th."', excerpt, earlier),
+      groundedBrief('"Irma\'s birthday is on Saturday the 29th."', excerpt, earlier),
     ).toBeUndefined();
     expect(groundedBrief("Nothing relevant", excerpt, [])).toBeUndefined();
   });
@@ -183,7 +184,7 @@ describe("quiet prep child", () => {
         probe: async () => {},
       },
       model: { instanceId: "openai-codex", model: "fixture", options: [] },
-      conversation: "Her: Inma's birthday is on Saturday the 29th.",
+      conversation: "Her: Irma's birthday is on Saturday the 29th.",
       earlierBriefs: [],
       signal: abort.signal,
       current: () => true,
@@ -212,7 +213,7 @@ const TANDEMS = {
     description: "Careful quotes",
   },
 };
-const CONVERSATION = "Her: Inma's birthday is on Saturday the 29th.\nKate: Anything planned?";
+const CONVERSATION = "Her: Irma's birthday is on Saturday the 29th.\nKate: Anything planned?";
 
 describe("adaptive quietPrep selection", () => {
   const cleanup: Array<() => unknown> = [];
@@ -225,7 +226,7 @@ describe("adaptive quietPrep selection", () => {
     options: { withCredential?: boolean; timeoutMs?: number } = {},
   ) {
     const fixture = startCodexSseFixture();
-    fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
     const owners: unknown[] = [];
     const manager = new BrainOperatorManager({
@@ -277,7 +278,8 @@ describe("adaptive quietPrep selection", () => {
     const prep = await child(async () => "quiet-deep");
     expect(await prep.run()).toEqual({
       completed: true,
-      brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+      brief: 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
+      sources: [],
     });
     expect(prep.owners).toEqual([{ voiceSessionId: "shared", logicalCallId: "a" }]);
     expect(prep.picks).toHaveLength(1);
@@ -409,16 +411,14 @@ describe("adaptive quietPrep selection", () => {
         asked.resolve();
         return new Promise<never>(() => {});
       },
-      { timeoutMs: 10_000 },
+      { timeoutMs: 2 ** 31 - 1 },
     );
     const abort = new AbortController();
     const run = prep.run(abort.signal);
     await asked.promise;
     expect(prep.picks).toHaveLength(1);
-    const aborted = Date.now();
     abort.abort();
     expect(await run).toEqual({ completed: false });
-    expect(Date.now() - aborted).toBeLessThan(1_000);
     expect(prep.created).toEqual([]);
   });
 
@@ -441,7 +441,7 @@ describe("adaptive quietPrep selection", () => {
       expect(entered).toHaveLength(1);
       abort.abort();
       expect(entered[0]?.aborted).toBeTrue();
-      expect(await Promise.race([run, Bun.sleep(500).then(() => "still waiting")])).toEqual({
+      expect(await arrival(run, "the end of the lane")).toEqual({
         completed: false,
       });
     } finally {
@@ -473,7 +473,7 @@ describe("adaptive quietPrep selection", () => {
     try {
       expect(entered).toBe(1);
       abort.abort();
-      expect(await Promise.race([run, Bun.sleep(500).then(() => "still waiting")])).toEqual({
+      expect(await arrival(run, "the end of the lane")).toEqual({
         completed: false,
       });
     } finally {

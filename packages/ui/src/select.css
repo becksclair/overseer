@@ -430,7 +430,6 @@ dialog.ui-voice-dialog {
   padding: 0;
   list-style: none;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
 }
 .ui-voice-row {
   display: flex;

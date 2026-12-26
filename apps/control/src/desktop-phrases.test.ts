@@ -7,6 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
@@ -116,6 +117,7 @@ function fakeMac() {
       return [{ ...mac.window }];
     },
     screen: () => Promise.reject(new Error("A phrase never looks at the whole display")),
+    menu: () => Promise.reject(new Error("A phrase never reads the menu bar")),
     async capture() {
       mac.captures++;
       await mac.onCapture?.();
@@ -161,6 +163,32 @@ const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
 
 type Dispatch = OperatorContract["dispatch"];
 
+/** The Brain as a daemon has it that opens the ledger at `path`. */
+function brainOn(path: string, keyFile: string, baseUrl: string) {
+  const ledger = new Ledger(path);
+  ledger.operatorDriver = "brain";
+  const manager = new BrainOperatorManager({
+    fireworksKeyFile: keyFile,
+    fireworksTestBaseUrl: baseUrl,
+    systemPrompt: "Phrase fixture",
+    projectId: BRAIN_PROJECT_ID,
+    transcripts: ledger.brainTranscripts.transcripts,
+  });
+  const operators = new OperatorDrivers(
+    {
+      deleteTarget: async (target) => ({ kind: "verified-absent", target }),
+      catalog: async () => ({ providers: [] }),
+    },
+    {
+      manager,
+      foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+      model: DEFAULT_BRAIN_MODEL,
+    },
+    (id, generation) => ledger.operatorGenerationDriver(id, generation),
+  );
+  return { ledger, manager, operators };
+}
+
 /** `onDispatch` stands between the runtime and the operator. */
 async function call({
   on = true,
@@ -186,15 +214,11 @@ async function call({
     brain.answer(() => (first ? "" : "[observed] The Brain answered."));
   });
 
-  const ledger = new Ledger(join(profile, "ledger.sqlite"));
-  ledger.operatorDriver = "brain";
-  const manager = new BrainOperatorManager({
-    fireworksKeyFile: keyFile,
-    fireworksTestBaseUrl: brain.baseUrl,
-    systemPrompt: "Phrase fixture",
-    projectId: BRAIN_PROJECT_ID,
-    transcripts: ledger.brainTranscripts.transcripts,
-  });
+  const { ledger, manager, operators } = brainOn(
+    join(profile, "ledger.sqlite"),
+    keyFile,
+    brain.baseUrl,
+  );
   if (onDispatch) {
     const create = manager.create.bind(manager);
     manager.create = async (...args) => {
@@ -204,19 +228,6 @@ async function call({
       return operator;
     };
   }
-  const operators = new OperatorDrivers(
-    {
-      deleteTarget: async (target) => ({ kind: "verified-absent", target }),
-      catalog: async () => ({ providers: [] }),
-    },
-    {
-      manager,
-      foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
-      model: DEFAULT_BRAIN_MODEL,
-    },
-    (id, generation) => ledger.operatorGenerationDriver(id, generation),
-  );
-
   let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
   let push: ((event: object) => void) | undefined;
   const state = { intent: "desktop" as TurnIntent | Promise<TurnIntent> };
@@ -356,6 +367,8 @@ async function call({
     return outcomes().at(-1);
   };
   return {
+    profile,
+    keyFile,
     brain,
     ledger,
     identity,
@@ -414,6 +427,33 @@ test.each<[string, MacOperation[], string]>([
   expect(c.files.opened).toBe(1);
   expect(c.reports()).toHaveLength(1);
   expect(c.reports()[0]!.content).toContain(answer);
+});
+
+test("an action the daemon stopped after is not offered again as one that never happened", async () => {
+  const c = await call();
+  // The Brain has a thread, and knows nothing about the phrase that follows.
+  await c.ask("Describe this window.");
+  const path = join(c.profile, "stopped.sqlite");
+  c.mac.onInput = () => void (c.mac.window = { ...c.mac.window, title: "private-next" });
+  c.mac.onCapture = () => {
+    if (c.mac.inputs.length && !existsSync(path)) c.ledger.database.run("VACUUM INTO ?", [path]);
+  };
+  await c.ask("Next tab.");
+  expect(c.mac.inputs).toHaveLength(1);
+
+  const { ledger, operators } = brainOn(path, c.keyFile, c.brain.baseUrl);
+  const events = () => ledger.replay("voice", 0).events;
+  const runtime = await createOperatorRuntime({ ledger, operators, authenticate });
+  try {
+    await until(() => events().at(-1)?.type === "TaskFailed", "the end of the phrase");
+    expect(events().at(-1)?.payload).toMatchObject({
+      message: expect.stringContaining("It may already be done"),
+      retryable: false,
+    });
+  } finally {
+    await runtime.close();
+    ledger.close();
+  }
 });
 
 test("the action keeps the usual history and telemetry, and neither holds the words or screen", async () => {
@@ -512,21 +552,26 @@ test("a handoff before, during or after the phrase never adds a second action", 
 test("with Computer Use off a phrase sends nothing", async () => {
   const c = await call({ on: false });
   c.hear("Scroll down.");
-  await Bun.sleep(80);
+  await until(
+    () => c.sent.some(({ content }) => content?.includes("Computer Use is off")),
+    "the refusal",
+  );
+  await Bun.sleep(20);
   expect(c.mac.inputs).toEqual([]);
   expect(c.mac.captures).toBe(0);
   expect(c.prompts).toEqual([]);
-  expect(c.sent.some(({ content }) => content?.includes("Computer Use is off"))).toBe(true);
 });
 
 test("turning Computer Use off during a scroll stops the rest of it", async () => {
   const c = await call();
-  c.mac.onInput = async (count) => {
+  const sent = Promise.withResolvers<void>();
+  c.mac.onInput = (count) => {
     if (count !== 1) return;
     c.computerUse(false);
-    await Bun.sleep(40);
+    return sent.promise;
   };
   expect(await c.ask("Scroll down a page.")).toBe("cancelled");
+  sent.resolve();
   await Bun.sleep(40);
   expect(c.mac.inputs).toHaveLength(1);
   expect(c.outcomes()).toEqual(["cancelled"]);
@@ -841,19 +886,20 @@ const ahead = (c: Call) =>
     .map(({ status }) => status);
 
 test("the Mac is read while a request is judged, and the Brain starts from that one look", async () => {
+  using timers = stoppedClock();
   const c = await call();
   const verdict = Promise.withResolvers<TurnIntent>();
   c.state.intent = verdict.promise;
   answerAtOnce(c);
   c.hear("Tidy up the private drawing.");
-  await until(() => c.mac.pictures.length === 1, "the early look");
-  await Bun.sleep(20);
+  await timers.until(() => c.mac.pictures.length === 1, "the early look");
+  await timers.pass(20);
   // Nobody has decided what she wants yet, so nothing has been asked, saved or logged.
   expect(c.prompts).toEqual([]);
   expect(c.events().filter(({ taskId }) => taskId)).toEqual([]);
 
   verdict.resolve("desktop");
-  await until(() => c.outcomes().length > 0, "the answer");
+  await timers.until(() => c.outcomes().length > 0, "the answer");
   expect(c.prompts).toHaveLength(1);
   expect(c.prompts[0]).toContain("private-window");
   expect(c.mac.captures).toBe(1);

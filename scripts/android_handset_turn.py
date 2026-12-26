@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from android_handset_challenge import choose, measure
+from lab_ledger import open_ledger
 
 
 @dataclass
@@ -165,9 +166,7 @@ def wait(args: argparse.Namespace) -> int:
     decision = "waiting"
     with (
         args.levels.open() as levels,
-        closing(
-            sqlite3.connect(args.ledger.resolve().as_uri() + "?mode=ro", uri=True)
-        ) as db,
+        closing(open_ledger(args.ledger)) as db,
     ):
         while decision == "waiting":
             while True:

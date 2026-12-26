@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
+import { HIDDEN_QUESTION } from "@overseer/provider-openai";
 import { PersonaRegistry, loadBundledPersonas } from "@overseer/personas";
 import { legacyBaseV1Snapshot } from "@overseer/personas/migration";
 import {
@@ -15,7 +16,13 @@ import {
 } from "@overseer/protocol";
 import { DaemonToolPolicy } from "./daemon-tool-policy.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
+import {
+  Ledger,
+  type EventDraft,
+  type DelegationInput,
+  type TaskDispatch,
+  requestTitle,
+} from "./ledger.ts";
 import { ledgerDatabase, openLedgerDatabase } from "./ledger-database.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 
@@ -265,6 +272,9 @@ function lateOutcomePresentation(
   };
 }
 
+const lines = (tail: TaskDispatch["transcriptTail"]) =>
+  tail!.items.map(({ role, text }) => `${role}: ${text}`);
+
 describe("SQLite ledger", () => {
   test("validates the recorded operator target before recovering an interrupt", () => {
     const ledger = new Ledger(":memory:");
@@ -487,16 +497,118 @@ describe("SQLite ledger", () => {
     expect(snapshot.dialogue).toHaveLength(6);
     expect(snapshot.metrics.dialogue).toMatchObject({
       includedItems: 6,
-      includedUtf8Bytes: 12_000,
+      // The sign for what was cut takes the place of a whole character.
+      includedUtf8Bytes: 11_999,
       truncatedItems: 9,
     });
+    expect(snapshot.dialogue.at(-1)!.text).toEndWith("…");
     expect(snapshot.tasks).toEqual([{ sequence: 15, status: "waiting_for_question" }]);
     expect(JSON.stringify(snapshot)).not.toContain("private");
     expect(JSON.stringify(snapshot)).not.toContain("secret");
     ledger.close();
   });
 
-  test("projects failed and cancelled tasks without their unsafe payload text", () => {
+  test("a title says that there is more of the request", () => {
+    expect(requestTitle("Book the kayak")).toBe("Book the kayak");
+    expect(requestTitle("x".repeat(120))).toBe("x".repeat(120));
+    expect(requestTitle("x".repeat(121))).toBe(`${"x".repeat(119)}…`);
+    expect(requestTitle(`${"x".repeat(118)}🚣 and more`)).toBe(`${"x".repeat(118)}…`);
+  });
+
+  test.each([
+    ["the number of turns", "", 11],
+    ["their size", "é".repeat(500), 11],
+  ])("never cuts between a question and its answer because of %s", (_limit, padding, most) => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    const say = (role: "User" | "Assistant", text: string) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `${role}-${text}`,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        type: `${role}TurnFinal`,
+        payload: { turnId: `${role}-${text}`, text: text + padding },
+      });
+    const roles = (snapshotId: string) => {
+      const { dialogue, metrics } = ledger.captureContextSnapshot(
+        snapshotRequest(epoch, { snapshotId }),
+      ).snapshot;
+      return { roles: dialogue.map(({ role }) => role), metrics: metrics.dialogue };
+    };
+    say("Assistant", "greeting");
+    say("User", "0");
+    // Something she says on her own is kept while nothing before it was cut.
+    expect(roles("start").roles).toEqual(["user", "assistant"]);
+    for (let index = 1; index <= 7; index++) {
+      say("Assistant", `${index}`);
+      say("User", `${index}`);
+    }
+    const cut = roles("cut");
+    expect(cut.roles.at(-1)).toBe("user");
+    expect(cut.roles).toHaveLength(most);
+    expect(cut.metrics).toMatchObject({ includedItems: most, truncatedItems: 16 - most });
+    ledger.close();
+  });
+
+  test.each([
+    // Answers to one question, the text of each, and what is left of them beside the question.
+    { limit: "items", answers: 12, asked: "When?", said: "Soon.", kept: 11 },
+    { limit: "bytes", answers: 4, asked: "¿Cuándo?", said: "x".repeat(3_000), kept: 4 },
+    { limit: "one long answer", answers: 1, asked: "When?", said: "x".repeat(13_000), kept: 1 },
+    { limit: "a long question", answers: 2, asked: "é".repeat(7_000), said: "Soon.", kept: 2 },
+    { limit: "one byte", answers: 1, asked: "¿Cuándo?", said: "x".repeat(11_999), kept: 1 },
+  ])("keeps the question that everything else answers ($limit)", (sample) => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    const say = (role: "User" | "Assistant", index: number, text: string) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `${role}-${index}`,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        type: `${role}TurnFinal`,
+        payload: { turnId: `${role}-${index}`, text },
+      });
+    say("User", 0, sample.asked);
+    for (let index = 0; index < sample.answers; index++) say("Assistant", index, sample.said);
+    const { dialogue, metrics } = ledger.captureContextSnapshot(
+      snapshotRequest(epoch, { snapshotId: "one-question" }),
+    ).snapshot;
+    const [question, ...answers] = dialogue.toReversed();
+    expect(question?.role).toBe("user");
+    expect(question?.text).toBeTruthy();
+    expect([sample.asked, `${sample.asked.slice(0, question!.text.length - 1)}…`]).toContain(
+      question!.text,
+    );
+    expect(answers).toHaveLength(sample.kept);
+    expect(answers.every(({ role, text }) => role === "assistant" && text)).toBe(true);
+    const bytes = dialogue.reduce((total, { text }) => total + Buffer.byteLength(text), 0);
+    expect(bytes).toBeLessThanOrEqual(12_000);
+    const cut = dialogue.filter(({ role, text }) =>
+      role === "user" ? text !== sample.asked : text !== sample.said,
+    );
+    expect(metrics.dialogue).toMatchObject({
+      includedItems: dialogue.length,
+      includedUtf8Bytes: bytes,
+      truncatedItems: sample.answers - sample.kept + cut.length,
+    });
+    ledger.close();
+  });
+
+  test("projects failed and cancelled tasks without their unsafe payload text, unless it is given", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
@@ -536,11 +648,24 @@ describe("SQLite ledger", () => {
       });
     }
     const snapshot = ledger.captureContextSnapshot(snapshotRequest(epoch)).snapshot;
+    const stopped =
+      "The requested work stopped before it was finished. The owner did not cancel it.";
     expect(snapshot.tasks).toEqual([
-      { sequence: 4, status: "cancelled", title: "task-cancelled" },
+      { sequence: 4, status: "cancelled", title: "task-cancelled", summary: stopped },
       { sequence: 2, status: "failed", title: "task-failed" },
     ]);
     expect(JSON.stringify(snapshot)).not.toContain("SECRET_");
+
+    // Only the daemon knows whether the call may hear a reason, and gives each one.
+    const told = ledger.captureContextSnapshot(
+      snapshotRequest(epoch, { snapshotId: "with-reasons" }),
+      undefined,
+      ({ type }) => (type === "TaskFailed" ? "No ferry" : undefined),
+    ).snapshot;
+    expect(told.tasks.map(({ summary }) => summary)).toEqual([
+      stopped,
+      "The requested work could not be completed. What was done by then stays done. Reason: No ferry",
+    ]);
     ledger.close();
   });
 
@@ -594,6 +719,180 @@ describe("SQLite ledger", () => {
 
     ledger = t3Ledger(path);
     expect(ledger.restoreContextSnapshot(request)).toEqual(snapshot);
+    ledger.close();
+  });
+
+  test("running work learns that words since a private question were followed by hidden ones", () => {
+    const ledger = t3Ledger(databasePath());
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-hidden-words"),
+    );
+    const say = (startMs: number, text: string, isShown: boolean) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `voice:rtc-1:user:${startMs}`,
+        source: "openai",
+        ingestionPolicy: isShown ? "eligible" : "exclude",
+        type: "UserTurnFinal",
+        payload: {
+          turnId: `voice:rtc-1:user:${startMs}`,
+          text,
+          ...(isShown && { afterHiddenQuestion: true }),
+        },
+      });
+    say(100, "Yes, the blue one.", true);
+    say(900, "No, wait, the red one.", false);
+    for (const isOutside of [false, true])
+      expect(ledger.saidSinceHidden("session-1", "rtc-1", isOutside).items).toEqual([
+        { role: "assistant", text: HIDDEN_QUESTION },
+        { role: "user", text: "Yes, the blue one.", laterWordsNotShown: true },
+      ]);
+    ledger.close();
+  });
+
+  test("a transcript tail names a question that stays with the voice, once and in its place", () => {
+    const path = databasePath();
+    let ledger = t3Ledger(path);
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-hidden-question"),
+    );
+    let turns = 0;
+    /** `hiddenBefore` is the number of the turn that came first after what she said in private. */
+    const said = (
+      role: "user" | "assistant",
+      text: string,
+      afterHiddenQuestion?: true,
+      hiddenBefore?: number,
+    ) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `turn-${(turns += 1)}`,
+        source: "openai",
+        ingestionPolicy: "eligible",
+        type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+        payload: {
+          turnId: `turn-${turns}`,
+          text,
+          ...(afterHiddenQuestion && { afterHiddenQuestion }),
+          ...(hiddenBefore && { hiddenBefore: `turn-${hiddenBefore}` }),
+        },
+      });
+    const commit = (id: string, options = {}, more = {}) => {
+      ledger.commitCommand(
+        command(epoch, {
+          commandId: id,
+          taskId: id,
+          eventId: id,
+          payload: { instruction: "Yes, please.", includeTranscriptTail: true },
+          ...more,
+        }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        options,
+      );
+      const dispatch = ledger.taskDispatchForCommand(id)!;
+      // Only one can run at a time.
+      if (dispatch.state === "pending") {
+        ledger.claimTaskDispatch(id);
+        ledger.transitionTaskDispatch(id, "dispatching", "completed");
+      }
+      return dispatch;
+    };
+    const OPEN = "assistant: Shall I send Nora that you are coming on Friday?";
+    const LINE = `assistant: ${HIDDEN_QUESTION}`;
+
+    said("assistant", "Shall I send Nora that you are coming on Friday?");
+    said("user", "Hm, one moment.", true);
+    said("user", "Yes, please.", true, 2);
+    const asked = [OPEN, LINE, "user: Hm, one moment.", "user: Yes, please."];
+    const first = commit("first", { afterHiddenQuestion: true });
+    expect(lines(first.transcriptTail)).toEqual(asked);
+    expect(first.afterHiddenQuestion).toBe(true);
+
+    // The words are still no yes to Nora once something else is asked for.
+    said("assistant", "It ends with a date.");
+    said("user", "Then book the ferry.");
+    const later = [...asked, "assistant: It ends with a date.", "user: Then book the ferry."];
+    expect(lines(commit("second").transcriptTail)).toEqual(later);
+    expect(commit("third").afterHiddenQuestion).toBeUndefined();
+
+    ledger.close();
+    ledger = t3Ledger(path);
+    expect(lines(ledger.transcriptTailNow("first"))).toEqual(asked);
+    expect(ledger.taskDispatchForCommand("first")!.afterHiddenQuestion).toBe(true);
+    // Whoever calls the owner gets none of it, whatever the call says of their request.
+    const caller = commit(
+      "caller",
+      { afterHiddenQuestion: true },
+      { source: "openai", payload: { instruction: "Yes, please.", includeTranscriptTail: false } },
+    );
+    expect(caller.transcriptTail).toBeUndefined();
+    expect(caller.afterHiddenQuestion).toBeUndefined();
+    // One that waits takes both along.
+    const held = commit("held", { queued: true, transcriptTailOf: "first" });
+    expect(lines(held.transcriptTail)).toEqual(asked);
+    expect(held.afterHiddenQuestion).toBe(true);
+
+    // It counts among the lines that fit, and what gives way for it is counted as left out.
+    for (let turn = 0; turn < 9; turn += 1) said("assistant", `More ${turn}.`);
+    said("user", "And that too.", true);
+    const { items, metrics } = commit("full").transcriptTail!;
+    expect(items).toHaveLength(12);
+    expect(items.at(-2)!.text).toBe(HIDDEN_QUESTION);
+    expect(metrics.truncatedItems).toBe(4);
+
+    // Said before all that fits, it is left out like the rest from then, and never put later. A
+    // place that nobody knows leaves it with the words.
+    said("user", "And one more.", true, 2);
+    said("user", "And the last.", true, 99);
+    const late = lines(commit("late").transcriptTail);
+    expect(late.slice(-5)).toEqual([
+      LINE,
+      "user: And that too.",
+      "user: And one more.",
+      LINE,
+      "user: And the last.",
+    ]);
+    expect(late.filter((line) => line === LINE)).toHaveLength(2);
+
+    // Words that were typed are no turn, so they bring the place along. Without a known one it comes
+    // right before them.
+    const typed = (id: string, hiddenBefore?: string) =>
+      lines(commit(id, { afterHiddenQuestion: { hiddenBefore } }).transcriptTail).slice(-3);
+    expect(typed("last")).toEqual([LINE, "user: And the last.", LINE]);
+    expect(typed("gone", "turn-99")).toEqual([LINE, "user: And the last.", LINE]);
+    said("assistant", "Shall I order the lamp?");
+    expect(typed("since", `turn-${turns}`)).toEqual([
+      "user: And the last.",
+      LINE,
+      "assistant: Shall I order the lamp?",
+    ]);
+    const held2 = commit("held-2", { queued: true, transcriptTailOf: "last" });
+    expect(lines(held2.transcriptTail).at(-1)).toBe(LINE);
+
+    // Whoever may only have what was said after the line has nothing without one.
+    expect(lines(ledger.transcriptTailNow("since", true))).toEqual([
+      LINE,
+      "assistant: Shall I order the lamp?",
+    ]);
+    for (let turn = 0; turn < 13; turn += 1) said("assistant", `Later ${turn}.`);
+    expect(lines(commit("plain").transcriptTail)).toHaveLength(12);
+    expect(lines(ledger.transcriptTailNow("plain", true))).toEqual([]);
+    // If that was before all that fits, everything that fits was said since.
+    said("user", "So?", true, 2);
+    commit("since-long");
+    expect(lines(ledger.transcriptTailNow("since-long", true))).toEqual([
+      ...Array.from({ length: 11 }, (_, turn) => `assistant: Later ${turn + 2}.`),
+      "user: So?",
+    ]);
     ledger.close();
   });
 
@@ -813,6 +1112,45 @@ describe("SQLite ledger", () => {
     expect(initial.desired.operator.options).toEqual([{ id: "reasoningEffort", value: "medium" }]);
     ledger.close();
   });
+
+  test.each([
+    // Kate's own voices include the one that was saved. Marta's do not include Kate's.
+    ["kate-public", "voice_6b268b111f54819186c1060a73ff5165", "sky", undefined],
+    ["marta-public", "voice_6b268b111f54819186c1060a73ff5165", "marta", "senda"],
+  ])(
+    "reads a saved %s as the owner's own persona and keeps its old sessions",
+    (saved, voice, own, ownVoice) => {
+      const path = databasePath();
+      let ledger = t3Ledger(path);
+      const settings = {
+        ...DEFAULT_VOICE_SETTINGS,
+        persona_id: saved,
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, voice },
+      };
+      ledger.startSessionConnection("before", "openai", "desktop", settings);
+      ledger.database
+        .query("UPDATE voice_settings_defaults SET settings_json = ?")
+        .run(JSON.stringify(settings));
+      ledger.close();
+
+      ledger = t3Ledger(path);
+      const defaults = ledger.defaultSettings();
+      expect(defaults.settings).toEqual({
+        ...settings,
+        persona_id: own,
+        realtime: { ...settings.realtime, voice: ownVoice ?? voice },
+      });
+      ledger.startSessionConnection("after", "openai", "desktop");
+      expect(ledger.personaSnapshot("after").id).toBe(own);
+      // What a client was given can be saved again.
+      ledger.updateDefaultSettings(defaults.revision, defaults.settings);
+
+      expect(ledger.personaSnapshot("before").id).toBe(saved);
+      expect(ledger.sessionSettings("before").desired.persona_id).toBe(saved);
+      ledger.resumeSessionConnection("before", "openai", "desktop");
+      ledger.close();
+    },
+  );
 
   test("accepts Marta's alternate voice in settings and resolves it for DaemonToolPolicy", async () => {
     const ledger = t3Ledger(":memory:");
@@ -1631,12 +1969,17 @@ describe("SQLite ledger", () => {
         "call-coordinator",
       ),
     ).toBeNull();
-    expect(ledger.eligibleDelegation("session-1", "rtc-coordinator")).toBeNull();
+    expect(
+      ledger.recoverEligibleDelegations({
+        sessionId: "session-1",
+        providerSessionId: "rtc-coordinator",
+      }),
+    ).toEqual([]);
     expect(JSON.stringify(first.candidate)).not.toContain("SECRET_CHILD_REPORT");
     ledger.close();
   });
 
-  test("uses content-free materialization for failed and cancelled parent outcomes", () => {
+  test("keeps out why a parent failed or stopped unless it is given the reason", () => {
     for (const [name, event, information] of [
       [
         "failed",
@@ -1647,7 +1990,7 @@ describe("SQLite ledger", () => {
           type: "TaskFailed",
           payload: { code: "failed", message: "SECRET_FAILURE", retryable: false },
         },
-        "The requested work could not be completed.",
+        "The requested work could not be completed. What was done by then stays done.",
       ],
       [
         "cancelled",
@@ -1657,6 +2000,17 @@ describe("SQLite ledger", () => {
           ingestionPolicy: "eligible",
           type: "TaskCancelled",
           payload: { reason: "SECRET_CANCELLATION" },
+        },
+        "The requested work stopped before it was finished. The owner did not cancel it.",
+      ],
+      [
+        "cancelled-by-owner",
+        {
+          eventId: "owner-cancelled-terminal",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
         },
         "The requested work was cancelled.",
       ],
@@ -1673,7 +2027,33 @@ describe("SQLite ledger", () => {
     }
   });
 
-  test("rejects non-parent, empty, and over-budget late outcome sources", () => {
+  test("a reason for the owner's own call is part of the outcome, however long it is", () => {
+    for (const reason of ["The calendar did not answer.", "🧪".repeat(600)]) {
+      const ledger = new Ledger(":memory:");
+      startCoordinatorParent(ledger);
+      const terminal = ledger.appendTaskEvent("command-1", {
+        eventId: "failed-terminal",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskFailed",
+        payload: { code: "operator_failed", message: reason, retryable: false },
+      });
+      expect(ledger.wasToldWithoutReason(terminal)).toBe(false);
+      const { information } = ledger.createLateOutcomeCandidate(
+        lateOutcomeRequest(terminal.sequence),
+        reason,
+      ).candidate;
+      expect(information).toStartWith(
+        `The requested work could not be completed. What was done by then stays done. Reason: ${reason.slice(0, 20)}`,
+      );
+      expect(information.includes(reason) || information.endsWith("in the conversation.")).toBe(
+        true,
+      );
+      ledger.close();
+    }
+  });
+
+  test("rejects non-parent and empty late outcome sources", () => {
     for (const [name, event, expected] of [
       [
         "non-parent",
@@ -1696,17 +2076,6 @@ describe("SQLite ledger", () => {
           payload: {},
         },
         "no user-safe summary",
-      ],
-      [
-        "oversize",
-        {
-          eventId: "oversize-terminal",
-          source: "operator",
-          ingestionPolicy: "eligible",
-          type: "TaskCompleted",
-          payload: { summary: "🧪".repeat(513) },
-        },
-        "UTF-8 budget",
       ],
     ] as const) {
       const ledger = new Ledger(":memory:");
@@ -1850,6 +2219,167 @@ describe("SQLite ledger", () => {
       total: 2,
       reasons: { context_epoch_mismatch: 1, explicitly_retrieved: 1 },
     });
+    ledger.close();
+  });
+
+  test("a result from before a Reset, and the note for the voice with it, reach no later call", () => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "result-with-note",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: {
+        summary: "The kayak is ordered.",
+        forVoice: "Tell them that the kayak comes on Friday.",
+      },
+    });
+    const reset = () =>
+      resetBoundSession(
+        ledger,
+        resetCommand(epoch),
+        operatorBinding("session-1", "opencode-after-reset", 2, 2),
+      );
+    // A Reset has to wait while a call can still be handed the result.
+    expect(reset).toThrow("outstanding delegation callback");
+    expect(ledger.recoverEligibleDelegations()).toHaveLength(1);
+
+    const { information } = ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence),
+    ).candidate;
+    expect(information).toBe("The kayak is ordered.\n\nTell them that the kayak comes on Friday.");
+    expect(ledger.hiddenLateOutcomeReentries("session-1")).toHaveLength(1);
+    // The owner may read the note instead. It belongs to no task.
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "voice-note:result-with-note",
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: {
+        turnId: "voice-note:result-with-note",
+        text: "Tell them that the kayak comes on Friday.",
+      },
+    });
+
+    reset();
+    expect(ledger.recoverEligibleDelegations()).toEqual([]);
+    expect(ledger.hiddenLateOutcomeReentries("session-1")).toEqual([]);
+    const fence = clientDeliveryFence(epoch, {
+      expectedThreadGeneration: 2,
+      expectedContextEpoch: 2,
+    });
+    const requestId = "00000000-0000-4000-8000-000000000001";
+    expect(ledger.claimLatestLateOutcomeRecovery({ ...fence, requestId })).toBeNull();
+    expect(
+      ledger.claimLatestLateOutcomeReentry({
+        ...fence,
+        requestId,
+        candidateId: "candidate-1",
+        delegationId: "delegation-1",
+        taskId: "task-1",
+        terminalEventSequence: terminal.sequence,
+      }),
+    ).toBeNull();
+    const { snapshot } = ledger.captureContextSnapshot({
+      snapshotId: "next-call",
+      voiceSessionId: "session-1",
+      connectionEpoch: epoch,
+      expectedThreadGeneration: 2,
+      expectedContextEpoch: 2,
+    });
+    expect(snapshot).toMatchObject({ dialogue: [], tasks: [] });
+    ledger.close();
+  });
+
+  test("a late delivery says which task its result is of, also when another reads the same", () => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const originEventSequence = ledger.sessionEventSequence("session-1");
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "Done." },
+    });
+    ledger.recoverEligibleDelegations();
+    ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence, { originEventSequence }),
+    );
+    ledger.database.run(`
+      INSERT INTO late_outcome_candidates
+      SELECT 'another', session_id, delegation_id, 'another-task', terminal_event_sequence,
+        origin_event_sequence, policy_version, thread_generation, context_epoch, outcome_kind,
+        terminal_kind, information, information_utf8_bytes, state, created_at, updated_at,
+        claimed_at
+      FROM late_outcome_candidates
+    `);
+    const told: string[][] = [];
+    ledger.onLateResult = (sessionId, result) =>
+      told.push(ledger.lateResultTasks(sessionId, result));
+    const request = {
+      ...clientDeliveryFence(epoch),
+      requestId: "00000000-0000-4000-8000-000000000001",
+      candidateId: "candidate-1",
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      terminalEventSequence: terminal.sequence,
+    };
+    const { delivery } = ledger.claimLatestLateOutcomeReentry(request, "command-1")!;
+    // It is read again from the ledger, as after a restart, and the client is told no more for it.
+    const again = ledger.clientDeliveries({ ...clientDeliveryFence(epoch), afterCursor: 0 });
+    expect(again.deliveries).toEqual([delivery]);
+    expect(told).toEqual([["task-1"], ["task-1"]]);
+    expect(JSON.stringify(delivery.payload)).not.toContain("candidate");
+    ledger.close();
+  });
+
+  test("what was handed out before a Reset is not told after it, and limits no call", () => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const originEventSequence = ledger.sessionEventSequence("session-1");
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "The kayak is ordered." },
+    });
+    ledger.recoverEligibleDelegations();
+    ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence, { originEventSequence }),
+    );
+    const request = {
+      ...clientDeliveryFence(epoch),
+      requestId: "00000000-0000-4000-8000-000000000001",
+      candidateId: "candidate-1",
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      terminalEventSequence: terminal.sequence,
+    };
+    const limiting = () =>
+      ledger.lateResultTasks("session-1", { information: "The kayak is ordered." });
+    const { delivery } = ledger.claimLatestLateOutcomeReentry(request, "command-1")!;
+    expect(limiting()).toEqual(["task-1"]);
+    ledger.acknowledgeClientDelivery({
+      ...clientDeliveryFence(epoch),
+      throughCursor: delivery.cursor,
+      receipt: "local_client",
+    });
+
+    resetBoundSession(
+      ledger,
+      resetCommand(epoch),
+      operatorBinding("session-1", "opencode-after-reset", 2, 2),
+    );
+    expect(limiting()).toEqual([]);
+    expect(
+      ledger.claimLatestLateOutcomeReentry({
+        ...request,
+        ...clientDeliveryFence(epoch, { expectedThreadGeneration: 2, expectedContextEpoch: 2 }),
+      }),
+    ).toBeNull();
     ledger.close();
   });
 
@@ -2000,7 +2530,9 @@ describe("SQLite ledger", () => {
       type: "TaskCompleted",
       payload: { summary: "done" },
     });
-    expect(ledger.eligibleDelegation("session-1", "rtc-1")?.terminalEventSequence).toBe(2);
+    expect(
+      ledger.recoverEligibleDelegations({ sessionId: "session-1", providerSessionId: "rtc-1" }),
+    ).toMatchObject([{ terminalEventSequence: 2 }]);
     ledger.commitCommand(
       command(epoch, { commandId: "command-2", eventId: "request-2", taskId: "task-2" }),
       () => [{ ...accepted("accepted-second-delegation"), taskId: "task-2" }],
@@ -2263,7 +2795,7 @@ describe("SQLite ledger", () => {
       }),
     ).toThrow("Unknown or mismatched");
     ledger.close();
-  }, 60_000);
+  });
 
   test("does not infer voice projections for pre-cutover delegations", () => {
     const path = databasePath();
@@ -2848,7 +3380,7 @@ describe("SQLite ledger", () => {
           questions: [{ header: "Choice", question: "Which one?", options: [] }],
         },
       });
-      expect(ledger.androidResumePrompt("session-1")?.eventId).toBe("question");
+      expect(ledger.resumePrompt("session-1")?.eventId).toBe("question");
       ledger.appendTaskEvent("command-1", {
         ...operator,
         eventId: "cancelled",
@@ -2858,7 +3390,7 @@ describe("SQLite ledger", () => {
       ledger.commitCommand(command(epoch, { commandId: "command-2", eventId: "steer-2" }), () => [
         accepted("accepted-second"),
       ]);
-      expect(ledger.androidResumePrompt("session-1")).toBeNull();
+      expect(ledger.resumePrompt("session-1")).toBeNull();
       expect(ledger.sessionCatalogSession("device", "session-1", true)?.library?.state).toBe(
         "working",
       );
@@ -2902,7 +3434,7 @@ describe("SQLite ledger", () => {
         expect(
           ledger.sessionCatalogPage("device", { library: true }).sessions[0]?.library?.state,
         ).toBe("approval");
-        expect(ledger.androidResumePrompt("session-1")?.eventId).toBe("approval");
+        expect(ledger.resumePrompt("session-1")?.eventId).toBe("approval");
         ledger.commitCommand(
           command(epoch, {
             eventId: "reply-event",
@@ -2925,7 +3457,7 @@ describe("SQLite ledger", () => {
             payload: { message: "Reply unavailable" },
           });
         }
-        expect(ledger.androidResumePrompt("session-1")?.eventId ?? null).toBe(
+        expect(ledger.resumePrompt("session-1")?.eventId ?? null).toBe(
           outcome === "failed" ? "approval" : null,
         );
         const expected = outcome === "failed" ? "approval" : "working";
@@ -3059,7 +3591,17 @@ describe("SQLite ledger", () => {
         )
         .all(),
       // Schema 39 records that every generation from before it ran on T3.
-    ).toEqual(before.map((row) => Object.assign({}, row, { driver: "t3" })));
+    ).toEqual(
+      before.map((row) =>
+        Object.assign({}, row, {
+          driver: "t3",
+          lane: "work",
+          ...((row as { thread_generation: number }).thread_generation === 1
+            ? { origin: "session", predecessor: null }
+            : { origin: "reset", predecessor: 1 }),
+        }),
+      ),
+    );
     expect(
       ledger.database
         .query<{ name: string }, []>(
@@ -3168,6 +3710,7 @@ describe("SQLite ledger", () => {
     for (const row of before) {
       row.queued_at = null;
       row.quarantined_session_id = null;
+      row.lane = "work";
     }
     expect(
       ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
@@ -4435,6 +4978,7 @@ describe("SQLite ledger", () => {
       providerCallId: "steer-call-1",
       connectionEpoch: epoch,
       instruction: "New constraint. ".repeat(128) + "Keep this as a draft until I review it.",
+      afterHiddenQuestion: true,
     } as const;
     expect(ledger.commitDelegationSteer(input)).toEqual(
       expect.objectContaining({
@@ -4461,6 +5005,7 @@ describe("SQLite ledger", () => {
     expect(ledger.claimDelegationSteer("steer-1")).toMatchObject({
       state: "dispatching",
       instruction: input.instruction,
+      afterHiddenQuestion: true,
     });
     expect(ledger.transitionDelegationSteer("steer-1", "dispatching", "completed").state).toBe(
       "completed",
@@ -4923,14 +5468,14 @@ describe("SQLite ledger", () => {
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 9, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: 10, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
         revision: 14,
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 20 }),
+      expect.objectContaining({ id: "sky", revision: 21 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
@@ -5229,11 +5774,16 @@ test("schema 67 adds context_pointers + FTS5 to a schema 66 ledger and purges pa
   expect(fresh.map((row) => (row as { name: string }).name)).toEqual([
     "context_pointers",
     "context_pointers_fts",
+    "idx_context_pointers_child",
+    "idx_context_pointers_folded_id",
+    "idx_context_pointers_folded_ref",
     "idx_context_pointers_kind_ref",
+    "idx_context_pointers_open",
     "idx_context_pointers_parent_pointer",
     "idx_context_pointers_parent_touched",
     "idx_context_pointers_provider_session",
     "idx_context_pointers_ref",
+    "idx_context_pointers_touched",
     "trg_context_pointers_fts_ad",
     "trg_context_pointers_fts_ai",
     "trg_context_pointers_fts_au",

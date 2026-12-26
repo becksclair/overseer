@@ -77,7 +77,7 @@ Before every new tag, including a correction, check local and remote release tag
 2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db`, the owner-only `~/.config/overseer/releases/android-signing.properties`, and (when `OVERSEER_LINUX_BUILD_SSH_HOST` is set) the owner-only Ed25519 key `~/.config/overseer/releases/linux-signing.pem`. Set `OVERSEER_MAC_SIGNING_IDENTITY`, `OVERSEER_ANDROID_SIGNING_PROPERTIES`, or `OVERSEER_LINUX_SIGNING_KEY` to override those defaults. Keep working signing keys on the release Mac. See [Recover release signing](#recover-release-signing) for the private recovery copy. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
 3. Immediately before every publish or retry, reread stable under exclusive publisher ownership. If the intended release is already stable, verify it and stop. Otherwise set `stable_tag` from the refreshed record and `candidate_tag` to the intended tag. Require a newer version and confirm the candidate includes the current stable source with `git merge-base --is-ancestor "$stable_tag" "$candidate_tag"`. If ancestry is missing or uncertain, stop. Rebuild any outstanding correction on top of current stable, choose a fresh version and verify affected behavior. Never just bump an obsolete checkout.
 
-   From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
+   From the repository root on Svartal, run `bun install --frozen-lockfile`, because the tag may need a package that the checkout does not have yet. Then run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
 
 ```sh
 bun run release:publish vX.Y.Z
@@ -105,6 +105,12 @@ The exit status is 0 only when all three passed. It is 1 if any failed and 2 if 
 
 The command accepts only an `emulator-NNNN` serial, so it can never reach a phone. The emulator must run with `-read-only`, which discards everything the checks install and leaves the AVD as it was. Its changes go to `ANDROID_TMP`, so keep several gigabytes free there. Without that variable they go to `/tmp`, which is often held in memory. An emulator that crashes leaves its `emulator-*` files behind: delete the ones you created. If `mise` cannot install the pinned Java on the host, set `MISE_JAVA_VERSION` to an installed Java 21.
 
+## Go back to a version from before the operator lanes
+
+Schema 90 gives the typed chat its own operator thread, and no older version can open such a ledger. Before that step the daemon writes a copy next to the ledger, named `<ledger>.v89-before-operator-lanes` after the schema it had. If the copy fails, for example because the disk is full, the ledger stays as it was and the daemon stops with the reason. An older version still opens it. The next start tries again.
+
+To go back, quit Overseer, move the ledger aside, copy that file to its name and install the older version. What was recorded since the upgrade is only in the ledger that you moved aside. The copy also keeps conversations that are deleted after the upgrade, so remove it once you no longer need it.
+
 ## First installation and verification
 
 Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. On Linux, run `bun run release:linux --publishable --install` (or download `Overseer-X.Y.Z-linux-x64.tar.gz` from `stable/linux-x64.json`, extract `Overseer/` into `~/.local/opt/overseer`, symlink `~/.local/bin/overseer`, and install `com.heliasar.overseer.desktop`). If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json`, the Linux tarball from `url` in `stable/linux-x64.json`, and the APK from `url` in `stable/android.json`. Extract the desktop archive before installing it.
@@ -114,6 +120,8 @@ On later publishes, let the installed clients discover the new version over Tail
 On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation. For an authorized test phone, the [Android device harness](android-device.md) can handle both prompts and verify the installed version.
 
 Mobile reminder, usage and post-call usage refreshes do not delay automatic updates. These reads are passive even when triggered manually. Control connections, calls, other device requests and their disconnect or activity grace periods still protect active work.
+
+A Mac or Linux app that hosts the daemon also waits while a restart would end work, whichever device that belongs to: a live call, a request, helper or routine that is running, a card that waits for approval, or a side question. Work that has shown no sign of life for an hour no longer delays the update. For a call, also one on the phone line, that is an hour since it began, since anyone last spoke in it and since anything was last recorded in its conversation, so a call whose end the daemon missed does not delay updates forever. Queued requests and T3 coding jobs do not delay it, because they go on after the restart.
 
 The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
 
@@ -135,6 +143,20 @@ The installer discovers the paired iPad UDID and local Apple Development team, w
 - When `bun run release:publish vX.Y.Z` activates a new stable release on Svartal and the updater is configured, it kickstarts the macOS GUI LaunchAgent (`launchctl kickstart gui/<uid>/com.heliasar.overseer.ipad-updater`, without `-k` so an in-flight install is never interrupted) so `xcodebuild` / `codesign` runs in the Aqua session with login-keychain access even for SSH-triggered publishes, falling back to `bun run ios:updater -- --target-tag vX.Y.Z` when the LaunchAgent is not loaded or `OVERSEER_UPDATES_ORIGIN` targets a non-default origin. If the iPad is away from home Wi-Fi or actively in use, publishing still succeeds and the LaunchAgent catches the iPad up automatically.
 - Before installing, the updater checks `devicectl` running processes and local `overseerd` (`GET /v1/android/devices/activity`). Background-suspended apps with no active control session or recent HTTP activity update automatically; active calls or foreground sessions defer cleanly without interruption.
 - Useful diagnostics: `bun run ios:updater -- --check` (read-only status) and `bun run ios:updater -- --prepare` (build and verify `candidate.app` without installing).
+
+### When the iPad app cannot be renewed
+
+The updater tells you through the Phone inbox of the daemon on Svartal, which alerts the companion phone, the iPad and the Mac. The notification itself says only to open Overseer. The inbox item names the reason, what to do and when the app expires.
+
+- An Apple account that Xcode no longer has is reported as soon as a build finds it, and once more when less than a day is left.
+- A build that fails for another reason is reported once it has kept failing for six hours with two days or less left, and once more when less than a day is left.
+- The rest is reported only once less than a day is left: an iPad on which Overseer is running, a build that cannot be installed, and an iPad that the updater cannot reach.
+
+Where the cause is not known, the item says so. It always quotes what was reported.
+
+Each problem is reported once for a signature, and a different one is reported again. A signing problem is taken back when a new build is signed. Every problem is taken back when the build is installed, or when the updater knows the latest release and the app needs no new build. A take-back that does not reach the daemon is tried again at the next runs. Until the daemon takes a report, the Mac also shows a banner, at most every six hours for one problem.
+
+The updater runs from the checkout on Svartal and the daemon comes with the Overseer release. Either can be updated first: an older daemon refuses the report, so the banner stays.
 
 ## Switch an existing Mac to the bundled daemon
 

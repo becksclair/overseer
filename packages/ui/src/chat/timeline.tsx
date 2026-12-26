@@ -6,48 +6,81 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
+import type { SessionCall } from "@overseer/protocol";
+import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
+import { CallBar, CallCard, OutsideCallCard } from "./call.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import {
   calendarDayIndex,
+  callTranscript,
+  cardId,
+  entriesSince,
+  foldText,
   groupRows,
+  itemKey,
+  readable,
+  rowTime,
+  sendableAgain,
+  shownIn,
+  showsRow,
+  withCallCards,
   withTimeDividers,
-  type ChatCallStart,
   type ChatTimelineOptions,
   type ChatTimelineRow,
+  type FeedItem,
+  type Found,
   type IdentifiedRow,
+  type OutsideCall,
+  type SendableAgain,
+  type WorkElsewhere,
 } from "./model.ts";
-import { TimeDividerRow, WorkStatus } from "./parts.tsx";
+import { MessageTime, OpenElsewhere, TimeDividerRow, WorkStatus } from "./parts.tsx";
+import { followDay } from "./day.ts";
+import { createPlace } from "./place.ts";
 import { useChatPreferences } from "./preferences.tsx";
+import { createRange } from "./range.ts";
+import { createRecords } from "./records.ts";
 import { SubagentRow } from "./subagent.tsx";
+import type { Findable } from "./search.tsx";
+import { leavesNoFocus } from "../leaving-focus.ts";
+import { createTableEdits } from "../table-edits.ts";
 import "./timeline.css";
 
-export { readOnlyReason, showReadOnlyHistory } from "./read-only-history.ts";
-export { libraryRowText, resumeCandidate, sessionRow } from "./session-rows.ts";
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
-export type {
-  ChatAsset,
-  ChatCallStart,
-  ChatTimelineOptions,
-  ChatTimelineRow,
-  GithubPreview,
-} from "./model.ts";
+export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";
 
 const FRESH_ENTRY_WINDOW_MS = 15_000;
 // Just past the longest entrance animation (300ms), so expiry never cuts one short.
 const ENTERING_MARK_MS = 400;
 const UPDATING_MARK_MS = 260;
+/** Matches the slide of `.chat-call-view` in timeline.css. */
+const CALL_VIEW_LEAVE_MS = 260;
+/** How many views of messages are laid out beyond what the reader sees, in both directions. */
+const VIEWS_AHEAD = 3;
+/** Beyond this many items, those far away from the reader are taken out again. */
+const MOST_ITEMS = 120;
+/** So few items that are not laid out yet are left when older ones are asked for. */
+const ITEMS_AHEAD = 40;
+/** A view that has not moved for this long is still, also after a flick. */
+const STILL_MS = 120;
+/** About a line of text. With less of a message in view nobody has seen it. */
+const LINE_PX = 24;
 const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
 const LONG_PRESS_CLICK_SUPPRESS_MS = 400;
+const NOTHING_SENDING: ReadonlySet<string> = new Set();
 
+const ChatSearch = lazy(async () => ({ default: (await import("./search.tsx")).ChatSearch }));
 const RichText = lazy(async () => ({ default: (await import("./markdown.tsx")).ChatMarkdown }));
 
 export class ChatMarkdown extends Component<ComponentProps<typeof RichText>, { failed: boolean }> {
@@ -102,28 +135,40 @@ export const Message = memo(function Message({
   row,
   options,
   copy,
+  timed,
   entering,
   updating,
   actionsVisible,
+  found,
+  again,
   onRevealActions,
   onDismissActions,
 }: {
   copy: boolean;
+  /** This says why a typed request failed, and the request can be sent again. */
+  again?: SendableAgain;
+  /** Offers the time of the message. */
+  timed?: boolean;
   row: IdentifiedRow;
   options: ChatTimelineOptions;
   entering: boolean;
   updating?: "a" | "b";
   actionsVisible: boolean;
+  /** A search led here. */
+  found?: boolean;
   onRevealActions: (rowId: string) => void;
   onDismissActions: () => void;
 }) {
   const author =
-    row.role === "user"
+    row.speaker ??
+    (row.role === "user"
       ? "You"
       : row.role === "error"
         ? "Error"
-        : options.assistantName?.trim() || "Kate";
+        : options.assistantName?.trim() || "Kate");
   const copyMessage = copy && Boolean(row.text);
+  const at = timed ? rowTime(row) : undefined;
+  const hasMeta = copyMessage || at !== undefined;
 
   const pressState = useRef<{
     timer?: ReturnType<typeof setTimeout>;
@@ -150,7 +195,7 @@ export const Message = memo(function Message({
     pressState.current.lastPointerType = event.pointerType;
     pressState.current.triggeredAt = 0;
     pressState.current.revealedPointerId = undefined;
-    if (!copyMessage || event.pointerType === "mouse") return;
+    if (!hasMeta || event.pointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     cancelLongPress();
@@ -192,7 +237,7 @@ export const Message = memo(function Message({
   }
 
   function handleContextMenu(event: React.MouseEvent<HTMLElement>) {
-    if (!copyMessage || pressState.current.lastPointerType === "mouse") return;
+    if (!hasMeta || pressState.current.lastPointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     const activePointerId = pressState.current.pointerId ?? pressState.current.revealedPointerId;
@@ -219,8 +264,8 @@ export const Message = memo(function Message({
   }
 
   const prose = (
-    <div className="chat-prose" dir="auto">
-      <ChatMarkdown row={row} options={options} />
+    <div className="chat-prose" dir="auto" data-verbatim={row.verbatim}>
+      {row.verbatim ? row.text : <ChatMarkdown row={row} options={options} />}
     </div>
   );
 
@@ -232,7 +277,9 @@ export const Message = memo(function Message({
       data-entering={entering || undefined}
       data-updating={updating}
       data-actions-visible={actionsVisible || undefined}
-      data-copyable={copyMessage || undefined}
+      data-meta={hasMeta || undefined}
+      data-found={found || undefined}
+      tabIndex={found ? -1 : undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -241,10 +288,27 @@ export const Message = memo(function Message({
       onContextMenu={handleContextMenu}
       onClick={handleClick}
     >
+      {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
-      {copyMessage && (
+      {again && (
+        <div className="chat-send-again">
+          {again.checkFirst && (
+            <p>Some of this may already have been done. Check before you send it again.</p>
+          )}
+          <button type="button" onClick={() => options.onSendAgain?.(again)}>
+            {again.checkFirst ? "Send again anyway" : "Send again"}
+          </button>
+        </div>
+      )}
+      {hasMeta && (
         <div className="chat-message-meta">
-          <CopyButton label="Copy message" value={() => row.text} />
+          {copyMessage && (
+            <CopyButton
+              label="Copy message"
+              value={() => (row.speaker ? `${row.speaker}: ${row.text}` : row.text)}
+            />
+          )}
+          {at !== undefined && <MessageTime at={at} />}
         </div>
       )}
     </article>
@@ -306,11 +370,13 @@ function WorkEntry({
 function WorkGroup({
   rows,
   options,
+  found,
   enteringIds,
   updatingIds,
 }: {
   rows: IdentifiedRow[];
   options: ChatTimelineOptions;
+  found: boolean;
   enteringIds: ReadonlySet<string>;
   updatingIds: ReadonlyMap<string, "a" | "b">;
 }) {
@@ -321,6 +387,8 @@ function WorkGroup({
     <details
       className="chat-work"
       data-single={single || undefined}
+      data-found={found || undefined}
+      tabIndex={found ? -1 : undefined}
       data-entering={groupEntering || undefined}
       open={single || expanded}
       onToggle={(event) => {
@@ -351,47 +419,62 @@ function WorkGroup({
 function Feed({
   rows,
   calls,
+  outsideCalls,
+  since = Number.NEGATIVE_INFINITY,
+  range,
+  older,
+  notice,
+  elsewhere = [],
   enteringIds,
   updatingIds,
   empty,
   options,
-  follow,
-  jump,
+  follower: { follow, settle, shift, show },
   pinned,
   thinking,
   onStage,
+  found,
+  sending = NOTHING_SENDING,
+  onOpenCall,
+  onJump,
+  onOlder,
+  onLaidOut,
+  children,
 }: {
   rows: readonly IdentifiedRow[];
-  calls: readonly ChatCallStart[];
+  calls: readonly SessionCall[];
+  outsideCalls?: readonly OutsideCall[];
+  since?: number;
+  /** Which of the items are laid out. Without it, all of them. */
+  range?: ReturnType<typeof createRange<FeedItem>>;
+  older?: Older;
+  notice?: string;
+  elsewhere?: readonly WorkElsewhere[];
   enteringIds: ReadonlySet<string>;
   updatingIds: ReadonlyMap<string, "a" | "b">;
   empty?: string;
   options: ChatTimelineOptions;
-  follow: () => void;
-  jump: () => void;
+  follower: ReturnType<typeof createFollower>;
   pinned: boolean;
-  thinking: string | undefined;
-  onStage: boolean;
+  thinking?: string;
+  onStage?: boolean;
+  found?: Found;
+  /** The failed requests that are on their way from this device to be sent again. */
+  sending?: ReadonlySet<string>;
+  onOpenCall?: (callId: string) => void;
+  onJump: () => void;
+  /** Tries again to read what is older. */
+  onOlder?: () => void;
+  onLaidOut?: () => void;
+  children?: ReactNode;
 }) {
   const preferences = useChatPreferences();
   const list = useRef<HTMLDivElement>(null);
   const [revealedRowId, setRevealedRowId] = useState<string | null>(null);
-  const [, setDayKey] = useState(() => calendarDayIndex(new Date()));
+  const [dayKey, setDayKey] = useState(() => calendarDayIndex(new Date()));
   const dismissActions = useCallback(() => setRevealedRowId(null), []);
 
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const now = new Date();
-      setDayKey(calendarDayIndex(now));
-      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-      timer = setTimeout(schedule, Math.max(1_000, nextMidnight - now.getTime() + 50));
-    };
-    schedule();
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, []);
+  useEffect(() => followDay(setDayKey), []);
 
   useEffect(() => {
     if (revealedRowId && !rows.some((row) => row.id === revealedRowId)) {
@@ -425,18 +508,29 @@ function Feed({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [revealedRowId]);
 
-  useLayoutEffect(follow, [rows, calls, empty, follow]);
+  // The range changes without any of the rows, so this looks after every render.
+  useLayoutEffect(() => {
+    follow();
+    onLaidOut?.();
+  });
+  useLayoutEffect(() => {
+    const row = found && list.current!.querySelector<HTMLElement>("[data-found]");
+    if (!row) return;
+    show(row, found.terms);
+    row.focus({ preventScroll: true });
+  }, [found, show]);
   useLayoutEffect(() => {
     if (!list.current) return;
     // Image decode, late diagram layout and reopening the drawer can all change the bottom edge.
     const viewport = list.current.parentElement!;
-    const layout = viewport.parentElement!;
+    const layout = viewport.closest<HTMLElement>(".chat-drawer") ?? viewport.parentElement!;
     const composer = options.composer;
     const observer = new ResizeObserver((entries) => {
       const composerBox = entries.find((entry) => entry.target === composer)?.borderBoxSize[0];
       if (composerBox)
         layout.style.setProperty("--chat-composer-height", `${composerBox.blockSize}px`);
       follow();
+      onLaidOut?.();
     });
     if (composer) observer.observe(composer, { box: "border-box" });
     observer.observe(list.current);
@@ -445,15 +539,79 @@ function Feed({
       observer.disconnect();
       if (composer) layout.style.removeProperty("--chat-composer-height");
     };
-  }, [follow, options.composer]);
-  const items = groupRows(preferences.timestamps ? withTimeDividers(rows, calls) : rows);
+  }, [follow, onLaidOut, options.composer]);
+  // A long conversation takes a while to put in order, and scrolling through it changes nothing.
+  const all = useMemo(() => {
+    const entries = entriesSince(withCallCards(rows, calls, outsideCalls), since);
+    return groupRows(preferences.timestamps ? withTimeDividers(entries) : entries);
+  }, [rows, calls, outsideCalls, since, preferences.timestamps, dayKey]);
+  const items = range ? range.apply(all, !pinned, MOST_ITEMS) : all;
+  const atEnd = !range || range.reachesEnd();
+  const isEmpty = items.length === 0 && elsewhere.length === 0;
+  const offered =
+    options.readOnly || !options.onSendAgain ? undefined : sendableAgain(rows, sending);
+  const message = (row: IdentifiedRow) => (
+    <Message
+      key={row.id}
+      row={row}
+      options={options}
+      copy={preferences.copy}
+      timed={preferences.timestamps}
+      entering={enteringIds.has(row.id)}
+      updating={updatingIds.get(row.id)}
+      actionsVisible={revealedRowId === row.id}
+      found={found?.id === row.id}
+      again={offered?.get(row.id)}
+      onRevealActions={setRevealedRowId}
+      onDismissActions={dismissActions}
+    />
+  );
   return (
     <>
       <div className="chat-feed" ref={list}>
-        {items.length === 0 && empty && <div className="chat-empty">{empty}</div>}
+        {range && (
+          <div className="chat-older" hidden={!older || isEmpty}>
+            {older === "failed" ? (
+              <>
+                <span role="status">Could not load earlier messages.</span>
+                <button type="button" onClick={onOlder}>
+                  Try again
+                </button>
+              </>
+            ) : (
+              "Loading earlier messages…"
+            )}
+          </div>
+        )}
+        {isEmpty && (notice || empty) && (
+          <div className="chat-empty" role={notice ? "status" : undefined}>
+            {notice || empty}
+          </div>
+        )}
         {items.map((item) =>
           item.kind === "time" ? (
             <TimeDividerRow key={item.id} divider={item} entering={enteringIds.has(item.id)} />
+          ) : item.kind === "call" ? (
+            <CallCard
+              key={item.id}
+              call={item.call}
+              answers={item.answers}
+              entering={enteringIds.has(item.id)}
+              found={found}
+              onOpen={(callId) => onOpenCall?.(callId)}
+              onRetry={options.onRetryBrief}
+              renderRow={message}
+              onResized={settle}
+              onShifted={shift}
+            />
+          ) : item.kind === "outside-call" ? (
+            <OutsideCallCard
+              key={item.id}
+              call={item.call}
+              told={item.told}
+              found={found}
+              onOpen={(callId) => onOpenCall?.(callId)}
+            />
           ) : item.kind === "agents" ? (
             <ul
               className="chat-agent-card"
@@ -477,37 +635,148 @@ function Feed({
               entering={enteringIds.has(item.row.id)}
             />
           ) : item.kind === "row" ? (
-            <Message
-              key={item.row.id}
-              row={item.row}
-              options={options}
-              copy={preferences.copy}
-              entering={enteringIds.has(item.row.id)}
-              updating={updatingIds.get(item.row.id)}
-              actionsVisible={revealedRowId === item.row.id}
-              onRevealActions={setRevealedRowId}
-              onDismissActions={dismissActions}
-            />
+            message(item.row)
           ) : (
             <WorkGroup
               key={item.rows[0]!.id}
               rows={item.rows}
               options={options}
+              found={item.rows.some(({ id }) => id === found?.id)}
               enteringIds={enteringIds}
               updatingIds={updatingIds}
             />
           ),
         )}
-        {thinking && !onStage && <WorkStatus label={thinking} animate={preferences.thinking} />}
+        {atEnd && elsewhere.length > 0 && <OpenElsewhere work={elsewhere} />}
+        {atEnd && thinking && !onStage && (
+          <WorkStatus label={thinking} animate={preferences.thinking} />
+        )}
+        {atEnd && !isEmpty && notice && (
+          <p className="chat-notice" role="status">
+            {notice}
+          </p>
+        )}
       </div>
       {!options.onPinnedChange && !pinned && (
-        <button type="button" className="chat-jump" aria-label="Jump to latest" onClick={jump}>
+        <button type="button" className="chat-jump" aria-label="Jump to latest" onClick={onJump}>
           <ArrowDown />
         </button>
       )}
+      {children}
     </>
   );
 }
+
+/** Where the first of the words begins in a long message, or the message itself. */
+function placeOfWords(row: HTMLElement, terms: readonly string[]): DOMRect {
+  const texts = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode())
+    if (terms.some((term) => foldText(texts.currentNode.nodeValue!).includes(term)))
+      return texts.currentNode.parentElement!.getBoundingClientRect();
+  return row.getBoundingClientRect();
+}
+
+/** Keeps a scrolled view at its end until the reader leaves it, and again once they return. */
+function createFollower(
+  view: HTMLElement,
+  onPinned: () => void,
+  pinned = true,
+  {
+    place: kept,
+    reachesEnd = () => true,
+  }: {
+    /** Keeps what the reader sees while they are not at the end. */
+    place?: ReturnType<typeof createPlace>;
+    /** Whether the newest items are laid out. */
+    reachesEnd?: () => boolean;
+  } = {},
+) {
+  let lastFollowTop = 0;
+  /** The place the reader keeps, for as long as the end of the content is the one it was then. */
+  let held: { top: number; bottom: number } | undefined;
+  function setPinned(next: boolean) {
+    if (next) kept?.forget();
+    else kept?.remember();
+    if (pinned === next) return;
+    pinned = next;
+    onPinned();
+  }
+  function follow() {
+    if (!view.clientHeight) return;
+    const bottom = view.scrollHeight - view.clientHeight;
+    if (!pinned) {
+      // Everything fits, so there is no end to go back to.
+      if (bottom <= 0 && reachesEnd()) setPinned(true);
+      else if (kept?.restore()) lastFollowTop = view.scrollTop;
+      return;
+    }
+    // The reader can move before the browser delivers a scroll event, even after React
+    // queues a reply. Compare with the last followed position before writing scrollTop.
+    if (Math.min(lastFollowTop, bottom) - view.scrollTop > 32) {
+      setPinned(false);
+      return;
+    }
+    if (bottom === held?.bottom) return;
+    held = undefined;
+    view.scrollTop = bottom;
+    lastFollowTop = view.scrollTop;
+  }
+  /** Where the reader is now decides, after they scrolled or opened something. */
+  function settle() {
+    if (!view.clientHeight) return;
+    const bottom = view.scrollHeight - view.clientHeight;
+    // It was moved to the kept place by itself, so they did not leave the end.
+    if (pinned && view.scrollTop === held?.top && bottom === held.bottom) return;
+    const atEnd = bottom - view.scrollTop <= 32 && reachesEnd();
+    if (atEnd) lastFollowTop = view.scrollTop;
+    setPinned(atEnd);
+  }
+  /** The end moves away by itself while the window gets smaller. Only going up leaves it. */
+  function onScroll() {
+    if (!pinned || view.scrollTop < lastFollowTop) settle();
+  }
+  function reset() {
+    lastFollowTop = 0;
+    held = undefined;
+    setPinned(true);
+  }
+  view.addEventListener("scroll", onScroll, { passive: true });
+  return {
+    follow,
+    settle,
+    reset,
+    /**
+     * Goes with what they read when it moved. Near the end it stays there, too, instead of going on
+     * to the end, until the content changes again.
+     */
+    shift(by: number) {
+      view.scrollTop += by;
+      lastFollowTop = view.scrollTop;
+      held = { top: view.scrollTop, bottom: view.scrollHeight - view.clientHeight };
+      if (!pinned) kept?.remember();
+    },
+    /** Brings what a search found to the middle, or the place in it if it is too long for that. */
+    show(row: HTMLElement, terms: readonly string[]) {
+      const covered = Number.parseFloat(getComputedStyle(view).scrollPaddingBottom) || 0;
+      const room = view.clientHeight - covered;
+      let place = row.getBoundingClientRect();
+      if (place.height > room) place = placeOfWords(row, terms);
+      const above = Math.max(16, (room - place.height) / 2);
+      view.scrollTop += place.top - view.getBoundingClientRect().top - above;
+      held = undefined;
+      settle();
+    },
+    pinned: () => pinned,
+    jump() {
+      reset();
+      follow();
+    },
+    dispose: () => view.removeEventListener("scroll", onScroll),
+  };
+}
+
+/** What is older than the rows that are here: more to ask for, being read, or out of reach. */
+type Older = "more" | "reading" | "failed";
 
 function isFreshRow(createdAt?: string): boolean {
   if (!createdAt) return true;
@@ -515,10 +784,51 @@ function isFreshRow(createdAt?: string): boolean {
   return !Number.isFinite(parsed) || Math.abs(Date.now() - parsed) < FRESH_ENTRY_WINDOW_MS;
 }
 
+/** Closing a view by hand also returns a focus that is nowhere, as after a tap in WebKit. */
+function returnsFocus(view: Element, byHand: boolean) {
+  return byHand ? leavesNoFocus(view) : view.contains(document.activeElement);
+}
+
 export function mountChatTimeline(container: HTMLElement, options: ChatTimelineOptions = {}) {
   const root = createRoot(container);
-  const records = new Map<string, IdentifiedRow>();
-  const calls = new Map<string, ChatCallStart>();
+  const records = createRecords();
+  const calls = new Map<string, SessionCall>();
+  /** The same array until a call changes. */
+  let cards: readonly SessionCall[] | undefined;
+  function putCall(call: SessionCall) {
+    calls.set(call.callId, call);
+    cards = undefined;
+  }
+  /** The leg of each call, where it is known. */
+  const callLegs = new Map<string, string | undefined>();
+  /** The leg this device writes to. Without one, all that is shown is its own. */
+  let ownLeg: string | undefined;
+  const isOwn = (sessionId: string | undefined) =>
+    ownLeg === undefined || sessionId === undefined || sessionId === ownLeg;
+  /** Everything later than this is here. */
+  let since = Number.NEGATIVE_INFINITY;
+  let older: Older | undefined;
+  let notice: string | undefined;
+  let elsewhere: readonly WorkElsewhere[] = [];
+  let outsideCalls: readonly OutsideCall[] = [];
+  const findCall = (id: string) =>
+    calls.get(id) ?? outsideCalls.find(({ callId }) => callId === id);
+  /** The call whose transcript covers the chat. The chat stays laid out, so it keeps its place. */
+  let opened:
+    | {
+        callId: string;
+        host: HTMLElement;
+        bar: HTMLElement;
+        scroller: HTMLElement;
+        follower: ReturnType<typeof createFollower>;
+        /** Set while it slides away. */
+        leaving?: ReturnType<typeof setTimeout>;
+      }
+    | undefined;
+  /** Covers the chat with the search. What was searched for stays for the next time. */
+  let searching: HTMLElement | undefined;
+  let query = "";
+  let found: Found | undefined;
   // Rows keep data-entering only briefly, so a later remount (a work row gaining detail) does not
   // replay its entrance animation.
   const enteringIds = new Map<string, ReturnType<typeof setTimeout>>();
@@ -535,76 +845,376 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   }
   let empty: string | undefined = container.textContent.trim();
   let assistantName = options.assistantName?.trim() || "Kate";
-  let effectiveOptions: ChatTimelineOptions = options;
+  const tableEdits = createTableEdits({ onLost: options.onLostTable });
+  const baseOptions: ChatTimelineOptions = {
+    ...options,
+    tableEdits,
+    writesTo: isOwn,
+    onRetryBrief:
+      options.onRetryBrief && ((callId) => options.onRetryBrief!(callId, callLegs.get(callId))),
+  };
+  let effectiveOptions = baseOptions;
   let serial = 0;
-  let pinned = true;
+  let reportedPinned = true;
+  let reportedLatest = true;
   let thinking: string | undefined;
+  let repeating = NOTHING_SENDING;
   let onStage = false;
   let hydrated = false;
-  let lastFollowTop = 0;
   let disposed = false;
   let scheduled = false;
   container.classList.add("chat-timeline");
 
-  function follow() {
-    if (!pinned || !container.clientHeight) return;
-    const bottom = container.scrollHeight - container.clientHeight;
-    // The reader can move before the browser delivers a scroll event, even after React
-    // queues a reply. Compare with the last followed position before writing scrollTop.
-    if (Math.min(lastFollowTop, bottom) - container.scrollTop > 32) {
-      setPinned(false);
-      return;
-    }
-    container.scrollTop = bottom;
-    lastFollowTop = container.scrollTop;
+  const range = createRange<FeedItem>(itemKey);
+  /** The items that are laid out, after the line about what is older. */
+  const laidOut = () =>
+    Array.from(container.querySelector(".chat-feed")?.children ?? []).slice(
+      1,
+      1 + range.shown().length,
+    );
+  const place = createPlace(container, () => ({
+    elements: laidOut(),
+    keys: range.shown().map(itemKey),
+  }));
+  const chat = createFollower(container, reportPinned, true, {
+    place,
+    reachesEnd: range.reachesEnd,
+  });
+  let movedAt = Number.NEGATIVE_INFINITY;
+  let filling: ReturnType<typeof setTimeout> | undefined;
+  const onScroll = () => {
+    movedAt = performance.now();
+    fill();
+    options.onMoved?.();
+  };
+  container.addEventListener("scroll", onScroll, { passive: true });
+  /**
+   * Moving the view stops a flick in WebKit, so older items wait until it is still. They cannot
+   * wait once the reader is about to reach the top.
+   */
+  function untilStill(): number {
+    if (CSS.supports("overflow-anchor", "none") || container.scrollTop < container.clientHeight)
+      return 0;
+    return movedAt + STILL_MS - performance.now();
   }
-  function setPinned(next: boolean) {
-    if (pinned === next) return;
-    pinned = next;
+  /** Lays out more items before the reader gets to them, and takes far ones out again. */
+  function fill() {
+    if (disposed || filling !== undefined || !hydrated || !container.clientHeight) return;
+    if (!searching && older === "more" && range.above() < ITEMS_AHEAD) options.onOlder?.(false);
+    const ahead = VIEWS_AHEAD * container.clientHeight;
+    const above = container.scrollTop;
+    const below = container.scrollHeight - container.clientHeight - above;
+    const { top, bottom } = container.getBoundingClientRect();
+    const elements = laidOut();
+    const spare = elements.length - MOST_ITEMS;
+    if (spare > 0 && chat.pinned()) {
+      range.reset();
+      return paint();
+    }
+    /** Too many of these are laid out, counted from the end that is far away. */
+    const far = (isFar: (element: Element) => boolean, from: readonly Element[]) =>
+      Math.max(
+        0,
+        Math.min(
+          spare,
+          from.findIndex((element) => !isFar(element)),
+        ),
+      );
+    if (above < ahead && range.above()) {
+      const wait = untilStill();
+      if (wait > 0) {
+        filling = setTimeout(() => {
+          filling = undefined;
+          fill();
+        }, wait);
+        return;
+      }
+      const under = bottom + 2 * ahead;
+      range.older(
+        far((element) => element.getBoundingClientRect().top > under, elements.toReversed()),
+      );
+      paint();
+    } else if (below < ahead && !range.reachesEnd()) {
+      const over = top - 2 * ahead;
+      range.newer(far((element) => element.getBoundingClientRect().bottom < over, elements));
+      paint();
+    }
+  }
+  /** Shows the newest items again, wherever the reader is. */
+  function jump() {
+    range.reset();
+    paint();
+    chat.jump();
+  }
+  const reading = () => (opened && !opened.leaving ? opened : undefined);
+  const shown = () => reading()?.follower ?? chat;
+  /** Whether the newest row is in view. An open transcript shows it only during its call. */
+  function atLatest() {
+    const reader = reading();
+    return !searching && shown().pinned() && !(reader && findCall(reader.callId)?.endedAt);
+  }
+  /** Whether they can read some of the newest message, such as the beginning of a long one. */
+  function showsNewest() {
+    const newest = range.reachesEnd() && laidOut().at(-1)?.getBoundingClientRect();
+    if (!newest) return false;
+    const view = container.getBoundingClientRect();
+    const covered = Number.parseFloat(getComputedStyle(container).scrollPaddingBottom) || 0;
+    const visible = Math.min(newest.bottom, view.bottom - covered) - Math.max(newest.top, view.top);
+    return visible >= Math.min(LINE_PX, newest.height);
+  }
+  /** Also reports going back to the chat from the end of a transcript, which was pinned as well. */
+  function reportPinned() {
+    const next = shown().pinned();
+    const latest = atLatest();
+    if (next === reportedPinned && latest === reportedLatest) return;
+    reportedPinned = next;
+    reportedLatest = latest;
     options.onPinnedChange?.(next);
     if (!options.onPinnedChange) render();
   }
-  function jump() {
-    lastFollowTop = 0;
-    setPinned(true);
-    follow();
+  /** A view in place of the chat, which stays laid out beneath it. */
+  function cover(name: string, label: string, close: () => void) {
+    const host = document.createElement("section");
+    host.className = `chat-timeline chat-call-view ${name}`;
+    host.setAttribute("aria-label", label);
+    host.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    });
+    container.after(host);
+    container.inert = true;
+    container.dataset.behind = "true";
+    return host;
   }
-  function onScroll() {
-    if (!container.clientHeight) return;
-    const atEnd = container.scrollHeight - container.scrollTop - container.clientHeight <= 32;
-    if (atEnd) lastFollowTop = container.scrollTop;
-    setPinned(atEnd);
+  function uncover() {
+    container.inert = false;
+    delete container.dataset.behind;
+  }
+  function openSearch() {
+    if (searching) return searching.querySelector("input")?.focus();
+    removeCallView();
+    found = undefined;
+    searching = cover("chat-search", "Search", leaveSearch);
+    reportPinned();
+    render();
+  }
+  const leaveSearch = () => closeSearch(true);
+  function closeSearch(byHand = false) {
+    if (!searching) return;
+    if (returnsFocus(searching, byHand)) options.searchButton?.focus();
+    searching.remove();
+    searching = undefined;
+    uncover();
+    reportPinned();
+    render();
+  }
+  function goTo({ id, call, inTranscript }: Findable, terms: readonly string[]) {
+    leaveSearch();
+    found = { id, terms };
+    if (inTranscript) openCall(call!.callId);
+    else range.around((item) => showsRow(item, id));
+    render();
+  }
+  /** A search reads the whole conversation, one page after the other. */
+  function readForSearch() {
+    if (searching && query.trim() && older === "more") options.onOlder?.(true);
+  }
+  function openCall(callId: string) {
+    const call = findCall(callId);
+    if (!call || reading()) return;
+    removeCallView();
+    const host = cover("", "Call transcript", leaveCall);
+    const bar = document.createElement("header");
+    bar.className = "chat-call-bar";
+    const scroller = document.createElement("div");
+    scroller.className = "chat-call-scroll";
+    scroller.tabIndex = 0;
+    host.append(bar, scroller);
+    // A call in progress opens at its latest words, a finished one at its beginning.
+    const follower = createFollower(scroller, reportPinned, call.endedAt === null);
+    opened = { callId, host, bar, scroller, follower };
+    reportPinned();
+    render();
+  }
+  const leaveCall = () => closeCall(true);
+  function closeCall(byHand = false) {
+    const view = reading();
+    if (!view) return;
+    const isLost = returnsFocus(view.host, byHand);
+    view.host.inert = true;
+    view.host.dataset.leaving = "true";
+    view.leaving = setTimeout(() => {
+      removeCallView();
+      render();
+    }, CALL_VIEW_LEAVE_MS);
+    found = undefined;
+    uncover();
+    if (isLost)
+      container
+        .querySelector<HTMLElement>(`[data-call-id="${CSS.escape(view.callId)}"] .chat-call-open`)
+        ?.focus({ preventScroll: true });
+    reportPinned();
+  }
+  const canSearch = () => Boolean(records.size() || calls.size || outsideCalls.length);
+  /** For when the call that had the focus is gone. */
+  function focusChat() {
+    if (options.searchButton && canSearch()) return options.searchButton.focus();
+    container.tabIndex = -1;
+    container.focus({ preventScroll: true });
+  }
+  function removeCallView() {
+    if (!opened) return;
+    clearTimeout(opened.leaving);
+    opened.follower.dispose();
+    opened.host.remove();
+    opened = undefined;
+  }
+  /** Nothing can be read in a transcript whose call was deleted, so the chat is back at once. */
+  function leaveGoneCall() {
+    if (!opened || findCall(opened.callId)) return;
+    const hadFocus = opened.host.contains(document.activeElement);
+    closeCall();
+    removeCallView();
+    if (hadFocus) focusChat();
   }
   function render() {
     if (scheduled || disposed) return;
     scheduled = true;
     queueMicrotask(() => {
-      scheduled = false;
-      if (disposed) return;
-      hydrated = true;
-      const rows = Array.from(records.values());
-      const callStarts = Array.from(calls.values());
-      const enteringSnapshot = new Set(enteringIds.keys());
-      const updatingSnapshot = new Map(
-        Array.from(updatingIds, ([id, entry]) => [id, entry.phase] as const),
-      );
-      root.render(
-        <Feed
-          rows={rows}
-          calls={callStarts}
-          enteringIds={enteringSnapshot}
-          updatingIds={updatingSnapshot}
-          empty={empty}
-          options={effectiveOptions}
-          follow={follow}
-          jump={jump}
-          pinned={pinned}
-          thinking={thinking}
-          onStage={onStage}
-        />,
-      );
+      if (scheduled) draw();
     });
   }
+  /** Shows at once what a scrolling reader needs next. */
+  function paint() {
+    flushSync(draw);
+  }
+  function draw() {
+    scheduled = false;
+    if (disposed) return;
+    hydrated = true;
+    if (options.searchButton) options.searchButton.hidden = !canSearch();
+    leaveGoneCall();
+    tableEdits.release(
+      ({ rowId, sessionId, at = since }) =>
+        !isOwn(sessionId) || (at > since && records.get(rowId!) === undefined),
+    );
+    const rows = records.rows();
+    cards ??= Array.from(calls.values());
+    const marks = {
+      enteringIds: new Set(enteringIds.keys()),
+      updatingIds: new Map(Array.from(updatingIds, ([id, entry]) => [id, entry.phase] as const)),
+    };
+    const call = opened && findCall(opened.callId);
+    root.render(
+      <Feed
+        {...marks}
+        rows={rows}
+        calls={cards}
+        outsideCalls={outsideCalls}
+        since={since}
+        range={range}
+        older={older}
+        notice={notice}
+        elsewhere={elsewhere}
+        empty={empty}
+        options={effectiveOptions}
+        follower={chat}
+        pinned={chat.pinned()}
+        onJump={jump}
+        onOlder={() => options.onOlder?.(false)}
+        onLaidOut={onLaidOut}
+        thinking={thinking}
+        sending={repeating}
+        onStage={onStage}
+        found={reading() ? undefined : found}
+        onOpenCall={(callId) => {
+          found = undefined;
+          openCall(callId);
+        }}
+      >
+        {searching &&
+          createPortal(
+            <Suspense>
+              <ChatSearch
+                rows={rows}
+                calls={cards}
+                outsideCalls={outsideCalls}
+                since={since}
+                earlier={older === "failed" ? "failed" : older && "reading"}
+                assistantName={assistantName}
+                lastQuery={query}
+                onQuery={(next) => {
+                  query = next;
+                  readForSearch();
+                }}
+                onChoose={goTo}
+                onRetry={() => options.onOlder?.(true)}
+                onClose={leaveSearch}
+              />
+            </Suspense>,
+            searching,
+          )}
+        {opened && call && (
+          <>
+            {createPortal(
+              <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={leaveCall} />,
+              opened.bar,
+            )}
+            {createPortal(
+              <Feed
+                key={opened.callId}
+                {...marks}
+                rows={
+                  "turns" in call
+                    ? call.turns
+                    : callTranscript(rows, call, callLegs.get(call.callId))
+                }
+                calls={[]}
+                empty={call.endedAt ? "Nothing was said on this call." : "Nothing said yet."}
+                options={{ ...effectiveOptions, composer: undefined, readOnly: true }}
+                follower={opened.follower}
+                pinned={opened.follower.pinned()}
+                onJump={opened.follower.jump}
+                found={found}
+              />,
+              opened.scroller,
+            )}
+          </>
+        )}
+      </Feed>,
+    );
+  }
+  let nextFill: number | undefined;
+  /** Goes on with the next frame, unless the reader is about to see the end of what is laid out. */
+  function onLaidOut() {
+    if (container.scrollTop < container.clientHeight && range.above()) return queueMicrotask(fill);
+    nextFill ??= requestAnimationFrame(() => {
+      nextFill = undefined;
+      fill();
+    });
+  }
+  /** Every row looks at the options again, for example whether its table can be edited now. */
+  function applyOptions() {
+    effectiveOptions =
+      assistantName === (options.assistantName?.trim() || "Kate")
+        ? { ...baseOptions }
+        : { ...baseOptions, assistantName };
+    render();
+  }
+  /** When the first row that the reader sees in the chat was said, unless they are at its end. */
+  function topSince(): number | undefined {
+    const key = chat.pinned() ? undefined : place.first();
+    const item = range.shown().find((candidate) => itemKey(candidate) === key);
+    if (!item) return;
+    if (item.kind === "time") return item.at;
+    if ("call" in item) return Date.parse(item.call.startedAt);
+    const row = item.kind === "row" ? item.row : item.rows[0]!;
+    return Date.parse(row.firstCreatedAt ?? "") || row.seenAt;
+  }
+  const ownCalls = () =>
+    Array.from(calls.values()).filter(({ callId }) => isOwn(callLegs.get(callId)));
   function markEntering(id: string) {
     enteringIds.set(
       id,
@@ -614,12 +1224,12 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       }, ENTERING_MARK_MS),
     );
   }
-  container.addEventListener("scroll", onScroll, { passive: true });
+  options.searchButton?.addEventListener("click", openSearch);
   render();
   return {
     append(row: ChatTimelineRow) {
       const id = row.id ?? `local:${++serial}`;
-      const previous = records.get(id);
+      const previous = records.add({ ...row, id });
       if (hydrated && !previous && isFreshRow(row.createdAt)) {
         markEntering(id);
       } else if (hydrated && previous && previous.text !== row.text && !enteringIds.has(id)) {
@@ -635,23 +1245,146 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           }, UPDATING_MARK_MS),
         });
       }
-      records.set(id, {
-        ...row,
-        id,
-        firstCreatedAt: previous?.firstCreatedAt ?? row.createdAt,
-        seenAt: previous?.seenAt ?? Date.now(),
-      });
-      if (row.forceScroll) jump();
+      // What the owner types here belongs to the chat, and also to a call that is still going on.
+      const typed =
+        row.role === "user" && row.voiceLeg === undefined && !previous && isOwn(row.sessionId);
+      const reader = reading();
+      if (typed && isFreshRow(row.createdAt)) {
+        closeSearch();
+        if (reader && findCall(reader.callId)?.endedAt) closeCall();
+      }
+      if (row.forceScroll) {
+        range.reset();
+        chat.jump();
+        shown().jump();
+      }
       render();
     },
     /**
-     * Record a voice call the app saw connect. Call it after any `clear()` for that conversation,
-     * which forgets recorded calls. Recording an `id` again changes nothing.
+     * Adds a part of the history, in any order and also if some of it is here already. What is not
+     * later than `through` waits until older parts have come, because they can go in between.
      */
-    recordCallStart(call: ChatCallStart) {
-      if (calls.has(call.id) || !Number.isFinite(Date.parse(call.startedAt))) return;
-      calls.set(call.id, call);
-      if (hydrated && isFreshRow(call.startedAt)) markEntering(`call:${call.id}`);
+    addHistory(
+      rows: readonly (ChatTimelineRow & { id: string })[],
+      added: readonly { sessionId: string; call: SessionCall }[],
+      through: number,
+    ) {
+      for (const row of rows) records.add(row);
+      for (const { sessionId, call } of added) {
+        callLegs.set(call.callId, sessionId);
+        putCall(call);
+      }
+      since = through;
+      render();
+    },
+    /**
+     * Whether there is something older than what is here. `onOlder` asks for it, and is not called
+     * again before this says `more` once more.
+     */
+    setOlder(next: Older | undefined) {
+      older = next;
+      render();
+      readForSearch();
+    },
+    /** Forgets what was shown, for the same conversation read anew. The reader stays in place. */
+    forget() {
+      records.clear();
+      calls.clear();
+      cards = undefined;
+      callLegs.clear();
+      since = Number.NEGATIVE_INFINITY;
+      clearMotionMarks();
+      render();
+    },
+    /** The leg this device writes to, or a new account of where the others are. */
+    setLegs(own: string | undefined) {
+      ownLeg = own;
+      applyOptions();
+    },
+    /** What the chat says about itself, like that it is loading or out of reach. */
+    setNotice(text: string | undefined) {
+      if (notice === text) return;
+      notice = text;
+      render();
+    },
+    /** What runs or waits on legs that other devices hold. */
+    setElsewhere(work: readonly WorkElsewhere[]) {
+      if (!elsewhere.length && !work.length) return;
+      elsewhere = work;
+      render();
+    },
+    hasCall: (callId: string) => calls.has(callId),
+    /**
+     * When the row at the top of the view was said, unless the reader is at the end. A transcript
+     * they read can be of a call that is further back than the chat behind it.
+     */
+    readingSince(): number | undefined {
+      const reader = reading();
+      const call = reader && findCall(reader.callId);
+      return call ? Math.min(Date.parse(call.startedAt), topSince() ?? Infinity) : topSince();
+    },
+    /** Goes to a row, or to the call it was part of. Returns whether the chat shows it. */
+    show(id: string): boolean {
+      cards ??= Array.from(calls.values());
+      const row = records.get(id);
+      const at =
+        row &&
+        shownIn(entriesSince(withCallCards(records.rows(), cards, outsideCalls), since), row);
+      if (at === undefined) return false;
+      closeSearch();
+      closeCall();
+      range.around((item) => showsRow(item, at));
+      found = { id: at, terms: [] };
+      render();
+      return true;
+    },
+    /** The row that an event of a leg made, or else the one closest to that time. */
+    rowAt(said: Parameters<typeof records.at>[0]) {
+      const ids = new Set(readable(records.rows()).map(({ id }) => id));
+      return records.at(said, (id) => ids.has(id));
+    },
+    /**
+     * Shows a voice call as one card in place of its spoken turns, or updates that card. Call it
+     * after any `clear()` for that conversation, which forgets its calls.
+     */
+    setCall(call: SessionCall, sessionId?: string) {
+      if (hydrated && !calls.has(call.callId) && isFreshRow(call.startedAt))
+        markEntering(cardId(call));
+      putCall(call);
+      callLegs.set(call.callId, sessionId ?? callLegs.get(call.callId));
+      render();
+    },
+    /**
+     * Shows exactly these calls with other people, which only this screen gets. One that is not
+     * among them any more goes at once, also from an open transcript.
+     */
+    setOutsideCalls(next: readonly OutsideCall[]) {
+      const callId = document.activeElement?.closest<HTMLElement>("[data-call-id]")?.dataset.callId;
+      outsideCalls = next;
+      leaveGoneCall();
+      if (callId && !findCall(callId)) focusChat();
+      render();
+    },
+    /** Whether a card of this device still waits for its call to end or for its brief. */
+    awaitingCall: () => ownCalls().some((call) => !call.endedAt || call.brief.state === "writing"),
+    /**
+     * Their voice stopped here. The daemon's own account replaces this once it is reachable, and
+     * `briefDue` says that it will be asked for.
+     */
+    endLiveCalls({ briefDue = false } = {}) {
+      for (const call of ownCalls())
+        if (!call.endedAt)
+          putCall({
+            ...call,
+            endedAt: new Date().toISOString(),
+            ...(briefDue && { brief: { state: "writing" } }),
+          });
+      render();
+    },
+    /** The daemon is out of reach, so a brief it still writes has to be asked for again. */
+    stopAwaitingBriefs() {
+      for (const call of ownCalls())
+        if (call.brief.state === "writing") putCall({ ...call, brief: { state: "missing" } });
       render();
     },
     /** `onStage`: the call stage shows this status, so the transcript does not repeat it. */
@@ -662,15 +1395,17 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       onStage = stage;
       render();
     },
+    /** The failed requests that are on their way from this device to be sent again. */
+    sendingAgain(taskIds: ReadonlySet<string>) {
+      if (!taskIds.size && !repeating.size) return;
+      repeating = taskIds;
+      render();
+    },
     setAssistantName(name: string) {
       const next = name.trim() || "Kate";
       if (next === assistantName) return;
       assistantName = next;
-      effectiveOptions =
-        next === (options.assistantName?.trim() || "Kate")
-          ? options
-          : { ...options, assistantName: next };
-      render();
+      applyOptions();
     },
     clear(message?: string) {
       thinking = undefined;
@@ -678,19 +1413,42 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       hydrated = false;
       records.clear();
       calls.clear();
+      cards = undefined;
+      callLegs.clear();
+      range.reset();
+      since = Number.NEGATIVE_INFINITY;
+      older = undefined;
+      notice = undefined;
+      elsewhere = [];
+      outsideCalls = [];
+      query = "";
+      found = undefined;
+      closeSearch();
+      closeCall();
+      removeCallView();
       clearMotionMarks();
+      tableEdits.clear();
       empty = message;
-      lastFollowTop = 0;
-      setPinned(true);
+      chat.reset();
       render();
     },
-    /** Whether the newest row is in view. */
-    atLatest: () => pinned,
-    jumpToLatest: jump,
+    /**
+     * Whether the newest message is in view. Of a long one that is also its beginning, away from
+     * the end of the chat.
+     */
+    isRead: () => atLatest() || (!searching && !reading() && showsNewest()),
+    search: openSearch,
+    jumpToLatest: () => (reading() ? shown().jump() : jump()),
     destroy() {
       disposed = true;
       clearMotionMarks();
+      clearTimeout(filling);
+      if (nextFill !== undefined) cancelAnimationFrame(nextFill);
       container.removeEventListener("scroll", onScroll);
+      chat.dispose();
+      removeCallView();
+      searching?.remove();
+      options.searchButton?.removeEventListener("click", openSearch);
       root.unmount();
       container.classList.remove("chat-timeline");
     },

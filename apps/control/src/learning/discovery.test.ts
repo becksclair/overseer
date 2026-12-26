@@ -348,7 +348,7 @@ test("a fresh Brain conversation finds a procedure, reads it and answers, withou
     await manager.close();
     await provider.stop();
   }
-}, 15_000);
+});
 
 test("owner-authored procedure activates turn-scoped model/effort override and restores defaults; learned skills never elevate", async () => {
   const workspace = project();
@@ -469,4 +469,4 @@ test("owner-authored procedure activates turn-scoped model/effort override and r
     await manager.close();
     await provider.stop();
   }
-}, 20_000);
+});

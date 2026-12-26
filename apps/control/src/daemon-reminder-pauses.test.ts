@@ -7,7 +7,6 @@ import { DaemonReminderMoves, DaemonReminderPauses } from "./daemon-reminder-pau
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { scope } from "./daemon-tool-fixture.ts";
-import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 
 const current = () => scope;
 const MINUTE = 60_000;
@@ -163,18 +162,37 @@ test("a reminder that changed after the card was shown is not paused", () => {
       change(context, id);
       const changed = row(id);
       const history = items();
-      expect(pauses.respond(respond(pause.approvalId, `approve-${label}`), current)).toEqual({
-        duplicate: false,
-        outcome: { status: "failed", eventRefs: [] },
-      });
-      expect(ledger.database.query("SELECT status FROM daemon_reminder_pauses").get()).toEqual({
-        status: "stale",
-      });
+      const approve = () => pauses.respond(respond(pause.approvalId, `approve-${label}`), current);
+      // Once the slot has come, the card's own deadline has passed with it.
+      if (context.clock.now >= DUE) expect(approve).toThrow("Reminder pause expired");
+      else {
+        expect(approve()).toEqual({
+          duplicate: false,
+          outcome: { status: "failed", eventRefs: [] },
+        });
+        expect(ledger.database.query("SELECT status FROM daemon_reminder_pauses").get()).toEqual({
+          status: "stale",
+        });
+      }
       expect(row(id)).toEqual(changed);
       expect(items()).toEqual(history);
     } finally {
       ledger.close();
     }
+  }
+});
+
+test("a pause's wait ends when the slot it would pause comes due", async () => {
+  const { ledger, pauses, clock, daily, proposed } = open();
+  try {
+    // The card opens a minute before the slot, so its usual two minutes would outlast it.
+    const pause = proposed(daily());
+    expect(pause.expiresAt).toBe(DUE);
+    const waiting = pauses.awaitDecision(pause.approvalId, { isCurrent: () => true });
+    clock.now = DUE;
+    expect(await waiting).toMatchObject({ outcome: "expired" });
+  } finally {
+    ledger.close();
   }
 });
 
@@ -382,47 +400,4 @@ test("after reconnect the owner sees only a settled outcome, never the old pendi
   } finally {
     ledger.close();
   }
-});
-
-test("Control offers pause_reminder only to a typed admin desktop brain run that shows the card", async () => {
-  let collision = false;
-  await using control = toolService(
-    { portableRead: shadowingPlugin(() => (collision ? ["pause_reminder"] : [])).portableRead },
-    "Pause the synthetic reminder",
-  );
-  const { ledger, connect, offered } = control;
-  const cards = { reminderPauseCards: 1 };
-  const pauseTools = (sessionId: string, trigger?: "user" | "read-only") =>
-    offered(sessionId, trigger)
-      .tools.filter(({ name }) => name === "pause_reminder")
-      .map(({ description }) => description);
-  await connect("pause-android", "android", cards);
-  expect(pauseTools("pause-android")).toEqual([]);
-  control.finish("pause-android");
-
-  ledger.operatorDriver = "t3";
-  await connect("pause-t3", "desktop", cards);
-  expect(pauseTools("pause-t3")).toEqual([]);
-  control.finish("pause-t3");
-  ledger.operatorDriver = "brain";
-
-  await connect("pause-legacy", "desktop");
-  expect(pauseTools("pause-legacy")).toEqual([]);
-  control.finish("pause-legacy");
-
-  await connect("pause-admin", "desktop", cards);
-  // Voice delegations and attachment tasks bind as read-only.
-  expect(pauseTools("pause-admin", "read-only")).toEqual([]);
-  expect(pauseTools("pause-admin")).toHaveLength(1);
-  // A portable tool can't take the name: the whole portable set is dropped instead.
-  collision = true;
-  expect(pauseTools("pause-admin")).toHaveLength(1);
-  expect(pauseTools("pause-admin")[0]).not.toBe("Fixture collision");
-  expect(
-    await offered("pause-admin").invoke(
-      "pause_reminder",
-      { reminderId: crypto.randomUUID() },
-      { toolCallId: "pause-fixture" },
-    ),
-  ).toMatchObject({ kind: "denied" });
 });

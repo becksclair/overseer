@@ -11,7 +11,8 @@ const json = (value: unknown, status = 200) => Response.json(value, { status });
 const errorResponse = (code: string, message: string, status = 400) =>
   json({ error: { code, message } }, status);
 
-const busy = (error: unknown) =>
+/** Another process holds the ledger. */
+export const busy = (error: unknown) =>
   error instanceof SQLiteError &&
   /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "");
 

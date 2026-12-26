@@ -9,7 +9,6 @@ import json
 import math
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,8 @@ from uuid import uuid4
 
 import grpc
 from websockets.sync.client import connect
+
+from lab_ledger import open_ledger
 
 RATE = 24000
 PACKET = RATE // 50  # 20 ms of PCM
@@ -435,11 +436,7 @@ def run(args):
     }
     # A disposable self-test ledger contains one voice session. Its final transcript can
     # arrive before the last audio plays, so pair it with the independent speaker capture.
-    ledger = (
-        closing(sqlite3.connect(args.ledger.resolve().as_uri() + "?mode=ro", uri=True))
-        if args.ledger
-        else nullcontext(None)
-    )
+    ledger = closing(open_ledger(args.ledger)) if args.ledger else nullcontext(None)
     with ledger as db, grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
 
         def last_assistant_sequence():

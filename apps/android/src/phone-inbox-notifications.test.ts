@@ -26,7 +26,7 @@ test("Android notification bridge syncs authorized snapshots and clears only whe
 
   expect(plugin).toContain('plugin.notifyListeners("phoneInboxAction", new JSObject())');
   expect(plugin).toContain(
-    "PhoneInboxNotifications.clear(getContext());\n        WearPhoneService.clearEnrollment",
+    "() -> PhoneInboxNotifications.clear(getContext()),\n            () -> WearPhoneService.clearEnrollment",
   );
 
   expect(main).toContain("Native.syncPhoneInboxNotifications({ snapshot, read })");
@@ -38,8 +38,8 @@ test("Android notification bridge syncs authorized snapshots and clears only whe
   const clearing = [...main.matchAll(/deactivatePhoneInbox\("([^"]+)", \{ clearNotifications/gu)];
   expect(clearing.map(([, reason]) => reason)).toEqual([
     "Phone inbox authorization lost.",
+    "This device was removed.",
     "Phone inbox unavailable.",
-    "This phone was revoked.",
   ]);
   // Closing the app must not take a waiting result off the lock screen.
   const destroyed = plugin.match(/void handleOnDestroy\(\) \{([\s\S]*?)\n    \}/)?.[1];
@@ -86,11 +86,11 @@ test("ACTION_PHONE_INBOX is consumed once from a resumed activity without direct
   expect(consumeMethod).not.toContain("PhoneInboxNotifications.consume");
 });
 
-test("a tapped notification connects a cold app without taking over another conversation", async () => {
+test("a tapped notification of a cold app waits for the connection that the app makes", async () => {
   const main = await source("./main.ts");
   const open = main.match(/async function openPhoneInboxAction\(\)[^{]*\{([\s\S]*?)\n\}/)?.[1];
-  expect(open).toContain("if (await phoneInboxOpener.take()) await openThread();");
-  expect(open).not.toContain("lastResumableThread()");
+  expect(open).toContain("if (!thread.ready) await phoneInboxOpener.take();");
+  expect(open).not.toContain("legConnection");
   expect(main).toMatch(
     /discardCapture: discardScreen,\n  \}\);\n  await openPhoneInboxAction\(\);/u,
   );

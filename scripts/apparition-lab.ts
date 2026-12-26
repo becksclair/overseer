@@ -1,6 +1,10 @@
+import type { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
+import { labDatabase } from "./lab-wall.ts";
+
+/** Where the lab's display server listens on this computer. */
+export const APPARITION_PORT = 49294;
 
 export async function setupApparitionLab(home: string, directory: string) {
   const plugin = join(home, ".overseer", "plugins", "apparition");
@@ -24,7 +28,7 @@ export async function setupApparitionLab(home: string, directory: string) {
       mcpServers: {
         apparition: {
           type: "streamable-http",
-          url: "http://127.0.0.1:49294/mcp",
+          url: `http://127.0.0.1:${APPARITION_PORT}/mcp`,
           headers: { Authorization: "Bearer " + bearer },
         },
       },
@@ -45,7 +49,8 @@ export function labUsage(ledger: Database) {
 export function guardLabCall(database: string, stop: () => void) {
   const start = Date.now();
   function sample() {
-    const ledger = new Database(database, { readonly: true });
+    // The daemon writes this folder while the call runs.
+    const ledger = labDatabase(database);
     try {
       ledger.exec("PRAGMA busy_timeout=1000");
       return labUsage(ledger);

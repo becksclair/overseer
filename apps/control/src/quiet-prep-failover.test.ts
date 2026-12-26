@@ -24,9 +24,9 @@ import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { type QuietPrepBrain, type QuietPrepFallback, runQuietPrepChild } from "./quiet-prep.ts";
 
-const CONVERSATION = "Her: Inma's birthday is on Saturday the 29th.\nKate: Anything planned?";
-const QUOTE = '"Inma\'s birthday is on Saturday the 29th."';
-const BRIEF = 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)';
+const CONVERSATION = "Her: Irma's birthday is on Saturday the 29th.\nKate: Anything planned?";
+const QUOTE = '"Irma\'s birthday is on Saturday the 29th."';
+const BRIEF = 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)';
 const CODEX: OperatorModelSelection = { instanceId: "openai-codex", model: "m", options: [] };
 const ANTHROPIC: OperatorModelSelection = { instanceId: "anthropic", model: "m", options: [] };
 
@@ -242,6 +242,7 @@ describe("quietPrep static fallback", () => {
       expect(await run(primary.brain, { brain: backup.brain, claims })).toEqual({
         completed: true,
         brief: BRIEF,
+        sources: "unknown",
       });
       expect([primary.sent, backup.sent.length]).toEqual([[], 1]);
       expect(rows()).toMatchObject([
@@ -477,13 +478,13 @@ describe("quietPrep fallback over loopback", () => {
           policyBlocked: () => false,
         },
       });
-    expect(await once()).toEqual({ completed: true, brief: BRIEF });
+    expect(await once()).toEqual({ completed: true, brief: BRIEF, sources: [] });
     expect(await once()).toEqual({ completed: false, unsent: true });
     expect([primary.fixture.requests.length, backup.fixture.requests.length]).toEqual([0, 1]);
     expect(rows()).toMatchObject([
       { route: "fallback", primary_reason: "credential-missing", outcome: "completed" },
     ]);
     // Receipts carry identifiers and enums only: nothing from the conversation or the reply.
-    expect(JSON.stringify(rows())).not.toContain("Inma");
+    expect(JSON.stringify(rows())).not.toContain("Irma");
   });
 });

@@ -5,6 +5,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { GIVE_UP_MS } from "../packages/test-support/src/index.ts";
 import { DesktopAccess } from "../apps/control/src/desktop-access.ts";
 import { bindDesktop } from "../apps/control/src/desktop-binding.ts";
 import { noteBrain, noteLive } from "../apps/control/src/diagnostic-sources.ts";
@@ -206,7 +207,7 @@ async function failingCall(root: string, log: boolean) {
         progress() {},
         stopped() {},
       });
-      const events = await operator.events(AbortSignal.timeout(5000));
+      const events = await operator.events(AbortSignal.timeout(GIVE_UP_MS));
       await operator.dispatch(
         { kind: "prompt", commandId: "command", text: request.question },
         { tools: withToolDiagnostics(tools, task) },

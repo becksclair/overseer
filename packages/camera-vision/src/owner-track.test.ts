@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createOwnerTracker,
   type OwnerFrame,
   type OwnerTrackObservation,
   type OwnerEvidence,
 } from "./owner-track.ts";
+
+ownClock();
 
 const box = (x: number, w = 0.16) => ({ xMin: x - w / 2, xMax: x + w / 2, yMin: 0.2, yMax: 0.65 });
 function fixture(send?: (hint: OwnerEvidence) => Promise<boolean>) {

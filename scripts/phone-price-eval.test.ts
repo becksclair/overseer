@@ -734,7 +734,7 @@ test("offline replay stays unverified until someone assesses that recording", as
   expect(swapped.text).toContain("fail evidence:audio");
   expect(swapped.text).toContain("the assessment is for different audio");
   expect(swapped.code).toBe(1);
-}, 60_000);
+});
 
 test("offline replay fails a booking made while only asking", async () => {
   const { dir, message, replay } = await savedCall(
@@ -757,7 +757,7 @@ test("offline replay fails a booking made while only asking", async () => {
   expect(text).toContain("pass authorization:post-call-review");
   expect(text).toContain("fail venue:commitment");
   expect(code).toBe(1);
-}, 60_000);
+});
 
 test("a replay without the saved review stops instead of grading another path", async () => {
   const { dir, replay } = await savedCall("unreviewed", "price", priceCall, phoneTools);
@@ -766,7 +766,7 @@ test("a replay without the saved review stops instead of grading another path", 
   const { code, text } = replay();
   expect(text).toContain("No saved review");
   expect(code).toBe(1);
-}, 60_000);
+});
 
 test("a group total is a valid quote without a fabricated unit price", () => {
   const terms = { pricePerPerson: "not-stated", total: 44, noticeHours: 1 };

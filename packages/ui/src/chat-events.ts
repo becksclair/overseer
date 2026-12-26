@@ -1,4 +1,11 @@
-import { voiceWorkStatusLabel, type VoiceWorkStatus, type EventEnvelope } from "@overseer/protocol";
+import {
+  callQuestionTurnId,
+  ownerMessageEventId,
+  voiceTurnLeg,
+  voiceWorkStatusLabel,
+  type VoiceWorkStatus,
+  type EventEnvelope,
+} from "@overseer/protocol";
 import { activeSubagent, type ChatTimelineRow } from "./chat/model";
 import { renderHaloWorkLabel, usesHaloWorkLabel } from "./halo-work-label.ts";
 
@@ -12,7 +19,16 @@ export function operatorTask(event: EventEnvelope): string | undefined {
 }
 
 /** A request that waits, and how it begins. */
-export type HeldTask = { taskId: string; title: string };
+export type HeldTask = {
+  taskId: string;
+  title: string;
+  /** It is being cancelled. */
+  isEnding?: boolean;
+  /** This device could not store its files, so they do not survive closing the app. */
+  isLosingFiles?: boolean;
+  /** Files omitted from an otherwise successful save. */
+  unstoredFiles?: string[];
+};
 
 /**
  * The requests a session holds until T3 Code answers or their turn comes, oldest first. They do
@@ -52,12 +68,32 @@ export function createHeldTasks() {
   };
 }
 
+const CALL_QUESTION_ID = ownerMessageEventId(callQuestionTurnId(""));
+
+/** What the daemon wrote about a call. The assistant did not say it. */
+function callReport(eventId: string, text: string) {
+  const end = text.indexOf("\n");
+  if (end < 0 || !eventId.startsWith(CALL_QUESTION_ID))
+    return { speaker: "Call report", text, verbatim: true as const };
+  // Of the heading for the models, only the urgency and who the call is with are left: "… (Name):".
+  const name = text.indexOf(" (");
+  const question = text.startsWith("[URGENT] ") ? "Urgent question" : "Question";
+  return {
+    speaker: `${question} about a call${name >= 0 ? text.slice(name, end - 1) : ""}`,
+    text: text.slice(end + 1),
+    verbatim: true as const,
+  };
+}
+
 /** The same persisted event produces the same rows during live delivery and replay. */
 export function createChatProjection() {
   let activeTaskId: string | undefined;
   const captions = new Map<string, string>();
   let review: string | undefined;
   const replies = new Map<string, string[]>();
+  /** The tasks that showed the owner something, and those that still wait to start. */
+  const answered = new Set<string>();
+  const waiting = new Set<string>();
   const activeChildren = new Map<string, Map<string, ChatTimelineRow>>();
   function finishTask(taskId?: string): ChatTimelineRow[] {
     if (!taskId) return [];
@@ -67,6 +103,8 @@ export function createChatProjection() {
       review = undefined;
     }
     replies.delete(taskId);
+    answered.delete(taskId);
+    waiting.delete(taskId);
     const children = activeChildren.get(taskId);
     activeChildren.delete(taskId);
     const final: ChatTimelineRow[] = [];
@@ -82,34 +120,53 @@ export function createChatProjection() {
       activeTaskId = started;
     }
     const key = { id: event.eventId, taskId: event.taskId, createdAt: event.createdAt };
+    const voiceLeg = voiceTurnLeg(event.eventId);
+    const spoken = voiceLeg === undefined ? {} : { voiceLeg };
     const activity = (text: string): ChatTimelineRow => ({ ...key, role: "activity", text });
     switch (event.type) {
       case "UserTurnFinal":
-        return [{ ...key, role: "user", text: event.payload.text }];
+        return [{ ...key, ...spoken, role: "user", text: event.payload.text }];
       case "AssistantTurnFinal": {
+        // A reply that was all for the voice says nothing here.
+        if (!event.payload.text) return [];
         const taskId = event.taskId ?? (event.source === "operator" ? activeTaskId : undefined);
         if (taskId) {
+          answered.add(taskId);
           const parts = replies.get(taskId);
           if (parts) parts.push(event.payload.text);
           else replies.set(taskId, [event.payload.text]);
         }
-        if (event.payload.displayed) return [];
-        return [{ ...key, taskId, role: "assistant", text: event.payload.text }];
+        // The daemon wrote it for this screen, or a TaskDisplay showed it.
+        const { text, displayed } = event.payload;
+        if (displayed && event.source !== "system") return [];
+        return [
+          {
+            ...key,
+            ...spoken,
+            taskId,
+            role: "assistant",
+            text,
+            ...(displayed && callReport(event.eventId, text)),
+          },
+        ];
       }
       case "TaskDisplay":
+        if (event.taskId) answered.add(event.taskId);
         return [
           { ...key, role: "assistant", text: event.payload.text, assets: event.payload.assets },
         ];
       case "TaskAccepted": {
-        const submission = event.payload.submission;
-        // A held request says why it waits, and that it started, as progress.
-        const accepted = event.payload.queued ? [] : [activity("Started working")];
-        if (!submission || (!submission.text && !submission.attachments.length)) return accepted;
+        const { submission, queued } = event.payload;
+        // That it runs is not said here. The chat shows it while it lasts.
+        if (queued && event.taskId) waiting.add(event.taskId);
+        if (!submission || (!submission.text && !submission.attachments.length)) return [];
         return [
           {
             ...key,
             id: event.eventId + ":submission",
             role: "user",
+            typed: true,
+            ...(event.payload.repeats && { repeats: event.payload.repeats }),
             text: submission.text,
             assets: submission.attachments.map(({ id, filename: title, mime }) => ({
               id,
@@ -124,7 +181,6 @@ export function createChatProjection() {
                     : "file",
             })),
           },
-          ...accepted,
         ];
       }
       case "TaskProgress": {
@@ -152,9 +208,15 @@ export function createChatProjection() {
           } else children?.delete(child.id);
           return [row];
         }
+        const wasWaiting = event.taskId !== undefined && waiting.has(event.taskId);
+        if (event.payload.started && event.taskId) waiting.delete(event.taskId);
         return [
           {
             ...activity(event.payload.message),
+            // A held request was sent. If that is uncertain, the event has another ID and says so.
+            ...(event.eventId.startsWith("started:")
+              ? { isMark: true as const }
+              : wasWaiting && !event.payload.started && { isWaiting: true as const }),
             ...(event.payload.itemId ? { id: `${event.taskId}:work:${event.payload.itemId}` } : {}),
             detail: event.payload.detail,
           },
@@ -166,19 +228,25 @@ export function createChatProjection() {
       case "TaskCompleted": {
         const reply = event.taskId ? replies.get(event.taskId) : undefined;
         const summary = event.payload.summary;
-        const completion: ChatTimelineRow =
-          summary && !reply?.includes(summary) && summary !== reply?.join("\n\n")
-            ? { ...key, role: "assistant", text: summary }
-            : activity("Completed");
-        return [...finishTask(event.taskId), completion];
+        const isNew = summary && !reply?.includes(summary) && summary !== reply?.join("\n\n");
+        const wasAnswered = event.taskId !== undefined && answered.has(event.taskId);
+        const completion: ChatTimelineRow = isNew
+          ? { ...key, role: "assistant", text: summary }
+          : { ...activity("Completed"), ...(wasAnswered && { isMark: true }) };
+        return [...finishTask(event.taskId), { ...completion, endsTask: true }];
       }
       case "TaskCancelled":
-        return [...finishTask(event.taskId), activity(event.payload.reason || "Cancelled")];
-      case "TaskFailed":
         return [
           ...finishTask(event.taskId),
-          { ...key, role: "error", text: event.payload.message },
+          { ...activity(event.payload.reason || "Cancelled"), endsTask: true },
         ];
+      case "TaskFailed": {
+        const { message: text, sendAgain } = event.payload;
+        return [
+          ...finishTask(event.taskId),
+          { ...key, role: "error", text, endsTask: true, ...(sendAgain && { sendAgain }) },
+        ];
+      }
       case "SessionError":
         if (event.taskId) replies.delete(event.taskId);
         return [{ ...key, role: "error", text: event.payload.message }];
@@ -198,6 +266,8 @@ export function createChatProjection() {
       review = undefined;
       activeTaskId = undefined;
       replies.clear();
+      answered.clear();
+      waiting.clear();
       activeChildren.clear();
     },
   };

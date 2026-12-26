@@ -15,6 +15,8 @@ import {
   type CodeModeTool,
 } from "@overseer/brain-operator/codemode";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { joinSources } from "@overseer/protocol";
+import { pluginSources } from "./source-labels.ts";
 import { z } from "zod";
 import type { BrainSubagentStore } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
@@ -22,7 +24,11 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
-import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
+import type {
+  OwnerAnswer,
+  PortableMcpCallAuthorization,
+  PortableMcpPool,
+} from "./portable-mcp-pool.ts";
 import {
   portablePluginAvailableInSession,
   readPortablePluginReferenceContent,
@@ -32,6 +38,7 @@ import {
 import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
+import { MESSAGE_ANSWERED } from "./worker-results.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -234,7 +241,8 @@ const SEND_GRACE_MS = 15_000;
 
 function scriptClock(limitMs: number) {
   const expired = new AbortController();
-  const expire = () => expired.abort();
+  const expire = () =>
+    expired.abort(new DOMException("The script ran out of time.", "TimeoutError"));
   let left = limitMs;
   let since = performance.now();
   let timer = setTimeout(expire, left);
@@ -271,6 +279,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   authorize?: PortableMcpCallAuthorization;
   /** Files the worker may pass to a tool by reference. */
   files?: readonly HandedFile[];
+  /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
+  noteUse?: () => (plugin: string, worked: boolean) => void;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
   /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
@@ -447,10 +457,13 @@ export async function createPluginSubagentRuntime(
 
   const warmNamespace = async (binding: NamespaceBinding, signal?: AbortSignal): Promise<void> => {
     if (binding.warmed) return;
-    const tools = await pool.listTools(
-      { plugin: binding.plugin.name, server: binding.serverName },
-      { signal },
-    );
+    const noteUse = options.noteUse?.();
+    const tools = await pool
+      .listTools({ plugin: binding.plugin.name, server: binding.serverName }, { signal })
+      .catch((error: unknown) => {
+        noteUse?.(binding.plugin.name, false);
+        throw error;
+      });
     binding.tools = tools;
     binding.warmed = true;
   };
@@ -650,7 +663,7 @@ export async function createPluginSubagentRuntime(
               reason: `Skill "${parsed.data.skill}" not found in plugin "${pkg.name}".`,
             };
           }
-          return { kind: "untrusted", source: "portable-mcp", data: loaded };
+          return { kind: "untrusted", source: "portable-mcp", sourceLabels: [], data: loaded };
         } catch (error) {
           return {
             kind: "denied",
@@ -693,6 +706,7 @@ export async function createPluginSubagentRuntime(
           return {
             kind: "untrusted",
             source: "portable-mcp",
+            sourceLabels: [],
             data: {
               plugin: pkg.name,
               skill: skillMeta.name,
@@ -725,6 +739,9 @@ export async function createPluginSubagentRuntime(
         }
 
         const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
+        const called = new Set<string>();
+        /** A plugin's answer says nothing of the card, and a script can drop what an error says. */
+        const ownerApprovals: { tool: string; at: string; answer: string; cameTo?: string }[] = [];
         const started = performance.now();
 
         const clock = scriptClock(runTimeoutMs);
@@ -781,16 +798,28 @@ export async function createPluginSubagentRuntime(
               }
             }
 
+            called.add(pkg.name);
+            const noteUse = options.noteUse?.();
+            const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
-            const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
+            let cameTo: Promise<void> | undefined;
+            /** What this run read is recorded only once it is over. */
+            const drawnOn = () =>
+              joinSources([
+                store.drawnOnBy(agentId, voiceSessionId),
+                ...[...called].map(pluginSources),
+              ]);
+            const authorize: PortableMcpCallAuthorization | undefined = options.authorize
               ? async (invocation) => {
                   const asks = invocation.decision === "require_approval";
                   if (asks) resumeClock ??= clock.hold();
                   let refusal: string | undefined;
+                  let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
                     ...(asks && {
+                      ...(invocation.message && { author: { agentId, sources: drawnOn() } }),
                       signal: AbortSignal.any([
                         asking.signal,
                         ...(invocation.signal ? [invocation.signal] : []),
@@ -800,7 +829,36 @@ export async function createPluginSubagentRuntime(
                       refusal = reason;
                       invocation.refuse?.(reason);
                     },
+                    answered(given) {
+                      answer = given;
+                    },
                   });
+                  const at = new Date().toISOString();
+                  if (answer) {
+                    const { outcome, approvalId, to, says } = answer;
+                    const approval: (typeof ownerApprovals)[number] = {
+                      tool: invocation.tool.name,
+                      at,
+                      answer: says,
+                    };
+                    ownerApprovals.push(approval);
+                    const card = {
+                      id: approvalId ?? crypto.randomUUID(),
+                      plugin: invocation.plugin,
+                      tool: invocation.tool.name,
+                      sendsMessage: !!invocation.message,
+                      ...(invocation.message && { saysWhatSentMeans: true as const }),
+                      ...(to && { to }),
+                      at,
+                    };
+                    store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
+                    if (approved)
+                      cameTo = invocation.outcome?.then((state) => {
+                        if (card.sendsMessage && state === "done")
+                          approval.cameTo = `${MESSAGE_ANSWERED}.`;
+                        store.noteOwnerCard(agentId, voiceSessionId, { ...card, state });
+                      });
+                  }
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -812,6 +870,7 @@ export async function createPluginSubagentRuntime(
                         invocation.tool.annotations?.destructiveHint !== false,
                       permissionTier: invocation.permissionTier,
                       approved,
+                      ...(answer && invocation.isCardForFollowUp && { isCardForFollowUp: true }),
                       ...(refusal && { refusal }),
                     });
                     store.appendEvent(agentId, voiceSessionId, "approval", approvalDetail);
@@ -824,6 +883,9 @@ export async function createPluginSubagentRuntime(
                   return approved;
                 }
               : undefined;
+            const wrappedAuthorize =
+              authorize &&
+              Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
 
             let outcome;
             try {
@@ -836,12 +898,14 @@ export async function createPluginSubagentRuntime(
                 matched.name,
                 input ?? {},
                 {
-                  signal: toolCtx.signal,
+                  // The sandbox does not say why it stops, and a deadline says more than a cancel.
+                  signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
                   ...(options.files && { files: options.files }),
                 },
               );
             } catch (error) {
+              noteUse?.(pkg.name, false);
               const durationMs = Math.round(performance.now() - callStarted);
               const authRequired = error instanceof PortableMcpAuthRequiredError;
               const message = error instanceof Error ? error.message : String(error);
@@ -849,6 +913,7 @@ export async function createPluginSubagentRuntime(
                 plugin: pkg.name,
                 server: bindingForNs.serverName,
                 tool: matched.name,
+                ...mayChange,
                 isError: true,
                 authRequired,
                 error: message,
@@ -859,12 +924,15 @@ export async function createPluginSubagentRuntime(
               throw error;
             } finally {
               resumeClock?.();
+              await cameTo;
             }
+            noteUse?.(pkg.name, !outcome.isError);
 
             const detail = sanitizeEventPayload({
               plugin: pkg.name,
               server: bindingForNs.serverName,
               tool: matched.name,
+              ...mayChange,
               argKeys:
                 args && typeof args === "object" && !Array.isArray(args)
                   ? Object.keys(args as Record<string, unknown>)
@@ -946,11 +1014,13 @@ export async function createPluginSubagentRuntime(
         return {
           kind: "untrusted",
           source: "portable-mcp",
+          sourceLabels: joinSources([...called].map(pluginSources)),
           data: {
             ok: result.ok,
             ...(result.ok ? { value: result.value } : { error: result.error }),
             output: result.output,
             calls: result.calls,
+            ...(ownerApprovals.length > 0 && { ownerApprovals }),
             ...(autoLoadedThisRun.length > 0 && { autoLoadedSkills: autoLoadedThisRun }),
             ...(storeWarning && { storeWarning }),
           },

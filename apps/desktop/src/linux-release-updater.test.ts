@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
 import type { BrowserWindow } from "electron";
 import {
   deriveEd25519PublicKeyFromPrivatePem,
@@ -252,29 +253,32 @@ describe("linux-release-updater", () => {
     expect(await readFile(join(installRoot, "Helpers/overseerd"), "utf8")).toBe("new-daemon");
 
     // Active slow stream that keeps sending chunks past stall timeout succeeds.
-    const third = Math.floor(bytes.byteLength / 3);
-    const activeSlowFetch = (async () =>
-      new Response(
-        new ReadableStream({
-          async start(controller) {
-            controller.enqueue(bytes.subarray(0, third));
-            await Bun.sleep(45);
-            controller.enqueue(bytes.subarray(third, third * 2));
-            await Bun.sleep(45);
-            controller.enqueue(bytes.subarray(third * 2));
-            controller.close();
-          },
-        }),
-        { status: 200 },
-      )) as unknown as typeof fetch;
-    const slowStaged = await stageLinuxUpdate({
-      feed,
-      installRoot,
-      fetchImpl: activeSlowFetch,
-      downloadStallTimeoutMs: 75,
-      downloadMaxDurationMs: 2_000,
-    });
-    await rm(slowStaged.stageRoot, { recursive: true, force: true });
+    {
+      using timers = stoppedClock();
+      const third = Math.floor(bytes.byteLength / 3);
+      const activeSlowFetch = (async () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              controller.enqueue(bytes.subarray(0, third));
+              await timers.pass(45);
+              controller.enqueue(bytes.subarray(third, third * 2));
+              await timers.pass(45);
+              controller.enqueue(bytes.subarray(third * 2));
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        )) as unknown as typeof fetch;
+      const slowStaged = await stageLinuxUpdate({
+        feed,
+        installRoot,
+        fetchImpl: activeSlowFetch,
+        downloadStallTimeoutMs: 75,
+        downloadMaxDurationMs: 2_000,
+      });
+      await rm(slowStaged.stageRoot, { recursive: true, force: true });
+    }
 
     // Stalled stream that stops delivering chunks aborts at the stall timeout.
     const stalledFetch = (async () =>
@@ -292,7 +296,8 @@ describe("linux-release-updater", () => {
         installRoot,
         fetchImpl: stalledFetch,
         downloadStallTimeoutMs: 50,
-        downloadMaxDurationMs: 2_000,
+        // Only the stall can end it.
+        downloadMaxDurationMs: 2 ** 31 - 1,
       }),
     ).rejects.toThrow();
   });

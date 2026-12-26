@@ -3,6 +3,9 @@ import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@oversee
 export type AndroidThread = { sessionId: string; provider: VoiceProvider };
 type Bootstrap = AndroidThread & { mode: "start" | "resume"; afterSequence: number };
 
+/** The daemon does not connect this device to the thread, for example because it is gone. */
+export class ThreadRefused extends Error {}
+
 /** A thread owns its replay cursor and control epoch independently of a microphone or call. */
 export class AndroidThreadConnection {
   target?: AndroidThread;
@@ -15,20 +18,17 @@ export class AndroidThreadConnection {
     reject(error: Error): void;
   };
 
+  /** Hears when the connection is ready, and each time there is none any more. */
+  constructor(
+    private readonly hooks: { onReady?(session: OwningClientSession): void; onLost?(): void } = {},
+  ) {}
+
   get opening() {
     return this.#pending !== undefined;
   }
 
   get confirmedSessionId() {
     return this.#epoch > 0 ? this.target?.sessionId : undefined;
-  }
-
-  async resumeIfNeeded(
-    item: AndroidThread,
-    connect: (mode: "resume", target: AndroidThread) => Promise<unknown>,
-  ) {
-    if (this.ready && this.identity?.sessionId === item.sessionId) return;
-    await connect("resume", item);
   }
 
   async connect(
@@ -86,15 +86,17 @@ export class AndroidThreadConnection {
       this.ready = true;
       this.#pending.resolve(this.identity);
       this.#pending = undefined;
+      this.hooks.onReady?.(this.identity);
     }
     return true;
   }
 
-  disconnect(message = "Control connection was replaced") {
-    this.#pending?.reject(new Error(message));
+  disconnect(reason: string | Error = "Control connection was replaced") {
+    this.#pending?.reject(typeof reason === "string" ? new Error(reason) : reason);
     this.#pending = undefined;
     this.identity = undefined;
     this.ready = false;
+    this.hooks.onLost?.();
   }
 
   forget() {

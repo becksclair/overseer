@@ -37,6 +37,13 @@ export const tokenReply =
       ...body,
     });
 
+/** What a Calendar read says of itself, for a fake whose events are all that matters. */
+export const calendarCoverage = {
+  calendar: null,
+  listed: { from: "2030-01-01T00:00:00Z", untilExclusive: "2030-01-08T00:00:00Z" },
+  notCovered: [],
+};
+
 type OfferedTool = { name: string };
 
 /** Every tool a model request offers, whether listed up front or added by its input. */

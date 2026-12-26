@@ -1,5 +1,13 @@
 import { createBoundedLatestPublisher } from "./bounded-latest-publisher.ts";
+import { apparitionFallback, withoutApparition } from "@overseer/protocol";
+import type { ChatTimelineRow } from "@overseer/ui/chat";
 import type { VoiceOrbActivity, VoiceOrbAudioBands } from "@overseer/ui";
+
+/** What the bubble says for this row: only what the owner, the assistant or an error said. */
+export function bubbleCaption({ role, text, verbatim }: ChatTimelineRow): string | undefined {
+  if (!text || role === "activity" || verbatim) return undefined;
+  return role === "assistant" ? withoutApparition(text) || apparitionFallback : text;
+}
 
 interface BubbleApi {
   enter(epoch: number): Promise<{ available: boolean; reason?: string }>;

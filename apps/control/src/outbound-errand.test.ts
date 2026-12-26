@@ -75,7 +75,7 @@ import {
 } from "./obsidian-business.ts";
 import { RecordingOperator, ControlSocket, toolNames } from "./phone-runtime-fixture.ts";
 import { FakeRealtime } from "./outbound-errand-fixture.ts";
-import { until } from "@overseer/test-support";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 
 const OWNER_NUMBER = DEFAULT_OWNER_PHONE_NUMBER;
 const PUBLIC_CALLER_NUMBER = "+34600111222";
@@ -307,10 +307,11 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
         );
       };
     }
+    const decided = Promise.withResolvers<void>();
     if (scenario === "late read") {
       const lookup = store.lookupBusinessByNameOrPhone.bind(store);
       store.lookupBusinessByNameOrPhone = async (q) => {
-        await Bun.sleep(45);
+        await decided.promise;
         return lookup(q);
       };
     }
@@ -320,7 +321,7 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
-      researchTotalTimeoutMs: scenario === "late read" ? 5 : 1000,
+      researchTotalTimeoutMs: scenario === "late read" ? 5 : GIVE_UP_MS,
       preCallResearch: () => ({ obsidianStore: store }),
     });
     const result = await orch.executeOutboundErrand("owner", {
@@ -329,6 +330,7 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
       venueName: scenario === "shared alias" ? "Garden Cafe" : "Garden Cafe South",
       ...(scenario === "inconsistent name" ? { phoneNumber: KEBAB_NUMBER } : {}),
     });
+    decided.resolve();
     expect(result.status).not.toBe("dialing");
     expect(control.placeCalls).toEqual([]);
   },
@@ -456,6 +458,27 @@ async function createNowWriter(vault: string, asyncScrubber?: (text: string) => 
   if (!writer) throw new Error("Expected Now.md writer to initialize");
   registerCleanup(() => writer[Symbol.dispose]());
   return writer;
+}
+
+async function googleHours(place: object) {
+  let request: RequestInit | undefined;
+  const source = createPlacesWebResearchSource({
+    googlePlacesApiKey: "test-places-key",
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      request = init;
+      return Response.json({ places: [place] });
+    }) as unknown as typeof fetch,
+  });
+  const [hit] = await source(
+    {
+      goal: "Ask about a prescription",
+      venueName: "Farmacia Sol",
+      referencesTheUsual: false,
+      emailReceiptKeywords: [],
+    },
+    AbortSignal.timeout(5_000),
+  );
+  return { hours: hit?.openingHours, request };
 }
 
 describe("outbound errand cross-language and cross-persona dispatch", () => {
@@ -1512,14 +1535,14 @@ describe("missing-info escalation before and during calls", () => {
       phoneLineControl: control,
       researchSources: {},
       asyncScrubber: passphraseScrubber,
-      urgentEscalationChatWaitMs: 2_000,
+      // Only the reply can end the wait.
+      urgentEscalationChatWaitMs: 2 ** 31 - 1,
       deliverOwnerChat: async (input) => {
         chats.push(input);
         return makeChatDelivery({ sessionId: "owner-chat-urgent" });
       },
     });
 
-    const startedAt = Date.now();
     activateErrandForEscalation(orchestrator, "phone-active", {
       originatingSessionId: "owner-chat-urgent",
     });
@@ -1546,7 +1569,6 @@ describe("missing-info escalation before and during calls", () => {
     }
     const delivery = await escalationPromise;
 
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(delivery).toMatchObject({
       delivered: true,
       status: "delivered",
@@ -2559,6 +2581,137 @@ describe("strict owner-only security invariant", () => {
       await dynamicWrapped.invoke(placeOutboundPhoneErrandToolName, {}, { toolCallId: "dynamic" }),
     ).toMatchObject({ kind: "denied" });
     expect(reachedUnderlying).toBe(0);
+  });
+
+  test.each(["answers", "does not answer in time"])(
+    "a follow-up calls no number again that its request called (the phone %s)",
+    async (phone) => {
+      const control = new FakePhoneLineControl();
+      const place = control.placeCall.bind(control);
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings({}),
+        phoneLineControl: control,
+        researchSources: {},
+      });
+      const progress = { run: 0, additions: 0 };
+      const bind = () =>
+        orchestrator.bindOwnerTool({
+          sessionId: "owner-session",
+          isCurrent: () => true,
+          getPolicyContext: () => ({ trustTier: "owner" }),
+          progress: () => ({ ...progress }),
+        });
+      const call = (binding: ReturnType<typeof bind>, goal: string, more = {}) =>
+        binding.invoke(
+          placeOutboundPhoneErrandToolName,
+          {
+            mandate: { action: "status" },
+            goal,
+            venueName: "Kebab El Sol",
+            phoneNumber: KEBAB_NUMBER,
+            ...more,
+          },
+          { toolCallId: crypto.randomUUID() },
+        );
+      const request = bind();
+
+      // The phone refuses the first try, so nobody was called and it can be tried again.
+      control.placeCall = async () => ({
+        commandId: "refused",
+        ok: false,
+        error: "No signal",
+        timestamp: new Date().toISOString(),
+      });
+      expect(await call(request, "Confirm dinner")).toMatchObject({ reason: "No signal" });
+      progress.run += 1;
+      control.placeCall = async (number) => {
+        const ack = await place(number);
+        if (phone === "answers") return ack;
+        throw Object.assign(new Error("No answer"), { code: "command_timeout" });
+      };
+      await call(request, "Confirm dinner");
+      const { errandId } = orchestrator.pendingCalls()[0]!;
+
+      // Only the line holds this up, which is still in use.
+      const lineInUse = { reason: expect.stringContaining("pending call in progress") };
+      const again = "Ask whether dinner is still on";
+      expect(await call(request, again)).toMatchObject(lineInUse);
+      progress.run += 1;
+      const refused = {
+        kind: "unavailable",
+        reason: `No second call was placed. This request already has the errand ${errandId} for ${KEBAB_NUMBER}. If the owner asked for one more call to that number, place it with asksFor 'another'.`,
+      };
+      expect(await call(request, again)).toEqual(refused);
+      progress.additions += 1;
+      expect(await call(request, again)).toEqual(refused);
+      expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+      expect(await call(request, again, { asksFor: "another" })).toMatchObject(lineInUse);
+      expect(await call(bind(), again)).toMatchObject(lineInUse);
+    },
+  );
+
+  test("a follow-up calls nobody without a card while the owner has said nothing", async () => {
+    const control = new FakePhoneLineControl();
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({}),
+      phoneLineControl: control,
+      researchSources: {},
+    });
+    const progress = { run: 1, additions: 0, isOwnerSilent: true };
+    const shown: object[] = [];
+    let answer: string | undefined = "The owner chose not to go ahead.";
+    const bind = (isCardOffered = true) =>
+      orchestrator.bindOwnerTool({
+        sessionId: "owner-session",
+        isCurrent: () => true,
+        getPolicyContext: () => ({ trustTier: "owner" }),
+        progress: () => ({ ...progress }),
+        ...(isCardOffered && {
+          refusedOnCard: async (call) => {
+            shown.push(call);
+            return answer;
+          },
+        }),
+      });
+    const call = (binding: ReturnType<typeof bind>) =>
+      binding.invoke(
+        placeOutboundPhoneErrandToolName,
+        {
+          mandate: { action: "status" },
+          goal: "Confirm dinner",
+          venueName: "Kebab El Sol",
+          phoneNumber: KEBAB_NUMBER,
+          contextNotes: "Ask for Ana",
+          policy: { maxRetryAttempts: 3 },
+        },
+        { toolCallId: crypto.randomUUID() },
+      );
+    const request = bind();
+    // Whatever they say while it is on its way has not been read when it was decided on.
+    const placing = call(request);
+    progress.isOwnerSilent = false;
+    expect(await placing).toEqual({ kind: "unavailable", reason: answer });
+    progress.isOwnerSilent = true;
+    expect(await call(bind(false))).toMatchObject({ kind: "unavailable" });
+    expect(control.placeCalls).toEqual([]);
+
+    answer = undefined;
+    await call(request);
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+    const card = expect.arrayContaining([
+      { label: "Calls", value: `Kebab El Sol, ${KEBAB_NUMBER}` },
+      { label: "Goal", value: "Confirm dinner" },
+      { label: "Order and notes", value: "Ask for Ana" },
+      { label: "If nobody answers", value: expect.stringContaining("Up to 3 more calls") },
+    ]);
+    expect(shown).toEqual([card, card]);
+
+    // A call that the request already placed is refused without asking them.
+    progress.run += 1;
+    expect(await call(request)).toMatchObject({
+      reason: expect.stringContaining("No second call was placed"),
+    });
+    expect(shown).toHaveLength(2);
   });
 
   test("bindOwnerTool hard-denies invocation in external_phone and owner_locked contexts even without policy wrapping", async () => {
@@ -3741,14 +3894,14 @@ describe("Wave 4A security and correctness regressions", () => {
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       researchSources: {},
-      urgentEscalationChatWaitMs: 10_000,
+      // Only the close can end the wait.
+      urgentEscalationChatWaitMs: 2 ** 31 - 1,
       deliverOwnerChat: async (input) => {
         chats.push(input);
         return makeChatDelivery({ sessionId: "owner-chat-wait" });
       },
     });
 
-    const startedAt = Date.now();
     activateErrandForEscalation(orchestrator, "phone-active", {
       originatingSessionId: "owner-chat-wait",
     });
@@ -3764,7 +3917,6 @@ describe("Wave 4A security and correctness regressions", () => {
     orchestrator.close();
     const delivery = await escalationPromise;
 
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(delivery).toMatchObject({
       delivered: true,
       status: "delivered",
@@ -3786,7 +3938,7 @@ describe("Wave 4A security and correctness regressions", () => {
           bind: () => {
             throw new Error("unused");
           },
-          beginLiveCapture: () => undefined,
+          spoke() {},
           retainLearnedFact: async (input: OwnerHindsightRetainInput) => {
             retained.push(input);
             return { kind: "retain", documentId: "doc-1", status: "completed" };
@@ -3902,17 +4054,15 @@ describe("Wave 4A security and correctness regressions", () => {
     liveSocket.close();
     let noLive: OwnerChatDeliveryResult | undefined;
     let pollAttempt = 0;
-    const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline) {
+    await until(async () => {
       pollAttempt += 1;
       noLive = await fixture.runtime.deliverOwnerChatMessage({
         sessionId: "owner-origin-offline",
         text: "callback trigger message",
         turnId: `owner-msg-offline-${pollAttempt}`,
       });
-      if (noLive.liveClients === 0) break;
-      await Bun.sleep(5);
-    }
+      return noLive.liveClients === 0;
+    }, "the closed socket to be noticed");
     expect(noLive).toMatchObject({
       delivered: false,
       persisted: true,
@@ -4317,8 +4467,10 @@ describe("Wave 4A security and correctness regressions", () => {
       referencesTheUsual: true,
       emailReceiptKeywords: ["Uber Eats", "Glovo", "Just Eat"],
     };
-    expect(await daemonSources.email!(stopwordQuery, AbortSignal.timeout(2_000))).toEqual([]);
-    expect(await daemonSources.whatsapp!(stopwordQuery, AbortSignal.timeout(2_000))).toEqual([]);
+    expect(await daemonSources.email!(stopwordQuery, AbortSignal.timeout(GIVE_UP_MS))).toEqual([]);
+    expect(await daemonSources.whatsapp!(stopwordQuery, AbortSignal.timeout(GIVE_UP_MS))).toEqual(
+      [],
+    );
 
     // 2. When trusted Hindsight resolves a concrete venueName first, email re-tokenizes with it:
     // matching venue receipt is accepted while unrelated attacker receipt is still rejected.
@@ -4731,6 +4883,47 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(dialed.brief.theUsual).toBe("1x Kebab mixto sin cebolla");
     expect(dialed.brief.renderedPrompt).not.toContain("Poisoned Order");
     expect(corroboratedControl.placeCalls).toEqual([KEBAB_NUMBER]);
+  });
+
+  test("Google hours cover the whole week, special dates and closures", async () => {
+    const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    const split = "9:00 AM – 2:00 PM, 5:00 – 8:30 PM";
+    const usual = (day: string) =>
+      day === "Saturday" ? "10:00 AM – 2:00 PM" : day === "Sunday" ? "Closed" : split;
+    const pharmacy = {
+      displayName: { text: "Farmacia Sol" },
+      internationalPhoneNumber: "+34 912 345 678",
+      regularOpeningHours: { weekdayDescriptions: days.map((day) => `${day}: ${usual(day)}`) },
+      currentOpeningHours: {
+        weekdayDescriptions: days.map(
+          (day) => `${day}: ${day === "Friday" ? "Closed" : usual(day)}`,
+        ),
+        specialDays: [{ date: { year: 2026, month: 12, day: 25 } }],
+      },
+    };
+    const { hours, request } = await googleHours(pharmacy);
+    expect(hours).toBe(
+      `Friday 2026-12-25: Closed; Monday–Friday: ${split}; Saturday: 10:00 AM – 2:00 PM; Sunday: Closed`,
+    );
+    expect(new Headers(request?.headers).get("x-goog-fieldmask")).toContain(
+      "places.currentOpeningHours",
+    );
+
+    expect((await googleHours({ ...pharmacy, currentOpeningHours: undefined })).hours).toStartWith(
+      "Monday–Friday:",
+    );
+    expect(
+      (await googleHours({ ...pharmacy, businessStatus: "CLOSED_TEMPORARILY" })).hours,
+    ).toStartWith("Temporarily closed; ");
+    expect(
+      (await googleHours({ ...pharmacy, businessStatus: "FUTURE_OPENING" })).hours,
+    ).toStartWith("Not open yet; ");
+    expect((await googleHours({ ...pharmacy, regularOpeningHours: undefined })).hours).toBe(
+      `Friday 2026-12-25: Closed; Next seven days only; Monday–Thursday: ${split}; Friday: Closed; Saturday: 10:00 AM – 2:00 PM; Sunday: Closed`,
+    );
+    expect((await googleHours({ ...pharmacy, businessStatus: "CLOSED_PERMANENTLY" })).hours).toBe(
+      "Permanently closed",
+    );
   });
 
   test("single uncorroborated public_web snippet requires confirmation while structured Places, multi-domain web, Hindsight, and Obsidian autodial cleanly", async () => {

@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "../packages/test-support/src/clock.ts";
 import { replay, summarize, summarizeTakeovers } from "./admin-follow.ts";
+
+ownClock();
 
 test("synthetic replay separates delayed feedback, reversal, crossing and total loss", async () => {
   for (const delay of [15, 60, 120])

@@ -51,7 +51,8 @@ Most of a bill is the same call placed again. Before dialling, ask what changed 
 - **Send one call ahead.** `bun run voice:batch <calls.json> -- <shared options>` dials the rest only
   once both sides of the first call have been heard. The file holds
   `{ "<label>": ["--partner", "<scene>", ...] }`.
-- **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`.
+- **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`. A run
+  without it opens no key file and takes no key from the shell.
   `bun run voice:spend --by purpose` (or `thread`, `branch`, `harness`) shows where the money went.
   `openai` is transcription, text models and clips on top of the voices, `other` is the Brain.
 
@@ -180,7 +181,7 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
     no flirting: it checks her default register and that she does not flirt first.
   - `flirt.md`: a guest with a crush, flirting and getting bolder. It checks that she catches
     double meanings, raises the heat and stays in it.
-  - `inma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
+  - `irma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
     a birthday only in passing, then asks a question only her calendar and notes can answer. It
     checks background look-ups: the facts must reach her without being asked for.
   - `bex-attuned.md`: Mary (`--partner-voice willow`, without `--partner-name`) plays Bex on a
@@ -295,6 +296,7 @@ recording for her.
    | What she is told when a hand-off is held back | `NOT_WORK` and `NOT_ASKED` in `packages/provider-openai/src/index.ts`                                                                                                                                                            |
    | Whether a background look-up fires            | `createBackgroundJudge` in `packages/provider-openai/src/intent.ts`                                                                                                                                                              |
    | What a look-up searches and reports           | `quietPrepPrompt` in `apps/control/src/runtime.ts`                                                                                                                                                                               |
+   | Whether they have heard an answer             | `createHeardJudge` in `packages/provider-openai/src/intent.ts` gives the verdict; `judgeInTurn` and `awaitSilence` in `packages/provider-openai/src/index.ts` say what she is told of it                                         |
    | How the facts are framed for her              | `addBackground` in `packages/provider-openai/src/index.ts`                                                                                                                                                                       |
    | The tester did not hit a beat                 | the scene file, not her                                                                                                                                                                                                          |
 
@@ -305,7 +307,7 @@ recording for her.
    between runs. For a setting the daemon reads from env, run both arms at once instead, with
    the same scene and tester, and label each arm with `run`'s fourth argument so their logs
    stay apart. Register routing off: `OVERSEER_REGISTER_ROUTING=0 run flirt vesper Joe routing-off &`.
-   Background look-ups off: `OVERSEER_BACKGROUND_CHECKS=0 run inma-gift willow "" lookups-off &`.
+   Background look-ups off: `OVERSEER_BACKGROUND_CHECKS=0 run irma-gift willow "" lookups-off &`.
 8. **Send Bex each recording,** with a few lines on what changed and what to listen for. In T3
    Code, embed it with Markdown image syntax on the absolute path, for example
    `![Thanksgiving, Joe](/abs/path/recording.m4a)`, and it plays inline; a plain link only opens
@@ -414,16 +416,35 @@ recording can diagnose a problem but cannot prove a new voice performance.
 
 `bun run voice:awareness --persona sky|marta --scenario <id>` rehearses a call while the
 owner's calendar, notes or WhatsApp change (`--list` shows the scenarios, `--file` runs one kept
-outside the repository). It runs on Linux and macOS without the desktop app: an isolated daemon,
+outside the repository). It runs on Linux without the desktop app: a daemon
+[behind a wall](../../../docs/testing/README.md#the-wall-round-a-lab),
 an enrolled synthetic phone in a headless browser and a simulated caller. Add `--line live` for a
 call that can be heard. Each run is one call or two,
 about two minutes each. `past-midnight` picks the time zone in which midnight comes next and
 waits for it, less than an hour.
 
+In `failed-send` and `failed-send-unknown` the owner approves a WhatsApp message that then does not
+go out, or gets no answer. `bun scripts/failed-send.ts <run folder>...` has a text model say what
+she told them about it, with quotes. It is lenient about the next step, so read the transcript too.
+
+In `failed-save` a second reminder cannot be saved after she has taken it on. The report's
+`failure-told-as-failure` says whether the owner was told, and `told-on-call` whether aloud.
+A `review` there means that she told it only after letting a chance go by. It gives the time at which
+she was given the news, what she said next and when she told it, for a listener to judge.
+
+The caller's voice can slip on a name, and she can go only by what she heard. A reminder under the
+name that the call heard counts as the one asked for if she said that name back. If the owner
+corrects the name, the last form counts. If she never said it back, or an older reading does not say
+what was heard, the check stays unverified. A third spelling, such as "Oto" saved for "Otto" in the
+transcript, still fails: listen before you count it against her.
+
 `private/report.json` holds what the recorded events settle. A `review` is not a pass, and
 `experience` stays unverified. After a live call give a fresh listener the `listener/` directory and
 nothing else.
 Its `instructions.md` is the whole brief. After the first verdict send `private/reconcile.md`.
+It names the plan of the scene as a plan. Below that stands what the call's record shows: each card
+with its times and whether it was tapped, how each message ended, and what reached her when, word for
+word.
 If a check was wrong, fix it and replay the call with `--recheck <run>/private`.
 
 `contestedTurns` lists the turns she began over the caller's words. One call says little: the same

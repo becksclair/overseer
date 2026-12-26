@@ -9,6 +9,8 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { sharedWaiterRegistry, waitForChange, type WaiterRegistry } from "./approval-waiters.ts";
 import {
+  cardHolder,
+  cardLifetime,
   daemonToolScopeKey,
   type DaemonToolOwner,
   type DaemonToolScope,
@@ -193,8 +195,16 @@ export class DaemonDrafts {
     return this.transport !== undefined;
   }
 
-  /** Records revision 1 of a new draft, replacing any open draft from the same dispatch. */
-  propose(scope: DaemonToolScope, message: DraftMessage): DraftRevision | "uncertain" {
+  /**
+   * Records revision 1 of a new draft, replacing any open draft from the same dispatch. If the
+   * owner already sent or cancelled the same one among `standing`, also after changing it, their
+   * answer stands and that draft is returned.
+   */
+  propose(
+    scope: DaemonToolScope,
+    message: DraftMessage,
+    standing: readonly string[] = [],
+  ): DraftRevision | "uncertain" {
     const transport = this.transport;
     if (!transport) throw new Error("No draft transport is configured");
     message = draftMessageSchema.parse(message);
@@ -210,6 +220,16 @@ export class DaemonDrafts {
           )
           .get(scope.dispatchId);
         if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
+        const answered = this.database
+          .query<DraftRow, [string, string]>(
+            `SELECT answered.* FROM daemon_drafts answered
+             JOIN daemon_drafts asked ON asked.draft_id = answered.draft_id
+             WHERE asked.draft_id IN (SELECT value FROM json_each(?)) AND asked.revision_hash = ?
+               AND answered.status IN ('sent', 'cancelled')
+             ORDER BY answered.seq DESC LIMIT 1`,
+          )
+          .get(JSON.stringify(standing), hash);
+        if (answered) return revisionOf(answered);
         const now = this.now();
         if (last?.status === "pending") {
           if (last.scope_key === key && last.revision_hash === hash && last.expires_at > now)
@@ -218,7 +238,7 @@ export class DaemonDrafts {
           superseded = last.draft_id;
         }
         const draftId = `daemon:draft:${randomUUID()}`;
-        const expiresAt = now + DRAFT_LIFETIME_MS;
+        const expiresAt = now + cardLifetime(scope, DRAFT_LIFETIME_MS);
         this.insertRevision(scope, key, draftId, 1, transport.channel, message, hash, expiresAt);
         return { draftId, revision: 1, revisionHash: hash, expiresAt };
       })
@@ -236,7 +256,7 @@ export class DaemonDrafts {
         WHERE draft.session_id = ? AND draft.owner_id = ?
         ORDER BY draft.seq DESC LIMIT 1
       `)
-      .get(owner.sessionId, owner.ownerId);
+      .get(owner.sessionId, cardHolder(owner));
     if (!row || row.status === "superseded") return null;
     if (row.status === "pending") {
       if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
@@ -244,19 +264,8 @@ export class DaemonDrafts {
       return this.transport?.channel === row.channel ? reviewedCard(row, scope.taskId) : null;
     }
     if (!row.receipt_state) return null;
-    const generation = this.ledger.operatorGeneration(owner.sessionId);
-    const [, , , threadGeneration, contextEpoch] = JSON.parse(row.scope_key) as [
-      string,
-      string,
-      string,
-      number,
-      number,
-    ];
-    if (
-      generation?.threadGeneration !== threadGeneration ||
-      generation.contextEpoch !== contextEpoch
-    )
-      return null;
+    const [, , , threadGeneration] = JSON.parse(row.scope_key) as [string, string, string, number];
+    if (!this.ledger.isCurrentGeneration(owner.sessionId, threadGeneration)) return null;
     return {
       state: "resolved",
       draftId: row.draft_id,
@@ -308,7 +317,7 @@ export class DaemonDrafts {
           base.channel,
           message,
           hash,
-          now + DRAFT_LIFETIME_MS,
+          now + cardLifetime(scope, DRAFT_LIFETIME_MS),
         );
         const outcome: CommandOutcome = { status: "succeeded", eventRefs: [] };
         this.ledger.reserveDaemonApprovalReceipt(command);
@@ -454,7 +463,7 @@ export class DaemonDrafts {
       !row ||
       row.session_id !== owner.sessionId ||
       row.session_id !== command.sessionId ||
-      row.owner_id !== owner.ownerId
+      row.owner_id !== cardHolder(owner)
     )
       throw new Error("Draft is stale or unavailable");
     return this.receiptFor(command, row);
@@ -524,7 +533,7 @@ export class DaemonDrafts {
         hash,
         scope.dispatchId,
         scope.sessionId,
-        scope.ownerId,
+        cardHolder(scope),
         key,
         channel,
         message.recipient.name,

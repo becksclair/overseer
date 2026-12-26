@@ -279,7 +279,7 @@ final class AssistantVoice {
         return false;
     }
 
-    void controlReady(Binding binding, boolean calendarRequested) {
+    void controlReady(Binding binding, boolean calendarRequested, boolean calendarAnswers) {
         controlBinding = binding;
         if (!mayContinueStartup()) return;
         peer = new AssistantVoicePeer(this, MAIN);
@@ -287,7 +287,7 @@ final class AssistantVoice {
             peer.start(app, this::signal);
             if (calendarRequested) {
                 // While the phone is locked only a withdrawal may leave it. Unlocking sends the rest.
-                calendar = CallCalendar.watch(app, binding.sessionId(), binding.epoch(), (frame, shared) ->
+                calendar = CallCalendar.watch(app, binding.sessionId(), binding.epoch(), calendarAnswers, (frame, shared) ->
                     current == this && (!shared || unlocked(app)) && control.send(frame));
             }
         } catch (RuntimeException | LinkageError unavailable) {
@@ -315,7 +315,7 @@ final class AssistantVoice {
                     }
                 });
             } catch (Exception unavailable) {
-                MAIN.post(() -> finish("Could not connect to GPT-Live voice."));
+                MAIN.post(() -> finish(AssistantVoiceControl.startupFailure(unavailable)));
             }
         });
     }
@@ -412,7 +412,7 @@ final class AssistantVoice {
         if (current != this || !AssistantVoiceControl.matches(frame, controlBinding)) return;
         String type = frame.optString("type");
         if ("voice_call_ended".equals(type)) {
-            finish("Voice call ended.");
+            finish(AssistantVoiceControl.controlEndReason(frame));
         } else if ("phone.action".equals(type)) {
             localContext(frame);
         } else if (offered && frame.optString("captureId").equals(captureId)) {

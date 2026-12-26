@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import {
   createDecisionsClassifier,
   createToolIntentJudge,
@@ -6,7 +7,7 @@ import {
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
 } from "./index.ts";
-import type { TurnIntentRequest } from "./intent.ts";
+import type { TurnAnswer, TurnIntentRequest } from "./intent.ts";
 
 const answering = (answers: unknown[], status = 200, retry?: Response) => {
   const bodies: unknown[] = [];
@@ -32,7 +33,7 @@ test("WhatsApp checks both call relevance and the incoming answer in one decisio
       { choice: reply, confidence: 0.98 },
     ]);
     const judge = createWhatsAppReplyJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
-    const result = await judge(input, AbortSignal.timeout(1000));
+    const result = await judge(input, AbortSignal.timeout(GIVE_UP_MS));
     expect(mock.bodies).toHaveLength(1);
     expect(mock.bodies).toMatchObject([{ questions: [{ name: "context" }, { name: "reply" }] }]);
     return result;
@@ -67,7 +68,7 @@ test("a clear WhatsApp answer with uncertain call context gets an independent re
       Response.json({ answers: [{ choice, confidence }] }),
     );
     const judge = createWhatsAppReplyJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
-    expect(await judge(input, AbortSignal.timeout(1000))).toBe(expected);
+    expect(await judge(input, AbortSignal.timeout(GIVE_UP_MS))).toBe(expected);
     const { chat, outgoing, ownerTurns } = input;
     expect(mock.bodies[1]).toMatchObject({
       input: [
@@ -92,7 +93,7 @@ test("a clear WhatsApp answer with uncertain call context gets an independent re
     fetch: failed.fetcher,
     onError: (error) => errors.push(error),
   });
-  expect(await judge({ ...input, quoted: true }, AbortSignal.timeout(1000))).toBeFalse();
+  expect(await judge({ ...input, quoted: true }, AbortSignal.timeout(GIVE_UP_MS))).toBeFalse();
   expect(errors).toHaveLength(1);
 });
 
@@ -642,6 +643,158 @@ describe("createDecisionsClassifier hangup routing", () => {
   });
 });
 
+/** What a turn is taken for, with the answers to what it asks for and to the ones about the screen. */
+const judgeScreenTurn = async (
+  choice: string,
+  needsScreen: string | undefined,
+  input: Partial<TurnIntentRequest> = {},
+  operatesScreen?: string,
+) => {
+  const { bodies, fetcher } = answering([
+    { choice, confidence: 0.9 },
+    ...(needsScreen ? [{ choice: needsScreen, confidence: 0.8 }] : []),
+    ...(operatesScreen ? [{ choice: operatesScreen, confidence: 0.8 }] : []),
+  ]);
+  let heard: TurnAnswer | undefined;
+  const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+    dialogue: [{ role: "user", text: "Make that a little warmer." }],
+    allowVisual: true,
+    allowHangup: true,
+    onAnswer: (answer) => (heard = answer),
+    ...input,
+  });
+  const { questions } = bodies[0] as {
+    questions: Array<{ name: string; choices: Array<{ value: string }> }>;
+  };
+  return {
+    intent,
+    asked: questions.some(({ name }) => name === "needs_screen"),
+    offered: questions[0]!.choices.some(({ value }) => value === "visual"),
+    heard,
+  };
+};
+
+/** The same with her camera on beside an offered phone screen, which was offered three turns ago. */
+const judgeSource = async (
+  choice: string,
+  shown: string,
+  input: Partial<TurnIntentRequest> = {},
+) => {
+  const { bodies, fetcher } = answering([
+    { choice, confidence: 0.9 },
+    { choice: shown, confidence: 0.4 },
+  ]);
+  const about: string[] = [];
+  const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+    dialogue: [
+      { role: "user", text: "Watch me cook." },
+      { role: "assistant", text: "Front row seat." },
+      { role: "user", text: "Thanks, love." },
+      { role: "assistant", text: "Any time." },
+      { role: "user", text: "How much is it?" },
+    ],
+    allowVisual: true,
+    allowHangup: true,
+    cameraOn: true,
+    screenOffered: true,
+    saidSinceOffer: 3,
+    onOfferedScreen: (told) => about.push(told),
+    ...input,
+  });
+  const { input: heard, questions } = bodies[0] as {
+    input: Array<{ role: string; content: unknown }>;
+    questions: Array<{ name: string; choices: Array<{ value: string }> }>;
+  };
+  return { intent, about, heard, shown: questions.find(({ name }) => name === "shown") };
+};
+
+test("with a camera and a phone screen on show, which one the turn is about is asked too", async () => {
+  const phone = await judgeSource("none", "phone_screen");
+  expect(phone).toMatchObject({ intent: "visual", about: ["yes"] });
+  expect(phone.shown!.choices.map(({ value }) => value)).toContain("camera");
+  // The offer stands where it was made, so the judge can tell what was said since.
+  const place = phone.heard.findIndex(({ content }) =>
+    JSON.stringify(content).includes("offers her phone screen here"),
+  );
+  expect(phone.heard.length - place).toBe(4);
+
+  // The camera's own questions keep their route, and neither is looked at on a guess.
+  expect(await judgeSource("visual", "camera")).toMatchObject({ intent: "visual", about: [] });
+  expect(await judgeSource("none", "camera")).toMatchObject({ intent: "none", about: [] });
+  expect(await judgeSource("delegate", "nothing")).toMatchObject({ intent: "delegate", about: [] });
+  for (const choice of ["visual", "none"])
+    expect(await judgeSource(choice, "unclear")).toMatchObject({
+      intent: "none",
+      about: ["unclear"],
+    });
+  expect(await judgeSource("hangup", "phone_screen")).toMatchObject({
+    intent: "hangup",
+    about: [],
+  });
+
+  // With one thing to look at there is nothing to tell apart.
+  expect((await judgeSource("none", "nothing", { screenOffered: false })).shown).toBeUndefined();
+  expect((await judgeSource("none", "nothing", { cameraOn: false })).shown).toBeUndefined();
+});
+
+test("whether to look at the screen is a question of its own, beside what the turn asks for", async () => {
+  // A look never competes with the other things a turn can ask for.
+  expect(await judgeScreenTurn("none", "no")).toMatchObject({
+    intent: "none",
+    asked: true,
+    offered: false,
+    heard: { choice: "none", needsScreen: { choice: "no", confidence: 0.8 } },
+  });
+  expect((await judgeScreenTurn("delegate", "no")).intent).toBe("delegate");
+  for (const choice of ["none", "offer", "delegate"])
+    expect((await judgeScreenTurn(choice, "yes")).intent).toBe("visual");
+  expect((await judgeScreenTurn("steer", "yes", { activeTask: "Find a hotel" })).intent).toBe(
+    "visual",
+  );
+  // Neither does pointing at something keep her from stopping, leaving or setting a rule.
+  expect((await judgeScreenTurn("cancel", "yes", { activeTask: "Find a hotel" })).intent).toBe(
+    "cancel",
+  );
+  expect((await judgeScreenTurn("hangup", "yes")).intent).toBe("hangup");
+  expect((await judgeScreenTurn("standing_instructions", "yes")).intent).toBe("delegate");
+  // Without an answer to it nothing is looked at, and with no screen there is nothing to ask.
+  expect((await judgeScreenTurn("none", undefined)).intent).toBe("none");
+  expect(await judgeScreenTurn("none", "yes", { allowVisual: false })).toMatchObject({
+    intent: "none",
+    asked: false,
+  });
+  // The camera has its own wording for a look.
+  expect(await judgeScreenTurn("visual", undefined, { cameraOn: true })).toMatchObject({
+    intent: "visual",
+    asked: false,
+    offered: true,
+  });
+});
+
+test.each(["read", "on"] as const)(
+  "on a Mac in %s mode, what she points at is looked at and what she wants done is not",
+  async (desktopMode) => {
+    const judge = async (choice: string, needs?: string, operates?: string, input = {}) =>
+      (await judgeScreenTurn(choice, needs, { desktopMode, ...input }, operates)).intent;
+    for (const choice of ["none", "other_work", "offer", "acknowledge", "visual"])
+      expect(await judge(choice, "yes", "no")).toBe("visual");
+    // A look would leave out the part that was asked for, and nothing else becomes an action.
+    expect(await judge("visual", "yes", "yes")).toBe("desktop");
+    expect(await judge("desktop", "yes", "yes")).toBe("desktop");
+    expect(await judge("desktop", "yes", "no")).toBe("desktop");
+    expect(await judge("none", "yes", "yes")).toBe("none");
+    // What the conversation already holds is not looked up on the screen.
+    expect(await judge("visual", "no", "no")).toBe("none");
+    expect(await judge("cancel", "yes", "no")).toBe("cancel");
+    expect(await judge("ambient", "yes", "no")).toBe("desktop_comment");
+    expect(await judge("visual")).toBe("visual");
+    // Mac work that is running would end for a look, so nothing more is asked about one.
+    expect(
+      await judgeScreenTurn("none", undefined, { desktopMode, desktopActive: true }),
+    ).toMatchObject({ intent: "none", asked: false, offered: true });
+  },
+);
+
 test("a desktop acknowledgement is the judge's choice and reaches the host as a comment", async () => {
   const response = answering([{ choice: "acknowledge", confidence: 0.9 }]);
   const classify = createDecisionsClassifier({ apiKey: "dummy-key", fetch: response.fetcher });
@@ -761,12 +914,52 @@ const judgeSending = async (sends: { choice: string; confidence: number } | unde
   return { intent, asked, questions: questions.map(({ name }) => name) };
 };
 
+test("the judge says whether a turn may answer what it is not shown, only when there is such a thing", async () => {
+  for (const [choice, confidence, isSure] of [
+    ["itself", 0.9, true],
+    ["asked_since", 0.75, true],
+    ["itself", 0.7, false],
+    ["unknown", 0.95, true],
+    ["unknown", 0.6, false],
+    ["something else", 0.9, undefined],
+  ] as const)
+    for (const before of ["Do you like the colour?", undefined]) {
+      const mock = answering([
+        { choice: "steer", confidence: 0.97 },
+        { choice, confidence },
+        { choice: "nothing", confidence: 0.95 },
+      ]);
+      const told: unknown[] = [];
+      const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: mock.fetcher })({
+        dialogue: [{ role: "user", text: "Yes, please." }],
+        activeTask: "Plan the visit",
+        hiddenReply: { before, onAnswersTo: (...answer) => told.push(answer) },
+      });
+      expect(intent).toBe("steer");
+      expect(told).toEqual(isSure === undefined ? [] : [[choice, isSure]]);
+      expect(mock.bodies).toMatchObject([
+        {
+          questions: [
+            { name: "intent" },
+            {
+              name: "answers_to",
+              instructions: expect.stringContaining(
+                `right before ${before ? '"Do you like the colour?"' : "the user's last turn"}.`,
+              ),
+            },
+            { name: "called_off" },
+          ],
+        },
+      ]);
+    }
+});
+
 test("the judge says whether a turn asks for a message to go out, only when that matters", async () => {
-  const both = ["intent", "sends_message"];
+  const both = ["intent", "sends_message", "called_off"];
   expect(await judgeSending(undefined)).toEqual({
     intent: "delegate",
     asked: false,
-    questions: ["intent"],
+    questions: ["intent", "called_off"],
   });
   for (const [choice, confidence, asked] of [
     ["yes", 0.9, true],
@@ -796,8 +989,51 @@ test("the judge says whether a turn asks for a message to go out, only when that
       onSendsMessage: () => (asked = true),
     });
     expect(mock.bodies).toMatchObject([
-      { questions: [{ name: "intent" }, { name: "settled_by" }, { name: "sends_message" }] },
+      {
+        questions: [
+          { name: "intent" },
+          { name: "settled_by" },
+          { name: "sends_message" },
+          { name: "called_off" },
+        ],
+      },
     ]);
     expect([intent, asked]).toEqual(settledBy === "more" ? ["delegate", true] : ["none", false]);
   }
+});
+
+/** What a turn is taken for, with the answer to what it calls off. */
+const judgeCalledOff = (
+  choice: string,
+  calledOff: { choice: string; confidence: number } | undefined,
+  input: Partial<TurnIntentRequest>,
+) =>
+  createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: answering([{ choice, confidence: 0.6 }, ...(calledOff ? [calledOff] : [])]).fetcher,
+  })({
+    dialogue: [{ role: "user", text: "Actually forget the Ondra reminder." }],
+    ...input,
+  });
+
+test("calling off a reminder is a request of its own, and stops no other work", async () => {
+  const reminder = { choice: "reminder", confidence: 0.7 };
+  const activeTask = "What is on the grocery list?";
+  const onMac = { desktopMode: "on" as const };
+  for (const call of [{}, onMac]) {
+    expect(await judgeCalledOff("none", reminder, call)).toBe("delegate");
+    expect(await judgeCalledOff("none", reminder, { ...call, activeTask })).toBe("steer");
+  }
+  expect(await judgeCalledOff("cancel", reminder, { activeTask })).toBe("steer");
+  expect(await judgeCalledOff("cancel", reminder, onMac)).toBe("delegate");
+  expect(await judgeCalledOff("ambient", reminder, onMac)).toBe("desktop_comment");
+
+  // A real stop, a doubtful answer and a missing one leave the verdict as it is.
+  for (const calledOff of [
+    { choice: "other", confidence: 0.9 },
+    { choice: "nothing", confidence: 0.9 },
+    { choice: "reminder", confidence: 0.2 },
+    undefined,
+  ])
+    expect(await judgeCalledOff("cancel", calledOff, { activeTask })).toBe("cancel");
 });

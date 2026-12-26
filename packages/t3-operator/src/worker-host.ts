@@ -41,7 +41,7 @@ export function isAmbiguousWorkerFailure(error: unknown): boolean {
   return error instanceof T3McpError && error.kind === "ambiguous";
 }
 
-/** A deleted or changed thread can no longer be managed as this job. */
+/** A deleted, moved or changed thread can no longer be managed as this job. */
 export class CodingThreadChanged extends T3McpError {
   constructor() {
     super("t3_thread_read: the thread differs from the coding target", "definite");
@@ -176,7 +176,9 @@ export function codingWorkerHost(
       thread.runtimeMode !== MODES.runtimeMode ||
       thread.interactionMode !== MODES.interactionMode ||
       thread.archived !== false ||
-      thread.readOnly === true
+      thread.readOnly === true ||
+      // The work continues on another machine, so this copy's status proves nothing about it.
+      thread.movedTo !== undefined
     )
       throw new CodingThreadChanged();
     if (reasoningEffort !== undefined) {

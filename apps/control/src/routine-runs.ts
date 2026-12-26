@@ -88,7 +88,10 @@ export type RoutineExecution = RoutineClaim & {
   error?: string;
 };
 
-const OPEN_STATES = "('claimed', 'starting', 'running', 'indeterminate')";
+/** The one that continues an objective. See `objective-wakes.ts`. */
+export const OBJECTIVE_EXECUTOR = "objective";
+
+export const OPEN_STATES = "('claimed', 'starting', 'running', 'indeterminate')";
 /** How often runs this process did not start (or lost track of) are reconciled. */
 const RECONCILE_MS = 60_000;
 const STOP_GRACE_MS = 5_000;
@@ -390,6 +393,8 @@ export type RoutineRunnerOptions = {
   owner?: RoutineOwner;
   /** Runs on each reconcile tick, for housekeeping such as transcript retention. */
   onReconcile?: (now: number) => void;
+  /** Runs once a run is settled, so that one which waited for it can be claimed. */
+  onSettled?: () => void;
   onError?: (error: unknown) => void;
   /** How long `stop()` waits for starts already underway. */
   stopGraceMs?: number;
@@ -405,6 +410,7 @@ export class RoutineRunner {
   readonly #stopGraceMs: number;
   readonly #owner: string | null;
   readonly #onReconcile?: (now: number) => void;
+  readonly #onSettled?: () => void;
   readonly #hasOutstanding: () => boolean;
   readonly #inFlight = new Set<Promise<void>>();
   /** Runs this process started and is still awaiting; others are reconciled instead. */
@@ -431,6 +437,7 @@ export class RoutineRunner {
     this.#stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
     this.#owner = options.owner ? JSON.stringify(options.owner) : null;
     this.#onReconcile = options.onReconcile;
+    this.#onSettled = options.onSettled;
     this.#hasOutstanding = ledgerHint(
       database,
       () =>
@@ -611,7 +618,7 @@ export class RoutineRunner {
   /** Finishes a run from `from`; the routine's pause and any attention item stay as they are. */
   #settle(runId: string, from: RoutineExecutionState[], outcome: RoutineOutcome): void {
     const now = this.#now();
-    this.#transaction(() => {
+    const settled = this.#transaction(() => {
       const changed = this.#database
         .query(
           `UPDATE routine_executions SET state = ?, error = ?, settled_at = ?
@@ -628,7 +635,9 @@ export class RoutineRunner {
         this.#database
           .query("UPDATE routine_runs SET state = 'completed', completed_at = ? WHERE run_id = ?")
           .run(now, runId);
+      return changed > 0;
     });
+    if (settled) this.#onSettled?.();
   }
 
   /**

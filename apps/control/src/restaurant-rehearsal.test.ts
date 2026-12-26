@@ -1,7 +1,10 @@
 import { expect, test, spyOn } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { RestaurantRehearsal } from "./restaurant-rehearsal.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
+
+ownClock();
 
 const owner = "+34960000001";
 const destination = "+34960000002";

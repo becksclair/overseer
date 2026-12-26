@@ -1,7 +1,7 @@
-import { Database } from "bun:sqlite";
 import { createOneShotEnrollmentPayloadServer } from "./android-acceptance-enrollment.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { guardLabCall, labUsage } from "./apparition-lab.ts";
+import { labDatabase } from "./lab-wall.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
@@ -88,7 +88,7 @@ try {
   cancelGuard?.();
   try {
     if (forwarded) await adb("reverse", "--remove", port);
-    using db = new Database(run.database, { readonly: true });
+    using db = labDatabase(run.database);
     db.exec("PRAGMA busy_timeout=2000");
     const usage = labUsage(db);
     console.log("Final usage", usage);

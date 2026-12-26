@@ -139,14 +139,13 @@ if (import.meta.main) {
         );
         await page.evaluate('document.querySelector(".phone-inbox-arrival").click()');
         await until(
-          "group preview",
+          "group card",
           5000,
           async () =>
             await page.evaluate<boolean>(
-              'document.querySelector(".phone-inbox-preview")?.textContent.includes("lift") || undefined',
+              'Array.from(document.querySelectorAll("article[data-kind=whatsapp]")).some(el=>el.textContent.includes("lift")) || undefined',
             ),
         );
-        await page.evaluate('document.querySelector(".phone-inbox-preview__detail").click()');
         const cards = await page.evaluate<string[]>(
           'Array.from(document.querySelectorAll("article[data-kind=whatsapp][data-unread=true]"),el=>el.textContent)',
         );

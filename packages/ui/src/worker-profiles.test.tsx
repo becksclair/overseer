@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { WorkerProfiles, WorkerProfileSettings } from "@overseer/protocol";
 import { elementTree, mountComponent } from "./component-fixture.ts";
 import { WorkerProfilesPanel } from "./worker-profiles.tsx";
+
+ownClock();
 
 const terra = { provider: "openai-codex", model: "gpt-6.1-terra", effort: "medium", fast: true };
 const saved: WorkerProfiles = {

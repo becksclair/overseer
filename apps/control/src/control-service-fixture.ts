@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService, type DesktopLookup, type ControlServiceOptions } from "./service.ts";
+import { UnjudgedToolError } from "./silent-owner-cards.ts";
 
 type Owner = "desktop" | "android";
 type Trigger = "user" | "read-only";
@@ -10,6 +11,12 @@ type OfferOptions = {
   accepted?: Promise<boolean>;
   isCurrent?: () => boolean;
   lookup?: DesktopLookup;
+};
+
+/** Fails a test that binds a tool which nobody has judged for a follow-up without the owner. */
+export const failOnUnjudgedTool = (onError?: (error: unknown) => void) => (error: unknown) => {
+  if (error instanceof UnjudgedToolError) throw error;
+  onError?.(error);
 };
 
 /** A portable plugin that claims tool names Overseer reserves. Reaching it is the failure. */
@@ -35,8 +42,12 @@ export function shadowingPlugin(names: () => string[]) {
  * A real control service on the Brain driver, with one enrolled Android device beside the admin
  * desktop. Each session it connects commits one typed task, so its tools can be offered.
  */
-export function toolService(options: ControlServiceOptions, instruction: string) {
+export function toolService(
+  given: ControlServiceOptions | ((ledger: Ledger) => ControlServiceOptions),
+  instruction: string,
+) {
   const ledger = new Ledger(":memory:");
+  const options = typeof given === "function" ? given(ledger) : given;
   ledger.operatorDriver = "brain";
   const deviceId = crypto.randomUUID();
   const enrollment = ledger.createAndroidEnrollmentTicket({
@@ -62,6 +73,7 @@ export function toolService(options: ControlServiceOptions, instruction: string)
     },
     activeToolDispatch: (sessionId) => scopes.get(sessionId),
     ...options,
+    onError: failOnUnjudgedTool(options.onError),
   });
 
   /** Connects a session and, unless it resumes one, commits its task. */

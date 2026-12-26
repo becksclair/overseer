@@ -2,6 +2,9 @@ import type { Database } from "bun:sqlite";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract, OperatorModelSelection } from "@overseer/operator-contract";
 import { parseEventEnvelope, type BtwAskResponse, type EventEnvelope } from "@overseer/protocol";
+import { readCleared } from "./call-limits.ts";
+import { isHiddenReply, LATER_WORDS_NOT_SHOWN, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { inSpokenOrder, ownerTurnsBeforeHidden } from "./spoken-order.ts";
 
 export type BtwBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -102,13 +105,15 @@ export function readBtwContextSnapshot(
   database: Database,
   sessionId: string,
   maxItems = 12,
+  /** The call that is up, if any. It keeps what it said, and what was said in it since a Reset. */
+  currentCallId?: string,
 ): BtwContextMessage[] {
   const limit = Math.max(1, Math.floor(maxItems));
   const binding = database
     .query<{ context_start_sequence: number | null }, [string]>(`
       SELECT context_start_sequence
       FROM operator_thread_bindings
-      WHERE voice_session_id = ? AND status = 'active'
+      WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
     `)
     .get(sessionId);
   let contextStartSequence: number;
@@ -126,7 +131,7 @@ export function readBtwContextSnapshot(
   }
 
   const rows = database
-    .query<{ envelope_json: string }, [string, number, number]>(`
+    .query<{ envelope_json: string }, [string, number]>(`
       SELECT envelope_json
       FROM session_events
       WHERE session_id = ?
@@ -140,31 +145,48 @@ export function readBtwContextSnapshot(
         )
         AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
       ORDER BY sequence DESC
-      LIMIT ?
     `)
-    .all(sessionId, contextStartSequence, limit);
+    .iterate(sessionId, contextStartSequence);
 
-  const newestFirst: BtwContextMessage[] = [];
-  for (const row of rows) {
-    let parsed: EventEnvelope;
-    try {
-      parsed = parseEventEnvelope(JSON.parse(row.envelope_json));
-    } catch {
-      continue;
+  const cleared = readCleared(database, sessionId, currentCallId);
+  const events = function* () {
+    for (const row of rows) {
+      let event: EventEnvelope;
+      try {
+        event = parseEventEnvelope(JSON.parse(row.envelope_json));
+      } catch {
+        continue;
+      }
+      yield event;
     }
-    if (parsed.ingestionPolicy === "exclude") continue;
-    if (parsed.type === "UserTurnFinal") {
-      const text = parsed.payload.text.trim();
-      if (text) newestFirst.push({ role: "user", text });
-    } else if (parsed.type === "AssistantTurnFinal") {
-      const text = parsed.payload.text.trim();
-      if (text) newestFirst.push({ role: "assistant", text });
-    } else if (parsed.type === "TaskAccepted") {
-      const text = parsed.payload.submission?.text.trim();
-      if (text) newestFirst.push({ role: "user", text });
-    }
+  };
+  const newestFirst: EventEnvelope[] = [];
+  for (const parsed of inSpokenOrder(database, sessionId, events())) {
+    if (parsed.ingestionPolicy === "exclude" || cleared.hides(parsed)) continue;
+    if (newestFirst.push(parsed) >= limit) break;
   }
-  return newestFirst.toReversed();
+  const marked = ownerTurnsBeforeHidden(
+    database,
+    sessionId,
+    newestFirst.flatMap(({ type, eventId }) => (type === "AssistantTurnFinal" ? [] : eventId)),
+    { cleared, withTyped: true },
+  );
+  const textOf = (event: EventEnvelope) => {
+    if (event.type === "AssistantTurnFinal")
+      return isHiddenReply(database, sessionId, event.eventId, currentCallId)
+        ? REPLY_NOT_SHOWN
+        : event.payload.text.trim();
+    const text =
+      event.type === "TaskAccepted"
+        ? event.payload.submission?.text.trim()
+        : event.type === "UserTurnFinal" && event.payload.text.trim();
+    return text && marked.has(event.eventId) ? `${text} ${LATER_WORDS_NOT_SHOWN}` : text;
+  };
+  return newestFirst.toReversed().flatMap((event) => {
+    const text = textOf(event);
+    if (!text) return [];
+    return { role: event.type === "AssistantTurnFinal" ? "assistant" : "user", text };
+  });
 }
 
 type ActiveBtwRequest = {

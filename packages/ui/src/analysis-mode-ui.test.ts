@@ -211,4 +211,33 @@ describe("createAnalysisModeController inspect toggle integration", () => {
     expect(exits).toEqual([true, false]);
     expect(controller.getState().active).toBeFalse();
   });
+
+  test("the focus comes back after leaving, unless the owner went on elsewhere meanwhile", async () => {
+    const realDocument = globalThis.document;
+    const body = {} as HTMLElement;
+    const composer = {} as HTMLElement;
+    const page = { body, activeElement: body };
+    globalThis.document = page as unknown as Document;
+    try {
+      const toggleButton = make();
+      toggleButton.focus = () => void (page.activeElement = toggleButton);
+      let goOn: (() => void) | undefined;
+      const controller = createAnalysisModeController(
+        { root: make(), pill: Object.assign(make(), { contains: () => false }), toggleButton },
+        { onEnter: () => {}, onExit: () => goOn?.() },
+      );
+      const leave = async () => {
+        page.activeElement = body;
+        controller.setActive(true);
+        await controller.exit({ forget: false });
+        return page.activeElement;
+      };
+      controller.setCallRunning(true);
+      expect(await leave()).toBe(toggleButton);
+      goOn = () => void (page.activeElement = composer);
+      expect(await leave()).toBe(composer);
+    } finally {
+      globalThis.document = realDocument;
+    }
+  });
 });

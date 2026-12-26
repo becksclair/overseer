@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { fastestOf } from "./fastest-of.ts";
+import { growth } from "@overseer/test-support";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   DEFAULT_PA_CALENDAR_NAME,
   DEFAULT_WORK_DOMAINS,
@@ -11,6 +12,8 @@ import {
   phoneCalendarTools,
   type PhoneCalendarDependencies,
 } from "./phone-calendar-tools.ts";
+
+ownClock();
 
 const call = { toolCallId: "calendar-call-1" };
 const CONFIDENTIALITY_NOTICE =
@@ -1753,7 +1756,7 @@ describe("Neon security hardening regressions", () => {
       ),
     ).toThrow();
 
-    const longAdversarial = "a.".repeat(40_000);
+    let dots = 40_000;
     const { deps } = makeDeps(async () =>
       jsonResponse({
         timeZone: "Not/A/Zone <script>",
@@ -1785,7 +1788,7 @@ describe("Neon security hardening regressions", () => {
           {
             id: "redos-summary",
             status: "confirmed",
-            summary: longAdversarial,
+            summary: "a.".repeat(dots),
             start: { dateTime: "2026-12-20T09:00:00Z" },
             end: { dateTime: "2026-12-20T10:00:00Z" },
           },
@@ -1800,7 +1803,11 @@ describe("Neon security hardening regressions", () => {
 
     const list = () => binding.invoke(phoneCalendarListToolName, {}, call);
     const result = await list();
-    expect(await fastestOf(list)).toBeLessThan(200);
+    const listed = (size: number) => {
+      dots = size;
+      return list();
+    };
+    expect(await growth(listed, 10_000)).toBeLessThan(8);
 
     const data = (
       result as {

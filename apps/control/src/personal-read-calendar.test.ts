@@ -2,7 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import {
+  calendarReadOnce,
+  googleCalendarReadToolName,
+  unreadCalendar,
+} from "./google-calendar-read.ts";
 import { configureGoogleCalendarRead } from "./personal-read-startup.ts";
 import { rejectionOf, tokenReply } from "./personal-read-fixture.ts";
 
@@ -20,7 +24,12 @@ const accessToken = "ya29.fixture-access-token";
 const rejection = rejectionOf(variable, config);
 const tokenJson = tokenReply(accessToken, scope);
 const call = { toolCallId: "fixture-call" };
-const unavailable = { kind: "unavailable", reason: "The Calendar read was unavailable" } as const;
+const unavailable = unreadCalendar("failed");
+const refused = unreadCalendar("failed because Google refused the sign-in");
+const signInChanged = {
+  kind: "unavailable" as const,
+  reason: expect.stringMatching(/restarted.*What is on it is unknown, not empty\.$/),
+};
 const revoked = { kind: "denied", reason: "Calendar read is no longer authorized" } as const;
 const page = {
   structuredContent: {
@@ -147,7 +156,7 @@ test("each binding allows one read", async () => {
   const { configure, tokenRequests } = await fixture();
   const binding = configure()!.bind(() => true);
   await binding.invoke(googleCalendarReadToolName, {}, call);
-  expect(await binding.invoke(googleCalendarReadToolName, {}, call)).toEqual(revoked);
+  expect(await binding.invoke(googleCalendarReadToolName, {}, call)).toEqual(calendarReadOnce);
   expect(tokenRequests).toHaveLength(1);
 });
 
@@ -157,7 +166,6 @@ test.each([
   ["no scope", () => tokenJson({ scope: undefined })],
   ["another token type", () => tokenJson({ token_type: "MAC" })],
   ["a malformed token", () => tokenJson({ access_token: "has spaces" })],
-  ["a refused grant", () => Response.json({ error: "invalid_grant" }, { status: 400 })],
   ["a non-JSON reply", () => new Response("ok", { headers: { "content-type": "text/plain" } })],
   [
     "an oversized reply",
@@ -176,6 +184,17 @@ test.each([
   expect(mcp).toEqual([]);
 });
 
+test("a sign-in that Google refuses is told apart from a failure, until it works again", async () => {
+  const { configure, state, mcp } = await fixture();
+  const read = configure()!;
+  state.tokenReply = () => Response.json({ error: "invalid_grant" }, { status: 400 });
+  expect(await invoke(read)).toEqual(refused);
+  expect(mcp).toEqual([]);
+  state.tokenReply = () => tokenJson();
+  state.calendarFails = true;
+  expect(await invoke(read)).toEqual(unavailable);
+});
+
 test.each([
   ["removed", (path: string) => unlink(path)],
   ["opened to other users", (path: string) => chmod(path, 0o644)],
@@ -187,11 +206,15 @@ test.each([
     "given another refresh token",
     (path: string) => writeFile(path, JSON.stringify({ ...config, refreshToken: "1//other" })),
   ],
-])("a config later %s revokes the read before any exchange", async (_, change) => {
+])("a config later %s leaves the calendar unknown before any exchange", async (_, change) => {
   const { configure, path, tokenRequests, mcp } = await fixture();
   const read = configure()!;
   await change(path);
-  expect(await invoke(read)).toEqual(revoked);
+  expect(await invoke(read)).toEqual(signInChanged);
+  // A request that is over learns nothing about it.
+  expect(await read.bind(() => false).invoke(googleCalendarReadToolName, {}, call)).toEqual(
+    revoked,
+  );
   expect(tokenRequests).toEqual([]);
   expect(mcp).toEqual([]);
 });
@@ -209,7 +232,7 @@ test("a config changed during the exchange withholds the token and the reply", a
   await reached.promise;
   await writeFile(path, JSON.stringify({ ...config, calendarId: "other" }));
   release.resolve();
-  expect(await pending).toEqual(revoked);
+  expect(await pending).toEqual(signInChanged);
   expect(mcp).toEqual([]);
 });
 

@@ -1041,6 +1041,7 @@ test("schema 68 upgrade preserves legacy attribution, then reconciles explicit c
       DROP INDEX usage_events_request;
       DROP INDEX usage_events_logical_call;
       DROP INDEX voice_call_usage_logical_call;
+      DROP INDEX voice_call_usage_call;
       ALTER TABLE usage_events DROP COLUMN request_id;
       ALTER TABLE usage_events DROP COLUMN logical_call_id;
       ALTER TABLE usage_events DROP COLUMN reported_cost_usd;

@@ -157,10 +157,12 @@ describe("PhoneInboxDrawer rendering", () => {
       expect(closed).not.toContain(privateText);
     }
     expect(render({ chatOpen: false, snapshot: makeSnapshot() })).toBe("");
-    const preview = render({ open: false });
-    expect(preview).toContain("WhatsApp · Alex");
-    expect(preview).toContain("Meet at &lt;six&gt;?");
-    expect(preview).toContain("Draft a reply in chat");
+    // A message shows only in the inbox, never over the conversation.
+    const folded = render({ open: false });
+    expect(folded).toContain('aria-expanded="false"');
+    expect(folded).not.toContain("Alex");
+    expect(folded).not.toContain("Meet at");
+    expect(folded).not.toContain("Draft a reply in chat");
 
     const panel = render({ historyOpen: true });
     expect(panel).toContain("Unread WhatsApp updates");
@@ -279,13 +281,10 @@ describe("mountPhoneInbox controller", () => {
     expect(lastDrawerProps().snapshot?.items).toEqual([item]);
     expect(lastDrawerProps().chatOpen).toBe(false);
     expect(lastDrawerProps().onDraftReply!(item)).toBeTruthy();
+    // The news above a closed chat leads to the message itself.
     lastDrawerProps().onOpenChat!();
-    await controller.refresh();
-    lastDrawerProps().onToggle(item.itemId);
     await settle();
-    expect(lastDrawerProps().focusedItemId).toBe(item.itemId);
-    expect(lastDrawerProps().focusedCardId).toBeNull();
-    expect(lastDrawerProps().historyOpen).toBe(false);
+    expect(lastDrawerProps()).toMatchObject({ chatOpen: true, open: true, historyOpen: false });
     const draft = lastDrawerProps().onDraftReply!;
     attached = true;
     expect(draft(item)).toContain("current draft");
@@ -474,6 +473,36 @@ describe("mountPhoneInbox controller", () => {
     await expect(lastDrawerProps().onDelete(makeItem())).rejects.toThrow("remove failed");
     expect(harness.getSnapshot).toHaveBeenCalledTimes(3);
     controller.dispose();
+  });
+
+  test("tells the chat what the inbox has, and that it has nothing once it is closed", async () => {
+    const harness = createMountHarness();
+    const seen: (PhoneInboxSnapshot | null)[] = [];
+    const controller = mountPhoneInbox({} as HTMLElement, harness.api, {
+      isOpen: () => true,
+      open() {},
+      input: {} as HTMLTextAreaElement,
+      hasAttachments: () => false,
+      onSnapshot: (snapshot) => seen.push(snapshot),
+    });
+    await settle();
+    const first = seen.at(-1);
+    expect(first?.items.map(({ itemId }) => itemId)).toEqual(["item-1"]);
+    // Out of reach is not deleted.
+    harness.failNextGet();
+    await controller.refresh();
+    expect(seen.at(-1)).toBe(first!);
+    harness.setSnapshot(makeSnapshot({ items: [] }));
+    await controller.refresh();
+    expect(seen.at(-1)?.items).toEqual([]);
+
+    // An answer that is still on its way when access ends stays unseen.
+    const late = controller.refresh();
+    controller.dispose();
+    await late;
+    expect(seen.at(-1)).toBeNull();
+    for (const change of [harness.reply, harness.review, harness.remove])
+      expect(change).not.toHaveBeenCalled();
   });
 
   test("supports trigger/history toggles and disposes without later updates", async () => {

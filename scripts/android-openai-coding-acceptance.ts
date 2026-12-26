@@ -7,8 +7,9 @@ import {
   runAcceptanceCleanup,
   seedAndroidAcceptanceEnrollment,
 } from "./android-acceptance-enrollment.ts";
-import { onlineTextThreadReady } from "./android-acceptance-ui.ts";
+import { historyAction, onlineTextThreadReady, openHistory } from "./android-acceptance-ui.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
+import { loadSelftestBrainEnv } from "./voice-selftest.ts";
 import {
   canonicalizeEmulatorSpeechWav,
   emulatorSpeechDurationMs,
@@ -33,7 +34,7 @@ let devtoolsPort: string | undefined;
 let socket: WebSocket | undefined;
 let cleanupEnrollment: (() => Promise<void>) | undefined;
 let cleanupDaemon: (() => Promise<void>) | undefined;
-let daemonDiagnostics: (() => { stdout: string; stderr: string }) | undefined;
+let daemonDiagnostics: (() => string) | undefined;
 let cleanupConfirmed = false;
 let acceptanceError: unknown;
 let result: Record<string, unknown> | undefined;
@@ -177,7 +178,7 @@ async function waitFor(expression: string, label: string, timeoutMs = 60_000) {
     rendererErrors: window.__overseerAndroidAcceptanceDiagnostics ?? [],
     startup: window.overseerAndroidStartupAcceptance ?? [],
     taskEvents: window.overseerAndroidOpenAiAcceptance?.taskEvents?.() ?? [],
-    lifecycle: document.querySelector("#session-lifecycle-status")?.textContent,
+    history: document.querySelector(".history-panel")?.textContent,
     events: window.overseerAndroidOpenAiAcceptance?.durableEvents ?? [],
     provider: window.overseerAndroidOpenAiAcceptance?.providerEvents ?? [],
     oracle: window.overseerAndroidOpenAiAcceptance?.spokenOracle?.(),
@@ -240,6 +241,7 @@ try {
   );
   const disposable = await startDisposableAndroidAcceptanceDaemon(repositoryRoot, {
     displayName: "Android OpenAI coding acceptance",
+    brain: await loadSelftestBrainEnv({ optional: true }),
     acceptanceDelegationInstruction: instruction,
   });
   cleanupDaemon = disposable.cleanup;
@@ -295,10 +297,10 @@ try {
     "OpenAI call",
   );
   stages.push("openai-connected");
-  const sessionId = (await evaluate(
-    'document.querySelector(".session-item[data-selected=true]")?.dataset.sessionId',
-  )) as string | undefined;
-  if (!sessionId) throw new Error("Started OpenAI session is absent from the catalog");
+  const sessionId = (await evaluate("window.overseerAndroidOpenAiAcceptance?.sessionId")) as
+    | string
+    | undefined;
+  if (!sessionId) throw new Error("The OpenAI call has no session");
 
   const speech = await synthesizeInstruction();
   stages.push("speech-generated");
@@ -403,24 +405,6 @@ try {
   await Bun.sleep(8_000);
   await foreground();
   await reattach();
-  await waitFor(
-    `(() => {
-      const row = [...document.querySelectorAll(".session-item")]
-        .find((item) => item instanceof HTMLElement && item.dataset.sessionId === ${JSON.stringify(sessionId)});
-      const resume = row?.querySelector(".session-row");
-      return resume instanceof HTMLButtonElement && !resume.disabled;
-    })()`,
-    "Exact OpenAI resume",
-    20_000,
-  );
-  await evaluate(`(() => {
-    const row = [...document.querySelectorAll(".session-item")]
-      .find((item) => item instanceof HTMLElement && item.dataset.sessionId === ${JSON.stringify(sessionId)});
-    const resume = row?.querySelector(".session-row");
-    if (!(resume instanceof HTMLButtonElement) || resume.disabled)
-      throw new Error("Exact resume is unavailable");
-    resume.click();
-  })()`);
   await waitFor(onlineTextThreadReady, "Silent resume");
   await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
@@ -429,8 +413,7 @@ try {
   );
   const cleanResume = await evaluate(`(() => {
     const hook = window.overseerAndroidOpenAiAcceptance;
-    const selected = document.querySelector(".session-item[data-selected=true]")?.dataset.sessionId;
-    return selected === ${JSON.stringify(sessionId)} &&
+    return hook?.sessionId === ${JSON.stringify(sessionId)} &&
       !hook?.providerEvents.includes("response.output_audio_transcript.done") &&
       hook.spokenOracle().terminalResultSpoken === false;
   })()`);
@@ -474,34 +457,19 @@ try {
 
   await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(onlineTextThreadReady, "OpenAI end", 20_000);
+  await evaluate(openHistory);
+  const reset = historyAction("reset", sessionId);
   await waitFor(
-    `(() => {
-      const row = [...document.querySelectorAll(".session-item")]
-        .find((item) => item instanceof HTMLElement && item.dataset.sessionId === ${JSON.stringify(sessionId)});
-      const reset = [...(row?.querySelectorAll(".session-actions button") ?? [])]
-        .find((button) => button.textContent === "Reset");
-      return reset instanceof HTMLButtonElement && !reset.disabled;
-    })()`,
+    `${reset}?.disabled === false`,
     "Reset availability after recovered-result acknowledgement",
     20_000,
   );
-  await evaluate(`(() => {
-    window.confirm = () => true;
-    const row = [...document.querySelectorAll(".session-item")]
-      .find((item) => item instanceof HTMLElement && item.dataset.sessionId === ${JSON.stringify(sessionId)});
-    const reset = [...(row?.querySelectorAll(".session-actions button") ?? [])]
-      .find((button) => button.textContent === "Reset");
-    if (!(reset instanceof HTMLButtonElement) || reset.disabled)
-      throw new Error("Reset is unavailable");
-    reset.click();
-  })()`);
+  await evaluate(`${reset}.click()`);
+  const confirmReset = 'document.querySelector(".history-panel [role=group] button")';
+  await waitFor(confirmReset, "the question before the Reset");
+  await evaluate(`${confirmReset}.click()`);
   await waitFor(
-    `(() => {
-      const row = [...document.querySelectorAll(".session-item")]
-        .find((item) => item instanceof HTMLElement && item.dataset.sessionId === ${JSON.stringify(sessionId)});
-      return row?.textContent?.includes("Generation 2") &&
-        document.querySelector("#session-lifecycle-status")?.textContent?.includes("verified empty");
-    })()`,
+    'document.querySelector(".history-panel")?.textContent.includes("Done. Your assistant starts fresh.")',
     "Reset generation fence",
     45_000,
   );

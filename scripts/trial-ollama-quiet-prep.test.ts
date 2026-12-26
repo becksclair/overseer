@@ -1,4 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { stoppedClock } from "../packages/test-support/src/clock.ts";
+import { GIVE_UP_MS } from "../packages/test-support/src/index.ts";
 import {
   OLLAMA_CLOUD_PROVIDER,
   OllamaCloudChildManager,
@@ -45,7 +47,7 @@ test("times each model once at low effort, in the order given, on the same excer
   const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE), quote(QUIET_PREP_TRIAL_QUOTE)]);
   const legs = await compareQuietPrep(
     h.manager,
-    { order: ["deepseek-v4.1-flash", "glm-5.3"], timeoutMs: 5_000 },
+    { order: ["deepseek-v4.1-flash", "glm-5.3"], timeoutMs: GIVE_UP_MS },
     steppingClock(),
   );
 
@@ -74,7 +76,7 @@ test("an answer without the expected quote, or with none, is not timed", async (
   expect(
     await compareQuietPrep(h.manager, {
       order: ["glm-5.3", "deepseek-v4.1-flash"],
-      timeoutMs: 5_000,
+      timeoutMs: GIVE_UP_MS,
     }),
   ).toEqual([
     { model: "glm-5.3", outcome: "mismatch" },
@@ -88,7 +90,7 @@ test("a provider error fails the leg without exposing it, and the next model sti
   h.fixture.fail(500, "provider detail 7f3a");
   const legs = await compareQuietPrep(h.manager, {
     order: ["glm-5.3", "deepseek-v4.1-flash"],
-    timeoutMs: 5_000,
+    timeoutMs: GIVE_UP_MS,
   });
   expect(legs).toEqual([
     { model: "glm-5.3", outcome: "failed" },
@@ -103,14 +105,19 @@ test("a provider error fails the leg without exposing it, and the next model sti
 });
 
 test("a leg past its timeout is abandoned and its answer ignored", async () => {
+  using timers = stoppedClock();
   const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE), quote(QUIET_PREP_TRIAL_QUOTE)]);
   h.fixture.hold();
-  expect(
-    await compareQuietPrep(h.manager, {
-      order: ["glm-5.3", "deepseek-v4.1-flash"],
-      timeoutMs: 200,
-    }),
-  ).toEqual([
+  const [first, second] = [h.fixture.nextRequest(), h.fixture.nextRequest()];
+  const comparing = compareQuietPrep(h.manager, {
+    order: ["glm-5.3", "deepseek-v4.1-flash"],
+    timeoutMs: 200,
+  });
+  await first;
+  await timers.pass(200);
+  await second;
+  await timers.pass(200);
+  expect(await comparing).toEqual([
     { model: "glm-5.3", outcome: "timeout" },
     { model: "deepseek-v4.1-flash", outcome: "timeout" },
   ]);
@@ -126,7 +133,7 @@ test("a caller abort cancels the current leg and starts no other", async () => {
   expect(
     await compareQuietPrep(h.manager, {
       order: ["glm-5.3", "deepseek-v4.1-flash"],
-      timeoutMs: 5_000,
+      timeoutMs: GIVE_UP_MS,
       signal: controller.signal,
     }),
   ).toEqual([{ model: "glm-5.3", outcome: "cancelled" }]);
@@ -137,11 +144,11 @@ test("an answer that completes as its leg ends is not timed", async () => {
   const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE), quote(QUIET_PREP_TRIAL_QUOTE)]);
   // Each leg reads the clock at its start and its end: the end lands exactly on the deadline.
   let reads = 0;
-  const atDeadline = () => (reads++ % 2) * 5_000;
+  const atDeadline = () => (reads++ % 2) * GIVE_UP_MS;
   expect(
     await compareQuietPrep(
       h.manager,
-      { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 5_000 },
+      { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: GIVE_UP_MS },
       atDeadline,
     ),
   ).toEqual([
@@ -190,7 +197,7 @@ for (const [label, end] of [
 test("the order is fixed when the trial starts", async () => {
   const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE), quote(QUIET_PREP_TRIAL_QUOTE)]);
   const order: string[] = ["glm-5.3", "deepseek-v4.1-flash"];
-  const legs = compareQuietPrep(h.manager, { order: order as never, timeoutMs: 5_000 });
+  const legs = compareQuietPrep(h.manager, { order: order as never, timeoutMs: GIVE_UP_MS });
   order.reverse();
   order.push("glm-5.3");
   order[1] = "glm-5.3";
@@ -206,7 +213,7 @@ test("an already aborted trial sends nothing", async () => {
   expect(
     await compareQuietPrep(h.manager, {
       order: ["glm-5.3", "deepseek-v4.1-flash"],
-      timeoutMs: 5_000,
+      timeoutMs: GIVE_UP_MS,
       signal: AbortSignal.abort(),
     }),
   ).toEqual([]);
@@ -216,14 +223,14 @@ test("an already aborted trial sends nothing", async () => {
 test("a trial that names a model twice, another model or a bad timeout is refused unsent", async () => {
   const h = await harness();
   for (const trial of [
-    { order: ["glm-5.3", "glm-5.3"], timeoutMs: 5_000 },
-    { order: [], timeoutMs: 5_000 },
-    { order: ["glm-5.3"], timeoutMs: 5_000 },
-    { order: ["glm-5.3", "deepseek-v4.1-flash", "glm-5.3"], timeoutMs: 5_000 },
+    { order: ["glm-5.3", "glm-5.3"], timeoutMs: GIVE_UP_MS },
+    { order: [], timeoutMs: GIVE_UP_MS },
+    { order: ["glm-5.3"], timeoutMs: GIVE_UP_MS },
+    { order: ["glm-5.3", "deepseek-v4.1-flash", "glm-5.3"], timeoutMs: GIVE_UP_MS },
     // oxlint-disable-next-line no-sparse-arrays
-    { order: [, "glm-5.3"], timeoutMs: 5_000 },
+    { order: [, "glm-5.3"], timeoutMs: GIVE_UP_MS },
     { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 2_147_483_648 },
-    { order: ["glm-5.3", "gpt-oss:120b"], timeoutMs: 5_000 },
+    { order: ["glm-5.3", "gpt-oss:120b"], timeoutMs: GIVE_UP_MS },
     { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 0 },
     { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 1.5 },
   ])

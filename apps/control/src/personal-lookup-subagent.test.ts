@@ -448,6 +448,12 @@ describe("lookup_personal_context queries and source scoping", () => {
     expect(result).toEqual({
       kind: "untrusted",
       source: "personal_lookup",
+      sourceLabels: [
+        { kind: "notes", ref: "obsidian" },
+        { kind: "mail", ref: "email" },
+        { kind: "whatsapp", ref: "whatsapp" },
+        { kind: "memory", ref: "hindsight" },
+      ],
       data: {
         answer: "Your last delivery from Glovo arrived on Tuesday.",
         sourcesChecked: ["obsidian", "email", "whatsapp", "hindsight"],
@@ -519,6 +525,7 @@ describe("lookup_personal_context queries and source scoping", () => {
     expect(result).toEqual({
       kind: "untrusted",
       source: "personal_lookup",
+      sourceLabels: [{ kind: "mail", ref: "email" }],
       data: {
         answer:
           "Your Uber Eats order from Sushi Place was delivered at 21:15; the Glovo order is still on the way.",
@@ -578,6 +585,7 @@ describe("lookup_personal_context queries and source scoping", () => {
     expect(result).toEqual({
       kind: "untrusted",
       source: "personal_lookup",
+      sourceLabels: [{ kind: "mail", ref: "email" }],
       data: { answer: "Checked email.", sourcesChecked: ["email"] },
     });
   });
@@ -599,6 +607,7 @@ describe("lookup_personal_context queries and source scoping", () => {
     expect(unavailableResult).toEqual({
       kind: "untrusted",
       source: "personal_lookup",
+      sourceLabels: [],
       data: {
         answer: "None of the requested personal lookup sources are currently available.",
         sourcesChecked: [],
@@ -899,6 +908,7 @@ describe("Obsidian Agents - Personal Reference.md guard", () => {
     expect(result).toEqual({
       kind: "untrusted",
       source: "personal_lookup",
+      sourceLabels: [{ kind: "notes", ref: "obsidian" }],
       data: {
         answer: "Address: Calle Example 12, Valencia",
         sourcesChecked: ["obsidian"],
@@ -1121,7 +1131,12 @@ describe("mandatory server-side output scrubbing", () => {
       .invoke(lookupPersonalContextToolName, { question: "When is my dentist appointment?" }, call);
 
     expect(scrubberCalls).toBeGreaterThan(0);
-    expect(Object.keys(result as object).toSorted()).toEqual(["data", "kind", "source"]);
+    expect(Object.keys(result as object).toSorted()).toEqual([
+      "data",
+      "kind",
+      "source",
+      "sourceLabels",
+    ]);
     expect(Object.keys((result as { data: object }).data).toSorted()).toEqual([
       "answer",
       "sourcesChecked",
@@ -1172,6 +1187,7 @@ describe("mandatory server-side output scrubbing", () => {
     expect(result).toEqual({
       kind: "untrusted",
       source: "personal_lookup",
+      sourceLabels: [],
       data: { answer: "No relevant information found.", sourcesChecked: ["obsidian"] },
     });
   });

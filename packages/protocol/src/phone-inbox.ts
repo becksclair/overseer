@@ -135,8 +135,31 @@ export const phoneInboxItemSchema = z
   })
   .strict();
 
+/** Something about a device that only the owner can fix. A null alert says that it is over. */
+export const deviceHealthReportSchema = z.strictObject({
+  key: boundedSafeString(120),
+  alert: z
+    .strictObject({
+      title: boundedSafeString(160),
+      summary: boundedSafeString(PHONE_INBOX_SUMMARY_MAX),
+      expiresAt: z.iso.datetime({ offset: true }),
+    })
+    .nullable(),
+});
+export type DeviceHealthReport = z.infer<typeof deviceHealthReportSchema>;
+
 export const PhoneInboxItemSchema = phoneInboxItemSchema;
 export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
+
+/** The inbox has one item for a card that waits for the owner. Its key says which card. */
+export const cardItemKey = ({ taskId, cardId }: { taskId: string; cardId: string }) =>
+  `job:${taskId}:card:${cardId}`;
+const CARD_ITEM = /^job:.*:card:(.*)$/s;
+export const alertedCard = ({
+  kind,
+  dedupeKey,
+}: Pick<PhoneInboxItem, "kind" | "dedupeKey">): string | undefined =>
+  kind === "job_result" ? CARD_ITEM.exec(dedupeKey)?.[1] : undefined;
 
 export const PHONE_DECISION_CARD_STATES = ["pending", "answered", "expired", "superseded"] as const;
 export const phoneDecisionCardStateSchema = z.enum(PHONE_DECISION_CARD_STATES);
@@ -230,6 +253,19 @@ export const phoneDecisionReplyResponseSchema = z
 
 export const PhoneDecisionReplyResponseSchema = phoneDecisionReplyResponseSchema;
 export type PhoneDecisionReplyResponse = z.infer<typeof phoneDecisionReplyResponseSchema>;
+
+/** The chat event that shows an owner message. The same turn is never added twice. */
+export const ownerMessageEventId = (turnId: string) =>
+  `owner-msg:turn:${turnId.trim().slice(0, 200)}`;
+/** The owner message that asks what to do on a call. Its first line is a heading for the models. */
+export const callQuestionTurnId = (escalationId: string) => `escalation:${escalationId}`;
+/** The owner message with the outcome of a call with someone else. */
+export const callOutcomeTurnId = (
+  kind: "summary" | "callback",
+  errandId: string,
+  /** Or `resolved` for the one that settles the errand, whichever call that was. */
+  callSessionId: string,
+) => `errand-${kind}:${errandId}:${callSessionId}`;
 
 export const phoneInboxSnapshotSchema = z
   .object({

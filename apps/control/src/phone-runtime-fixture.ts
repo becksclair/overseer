@@ -168,6 +168,8 @@ export class FakePhoneRealtime implements Realtime {
   readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
 
   readonly active = new Set<string>();
+  finishPhoneSpeech?: Realtime["finishPhoneSpeech"];
+  phoneRequest?: Realtime["phoneRequest"];
   analysisModeCalls = 0;
 
   setAnalysisMode(): boolean {
@@ -198,6 +200,20 @@ export class FakePhoneRealtime implements Realtime {
     this.active.delete(voiceSessionId);
   }
 
+  #callClosed: Parameters<NonNullable<Realtime["setCallClosedObserver"]>>[0];
+
+  setCallClosedObserver(
+    observer: Parameters<NonNullable<Realtime["setCallClosedObserver"]>>[0],
+  ): void {
+    this.#callClosed = observer;
+  }
+
+  /** The provider ends the call, and nobody hangs up. */
+  endLine(voiceSessionId: string): void {
+    this.active.delete(voiceSessionId);
+    this.#callClosed?.(voiceSessionId, `rtc_${voiceSessionId}`);
+  }
+
   closeAll(): void {
     this.active.clear();
   }
@@ -221,6 +237,7 @@ export async function openCall(
     callerNumber?: string | null;
     callDirection?: "inbound" | "outbound";
     outboundBrief?: string;
+    desktopAttemptId?: string;
   },
 ): Promise<void> {
   const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {

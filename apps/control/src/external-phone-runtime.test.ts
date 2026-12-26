@@ -44,6 +44,7 @@ import {
   openCall,
 } from "./phone-runtime-fixture.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
+import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
 
 const OWNER_NUMBER = "+34669910242";
@@ -127,7 +128,7 @@ function portableBinding(toolNames: readonly string[], onInvoke: () => void) {
       onInvoke();
       return {
         kind: "result" as const,
-        value: { trust: "untrusted" as const, data: {} },
+        value: { trust: "untrusted" as const, plugin: "fixture", data: {} },
       };
     },
   };
@@ -671,14 +672,24 @@ describe("external phone runtime integration", () => {
             }),
           ).toBe(false);
 
-          const commandId = `active-${state}`;
-          session.socket.send(
-            taskCommand(sessionId, session.connectionEpoch, commandId, "Active task"),
+          // A locked line takes no request, so there the work is from before it was locked.
+          fixture.runtime.registerPhoneTrustGate(
+            sessionId,
+            await publicGate(verifier, `asking-${state}`),
           );
-          await until(
-            () => fixture.ledger.taskDispatchForCommand(commandId)?.state === "active",
-            `active task ${commandId}`,
-          );
+          await fixture.runtime.handleOpenAiFunctionCall({
+            voiceSessionId: sessionId,
+            providerSessionId: session.providerSessionId,
+            providerCallId: `active-${state}`,
+            name: "delegate_to_operator",
+            instruction: "Active task",
+          });
+          fixture.runtime.registerPhoneTrustGate(sessionId, gate);
+          const { commandId } = fixture.ledger
+            .replay(sessionId, 0)
+            .events.find(({ type }) => type === "TaskAccepted")!;
+          if (!commandId) throw new Error("The request has no command ID");
+          expect(fixture.ledger.taskDispatchForCommand(commandId)?.state).toBe("active");
           const daemon = fixture.runtime.bindDaemonTools(sessionId, commandId, "user");
           expect(daemon.tools).toEqual([]);
           expect(daemon.invoke("list_watch_rules", {})).toMatchObject({
@@ -772,8 +783,13 @@ describe("external phone runtime integration", () => {
         await Bun.sleep(20);
         expect(fixture.realtime.backgrounds).toEqual([]);
 
-        const rawInstruction = `Please check the ${PASSPHRASE} status`;
-        const scrubbedInstruction = `Please check the ${REDACTED_PASSPHRASE_MARKER} status`;
+        // Someone the owner knows, with a name like the one that the caller gives.
+        fixture.ledger.reminders.create(
+          { title: "Call Ondra", dueAt: "2100-01-01T10:00:00.000Z", timezone: "UTC" },
+          Date.now(),
+        );
+        const rawInstruction = `This is Andra. Please check the ${PASSPHRASE} status`;
+        const scrubbedInstruction = `This is Andra. Please check the ${REDACTED_PASSPHRASE_MARKER} status`;
         await fixture.runtime.handleOpenAiFunctionCall(
           publicCall("delegate_to_operator", "delegate-public", {
             instruction: rawInstruction,
@@ -794,6 +810,10 @@ describe("external phone runtime integration", () => {
         expect(action.text).not.toContain(PASSPHRASE);
         expect("deviceContext" in action).toBe(false);
         expect(action.deviceContext).toBeUndefined();
+        // The name a caller gives was heard too. That the owner keeps names somewhere stays unsaid.
+        expect(action.hostNote).toEndWith(HEARD_IN_PUBLIC);
+        expect(JSON.stringify(action)).not.toContain(HEARD);
+        expect(JSON.stringify(action)).not.toMatch(/contact|Ondra/u);
 
         const receipt = fixture.ledger.database
           .query<{ envelope_json: string }, [string]>(
@@ -972,6 +992,8 @@ describe("external phone runtime integration", () => {
           const base = `http://127.0.0.1:${runtime.port!}`;
           const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
           const sessionId = "transfer-recovery";
+          // New media goes on with a phone call only if it names that call.
+          const desktopAttemptId = crypto.randomUUID();
           try {
             const connectionEpoch = await socket.start(sessionId, {
               sessionChannel: "phone_call",
@@ -981,12 +1003,13 @@ describe("external phone runtime integration", () => {
               openCall(runtime, sessionId, connectionEpoch, {
                 sessionChannel: "phone_call",
                 callDirection: "outbound",
+                desktopAttemptId,
               });
             const end = (reason?: string) =>
               fetch(base + "/v1/openai/calls", {
                 method: "DELETE",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ sessionId, connectionEpoch, reason }),
+                body: JSON.stringify({ sessionId, connectionEpoch, desktopAttemptId, reason }),
               });
             await connect();
             await fetch(base + "/v1/phone-line/active-call/take-over", {
@@ -1221,14 +1244,9 @@ describe("external phone runtime integration", () => {
         expect(candidates).toHaveLength(1);
         expect(candidates[0]!.status).toBe("pending_owner_validation");
         const stored = JSON.stringify([store.listEpisodes(), candidates]);
-        for (const privateText of [
-          injected,
-          "974913",
-          "+34600111222",
-          privateDecision,
-          card.singleUseNonce,
-        ])
+        for (const privateText of [injected, "+34600111222", privateDecision, card.singleUseNonce])
           expect(stored).not.toContain(privateText);
+        expect(stored).not.toMatch(/\b974913\b/);
         const candidateId = candidates[0]!.candidateId;
         expect(() =>
           store.approveImprovement({ candidateId, actorTrustTier: "external_public" }),
@@ -1262,7 +1280,6 @@ describe("external phone runtime integration", () => {
     });
 
     test("production phone_call session auto-attaches PhoneTrustGate without manual registerPhoneTrustGate and blocks owner tools and paths", async () => {
-      let liveCaptureCalls = 0;
       let portableInvocations = 0;
       let nodeReplInvocations = 0;
       const endedCalls: Array<{ sessionId: string; reason: string }> = [];
@@ -1273,10 +1290,7 @@ describe("external phone runtime integration", () => {
           bind: (() => undefined) as unknown as NonNullable<
             OperatorRuntimeOptions["hindsight"]
           >["bind"],
-          beginLiveCapture: () => {
-            liveCaptureCalls += 1;
-            return () => {};
-          },
+          spoke() {},
         },
         portableRead: {
           bind: () =>
@@ -1337,7 +1351,7 @@ describe("external phone runtime integration", () => {
 
         await openCall(fixture.runtime, sessionId, epoch, { sessionChannel: "phone_call" });
         const providerSessionId = `rtc_${sessionId}`;
-        expect(liveCaptureCalls).toBe(0);
+        expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
         expect(fixture.realtime.created[0]?.callDevice).toBeUndefined();
 
         // Owner-only paths are all blocked automatically.
@@ -1459,7 +1473,8 @@ describe("external phone runtime integration", () => {
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
         await openCall(fixture.runtime, sessionId, epoch);
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
-        expect(liveCaptureCalls).toBe(1);
+        // Others were on the calls of this session.
+        expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
       } finally {
         socket.close();
         await fixture.close();
@@ -1601,6 +1616,30 @@ describe("external phone runtime integration", () => {
         bridge.close();
       }
     });
+
+    test.each([false, true])(
+      "a phone call that cannot start leaves the phone line as it was (rang on it: %s)",
+      async (rang) => {
+        const { runtime, realtime } = await createRuntimeFixture();
+        realtime.createCall = async () => {
+          throw new Error("The provider is down.");
+        };
+        const phone = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+        const holder = () => runtime.phoneLineControl.sessionDeviceId("call");
+        const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
+        try {
+          const epoch = await socket.start("call", rang ? phone : undefined);
+          const before = holder();
+          expect(before).toBe(rang ? "admin" : null);
+          await expect(openCall(runtime, "call", epoch, phone)).rejects.toThrow(
+            "OpenAI call failed",
+          );
+          expect(holder()).toBe(before);
+        } finally {
+          socket.close();
+        }
+      },
+    );
 
     test("production phone_call routes enrolled owner caller into owner_locked, respects ownerNumberTestBypass, outbound direction, and missing passphrase fail-closed", async () => {
       const fixture = await createRuntimeFixture({

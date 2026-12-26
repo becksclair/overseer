@@ -108,18 +108,6 @@ summary:focus-visible {
   color: var(--t3-foreground-secondary);
   font-size: 0.72rem;
 }
-.session-list {
-  display: grid;
-  gap: 0.45rem;
-  margin-top: 0.8rem;
-  color: var(--t3-foreground-secondary);
-  font-size: 0.8rem;
-}
-.session-lifecycle-status {
-  min-height: 1.2rem;
-  color: var(--t3-foreground-secondary);
-  font-size: 0.75rem;
-}
 .conversation {
   max-height: 19rem;
   overflow-y: auto;

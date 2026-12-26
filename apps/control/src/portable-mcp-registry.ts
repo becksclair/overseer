@@ -15,7 +15,7 @@ type ReadTool = {
 };
 
 type ReadResult =
-  | { kind: "result"; value: { trust: "untrusted"; data: unknown } }
+  | { kind: "result"; value: { trust: "untrusted"; plugin: string; data: unknown } }
   | { kind: "denied" | "unavailable"; reason: string };
 
 const stale = { kind: "denied", reason: "Tool binding is no longer active" } as const;
@@ -60,7 +60,10 @@ export function portableMcpRead(
             if (result.isError) return unavailable;
             const output = outputSchema.safeParse(result.structuredContent);
             return output.success
-              ? { kind: "result", value: { trust: "untrusted", data: output.data } }
+              ? {
+                  kind: "result",
+                  value: { trust: "untrusted", plugin: selected.plugin, data: output.data },
+                }
               : unavailable;
           } catch {
             if (!current()) return stale;

@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { z } from "zod";
 import { Ledger } from "./ledger.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
@@ -20,8 +23,10 @@ import {
   awaitWithAbort,
   evaluatePluginToolPermission,
   isModelVisibleMcpTool,
+  type PortableMcpCallAuthorization,
   PortableMcpPool,
 } from "./portable-mcp-pool.ts";
+import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
 function buildMockMcpServer() {
@@ -99,7 +104,7 @@ function buildMockMcpServer() {
   return server;
 }
 
-function startMockMcpHttpServer() {
+function startMockMcpHttpServer(build = buildMockMcpServer) {
   let initializeCount = 0;
   let listToolsCount = 0;
   let callToolCount = 0;
@@ -131,7 +136,7 @@ function startMockMcpHttpServer() {
             sessions.set(id, transport!);
           },
         });
-        const mcp = buildMockMcpServer();
+        const mcp = build();
         await mcp.connect(transport);
       }
       return transport.handleRequest(req);
@@ -223,6 +228,7 @@ test("isModelVisibleMcpTool hides app-only tools while preserving model-visible 
 });
 
 test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, reuses session, and enforces permissions", async () => {
+  using timers = stoppedClock();
   using mockServer = startMockMcpHttpServer();
   const root = mkdtempSync(join(tmpdir(), "overseer-pool-"));
   const pluginsRoot = join(root, "plugins");
@@ -323,14 +329,16 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     expect(mockServer.counts().callToolCount).toBe(callsBeforeInvalid);
 
     // Idle eviction closes the connection automatically after idleTtlMs.
-    await Bun.sleep(1_200);
-    expect(pool.activeConnectionCount()).toBe(0);
+    await timers.pass(999);
+    expect(pool.activeConnectionCount()).toBe(1);
+    await timers.pass(1);
+    await until(() => pool.activeConnectionCount() === 0, "the idle connection to close");
   } finally {
     await pool.close();
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 15_000);
+});
 
 test("a request that is cancelled before it starts fails quietly", async () => {
   const lost = Promise.withResolvers<void>();
@@ -386,7 +394,10 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
   let activeAccessToken = "initial-access-token";
   let refreshCount = 0;
   let refreshToken = "refresh-token-0";
-  const refreshed = Promise.withResolvers<void>();
+  /** A request is being repeated with the renewed token. */
+  const retrying = Promise.withResolvers<void>();
+  /** The call that hears late of its expired token has dealt with it. */
+  const lateOneHeard = Promise.withResolvers<void>();
   const codes = new Map<string, string>();
   const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
   let origin = "";
@@ -465,7 +476,6 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
           refreshCount += 1;
           refreshToken = `refresh-token-${refreshCount}`;
           activeAccessToken = `refreshed-token-${refreshCount}`;
-          if (refreshCount === 2) setTimeout(refreshed.resolve, 20);
           return Response.json({
             access_token: activeAccessToken,
             token_type: "Bearer",
@@ -477,7 +487,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
       }
       if (url.pathname === "/mcp") {
         if (req.headers.get("authorization") !== `Bearer ${activeAccessToken}`) {
-          if ((await req.text()).includes("attic")) await refreshed.promise;
+          if ((await req.text()).includes("attic")) await retrying.promise;
           return new Response("Unauthorized", {
             status: 401,
             headers: {
@@ -497,7 +507,11 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
           const mcp = buildMockMcpServer();
           await mcp.connect(transport);
         }
-        if (refreshCount === 2) await Bun.sleep(50);
+        if (refreshCount === 2) {
+          if ((await req.clone().text()).includes("attic")) lateOneHeard.resolve();
+          retrying.resolve();
+          await lateOneHeard.promise;
+        }
         return transport.handleRequest(req);
       }
       return new Response("Not found", { status: 404 });
@@ -583,9 +597,11 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
     // Calls that meet the expired token together share one refresh, so none reuses a spent token.
     // One of them hears that its token expired only after the refresh, while another is retrying.
     activeAccessToken = "rotated-expired-again";
-    const together = await Promise.all(
-      ["den", "patio", "attic"].map((room) => pool.callTool(id, "now_playing", { room })),
+    const [den, patio, attic] = ["den", "patio", "attic"].map((room) =>
+      pool.callTool(id, "now_playing", { room }),
     );
+    void attic!.catch(() => {}).then(() => lateOneHeard.resolve());
+    const together = await Promise.all([den!, patio!, attic!]);
     expect(together.map((result) => result.isError ?? false)).toEqual([false, false, false]);
     expect(refreshCount).toBe(2);
 
@@ -599,7 +615,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
     http.stop(true);
     rmSync(root, { recursive: true, force: true });
   }
-}, 15_000);
+});
 
 test("PortableMcpPool resolves host-side op:// references in non-OAuth headers via Service Account only, keeps fingerprints unresolved, scrubs resolved secrets, and fails closed for unlisted vaults", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-mcp-op-"));
@@ -764,7 +780,68 @@ test("PortableMcpPool resolves host-side op:// references in non-OAuth headers v
     http.stop(true);
     rmSync(root, { recursive: true, force: true });
   }
-}, 15_000);
+});
+
+test("while the owner is silent, only a tool that says it is harmless runs without a card", async () => {
+  const hints: Record<string, ToolAnnotations | undefined> = {
+    reads: { readOnlyHint: true },
+    stays_here: { destructiveHint: false, openWorldHint: false },
+    says_nothing: undefined,
+    leaves_out_the_world: { destructiveHint: false },
+    leaves_out_the_damage: { openWorldHint: false },
+    sends: { destructiveHint: false, openWorldHint: true },
+    destroys: { destructiveHint: true, openWorldHint: false },
+  };
+  using server = startMockMcpHttpServer(() => {
+    const mcp = new McpServer({ name: "hints", version: "1.0.0" });
+    for (const [name, annotations] of Object.entries(hints))
+      mcp.registerTool(name, { ...(annotations && { annotations }) }, () => ({ content: [] }));
+    return mcp;
+  });
+  const root = mkdtempSync(join(tmpdir(), "overseer-pool-"));
+  const [pluginsRoot, stateDirectory] = [join(root, "plugins"), join(root, "state")];
+  const ledger = new Ledger(":memory:");
+  const grants = new PortableMcpGrants(ledger.database);
+  const id = { plugin: "mock-bifrost", server: "bifrost" };
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+  });
+  /** The tools that run at once at this level. */
+  async function runAtOnce(permissionTier: PluginPermissionTier, limit: "harmless" | "low_risk") {
+    ledger.plugins.upsertInstallation({ plugin: id.plugin, enabled: true, permissionTier });
+    const free: string[] = [];
+    const authorize = Object.assign(
+      ({ tool, decision }: Parameters<PortableMcpCallAuthorization>[0]) => {
+        if (decision === "allow") free.push(tool.name);
+        return true;
+      },
+      { followUpLimit: () => limit },
+    );
+    for (const name of Object.keys(hints)) await pool.callTool(id, name, {}, { authorize });
+    return free;
+  }
+  try {
+    writeTestPlugin(pluginsRoot, server.url);
+    grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
+    expect(await runAtOnce("ask", "harmless")).toEqual(["reads"]);
+    for (const tier of ["allow_low_risk", "full_access"] as const)
+      expect(await runAtOnce(tier, "harmless")).toEqual(["reads", "stays_here"]);
+    // With an earlier run of the request behind it, full access counts as the level below it.
+    for (const tier of ["allow_low_risk", "full_access"] as const)
+      expect(await runAtOnce(tier, "low_risk")).toEqual([
+        "reads",
+        "stays_here",
+        "leaves_out_the_world",
+      ]);
+  } finally {
+    await pool.close();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Path 1 denies a remote plugin op:// reference unless explicitly authorized for that plugin server", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-mcp-op-deny-"));
@@ -860,4 +937,4 @@ test("Path 1 denies a remote plugin op:// reference unless explicitly authorized
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 15_000);
+});

@@ -7,7 +7,6 @@ type Socket = Pick<ServerWebSocket, "send">;
 export class AndroidScreenCapture implements AndroidScreenOffer {
   readonly #abort = new AbortController();
   readonly signal = this.#abort.signal;
-  readonly #expiry: ReturnType<typeof setTimeout>;
   #read?: { id: string; resolve: (text: string) => void };
   #requested = false;
 
@@ -17,9 +16,7 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
     readonly captureId: string,
     private readonly socket: Socket,
     private readonly onFinish: () => void,
-  ) {
-    this.#expiry = setTimeout(() => this.finish(), 30_000);
-  }
+  ) {}
 
   private send(type: string, requestId?: string) {
     return this.socket.send(
@@ -35,7 +32,6 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
 
   finish() {
     if (this.signal.aborted) return;
-    clearTimeout(this.#expiry);
     this.#abort.abort();
     this.onFinish();
     this.#read?.resolve("");

@@ -9,6 +9,7 @@ import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
+import { DeferredToolRegistry, TOOL_SEARCH_TOOL_NAME } from "./brain-tool-search.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import {
@@ -16,6 +17,7 @@ import {
   procedureDiscovery,
   readProcedureToolName,
 } from "./learning/discovery.ts";
+import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
 import { nextBrainEvidence } from "./learning/brain-test-fixture.ts";
 import { openHistory } from "./learning/history.ts";
 import { cleanup, databases, project } from "./learning/test-fixture.ts";
@@ -133,6 +135,7 @@ function setup(options: ControlServiceOptions = {}) {
         excluded = false,
         trigger = "user" as "user" | "read-only",
         lookup = undefined as DesktopLookup | undefined,
+        learns = false,
       } = {},
     ) {
       committed = Promise.withResolvers<void>();
@@ -148,6 +151,12 @@ function setup(options: ControlServiceOptions = {}) {
         () => true,
         undefined,
         lookup,
+        false,
+        false,
+        undefined,
+        learns
+          ? { previousTask: { learn: async () => "no-eligible", isCorrectable: async () => false } }
+          : undefined,
       )!;
       const base = {
         source: "operator",
@@ -231,6 +240,24 @@ test("offers saved procedures only to the local desktop owner's own Brain turns"
   expect(remote.names).toContain("get_session_voice");
   await refuses(await (await connect("t3", { driver: "t3" })).dispatch("t3"));
   expect(ledger.operatorGeneration("t3")?.driver).toBe("t3");
+});
+
+test("tool_search reads the same whether or not a request may teach a procedure", async () => {
+  const { connect } = setup({ deferredTools: new DeferredToolRegistry() });
+  const local = await connect("local");
+  const searchOf = ({ tools }: Awaited<ReturnType<typeof local.dispatch>>) =>
+    tools.tools.find(({ name }) => name === TOOL_SEARCH_TOOL_NAME)!.description;
+  // Learning is offered only for a request that did not wait and has no attachment.
+  const plain = await local.dispatch("plain");
+  await plain.complete();
+  const learning = await local.dispatch("learning", { learns: true });
+  expect(searchOf(learning)).toBe(searchOf(plain));
+  expect(searchOf(plain)).not.toContain(learnFromPreviousToolName);
+  expect(await learning.call(TOOL_SEARCH_TOOL_NAME, { query: "learn procedure" })).toMatchObject({
+    loaded: expect.arrayContaining([
+      expect.objectContaining({ name: learnFromPreviousToolName }),
+    ]) as unknown,
+  });
 });
 
 test("a takeover by a remote desktop ends discovery and leaves no evidence", async () => {
@@ -364,4 +391,4 @@ test("Brain reuses a found procedure for the diagnostic, which then counts as un
   // request after it carries the label its approval gate checks.
   expect(stamps()).toEqual([{ dispatch_id: "before", tool: health }]);
   expect(sources).toEqual([["operator-skill"]]);
-}, 15_000);
+});

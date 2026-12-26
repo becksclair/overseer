@@ -14,12 +14,15 @@ import {
   consumeComputerObservation,
   skyCuaObserveTool,
   type OperatorToolBinding,
+  type ProposalRejection as Rejection,
+  type WrongProposal,
 } from "@overseer/operator-contract";
 import { completionsAmbientSettings } from "./chat-completions.ts";
 import { DEFAULT_COMPACTION_CONFIG } from "./compaction.ts";
 import { fileSuffix } from "./dictated-names.ts";
 import { type fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
 import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
+import { wrongArguments, type WrongArguments } from "./wrong-arguments.ts";
 
 export const OBSERVE = skyCuaObserveTool.name;
 export const COMPUTER_SOURCE = "sky-cua";
@@ -60,14 +63,16 @@ type Fragment = { id?: string; index?: number; name?: string };
 type Prefix = { digest: string; length: number };
 type Grant = { current: () => boolean; signal: AbortSignal; release: () => void };
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
-type Desktop = NonNullable<OperatorToolBinding["desktop"]>;
-type Rejection = Parameters<NonNullable<Desktop["onRejected"]>>[0];
 type InvalidCursor = {
   invalidCursor: "desktop_list_folder" | "desktop_find_entries";
   // Digest only. A malformed call never becomes eligible for execution.
   lookup?: string;
 };
-type ProposalIssue = Rejection | InvalidCursor | { childAndHandle: true };
+type ProposalIssue =
+  | Rejection
+  | InvalidCursor
+  | { childAndHandle: true }
+  | { wrong: WrongArguments[]; stage: "raw_arguments" | "pi_validation" };
 type Correction = ProposalIssue | "report" | "stalled" | "limit" | "complete" | "unfinished";
 
 // Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
@@ -133,7 +138,7 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
       prose +
       visual
     );
-  const reason = typeof correction === "string" ? correction : "raw_arguments";
+  const reason = rejectionOf(correction);
   if (typeof correction === "object" && "childAndHandle" in correction)
     return (
       "Adapter proposalCorrection (raw_arguments). None of the rejected proposal ran. Never combine child with a folder handle. Use child alone for a direct subfolder of the original Finder folder or folder alone for a returned handle. If the evidence already answers the request, answer now. Never repeat an earlier effect." +
@@ -142,8 +147,27 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
   const hint =
     typeof correction === "string"
       ? ""
-      : ` ${correction.invalidCursor} had an invalid cursor. Omit cursor for the first page. For a continuation use only the cursor returned by that same truncated listing or search.`;
+      : "wrong" in correction
+        ? ` These arguments did not fit. ${correction.wrong.map(({ expected }) => expected).join(" ")}`
+        : ` ${correction.invalidCursor} had an invalid cursor. Omit cursor for the first page. For a continuation use only the cursor returned by that same truncated listing or search.`;
   return `Adapter proposalCorrection (${reason}). None of the rejected proposal ran.${hint} Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.`;
+}
+
+function rejectionOf(issue: ProposalIssue): Rejection {
+  if (typeof issue === "string") return issue;
+  return "stage" in issue ? issue.stage : "raw_arguments";
+}
+
+/** The tools and arguments to blame, by the names their schemas give them. */
+function blamed(issue: ProposalIssue): WrongProposal | undefined {
+  if (typeof issue === "string") return;
+  if ("wrong" in issue)
+    return issue.wrong.map(({ tool, arguments: names }) => ({ tool, arguments: names }));
+  return [
+    "childAndHandle" in issue
+      ? { tool: "desktop_list_folder", arguments: ["child", "folder"] }
+      : { tool: issue.invalidCursor, arguments: ["cursor"] },
+  ];
 }
 
 // The reply protocol asks for a bare marker. Accept it without brackets, or an
@@ -173,6 +197,8 @@ function withoutLinks(text: string) {
     .replaceAll(/\bmailto:/giu, "");
 }
 
+const MENU_COMMANDS = "desktop_list_menu_commands";
+const PRESS_MENU_COMMAND = "desktop_press_menu_command";
 const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
 
@@ -190,6 +216,7 @@ function desktopRead(name: string) {
     name === "desktop_look" ||
     name === "desktop_observe" ||
     name === "desktop_inspect_elements" ||
+    name === MENU_COMMANDS ||
     name === "desktop_list_folder" ||
     name === "desktop_find_entries" ||
     name === "desktop_entry_metadata" ||
@@ -405,6 +432,7 @@ function maySubmit({ name, arguments: args }: ToolCall) {
   return (
     name === "desktop_click" ||
     name === "desktop_element" ||
+    name === PRESS_MENU_COMMAND ||
     (name === "desktop_press_key" &&
       /(?:return|enter|(?:^|\+)\s*space(?:bar)?)\s*$/iu.test(String(args.key))) ||
     (name === "desktop_type_text" && /[\r\n]/u.test(String(args.text)))
@@ -467,6 +495,10 @@ function readEvidence({ original, data }: Frame) {
     if (!data || typeof data !== "object" || !("kind" in data) || data.kind !== "elements") return;
     return digest({ ...data, observationId: undefined, next: undefined });
   }
+  if (original.name === MENU_COMMANDS) {
+    if (!data || typeof data !== "object" || !("kind" in data) || data.kind !== "menu") return;
+    return digest({ ...data, observationId: undefined });
+  }
   if (!["desktop_list_windows", "desktop_look", "desktop_observe"].includes(original.name)) return;
   if (!data || typeof data !== "object" || ("kind" in data && data.kind === "refused")) return;
   const shot = "observation" in data ? data.observation : undefined;
@@ -477,6 +509,8 @@ function readEvidence({ original, data }: Frame) {
     observation: view,
     inFront: undefined,
     behind: undefined,
+    menuCommands: undefined,
+    menuNote: undefined,
     activeWindow:
       active && typeof active === "object" ? { ...active, observedAtMs: undefined } : undefined,
     repeatedRoute: undefined,
@@ -916,6 +950,64 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
   };
 }
 
+/** The items of a pop-up or context menu that is open in the observed window. */
+function openChoices(data: unknown): unknown[] {
+  const { observation } = (data ?? {}) as { observation?: { elements?: unknown } };
+  if (!Array.isArray(observation?.elements)) return [];
+  return observation.elements.filter((row) => row?.role === "menu_item" && row.layer === "menu");
+}
+
+const openListNote =
+  "An open list shows every choice its control has now, and a click outside it only closes the list.";
+const menuBarNote =
+  " If what you need is missing, the app's menu bar may change it (desktop_list_menu_commands). Close an open dialog first.";
+
+/** What a search or an open menu offered. The next step no longer sees it, and without this
+ * she looks for the same missing choice again. The count covers names that are left out. */
+function choicesSeen({ original, data }: Frame, name: (label: string) => string | undefined) {
+  const { kind, commands, menuCommands, elements, remaining, next, observation } = (data ??
+    {}) as Record<string, unknown>;
+  const labels = (rows: unknown[], key: "command" | "label") =>
+    rows.slice(0, 12).flatMap((row) => {
+      const label = (row as Record<string, unknown> | null)?.[key];
+      if (typeof label !== "string") return [];
+      const title = label
+        .split(" > ")
+        .at(-1)!
+        .replaceAll(/…$|\s*\(\.\w+\)/gu, "");
+      return name(title) ?? [];
+    });
+  const { find, skip, cursor } = original.arguments;
+  const searchedFor = typeof find === "string" ? name(find) : undefined;
+  const titles = (rows: { disabled?: unknown }[]) => {
+    const [on, off] = [false, true].map((disabled) =>
+      labels(
+        rows.filter((row) => (row?.disabled === true) === disabled),
+        "command",
+      ),
+    );
+    return { menuCommands: on, unavailableMenuCommands: off };
+  };
+  if (kind === "menu" && Array.isArray(commands))
+    return {
+      searchedFor,
+      matches: Number(skip ?? 0) + commands.length + Number(remaining ?? 0),
+      ...titles(commands),
+    };
+  if (kind === "elements" && searchedFor && Array.isArray(elements) && !next && !cursor)
+    return { searchedFor, matches: elements.length };
+  const offered = openChoices(data);
+  // A search or a crowded window lists only some of the choices.
+  const whole = !find && !(observation as { omitted?: unknown } | undefined)?.omitted;
+  return {
+    ...(Array.isArray(menuCommands) && titles(menuCommands)),
+    ...(offered.length && {
+      choiceCount: whole ? offered.length : undefined,
+      offeredChoices: labels(offered, "label"),
+    }),
+  };
+}
+
 function pixel(value: unknown) {
   return typeof value === "number" && value >= 0 && value <= 4096 ? Math.round(value) : undefined;
 }
@@ -993,8 +1085,11 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
     case "look":
     case "observe":
     case "inspect_elements":
+    case "list_menu_commands":
     case "list_windows":
       return { input, effect: step.effect === "refused" ? step.effect : undefined };
+    case "press_menu_command":
+      return { ...step, target: "menu" };
     case "type_text":
     case "set_value":
     case "draw":
@@ -1013,7 +1108,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
     enteredSaveName?: string;
     filePanelSubmitted?: "save" | "open";
     alertShown?: string;
-  };
+  } & Partial<ReturnType<typeof choicesSeen>>;
 type VerifiedInput = {
   input: string;
   fileName?: string;
@@ -1383,7 +1478,8 @@ class LookupHistory {
       }
       const key = this.#key(frame.original);
       const kind = lookupKind(frame, frame.fileStep);
-      let result = kind !== "other" || row?.kind === "elements" ? frame.read : undefined;
+      const reading = row?.kind === "elements" || row?.kind === "menu";
+      let result = kind !== "other" || reading ? frame.read : undefined;
       // A replacement can have identical contents. Compare its identity
       // for recurrence only. Fresh handles alone never earn a repair.
       if (kind === "listing" && listedChild(frame.original, row) !== undefined && result)
@@ -1697,7 +1793,10 @@ type EnteredName = { full: string; stem?: string };
 // The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
 class StepHistory {
-  constructor(readonly canPair: boolean) {}
+  constructor(
+    readonly canPair: boolean,
+    readonly menus: boolean,
+  ) {}
 
   readonly #steps: PriorStep[] = [];
   // All edits remain masked in UI labels. A native name readback establishes
@@ -2107,7 +2206,9 @@ class StepHistory {
       emptyChild = false,
       listedWindow = false,
       refusedDrag = false,
-      repeatedRoute = false;
+      repeatedRoute = false,
+      offers = false,
+      menu: "listed" | "disabled" | "empty" | undefined;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       const step = frame.fileStep;
@@ -2120,6 +2221,13 @@ class StepHistory {
       completeListings &&= kind !== "listing" || completeFolder(step, row);
       reads.add(kind);
       listedWindow ||= kind === "windows" && Array.isArray(row?.windows) && row.windows.length > 0;
+      // A search shows only the choices that match it.
+      offers ||= !frame.original.arguments.find && openChoices(row).length > 0;
+      if (row?.kind === "menu" && Array.isArray(row.commands) && menu !== "listed") {
+        if (row.commands.some((command) => command?.disabled !== true)) menu = "listed";
+        else if (row.commands.length > 0) menu = "disabled";
+        else menu ??= "empty";
+      }
       checked &&= kind === "listing" && row?.reviewVerifiedChange === true;
       repeatedPage ||= step?.repeatedPage === true;
       // An empty search, a later page and a hidden or skipped entry say
@@ -2169,15 +2277,28 @@ class StepHistory {
         ));
     // Only the app name survives a read without pixels. A refresh still goes
     // through the host's current window selection and normal target checks.
-    const refresh =
-      previousApp &&
-      !frames.some((frame) => frame.image) &&
-      !verified &&
-      !performed &&
-      !failure &&
-      frames.every((frame) => desktopRead(frame.original.name))
+    // An input uses up the observation a menu list belongs to.
+    const menuNote =
+      menu &&
+      frames.every((frame) => desktopRead(frame.original.name)) &&
+      {
+        listed: " A listed menu command can be pressed now, with this list's observationId.",
+        disabled: " Every listed menu command is disabled at the moment.",
+        empty: " No menu command matched.",
+      }[menu];
+    const refresh = menuNote
+      ? menuNote +
+        " desktop_observe({}) shows the same window again" +
+        (menu === "empty" ? "." : ", and the listed commands with it.")
+      : previousApp &&
+          !frames.some((frame) => frame.image) &&
+          !verified &&
+          !performed &&
+          !failure &&
+          frames.every((frame) => desktopRead(frame.original.name))
         ? " If you need the same window again, use desktop_observe({}) for a fresh view and check its identity. A document title is not an app name."
         : "";
+    const listNote = openListNote + (this.menus ? menuBarNote : "");
     const notice = (text: string) => ({
       role: "system",
       content:
@@ -2379,6 +2500,7 @@ class StepHistory {
     if (repeatedRoute)
       return (
         change +
+        (offers ? "\n" + listNote : "") +
         "\nThese controls look familiar. Compare the current result with the request. If exporting a whole document and the preview shows only a selection, change the export setting or clear the selection. If an open dialog can still complete the step, use its controls directly instead of dismissing and reopening the same menu or dialog. Otherwise try a different step, or if blocked, report verified progress and the specific obstacle."
       );
     if (emptyListing || repeatedPage) {
@@ -2390,7 +2512,11 @@ class StepHistory {
           " If a complete check rules out a required item at the requested location, answer now with [observed] and report what is missing there. Repeat a lookup only if you expect new evidence or the owner asked you to check again.",
       );
     }
-    return refresh ? notice("Use the checked facts. Answer now if complete.") : change;
+    if (refresh)
+      return notice(
+        menuNote ? "Use the checked facts." : "Use the checked facts. Answer now if complete.",
+      );
+    return offers && !onlyReads ? notice(listNote) : change;
   }
 
   add(step: PriorStep, single: boolean, capturedApp?: string) {
@@ -2477,6 +2603,12 @@ class StepHistory {
         proofKind?: string;
         folderName?: string;
         sourceFolderName?: string;
+        input?: string;
+        searchedFor?: string;
+        matches?: number;
+        menuCommands?: string[];
+        unavailableMenuCommands?: string[];
+        offeredChoices?: string[];
       },
     >(
       step: T,
@@ -2519,6 +2651,16 @@ class StepHistory {
       if (!fileLabel(clean.sourceFolderName, receipt)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
+      // A check for typed text can search for a part of it, which no mask can recognise.
+      if (step.input === "inspect_elements" && edits.size) {
+        delete clean.searchedFor;
+        delete clean.matches;
+      }
+      if (!allowed(clean.searchedFor)) delete clean.searchedFor;
+      for (const key of ["menuCommands", "unavailableMenuCommands", "offeredChoices"] as const) {
+        const names = step[key]?.filter(allowed);
+        clean[key] = names?.length ? names : undefined;
+      }
       if (step.controls)
         clean.controls = step.controls.map((label) => (label && allowed(label) ? label : null));
       if (step.selected && !step.selected.every(allowed)) {
@@ -2744,6 +2886,8 @@ export class ObservationRun {
   #unfinished = false;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
+  /** What the last rejected proposal got wrong. */
+  #blamed?: WrongProposal;
   /** Host diagnostics only: the error behind a rejection, which nothing else reports. */
   onError?: (stage: string, error: unknown) => void;
   onUsage?: (answer: AssistantMessage) => void;
@@ -2766,11 +2910,13 @@ export class ObservationRun {
           name !== "desktop_list_windows" &&
           name !== "desktop_look" &&
           name !== "desktop_observe" &&
-          name !== "desktop_inspect_elements",
+          name !== "desktop_inspect_elements" &&
+          name !== MENU_COMMANDS,
       )
     )
       this.#steps = new StepHistory(
         this.#names.includes("desktop_list_folder") && this.#names.includes("desktop_observe"),
+        this.#names.includes(MENU_COMMANDS),
       );
   }
 
@@ -2792,7 +2938,9 @@ export class ObservationRun {
     if (this.#rejected) return;
     this.#rejected = true;
     try {
-      this.#desktop?.onRejected?.(stage);
+      const wrong =
+        stage === "raw_arguments" || stage === "pi_validation" ? this.#blamed : undefined;
+      this.#desktop?.onRejected?.(stage, ...(wrong ? [wrong] : []));
     } catch {
       // A diagnostic must never affect the outcome.
     }
@@ -2946,6 +3094,7 @@ export class ObservationRun {
       this.#steps.add(frame.fileStep, this.#batch.length === 1);
       return;
     }
+    this.#nameMenuCommands(frame, next);
     const attempt = actionAttempt(frame.original, frame.data);
     if (!attempt) return;
     const { windowApp, ...view } = readback(frame, next, this.#ids, this.#edits) ?? {};
@@ -2955,6 +3104,7 @@ export class ObservationRun {
         enteredSaveName: frame.enteredSaveName,
         filePanelSubmitted: submittedPanel(frame.original.name, frame.data),
         alertShown: shownAlert(frame.data),
+        ...choicesSeen(frame, (label) => displayName(label, this.#ids, this.#edits)),
         control: frame.control,
         controls: frame.controls?.some(Boolean) ? frame.controls : undefined,
         captured: !!frame.image,
@@ -2963,6 +3113,25 @@ export class ObservationRun {
       this.#batch.length === 1,
       this.#batch.filter((slot) => slot.frame?.image).length === 1 ? windowApp : undefined,
     );
+  }
+
+  /** A command's id means nothing once its list is gone, so keep its title with the press. */
+  #nameMenuCommands({ data }: Frame, next: Slot[]) {
+    const row = (data ?? {}) as Record<string, unknown>;
+    const looked = row.kind !== "menu";
+    const commands = looked ? row.menuCommands : row.commands;
+    const observationId = looked
+      ? (row.observation as { id?: unknown } | undefined)?.id
+      : row.observationId;
+    if (!Array.isArray(commands)) return;
+    for (const { call } of next) {
+      const { name, arguments: args } = call.original;
+      if (name !== PRESS_MENU_COMMAND || args.observation !== observationId) continue;
+      const path = commands.find((item) => item?.id === args.command)?.command;
+      if (typeof path !== "string") continue;
+      const title = path.split(" > ").at(-1)!.replace(/…$/u, "");
+      call.control = displayName(title, this.#ids, this.#edits);
+    }
   }
 
   #known(frame: Frame) {
@@ -3400,13 +3569,19 @@ export class ObservationRun {
       if (desktop && answer.stopReason === "toolUse") {
         const issue = conflict ?? this.#preflight(calls, ctx);
         if (issue) {
-          const reason = typeof issue === "string" ? issue : "raw_arguments";
+          const reason = rejectionOf(issue);
           this.#stage = reason;
+          this.#blamed = blamed(issue);
           const proposal = proposalDigest(reason, calls);
           if (!this.#corrected && !this.#invalid.has(proposal)) {
             this.#corrected = true;
             this.#invalid.add(proposal);
             attemptRecord?.({ rejection: reason });
+            try {
+              desktop.onCorrected?.(reason, this.#blamed);
+            } catch {
+              // A diagnostic must never affect the outcome.
+            }
             return this.stream(ctx, options, issue);
           }
           // A failed cursor repair can describe the earlier complete check,
@@ -3564,7 +3739,7 @@ export class ObservationRun {
         return "malformed_id";
       if (ids.has(call.id)) return "duplicate_id";
       ids.add(call.id);
-      if (call.argumentsError) return "raw_arguments";
+      if (call.argumentsError) return this.#wrongArguments(calls);
       const parsed = tool.inputSchema.safeParse(call.arguments);
       if (!parsed.success) {
         if (
@@ -3607,16 +3782,26 @@ export class ObservationRun {
           }
           return issue;
         }
-        return "raw_arguments";
+        return this.#wrongArguments(calls);
       }
       const declaration = declarations.find((t) => t.name === call.name);
       if (!declaration) throw unavailable();
       try {
         validateToolArguments(declaration, call);
       } catch {
-        return "pi_validation";
+        const wrong = [{ tool: call.name, arguments: [], expected: `${call.name}.` }];
+        return { wrong, stage: "pi_validation" };
       }
     }
+  }
+
+  /** Every call that does not fit, because one correction has to repair them all. */
+  #wrongArguments(calls: ToolCall[]): ProposalIssue {
+    const wrong = calls.flatMap((call) => {
+      const tool = this.binding.tools.find(({ name }) => name === call.name);
+      return (tool && wrongArguments(tool.name, tool.inputSchema, call)) ?? [];
+    });
+    return { wrong, stage: "raw_arguments" };
   }
 
   #content(
@@ -3670,7 +3855,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|quietSeconds|alertShown|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|quietSeconds|alertShown|searchedFor|(?:unavailableM|m)enuCommands|menuNote|choiceCount|offeredChoices|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

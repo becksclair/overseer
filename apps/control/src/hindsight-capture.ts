@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
+import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
-import { HindsightLiveQueue } from "./hindsight-live.ts";
+import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
-import { RecallPages, type RecallPage } from "./hindsight-recall.ts";
+import { type Claim, claimSources, RecallPages, type RecallPage } from "./hindsight-recall.ts";
 import {
   hindsightRetainRequest,
   type HindsightReceipts,
@@ -12,9 +13,9 @@ import {
   type HindsightScope,
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
+import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 
-type CaptureText = { role: "user" | "assistant"; text: string };
-export type HindsightCaptureRow = { sequence: number; capture: CaptureText | null };
+export type HindsightCaptureRow = { sequence: number; capture: Turn | null };
 export type ReadHindsightCapture = (
   scope: HindsightScope,
   after: number,
@@ -24,7 +25,7 @@ export type ReadHindsightCapture = (
 const recallTool = {
   name: "memory_recall",
   description:
-    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false.",
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something the owner said after one of these results is still to come, which may correct it. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
@@ -50,7 +51,17 @@ export type HindsightBackgroundItem = {
   text: string;
   domain?: string;
   sourceRole?: "user" | "assistant";
+  /** Who wrote it, if that is neither the owner nor the assistant. */
+  sourceAuthor?: string;
+  /** They wrote some of what it was made from, and not all of it or nobody knows. */
+  othersWrotePart?: true;
   eventTime?: string;
+  /** The memory service wrote it from what was said. */
+  derived?: true;
+  /** Said on a call and written down by speech recognition. */
+  heard?: true;
+  /** What it drew on outside. What it says of them is their claim. */
+  sources?: readonly SourceLabel[];
 };
 
 export type HindsightToolResult =
@@ -65,7 +76,7 @@ const stale = () => denied("Memory tool binding is no longer active");
 
 export class HindsightIntegration {
   readonly #pendingRetains = new Set<Promise<RetainResult | undefined>>();
-  readonly #live: HindsightLiveQueue;
+  readonly #speech: HindsightSpeech;
   readonly ownerCard;
   /** Memories saved since the daemon started, so that no earlier lookup hides a new one. */
   savedMemories = 0;
@@ -75,7 +86,7 @@ export class HindsightIntegration {
     return this.memory instanceof CollectiveMemory ? this.memory.rejections : 0;
   }
 
-  #wakeLive?: (scope: HindsightScope) => void;
+  #onSpeech?: (scope: HindsightScope) => void;
   #closing: Promise<void> | undefined;
 
   constructor(
@@ -83,65 +94,67 @@ export class HindsightIntegration {
     private readonly receipts: HindsightReceipts,
     private readonly onCaptureError?: (message: string) => void,
   ) {
-    this.#live = new HindsightLiveQueue(receipts, memory.destination);
-    if (memory instanceof CollectiveMemory)
+    this.#speech = new HindsightSpeech(receipts);
+    if (memory instanceof CollectiveMemory) {
+      memory.receipts = receipts;
       this.ownerCard = memory.ownerCardCache(receipts.database);
+    }
   }
 
   get captureEnabled() {
     return !this.#closing && this.receipts.captureDestination() === this.memory.destination;
   }
 
-  /** Open once at call attach. Only trusted, settled event IDs cross this boundary.
-   * Never wait on the memory service or let a storage error break speech delivery. */
-  beginLiveCapture(sessionId: string): ((eventIds: readonly string[]) => void) | undefined {
-    if (this.#closing) return;
+  /** Something was said on a call of this session, or the call is over. Never waits for memory. */
+  spoke(sessionId: string) {
+    if (!this.#onSpeech) return;
     try {
-      const open = this.#live.boundary(sessionId);
-      if (!open) return;
-      const scope = { sessionId, threadGeneration: open.threadGeneration };
-      return (eventIds) => {
-        if (this.#closing) return;
-        try {
-          if (this.#live.enqueue(open, eventIds)) this.#wakeLive?.(scope);
-        } catch {
-          this.onCaptureError?.("Unable to queue Live capture.");
-        }
-      };
+      for (const scope of this.#speech.pending(sessionId)) this.#onSpeech(scope);
     } catch {
-      this.onCaptureError?.("Unable to begin Live capture.");
+      this.onCaptureError?.("Unable to save what was said.");
     }
   }
 
-  onLiveCommitted(wake: (scope: HindsightScope) => void) {
-    this.#wakeLive = wake;
-    for (const scope of this.#live.pending()) wake(scope);
+  /** Calls `listener` for each conversation with speech to save, first for what is there already. */
+  onSpeech(listener: (scope: HindsightScope) => void) {
+    this.#onSpeech = listener;
+    for (const scope of this.#speech.pending()) listener(scope);
     return () => {
-      this.#wakeLive = undefined;
+      this.#onSpeech = undefined;
     };
   }
 
-  async captureLive(scope: HindsightScope, isCurrent: () => boolean) {
-    const current = () => !this.#closing && isCurrent() === true;
+  /** Drops what waits for a conversation that is kept out of memory. It is never sent later. */
+  discardCapture(scope: HindsightScope) {
+    this.receipts.skipCapture(scope);
+  }
+
+  /** Saves the stretches of speech that are complete. */
+  async captureSpeech(
+    scope: HindsightScope,
+    isCurrent: () => boolean,
+    openCall: () => OpenCall | undefined,
+  ) {
+    const current = () => this.captureEnabled && isCurrent() === true;
     while (current()) {
-      const row = this.#live.next(scope);
-      if (!row) return;
-      const content = row.text;
+      const speech = this.#speech.next(scope, openCall());
+      if (!speech) return;
       const request = hindsightRetainRequest(
         scope,
         "capture",
-        row.eventId,
+        speech.id,
         this.memory.destination,
-        content,
+        speech.text,
         this.memory.documentId,
       );
-      const retained = await this.retain(request, content, current, {
-        role: row.role,
-        occurredAt: row.occurredAt,
-        reserve: () => this.#live.reserve(request),
+      const retained = await this.retain(request, speech.text, current, {
+        role: speech.role,
+        sources: speech.sources,
+        occurredAt: speech.occurredAt,
+        reserve: () => this.#speech.reserve(request, speech, openCall()),
       });
-      if (!retained && current() && this.#live.next(scope)?.requestId === row.requestId)
-        return "retry";
+      if (retained || !current()) continue;
+      if (Bun.deepEquals(this.#speech.next(scope, openCall()), speech)) return "retry";
     }
   }
 
@@ -160,29 +173,29 @@ export class HindsightIntegration {
           throw new Error("Hindsight capture feed is out of sequence");
         previous = sequence;
 
-        const content = capture?.text.trim() ? capture.text : undefined;
-        if (!content && index + 1 < page.length) continue;
+        const kept = capture && isMemorable(capture) ? capture : undefined;
+        if (!kept && index + 1 < page.length) continue;
         if (!current()) return;
-        const request = content
-          ? hindsightRetainRequest(
-              source,
-              "capture",
-              String(sequence),
-              this.memory.destination,
-              content,
-              this.memory.documentId,
-            )
-          : undefined;
-
-        if (request && content && capture) {
-          const retained = await this.retain(request, content, current, {
-            role: capture.role,
+        if (kept) {
+          const request = hindsightRetainRequest(
+            source,
+            "capture",
+            String(sequence),
+            this.memory.destination,
+            kept.text,
+            this.memory.documentId,
+          );
+          // The owner may take it back while it waits, or while the ones before it are saved.
+          const isKept = () => read(source, sequence - 1, 1)[0]?.capture?.text === kept.text;
+          const retained = await this.retain(request, kept.text, () => current() && isKept(), {
+            role: kept.role,
+            sources: kept.sources,
             occurredAt: collective ? this.receipts.captureTime(source, sequence) : undefined,
             reserve: () => this.receipts.accountCapture(source, after, sequence, request),
           });
           if (!retained) {
             if (!current()) return;
-            if (this.receipts.cursor(source) === after) return "retry";
+            if (this.receipts.cursor(source) === after && isKept()) return "retry";
             break;
           }
         } else if (!this.receipts.accountCapture(source, after, sequence)) {
@@ -267,6 +280,8 @@ export class HindsightIntegration {
     scope: HindsightScope;
     requestKey: string;
     content: string;
+    /** Who told it, if it was not the owner. */
+    sources?: readonly SourceLabel[];
     occurredAt?: string;
   }): Promise<RetainResult | undefined> {
     if (this.#closing || !this.captureEnabled) return undefined;
@@ -295,6 +310,7 @@ export class HindsightIntegration {
     if (collective) {
       return this.retain(request, content, () => !this.#closing && this.captureEnabled, {
         role: "assistant",
+        sources: input.sources ?? [],
         occurredAt: input.occurredAt ?? new Date().toISOString(),
         reserve: safeReserve,
       });
@@ -307,13 +323,15 @@ export class HindsightIntegration {
   }
 
   /**
-   * Bounded read-only recall for Live startup dossiers and mid-call quiet lookups.
+   * Read-only recall for Live startup dossiers and mid-call quiet lookups. It gives everything that
+   * was found, best match first. A search for fewer takes as long and can miss a correction that
+   * ranks below what it corrects.
    * Never mutates receipts, cursors, or capture state. An empty answer means that nothing was
    * found, because a lookup that failed rejects.
    */
   async recallBackground(
     query: string,
-    options: { limit?: number; signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal } = {},
   ): Promise<readonly HindsightBackgroundItem[]> {
     const trimmed = query.trim();
     const assertOpen = () => {
@@ -322,30 +340,29 @@ export class HindsightIntegration {
     };
     assertOpen();
     if (!trimmed) return [];
-    const limit = Math.max(1, Math.min(20, Math.trunc(options.limit ?? 10)));
-    const { results } = await this.memory.recall(
+    const found = await this.memory.recall(
       { query: trimmed.slice(0, 2_000) },
       () => !this.#closing && !options.signal?.aborted,
       options.signal,
-      limit,
     );
     assertOpen();
     const items: HindsightBackgroundItem[] = [];
-    for (const entry of results) {
+    for (const entry of ("distinct" in found ? found.distinct : found.results) as Claim[]) {
       const text = entry.text.trim();
       if (!text) continue;
+      const { domain, sourceRole, sourceAuthor, eventTime, derived, heard } = entry;
+      const sources = claimSources(entry);
       items.push({
         text,
-        ...("domain" in entry && typeof entry.domain === "string" ? { domain: entry.domain } : {}),
-        ...("sourceRole" in entry &&
-        (entry.sourceRole === "user" || entry.sourceRole === "assistant")
-          ? { sourceRole: entry.sourceRole }
-          : {}),
-        ...("eventTime" in entry && typeof entry.eventTime === "string"
-          ? { eventTime: entry.eventTime }
-          : {}),
+        ...(domain !== undefined && { domain }),
+        ...(sourceRole && { sourceRole }),
+        ...(sourceAuthor && { sourceAuthor }),
+        ...(entry.othersWrotePart && { othersWrotePart: true }),
+        ...(eventTime !== undefined && { eventTime }),
+        ...(derived && { derived }),
+        ...(heard && { heard }),
+        ...(sources.length && { sources }),
       });
-      if (items.length >= limit) break;
     }
     return items;
   }
@@ -377,7 +394,10 @@ export class HindsightIntegration {
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
-    capture?: { role: CaptureText["role"]; occurredAt?: string; reserve: () => boolean },
+    capture?: Pick<MemorableTurn, "role" | "sources"> & {
+      occurredAt?: string;
+      reserve: () => boolean;
+    },
   ): Promise<RetainResult | undefined> {
     let reserved = capture === undefined;
     const pending = this.memory
@@ -386,6 +406,7 @@ export class HindsightIntegration {
         { content },
         {
           captureRole: capture?.role,
+          sources: capture?.sources,
           session: createHash("sha256").update(JSON.stringify(request.scope)).digest("hex"),
           occurredAt: capture?.occurredAt,
           canDispatch() {

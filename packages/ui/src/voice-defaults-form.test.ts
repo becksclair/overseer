@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   DEFAULT_VOICE_SETTINGS,
   type DefaultSettingsRecord,
@@ -6,6 +7,8 @@ import {
 } from "@overseer/protocol";
 import { bindVoiceDefaults } from "./voice-defaults-form.ts";
 import { createVoiceDefaults, type DefaultsWriteResult } from "./voice-defaults.ts";
+
+ownClock();
 
 class ElementStub extends EventTarget {
   id = "";
@@ -93,6 +96,7 @@ const capabilities = {
       ],
     },
     { id: "base", revision: 1, displayName: "Base" },
+    { id: "kate-public", revision: 2, displayName: "Kate (Public)", audience: "public" },
   ],
   realtime: {
     models: [
@@ -159,7 +163,6 @@ async function form() {
   const bound = bindVoiceDefaults({
     defaults,
     elements: elements as never,
-    personas: (all) => all,
     status: (text) => void (statuses.at(-1) !== text && statuses.push(text)),
     refreshSelect: (select) => refreshed.push(select as unknown as ElementStub),
   });
@@ -196,8 +199,13 @@ test("each control saves on change, and the status follows the write", async () 
   expect(ui.statuses).toEqual(["", "Saving…"]);
   expect(ui.saved().realtime.speech_eagerness).toBeUndefined();
   await ui.defaults.settled();
-  expect(ui.statuses).toEqual(["", "Saving…", "Saved for new sessions"]);
+  expect(ui.statuses).toEqual(["", "Saving…", "Saved for the next time you talk"]);
   expect(ui.saved().realtime.speech_eagerness).toBe("high");
+});
+
+test("personas for phone calls with other people are not offered", async () => {
+  const ui = await form();
+  expect(ui.persona.options.map(({ value }) => value)).toEqual(["sky", "marta", "base"]);
 });
 
 test("a new persona offers and saves its own voices, or none when it has no choice", async () => {
@@ -231,7 +239,7 @@ test("a new Brain model saves with its own effort, not the one shown for the las
     reasoningEffort: "high",
     "brainEffort:deepseek": "low",
   });
-  expect(ui.note.textContent).not.toContain("New chats use");
+  expect(ui.note.textContent).not.toContain("Uses ");
 });
 
 test("a failed save is explained beside its own field and can be retried or undone", async () => {

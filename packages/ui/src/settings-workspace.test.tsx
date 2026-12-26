@@ -19,7 +19,7 @@ test("the summary stays absent until it knows the session or the defaults", () =
 
 test("a new chat shows its acknowledged identity and pacing, including the readable effort", () => {
   const view = renderToStaticMarkup(<SessionSummary active={false} next={next} unsaved={[]} />);
-  expect(view).toContain("New sessions");
+  expect(view).toContain("Next time you talk");
   expect(view).toContain('data-persona="sky"');
   expect(view).toContain("Balanced");
   expect(view).toContain("Extra High");
@@ -31,7 +31,7 @@ test("active persona stays distinct from a new default without inventing a curre
   const view = renderToStaticMarkup(
     <SessionSummary active session={session} next={next} unsaved={[]} />,
   );
-  const [current, future] = view.split("Next session");
+  const [current, future] = view.split("Next time you talk");
   expect(current).toContain("In this call");
   expect(current).toContain('data-persona="marta"');
   expect(current).not.toContain("Kate");

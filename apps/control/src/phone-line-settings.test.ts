@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { sanitize } from "./diagnostic-sanitize.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -614,7 +615,7 @@ async function openControlWsAndSendStart(
     const timer = setTimeout(() => {
       ws.close();
       reject(new Error("Timed out waiting for control WS response"));
-    }, 3_000);
+    }, GIVE_UP_MS);
     ws.addEventListener("open", () => {
       ws.send(JSON.stringify(startMessage));
     });

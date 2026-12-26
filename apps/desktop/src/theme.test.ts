@@ -65,15 +65,6 @@ describe("desktop T3 Chat theme", () => {
     expect(ambientCss).not.toMatch(/\.settings-form select\s*\{[^}]*appearance:\s*none/s);
   });
 
-  test("hides the recorded topic selector and its enhanced trigger together", async () => {
-    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
-    const source = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
-    expect(html).toMatch(/<div id="recorded-topic-picker" hidden>\s*<select\s+id="recorded-topic"/);
-    expect(source).toContain("topicPicker.hidden = true");
-    expect(source).toContain("topicPicker.hidden = entries.length === 0");
-    expect(source).toContain("topicPanel.hidden || topicPicker.hidden");
-  });
-
   test("provides responsive device enrollment and management surfaces", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const shell = await Bun.file(new URL("./desktop-shell.tsx", import.meta.url)).text();
@@ -119,18 +110,16 @@ describe("desktop T3 Chat theme", () => {
     );
   });
 
-  test("keeps explicit late-result recovery visible and locally deduplicated", async () => {
+  test("shows a late result once", async () => {
     const source = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
     const lateOutcomeSource = await Bun.file(
       new URL("./late-outcome-client.ts", import.meta.url),
     ).text();
-    expect(source).toContain('label: "Check results"');
-    expect(source).toContain('type: "client.late_outcome.retrieve"');
     expect(lateOutcomeSource).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain("lateOutcomeClient.rejectAll(");
   });
 
-  test("shares the Halo header and session pane with the iPad app", async () => {
+  test("shares the Halo header with the iPad app", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const app = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
     const shell = await Bun.file(new URL("./desktop-shell.tsx", import.meta.url)).text();
@@ -138,7 +127,6 @@ describe("desktop T3 Chat theme", () => {
       /<header class="topbar halo-header">\s*<nav id="halo-navigation" aria-label="Overseer"><\/nav>/,
     );
     expect(html).toMatch(/<span class="halo-status" id="connection-status">/);
-    expect(html).toMatch(/<aside id="sessions-panel"/);
     expect(html).toMatch(/<nav id="settings-rail"[\s\S]*id="app-version"[^>]*><\/span>\s*<\/nav>/);
     expect(app).toContain('import "@overseer/ui/halo-shell.css"');
     expect(app).toContain('dataset.shell = splitLayout.matches ? "wide" : "phone"');

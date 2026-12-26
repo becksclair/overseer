@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 
 const MAIN = join(import.meta.dir, "main.ts");
 
@@ -26,7 +27,7 @@ async function signIn(dir: string, stdin: string, env: Record<string, string> = 
     stdout: "pipe",
     stderr: "pipe",
   });
-  const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+  const killer = setTimeout(() => child.kill("SIGKILL"), GIVE_UP_MS);
   const [stdout, stderr, status] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -75,7 +76,7 @@ describe("overseerd --brain-sign-in", () => {
       stdout: "pipe",
       stderr: "pipe",
     });
-    const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+    const killer = setTimeout(() => child.kill("SIGKILL"), GIVE_UP_MS);
     try {
       const stderr = new Response(child.stderr).text();
       let stdout = "";

@@ -6,7 +6,7 @@ The Android OpenAI vertical keeps durable credentials and authenticated networki
 
 Native Android owns authenticated Tailnet HTTPS/WSS, control replay cursors, OpenAI signaling, revocation, and the ongoing-call service. For GPT-Live, the bundled native WebRTC library owns microphone capture, speaker playback, and the peer connection. The WebView renders the native audio levels and presents tasks, questions, approvals, and call controls. The durable ledger excludes raw provider frames, audio, credentials, and provider secrets. The emulator demo explicitly records test audio on the Mac.
 
-Explicit session selection replays from sequence zero and resumes only a session created by that enrolled device and its recorded operator thread. The daemon does not list or accept resume/signaling for another device's or desktop-only session. A transient control reconnect resumes from the last applied cursor and is fenced by session and connection epoch. Starting a new session gets a fresh Brain context; there is no silent fresh-session fallback.
+The app opens on the owner's one conversation and connects to the session that the daemon names for this phone, which is always one that this phone created. It reads the history of every device from `GET /v1/conversation`, and the connection only brings what is later than that. The daemon does not accept resume or signaling for another device's session. A transient control reconnect resumes from the last applied event and is fenced by session and connection epoch.
 
 ## Reproducible local flow
 

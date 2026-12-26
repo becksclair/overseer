@@ -317,6 +317,7 @@ test("a mismatched read never yields a job, exposes a reply, sends or stops", as
     { archived: true },
     { archived: undefined },
     { readOnly: true },
+    { movedTo: { environmentId: "asgard", label: "Asgard", threadId: "continued-thread" } },
     undefined,
   ]) {
     const wrong = {

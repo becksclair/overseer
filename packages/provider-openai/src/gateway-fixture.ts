@@ -1,3 +1,6 @@
+import { areNamed } from "@overseer/protocol";
+import type { LiveTurn } from "./index.ts";
+
 export class FakeSocket {
   readonly sent: Array<Record<string, unknown>> = [];
   onmessage: ((event: { data: string }) => void) | null = null;
@@ -39,3 +42,14 @@ export const budget = (
   includedUtf8Bytes: bytes,
   truncatedItems: 0,
 });
+
+/** The start of each turn that memory may keep, by what was last published of it. */
+export function memorable(turns: readonly LiveTurn[]): number[] {
+  const latest = new Map(turns.map((turn) => [`${turn.role} ${turn.startMs}`, turn]));
+  return [...latest.values()]
+    .filter(
+      ({ role, visual, analysis, sources }) =>
+        !visual && !analysis && (role === "user" || areNamed(sources)),
+    )
+    .map(({ startMs }) => startMs);
+}

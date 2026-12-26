@@ -1,0 +1,22 @@
+/** Endings of two parts under which anybody can have a site, so that they name nobody. Not all there are. */
+export const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "com.es",
+  "nom.es",
+  "org.es",
+  "gob.es",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.nz",
+  "co.jp",
+  "com.br",
+  "com.mx",
+  "com.ar",
+  "com.co",
+  "co.za",
+  "co.in",
+]);

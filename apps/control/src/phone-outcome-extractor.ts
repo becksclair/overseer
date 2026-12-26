@@ -35,7 +35,6 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   orderOrDetails?: string;
   theUsual?: string;
   preferredTime?: string;
-  openingHours?: string;
   escalated?: boolean;
   lastEscalationQuestion?: string;
   callbackDeadlineAt?: string;
@@ -1431,9 +1430,6 @@ export function extractSpeakerAttributedOutcome(
       factParts.push(`Usual order at ${context.venueName}: ${context.theUsual}.`);
     } else if (context.orderOrDetails && context.orderOrDetails !== context.goal) {
       factParts.push(`Details for ${context.venueName}: ${context.orderOrDetails}.`);
-    }
-    if (context.openingHours) {
-      factParts.push(`Opening hours: ${context.openingHours}.`);
     }
     learnedMemory = factParts.join(" ");
     learnedMemoryProvenance = {

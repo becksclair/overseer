@@ -16,6 +16,7 @@ import {
   type SkyCause,
   type SkyEffect,
   type SkyElement,
+  type SkyMenu,
   type SkyNative,
   type SkyOutcome,
   type SkyScreen,
@@ -118,6 +119,16 @@ export type SkyDesktopProof = {
    */
   fileNameField?: true;
 };
+export type SkyDesktopMenuCommand = {
+  id: number;
+  /** Its menu, any submenus and its title, such as "File > Export as PDF…". */
+  command: string;
+  shortcut?: string;
+  /** The mark beside it, usually a check mark for a setting that is on. */
+  mark?: string;
+  /** The app does not offer it at the moment. */
+  disabled?: true;
+};
 export type SkyDesktopResult =
   /** `omitted` counts every matching window not listed here, skipped ones too. `next` continues. */
   | { kind: "windows"; windows: SkyDesktopWindow[]; omitted: number; next?: number }
@@ -129,12 +140,26 @@ export type SkyDesktopResult =
       remaining: number;
       next?: string;
     }
+  /** The app's menu bar. `remaining` counts the matching commands after this page. */
+  | {
+      kind: "menu";
+      observationId: string;
+      /** The observed window, so it can be looked at again without a new search for it. */
+      window: Pick<SkyDesktopWindow, "pid" | "window_id">;
+      commands: SkyDesktopMenuCommand[];
+      remaining: number;
+      next?: number;
+      note?: string;
+    }
   | {
       kind: "observation";
       observation: SkyDesktopObservation;
       /** Shown windows that overlap the observed one, nearest first. */
       inFront?: SkyDesktopWindow[];
       behind?: SkyDesktopWindow[];
+      /** Commands listed for the previous look at this window that its app still has. */
+      menuCommands?: SkyDesktopMenuCommand[];
+      menuNote?: string;
     }
   | { kind: "screen"; screen: SkyDesktopScreen; omitted: number }
   | {
@@ -232,12 +257,17 @@ type Observed = {
   speechEpoch: number;
   /** Where each cursor handed out for this observation continues. */
   pages: Map<string, Place>;
+  /**
+   * Read once, so a command keeps its id for as long as this observation holds. Only the ids in
+   * `shown` went to the model. `outdated` reads it again for the next list.
+   */
+  menu?: SkyMenu & { shown: Set<number>; outdated?: true };
 };
 /** `offset` counts into one element's text and actions, for an element larger than a page. */
 type Place = { find?: string; element: number; offset: number };
 type ObservedAction = Exclude<
   Extract<SkyDesktopCall, { args: { observation: string } }>,
-  { name: "desktop_inspect_elements" | "desktop_press_plan" }
+  { name: "desktop_inspect_elements" | "desktop_list_menu_commands" | "desktop_press_plan" }
 >;
 type PlannedPress = SkyDesktopArguments<"desktop_press_plan">["steps"][number];
 type Expectation = PlannedPress["expect"];
@@ -278,6 +308,8 @@ const SETTLE_AGAIN_MS = 250;
 const MAX_WINDOWS = 100;
 /** Bounds the text of one list or page. The number of elements is not bounded. */
 const MAX_ELEMENT_CHARS = 16_000;
+/** For repeating a menu list with a finished look. A menu is usually read in under 100 ms. */
+const MENU_AGAIN_MS = 2_000;
 const MAX_LABEL_CHARS = 200;
 const MAX_TERMINAL_CHARS = 800;
 
@@ -295,6 +327,8 @@ const reasons: Record<string, string> = {
     "No open window matches. For a web page, use the browser's app name or a listed pid and window_id.",
   UnknownCursor: "This cursor does not continue this observation and find. Start without one.",
   UnknownElement: "The observation has no such element.",
+  UnknownCommand:
+    "No such command was listed for this observation, so nothing was pressed. Call desktop_list_menu_commands with this observation, then use an id from its result.",
   PlanNotAllowed: "This cannot run as a plan, so nothing was pressed. Use single steps instead.",
   ButtonDeliveryUncertain:
     "The service did not confirm delivery. This press may already have taken effect. Do not repeat it or switch input methods. Check for the result and explain what remains uncertain.",
@@ -335,7 +369,7 @@ const causeReasons: Record<SkyCause, string> = {
   modifier:
     "Secure input is on, as it is while a password field has the keyboard, or a modifier key is held down. Nothing was sent. If a password field is focused, only the owner can enter it, and showing its text does not change that. Otherwise ask them to release the key or finish the secure entry.",
   shortcut:
-    "The app does not offer this shortcut as one enabled menu command, so nothing was sent. Look for the command in the app's menus.",
+    "The app does not offer this shortcut as one enabled menu command, so nothing was sent. Find the command with desktop_list_menu_commands.",
   selection:
     "The text selection changed, so nothing was sent. Observe again and click once in the text to leave a single insertion point.",
   focus:
@@ -346,6 +380,9 @@ const causeReasons: Record<SkyCause, string> = {
     "Something else is now at that point, so nothing was sent. Observe again and choose from what is there.",
   evidence:
     "This control does not report the expected result, so nothing was sent. Observe again, then repeat the press without expect and judge it from the new observation.",
+  menu: "The app's menus changed after they were listed, so nothing was pressed. List them again and choose from the new list.",
+  command:
+    "The app does not offer this command at the moment, so nothing was pressed. It may need a selection, an open document or another state first.",
 };
 /**
  * Looking again would not help. The input would reach something other than what was observed, even
@@ -354,6 +391,7 @@ const causeReasons: Record<SkyCause, string> = {
 const notRetried = new Set<SkyCause | undefined>([
   "evidence",
   "focus",
+  "menu",
   "occupied",
   "protected",
   "selection",
@@ -367,6 +405,10 @@ const namedTextSelection =
 const quietKey =
   "Every key was delivered, and no visible change followed. Some shortcuts never show one, and " +
   "others take longer. Observe again before repeating it.";
+const quietCommand =
+  "The app accepted the command, and no visible change followed. Some commands never show one, and " +
+  "others take longer. Check its result before repeating it.";
+const noMenus = "The desktop service cannot read this app's menu bar.";
 const unfocusedInput =
   "The input went to a window that is not focused, and nothing visible changed. A covered page can " +
   "show an effect late. Observe again and check the result before repeating it.";
@@ -397,12 +439,14 @@ export function createSkyDesktop(
         JSON.parse(stdout),
       );
     }),
+    // Only a Mac has one menu bar outside the windows.
+    { menus: process.platform === "darwin" },
   );
 }
 
 export function skyDesktop(
   native: SkyNative,
-  { settleAgainMs = SETTLE_AGAIN_MS } = {},
+  { settleAgainMs = SETTLE_AGAIN_MS, menus = true } = {},
 ): SkyDesktop {
   const session = randomUUID().slice(0, 8);
   const ended = new AbortController();
@@ -491,11 +535,58 @@ export function skyDesktop(
     if (!isLive(live)) return cancelled(false);
     const found = choose(windows, args, selected);
     if ("code" in found) return refused(found.code, attached(found.windows));
+    const earlier = latest;
     const { observed, png } = await see(found.window, live);
+    const menu = await listAgain(observed, earlier, live);
+    if (!isLive(live)) {
+      png.fill(0);
+      return cancelled(false);
+    }
     return {
       kind: "observation" as const,
       observation: view(observed, png, args.find),
       ...around(windows, found.window),
+      ...menu,
+    };
+  }
+
+  /** Reads the commands she already chose from again, so another look does not take them away. */
+  async function listAgain(observed: Observed, earlier: Observed | undefined, live: Live) {
+    const { window, shot } = observed;
+    if (!earlier?.menu?.shown.size || windowKey(earlier.window) !== windowKey(window)) return;
+    if (!shot.capabilities.has("mac.menu.v1")) return;
+    const { commands, shown } = earlier.menu;
+    const listed = new Set([...shown].map((id) => commands[id]!.path.join(" > ")));
+    // The look itself succeeded, so a slow or refused menu must not hold it up.
+    const signal = AbortSignal.any([live.signal, AbortSignal.timeout(MENU_AGAIN_MS)]);
+    const menu = await native.menu(window, shot, { ...live, signal }).catch(() => undefined);
+    if (!menu)
+      return {
+        menuNote: "The menu commands listed before could not be read again. List them again.",
+      };
+    const rows = menuRows(menu).filter(({ command }) => listed.has(command));
+    const page = pageRows(rows, menu);
+    observed.menu = {
+      ...menu,
+      shown: new Set(page.commands.map(({ id }) => id)),
+      // She did not ask for this list, so a request for one can try to get all of it.
+      ...(!menu.complete && { outdated: true }),
+    };
+    const gone = listed.size - new Set(rows.map(({ command }) => command)).size;
+    const menuNote = [
+      gone > 0 &&
+        (menu.complete
+          ? `Menu commands listed before that are gone or have another title now: ${gone}.`
+          : `Menu commands listed before that this read did not find: ${gone}. They may still exist.`),
+      page.remaining > 0 &&
+        `Commands listed before that are not repeated here: ${page.remaining}. List them again to use one.`,
+      (page.commands.length > 0 || !menu.complete) && page.note,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return {
+      ...(page.commands.length && { menuCommands: page.commands }),
+      ...(menuNote && { menuNote }),
     };
   }
 
@@ -568,6 +659,39 @@ export function skyDesktop(
     const token = `${observation}.${Bun.hash(JSON.stringify(next)).toString(36)}`;
     held.pages.set(token, next);
     return { kind: "elements", observationId: observation, ...page, next: token };
+  }
+
+  /** Lists the menu bar behind the newest observation, and leaves that observation usable. */
+  async function listMenu(
+    { observation, find, skip }: SkyDesktopArguments<"desktop_list_menu_commands">,
+    live: Live,
+  ): Promise<SkyDesktopResult> {
+    const held = findObservation(observation);
+    // The service reads menus only for its newest snapshot, as it does for input.
+    if (!held || held !== latest) return refused("StaleObservation");
+    const { window, shot } = held;
+    if (!shot.capabilities.has("mac.menu.v1"))
+      return refused("ActionUnsupportedForEnvironment", { reason: noMenus });
+    try {
+      if (!held.menu || held.menu.outdated)
+        held.menu = { ...(await native.menu(window, shot, live)), shown: new Set() };
+    } catch (error) {
+      if (!(error instanceof SkyRefusal)) throw error;
+      if (error.code === "SnapshotStale") return refused("StaleObservation");
+      if (error.code === "ActionUnsupportedForEnvironment")
+        return refused(error.code, { reason: noMenus });
+      throw error;
+    }
+    if (!isLive(live)) return cancelled(false);
+    const page = pageMenu(held.menu, find, skip ?? 0);
+    for (const { id } of page.commands) held.menu.shown.add(id);
+    const { pid, windowId } = window;
+    return {
+      kind: "menu",
+      observationId: observation,
+      window: { pid, window_id: windowId },
+      ...page,
+    };
   }
 
   async function act(
@@ -678,6 +802,9 @@ export function skyDesktop(
     // The window looks the same, so another observation would not clear the path either.
     if (outcome.kind === "stale" && because === "path")
       outcome = { kind: "refused", code: "ActionRequiresPhysicalInput" };
+    // Only the menus changed. The observation still holds, so they can be listed again for it.
+    if (outcome.kind === "stale" && because === "menu")
+      outcome = { kind: "refused", code: "SnapshotStale" };
     if (!delivered && outcome.kind === "stale") return refused("StaleObservation", reason);
     if (!delivered && outcome.kind === "refused" && aimed !== call) {
       // The model chose from another screen, whose element numbers may not hold here.
@@ -690,7 +817,9 @@ export function skyDesktop(
     }
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
-      keep({ ...base, id: before.id, pages: before.pages });
+      const menu = because === "menu" ? undefined : before.menu;
+      if (menu && because === "command") menu.outdated = true;
+      keep({ ...base, id: before.id, pages: before.pages, menu });
       if (call.name === "desktop_drag" || call.name === "desktop_draw") {
         // Both issue native drags. A fresh capture, changing coordinates or
         // refocusing the same window doesn't by itself resolve an obstruction.
@@ -752,7 +881,9 @@ export function skyDesktop(
     const quietNote =
       call.name === "desktop_press_key"
         ? quietKey
-        : codes.includes("ProcessTargetedInput") && unfocusedInput;
+        : call.name === "desktop_press_menu_command"
+          ? quietCommand
+          : codes.includes("ProcessTargetedInput") && unfocusedInput;
     return {
       kind: "action" as const,
       action: call.name,
@@ -1059,6 +1190,9 @@ export function skyDesktop(
         case "desktop_inspect_elements":
           await previous;
           return await inspect(call.args, live);
+        case "desktop_list_menu_commands":
+          await previous;
+          return await listMenu(call.args, live);
         case "desktop_look":
           return await look(call.args, live, previous);
         case "desktop_observe":
@@ -1080,7 +1214,7 @@ export function skyDesktop(
   }
 
   return {
-    tools: skyDesktopTools,
+    tools: menus ? skyDesktopTools : skyDesktopTools.filter(({ name }) => !isMenuTool(name)),
     invoke(name, args, { signal, isCurrent, input, onCause }) {
       const call = parseSkyDesktopCall(name, args);
       if (!call) return Promise.resolve(refused("InvalidArguments"));
@@ -1093,7 +1227,8 @@ export function skyDesktop(
         call.name === "desktop_list_windows" ||
         call.name === "desktop_look" ||
         call.name === "desktop_observe" ||
-        call.name === "desktop_inspect_elements";
+        call.name === "desktop_inspect_elements" ||
+        call.name === "desktop_list_menu_commands";
       const previous = captured;
       const result = (discovery ? written : idle).then(() => run(call, live, previous, onCause));
       // Barriers hold no pixels. Even a failed lookup must wait for an earlier capture before
@@ -1293,6 +1428,12 @@ function planned(call: ObservedAction, observed: Observed): Plan {
           input({ kind: "press_key", key: call.args.key }),
         ),
       };
+    case "desktop_press_menu_command": {
+      const { menu } = observed;
+      const { command } = call.args;
+      if (!menu?.shown.has(command)) return { code: "UnknownCommand" };
+      return { steps: [input({ kind: "press_menu", menu_id: menu.menu_id, command })] };
+    }
     case "desktop_type_text":
       return { steps: [input({ kind: "type_text", text: call.args.text })] };
     case "desktop_set_value": {
@@ -2532,6 +2673,29 @@ function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen
   ].map(Math.round) as [number, number, number, number];
 }
 
+/**
+ * TextEdit offers only formats of the document's kind to save in. The title of the menu command
+ * that switches it can lag behind, but only an editable rich text window has font controls.
+ */
+function textKind({ appId }: SkyWindow, { elements, accessibility }: Observed["shot"]) {
+  if (
+    appId.toLowerCase() !== "com.apple.textedit" ||
+    !elements.some((element) =>
+      isIdentified(element, { role: "AXTextArea", identifier: "First Text View" }),
+    )
+  )
+    return;
+  const sheets = nativeSheets(elements);
+  // Typeface, style, size and line spacing. The popover of the window's title adds one or two.
+  const boxes = elements.filter(({ role }, at) => role === "combo_box" && sheets[at] === -1);
+  let kind = "This one has no font controls, so it is plain text now unless it is read-only.";
+  if (boxes.length > 2)
+    kind =
+      "This one is rich text now: it has font controls. Make Plain Text in the Format menu (Shift+Cmd+T) switches it while no dialog is open.";
+  else if (accessibility !== "complete") kind = "The kind of this one could not be read here.";
+  return "TextEdit saves a document only in formats of its current kind. " + kind;
+}
+
 function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
   return {
     pid,
@@ -2576,12 +2740,14 @@ function view(observed: Observed, png: Uint8Array, find?: string) {
   const { id, window, shot } = observed;
   const { width, height, accessibility } = shot;
   const listed = listElements(shot, find, window);
+  const notes = [textKind(window, shot), listed.note].filter(Boolean).join(" ");
   return {
     id,
     window: describe({ ...window, title: shot.title }),
     width,
     height,
     ...listed,
+    ...(notes && { note: notes }),
     accessibility,
     ...(canCheck(observed) && { canPlan: true as const }),
     png,
@@ -2624,6 +2790,55 @@ function boxOf({ bounds }: SkyElement) {
   if (bounds?.space !== "stream_pixels") return;
   const { x, y, width, height } = bounds;
   return [x, y, width, height].map(Math.round) as [number, number, number, number];
+}
+
+const isMenuTool = (name: string) =>
+  name === "desktop_list_menu_commands" || name === "desktop_press_menu_command";
+
+/** Menu titles use either form of an ellipsis, and a model can write the other one. */
+const plainly = (text: string) => text.replaceAll("...", "…").toLowerCase();
+
+const menuRows = (menu: SkyMenu) =>
+  menu.commands.map(({ path, enabled, mark, shortcut }, id): SkyDesktopMenuCommand => ({
+    id,
+    command: path.join(" > "),
+    ...(shortcut && { shortcut }),
+    ...(mark && { mark }),
+    ...(!enabled && { disabled: true }),
+  }));
+
+/** One page of the commands that contain `find`, in menu order. */
+function pageMenu(menu: SkyMenu, find: string | undefined, skip: number) {
+  const wanted = find && plainly(find);
+  const rows = menuRows(menu)
+    .filter(
+      ({ command, shortcut }) =>
+        !wanted || plainly(`${command}\n${shortcut ?? ""}`).includes(wanted),
+    )
+    .slice(skip);
+  const page = pageRows(rows, menu);
+  return { ...page, ...(page.remaining && { next: skip + page.commands.length }) };
+}
+
+/** As many commands as fit, and what to know about the menus they came from. */
+function pageRows(rows: SkyDesktopMenuCommand[], menu: SkyMenu) {
+  let left = MAX_ELEMENT_CHARS;
+  const end = rows.findIndex((row, index) => {
+    left -= JSON.stringify(row).length + 1;
+    return left < 0 && index > 0;
+  });
+  const commands = end < 0 ? rows : rows.slice(0, end);
+  const remaining = rows.length - commands.length;
+  const notes = [
+    !menu.focused &&
+      "This window does not have the keyboard, so disabled and mark can describe another window of the app. They are checked again before a press.",
+    !menu.complete && "The app did not show all of its menus, so a command can be missing here.",
+  ].filter((text) => typeof text === "string");
+  return {
+    commands,
+    remaining,
+    ...(notes.length && { note: notes.join(" ") }),
+  };
 }
 
 /** One page of captured elements, in id order. An element larger than a page spans several. */

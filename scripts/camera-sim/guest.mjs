@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { installMainStandIns, installPageStandIns } from "../desktop-qa/camera.mjs";
+import { openConversation } from "../desktop-qa/conversation.mjs";
 
 const share = "/Volumes/My Shared Files/stage/camera-sim";
 const key = process.argv.find((arg) => arg.startsWith("--take="))?.slice(7);
@@ -18,7 +19,7 @@ const digest = (data) => createHash("sha256").update(data).digest("hex");
 const preroll = 3500;
 const stamped = !process.argv.includes("--no-stamp");
 
-async function install({ app, page, selectQaSession }, home) {
+async function install({ app, page }, home) {
   const paths = await app.evaluate(({ app: application }) => [
     process.env.HOME,
     process.getBuiltinModule("node:os").homedir(),
@@ -45,8 +46,7 @@ async function install({ app, page, selectQaSession }, home) {
     };
   });
   await page.reload();
-  await page.getByRole("button", { name: "Sessions", exact: true }).click();
-  await selectQaSession(page, true);
+  await openConversation(page);
   const reference = await readFile(join(inputs, "enroll.jpg"));
   assert(
     await page.evaluate(async (bytes) => {

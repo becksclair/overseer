@@ -258,6 +258,25 @@ function MessageText({ label, text }: { label: string; text: string }) {
   );
 }
 
+/** All of what is approved. Each line hangs, so a long one cannot pass for the next detail. */
+function CallDetails({ summary }: { summary: string }) {
+  return (
+    <div className="action-approval-card__details" role="group" aria-label="Details" dir="auto">
+      {summary.split("\n").map((line, index) => (
+        <p key={index}>{line}</p>
+      ))}
+    </div>
+  );
+}
+
+function MayArriveTwice({ check }: { check: string }) {
+  return (
+    <p className="action-approval-card__scope">
+      An earlier try to send this may have worked. Check {check} first, or it could arrive twice.
+    </p>
+  );
+}
+
 function HiddenCharacters({ kind }: { kind: string }) {
   return (
     <p className="action-approval-card__scope">
@@ -270,11 +289,7 @@ function HiddenCharacters({ kind }: { kind: string }) {
 function EmailDetails({ message, loadFile }: { message: OutgoingEmail; loadFile?: LoadFile }) {
   return (
     <>
-      {message.mayAlreadyBeSent && (
-        <p className="action-approval-card__scope">
-          An earlier try to send this may have worked. Check Sent first, or it could arrive twice.
-        </p>
-      )}
+      {message.mayAlreadyBeSent && <MayArriveTwice check="Sent" />}
       {message.hiddenCharacters && <HiddenCharacters kind="email" />}
       <dl>
         <People label="From" people={message.from} />
@@ -331,6 +346,7 @@ function ChatDetails({ message, loadFile }: { message: OutgoingChat; loadFile?: 
   const { kind, name, number } = message.recipient;
   return (
     <>
+      {message.mayAlreadyBeSent && <MayArriveTwice check="the chat" />}
       {message.hiddenCharacters && <HiddenCharacters kind="message" />}
       <dl>
         <dt>{kind === "group" ? "Group" : "To"}</dt>
@@ -409,10 +425,13 @@ export function ActionApprovalCard({
   approval,
   respond,
   files,
+  decided,
 }: {
   approval: ActionApproval;
   respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>;
   files?: Pick<ApprovalFiles, "load">;
+  /** What was decided elsewhere. It takes the place of the buttons. */
+  decided?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const payloadId = useId();
@@ -444,7 +463,13 @@ export function ActionApprovalCard({
     }
   }
 
-  const actions = <ApprovalActions state={{ busy, expired, error }} onDecide={decide} />;
+  const actionsWith = (labels?: Record<ApprovalDecision, string>) =>
+    decided ? (
+      <p role="status">{decided}</p>
+    ) : (
+      <ApprovalActions state={{ busy, expired, error }} onDecide={decide} labels={labels} />
+    );
+  const actions = actionsWith();
 
   if (approval.tool === "remove_watch_rule") {
     return (
@@ -483,18 +508,17 @@ export function ActionApprovalCard({
     const heading = messageHeading(message);
     const loadFile = files && ((index: number) => files.load(approval.approvalId, index));
     return (
-      <section className="action-approval-card action-approval-card--message" aria-label={heading}>
+      <section
+        className="action-approval-card action-approval-card--whole action-approval-card--message"
+        aria-label={heading}
+      >
         <h2 aria-live="polite">{heading}</h2>
         {"kind" in message ? (
           <ChatDetails message={message} loadFile={loadFile} />
         ) : (
           <EmailDetails message={message} loadFile={loadFile} />
         )}
-        <ApprovalActions
-          state={{ busy, expired, error }}
-          onDecide={decide}
-          labels={{ deny: "Don't send", approve: "Send" }}
-        />
+        {actionsWith({ deny: "Don't send", approve: "Send" })}
       </section>
     );
   }
@@ -504,8 +528,8 @@ export function ActionApprovalCard({
       ? "Confirm destructive plugin action"
       : "Confirm plugin action";
     return (
-      <section className="action-approval-card" aria-label={heading} aria-live="polite">
-        <h2>{heading}</h2>
+      <section className="action-approval-card action-approval-card--whole" aria-label={heading}>
+        <h2 aria-live="polite">{heading}</h2>
         <dl>
           <dt>Plugin</dt>
           <dd>
@@ -519,12 +543,9 @@ export function ActionApprovalCard({
           <dd>
             <code>{approval.args.mcpTool}</code>
           </dd>
-          <dt>Details</dt>
-          <dd>
-            <code className="action-approval-card__verbatim">{approval.args.summary}</code>
-          </dd>
         </dl>
         <p>{approval.reason}</p>
+        <CallDetails summary={approval.args.summary} />
         {actions}
       </section>
     );
@@ -625,8 +646,6 @@ export function mountActionApprovalCard(
   }
   return {
     show,
-    /** The task whose card still waits for an answer. */
-    waitingTaskId: () => (approval?.state === "pending" ? approval.taskId : undefined),
     clearPending(taskId: string | undefined) {
       if (approval?.state !== "pending") return;
       // A message waits for its answer after the task that wrote it has ended. The daemon says when.

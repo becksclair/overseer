@@ -3,6 +3,7 @@ import { ownClock } from "@overseer/test-support/clock";
 import {
   openAiPrompts,
   OpenAiLiveGateway,
+  phoneHandoffDialogue,
   type FunctionCall,
   type LiveDiagnostic,
 } from "./index.ts";
@@ -787,8 +788,8 @@ describe("direct phone-call function events", () => {
         providerCallId: "del-phone-1",
         name: "delegate_to_operator",
       });
-      expect(ctx.functionCalls[0]?.instruction).toContain(
-        "Solo nos queda pollo o falafel, ¿qué prefieres?",
+      expect(phoneHandoffDialogue(ctx.functionCalls[0]!.instruction!)).toBe(
+        "Caller: Solo nos queda pollo o falafel, ¿qué prefieres?",
       );
       expect(ctx.errors).toEqual([]);
     } finally {

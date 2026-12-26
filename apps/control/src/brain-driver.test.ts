@@ -3,8 +3,13 @@
  * loopback SSE fixture, and a recording T3 double that is offline unless a test binds to it.
  */
 import { describe, expect, spyOn, test } from "bun:test";
+import type { FixtureRequest } from "@overseer/brain-operator/testing";
+import { kateTextPrompt } from "@overseer/personas";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { FIREWORKS_1017_MODEL, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
 import { desktopFileTools } from "./desktop-files.ts";
@@ -33,13 +38,22 @@ import { googleContactsRead, googleContactsReadToolName } from "./google-contact
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
 import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
-import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
+import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
 import { Ledger } from "./ledger.ts";
+import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
-import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import {
+  BRAIN_PROJECT_ID,
+  brainFromEnvironment,
+  DEFAULT_BRAIN_MODEL,
+  OperatorDrivers,
+} from "./operator-drivers.ts";
 import { type OperatorRuntimeOptions } from "./runtime.ts";
+import { recordedSources } from "./source-labels.ts";
 import { startBoundSession } from "./test-support.ts";
 import { TaskEffortChoices } from "./task-effort-choice.ts";
 import {
@@ -56,11 +70,24 @@ import {
   reset,
   setSnapshotVoices,
   tandem,
-  until,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 
 useBrainDaemon();
+
+/** What a later request has instead of an outside result: the same fence, and a pointer to it. */
+const standsFor = (output: string) =>
+  expect.stringMatching(
+    new RegExp(`\\n${output.slice(0, output.indexOf("{"))}\\{"pointerId":"ptr_tool_`),
+  );
+
+/** Whose prompt each request went out with, oldest first. */
+const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
+  requests.map(({ instructions }) => {
+    const prompt = instructions.join("\n");
+    if (prompt.startsWith(kateTextPrompt())) return "kate";
+    return prompt.startsWith("You are Overseer's operator brain.") ? "legwork" : prompt;
+  });
 
 describe("brain driver", () => {
   test("current model reports the typed task's wire effort through history and restart", async () => {
@@ -177,7 +204,6 @@ describe("brain driver", () => {
       { type: "start", owner },
       owner === "android" ? `android:${deviceId}` : "original",
     );
-    let replacement: Awaited<ReturnType<typeof connect>> | undefined;
     try {
       const args = scenario === "invalid" ? '{"model":"forged"}' : "{}";
       socket.send({
@@ -186,13 +212,13 @@ describe("brain driver", () => {
       });
       if (scenario === "handoff") {
         await reached.promise;
-        replacement = await connect(
-          runtime.port!,
-          "forced",
-          { type: "resume", owner },
-          "replacement",
-        );
-        expect(replacement.epoch).toBe(socket.epoch + 1);
+        runtime.appendEvent("forced", socket.epoch, {
+          eventId: "handed-over",
+          source: "system",
+          ingestionPolicy: "eligible",
+          type: "SessionOwnerChanged",
+          payload: { owner: "none" },
+        });
         release.resolve();
       }
       await until(() => outcomes(ledger, "forced").length === 1);
@@ -207,7 +233,6 @@ describe("brain driver", () => {
       expect(invocations()).toBe(0);
     } finally {
       release.resolve();
-      replacement?.close();
       socket.close();
       await runtime.close();
       ledger.close();
@@ -384,13 +409,77 @@ describe("brain driver", () => {
       ]);
       // The answer may draw on the private turn still in the context, so only the eligible
       // request itself is offered until a Reset starts a clean generation.
-      expect(captured(ledger, "voice-1")).toEqual([{ role: "user", text: "Public follow-up" }]);
+      expect(captured(ledger, "voice-1")).toEqual([
+        { role: "user", text: "Public follow-up", sources: [] },
+      ]);
       expect(JSON.stringify(captured(ledger, "voice-1"))).not.toContain("7731");
     } finally {
       await runtime.close();
       ledger.close();
     }
   });
+
+  test.each(["never", "before memory runs", "while an earlier one is saved"] as const)(
+    "a turn the owner takes out of memory is not sent any more (%s)",
+    async (when) => {
+      const { openLedger, start } = await daemonParts();
+      const ledger = openLedger("brain");
+      const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+      const takeBack = () => {
+        const { events } = ledger.replay("voice-1", 0);
+        const accepted = events.find(
+          ({ taskId, type }) => taskId === kept && type !== "TaskFailed",
+        );
+        ledger.excludeEvent(accepted!.eventId);
+      };
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        (error: unknown) => void errors.push(error),
+        "development",
+        async (url, init) => {
+          if (
+            when === "while an earlier one is saved" &&
+            url.endsWith("/retain") &&
+            !bank.records[0]
+          )
+            takeBack();
+          return bank.transport(url, init);
+        },
+      )!;
+      let kept = "";
+      // The first task is only there to be saved before the other one.
+      for (const [index, text] of ["Plant the peas", "Paint the shed"].entries()) {
+        const asked = task("voice-1", epoch, `c${index}`, text);
+        kept = asked.taskId;
+        ledger.commitCommand(asked);
+        const { runtime } = await start(ledger);
+        await until(() => outcomes(ledger, "voice-1").length === index + 1);
+        await runtime.close();
+      }
+      const turns = captured(ledger, "voice-1").map(({ text }) => text);
+      expect(turns).toHaveLength(4);
+      if (when === "before memory runs") takeBack();
+
+      const stop = startLedgerCapture(ledger, memory, () => void errors.push("not started"));
+      const scope = { sessionId: "voice-1", threadGeneration: 1 };
+      const last = ledger.brainTranscripts.transcripts.load("voice-1/1").length;
+      const { cursor } = { cursor: () => new HindsightReceipts(ledger.database).cursor(scope) };
+      try {
+        await until(() => cursor() === last || errors.length > 0);
+        expect(errors).toEqual([]);
+        expect(bank.records.map(({ text }) => text)).toEqual(
+          when === "never" ? turns : turns.slice(0, 2),
+        );
+      } finally {
+        await stop();
+        await memory.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("a brain task calls a daemon tool through its dispatch's binding", async () => {
     const { fixture, openLedger, start } = await daemonParts();
@@ -411,7 +500,7 @@ describe("brain driver", () => {
           owner: "desktop",
         }),
       );
-      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      await until(() => messages.some((m) => m.type === "session"));
       const { connectionEpoch } = messages.find((m) => m.type === "session")!;
       socket.send(
         JSON.stringify(task("voice-1", connectionEpoch, "c1", "call:list_watch_rules {}")),
@@ -549,7 +638,10 @@ describe("brain driver", () => {
           ]);
           expect(requests).toEqual(["GET https://api.fastmail.com/jmap/session", `POST ${apiUrl}`]);
           expect(tokenReads).toBe(1);
-          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual(["user"]);
+          expect(captured(ledger, sessionId).map((turn) => turn.sources)).toEqual([
+            [],
+            [{ kind: "mail" }],
+          ]);
         } else {
           expect(tokenReads).toBe(0);
           expect(requests).toEqual([]);
@@ -658,10 +750,8 @@ describe("brain driver", () => {
         await until(() => outcomes(ledger, sessionId).length === 1);
 
         const offered = fixture.requests[0]?.tools.filter((name) => name.startsWith("calendar_"));
-        expect(offered).toEqual(
-          scenario === "admin" || scenario === "invalid" ? [googleCalendarReadToolName] : [],
-        );
-        if (scenario === "admin") {
+        expect(offered).toEqual(scenario === "absent" ? [] : [googleCalendarReadToolName]);
+        if (scenario === "admin" || scenario === "device") {
           const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
             fixture.requests[0]!.instructions.join("\n"),
           )?.[1];
@@ -675,6 +765,8 @@ describe("brain driver", () => {
             {
               title,
               status: "confirmed",
+              availability: "busy",
+              responseStatus: null,
               allDay: true,
               start: "2030-01-03",
               endExclusive: "2030-01-04",
@@ -684,7 +776,10 @@ describe("brain driver", () => {
           expect(output).not.toContain("Synthetic description");
           expect(sent).toEqual(["initialize", "notifications/initialized", "tools/call"]);
           expect(tokenReads).toBe(1);
-          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual(["user"]);
+          expect(captured(ledger, sessionId).map((turn) => turn.sources)).toEqual([
+            [],
+            [{ kind: "calendar" }],
+          ]);
         } else {
           expect(tokenReads).toBe(0);
           expect(sent).toEqual([]);
@@ -722,6 +817,7 @@ describe("brain driver", () => {
     const scope = {
       sessionId,
       ownerId,
+      ...(owner === "desktop" && { holder: "desktop" as const }),
       taskId: "task-read",
       dispatchId: "read",
       threadGeneration: 1,
@@ -850,6 +946,8 @@ describe("brain driver", () => {
       expect(requests).toBe(sent ? 1 : 0);
       if (scenario === "admin") {
         expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
+        // Typed in the chat, so Kate answers it like any other request.
+        expect(fixture.requests[0]!.instructions.join("\n")).toStartWith(kateTextPrompt());
         const fence = /untrusted_data_[0-9a-f]{32}/.exec(
           fixture.requests[0]!.instructions.join("\n"),
         )?.[0];
@@ -879,7 +977,7 @@ describe("brain driver", () => {
       ledger.close();
     }
 
-    // The selected read is gone on restart. Its result remains in this generation's chat,
+    // The selected read is gone on restart. This generation's chat still has a pointer to its result,
     // so even later answers that draw on it must stay out of automatic memory capture.
     if (scenario !== "admin") return;
     const prior = fixture.requests[1]!.toolOutputs[0]!;
@@ -898,7 +996,7 @@ describe("brain driver", () => {
         );
         const request = fixture.requests.at(-1)!;
         expect(request.tools).not.toContain(name);
-        expect(request.toolOutputs).toContain(prior);
+        expect(request.toolOutputs).toEqual([standsFor(prior)]);
         expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
           Array(turn + 1).fill("user"),
         );
@@ -1230,6 +1328,7 @@ describe("brain driver", () => {
       const scope = {
         sessionId,
         ownerId,
+        ...(owner === "desktop" && { holder: "desktop" as const }),
         taskId: "task-read",
         dispatchId: "read",
         threadGeneration: 1,
@@ -1447,7 +1546,7 @@ describe("brain driver", () => {
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
           const request = fixture.requests.at(-1)!;
           expect(request.tools).not.toContain(name);
-          expect(request.toolOutputs).toContain(prior);
+          expect(request.toolOutputs).toEqual([standsFor(prior)]);
           expect(captured(reopened, sessionId)).not.toContainEqual(
             expect.objectContaining({ text: expect.stringContaining("Ada Fixture") }),
           );
@@ -1479,6 +1578,7 @@ describe("brain driver", () => {
       const scope = {
         sessionId,
         ownerId,
+        ...(owner === "desktop" && { holder: "desktop" as const }),
         taskId: "task-read",
         dispatchId: "read",
         threadGeneration: 1,
@@ -1499,8 +1599,8 @@ describe("brain driver", () => {
           return Response.json({
             id: "Label_fixture",
             type: "user",
-            messagesTotal: 5193,
-            messagesUnread: 4271,
+            messagesTotal: 51930,
+            messagesUnread: 42719,
             threadsTotal: 6011,
             name: "Private label name",
           });
@@ -1514,7 +1614,7 @@ describe("brain driver", () => {
         gmailLabelRead: scenario === "absent" ? undefined : read,
       });
       const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
-      const expected = { messagesTotal: 5193, messagesUnread: 4271 };
+      const expected = { messagesTotal: 51930, messagesUnread: 42719 };
       try {
         if (scenario === "admin") {
           const readonly = runtime.bindOperatorTools(
@@ -1550,12 +1650,16 @@ describe("brain driver", () => {
           expect(fixture.requests[1]!.toolOutputs).toEqual([
             `<${fence} source="gmail">${JSON.stringify(expected)}</${fence}>`,
           ]);
-          expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+          expect(captured(ledger, sessionId)).toMatchObject([
+            { role: "user", text: instruction, sources: [] },
+            { role: "assistant", sources: [{ kind: "mail" }] },
+          ]);
         }
         expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
-        expect(JSON.stringify(fixture.requests)).not.toContain("6011");
-        // The count as a word: random IDs in the same requests may contain its digits.
-        if (!sent) expect(JSON.stringify(fixture.requests)).not.toMatch(/\b4271\b/);
+        // The counts as words: random IDs in the same requests may contain their digits, and a
+        // part of a UUID can consist of nothing else.
+        expect(JSON.stringify(fixture.requests)).not.toMatch(/(?<![\w-])6011(?![\w-])/);
+        if (!sent) expect(JSON.stringify(fixture.requests)).not.toMatch(/\b42719\b/);
         expect(invocations()).toBe(0);
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
@@ -1565,8 +1669,8 @@ describe("brain driver", () => {
         ledger.close();
       }
 
-      // The connector is gone on restart, but its result stays in this generation's chat, so
-      // later answers that repeat it stay out of automatic memory capture.
+      // The connector is gone on restart, but this generation's chat still points to its result, so
+      // later answers that repeat it still have its label.
       if (scenario !== "admin") return;
       const prior = fixture.requests[1]!.toolOutputs[0]!;
       for (const turn of [1, 2]) {
@@ -1574,19 +1678,19 @@ describe("brain driver", () => {
         const next = await start(reopened);
         const resumed = await connect(next.runtime.port!, sessionId);
         try {
-          fixture.answer(() => "4271 unread");
+          fixture.answer(() => "42719 unread");
           resumed.send(task(sessionId, resumed.epoch, `repeat-${turn}`, "Repeat the count"));
           await until(() => outcomes(reopened, sessionId).length === turn + 1);
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
           const request = fixture.requests.at(-1)!;
           expect(request.tools).not.toContain(name);
-          expect(request.toolOutputs).toContain(prior);
-          expect(captured(reopened, sessionId)).not.toContainEqual(
-            expect.objectContaining({ text: expect.stringContaining("4271") }),
-          );
-          expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
-            Array(turn + 1).fill("user"),
-          );
+          expect(request.toolOutputs).toEqual([standsFor(prior)]);
+          expect(captured(reopened, sessionId)).toHaveLength(2 * (turn + 1));
+          expect(captured(reopened, sessionId).at(-1)).toEqual({
+            role: "assistant",
+            text: "42719 unread",
+            sources: [{ kind: "mail", isCarried: true }],
+          });
           expect([tokens, requests.length]).toEqual([1, 1]);
           expect(next.t3.created).toEqual([]);
           expect(next.t3.actions).toEqual([]);
@@ -1632,7 +1736,7 @@ describe("brain driver", () => {
           owner: "desktop",
         }),
       );
-      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      await until(() => messages.some((m) => m.type === "session"));
       const { connectionEpoch } = messages.find((m) => m.type === "session")!;
       socket.send(
         JSON.stringify(
@@ -1669,7 +1773,10 @@ describe("brain driver", () => {
       // The note's text never appears outside the fence, so it cannot close it early.
       expect(fixture.requests[1]!.toolOutputs[0]!.match(/<\/untrusted_data_/g)).toHaveLength(1);
       expect(fixture.requests[1]!.instructions.join("\n")).not.toContain("marker-7d1c");
-      expect(captured(ledger, "voice-1").map((turn) => turn.role)).toEqual(["user"]);
+      expect(captured(ledger, "voice-1").map((turn) => turn.sources)).toEqual([
+        [],
+        [{ kind: "notes" }],
+      ]);
       expect(t3.created).toEqual([]);
     } finally {
       socket.close();
@@ -1797,116 +1904,6 @@ describe("brain driver", () => {
     }
   });
 
-  test("a desktop Brain task pauses one reminder only after the owner approves its card", async () => {
-    const authorization = "Bearer synthetic-pause-fixture";
-    const { fixture, openLedger, start } = await daemonParts(
-      (request) => request.headers.get("authorization") === authorization,
-    );
-    const ledger = openLedger("brain");
-    const store = ledger.reminders;
-    const now = Date.now();
-    const { reminder: target } = store.create(
-      { title: "Synthetic stretch break", cron: "0 9 * * *", timezone: "Europe/Madrid" },
-      now,
-    );
-    const { reminder: other } = store.create(
-      { title: "Synthetic other", dueAt: new Date(now + 3_600_000).toISOString() },
-      now,
-    );
-    const { runtime, t3 } = await start(ledger);
-    const connectOwner = async (sessionId: string, capable: boolean) => {
-      const socket = new (WebSocket as unknown as {
-        new (url: string, options: { headers: Record<string, string> }): WebSocket;
-      })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
-      const messages: Array<Record<string, any>> = [];
-      socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
-      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-      socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          provider: "openai",
-          owner: "desktop",
-          actionApprovalCards: 1,
-          ...(capable ? { reminderPauseCards: 1 } : {}),
-        }),
-      );
-      await until(() => messages.some((message) => message.type === "session"));
-      const { connectionEpoch } = messages.find((message) => message.type === "session")!;
-      return { socket, messages, connectionEpoch };
-    };
-    try {
-      // A client that doesn't show pause cards is never offered the tool or sent a card.
-      const legacy = await connectOwner("pause-legacy", false);
-      legacy.socket.send(
-        JSON.stringify(
-          task("pause-legacy", legacy.connectionEpoch, "legacy", "call:list_reminders {}"),
-        ),
-      );
-      await until(() => outcomes(ledger, "pause-legacy").length === 1);
-      expect(fixture.requests[0]!.tools).toContain("list_reminders");
-      expect(fixture.requests[0]!.tools).not.toContain("pause_reminder");
-      expect(legacy.messages.some((message) => message.type === "reminder.pause")).toBe(false);
-      legacy.socket.close();
-
-      const owner = await connectOwner("pause-owner", true);
-      const sessionId = "pause-owner";
-      const pauses = () =>
-        owner.messages.filter((m) => m.type === "reminder.pause").map((m) => m.pause);
-      const before = fixture.requests.length;
-      const effect = task(
-        sessionId,
-        owner.connectionEpoch,
-        "pause",
-        `call:pause_reminder ${JSON.stringify({ reminderId: target.id })}`,
-      );
-      owner.socket.send(JSON.stringify(effect));
-      await until(() => pauses().some((card) => card?.state === "pending"));
-      expect(fixture.requests[before]!.tools).toContain("pause_reminder");
-      const card = pauses().findLast((pause) => pause?.state === "pending")!;
-      expect(card).toMatchObject({
-        taskId: effect.taskId,
-        reminderId: target.id,
-        title: "Synthetic stretch break",
-        kind: "recurring",
-        cron: "0 9 * * *",
-        timezone: "Europe/Madrid",
-        nextDueAt: target.dueAt,
-        sameTitleCount: 0,
-      });
-      // Nothing changes until the owner answers the card.
-      expect(
-        store
-          .scheduled()
-          .map(({ id }) => id)
-          .toSorted(),
-      ).toEqual([target.id, other.id].toSorted());
-      owner.socket.send(
-        JSON.stringify({
-          ...command(sessionId, owner.connectionEpoch, "approve-pause"),
-          taskId: effect.taskId,
-          type: "ApprovalRespond",
-          payload: { approvalId: card.approvalId, decision: "approve" },
-        }),
-      );
-      await until(() => outcomes(ledger, sessionId).length === 1);
-      expect(store.scheduled().map(({ id }) => id)).toEqual([other.id]);
-      expect(store.paused().map(({ id }) => id)).toEqual([target.id]);
-      const paused = { kind: "approval", approvalId: card.approvalId, outcome: "paused" };
-      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(paused));
-      expect(pauses().at(-1)).toEqual({
-        state: "resolved",
-        approvalId: card.approvalId,
-        outcome: "paused",
-      });
-      expect(t3.actions).toEqual([]);
-      owner.socket.close();
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
-  });
-
   test.each([
     "read",
     "act",
@@ -1934,6 +1931,7 @@ describe("brain driver", () => {
   ] as const)(
     "Mac voice through GPT-Live, the owner socket and foreground Pi (%s)",
     async (scenario) => {
+      using timers = stoppedClock();
       const {
         directory,
         fixture: codex,
@@ -1964,7 +1962,9 @@ describe("brain driver", () => {
             bank.transport.bind(bank),
           )!
         : undefined;
-      const stopCapture = memory && startLedgerCapture(ledger, memory, error);
+      const stopCapture =
+        memory &&
+        startLedgerCapture(ledger, memory, error, (sessionId) => runtime.openCall(sessionId));
       const t3 = new RecordingT3();
       const fixture = startCompletionsFixture();
       onCleanup(() => fixture.stop());
@@ -2256,7 +2256,8 @@ describe("brain driver", () => {
                     omitted: 0,
                   };
                 }
-                calls.push(name);
+                // Which call this is, however long it is held.
+                const call = calls.push(name);
                 if (name === "desktop_inspect_elements")
                   return {
                     kind: "elements",
@@ -2267,7 +2268,7 @@ describe("brain driver", () => {
                 if (
                   scenario === "revoke" ||
                   scenario.startsWith("stop") ||
-                  (isReplacement && calls.length === 1)
+                  (isReplacement && call === 1)
                 )
                   await release.promise;
                 if (scenario === "no-window")
@@ -2307,14 +2308,14 @@ describe("brain driver", () => {
                     id: "fixture-417",
                     png:
                       (isReplacement || scenario === "cycle" || scenario === "fresh-status") &&
-                      calls.length > 1
+                      call > 1
                         ? Buffer.from(encoded, "base64")
                         : png,
                     width: 1,
                     height: 1,
                     elements:
-                      scenario === "fresh-status" && calls.length !== 2
-                        ? [{ id: calls.length, role: "dialog" }]
+                      scenario === "fresh-status" && call !== 2
+                        ? [{ id: call, role: "dialog" }]
                         : [],
                     omitted: 0,
                     accessibility: "complete",
@@ -2351,7 +2352,7 @@ describe("brain driver", () => {
       try {
         if (scenario !== "read") {
           toggle(true);
-          await until(() => active);
+          await timers.until(() => active);
         }
         const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
           method: "POST",
@@ -2359,7 +2360,7 @@ describe("brain driver", () => {
           body: JSON.stringify({ ...identity, sdp: "v=0\r\n" }),
         });
         expect(offer.status).toBe(200);
-        await until(() => !!push);
+        await timers.until(() => !!push);
         expect(runtime.desktopMode(id, "mac-live")).toBe(scenario === "read" ? "read" : "on");
         if (capture) {
           push!({
@@ -2374,7 +2375,7 @@ describe("brain driver", () => {
             start_ms: 55,
             end_ms: 85,
           });
-          await until(() => ledger.hasEvent("voice:mac-live:user:10"));
+          await timers.until(() => ledger.hasEvent("voice:mac-live:user:10"));
           expect(bank.records).toHaveLength(0);
         }
         const question =
@@ -2391,7 +2392,7 @@ describe("brain driver", () => {
           type: "session.delegation.created",
           delegation: { id: "visual-1", type: "delegation", target: "client" },
         });
-        await until(() => calls.length > 0, 3500);
+        await timers.until(() => calls.length > 0);
         if (isReplacement) {
           const correction =
             scenario !== "independent"
@@ -2399,17 +2400,16 @@ describe("brain driver", () => {
               : "Create a diagram with an arrow in the drawing window.";
           if (delivered) {
             if (resumed) {
-              await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+              await timers.until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial));
               expect(sent.join("")).not.toContain("The move to Archive finished.");
               push!({ type: "session.resumed" });
             }
-            await until(
+            await timers.until(
               () => disposed && sent.some((e) => e.includes("The move to Archive finished.")),
-              3500,
             );
             gateway.desktopSpeechStarted(liveCall);
           } else if (heldFinal) {
-            await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+            await timers.until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial));
             expect(sent.join("")).not.toContain("The move to Archive finished.");
             if (pendingWarning) {
               expect(
@@ -2432,21 +2432,20 @@ describe("brain driver", () => {
             type: "session.delegation.created",
             delegation: { id: "visual-2", type: "delegation", target: "client" },
           });
-          await until(() => disposed, 2000);
+          await timers.until(() => disposed);
           release.resolve();
           if (pendingWarning) {
-            await until(
+            await timers.until(
               () =>
                 wire.length > 1 ||
                 sent.some((e) => e.includes("couldn't verify the earlier file change")),
-              5000,
             );
             expect(wire).toHaveLength(1);
             expect(fileScopes).toHaveLength(1);
             expect(sent.join("")).toContain("couldn't verify the earlier file change");
             expect(sent.join("")).not.toContain(file.source);
           } else {
-            await until(() => sent.some((e) => e.includes(answer)), 5000);
+            await timers.until(() => sent.some((e) => e.includes(answer)));
             expect(fileScopes).toHaveLength(2);
             expect(fileScopes[0]).toBeDefined();
             expect(fileScopes[0] === fileScopes[1]).toBe(!delivered && scenario !== "independent");
@@ -2488,7 +2487,7 @@ describe("brain driver", () => {
             }
           }
         } else if (scenario === "move-then-uncertain") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           const uncertain = "One input could not be confirmed.";
           const update = deliveries.mock.calls
             .map(([delivery]) => delivery)
@@ -2498,7 +2497,7 @@ describe("brain driver", () => {
           expect(speech).toContain("1 file move performed by this request");
           expect(speech).toContain("Other outcomes remain unconfirmed");
         } else if (scenario === "move-receipt") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           expect(calls).toEqual(["desktop_move_file"]);
           expect(deliveries.mock.calls[0]?.[0]).toMatchObject({
             partial: true,
@@ -2514,7 +2513,7 @@ describe("brain driver", () => {
           expect(report).toContain("1 file move performed by this request");
           expect(report!.indexOf("1 file move")).toBeLessThan(report!.indexOf(answer));
         } else if (scenario === "fresh-status") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           const progress = deliveries.mock.calls
             .map(([delivery]) => delivery)
             .filter((d) => d.partial);
@@ -2525,7 +2524,7 @@ describe("brain driver", () => {
           ]);
           expect(sent.filter((m) => m.includes("A dialog is open."))).toEqual([]);
         } else if (scenario === "cycle") {
-          await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
+          await timers.until(() => disposed && sent.some((e) => e.includes("I stopped repeating")));
           expect(wire).toHaveLength(5);
           expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
           expect(wire[2]).toContain("repetition");
@@ -2541,7 +2540,7 @@ describe("brain driver", () => {
             },
           });
         } else if (scenario === "blocked-drag") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           const progress = deliveries.mock.calls.map(([d]) => d).find((d) => d.silent && d.partial);
           const final = deliveries.mock.calls.map(([d]) => d).find((d) => !d.partial);
           const receipt = { scope: "partial", moves: 0, renames: 0, blockedInput: "drag" } as const;
@@ -2555,7 +2554,7 @@ describe("brain driver", () => {
             spoken!.indexOf("I couldn't see the editor."),
           );
         } else if (scenario === "no-window") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           expect(sent.join("")).toContain("I couldn't find that window on your Mac.");
           expect(sent.join("")).not.toContain("Untrusted service detail");
           expect(sent.join("")).not.toContain(answer);
@@ -2566,7 +2565,7 @@ describe("brain driver", () => {
             payload: { message: "I couldn't find that window on your Mac." },
           });
         } else if (cannotConfirm) {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           expect(wire.length).toBe(scenario === "unseen" || scenario === "refused" ? 3 : 2);
           if (scenario === "unseen") {
             expect(calls).toEqual(["desktop_observe"]);
@@ -2592,9 +2591,9 @@ describe("brain driver", () => {
             delegation: { id: "visual-2", type: "delegation", target: "client" },
           });
           const stopped = () => sent.filter((e) => e.includes("I stopped further Mac work."));
-          await until(() => disposed && stopped().length > 0, 3500);
+          await timers.until(() => disposed && stopped().length > 0);
           release.resolve();
-          await until(() => png.every((b) => b === 0));
+          await timers.until(() => png.every((b) => b === 0));
           expect(stopped()).toHaveLength(1);
           expect(stopped()[0]!.includes("before sending any input")).toBe(
             scenario === "stop-checks",
@@ -2606,23 +2605,25 @@ describe("brain driver", () => {
           expect(sent.join("")).not.toContain(answer);
         } else if (scenario === "revoke") {
           toggle(false);
-          await until(() => !active && disposed);
+          await timers.until(() => !active && disposed);
           release.resolve();
-          await until(() => png.every((b) => b === 0));
+          await timers.until(() => png.every((b) => b === 0));
           expect(wire.length).toBe(1);
           expect(sent.join("")).not.toContain(answer);
         } else if (scenario === "stop") {
           // A wordless speech edge holds briefly then resumes instead of hard-aborting the run.
           owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
           owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
-          await Bun.sleep(100);
+          await timers.pass(100);
           expect(disposed).toBe(false);
           release.resolve();
-          await until(() => sent.some((e) => e.includes(answer)));
+          // The hold ends.
+          await timers.pass(3_000);
+          await timers.until(() => sent.some((e) => e.includes(answer)));
           expect(disposed).toBe(true);
           expect(png.every((b) => b === 0)).toBe(true);
         } else {
-          await until(() => sent.some((e) => e.includes(answer)), 3000);
+          await timers.until(() => sent.some((e) => e.includes(answer)));
           expect(wire).toHaveLength(scenario === "read" ? 3 : 2);
           if (scenario === "read") {
             expect(wire[2]).toContain("private-page-label-425");
@@ -2686,13 +2687,18 @@ describe("brain driver", () => {
                         ],
         );
         if (capture) {
-          await until(() => bank.records.length >= 2, 3500);
+          const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json", "x-client-id": "local-owner" },
+            body: JSON.stringify(identity),
+          });
+          expect(status).toBe(200);
+          await timers.until(() => bank.records.length >= 2);
           expect(bank.records.map((r) => r.text)).toEqual([
             "My favourite fruit is a peach.",
             "Synthetic private reply",
           ]);
           expect(errors).toEqual([]);
-          expect(ledger.database.query("select * from hindsight_live_queue").all()).toHaveLength(0);
         }
         expect(codex.requests).toHaveLength(0);
         expect(t3.created).toHaveLength(0);
@@ -2717,17 +2723,373 @@ describe("brain driver", () => {
         ledger.close();
       }
     },
-    10_000,
   );
 
-  test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset"] as const)(
-    "ordinary Live capture through a loopback call and durable receipts (%s)",
+  test.each(["sky", "marta", "kate-public", "marta-public"])(
+    "only a private persona recalls memories, and is remembered (%s)",
+    async (persona_id) => {
+      const isPrivate = persona_id === "sky" || persona_id === "marta";
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      const ledger = openLedger("brain");
+      ledger.startSessionConnection("typed", "openai", "desktop", { ...SETTINGS, persona_id });
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => errors.push(e);
+      const recalled = {
+        bank_id: bank.environment.OVERSEER_HINDSIGHT_DEV_BANK_ID,
+        viewer: "kate-dev",
+        domains: ["private:kate-dev"],
+        items: [
+          { domain: "private:kate-dev", owner: "kate-dev", text: "The invented iguana is green." },
+        ],
+      };
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        error,
+        "development",
+        async (url, init) =>
+          url.endsWith("/recall") ? Response.json(recalled) : bank.transport(url, init),
+      )!;
+      const stop = startLedgerCapture(ledger, memory, error);
+      fixture.answerTools("It is green.");
+      const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+        hindsight: memory,
+      });
+      const owner = await connect(runtime.port!, "typed");
+      try {
+        owner.send(task("typed", owner.epoch, "read", 'call:memory_recall {"query":"iguana"}'));
+        await until(() => outcomes(ledger, "typed").length === 1);
+        const scope = { sessionId: "typed", threadGeneration: 1 };
+        const waiting = () =>
+          ledger.brainTranscripts
+            .readPage(
+              { voiceSessionId: "typed", threadGeneration: 1 },
+              new HindsightReceipts(ledger.database).cursor(scope),
+              100,
+            )
+            .filter((row) => row.capture);
+        await until(() => waiting().length === 0);
+        await memory.close();
+
+        expect(fixture.requests[0]!.tools.includes("memory_recall")).toBe(isPrivate);
+        const outputs = JSON.stringify(fixture.requests.at(-1)!.toolOutputs);
+        expect(outputs.includes("invented iguana")).toBe(isPrivate);
+        expect(captured(ledger, "typed").length).toBeGreaterThan(0);
+        expect(bank.records.length).toBe(isPrivate ? captured(ledger, "typed").length : 0);
+        expect(errors).toEqual([]);
+      } finally {
+        owner.close();
+        await stop();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test("a request says during which call it was made", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    fixture.answer(() => "Done.");
+    const ledger = openLedger("brain");
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "synthetic",
+      fetch: async () =>
+        Response.json({ session: { id: "synthetic-provider" }, transport: { sdp: "v=0\r\n" } }),
+      socketFactory: async () => ({
+        on: (event, handler) => void (event === "open" && queueMicrotask(handler)),
+        send() {},
+        close() {},
+      }),
+      onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+    });
+    const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+      openAiRealtime: gateway,
+    });
+    const sessionId = "call-and-chat";
+    const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+    const signal = async (method: "POST" | "DELETE") => {
+      const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch: owner.epoch, sdp: "v=0\r\n" }),
+      });
+      expect(status).toBe(200);
+    };
+    /** The call that the thread's record of this request names. */
+    const callOf = async (id: string) => {
+      owner.send(task(sessionId, owner.epoch, id, "Say done"));
+      await until(() =>
+        outcomes(ledger, sessionId).some(
+          ({ commandId, type }) => commandId === id && type === "TaskCompleted",
+        ),
+      );
+      const admitted = ledger.brainTranscripts.transcripts
+        .load(`${sessionId}/1`)
+        .map(({ payload }) => JSON.parse(payload))
+        .find(({ commandId, run }) => commandId === id && run);
+      expect(admitted.stubs).toBe(true);
+      return admitted.callId;
+    };
+    try {
+      expect(await callOf("before")).toBeUndefined();
+      await signal("POST");
+      const call = await callOf("during");
+      expect(call).toBeString();
+      expect(await callOf("later")).toBe(call);
+      await signal("DELETE");
+      expect(await callOf("after")).toBeUndefined();
+    } finally {
+      owner.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test.each(["sky", "marta", "base"])(
+    "she answers what is typed outside a call herself, and works for her voice otherwise (%s)",
+    async (persona_id) => {
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      fixture.answer(() => "Done.");
+      const ledger = openLedger("brain");
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "synthetic",
+        fetch: async () =>
+          Response.json({ session: { id: "synthetic-provider" }, transport: { sdp: "v=0\r\n" } }),
+        socketFactory: async () => ({
+          on: (event, handler) => void (event === "open" && queueMicrotask(handler)),
+          send() {},
+          close() {},
+        }),
+        onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+      });
+      const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+        openAiRealtime: gateway,
+      });
+      const sessionId = "chat";
+      ledger.startSessionConnection(sessionId, "openai", "desktop", { ...SETTINGS, persona_id });
+      const owner = await connect(runtime.port!, sessionId);
+      const signal = async (method: "POST" | "DELETE") => {
+        const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch: owner.epoch, sdp: "v=0\r\n" }),
+        });
+        expect(status).toBe(200);
+      };
+      /** The system prompt of the request that `send` leads to. */
+      const promptOf = async (send: () => unknown) => {
+        const done = outcomes(ledger, sessionId).length;
+        await send();
+        await until(() => outcomes(ledger, sessionId).length > done);
+        return fixture.requests.at(-1)!.instructions.join("\n");
+      };
+      const typed = (id: string) =>
+        promptOf(() => owner.send(task(sessionId, owner.epoch, id, "Say done")));
+      const legwork = "You are Overseer's operator brain.";
+      // Base is a neutral voice with no one behind it, so its chat stays as it was.
+      const kate = persona_id === "base" ? legwork : kateTextPrompt();
+      try {
+        expect(await typed("before")).toStartWith(kate);
+        await signal("POST");
+        expect(await typed("during")).toStartWith(legwork);
+        const spoken = await promptOf(() =>
+          runtime.handleOpenAiFunctionCall({
+            voiceSessionId: sessionId,
+            providerSessionId: "synthetic-provider",
+            providerCallId: "spoken",
+            name: "delegate_to_operator",
+            instruction: "Say done aloud",
+          }),
+        );
+        expect(spoken).toStartWith(legwork);
+        expect(spoken).not.toContain("You are Kate");
+        await signal("DELETE");
+        expect(await typed("after")).toStartWith(kate);
+      } finally {
+        owner.close();
+        await runtime.close();
+      }
+
+      // Typed just before the daemon stopped, and sent by the next one without its connection.
+      ledger.commitCommand(task(sessionId, owner.epoch, "left", "Say done"));
+      const next = await start(ledger);
+      try {
+        await until(() =>
+          outcomes(ledger, sessionId).some(({ commandId }) => commandId === "left"),
+        );
+        expect(fixture.requests.at(-1)!.instructions.join("\n")).toStartWith(kate);
+      } finally {
+        await next.runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test.each(["at once", "after a retry", "in two parts"] as const)(
+    "what she answers in the chat from a message is saved with its source, as one request (%s)",
     async (scenario) => {
+      const sessionId = "chat";
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => void errors.push(e);
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }), {
+        bind: () => ({
+          tools: [
+            { name: fastmailReadToolName, description: "Mail", inputSchema: z.strictObject({}) },
+          ],
+          invoke: async () => ({
+            kind: "untrusted",
+            source: "fastmail",
+            data: { subject: "The ferns arrive on Friday" },
+          }),
+        }),
+      });
+      const ledger = openLedger("brain");
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        error,
+        "development",
+        bank.transport.bind(bank),
+      )!;
+      const stop = startLedgerCapture(ledger, memory, error);
+      const asked = "When do the ferns arrive?";
+      fixture.callToolFor(asked, fastmailReadToolName);
+      // An empty answer after reading fails the first attempt, which is then sent back.
+      const first = scenario === "after a retry" ? [] : ["On Friday."];
+      fixture.answerTools(first[0] ?? "");
+      fixture.answer(() => "They come on Friday.");
+      const replies = scenario === "at once" ? first : [...first, "They come on Friday."];
+      const { runtime } = await start(ledger, undefined, true, async () =>
+        scenario === "in two parts" ? "partial" : "complete",
+      );
+      const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+      try {
+        owner.send(task(sessionId, owner.epoch, "read", asked));
+        await until(() => outcomes(ledger, sessionId).length === 1);
+        expect(outcomes(ledger, sessionId)[0]!.type).toBe("TaskCompleted");
+        expect(answeredBy(fixture)).toEqual(
+          Array.from({ length: scenario === "at once" ? 2 : 3 }, () => "kate"),
+        );
+        // What was read is still there in full when its request goes on.
+        for (const { toolOutputs } of fixture.requests.slice(1))
+          expect(toolOutputs).toEqual([expect.stringContaining("The ferns arrive on Friday")]);
+
+        const { taskId } = outcomes(ledger, sessionId)[0]!;
+        expect(recordedSources(ledger.database, sessionId, taskId!)).toMatchObject([
+          { kind: "mail" },
+        ]);
+        const turns = captured(ledger, sessionId);
+        expect(turns).toMatchObject([
+          { role: "user", text: asked, sources: [] },
+          ...replies.map((text) => ({ role: "assistant", text, sources: [{ kind: "mail" }] })),
+        ]);
+        await until(() => bank.records.length === turns.length || errors.length > 0);
+        expect(errors).toEqual([]);
+        const saved = bank.records.flatMap(({ author, text }) =>
+          author === "kate-dev" ? [text] : [],
+        );
+        expect(saved.map((text) => text.split("\n").slice(1).join("\n"))).toEqual(replies);
+        for (const text of saved) expect(text).toContain('{"kind":"mail"');
+
+        // Every answer names the request, so the owner can still keep all of it out of memory.
+        excludeTask(ledger, sessionId, taskId!);
+        expect(captured(ledger, sessionId)).toEqual([]);
+      } finally {
+        owner.close();
+        await stop();
+        await memory.close();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  describe("everything sent for a request is answered by whoever answered it first", () => {
+    const sessionId = "followup";
+
+    test.each([
+      ["typed", "rest"],
+      ["typed", "retry"],
+      ["typed", "restart"],
+      ["typed", "call"],
+      ["spoken", "rest"],
+      ["spoken", "retry"],
+      ["spoken", "restart"],
+      ["spoken", "addition"],
+    ] as const)("%s, then %s", async (origin, then) => {
+      const { directory, fixture, openLedger, start } = await daemonParts(() => ({
+        kind: "admin",
+      }));
+      const ledger = openLedger("brain");
+      const isPartial = then === "rest" || then === "call";
+      const { runtime } = await start(
+        ledger,
+        undefined,
+        true,
+        async () => (isPartial ? "partial" : "complete"),
+        undefined,
+        { openAiRealtime: new FakePhoneRealtime() },
+      );
+      const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+      const say = (name: "delegate_to_operator" | "steer_operator", instruction: string) =>
+        runtime.handleOpenAiFunctionCall({
+          voiceSessionId: sessionId,
+          providerSessionId: `rtc_${sessionId}`,
+          providerCallId: name,
+          name,
+          instruction,
+        });
+      const startCall = () =>
+        openCall(runtime, sessionId, owner.epoch, { sessionChannel: "standard" });
+      const isHeld = then !== "rest" && then !== "retry";
+      const who = origin === "typed" ? "kate" : "legwork";
+      try {
+        if (isHeld) fixture.pause({ count: 1 });
+        // An empty answer fails the first attempt, which is then sent back.
+        const asked = then === "retry" ? "(no reply)" : "Water the ferns and feed the cat";
+        if (origin === "typed") owner.send(task(sessionId, owner.epoch, "c1", asked));
+        else {
+          await startCall();
+          await say("delegate_to_operator", asked);
+        }
+        if (isHeld) await fixture.paused();
+        if (then === "call") await startCall();
+        if (then === "addition") await say("steer_operator", "Also close the window");
+        if (then !== "restart") {
+          fixture.resume();
+          await until(() => outcomes(ledger, sessionId).length === 1);
+          expect(answeredBy(fixture)).toEqual([who, who]);
+          return;
+        }
+        const crashed = join(directory, "crashed.sqlite");
+        ledger.database.run("VACUUM INTO ?", [crashed]);
+        const recovered = openLedger("brain", crashed);
+        const before = fixture.requests.length;
+        const next = await start(recovered);
+        try {
+          fixture.resume();
+          await until(() => outcomes(recovered, sessionId).length === 1);
+          expect(answeredBy(fixture).slice(before)).toEqual([who]);
+        } finally {
+          await next.runtime.close();
+          recovered.close();
+        }
+      } finally {
+        fixture.resume();
+        owner.close();
+        await runtime.close();
+        ledger.close();
+      }
+    });
+  });
+
+  test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset", "public"] as const)(
+    "what is said on a loopback call is saved from the ledger, with durable receipts (%s)",
+    async (scenario) => {
+      using timers = stoppedClock();
       const sessionId = "synthetic-voice";
       const providerSessionId = "synthetic-provider";
-      const scope = { sessionId, threadGeneration: 1 };
-      const liveId = (turn: string) =>
-        hindsightRequestId(scope, "capture", `voice:${providerSessionId}:${turn}`);
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
       const bank = developmentCollective();
       const errors: unknown[] = [];
@@ -2743,9 +3105,9 @@ describe("brain driver", () => {
       const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
       const memory = configure(ledger);
       const receipts = new HindsightReceipts(ledger.database);
-      const stop = startLedgerCapture(ledger, memory, error);
-      const queued = () => ledger.database.query("SELECT * FROM hindsight_live_queue").all();
       let runtime: Awaited<ReturnType<typeof start>>["runtime"];
+      const stop = startLedgerCapture(ledger, memory, error, (id) => runtime.openCall(id));
+      const pending = () => new HindsightSpeech(receipts).pending();
       let push!: (frame: Record<string, unknown>) => void;
       let classified = 0;
       let inspected = 0;
@@ -2764,7 +3126,7 @@ describe("brain driver", () => {
           send() {},
           close() {},
         }),
-        // Exercise the common order where the assistant logs first.
+        // Exercise the common order where the assistant finishes first.
         timing: {
           userTurnGapMs: 20,
           assistantTurnGapMs: 5,
@@ -2800,8 +3162,13 @@ describe("brain driver", () => {
         },
       );
       runtime = started;
+      if (scenario === "public")
+        ledger.startSessionConnection(sessionId, "openai", "desktop", {
+          ...SETTINGS,
+          persona_id: "kate-public",
+        });
       const owner = await connect(runtime.port!, sessionId, {
-        type: "start",
+        type: scenario === "public" ? "resume" : "start",
         owner: "desktop",
         ...(scenario === "named" && { callDevice: { kind: "desktop", name: "Synthetic host" } }),
       });
@@ -2826,16 +3193,15 @@ describe("brain driver", () => {
         await signal("POST");
         say("input", 100, "Synthetic question");
         say("output", 160, "Synthetic answer");
-        await until(() => classified === 1);
+        await timers.until(() => classified === 1);
         const turns = ledger
           .replay(sessionId, 0)
           .events.filter((e) => e.eventId.startsWith("voice:"));
         expect(turns.map((e) => e.eventId)).toEqual([
-          "voice:synthetic-provider:assistant:160",
           "voice:synthetic-provider:user:100",
+          "voice:synthetic-provider:assistant:160",
         ]);
         expect(turns.map((e) => e.ingestionPolicy)).toEqual(["eligible", "eligible"]);
-        expect(queued()).toHaveLength(0);
         expect(texts()).toEqual([]);
         expect(fixture.requests).toHaveLength(0);
         expect(ledger.operatorGeneration(sessionId)?.driver).toBe("brain");
@@ -2844,7 +3210,7 @@ describe("brain driver", () => {
           if (scenario === "named") {
             say("input", 200, "Inspect the fixture");
             say("output", 250, "Synthetic visual detail");
-            await until(() => inspected === 1);
+            await timers.until(() => inspected === 1);
             expect(
               ledger
                 .replay(sessionId, 0)
@@ -2855,13 +3221,13 @@ describe("brain driver", () => {
           fixture.answer(() => "Synthetic work result");
           say("input", 300, "Run the fixture");
           push({ type: "session.delegation.created", delegation: { id: "work" } });
-          await until(
+          await timers.until(
             () =>
               ledger.delegationForProviderCall(sessionId, providerSessionId, "work")
                 ?.callbackState === "sent",
           );
           say("output", 360, "Spoken work result");
-          await until(() => ledger.hasEvent("voice:synthetic-provider:assistant:360"));
+          await timers.until(() => ledger.hasEvent("voice:synthetic-provider:assistant:360"));
           expect(fixture.requests).toHaveLength(1);
           expect(fixture.requests[0]!.tools).not.toContain("memory_retain");
           gateway.addBackground({
@@ -2871,7 +3237,7 @@ describe("brain driver", () => {
           });
           say("input", 500, "More caller speech");
           say("output", 560, "Private answer");
-          await until(() => classified === 3 + inspected);
+          await timers.until(() => classified === 3 + inspected);
         } else if (scenario === "t3") bank.offline = true;
         else if (scenario === "owner") {
           const replacement = await connect(runtime.port!, sessionId);
@@ -2880,28 +3246,26 @@ describe("brain driver", () => {
         } else if (scenario === "disabled") receipts.disableCapture(receipts.captureDestination()!);
         else if (scenario === "reset") {
           owner.send(reset(sessionId, epoch, "reset", 1));
-          await until(() => ledger.operatorGeneration(sessionId)?.threadGeneration === 2);
+          await timers.until(() => ledger.operatorGeneration(sessionId)?.threadGeneration === 2);
         }
         await signal("DELETE");
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
         if (scenario === "brain" || scenario === "named") {
-          await until(() => receipts.find(liveId("user:500"))?.status === "completed");
-          expect(texts()).toEqual([
-            "Synthetic question",
-            "Synthetic answer",
-            ...captured(ledger, sessionId).map((row) => row.text),
-            "More caller speech",
-          ]);
-          expect(texts().filter((t) => t === "Run the fixture")).toHaveLength(1);
-          expect(receipts.find(liveId("user:300"))).toBeNull();
-          expect(receipts.find(liveId("assistant:360"))).toBeNull();
-          expect(receipts.find(liveId("assistant:560"))).toBeNull();
-          expect(receipts.find(liveId("user:200"))).toBeNull();
-          expect(receipts.find(liveId("assistant:250"))).toBeNull();
-          expect(queued()).toHaveLength(0);
+          await timers.until(() => pending().length === 0);
+          // The request and its result are saved from the call and from the operator's own record.
+          expect(texts().toSorted()).toEqual(
+            [
+              ...captured(ledger, sessionId).map((row) => row.text),
+              "Synthetic question\nRun the fixture\nMore caller speech",
+              // After she looked at the screen, nothing she says on this call is saved.
+              scenario === "named" ? "Synthetic answer" : "Synthetic answer\nSpoken work result",
+            ].toSorted(),
+          );
+        } else if (scenario === "recovery" || scenario === "owner") {
+          await timers.until(() => pending().length === 0);
+          expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
         } else {
-          expect(queued()).toHaveLength(scenario === "t3" ? 2 : 0);
           expect(texts()).toEqual([]);
         }
         expect(errors).toEqual([]);
@@ -2920,13 +3284,12 @@ describe("brain driver", () => {
           .all();
       const stopAgain = startLedgerCapture(restarted, configure(restarted), error);
       try {
-        await until(() => completed().length >= 2);
-        if (scenario === "t3") expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
-        expect(bank.records[0]).toMatchObject({ author: "bex", original_id: liveId("user:100") });
-        expect(bank.records[1]).toMatchObject({
-          author: "kate-dev",
-          original_id: liveId("assistant:160"),
-        });
+        await timers.until(() => completed().length >= 2);
+        if (scenario === "t3")
+          expect(bank.records).toMatchObject([
+            { author: "bex", text: "Synthetic question" },
+            { author: "kate-dev", text: "Synthetic answer" },
+          ]);
         expect(new Set(bank.records.map((r) => r.original_id)).size).toBe(bank.records.length);
         expect(completed()).toHaveLength(bank.records.length);
         expect(errors).toEqual([]);
@@ -2935,7 +3298,6 @@ describe("brain driver", () => {
         restarted.close();
       }
     },
-    10_000,
   );
 
   test.each(["owner", "external_phone", "cancel", "mid-run", "missed", "rest", "retry"] as const)(
@@ -3022,7 +3384,7 @@ describe("brain driver", () => {
         }
         verdict.resolve("complete");
         await until(() => outcomes(ledger, sessionId).length === 1);
-        if (sendBack) expect(fixture.requests[1]!.tools).toEqual([]);
+        if (sendBack) expect(fixture.requests[1]!.tools).toEqual(fixture.requests[0]!.tools);
         const [addition, answer] = fixture.requests.slice(heldRequest);
         expect(addition!.tools).toEqual(fixture.requests[0]!.tools);
         if (external) {
@@ -3139,7 +3501,7 @@ describe("brain driver", () => {
       expect(quote).toContain('source="transcript"');
       expect(quote).toContain(pointer.pointerId);
       expect(quote).not.toMatch(
-        /locker private|locker unrelated|health appointment|657821|snowy orchard/,
+        /locker private|locker unrelated|health appointment|\b657821\b|snowy orchard/,
       );
       const history = JSON.stringify(ledger.brainTranscripts.transcripts.load(sessionId + "/1"));
       expect(history).toContain(question);
@@ -3155,9 +3517,14 @@ describe("brain driver", () => {
       scrubFailed = true;
       expect(JSON.stringify(await ask("unavailable", question))).not.toContain("locker lilac");
       scrubFailed = false;
-      duringScrub = () => say(providerSessionId, "Correction, use locker amber.");
-      expect(JSON.stringify(await ask("in-flight", question))).not.toContain("locker lilac");
-      duringScrub = undefined;
+      // What the owner says since goes along, also if it is said while the quote is prepared.
+      duringScrub = () => {
+        duringScrub = undefined;
+        say(providerSessionId, "Correction, use locker amber.");
+      };
+      expect(JSON.stringify(await ask("in-flight", question))).toMatch(
+        /locker lilac.*Correction, use locker amber\./u,
+      );
       say("past_leg", "No, use amber.");
       const corrected = await ask("corrected", question);
       expect(corrected.tools).toContain("peek_context");
@@ -3166,7 +3533,9 @@ describe("brain driver", () => {
       say(providerSessionId, "No, use amber.");
       for (let i = 0; i < TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems; i++)
         say(providerSessionId, "New topic.");
-      expect(JSON.stringify(await ask("truncated", question))).not.toContain("locker lilac");
+      expect(JSON.stringify(await ask("truncated", question))).toMatch(
+        /locker lilac.*No, use amber\./u,
+      );
       expect(callbacks).toEqual([
         "first",
         "other",
@@ -3256,7 +3625,7 @@ describe("brain driver", () => {
           draftCards: 1,
         }),
       );
-      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      await until(() => messages.some((m) => m.type === "session"));
       const { connectionEpoch: epoch } = messages.find((m) => m.type === "session")!;
       const nonce = () =>
         /untrusted_data_([0-9a-f]{32})/.exec(fixture.requests[0]!.instructions.join("\n"))?.[1];
@@ -3270,43 +3639,23 @@ describe("brain driver", () => {
         `<untrusted_data_${nonce()} source="daemon">${JSON.stringify({ kind: "result", rules: [keep, remove] })}</untrusted_data_${nonce()}>`,
       ]);
 
-      // 2. A local effect waits on the native Action Approval Card and runs once when approved.
-      const effect = task(
-        "voice-1",
-        epoch,
-        "effect",
-        `call:remove_watch_rule ${JSON.stringify({ ruleId: remove.id })}`,
+      // 2. A local effect that the owner asked for runs at once, without a card.
+      socket.send(
+        JSON.stringify(
+          task(
+            "voice-1",
+            epoch,
+            "effect",
+            `call:remove_watch_rule ${JSON.stringify({ ruleId: remove.id })}`,
+          ),
+        ),
       );
-      socket.send(JSON.stringify(effect));
-      await until(() => cards().some((card) => card?.state === "pending"));
-      const card = cards().findLast((c) => c?.state === "pending")!;
-      expect(card).toMatchObject({
-        taskId: effect.taskId,
-        tool: "remove_watch_rule",
-        args: { ruleId: remove.id },
-      });
-      expect(runtime.watchRules.listRules().map(({ id }) => id)).toEqual([keep.id, remove.id]);
-      const approve = (commandId: string) => ({
-        ...command("voice-1", epoch, commandId),
-        taskId: effect.taskId,
-        type: "ApprovalRespond",
-        payload: { approvalId: card.approvalId, decision: "approve" },
-      });
-      const removals = spyOn(runtime.watchRules, "removeRule");
-      socket.send(JSON.stringify(approve("approve")));
       await until(() => outcomes(ledger, "voice-1").length === 2);
-      expect(runtime.watchRules.listRules().map(({ id }) => id)).toEqual([keep.id]);
-      // A second approval of the same card is refused; nothing runs twice.
-      socket.send(JSON.stringify(approve("approve-again")));
-      await until(() =>
-        messages.some((m) => m.type === "error" && m.commandId === "approve-again"),
-      );
-      expect(removals).toHaveBeenCalledTimes(1);
-      const removed = { kind: "approval", approvalId: card.approvalId, outcome: "removed" };
+      expect(runtime.watchRules.listRules()).toEqual([keep]);
       expect(fixture.requests[3]!.toolOutputs.at(-1)).toBe(
-        `<untrusted_data_${nonce()} source="daemon">${JSON.stringify(removed)}</untrusted_data_${nonce()}>`,
+        `<untrusted_data_${nonce()} source="daemon">${JSON.stringify({ kind: "result", removed: remove })}</untrusted_data_${nonce()}>`,
       );
-      expect(cards().at(-1)).toMatchObject({ state: "resolved", outcome: "removed" });
+      expect(cards().filter(Boolean)).toEqual([]);
 
       // 3. A memory recall reaches the model as fenced untrusted Hindsight data.
       socket.send(
@@ -3379,7 +3728,7 @@ describe("brain driver", () => {
       await runtime.close();
       ledger.close();
     }
-  }, 20_000);
+  });
 
   test("retiring a legacy generation preserves history and resumes on Brain exactly once", async () => {
     const { openLedger, start, fixture } = await daemonParts();
@@ -3694,25 +4043,69 @@ describe("brain driver", () => {
     }
   });
 
-  test("already retired T3 sessions start high once, then honor edits before and after binding", async () => {
-    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
-    let ledger = openLedger("t3");
-    const id = "legacy";
-    ledger.startSessionConnection(id, "openai", "desktop", SETTINGS);
-    ledger.retireLegacyOperators();
-    const original = ledger.sessionSettings(id);
-    ledger.startSessionConnection("unrelated", "openai", "desktop", SETTINGS);
-    ledger.close();
-
-    const base = {
-      instanceId: "openai-codex",
-      model: DEFAULT_BRAIN_MODEL,
-      expectedThreadGeneration: 2,
+  test("a request typed during a call has the choices of any typed one, also with what was said there", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts(() => ({
+      kind: "admin",
+      ownedDesktop: true,
+    }));
+    const ledger = openLedger("brain");
+    const low = tandem("low");
+    const picked: string[] = [];
+    const paths = {
+      workspace: join(directory, "procedures"),
+      ledgerPath: join(directory, "brain.sqlite"),
+      statePath: join(directory, "learning.sqlite"),
     };
+    const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+      // Something private was said last.
+      openAiRealtime: Object.assign(new FakePhoneRealtime(), { lastHiddenReply: () => ({}) }),
+      procedureDiscovery: () => undefined,
+      nativeLearning: { paths, signal: new AbortController().signal },
+      taskEffort: {
+        selection: { static: low, candidates: [low, tandem("high")] },
+        probe: async () => {},
+        pick: async ({ excerpt }) => {
+          picked.push(excerpt);
+          return "high";
+        },
+      },
+    });
+    const socket = await connect(runtime.port!, "typed", { type: "start", owner: "desktop" });
+    try {
+      socket.send(task("typed", socket.epoch, "yes", "Yes, please."));
+      await until(() => outcomes(ledger, "typed").length === 1);
+      expect(ledger.taskDispatchForCommand("yes")!.transcriptTail).toBeDefined();
+      expect(picked).toEqual(["Yes, please."]);
+      expect(fixture.requests[0]!.reasoningEffort).toBe("high");
+      expect(fixture.requests[0]!.tools).toContain(learnFromPreviousToolName);
+    } finally {
+      socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("the conversation follows the effort in Settings, and is only picked for at its default", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    const id = "conversation";
     const low = tandem("low");
     let picks = 0;
-    for (const restart of [false, true]) {
-      ledger = openLedger("brain");
+    let ledger = openLedger("brain");
+    ledger.startSessionConnection(id, "openai", "desktop", SETTINGS);
+    const original = ledger.sessionSettings(id);
+    const save = (effort: string) => {
+      const { revision, settings } = ledger.defaultSettings();
+      ledger.updateDefaultSettings(revision, {
+        ...settings,
+        operator: { ...settings.operator, options: [{ id: "reasoningEffort", value: effort }] },
+      });
+    };
+    let binding: ReturnType<Ledger["operatorBinding"]>;
+    for (const [round, effort, sent] of [
+      [1, "low", "high"],
+      [2, "xhigh", "xhigh"],
+      [3, "none", "none"],
+    ] as const) {
       const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
         taskEffort: {
           selection: { static: low, candidates: [low, tandem("high")] },
@@ -3724,66 +4117,32 @@ describe("brain driver", () => {
         },
       });
       const url = `http://127.0.0.1:${runtime.port}/v1/sessions/${id}/operator-model`;
-      const patch = (change: object) =>
-        fetch(url, {
-          method: "PATCH",
-          body: JSON.stringify({ ...base, ...change }),
-        });
       const socket = await connect(runtime.port!, id);
       try {
-        expect(await (await fetch(url)).json()).toMatchObject({
-          threadGeneration: 2,
-          effort: restart ? "low" : "high",
-          adaptive: false,
-          efforts: ["none", "low", "medium", "high", "xhigh", "max"],
-        });
-        expect(ledger.brainEffort("unrelated")).toBeUndefined();
+        save(effort);
+        expect(await (await fetch(url)).json()).toMatchObject({ threadGeneration: 1, effort });
+        socket.send(task(id, socket.epoch, `task-${round}`, "Remember blue"));
+        await until(() => outcomes(ledger, id).length === round);
+        expect(fixture.requests.at(-1)?.reasoningEffort).toBe(sent);
+        expect(picks).toBe(1);
+
+        binding ??= ledger.operatorBinding(id);
+        expect(ledger.operatorBinding(id)).toEqual(binding);
         expect(ledger.sessionSettings(id)).toEqual(original);
-        if (!restart) {
-          expect((await patch({ effort: "off" })).status).toBe(400);
-          expect((await patch({ model: "another-model", effort: "low" })).status).toBe(400);
-          expect((await patch({ instanceId: "fireworks", effort: "low" })).status).toBe(400);
-          expect((await patch({ effort: "xhigh" })).status).toBe(200);
-          expect(ledger.operatorBinding(id)).toBeUndefined();
-          socket.send(task(id, socket.epoch, "first", "Remember blue"));
-          await until(() => outcomes(ledger, id).length === 1);
-          expect(fixture.requests.at(-1)?.reasoningEffort).toBe("xhigh");
-          const binding = ledger.operatorBinding(id);
-          expect((await patch({ effort: "none" })).status).toBe(200);
-          socket.send(task(id, socket.epoch, "second", "What colour?"));
-          await until(() => outcomes(ledger, id).length === 2);
-          expect(fixture.requests.at(-1)).toMatchObject({
-            reasoningEffort: "none",
-            userTexts: ["Remember blue", "What colour?"],
-          });
-          expect(ledger.operatorBinding(id)).toEqual(binding);
-          expect((await patch({ effort: "low" })).status).toBe(200);
-        } else {
-          socket.send(task(id, socket.epoch, "third", "Continue"));
-          await until(() => outcomes(ledger, id).length === 3);
-          expect(fixture.requests.at(-1)).toMatchObject({
-            reasoningEffort: "low",
-            userTexts: ["Remember blue", "What colour?", "Continue"],
-          });
-          expect(picks).toBe(0);
-          socket.send(reset(id, socket.epoch, "clear", 2));
-          await until(() => ledger.operatorGeneration(id)?.threadGeneration === 3);
-          expect((await patch({ effort: "high" })).status).toBe(400);
-          expect(await (await fetch(url)).json()).toMatchObject({
-            threadGeneration: 3,
-            effort: "low",
-            adaptive: true,
-          });
-        }
+        const change = { instanceId: "openai-codex", model: DEFAULT_BRAIN_MODEL, effort: "low" };
+        const refused = await fetch(url, { method: "PATCH", body: JSON.stringify(change) });
+        expect(refused.status).toBe(400);
       } finally {
         socket.close();
         await runtime.close();
         ledger.close();
       }
+      ledger = openLedger("brain");
     }
+    ledger.close();
   });
 
-  test("a previously bound T3 successor uses high without rewriting its pin", async () => {
+  test("a session on another model than the one in Settings keeps its own effort", async () => {
     const { fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("t3");
     const id = "previously-used";
@@ -3809,57 +4168,15 @@ describe("brain driver", () => {
       const url = `http://127.0.0.1:${runtime.port}/v1/sessions/${id}/operator-model`;
       expect(await (await fetch(url)).json()).toMatchObject({
         model: "gpt-6.3-astra",
-        effort: "high",
-        efforts: ["low", "medium", "high", "xhigh", "max"],
+        effort: "low",
       });
       control.send(task(id, control.epoch, "continue", "Continue locally"));
       await until(() => outcomes(ledger, id).length === 1);
       expect(fixture.requests.at(-1)).toMatchObject({
         model: "gpt-6.3-astra",
-        reasoningEffort: "high",
+        reasoningEffort: "low",
       });
       expect(ledger.operatorBindingHistory(id)).toEqual(history);
-    } finally {
-      control.close();
-      await runtime.close();
-      ledger.close();
-    }
-  });
-
-  test("only the paired Android owner can update idle Brain effort", async () => {
-    const deviceId = crypto.randomUUID();
-    const { fixture, openLedger, start } = await daemonParts((request) => ({
-      kind: "device",
-      deviceId: request.headers.has("x-other") ? "other" : deviceId,
-    }));
-    const ledger = openLedger("t3");
-    enrollPhone(ledger, deviceId);
-    ledger.startSessionConnection("phone", "openai", "android", SETTINGS, deviceId);
-    const { runtime } = await start(ledger);
-    const control = await connect(runtime.port!, "phone", { type: "resume", owner: "android" });
-    const url = `http://127.0.0.1:${runtime.port}/v1/sessions/phone/operator-model`;
-    const patch = (effort: string, headers?: HeadersInit) =>
-      fetch(url, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({
-          instanceId: "openai-codex",
-          model: DEFAULT_BRAIN_MODEL,
-          effort,
-          expectedThreadGeneration: 2,
-        }),
-      });
-    try {
-      expect((await patch("low", { "x-other": "1" })).status).toBe(403);
-      expect(await (await fetch(url)).json()).toMatchObject({ effort: "high" });
-      expect((await patch("medium")).status).toBe(200);
-      fixture.holdUntilDisconnect("Working");
-      const sent = fixture.nextRequest();
-      control.send({ ...task("phone", control.epoch, "c1", "Working"), source: "android" });
-      await sent;
-      expect(fixture.requests.at(-1)?.reasoningEffort).toBe("medium");
-      expect((await patch("high")).status).toBe(400);
-      expect(ledger.brainEffort("phone")).toBe("medium");
     } finally {
       control.close();
       await runtime.close();
@@ -3959,7 +4276,13 @@ describe("brain driver", () => {
       expect(wire[1]).toContain("unique file contents");
       if (files.length === 2) expect(wire[1]).toContain("data:image/png;base64,");
       expect(fireworks.requests[1]?.tools).toBe(0);
-      expect(captured(ledger, sessionId)).toEqual([]);
+      const kept = captured(ledger, sessionId);
+      expect(kept.map(({ role, text }) => [role, text])).toEqual([
+        ["user", "Compare these files"],
+        // With the call that opens them, and once she has seen them.
+        ["assistant", "Files inspected"],
+        ["assistant", "Files inspected"],
+      ]);
       // She is told why a file cannot be opened, and still has her tools.
       const unreadable = resolveSharpModulePath()
         ? "Cannot prepare this image"
@@ -4282,23 +4605,6 @@ describe("brain driver", () => {
     try {
       const bound = await connect(runtime.port!, "voice-bound");
       controls.push(bound);
-      const modelUrl = `http://127.0.0.1:${runtime.port}/v1/sessions/voice-bound/operator-model`;
-      const changeEffort = (effort: string) =>
-        fetch(modelUrl, {
-          method: "PATCH",
-          body: JSON.stringify({
-            instanceId: FIREWORKS_PROVIDER,
-            model: FIREWORKS_1017_MODEL,
-            effort,
-            expectedThreadGeneration: 1,
-          }),
-        });
-      expect((await changeEffort("medium")).status).toBe(400);
-      expect(await (await changeEffort("max")).json()).toMatchObject({
-        model: FIREWORKS_1017_MODEL,
-        effort: "max",
-        efforts: ["none", "low", "high", "max"],
-      });
       bound.send(task("voice-bound", bound.epoch, "c2", "What colour?"));
       await until(() => completed("voice-bound") === 2);
       expect(ledger.operatorBinding("voice-bound")).toEqual(boundBinding);
@@ -4345,10 +4651,10 @@ describe("brain driver", () => {
         ]),
       ).toEqual([
         [FIREWORKS_1017_MODEL, "low", true],
-        [FIREWORKS_1017_MODEL, "max", true],
+        [FIREWORKS_1017_MODEL, "low", true],
         [FIREWORKS_BRAIN_MODEL, "low", false],
         [FIREWORKS_BRAIN_MODEL, "low", false],
-        [FIREWORKS_BRAIN_MODEL, "high", false],
+        [FIREWORKS_BRAIN_MODEL, "low", false],
       ]);
       expect(codex.requests).toHaveLength(0);
     } finally {
@@ -4363,7 +4669,7 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Half way"));
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     const { runtime } = await start(ledger);
     await started;
@@ -4372,7 +4678,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
 
     const recovered = openLedger("t3", crashed);
     const { runtime: next, t3 } = await start(recovered);
@@ -4401,7 +4707,7 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Half way"));
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     const { runtime } = await start(ledger);
     await started;
@@ -4409,7 +4715,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
     // The crash fell after the brain admitted the prompt and before the daemon recorded its
     // answer, so the claim is still dispatching.
     const image = new Ledger(crashed, SETTINGS);
@@ -4439,7 +4745,8 @@ describe("brain driver", () => {
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     // The first attempt ends without a reply, so the runtime sends it back once.
     ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
-    fixture.pace(200);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const first = fixture.nextRequest();
     const retried = fixture.nextRequest();
     const { runtime } = await start(ledger);
@@ -4449,7 +4756,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
     // The crash fell after the brain accepted the retry and before the daemon wrote the
     // progress event that records it: the image ends just before that event.
     const image = new Ledger(crashed, SETTINGS);
@@ -4480,7 +4787,8 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Two things"));
-    fixture.pace(200);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const first = fixture.nextRequest();
     const rest = fixture.nextRequest();
     const { runtime } = await start(ledger, new RecordingT3(), true, partial);
@@ -4490,7 +4798,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
     // The crash fell after the brain accepted the request for the rest and before the daemon
     // wrote the progress event that records it.
     const image = new Ledger(crashed, SETTINGS);
@@ -4498,7 +4806,7 @@ describe("brain driver", () => {
       .query(
         "DELETE FROM session_events WHERE event_type = 'TaskProgress' AND envelope_json LIKE ?",
       )
-      .run("%asking for the rest%").changes;
+      .run("%left something out%").changes;
     expect(removed).toBe(1);
     image.close();
 
@@ -4516,7 +4824,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("Cancel reports unconfirmed Brain delivery after restarting from a legacy ledger", async () => {
+  test("a task claimed at a crash that the Brain never admitted ends unsent, and the next one runs", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
@@ -4535,33 +4843,21 @@ describe("brain driver", () => {
     }
 
     const recovered = openLedger("t3", crashed);
-    const interrupt = spyOn(recovered, "recordInterrupt");
     const { runtime: next, t3 } = await start(recovered);
     const control = await connect(next.port!, "voice-1");
     try {
-      expect(recovered.operatorGeneration("voice-1")?.driver).toBe("brain");
-      await until(() => recovered.taskDispatchForCommand("second")?.state === "indeterminate");
-      control.send({
-        ...command("voice-1", control.epoch, "cancel"),
-        taskId: "task-second",
-        type: "TaskCancel",
-        payload: {},
+      await until(() => recovered.taskDispatchForCommand("second")?.state === "failed");
+      expect(outcomes(recovered, "voice-1")[1]).toMatchObject({
+        type: "TaskFailed",
+        payload: { message: "Overseer stopped before the task was sent", retryable: true },
       });
-      const cancel = recovered.database.query<{ state: string; last_error: string }, []>(
-        "SELECT state, last_error FROM operator_actions WHERE command_id = 'cancel'",
-      );
-      await until(() => cancel.get()?.state === "indeterminate");
-      expect(recovered.taskDispatchForCommand("second")?.state).toBe("indeterminate");
-      expect(interrupt).not.toHaveBeenCalled();
-      expect(fixture.requests).toHaveLength(1);
+      control.send(task("voice-1", control.epoch, "third", "And now?"));
+      await until(() => recovered.taskDispatchForCommand("third")?.state === "completed");
+      expect(fixture.requests.map(({ lastUserText }) => lastUserText)).toEqual([
+        "What day is it?",
+        "And now?",
+      ]);
       expect(t3.actions).toEqual([]);
-      const message = "Overseer could not confirm delivery. No interrupt was sent.";
-      expect(cancel.get()?.last_error).toBe(message);
-      expect(
-        recovered
-          .replay("voice-1", 0)
-          .events.find((event) => event.eventId === "control-indeterminate:cancel"),
-      ).toMatchObject({ type: "TaskProgress", taskId: "task-second", payload: { message } });
     } finally {
       control.close();
       await next.close();
@@ -4592,11 +4888,13 @@ describe("brain driver", () => {
       clearFollowupSend(id);
     };
     ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
-    fixture.pace(120);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const { runtime } = await start(ledger);
     await snapshot.promise;
     await runtime.close();
     ledger.close();
+    fixture.resume();
 
     const recovered = openLedger("brain", crashed);
     expect(recovered.followupSends("c1")).toEqual(["c1:retry"]);
@@ -4650,7 +4948,8 @@ describe("brain driver", () => {
     // The earlier task is cancelled while its retry runs, so the brain holds a receipt for
     // "c1:retry".
     ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
-    fixture.pace(300);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const retried = Promise.withResolvers<void>();
     const clearFollowupSend = ledger.clearFollowupSend.bind(ledger);
     ledger.clearFollowupSend = (id) => {
@@ -4779,7 +5078,7 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Half way"));
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     const { runtime } = await start(ledger);
     await started;
@@ -4817,6 +5116,39 @@ describe("brain driver", () => {
     } finally {
       await next.runtime.close();
       recovered.close();
+    }
+  });
+
+  test("a task Claude cannot take for want of a key says why", async () => {
+    const { openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const claude = brainFromEnvironment(
+      {
+        OVERSEER_BRAIN_MODEL: "claude-sonnet-5-6",
+        OVERSEER_ANTHROPIC_CREDENTIALS: "/nonexistent/anthropic.json",
+      },
+      ledger.brainTranscripts.transcripts,
+    );
+    const epoch = ledger.startSessionConnection("voice-claude", "openai", "desktop", SETTINGS);
+    ledger.commitCommand(task("voice-claude", epoch, "c1", "Look it up"));
+    const { runtime } = await start(ledger, new RecordingT3(), false, undefined, undefined, {
+      operators: new OperatorDrivers(new RecordingT3(), claude, (voiceSessionId, generation) =>
+        ledger.operatorGenerationDriver(voiceSessionId, generation),
+      ),
+    });
+    try {
+      await until(() => outcomes(ledger, "voice-claude").length === 1);
+      expect(outcomes(ledger, "voice-claude")[0]).toMatchObject({
+        type: "TaskFailed",
+        payload: {
+          code: "operator_unavailable",
+          message: "Claude could not be used, because there is no working Anthropic key",
+          retryable: true,
+        },
+      });
+    } finally {
+      await runtime.close();
+      ledger.close();
     }
   });
 

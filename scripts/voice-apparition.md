@@ -2,7 +2,7 @@
 
 ## Desktop chat
 
-Run on macOS with the standard [voice selftest setup](../.agents/skills/verify-overseer-voice/SKILL.md), an OAuth-connected Apparition plugin and the operator configured to use plugins. Use a public place for the search origin. Replace the plugin state path with the directory containing the authorized `oauth/` store and add `--seed-plugin <name>` for any places connector you intend to use.
+Run on macOS with the standard [voice selftest setup](../.agents/skills/verify-overseer-voice/SKILL.md), an OAuth-connected Apparition plugin and the operator configured to use plugins. Use a public place for the search origin. Replace the plugin state path with the directory containing the authorized `oauth/` store and add `--seed-plugin <name>` for any places connector you intend to use. Only the named plugins' sign-ins are copied into the call's home. They are real accounts.
 
 ```sh
 bun run scripts/voice-apparition.ts --live --near "Puerta del Sol, Madrid" -- \

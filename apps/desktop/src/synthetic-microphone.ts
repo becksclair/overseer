@@ -11,7 +11,10 @@ export interface SyntheticMicrophone {
   recordingSource: AudioNode;
   /** Play a base64 WAV clip into the call. Resolves when the clip has finished. */
   speak(wavBase64: string): Promise<void>;
-  /** Voice-provider events seen during the run (type, time, and any transcript), newest last. */
+  /**
+   * All voice-provider events of the run (type, time, and any transcript), newest last. The checks
+   * judge a call by it, so none is ever dropped.
+   */
   trace: Array<{
     at: number;
     type: string;
@@ -77,7 +80,6 @@ export function createSyntheticMicrophone(): SyntheticMicrophone {
     },
     record(event) {
       if (typeof event.type !== "string") return;
-      if (trace.length >= 5_000) trace.shift();
       trace.push({
         at: Date.now(),
         type: event.type,

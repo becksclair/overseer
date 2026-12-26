@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import {
   CODEMODE_TOOL_DESCRIPTION,
   codeModeNamedNamespaces,
@@ -23,7 +25,7 @@ test("sandbox runs async tool chains, keeps store writes on success, and rejects
       },
     },
   ];
-  const sandbox = createCodeModeSandbox({ tools, timeoutMs: 5_000 });
+  const sandbox = createCodeModeSandbox({ tools, timeoutMs: GIVE_UP_MS });
   try {
     const saved: Record<string, unknown> = { runs: 1 };
     const result = await sandbox.execute(
@@ -81,7 +83,7 @@ test("discovery globals support lazy namespace warming and compact TypeScript si
       warmed = true;
     }
   });
-  const sandbox = createCodeModeSandbox({ globals, timeoutMs: 5_000 });
+  const sandbox = createCodeModeSandbox({ globals, timeoutMs: GIVE_UP_MS });
   try {
     expect(CODEMODE_TOOL_DESCRIPTION).toContain("api(");
     expect(renderCodeModeSection(getCatalog(), 500)).toContain("bifrost");
@@ -108,7 +110,7 @@ test("sandbox enforces abort signals and worker concurrency caps", async () => {
 
   const sandbox = createCodeModeSandbox({
     maxConcurrentWorkers: 1,
-    timeoutMs: 5_000,
+    timeoutMs: GIVE_UP_MS,
     memoryLimitBytes: 16 * 1024 * 1024,
     tools: [
       {
@@ -152,10 +154,14 @@ test("sandbox enforces abort signals and worker concurrency caps", async () => {
 });
 
 test("a run gets the slot of a finished one whose worker is still exiting", async () => {
-  const sandbox = createCodeModeSandbox({ maxConcurrentWorkers: 1, timeoutMs: 5_000 });
+  using timers = stoppedClock();
+  const sandbox = createCodeModeSandbox({ maxConcurrentWorkers: 1, timeoutMs: GIVE_UP_MS });
   try {
     for (let run = 0; run < 5; run++)
-      expect(await sandbox.execute(`return ${run};`)).toMatchObject({ ok: true, value: run });
+      expect(await timers.through(sandbox.execute(`return ${run};`))).toMatchObject({
+        ok: true,
+        value: run,
+      });
   } finally {
     await sandbox.close();
   }
@@ -164,7 +170,7 @@ test("a run gets the slot of a finished one whose worker is still exiting", asyn
 test.each(["abort", "close"] as const)(
   "%s ends a run that is waiting for a worker to exit",
   async (how) => {
-    const sandbox = createCodeModeSandbox({ maxConcurrentWorkers: 1, timeoutMs: 5_000 });
+    const sandbox = createCodeModeSandbox({ maxConcurrentWorkers: 1, timeoutMs: GIVE_UP_MS });
     const controller = new AbortController();
     try {
       expect(await sandbox.execute("return 1;")).toMatchObject({ ok: true });
@@ -190,7 +196,7 @@ test("a script that throws the worker limit's own message is not run again", asy
   const sandbox = createCodeModeSandbox({
     tools: [send],
     maxConcurrentWorkers: 1,
-    timeoutMs: 5_000,
+    timeoutMs: GIVE_UP_MS,
   });
   try {
     const result = await sandbox.execute(
@@ -205,7 +211,7 @@ test("a script that throws the worker limit's own message is not run again", asy
 
 test("sandbox enforces memory limits", async () => {
   const sandbox = createCodeModeSandbox({
-    timeoutMs: 5_000,
+    timeoutMs: GIVE_UP_MS,
     memoryLimitBytes: 16 * 1024 * 1024,
   });
   try {

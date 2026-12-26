@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   WorkGraphProjector,
   type WorkGraphApprovalInput,
@@ -12,6 +13,8 @@ import {
   type WorkGraphSources,
   type WorkGraphSubagentInput,
 } from "./work-graph.ts";
+
+ownClock();
 
 function createFixture() {
   const state: {

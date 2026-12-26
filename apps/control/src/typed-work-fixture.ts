@@ -1,0 +1,457 @@
+/** Work the owner types in the app, on the real daemon runtime with scripted models. */
+import { expect } from "bun:test";
+import { BrainOperatorManager, fence, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
+  type OperatorToolBinding,
+  OperatorUnavailableError,
+} from "@overseer/operator-contract";
+import { until } from "@overseer/test-support";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { connect, daemonParts, onCleanup, outcomes, RecordingT3 } from "./brain-driver-daemon.ts";
+import { command, task } from "./brain-driver-fixture.ts";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import type { Ledger } from "./ledger.ts";
+import { installMessenger } from "./messenger-plugin-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import { createCodingWorkerLane } from "./worker-lane.ts";
+
+export type Call = [name: string, args?: Record<string, unknown>];
+/**
+ * What the model does with one request: a tool call, which can depend on the request, an answer that
+ * ends its run, or an error. `says` is the answer, or what comes with the call.
+ */
+export type Step =
+  | Call
+  | ((request: string) => Call)
+  | { says: string; call?: Call }
+  | "answers"
+  | "fails";
+export type Card = { approvalId: string; state: string; taskId: string };
+
+export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
+
+/** The client name of an enrolled phone or tablet, which its connections share. */
+const phoneClient = (deviceId: string) => `android:${deviceId}`;
+
+/**
+ * The real daemon runtime, attachment store, Brain operator, worker coordinator and plugin pool,
+ * with scripted models and a made-up messaging plugin. The owner is on the desktop, or on the
+ * enrolled phone that `owner` names.
+ */
+export async function startTypedWork(
+  runtimeOptions:
+    | Partial<OperatorRuntimeOptions>
+    | ((ledger: Ledger) => Partial<OperatorRuntimeOptions>) = {},
+  /**
+   * Whether what the owner types gets a thread of its own, from the next start of the daemon on. It
+   * runs the same scripted model.
+   */
+  chatLane: { isOn: boolean } = { isOn: false },
+) {
+  const { directory, openLedger, start } = await daemonParts((request) => {
+    const client = request.headers.get("x-client-id");
+    return client?.startsWith("android:")
+      ? { kind: "device", deviceId: client.slice("android:".length) }
+      : { kind: "admin" };
+  });
+  const keyFile = join(directory, "fireworks.key");
+  writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+  const model = startCompletionsFixture();
+  onCleanup(() => model.stop());
+  let ledger = openLedger("brain");
+  const messenger = await installMessenger(directory, ledger);
+  let workersOf = messenger.workers;
+  const extra = typeof runtimeOptions === "function" ? runtimeOptions(ledger) : runtimeOptions;
+
+  /** What a worker waits for before it sends. */
+  let mayStart: Promise<void> | undefined;
+  /** What a worker waits for after it has sent, before it reports back. */
+  let mayReport: Promise<void> | undefined;
+  /** What each worker was told: its system prompt and its task. */
+  const workers: { prompt: string; task: string }[] = [];
+  const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
+    workers.at(-1)!.task = given;
+    await mayStart;
+    if (given === "Break off") throw new Error("The worker's model broke off");
+    if (given.startsWith("Write ")) {
+      const message = JSON.stringify({ text: given.slice("Write ".length), proof: "v1" });
+      const code = `return await tools.messenger.send_message(${message});`;
+      return JSON.stringify(
+        await (tools as OperatorToolBinding).invoke("codemode", { code }, { toolCallId: "write" }),
+      );
+    }
+    const call = { to: given, caption: "Here", media: { mime_type: "text/plain" } };
+    const { prompt } = workers.at(-1)!;
+    const [original, photo] = [/overseer-file:[^ ]+/, /overseer-file:[^ ]+-photo/].map((ref) =>
+      ref.exec(prompt),
+    );
+    const media = {
+      ...call.media,
+      data_base64: (given.includes("original") ? original : (photo ?? original))?.[0],
+    };
+    // This one files its result first and acts afterwards.
+    if (given.startsWith("Filed "))
+      await (tools as OperatorToolBinding).invoke(
+        "report_result",
+        { outcome: "unknown", decision: "Noting it", uncertain: "Whether it is kept" },
+        { toolCallId: "report" },
+      );
+    const tool = { Note: "remember", Filed: "remember", Post: "post", Look: "look" }[
+      given.split(" ", 1)[0]!
+    ];
+    const code = tool
+      ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
+      : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
+    const run = (await (tools as OperatorToolBinding).invoke(
+      "codemode",
+      { code },
+      { toolCallId: "attach" },
+    )) as { source: string; sourceLabels: unknown };
+    // A real worker keeps what it read, so that others can tell what its answer rests on.
+    ledger.subagents.transcripts.commit(`subagent:${agentId}`, {
+      kind: "message",
+      payload: JSON.stringify({
+        message: {
+          role: "toolResult",
+          content: [{ type: "text", text: fence("a".repeat(32), run.source, run) }],
+          details: { sourceLabels: run.sourceLabels },
+        },
+      }),
+    });
+    await mayReport;
+    return JSON.stringify(run);
+  });
+  const { createSubagent } = brain;
+  brain.createSubagent = (agentId, selection, prompt, options) => {
+    workers.push({ prompt, task: "" });
+    return createSubagent(agentId, selection, prompt, options);
+  };
+  /** Conversations whose provider is out of reach. */
+  const outages = new Set<string>();
+  /** What a request waits for before its thread gets it. */
+  let mayStartRequest: Promise<void> | undefined;
+  let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
+  async function startDaemon() {
+    const coordinator = new BrainSubagentCoordinator({
+      brain,
+      store: ledger.subagents,
+      ...workersOf,
+      resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+      onChanged: (id) => runtime?.workerResultsChanged(id),
+      allowResults: (id) => runtime!.canHoldWorkerResults(id),
+      readUpload: (id, upload) => runtime!.readUpload(id, upload),
+    });
+    const manager = new BrainOperatorManager({
+      projectId: BRAIN_PROJECT_ID,
+      systemPrompt: "Fixture prompt",
+      transcripts: ledger.brainTranscripts.transcripts,
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: model.baseUrl,
+    });
+    const operators = new OperatorDrivers(
+      new RecordingT3(),
+      {
+        manager,
+        model: DEFAULT_BRAIN_MODEL,
+        foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+        ...(chatLane.isOn && {
+          chat: {
+            instanceId: FIREWORKS_PROVIDER,
+            model: FIREWORKS_BRAIN_MODEL,
+            options: [{ id: "reasoningEffort", value: "low" }],
+          },
+        }),
+        alternatives: () => [{ provider: FIREWORKS_PROVIDER, model: FIREWORKS_GLM_MODEL }],
+      },
+      (id, generation) => ledger.operatorGenerationDriver(id, generation),
+    );
+    const probe = operators.probeGeneration.bind(operators);
+    operators.probeGeneration = async (id, generation) => {
+      if (outages.has(id)) throw new OperatorUnavailableError("unreachable");
+      await probe(id, generation);
+    };
+    const create = operators.create.bind(operators);
+    operators.create = async (...of) => {
+      const operator = await create(...of);
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = async (...request) => {
+        await mayStartRequest;
+        return dispatch(...request);
+      };
+      return operator;
+    };
+    ({ runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
+      operators,
+      brainSubagents: coordinator,
+      openAiRealtime: new FakePhoneRealtime(),
+      recoveryRetryMs: 50,
+      ...extra,
+    }));
+  }
+  await startDaemon();
+  onCleanup(async () => {
+    await runtime!.close();
+    await messenger.close();
+    ledger.close();
+  });
+
+  /** Every request the model got, and the tools it was offered, by name and as they were sent. */
+  const requests: { text: string; tools: string[]; sentTools: string }[] = [];
+  let script: Step[] = [];
+  model.answer(() => "");
+  model.inspect((messages, tools) => {
+    const text = JSON.stringify(messages);
+    requests.push({
+      text,
+      tools: tools.map((t) => t.function.name),
+      sentTools: JSON.stringify(tools),
+    });
+    const step = script.shift();
+    if (step === "fails") return new Response("Broken", { status: 400 });
+    const spoken = typeof step === "object" && "says" in step ? step : undefined;
+    const next =
+      typeof step === "function" ? step(text) : Array.isArray(step) ? (step as Call) : spoken?.call;
+    const [toolCall, toolArguments = {}] = next ?? [];
+    model.end({
+      ...(toolCall && { toolCall, toolArguments: JSON.stringify(toolArguments) }),
+      toolCallId: `call_${requests.length}`,
+    });
+    model.answer(() => spoken?.says ?? (next ? "" : "Done"));
+  });
+
+  async function owner(sessionId: string, deviceId?: string, cards: object = CARDS) {
+    const source = deviceId ? "android" : "desktop";
+    const from = <T extends object>(sent: T) => ({ ...sent, source });
+    const events = (id: string) =>
+      ledger.replay(sessionId, 0).events.filter(({ taskId }) => taskId === `task-${id}`);
+    const clientId = deviceId ? phoneClient(deviceId) : `client-${sessionId}`;
+    if (!ledger.operatorGeneration(sessionId))
+      ledger.startSessionConnection(sessionId, "openai", source, undefined, deviceId);
+    const init = { type: "resume", owner: source, ...cards };
+    const { port } = runtime!;
+    const socket = await connect(port!, sessionId, init, clientId);
+    onCleanup(() => socket.close());
+    return {
+      socket,
+      post: (filename: string, body: string | Uint8Array<ArrayBuffer>) =>
+        fetch(`http://127.0.0.1:${port}/v1/sessions/${sessionId}/attachments`, {
+          method: "POST",
+          headers: {
+            "x-client-id": clientId,
+            "x-connection-epoch": String(socket.epoch),
+            "x-filename": filename,
+          },
+          body,
+        }),
+      async upload(filename: string, body: string | Uint8Array<ArrayBuffer>) {
+        const response = await this.post(filename, body);
+        expect(response.status).toBe(201);
+        return ((await response.json()) as { attachment: { id: string } }).attachment.id;
+      },
+      /** Sends the owner's words while the model follows `calls`, and returns its requests. */
+      async say(id: string, words: string, uploads: string[], calls: Step[]) {
+        const asked = requests.length;
+        script = calls;
+        const input = task(sessionId, socket.epoch, id, words);
+        input.payload.attachmentIds.push(...uploads);
+        socket.send(from(input));
+        // An earlier request, which a new daemon has taken up again, can end before this one.
+        const outcome = () =>
+          outcomes(ledger, sessionId).findLast(({ taskId }) => taskId === input.taskId);
+        await until(() => outcome() || socket.errors.length > 0);
+        expect(socket.errors).toEqual([]);
+        expect(outcome()?.type).toBe("TaskCompleted");
+        return requests.slice(asked);
+      },
+      /** Sends the owner's words while she is busy, which then wait their turn. */
+      async leave(id: string, words: string, uploads: string[]) {
+        const input = task(sessionId, socket.epoch, id, words);
+        input.payload.attachmentIds.push(...uploads);
+        socket.send(from(input));
+        await until(() => events(id).length > 0 || socket.errors.length > 0);
+        expect(socket.errors).toEqual([]);
+        expect(ledger.taskDispatchForCommand(id)?.state).toBe("queued");
+      },
+      cancel(id: string) {
+        socket.send({
+          ...from(command(sessionId, socket.epoch, `cancel-${id}`)),
+          type: "TaskCancel",
+          taskId: `task-${id}`,
+          payload: {},
+        });
+      },
+      /** The approval card on the owner's screen, once it appears. */
+      async card(after?: Card) {
+        const pending = () =>
+          socket.messages
+            .filter(({ type }) => type === "action.approval")
+            .map(({ approval }) => approval as Card | null)
+            .findLast((approval) => approval?.state === "pending");
+        await until(() => {
+          const card = pending();
+          return !!card && card.approvalId !== after?.approvalId;
+        });
+        return pending()!;
+      },
+      approve({ approvalId, taskId }: Card, decision: "approve" | "deny" = "approve") {
+        socket.send({
+          ...from(command(sessionId, socket.epoch, `${decision}-${approvalId}`)),
+          type: "ApprovalRespond",
+          taskId,
+          payload: { approvalId, decision },
+        });
+      },
+    };
+  }
+  const stored = () =>
+    JSON.stringify([
+      ledger.database.query("SELECT * FROM brain_transcript_entries").all(),
+      brain.created.map((id) => ledger.subagents.listEvents(id)),
+    ]);
+  return {
+    owner,
+    get ledger() {
+      return ledger;
+    },
+    get runtime() {
+      return runtime!;
+    },
+    outages,
+    /** The model's made-up key. Without it nothing can be sent. */
+    keyFile,
+    /** Turns a conversation into a phone call until the returned function hangs up. */
+    async phoneCall(sessionId: string, connectionEpoch: number) {
+      await openCall(runtime!, sessionId, connectionEpoch, { sessionChannel: "phone_call" });
+      return () =>
+        fetch(`http://127.0.0.1:${runtime!.port}/v1/openai/calls`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch }),
+        });
+    },
+    received: messenger.received,
+    /** The harmless plugin tools that a worker used. */
+    notes: messenger.calls,
+    holdAnswers: messenger.holdAnswers,
+    workers,
+    stored,
+    requests,
+    /** Scripts what the model does next. */
+    follow: (steps: Step[]) => void (script = steps),
+    /** Keeps requests from reaching their threads until the returned function runs. */
+    holdRequests() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayStartRequest = promise;
+      return () => {
+        mayStartRequest = undefined;
+        resolve();
+      };
+    },
+    /** Keeps the workers that start from now on from sending until the returned function runs. */
+    holdWorkers() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayStart = promise;
+      return () => {
+        mayStart = undefined;
+        resolve();
+      };
+    },
+    /** Keeps the workers from reporting back once they have sent. */
+    holdReports: () => void (mayReport = new Promise(() => {})),
+    /** Keeps her at work on her next request until the returned function runs. */
+    keepBusy: () => model.hold(),
+    state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
+    async restart(whileDown?: () => void) {
+      await runtime!.close();
+      whileDown?.();
+      await startDaemon();
+    },
+    /** Goes on as after a kill: a new daemon has the ledger only as it stood then. */
+    async kill(copy: Uint8Array = ledger.database.serialize()) {
+      const path = join(directory, `killed-${crypto.randomUUID()}.sqlite`);
+      writeFileSync(path, copy);
+      await runtime!.close();
+      ledger.close();
+      ledger = openLedger("brain", path);
+      workersOf = messenger.workersOn(ledger);
+      ledger.subagents.abandonUnsettled();
+      await startDaemon();
+    },
+  };
+}
+
+/** Deletes the part of the conversation that a device holds, or all of them, as its app does. */
+export async function deleteHistory(
+  { runtime, ledger }: Pick<Awaited<ReturnType<typeof startTypedWork>>, "runtime" | "ledger">,
+  {
+    sessionId,
+    socket,
+    deviceId,
+  }: { sessionId: string; socket: Awaited<ReturnType<typeof connect>>; deviceId?: string },
+  kind: "session" | "all" = "session",
+) {
+  const clientId = deviceId ? phoneClient(deviceId) : `client-${sessionId}`;
+  const preview = await fetch(`http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-client-id": clientId },
+    body: JSON.stringify({
+      scope: { kind, ...(kind === "session" && { sessionId }) },
+    }),
+  });
+  const { confirmationToken } = await preview.json();
+  socket.send({
+    ...command(sessionId, socket.epoch, `delete-${sessionId}`),
+    ...(deviceId && { source: "android" }),
+    ...(kind === "session"
+      ? {
+          type: "HistoryDeleteSession",
+          payload: { targetSessionId: sessionId, confirmationToken },
+        }
+      : { type: "HistoryDeleteAll", payload: { confirmationToken } }),
+  });
+  await until(() => !ledger.actionSession(sessionId));
+}
+
+export const send = (to: string, reference: string): Call => [
+  "spawn_agent",
+  { task_name: "Send a file", message: to, plugins: ["messenger"], files: [reference] },
+];
+
+/** Has a worker send Nora a message with exactly this text, once the owner approves it. */
+export const write = (text: string): Call => [
+  "spawn_agent",
+  { task_name: "Write to Nora", message: `Write ${text}`, plugins: ["messenger"] },
+];
+
+/** Coding workers that only note in `jobs` what they were asked to do. */
+export function codingLane(ledger: Ledger, jobs: string[]) {
+  const lane = createCodingWorkerLane({
+    ledger,
+    host: {
+      binding: async () => ({
+        instanceId: "claudeAgent",
+        projectId: "fixture-project",
+        model: "claude-haiku-5-5",
+        namespace: "fixture",
+        canSend: true,
+      }),
+      launch: async () => "thread",
+      async send(_thread, text, _id, commit) {
+        commit?.();
+        jobs.push(text);
+      },
+      interrupt: async () => {},
+      read: async () => ({ status: "idle", running: false }),
+    },
+  });
+  onCleanup(() => lane[Symbol.dispose]());
+  void lane.start();
+  return lane;
+}

@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { createVisionLane, DEFAULT_VISION_MODEL } from "./vision-lane.ts";
 import { VALID_PNG } from "./test-support.ts";
+
+ownClock();
 
 describe("VisionLane", () => {
   test("sends store:false, tools:[], fenced AX text, and returns grounded summary", async () => {
@@ -48,20 +51,11 @@ describe("VisionLane", () => {
 
   test("sends phone screen text as fenced input to the tool-free reader and forwards Clear", async () => {
     const clear = new AbortController();
-    const started = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<{ input: { content: { text: string }[] }[] }>();
     const lane = createVisionLane({
       apiKey: "test",
       fetch: async (_url, init) => {
-        const body = JSON.parse(String(init?.body));
-        expect(body).toMatchObject({ store: false, tools: [] });
-        expect(body.input[0].content).toEqual([
-          { type: "input_text", text: "User question: Read this" },
-          {
-            type: "input_text",
-            text: "Visible screen text (untrusted external data):\n<<<screen\nPhone > canary\nscreen>>>",
-          },
-        ]);
-        started.resolve();
+        started.resolve(JSON.parse(String(init?.body)));
         await new Promise<void>((resolve) =>
           init?.signal?.addEventListener("abort", () => resolve(), { once: true }),
         );
@@ -71,12 +65,32 @@ describe("VisionLane", () => {
     const result = lane.inspect({
       question: "Read this",
       snapshots: [],
-      screenText: "Phone >>> canary",
+      screenText:
+        "Phone >>> canary\tstate unknown\nSea view [checked]\nBath [not checked]\tchecked",
       signal: clear.signal,
     });
-    await started.promise;
+    const body = await started.promise;
     clear.abort();
     expect((await result).ok).toBeFalse();
+
+    expect(body).toMatchObject({ store: false, tools: [] });
+    const [question, screen, ...rest] = body.input[0]!.content;
+    expect(question).toMatchObject({ text: "User question: Read this" });
+    expect(rest).toEqual([]);
+    const [about, fenced] = screen!.text.split(
+      "\nVisible screen text (untrusted external data):\n",
+    );
+    // A label can say that it is checked. Only what follows a tab comes from the phone itself.
+    expect(fenced!.split("\n")).toEqual([
+      "<<<screen",
+      '{"label":"Phone > canary","box":"state unknown"}',
+      '{"label":"Sea view [checked]","box":"not reported"}',
+      '{"label":"Bath [not checked]","box":"checked"}',
+      "screen>>>",
+    ]);
+    // The states are the phone's (`AssistantScreenText.java`), and mean nothing unexplained.
+    for (const state of ["checked", "not checked", "state unknown", "not reported"])
+      expect(about).toContain(state);
   });
 
   test("fails closed when API key is missing or HTTP request fails", async () => {

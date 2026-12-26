@@ -9,7 +9,10 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { proveCamera } from "./camera.mjs";
+import { proveCarryOn } from "./carry-on.mjs";
 import { proveAnalysisMode } from "./analysis.mjs";
+import { proveLock } from "./lock.mjs";
+import { openConversation, otherComputer, proveConversation } from "./conversation.mjs";
 import { proveWaylandBubble } from "./wayland-bubble.mjs";
 
 const marker = process.env.SKY_BOX_RUN_ID;
@@ -29,6 +32,25 @@ const simulate = process.argv.includes("--camera-sim");
 const analysis = process.argv.includes("--analysis");
 const workers = process.argv.includes("--workers");
 const waylandBubble = process.argv.includes("--wayland-bubble");
+const carryOn = process.argv.includes("--carry-on");
+const lock = process.argv.includes("--lock");
+const conversation = ![
+  shell,
+  workers,
+  attachments,
+  media,
+  whatsapp,
+  phoneInbox,
+  look,
+  apparition,
+  permissions,
+  camera,
+  simulate,
+  analysis,
+  waylandBubble,
+  carryOn,
+  lock,
+].some(Boolean);
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
 const { _electron } = require(join(build, "playwright-core"));
@@ -36,27 +58,91 @@ const sim = simulate ? await import("../camera-sim/guest.mjs") : undefined;
 const cameraSim = await sim?.start();
 const home = cameraSim?.home ?? (await mkdtemp(join(tmpdir(), "overseer-guest-qa-")));
 const token = randomUUID();
-const fixture = spawn(
-  join(build, "control-fixture"),
-  [
-    join(home, "sessions.sqlite"),
-    marker,
-    ...(apparition ? ["--apparition"] : []),
-    ...(permissions ? ["--permissions"] : []),
-    ...(attachments ? ["--attachments"] : []),
-    ...(shell ? ["--shell"] : []),
-    ...(phoneInbox ? ["--phone-inbox"] : []),
-    ...(media ? ["--media"] : []),
-    ...(whatsapp ? ["--whatsapp"] : []),
-    ...(workers ? ["--workers"] : []),
-  ],
-  {
-    cwd: home,
-    env: { HOME: home, PATH: "/usr/bin:/bin", OVERSEER_CONTROL_TOKEN: token },
-    stdio: ["ignore", "pipe", "inherit"],
-  },
-);
-const exited = once(fixture, "exit");
+let fixture;
+let exited;
+let lines;
+let port;
+/** Starts the daemon, also again on the same port with everything it had. */
+async function startDaemon() {
+  fixture = spawn(
+    join(build, "control-fixture"),
+    [
+      join(home, "sessions.sqlite"),
+      marker,
+      ...(conversation || carryOn || lock ? ["--conversation"] : []),
+      ...(lock ? ["--results"] : []),
+      // This card holds the fixture's only place for work until it is answered.
+      ...(conversation ? ["--phone-card"] : []),
+      ...(apparition ? ["--apparition"] : []),
+      ...(permissions ? ["--permissions"] : []),
+      ...(phoneInbox ? ["--phone-inbox"] : []),
+      ...(media ? ["--media"] : []),
+      ...(whatsapp ? ["--whatsapp"] : []),
+      ...(workers ? ["--workers"] : []),
+    ],
+    {
+      cwd: home,
+      env: {
+        HOME: home,
+        PATH: "/usr/bin:/bin",
+        OVERSEER_CONTROL_TOKEN: token,
+        ...(port && { OVERSEER_QA_PORT: String(port) }),
+      },
+      stdio: ["ignore", "pipe", "inherit"],
+    },
+  );
+  exited = once(fixture, "exit");
+  lines = createInterface({ input: fixture.stdout });
+  const [line] = await Promise.race([
+    once(lines, "line", { signal: AbortSignal.timeout(20000) }),
+    exited.then(([code]) => {
+      throw new Error(`Fixture exited early (${code})`);
+    }),
+  ]);
+  ({ port } = JSON.parse(line));
+  assert(Number.isInteger(port) && port > 0);
+  lines.on("line", (text) => {
+    const entry = JSON.parse(text);
+    const { seen, booked, at } = entry;
+    if (at) noted.push(entry);
+    if (seen) seenLegs.add(seen);
+    if (booked !== undefined) bookings.push(booked);
+  });
+}
+/** The legs that the daemon knows the owner has read in the app. */
+const seenLegs = new Set();
+/** What the daemon was asked and sent out while it had results to bring to the owner. */
+const noted = [];
+/** What came of the car that the phone asked for. */
+const bookings = [];
+async function stopDaemon() {
+  if (!fixture) return;
+  if (fixture.exitCode === null && fixture.signalCode === null) fixture.kill("SIGTERM");
+  await Promise.race([exited, delay(5000, undefined, { ref: false })]);
+  if (fixture.exitCode === null && fixture.signalCode === null) {
+    fixture.kill("SIGKILL");
+    await exited;
+  }
+}
+const readConversation = async () => {
+  const response = await fetch(`http://127.0.0.1:${port}/v1/conversation?limit=1`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+};
+/** What another device of the owner does in its settings. */
+async function changeVoice() {
+  const settingsUrl = `http://127.0.0.1:${port}/v1/settings/defaults`;
+  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  const { settings, revision } = await (await fetch(settingsUrl, { headers })).json();
+  const { realtime } = settings;
+  realtime.voice = realtime.voice === "coral" ? "sage" : "coral";
+  const body = JSON.stringify({ expectedRevision: revision, settings });
+  const response = await fetch(settingsUrl, { method: "PATCH", headers, body });
+  assert.equal(response.status, 200, await response.text());
+}
+const cursor = async () => (await readConversation()).leg.afterSequence;
 let app;
 async function closeApp() {
   if (!app) return;
@@ -91,27 +177,87 @@ async function closeApp() {
     app = undefined;
   }
 }
-/** Opening a session selects it and shows its conversation in place of the list. */
-async function returnToConversation(page, id) {
-  await page.waitForFunction(
-    (session) =>
-      document.querySelector(`[data-session-id="${session}"]`)?.dataset.selected === "true",
-    id,
-  );
-  await page.locator("#sessions-panel").waitFor({ state: "hidden" });
-  await page.locator('#chat-drawer[data-open="true"]').waitFor();
-}
-
-async function selectQaSession(page, click = false) {
-  const card = page.locator(`[data-session-id="${marker}"] .session-row`);
-  if (click) await card.click();
-  else {
-    await card.focus();
-    await page.keyboard.press("Enter");
+/** Opens the app with the same profile each time. */
+async function openApp() {
+  const isMac = process.platform === "darwin";
+  const linuxSessionEnv = isMac
+    ? {}
+    : Object.fromEntries(
+        [
+          "WAYLAND_DISPLAY",
+          "XDG_RUNTIME_DIR",
+          "XDG_SESSION_TYPE",
+          "DISPLAY",
+          "DBUS_SESSION_BUS_ADDRESS",
+          "LIBVA_DRIVER_NAME",
+          "EGL_PLATFORM",
+          "WLR_RENDERER",
+          "SKY_BOX",
+          "SKY_BOX_RUN_ID",
+        ]
+          .filter((key) => process.env[key])
+          .map((key) => [key, process.env[key]]),
+      );
+  app = await _electron.launch({
+    ...(interactive ||
+    phoneInbox ||
+    whatsapp ||
+    camera ||
+    lock ||
+    (simulate && !process.argv.includes("--sim-video"))
+      ? {}
+      : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
+    executablePath: isMac
+      ? join(build, "Electron.app/Contents/MacOS/Electron")
+      : join(build, "electron/electron"),
+    args: [
+      resolve("apps/desktop"),
+      ...(isMac
+        ? ["-AppleShowScrollBars", "Always"]
+        : [
+            "--no-sandbox",
+            ...(process.env.WAYLAND_DISPLAY
+              ? ["--ozone-platform=wayland", "--enable-features=UseOzonePlatform"]
+              : []),
+          ]),
+      `--user-data-dir=${join(home, "profile")}`,
+      // The scripted-run switch: camera, analysis, and wayland-bubble checks supply synthetic stand-ins.
+      ...(simulate
+        ? ["--use-fake-device-for-media-stream", "--mute-audio"]
+        : camera || analysis || waylandBubble || carryOn
+          ? ["--synthetic-mic"]
+          : []),
+    ],
+    env: {
+      ...linuxSessionEnv,
+      HOME: home,
+      ...(simulate || process.argv.includes("--admin")
+        ? {
+            OVERSEER_IDENTITY_FACE_LANDMARKER_PATH: join(build, "face_landmarker.task"),
+            OVERSEER_IDENTITY_FACE_EMBEDDER_PATH: join(
+              build,
+              "face_recognition_sface_2021dec.onnx",
+            ),
+          }
+        : {}),
+      PATH: "/usr/bin:/bin",
+      // Another run would ask for permission to post notifications.
+      ...(lock && { OVERSEER_DESKTOP_ALERTS: "1" }),
+      OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
+      OVERSEER_CONTROL_TOKEN: token,
+    },
+  });
+  // Electron can create the floating voice bubble before the main window.
+  await app.firstWindow();
+  const deadline = Date.now() + 20000;
+  let page;
+  while (!page && Date.now() < deadline) {
+    page = app.windows().find((window) => window.url().endsWith("/renderer.html"));
+    if (!page) await delay(100);
   }
-  await returnToConversation(page, marker);
+  assert(page, "Main renderer did not open");
+  return page;
 }
-
 const press = (region, name) => region.getByRole("button", { name, exact: true }).click();
 
 async function assertExposed(target) {
@@ -130,7 +276,7 @@ async function assertExposed(target) {
 }
 
 // Real renderer, control socket and permission gate. Only the worker and delivery sink are local doubles.
-async function proveApprovals(page, lines) {
+async function proveApprovals(page) {
   const result = once(lines, "line");
   const review = (name) => page.getByRole("region", { name, exact: true });
   async function shot(region, label) {
@@ -240,8 +386,7 @@ async function proveWindowSelection() {
   }, resolve("apps/desktop"));
   const page = await opened;
   await page.bringToFront();
-  await page.getByRole("button", { name: "Sessions", exact: true }).click();
-  await selectQaSession(page, true);
+  await openConversation(page);
   const submissions = () => app.evaluate(() => globalThis.lookSubmissions);
   const input = page.locator("#task-input");
   const confirm = page.locator("#look-confirm");
@@ -305,7 +450,7 @@ async function proveWindowSelection() {
   );
 }
 
-// A first launch opens the same split workspace as the iPad app: call, conversation, Sessions, Settings.
+// A first launch opens the same split workspace as the iPad app: call, conversation, Settings.
 async function proveWideShell(page) {
   await mkdir("test-results", { recursive: true });
   const box = async (selector) => {
@@ -327,9 +472,7 @@ async function proveWideShell(page) {
     "The app did not open in rose",
   );
   const tab = (name) => page.getByRole("button", { name, exact: true });
-  await tab("Sessions").click();
-  assert((await box("#sessions-panel")).x >= field.width - 1);
-  assert(await page.locator("#start-session").isVisible(), "Sessions covered the call");
+  assert(await page.locator("#start-session").isVisible(), "The conversation covered the call");
   await tab("Settings").click();
   await page.locator(".settings-panel:visible").waitFor();
   assert.match(await page.locator("#app-version").innerText(), /^v\d+\.\d+\.\d+$/);
@@ -360,7 +503,7 @@ async function openSection(page, id) {
 }
 
 // The real page, preload, main process and settings store. Only the list of models is synthetic.
-async function proveWorkerModels(page, port) {
+async function proveWorkerModels(page) {
   await mkdir("test-results", { recursive: true });
   const endpoint = `http://127.0.0.1:${port}/v1/settings/worker-profiles`;
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
@@ -461,10 +604,10 @@ function pick(filePaths) {
 async function proveCompleteAttachmentSend(page) {
   const files = join(home, "attachments");
   await mkdir(files);
-  const ready = ["まとめ.md", "🌤.txt", "plain.md"];
+  const ready = ["まとめ.md", "plain.md", "🌤.txt"];
   for (const name of ready) await writeFile(join(files, name), `synthetic ${name}\n`);
   await writeFile(join(files, "binary.txt"), Buffer.from([0, 1, 2, 3]));
-  const paths = [...ready.slice(0, 2), "binary.txt", ready[2]].map((name) => join(files, name));
+  const paths = (names) => names.map((name) => join(files, name));
   const dangerColour = { light: "rgb(174, 52, 82)", dark: "rgb(255, 132, 163)" };
   const shot = async (name) => {
     for (const theme of ["light", "dark"]) {
@@ -479,8 +622,6 @@ async function proveCompleteAttachmentSend(page) {
       await page.screenshot({ path: `test-results/${name}-${theme}.png` });
     }
   };
-  const cursorKey = `overseer.desktop.cursor.${marker}`;
-  const cursor = () => page.evaluate((key) => localStorage.getItem(key), cursorKey);
   await mkdir("test-results", { recursive: true });
   const input = page.locator("#task-input");
   const send = page.locator("#send-task");
@@ -494,33 +635,26 @@ async function proveCompleteAttachmentSend(page) {
     );
 
   await input.fill("Synthetic attachment check");
-  await pick([paths[0], paths[3]]);
+  await pick(paths(ready.slice(0, 2)));
   await page.locator("#add-attachment").click();
   await page.waitForFunction(
     () => document.querySelectorAll('.attachment-chip[data-state="ready"]').length === 2,
     undefined,
     { timeout: 20000 },
   );
-  await page.getByRole("button", { name: "Sessions", exact: true }).click();
-  await page.locator("#new-session").click();
-  await page.waitForFunction(
-    () => document.querySelectorAll('.attachment-chip[data-state="failed"]').length === 2,
-  );
-  await selectQaSession(page);
+  // Another computer ends the connection that these were uploaded over. They stay, and go again.
+  await otherComputer({ port, token, sessionId: marker });
+  await page.getByText("Your other computer has the conversation now.").first().waitFor();
+  await input.click();
+  await openConversation(page);
   assert.deepEqual(await chipStates(), [
-    ["まとめ.md", "failed"],
-    ["plain.md", "failed"],
+    ["まとめ.md", "ready"],
+    ["plain.md", "ready"],
   ]);
-  assert.match(await chips.first().getAttribute("title"), /The connection changed/);
-  assert(await send.isDisabled(), "Send must stay disabled after the connection changed");
   assert.equal(await input.inputValue(), "Synthetic attachment check");
-  await shot("attachments-stale");
-  for (const name of ["まとめ.md", "plain.md"])
-    await page.getByRole("button", { name: `Remove ${name}` }).click();
-  await page.waitForFunction(() => !document.querySelector(".attachment-chip"));
-  assert.equal(await input.inputValue(), "Synthetic attachment check");
+  await shot("attachments-kept");
 
-  await pick(paths);
+  await pick(paths([ready[2], "binary.txt"]));
   await page.locator("#add-attachment").click();
   await page.waitForFunction(
     () =>
@@ -532,9 +666,9 @@ async function proveCompleteAttachmentSend(page) {
   const states = await chipStates();
   assert.deepEqual(states, [
     ["まとめ.md", "ready"],
+    ["plain.md", "ready"],
     ["🌤.txt", "ready"],
     ["binary.txt", "failed"],
-    ["plain.md", "ready"],
   ]);
   assert(await send.isDisabled(), "Send must stay disabled while a file has failed");
   const hint = await page.locator(".attachment-hint").innerText();
@@ -580,7 +714,7 @@ async function proveCompleteAttachmentSend(page) {
 }
 
 // Audio and video on an approval card, then messages that wait while she works.
-async function proveMedia(page, lines) {
+async function proveMedia(page) {
   const shot = async (name) => {
     for (const theme of ["light", "dark"]) {
       await useTheme(page, theme);
@@ -642,125 +776,24 @@ async function proveMedia(page, lines) {
   await shot("waiting-after-relaunch");
 }
 
-async function proveBrainComposer(page) {
-  await mkdir("test-results", { recursive: true });
-  const input = page.locator("#task-input");
-  await input.fill("Synthetic Brain check");
-  const model = page.getByRole("button", { name: "Brain model and reasoning effort" });
-  await model.waitFor({ state: "visible" });
-  for (const theme of ["light", "dark"]) {
-    await useTheme(page, theme);
-    assert(await page.locator("#add-attachment").isEnabled());
-    await model.click();
-    const info = page.locator(".brain-model-info");
-    assert(await info.isVisible());
-    const selected = info.locator('button[aria-pressed="true"]');
-    assert.match(await info.innerText(), /deepseek.*high/i);
-    assert.equal(await selected.innerText(), "High");
-    for (const level of ["Low", "High"]) {
-      await info.getByRole("button", { name: level, exact: true }).click();
-      await info.getByRole("button", { name: level, pressed: true }).waitFor({ timeout: 5000 });
-      assert.equal(await model.innerText(), level);
-    }
-    assert.equal(await page.locator(".operator-picker-dialog[open]").count(), 0);
-    await page.screenshot({ path: `test-results/brain-composer-${theme}.png` });
-    await page.keyboard.press("Escape");
-    assert.equal(await input.inputValue(), "Synthetic Brain check");
-  }
-}
-
 try {
-  const lines = createInterface({ input: fixture.stdout });
-  const [line] = await Promise.race([
-    once(lines, "line", { signal: AbortSignal.timeout(20000) }),
-    exited.then(([code]) => {
-      throw new Error(`Fixture exited early (${code})`);
-    }),
-  ]);
-  const { port } = JSON.parse(line);
-  assert(Number.isInteger(port) && port > 0);
-  const isMac = process.platform === "darwin";
-  const linuxSessionEnv = isMac
-    ? {}
-    : Object.fromEntries(
-        [
-          "WAYLAND_DISPLAY",
-          "XDG_RUNTIME_DIR",
-          "XDG_SESSION_TYPE",
-          "DISPLAY",
-          "DBUS_SESSION_BUS_ADDRESS",
-          "LIBVA_DRIVER_NAME",
-          "EGL_PLATFORM",
-          "WLR_RENDERER",
-          "SKY_BOX",
-          "SKY_BOX_RUN_ID",
-        ]
-          .filter((key) => process.env[key])
-          .map((key) => [key, process.env[key]]),
-      );
-  app = await _electron.launch({
-    ...(interactive ||
-    phoneInbox ||
-    whatsapp ||
-    camera ||
-    (simulate && !process.argv.includes("--sim-video"))
-      ? {}
-      : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
-    executablePath: isMac
-      ? join(build, "Electron.app/Contents/MacOS/Electron")
-      : join(build, "electron/electron"),
-    args: [
-      resolve("apps/desktop"),
-      ...(isMac
-        ? ["-AppleShowScrollBars", "Always"]
-        : [
-            "--no-sandbox",
-            ...(process.env.WAYLAND_DISPLAY
-              ? ["--ozone-platform=wayland", "--enable-features=UseOzonePlatform"]
-              : []),
-          ]),
-      `--user-data-dir=${join(home, "profile")}`,
-      // The scripted-run switch: camera, analysis, and wayland-bubble checks supply synthetic stand-ins.
-      ...(simulate
-        ? ["--use-fake-device-for-media-stream", "--mute-audio"]
-        : camera || analysis || waylandBubble
-          ? ["--synthetic-mic"]
-          : []),
-    ],
-    env: {
-      ...linuxSessionEnv,
-      HOME: home,
-      ...(simulate || process.argv.includes("--admin")
-        ? {
-            OVERSEER_IDENTITY_FACE_LANDMARKER_PATH: join(build, "face_landmarker.task"),
-            OVERSEER_IDENTITY_FACE_EMBEDDER_PATH: join(
-              build,
-              "face_recognition_sface_2021dec.onnx",
-            ),
-          }
-        : {}),
-      PATH: "/usr/bin:/bin",
-      OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
-      OVERSEER_CONTROL_TOKEN: token,
-    },
-  });
-  // Electron can create the floating voice bubble before the main window.
-  await app.firstWindow();
-  const deadline = Date.now() + 20000;
-  let page;
-  while (!page && Date.now() < deadline) {
-    page = app.windows().find((window) => window.url().endsWith("/renderer.html"));
-    if (!page) await delay(100);
+  await startDaemon();
+  // The app reads the scene as soon as it opens.
+  const reads = [];
+  if (apparition) lines.on("line", (entry) => reads.push(JSON.parse(entry).read));
+  const page = await openApp();
+  await openConversation(page);
+  if (shell) {
+    await page.getByText("Nothing has been said yet.").waitFor();
+    await proveWideShell(page);
   }
-  assert(page, "Main renderer did not open");
-  const browse = page.getByRole("button", { name: "Sessions", exact: true });
-  await browse.waitFor({ state: "visible" });
-  if (shell) await proveWideShell(page);
-  if (!interactive) {
-    // The remaining steps and their recordings use the compact window.
-    await (await app.browserWindow(page)).evaluate((window) => window.setSize(520, 720));
-    await page.waitForFunction(() => innerWidth === 520 && innerHeight === 720);
-  }
+  const resize = async (width, height) => {
+    const window = await app.browserWindow(page);
+    await window.evaluate((it, size) => it.setSize(...size), [width, height]);
+    await page.waitForFunction(([w, h]) => innerWidth === w && innerHeight === h, [width, height]);
+  };
+  // The remaining steps and their recordings use the compact window.
+  if (!interactive) await resize(520, 720);
   // Hold each verified state long enough to read in the recording.
   if (!interactive) await delay(800);
   if (shell) {
@@ -784,27 +817,9 @@ try {
       await page.screenshot({ path: `test-results/voice-${colorScheme}.png` });
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       const panel = page.locator(".settings-panel");
-      const scrollbar = page.locator(".panel-scrollbar");
-      await panel.evaluate((node) => {
-        node.scrollTop = 42;
-      });
       await closeSettings.waitFor();
       assert(await voice.isHidden(), "Voice control is still accessible behind settings");
       await delay(400);
-      const edge = await panel.boundingBox();
-      const openingThumb = await scrollbar.boundingBox();
-      assert(
-        edge &&
-          openingThumb &&
-          Math.abs(edge.x + edge.width - openingThumb.x - openingThumb.width - 1) < 1,
-        "Scrollbar missed the moving pane",
-      );
-      await panel.evaluate((node) => {
-        node.scrollTop = 0;
-      });
-      await page.waitForFunction(
-        () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
-      );
       await page.screenshot({ path: `test-results/settings-${colorScheme}.png` });
       assert.equal(
         await panel.locator("#operator-driver-form").count(),
@@ -835,9 +850,8 @@ try {
       const dimensions = await panel.evaluate((node) => ({
         gutter: node.offsetWidth - node.clientWidth,
         scrollable: node.scrollHeight > node.clientHeight,
-        scrollbar: getComputedStyle(node).scrollbarWidth,
       }));
-      assert.deepEqual(dimensions, { gutter: 0, scrollable: true, scrollbar: "none" });
+      assert.deepEqual(dimensions, { gutter: 10, scrollable: true });
       await panel.focus();
       await page.keyboard.press("End");
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop > 0);
@@ -845,21 +859,20 @@ try {
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop === 0);
       await panel.hover();
       await page.mouse.wheel(0, 80);
-      await page.locator(".panel-scrollbar.visible").waitFor();
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop > 0);
       await delay(200);
-      const thumb = await scrollbar.boundingBox();
-      assert(thumb && thumb.height >= 28);
+      const thumb = await panel.evaluate((node) => {
+        const box = node.getBoundingClientRect();
+        const shown = node.clientHeight / node.scrollHeight;
+        return { x: box.right - 5, y: box.top + (node.scrollTop + node.clientHeight / 2) * shown };
+      });
+      await page.mouse.move(thumb.x, thumb.y);
       await page.screenshot({ path: `test-results/scroll-${colorScheme}.png` });
-      await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + 8);
       await page.mouse.down();
       await page.mouse.move(thumb.x, thumb.y - 180, { steps: 6 });
       await page.mouse.up();
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop === 0);
       await page.mouse.move(200, 190);
-      await page.waitForFunction(
-        () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
-      );
       if (colorScheme === "light") {
         await panel.evaluate((node) => {
           node.scrollTop = node.scrollHeight;
@@ -989,11 +1002,6 @@ try {
       const visiblePanel = page.locator(".devices-panel:visible");
       await visiblePanel.waitFor();
       await delay(400);
-      assert.equal(
-        await page.locator(".panel-scrollbar.visible").count(),
-        0,
-        "Previous pane left its thumb behind",
-      );
       const closeBox = await closeSettings.boundingBox();
       assert(
         closeBox && closeBox.width >= 40 && closeBox.height >= 40,
@@ -1067,6 +1075,8 @@ try {
       await closeSettings.click();
       await delay(300);
     }
+    // A narrow window shows it with the chat folded away.
+    await page.locator("#chat-drawer-toggle").click();
     await page.locator("#report-problem").click();
     await page.locator(".problem-report-dialog").waitFor();
     await page.screenshot({ path: "test-results/report.png" });
@@ -1080,7 +1090,7 @@ try {
     );
   }
   if (workers) {
-    await proveWorkerModels(page, port);
+    await proveWorkerModels(page);
     await page
       .locator(
         "#settings-rail [data-close-panel]:visible, #settings-switcher [data-close-panel]:visible",
@@ -1088,16 +1098,8 @@ try {
       .click();
     await delay(300);
   }
-  await browse.click();
-  const card = page.locator(`[data-session-id="${marker}"] .session-row`);
-  await card.waitFor({ state: "visible" });
   if (apparition) {
     await mkdir("test-results", { recursive: true });
-    const reads = [];
-    lines.on("line", (entry) => reads.push(JSON.parse(entry).read));
-    await selectQaSession(page);
-    if ((await page.locator("#chat-drawer").getAttribute("data-open")) !== "true")
-      await page.locator("#chat-drawer-toggle").click();
     const scene = page.getByRole("group", { name: "Apparition" });
     const second = scene.getByRole("button", { name: /After hours/ });
     const approval = page.getByRole("region", { name: "Confirm plugin action" });
@@ -1219,34 +1221,53 @@ try {
     await closeApp();
   } else if (permissions) {
     await mkdir("test-results", { recursive: true });
-    await selectQaSession(page);
-    await proveApprovals(page, lines);
+    await proveApprovals(page);
     await closeApp();
   } else if (media) {
     await mkdir("test-results", { recursive: true });
-    await selectQaSession(page);
-    await proveMedia(page, lines);
+    await proveMedia(page);
     await closeApp();
   } else if (whatsapp) {
     await mkdir("test-results", { recursive: true });
-    await selectQaSession(page);
-    if ((await page.locator("#chat-drawer").getAttribute("data-open")) === "true")
-      await page.locator("#chat-drawer-toggle").click();
+    const chat = page.locator("#chat-drawer");
+    const inbox = chat.locator(".phone-inbox-drawer__trigger");
+    await inbox.locator(".phone-inbox-drawer__badge").waitFor({ timeout: 6000 });
+    for (const [width, height] of [
+      [1194, 834],
+      [900, 700],
+      [420, 640],
+      [520, 720],
+    ]) {
+      await resize(width, height);
+      assert.equal(await chat.locator("article[data-kind=whatsapp]").count(), 0);
+      if (width < 880)
+        await page.waitForFunction(
+          () =>
+            document.querySelector("#start-session").getBoundingClientRect().bottom <=
+            document.querySelector("#chat-drawer").getBoundingClientRect().top,
+          null,
+          { timeout: 5_000 },
+        );
+      await page.screenshot({ path: `test-results/whatsapp-waiting-${width}.png` });
+    }
+    await page.locator("#chat-drawer-toggle").click();
     const arrival = page.locator(".phone-inbox-arrival");
     await arrival.waitFor({ timeout: 6000 });
     await arrival.click();
-    const preview = page.locator(".phone-inbox-preview");
-    await preview.waitFor({ timeout: 6000 });
+    const reply = page.locator("article[data-item-id=qa-reply]");
+    await reply.waitFor({ timeout: 6000 });
     for (const theme of ["light", "dark"]) {
       await useTheme(page, theme);
       await page.screenshot({ path: `test-results/whatsapp-${theme}.png` });
     }
-    await preview.getByRole("button", { name: "Reply" }).click();
+    await reply.getByRole("button", { name: "Reply" }).click();
     const draft = await page.locator("#task-input").inputValue();
     assert(
       draft.includes("Draft a reply") && !draft.includes("Nora") && !draft.includes("Thursday"),
     );
-    await preview.locator(".phone-inbox-preview__detail").click();
+    // A reply is written in the chat, so the inbox made way for it.
+    await reply.waitFor({ state: "detached" });
+    await inbox.click();
     const voice = page.locator("article[data-item-id=qa-voice]");
     await voice
       .getByText("The survey moved to Thursday", { exact: false })
@@ -1273,7 +1294,6 @@ try {
     }
     await voice.getByRole("button", { name: /^Stop audio/ }).click();
     assert.equal(await player.getAttribute("data-playing"), "false");
-    const reply = page.locator("article[data-item-id=qa-reply]");
     await reply.locator(".phone-inbox__review").click();
     await page
       .locator("article[data-item-id=qa-reply][data-unread=true]")
@@ -1281,9 +1301,6 @@ try {
     await closeApp();
   } else if (phoneInbox) {
     await mkdir("test-results", { recursive: true });
-    await selectQaSession(page);
-    if ((await page.locator("#chat-drawer").getAttribute("data-open")) !== "true")
-      await page.locator("#chat-drawer-toggle").click();
     await page.locator(".phone-inbox-drawer__trigger").click();
     const question = page.getByText("Is pickup at 18:30 okay?", { exact: true });
     await question.waitFor({ timeout: 6000 });
@@ -1337,17 +1354,40 @@ try {
     await closeApp();
   } else if (cameraSim) {
     const video = page.video();
-    await cameraSim.run({ app, page, selectQaSession });
+    await cameraSim.run({ app, page });
     await closeApp();
     if (video) await video.saveAs("test-results/camera-sim.webm");
   } else if (camera) {
-    await proveCamera({ app, page, selectQaSession, useTheme });
+    await proveCamera({ app, page, useTheme });
     await closeApp();
   } else if (analysis) {
-    await proveAnalysisMode({ app, page, selectQaSession, useTheme });
+    await proveAnalysisMode({ app, page, useTheme });
     await closeApp();
   } else if (waylandBubble) {
-    await proveWaylandBubble({ app, page, selectQaSession });
+    await proveWaylandBubble({ app, page });
+    await closeApp();
+  } else if (carryOn) {
+    await mkdir("test-results", { recursive: true });
+    await proveCarryOn({
+      open: async () => ({ page: await openApp(), app }),
+      close: closeApp,
+      home,
+      daemon: { page: readConversation, start: startDaemon, stop: stopDaemon, changeVoice },
+      useTheme,
+      pick,
+    });
+    await closeApp();
+  } else if (lock) {
+    await mkdir("test-results", { recursive: true });
+    await proveLock({
+      page,
+      noted,
+      reopen: async () => {
+        await closeApp();
+        return openApp();
+      },
+      finishTyped: () => fixture.kill("SIGUSR2"),
+    });
     await closeApp();
   } else if (look) {
     await mkdir("test-results", { recursive: true });
@@ -1355,23 +1395,6 @@ try {
     await closeApp();
   } else if (attachments) {
     await mkdir("test-results", { recursive: true });
-    const archive = page.locator('[data-session-id="qa-quarantined"] .session-row');
-    await archive.click();
-    const history = page.getByRole("dialog", { name: "Read-only chat history" });
-    await history.getByText("Saved message number 41.").waitFor({ timeout: 5000 });
-    assert.equal(await history.locator("section p").count(), 40);
-    await history.getByRole("button", { name: "Load earlier messages" }).click();
-    await history.getByText("Saved message number 1.").waitFor({ timeout: 5000 });
-    assert.equal(await history.locator("section p").count(), 41);
-    assert.equal(await archive.getAttribute("aria-current"), null);
-    assert.equal(await history.locator("input,textarea").count(), 0);
-    for (const theme of ["light", "dark"]) {
-      await useTheme(page, theme);
-      await page.screenshot({ path: `test-results/read-only-${theme}.png` });
-    }
-    await history.getByRole("button", { name: "Close" }).click();
-    await selectQaSession(page);
-    await proveBrainComposer(page);
     await proveCompleteAttachmentSend(page);
     const video = page.video();
     assert(video, "Missing desktop recording");
@@ -1380,42 +1403,27 @@ try {
   } else if (interactive) {
     await writeFile(process.env.SKY_BOX_READY_FILE, marker);
     await Promise.race([once(process, "SIGTERM"), once(process, "SIGINT"), once(app, "close")]);
-  } else {
-    await card.focus();
-    await page.keyboard.press("Tab");
-    assert(await card.evaluate((element) => element !== document.activeElement));
-    await page.keyboard.press("Shift+Tab");
-    assert(await card.evaluate((element) => element === document.activeElement));
-    await page.keyboard.press("Enter");
-    await returnToConversation(page, marker);
+  } else if (conversation) {
     await mkdir("test-results", { recursive: true });
-    await browse.click();
-    assert.deepEqual(
-      await page
-        .locator(`[data-session-id="${marker}"] button`)
-        .allInnerTexts()
-        .then((names) => names.slice(1)),
-      ["Check results", "Reset", "Delete"],
-    );
-    if (shell) {
-      const middle = page.locator(".session-row").nth(10);
-      await middle.scrollIntoViewIfNeeded();
-      const id = await page.locator(".session-item").nth(10).getAttribute("data-session-id");
-      await middle.click();
-      await returnToConversation(page, id);
-      await browse.click();
-    }
-    await delay(350);
-    await page.screenshot({ path: "test-results/session-library.png" });
-    await delay(1000);
+    await proveConversation({
+      page,
+      marker,
+      useTheme,
+      resize,
+      daemon: {
+        address: () => ({ port, token, sessionId: marker }),
+        page: readConversation,
+        start: startDaemon,
+        stop: stopDaemon,
+        toggleCall: () => fixture.kill("SIGUSR2"),
+        seenLegs,
+        bookings,
+      },
+    });
     const video = page.video();
     assert(video, "Missing desktop recording");
     await closeApp();
-    await video.saveAs("test-results/session-library.webm");
-    await writeFile(
-      "test-results/session-library.json",
-      JSON.stringify({ marker, selected: true, focused: true, port }),
-    );
+    await video.saveAs("test-results/conversation.webm");
   }
 } catch (error) {
   await mkdir("test-results", { recursive: true });
@@ -1441,12 +1449,7 @@ try {
   throw error;
 } finally {
   await closeApp().catch(() => undefined);
-  if (fixture.exitCode === null && fixture.signalCode === null) fixture.kill("SIGTERM");
-  await Promise.race([exited, delay(5000, undefined, { ref: false })]);
-  if (fixture.exitCode === null && fixture.signalCode === null) {
-    fixture.kill("SIGKILL");
-    await exited;
-  }
+  await stopDaemon();
   if (cameraSim) await cameraSim.dispose();
   else await rm(home, { recursive: true, force: true });
 }

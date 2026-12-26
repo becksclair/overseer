@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { type OperatorToolBinding, desktopObservation } from "@overseer/operator-contract";
 import {
   SessionFlightRecorder,
@@ -10,6 +11,8 @@ import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
 import { diagnosticsOn, note, protectText, withDiagnosticScope } from "./diagnostic-note.ts";
 import { noteBrain, notedJudgeFetch } from "./diagnostic-sources.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
+
+ownClock();
 
 const cleanups: (() => unknown)[] = [];
 afterEach(() => {
@@ -73,6 +76,7 @@ test.each([
   ["report.withheld", "brain"],
   ["report.allowed", "brain"],
   ["proposal.rejected", "brain"],
+  ["proposal.corrected", "brain"],
   ["told", "gateway"],
   ["register", "gateway"],
   ["turn", "gateway"],
@@ -142,6 +146,7 @@ test("records judge, brain, tool and desktop events with structured payloads", a
   };
   const tools = withToolDiagnostics(binding, task);
   tools.desktop!.canReport!("observed");
+  tools.desktop!.onCorrected!("raw_arguments", [{ tool: "desktop_click", arguments: ["x"] }]);
   tools.desktop!.onRejected!("authority");
   await tools.invoke("desktop_read", { observation: "o" }, { toolCallId: "step" });
   note("desktop.click", { session: "voice", target: "button" });
@@ -189,6 +194,10 @@ test("records judge, brain, tool and desktop events with structured payloads", a
   expect(byType("report.withheld")[0]).toMatchObject({
     category: "brain",
     fields: { claim: "observed" },
+  });
+  expect(byType("proposal.corrected")[0]).toMatchObject({
+    category: "brain",
+    fields: { stage: "raw_arguments", wrong: [{ tool: "desktop_click", arguments: ["x"] }] },
   });
   expect(byType("proposal.rejected")[0]).toMatchObject({
     category: "brain",
@@ -410,6 +419,18 @@ test("clearSession drops its ring and task mappings; close wipes everything", ()
   recorder.record("told", { session: "other" });
   expect(recorder.activeSessionCount()).toBe(0);
   expect(recorder.query("other").retained).toBe(0);
+});
+
+test("an answer to what a judge was asked before clearSession is not kept", () => {
+  let now = 1_000;
+  const recorder = createRecorder({ now: () => now });
+  recorder.clearSession("voice");
+  now += 50;
+  note("judge", { session: "voice", input: "The kayak is in the boathouse.", latencyMs: 80 });
+  note("judge", { session: "voice", input: "What is a good soup?", latencyMs: 20 });
+  expect(recorder.query("voice").events.map(({ fields }) => fields.input)).toEqual([
+    "What is a good soup?",
+  ]);
 });
 
 test("captures gateway turn and analysis.trigger while skipping analysis-flagged turns, told, and analysis.query", () => {

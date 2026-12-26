@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { publishAndWatch, type SeenListeners } from "./show-files.ts";
+
+ownClock();
 
 test("only the owner's own app, having shown this far, counts as on screen", async () => {
   const listeners: SeenListeners = new Set();

@@ -10,7 +10,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
 import { toolNames } from "./personal-read-fixture.ts";
-import { freePort } from "@overseer/test-support";
+import { arrival, freePort } from "@overseer/test-support";
 
 const token = "fixture-control-token";
 const fastmail = {
@@ -161,172 +161,155 @@ test.each([
   "unsafe Gmail",
   "unsafe Contacts",
   "unsafe Drive",
-] as const)(
-  "a fresh daemon with %s personal read startup",
-  async (configuration) => {
-    const contactSelected = configuration === "selected contact";
-    const docSelected = configuration === "selected doc";
-    const home = await mkdtemp(join(tmpdir(), "overseerd-personal-read-"));
-    const credentials = await fixtureCredentials();
-    const unsafeSource = {
-      "unsafe Fastmail": fastmail,
-      "unsafe Calendar": calendar,
-      "unsafe Gmail": gmail,
-      "unsafe Contacts": contacts,
-      "unsafe Drive": drive,
-    }[configuration as string];
-    for (const source of sources) {
-      const path = join(home, source.file);
-      await writeFile(path, JSON.stringify(source.config), { mode: 0o600 });
-      // Explicit, so the process umask cannot turn the unsafe fixture into a private one.
-      await chmod(path, source === unsafeSource ? 0o644 : 0o600);
-    }
-    const requests: ModelRequest[] = [];
-    const model = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(request) {
-        if (new URL(request.url).pathname !== "/backend-api/codex/responses")
-          return new Response(null, { status: 404 });
-        const bytes = new Uint8Array(await request.arrayBuffer());
-        const body = new TextDecoder().decode(
-          request.headers.get("content-encoding") === "zstd"
-            ? Bun.zstdDecompressSync(bytes)
-            : bytes,
-        );
-        const parsed = JSON.parse(body) as ModelRequest;
-        requests.push(parsed);
-        const searchedAlready = parsed.input.some(
-          (item) => item.type === "function_call" && item.name === "tool_search",
-        );
-        if (toolNames(parsed).includes("tool_search") && !searchedAlready) {
-          return modelReply("Searching tools.", {
-            name: "tool_search",
-            args: { query: "fastmail gmail google calendar contacts drive email", limit: 10 },
-          });
-        }
-        return modelReply("Synthetic answer.");
-      },
-    });
-    const port = freePort();
-    const daemon = Bun.spawn(
-      [process.execPath, "--no-env-file", join(import.meta.dir, "main.ts")],
-      {
-        cwd: home,
-        env: {
-          HOME: home,
-          OPENAI_API_KEY: "offline-fixture-placeholder",
-          HTTP_PROXY: "http://127.0.0.1:1",
-          HTTPS_PROXY: "http://127.0.0.1:1",
-          NO_PROXY: "127.0.0.1",
-          OVERSEER_BACKGROUND_CHECKS: "0",
-          OVERSEER_DATABASE: join(home, "test.sqlite"),
-          OVERSEER_PORT: String(port),
-          OVERSEER_CONTROL_TOKEN: token,
-          OVERSEER_T3_ORIGIN: model.url.origin,
-          OVERSEER_T3_CREDENTIAL: join(home, "absent-t3.json"),
-          OVERSEER_BRAIN_CREDENTIALS: credentials,
-          OVERSEER_BRAIN_BASE_URL: `${model.url.origin}/backend-api`,
-          ...(configuration !== "unset" &&
-            Object.fromEntries(
-              sources.map((source) => [source.variable, join(home, source.file)]),
-            )),
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
-    let socket: WebSocket | undefined;
-    try {
-      const stderr = new Response(daemon.stderr).text();
-      const started = await readUntil(daemon.stdout, `overseerd listening on 127.0.0.1:${port}\n`);
-      if (unsafeSource) {
-        expect(started.found).toBe(false);
-        expect(await daemon.exited).not.toBe(0);
-        const diagnostics = started.output + (await stderr);
-        expect(diagnostics).toContain(unsafeSource.variable);
-        for (const secret of secrets) expect(diagnostics).not.toContain(secret);
-        expect(requests).toEqual([]);
-        return;
-      }
-      expect(started.found).toBe(true);
-      for (const { disclosure } of sources)
-        expect(started.output.includes(disclosure)).toBe(configuration !== "unset");
-
-      const completion = Promise.withResolvers<void>();
-      const Socket = WebSocket as unknown as new (
-        url: string,
-        options: Bun.WebSocketOptions,
-      ) => WebSocket;
-      const connection = new Socket(`ws://127.0.0.1:${port}/v1/control`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      socket = connection;
-      const sessionId = "fixture-desktop";
-      connection.addEventListener("open", () =>
-        connection.send(
-          JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
-        ),
+] as const)("a fresh daemon with %s personal read startup", async (configuration) => {
+  const contactSelected = configuration === "selected contact";
+  const docSelected = configuration === "selected doc";
+  const home = await mkdtemp(join(tmpdir(), "overseerd-personal-read-"));
+  const credentials = await fixtureCredentials();
+  const unsafeSource = {
+    "unsafe Fastmail": fastmail,
+    "unsafe Calendar": calendar,
+    "unsafe Gmail": gmail,
+    "unsafe Contacts": contacts,
+    "unsafe Drive": drive,
+  }[configuration as string];
+  for (const source of sources) {
+    const path = join(home, source.file);
+    await writeFile(path, JSON.stringify(source.config), { mode: 0o600 });
+    // Explicit, so the process umask cannot turn the unsafe fixture into a private one.
+    await chmod(path, source === unsafeSource ? 0o644 : 0o600);
+  }
+  const requests: ModelRequest[] = [];
+  const model = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname !== "/backend-api/codex/responses")
+        return new Response(null, { status: 404 });
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      const body = new TextDecoder().decode(
+        request.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(bytes) : bytes,
       );
-      connection.addEventListener("message", ({ data }) => {
-        const message = JSON.parse(String(data));
-        if (message.type === "session")
-          connection.send(
-            JSON.stringify({
-              protocolVersion: 1,
-              sessionId,
-              provider: "openai",
-              connectionEpoch: message.connectionEpoch,
-              eventId: "event-fixture",
-              commandId: "command-fixture",
-              taskId: "task-fixture",
-              type: "TaskSteer",
-              source: "desktop",
-              ingestionPolicy: contactSelected || docSelected ? "exclude" : "eligible",
-              createdAt: new Date().toISOString(),
-              payload: contactSelected
-                ? { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: prefix }
-                : docSelected
-                  ? { instruction: DRIVE_LOOKUP_INSTRUCTION, driveLookup: true }
-                  : { instruction: "Is there mail about the synthetic order?" },
-            }),
-          );
-        if (message.type === "error") completion.reject(new Error(JSON.stringify(message.error)));
-        if (message.type === "event" && message.event.type === "TaskCompleted")
-          completion.resolve();
-        if (message.type === "event" && message.event.type === "TaskFailed")
-          completion.reject(new Error("Fixture task failed"));
-      });
-      await Promise.race([
-        completion.promise,
-        Bun.sleep(7_000).then(() => {
-          throw new Error("Fixture task did not complete");
-        }),
-      ]);
-      expect(requests.length).toBeGreaterThan(0);
-      const finalRequest = requests.at(-1)!;
-      for (const { tool } of sources)
-        expect(toolNames(finalRequest).includes(tool)).toBe(
-          tool === googleContactsReadToolName
-            ? contactSelected
-            : tool === googleDriveReadToolName
-              ? docSelected
-              : configuration !== "unset",
-        );
-      for (const request of requests) {
-        for (const secret of secrets) expect(JSON.stringify(request)).not.toContain(secret);
+      const parsed = JSON.parse(body) as ModelRequest;
+      requests.push(parsed);
+      const searchedAlready = parsed.input.some(
+        (item) => item.type === "function_call" && item.name === "tool_search",
+      );
+      if (toolNames(parsed).includes("tool_search") && !searchedAlready) {
+        return modelReply("Searching tools.", {
+          name: "tool_search",
+          args: { query: "fastmail gmail google calendar contacts drive email", limit: 10 },
+        });
       }
-      daemon.kill();
-      await daemon.exited;
-      const output = (await stderr) + (await started.rest);
-      for (const secret of secrets) expect(output).not.toContain(secret);
-    } finally {
-      socket?.close();
-      daemon.kill();
-      await daemon.exited;
-      await model.stop(true);
-      await rm(home, { recursive: true, force: true });
+      return modelReply("Synthetic answer.");
+    },
+  });
+  const port = freePort();
+  const daemon = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "main.ts")], {
+    cwd: home,
+    env: {
+      HOME: home,
+      OPENAI_API_KEY: "offline-fixture-placeholder",
+      HTTP_PROXY: "http://127.0.0.1:1",
+      HTTPS_PROXY: "http://127.0.0.1:1",
+      NO_PROXY: "127.0.0.1",
+      OVERSEER_BACKGROUND_CHECKS: "0",
+      OVERSEER_DATABASE: join(home, "test.sqlite"),
+      OVERSEER_PORT: String(port),
+      OVERSEER_CONTROL_TOKEN: token,
+      OVERSEER_T3_ORIGIN: model.url.origin,
+      OVERSEER_T3_CREDENTIAL: join(home, "absent-t3.json"),
+      OVERSEER_BRAIN_CREDENTIALS: credentials,
+      OVERSEER_BRAIN_BASE_URL: `${model.url.origin}/backend-api`,
+      ...(configuration !== "unset" &&
+        Object.fromEntries(sources.map((source) => [source.variable, join(home, source.file)]))),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let socket: WebSocket | undefined;
+  try {
+    const stderr = new Response(daemon.stderr).text();
+    const started = await readUntil(daemon.stdout, `overseerd listening on 127.0.0.1:${port}\n`);
+    if (unsafeSource) {
+      expect(started.found).toBe(false);
+      expect(await daemon.exited).not.toBe(0);
+      const diagnostics = started.output + (await stderr);
+      expect(diagnostics).toContain(unsafeSource.variable);
+      for (const secret of secrets) expect(diagnostics).not.toContain(secret);
+      expect(requests).toEqual([]);
+      return;
     }
-  },
-  15_000,
-);
+    expect(started.found).toBe(true);
+    for (const { disclosure } of sources)
+      expect(started.output.includes(disclosure)).toBe(configuration !== "unset");
+
+    const completion = Promise.withResolvers<void>();
+    const Socket = WebSocket as unknown as new (
+      url: string,
+      options: Bun.WebSocketOptions,
+    ) => WebSocket;
+    const connection = new Socket(`ws://127.0.0.1:${port}/v1/control`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    socket = connection;
+    const sessionId = "fixture-desktop";
+    connection.addEventListener("open", () =>
+      connection.send(
+        JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+      ),
+    );
+    connection.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data));
+      if (message.type === "session")
+        connection.send(
+          JSON.stringify({
+            protocolVersion: 1,
+            sessionId,
+            provider: "openai",
+            connectionEpoch: message.connectionEpoch,
+            eventId: "event-fixture",
+            commandId: "command-fixture",
+            taskId: "task-fixture",
+            type: "TaskSteer",
+            source: "desktop",
+            ingestionPolicy: contactSelected || docSelected ? "exclude" : "eligible",
+            createdAt: new Date().toISOString(),
+            payload: contactSelected
+              ? { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: prefix }
+              : docSelected
+                ? { instruction: DRIVE_LOOKUP_INSTRUCTION, driveLookup: true }
+                : { instruction: "Is there mail about the synthetic order?" },
+          }),
+        );
+      if (message.type === "error") completion.reject(new Error(JSON.stringify(message.error)));
+      if (message.type === "event" && message.event.type === "TaskCompleted") completion.resolve();
+      if (message.type === "event" && message.event.type === "TaskFailed")
+        completion.reject(new Error("Fixture task failed"));
+    });
+    await arrival(completion.promise, "the fixture task to complete");
+    expect(requests.length).toBeGreaterThan(0);
+    const finalRequest = requests.at(-1)!;
+    for (const { tool } of sources)
+      expect(toolNames(finalRequest).includes(tool)).toBe(
+        tool === googleContactsReadToolName
+          ? contactSelected
+          : tool === googleDriveReadToolName
+            ? docSelected
+            : configuration !== "unset",
+      );
+    for (const request of requests) {
+      for (const secret of secrets) expect(JSON.stringify(request)).not.toContain(secret);
+    }
+    daemon.kill();
+    await daemon.exited;
+    const output = (await stderr) + (await started.rest);
+    for (const secret of secrets) expect(output).not.toContain(secret);
+  } finally {
+    socket?.close();
+    daemon.kill();
+    await daemon.exited;
+    await model.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+});

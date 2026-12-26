@@ -2,6 +2,8 @@ import type { CodingApproval } from "@overseer/protocol";
 import { TOOL_INTENT_LIMITS, type ToolIntentJudge } from "@overseer/provider-openai";
 import type { CodingWorkerTarget } from "@overseer/t3-operator";
 import {
+  APPROVAL_LIFETIME_MS,
+  cardLifetime,
   daemonToolScopeKey,
   type DaemonApprovalCommand,
   type DaemonToolScope,
@@ -10,20 +12,33 @@ import type { Ledger } from "./ledger.ts";
 
 export const codingApprovalPrefix = "daemon:coding:";
 
+/** What can need the owner's consent. Stopping a job never does. */
+type Asked = Exclude<CodingApproval["tool"], "coding_cancel">;
 export type CodingAction = {
-  [K in CodingApproval["tool"]]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
-}[CodingApproval["tool"]];
+  [K in Asked]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
+}[Asked];
 
+/**
+ * What the owner answered on its card, or that their own words already ask for exactly it. Nothing
+ * if no card was shown.
+ */
 export type CodingConsent = (
   action: CodingAction,
   target: CodingWorkerTarget,
-  context: { sources: readonly string[]; mayClassify: boolean; signal?: AbortSignal },
-) => Promise<boolean>;
+  context: {
+    sources: readonly string[];
+    mayClassify: boolean;
+    /** They declined exactly this for the same request, and have said something since. */
+    wasDeclined?: boolean;
+    /** It comes from a follow-up of Overseer's own, and they have said nothing since the reply. */
+    isOwnerSilent?: boolean;
+    signal?: AbortSignal;
+  },
+) => Promise<"approved" | "asked" | "declined" | "unanswered" | undefined>;
 
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
 const knownSources = new Set([
   "background",
-  "batch",
   "coding-worker",
   "daemon",
   "fastmail",
@@ -44,7 +59,7 @@ type Pending = {
   scopeKey: string;
   card: CodingApproval;
   current(): boolean;
-  finish(approved: boolean): void;
+  finish(answer: "approved" | "declined" | "unanswered"): void;
 };
 
 /**
@@ -82,7 +97,7 @@ export class CodingApprovals {
       !dispatch ||
       dispatch.ingestionPolicy !== "eligible" ||
       dispatch.requiredLookup ||
-      dispatch.transcriptTail ||
+      this.ledger.isFromCall(dispatch) ||
       dispatch.sessionId !== scope.sessionId ||
       dispatch.taskId !== scope.taskId ||
       dispatch.connectionEpoch !== scope.connectionEpoch ||
@@ -93,9 +108,7 @@ export class CodingApprovals {
     const instruction = dispatch.instruction.trim();
     if (!instruction) return false;
     const { tool, args } = action;
-    const exactText =
-      tool === "coding_cancel" ||
-      (tool === "delegate_coding" ? args.task : args.message) === instruction;
+    const exactText = (tool === "delegate_coding" ? args.task : args.message) === instruction;
     const exactJob = tool === "delegate_coding" || instruction.includes(args.jobId);
     if (!exactText || !exactJob) return false;
     const labels = new Set(
@@ -109,7 +122,7 @@ export class CodingApprovals {
       arguments: JSON.stringify({
         access: "full-access",
         destination: "owner-configured coding project",
-        ...(tool !== "coding_cancel" && { textEqualsOwnerInstruction: exactText }),
+        textEqualsOwnerInstruction: exactText,
         ...(tool !== "delegate_coding" && { ownerNamedExactJob: exactJob }),
       }),
     }).catch(() => undefined);
@@ -121,44 +134,57 @@ export class CodingApprovals {
     current: () => boolean,
     canShow: () => boolean,
     refresh: () => void,
+    /** Whether a call may go without a card. */
+    mayActAlone: () => boolean,
   ): CodingConsent {
     return async (
       action,
       { projectId, instanceId, model, reasoningEffort },
-      { sources, mayClassify, signal: callSignal },
+      { sources, mayClassify, wasDeclined, isOwnerSilent, signal: callSignal },
     ) => {
       const session = scope.sessionId;
       const signal = callSignal
         ? AbortSignal.any([callSignal, this.#shutdown.signal])
         : this.#shutdown.signal;
       const valid = () => !signal.aborted && current();
-      if (!valid() || this.#pending.has(session)) return false;
-      if (mayClassify && (await this.#aligned(scope, action, sources, signal))) return valid();
-      if (!valid() || !canShow() || this.#pending.has(session)) return false;
+      if (!valid() || this.#pending.has(session)) return;
+      if (
+        mayClassify &&
+        mayActAlone() &&
+        (await this.#aligned(scope, action, sources, signal)) &&
+        mayActAlone()
+      )
+        return "asked";
+      if (!valid() || !canShow() || this.#pending.has(session)) return;
 
       const card: CodingApproval = {
         ...action,
         state: "pending",
         taskId: scope.taskId,
         approvalId: codingApprovalPrefix + crypto.randomUUID(),
-        expiresAt: Date.now() + 120_000,
+        expiresAt: Date.now() + cardLifetime(scope, APPROVAL_LIFETIME_MS),
         target: { projectId, instanceId, model, reasoningEffort },
-        reason:
-          sources.length === 1 && sources[0] === "batch"
-            ? "Kate proposed several actions together. Review this one separately."
-            : "Kate saw outside content. Confirm this exact action before it goes to T3.",
+        reason: [
+          sources.length > 0 &&
+            "Kate saw outside content. Confirm this exact action before it goes to T3.",
+          wasDeclined && "You declined exactly this before, in the same request.",
+          isOwnerSilent &&
+            "This comes from a check after the last reply. You have not said anything since.",
+        ]
+          .filter(Boolean)
+          .join(" "),
       };
-      return new Promise<boolean>((resolve) => {
+      return new Promise((resolve) => {
         const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();
-        const cancel = () => finish(false);
+        const cancel = () => finish("unanswered");
         const timer = setInterval(() => {
           if (!currentCard()) cancel();
         }, 100);
-        const finish = (approved: boolean) => {
+        const finish: Pending["finish"] = (answer) => {
           clearInterval(timer);
           signal.removeEventListener("abort", cancel);
           this.#pending.delete(session);
-          resolve(approved);
+          resolve(answer);
           if (!this.#shutdown.signal.aborted) refresh();
         };
         this.#pending.set(session, {
@@ -175,8 +201,7 @@ export class CodingApprovals {
 
   respond(command: DaemonApprovalCommand, scope: DaemonToolScope | undefined, lookup: boolean) {
     const { approvalId, decision, response } = command.payload;
-    if (response !== undefined || command.source !== "desktop")
-      throw new Error("Use the desktop coding card");
+    if (response !== undefined) throw new Error("Use the coding card");
     const receipt = this.ledger.commandResult(command);
     if (receipt) return receipt;
     const pending = this.#pending.get(command.sessionId);
@@ -198,7 +223,7 @@ export class CodingApprovals {
         this.ledger.completeDaemonApprovalReceipt(command, outcome);
       })
       .immediate();
-    pending.finish(decision === "approve");
+    pending.finish(decision === "approve" ? "approved" : "declined");
     return { duplicate: false, outcome };
   }
 }

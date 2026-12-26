@@ -108,7 +108,8 @@ export function startOwnedDaemon({
       if (!stopping) {
         stopping = true;
         child.stdin.end();
-        const kill = setTimeout(() => child.kill("SIGKILL"), 5_000);
+        // The daemon ends itself well before, also when the last words of a call hold it up.
+        const kill = setTimeout(() => child.kill("SIGKILL"), 12_000);
         void exited.then(() => clearTimeout(kill));
       }
       return exited;

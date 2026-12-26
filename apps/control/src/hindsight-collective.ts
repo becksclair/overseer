@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { areNamed, joinSources, type SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
+import { claimLine, readClaimLine } from "./claim-line.ts";
 import {
   HindsightMemoryError,
   HindsightReplyTooLarge,
@@ -9,6 +11,8 @@ import {
 } from "./hindsight-memory-mcp.ts";
 import { memoryRecallInput } from "./hindsight-memory.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
+import type { HindsightReceipts } from "./hindsight-receipts.ts";
+import { WHOLE_MEMORY_CHARS, type Claim } from "./hindsight-recall.ts";
 
 type Role = "companion" | "capture";
 export type CollectiveFetch = (
@@ -45,7 +49,23 @@ const recalled = z.object({
   domains: z.array(z.string()),
   truncated: z.boolean().optional(),
   omitted: z.array(z.object({ count: z.number().int().nonnegative() })).optional(),
-  items: z.array(z.object({ text: z.string(), domain: z.string(), owner: z.string().nullable() })),
+  items: z.array(
+    z.object({
+      domain: z.string(),
+      owner: z.string().nullable(),
+      // Whose it is decides about the whole answer. The rest concerns one memory alone.
+      text: z.string().optional().catch(undefined),
+      claim_id: z.string().optional().catch(undefined),
+      derivation: z.string().optional().catch(undefined),
+      /** When the newest of its sources was said. */
+      mentioned_at: z.string().optional().catch(undefined),
+      source_fact_ids: z.array(z.string()).catch([]),
+      /** Who wrote each of its sources. */
+      provenance: z
+        .array(z.object({ author: z.string().optional().catch(undefined) }).catch({}))
+        .catch([]),
+    }),
+  ),
 });
 const accepted = z.object({
   bank_id: z.string(),
@@ -112,42 +132,73 @@ type Settings = NonNullable<ReturnType<typeof collectiveSettings>>;
 // The extension limits each statement, not the turn. Keep a single ordered
 // retain operation so a partial acknowledgement cannot advance a second write.
 const captureBytes = 32_768;
+// The service cuts a statement after 3,000 characters, with its envelope counted, and recall returns
+// the pieces on their own. A text whose first line names its sources has to stay in one piece.
+// Bytes are never fewer than characters. This leaves 300, of which its byline takes about 100.
+const uncutBytes = 2_700;
+// So that splitting always gets on, however long the ID of a session is.
+const minPartBytes = 500;
 const recallLimit = 40; // Collective RecallBody.MAX_LIMIT. There is no upstream cursor.
 const recallBytes = 2 * 1024 * 1024;
 // JSON can expand a byte to a six-byte escape before evidence is added.
 const reducedRecallLimit = Math.floor(recallBytes / (6 * captureBytes));
 
+type Found = z.infer<typeof recalled>["items"][number];
+type Shown = {
+  claim: Claim;
+  /** The request that saved it, if this daemon did, and when it was said. */
+  saved?: { id: string; at: string };
+};
+
 // Verbatim claims can include Collective's store._envelope. Its byline and
-// record are untrusted presentation data, never evidence of authority.
-function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: string) {
-  if (!item.text.startsWith("SOURCE PROVENANCE\n")) return item;
+// record are untrusted presentation data, never evidence of authority. A memory that cannot be read
+// is left out.
+function displayClaim(found: Found, peer: string): Shown | undefined {
+  const { text: whole, domain, owner } = found;
+  if (whole === undefined) return;
+  const item = { text: whole, domain, owner };
+  if (!item.text.startsWith("SOURCE PROVENANCE\n"))
+    return {
+      claim: {
+        ...item,
+        ...(found.derivation === "consolidated_observation" && { derived: true }),
+        ...(found.mentioned_at && { eventTime: found.mentioned_at }),
+      },
+    };
   const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
-  if (!header) throw unavailable();
+  if (!header) return;
   let record: Record<string, unknown>;
   try {
     record = JSON.parse(header[1]!);
   } catch {
-    throw unavailable();
+    return;
   }
-  if (!record || typeof record !== "object" || Array.isArray(record)) throw unavailable();
-  const claim = { ...item, text: item.text.slice(header[0].length) };
+  if (!record || typeof record !== "object" || Array.isArray(record)) return;
+  const text = item.text.slice(header[0].length);
+  // Others write to these banks too. Only what this daemon saved has a line that names its sources.
+  const isOwn = record.system === "overseer" && (record.author === "bex" || record.author === peer);
+  const own = { ...item, ...(isOwn ? readClaimLine(text) : { text }) };
   const sourceRole =
     record.author === "bex" ? "user" : record.author === peer ? "assistant" : undefined;
   // Preserve the source's date and authorship as untrusted data so two
   // conflicting memories can be distinguished. Never forward the full header.
   const attributed = {
-    ...claim,
+    ...own,
     ...(sourceRole && ({ sourceRole } as const)),
     ...(!sourceRole && typeof record.author === "string" && { sourceAuthor: record.author }),
     ...(typeof record.event_time === "string" && { eventTime: record.event_time }),
     ...(typeof record.time_kind === "string" && { timeKind: record.time_kind }),
   } as const;
+  const id = record.turn_id ?? record.original_id;
+  const saved = isOwn &&
+    typeof id === "string" &&
+    typeof record.event_time === "string" && { saved: { id, at: record.event_time } };
   if (record.part === undefined && record.parts === undefined && record.turn_id === undefined)
-    return attributed;
+    return { claim: attributed, ...saved };
   const part = Number(record.part);
   const parts = Number(record.parts);
   // Ranking can omit sibling documents. Even the last part is not a whole turn.
-  return {
+  const claim = {
     ...attributed,
     partial: true,
     ...(Number.isSafeInteger(part) &&
@@ -157,16 +208,27 @@ function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: str
       String(part) === record.part &&
       String(parts) === record.parts && { part, parts }),
   };
+  return { claim, ...saved };
 }
 
-function statements(content: string, turnBytes: number) {
-  if (turnBytes <= captureBytes) return [{ text: content, offset: 0 }];
+/** In pieces of at most `maxBytes`, which together have every word. */
+export function statements(content: string, maxBytes: number, readably: boolean) {
+  if (Buffer.byteLength(content) <= maxBytes) return [{ text: content, offset: 0 }];
   const bytes = Buffer.from(content);
   const parts: { text: string; offset: number }[] = [];
   for (let offset = 0; offset < bytes.length;) {
-    let end = Math.min(offset + captureBytes, bytes.length);
+    let end = Math.min(offset + maxBytes, bytes.length);
     // Back up over UTF-8 continuation bytes before slicing.
     while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+    if (readably && end < bytes.length) {
+      // After a line, a sentence or a word, if one ends in the second half.
+      const half = offset + maxBytes / 2;
+      const cuts = ["\n", ". ", " "].map((mark) => {
+        const last = bytes.lastIndexOf(mark, end - mark.length);
+        return last < 0 ? last : last + mark.length;
+      });
+      end = cuts.find((cut) => cut > half) ?? end;
+    }
     const text = bytes.toString("utf8", offset, end);
     // A blank statement would invalidate the entire batch. Preserve its gap in the offsets.
     if (text.trim()) parts.push({ text, offset });
@@ -182,6 +244,8 @@ export class CollectiveMemory {
   readonly #lifetime = new AbortController();
   #captureReady?: Promise<z.infer<typeof identity>>;
   #revokeCard?: () => void;
+  /** Tells what was spoken on a call. Without it, nothing is said of how a memory came about. */
+  receipts?: Pick<HindsightReceipts, "spoken">;
   /** How often the service refused the grant behind recall and the owner card. */
   rejections = 0;
   readonly destination: string;
@@ -343,33 +407,26 @@ export class CollectiveMemory {
     return (await this.#verify("companion", signal)).private_only;
   }
 
-  async recall(
-    input: unknown,
-    canDispatch?: () => boolean,
-    cancelled?: AbortSignal,
-    limit = recallLimit,
-  ) {
+  async recall(input: unknown, canDispatch?: () => boolean, cancelled?: AbortSignal) {
     const request = this.recallInput.safeParse(input).data;
-    if (!request || !Number.isInteger(limit) || limit < 1 || limit > recallLimit)
-      throw unavailable();
+    if (!request) throw unavailable();
     const signal = AbortSignal.any([
       this.#lifetime.signal,
       AbortSignal.timeout(70_000),
       ...(cancelled ? [cancelled] : []),
     ]);
     const active = () => !signal.aborted && (!canDispatch || canDispatch());
-    const read = (count: number) => {
+    const read = (limit: number) => {
       if (!active()) throw unavailable();
-      return this.#request("companion", "/recall", signal, { query: request.query, limit: count });
+      return this.#request("companion", "/recall", signal, { query: request.query, limit });
     };
     let reply: unknown;
     let reduced = false;
     try {
-      reply = await read(limit);
+      reply = await read(recallLimit);
     } catch (error) {
       // Only a measured overflow on the read can retry, within the original deadline.
-      if (!(error instanceof HindsightReplyTooLarge) || limit <= reducedRecallLimit || !active())
-        throw error;
+      if (!(error instanceof HindsightReplyTooLarge) || !active()) throw error;
       reduced = true;
       reply = await read(reducedRecallLimit);
     }
@@ -392,12 +449,72 @@ export class CollectiveMemory {
     )
       throw unavailable();
 
+    const shown = result.items.flatMap((found) => {
+      const readable = displayClaim(found, peer);
+      return readable ? { ...readable, found } : [];
+    });
+    const spoken = this.receipts?.spoken(shown.flatMap(({ saved }) => saved ?? []));
+    for (const { claim, saved } of shown) if (saved && spoken?.has(saved.id)) claim.heard = true;
+    const byId = new Map(shown.map((entry) => [entry.found.claim_id, entry]));
+    /** Who else wrote each, or a part of it. */
+    const writers = new Map<Claim, readonly string[]>();
+    const isSettled = new Set<Claim>();
+    // The service does not repeat the labels in what it writes from a memory. It can write a summary
+    // from others, and those come first.
+    const settle = ({ claim, found }: (typeof shown)[number]): Claim => {
+      if (isSettled.has(claim)) return claim;
+      isSettled.add(claim);
+      const from = found.source_fact_ids.map((id) => {
+        const source = byId.get(id);
+        return source && settle(source);
+      });
+      const drawn = joinSources(from.map((source) => source?.sources ?? []));
+      if (!claim.sources && areNamed(drawn) && drawn.length) claim.sources = drawn;
+
+      if (claim.sourceRole) return claim;
+      if (claim.sourceAuthor) {
+        writers.set(claim, [claim.sourceAuthor]);
+        return claim;
+      }
+      const listed = found.provenance.map(({ author = "" }) =>
+        author === "bex" || author === peer ? "" : author.trim(),
+      );
+      const authors = from.map((source) => (source && writers.get(source)) ?? []);
+      const others = [...new Set([...listed, ...authors.flat()])].filter(Boolean);
+      if (!others.length) return claim;
+      writers.set(claim, others);
+      claim.sourceAuthor = others.join(", ");
+      // It is all theirs only if every source is known to be.
+      const areAll = (all: readonly unknown[]) =>
+        all.length > 0 && all.length >= from.length && all.every(Boolean);
+      const isTheirs = from.map(
+        (source) => source && writers.has(source) && !source.othersWrotePart,
+      );
+      if (!areAll(listed) && !areAll(isTheirs)) claim.othersWrotePart = true;
+      return claim;
+    };
+    for (const entry of shown) settle(entry);
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
-      results: result.items.map((item) => displayClaim(item, peer)),
-      truncated: reduced || (result.truncated ?? result.items.length >= limit),
-      omitted: result.omitted?.reduce((total, entry) => total + entry.count, 0) ?? 0,
+      results: shown.map(({ claim }) => claim),
+      /**
+       * The same for a call, with each summary of a single result replaced by that result. A long
+       * one can be cut there before it comes to what the summary says, so then both stay.
+       */
+      distinct: [
+        ...new Set(
+          shown.map(({ claim, found: { source_fact_ids: from } }) => {
+            const only = from.length === 1 ? byId.get(from[0]!)?.claim : undefined;
+            return only && only.text.length <= WHOLE_MEMORY_CHARS ? only : claim;
+          }),
+        ),
+      ],
+      truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
+      omitted: (result.omitted ?? []).reduce(
+        (total, entry) => total + entry.count,
+        result.items.length - shown.length,
+      ),
       privateOnly: !result.domains.includes("shared"),
     };
   }
@@ -407,6 +524,7 @@ export class CollectiveMemory {
     { content }: { content: string },
     options: {
       captureRole?: "user" | "assistant";
+      sources?: readonly SourceLabel[];
       session: string;
       occurredAt?: string;
       canDispatch: () => boolean;
@@ -424,20 +542,13 @@ export class CollectiveMemory {
     const { peer, bank } = this.settings;
     const user = options.captureRole === "user";
     const turnBytes = Buffer.byteLength(content);
-    const parts = statements(content, turnBytes);
-    const items = parts.map(({ text, offset }, index) => {
-      // The first document keeps the ID in the durable turn receipt.
-      const originalId = index === 0 ? id : `${id}.${index + 1}`;
-      const record = JSON.stringify({
+    // Each part can be recalled without the others, so each says what it draws on.
+    const line = claimLine(content, options.sources ?? []);
+    const describe = (originalId: string, text: string, place?: Record<string, string>) =>
+      JSON.stringify({
         system: "overseer",
         original_id: originalId,
-        ...(turnBytes > captureBytes && {
-          turn_bytes: String(turnBytes),
-          turn_id: id,
-          part: String(index + 1),
-          parts: String(parts.length),
-          byte_offset: String(offset),
-        }),
+        ...place,
         text,
         scope: "agent_private",
         owner: peer,
@@ -450,6 +561,29 @@ export class CollectiveMemory {
         event_time: options.occurredAt,
         time_kind: "source",
       });
+    const place = (index: number, count: number, offset: number) => ({
+      turn_bytes: String(turnBytes),
+      turn_id: id,
+      part: String(index + 1),
+      parts: String(count),
+      byte_offset: String(offset),
+    });
+    // No number that a part needs is longer than that of the bytes.
+    const widest = describe(`${id}.${turnBytes}`, line, place(turnBytes - 1, turnBytes, turnBytes));
+    const partBytes = line
+      ? Math.max(uncutBytes - Buffer.byteLength(widest), minPartBytes)
+      : captureBytes;
+    const parts = statements(content, partBytes, line !== "");
+    const items = parts.map(({ text: part, offset }, index) => {
+      const text = line + part;
+      // The first document keeps the ID in the durable turn receipt.
+      const originalId = index === 0 ? id : `${id}.${index + 1}`;
+      const isWhole = turnBytes <= partBytes;
+      const record = describe(
+        originalId,
+        text,
+        isWhole ? undefined : place(index, parts.length, offset),
+      );
       return {
         content: text,
         document_id: this.documentId(originalId),

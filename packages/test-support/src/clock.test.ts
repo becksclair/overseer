@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
-import { onOwnClock, ownClock } from "./clock.ts";
+import { describe, expect, jest, test } from "bun:test";
+import { onOwnClock, ownClock, stoppedClock } from "./clock.ts";
+import { arrival, roundTrip, until } from "./index.ts";
 
 /** The machine is busy with something else for this long. */
 const stall = (ms: number) => Bun.sleepSync(ms);
@@ -51,10 +52,70 @@ describe("a test on its own clock", () => {
 });
 
 test("only the part on its own clock leaves real time", async () => {
-  const start = Date.now();
   await onOwnClock(async () => {
+    const start = Date.now();
     await Bun.sleep(10_000);
-    expect(Date.now() - start).toBeGreaterThanOrEqual(10_000);
+    expect(Date.now() - start).toBe(10_000);
   });
-  expect(Date.now() - start).toBeLessThan(10_000);
+  expect(jest.isFakeTimers()).toBeFalse();
+});
+
+test("a part whose timer throws fails, and gives real time back", async () => {
+  const part = onOwnClock(async () => {
+    setTimeout(() => {
+      throw new Error("broken callback");
+    }, 1);
+    await Bun.sleep(5);
+  });
+  expect(part).rejects.toThrow("broken callback");
+  await part.catch(() => {});
+  const start = Bun.nanoseconds();
+  await until(() => Bun.nanoseconds() > start);
+});
+
+test("a wait on a stopped clock still gives up", async () => {
+  using _ = stoppedClock();
+  const waiting = until(() => false, "a wonder", { timeoutMs: 20 });
+  await expect(waiting).rejects.toThrow("Timed out waiting for a wonder");
+});
+
+test("a stopped clock moves only when told, while real work goes on", async () => {
+  const heard: string[] = [];
+  using server = Bun.serve({
+    port: 0,
+    fetch: (request, listener) => void listener.upgrade(request),
+    websocket: {
+      async message(socket, text) {
+        await Promise.resolve();
+        heard.push(String(text));
+        socket.send(`re: ${text}`);
+      },
+    },
+  });
+  using clock = stoppedClock();
+  const start = Date.now();
+  const due: number[] = [];
+  setTimeout(() => {
+    due.push(Date.now() - start);
+    setTimeout(() => due.push(Date.now() - start), 10);
+  }, 20);
+
+  const socket = new WebSocket(server.url.href.replace("http", "ws"));
+  const opened = Promise.withResolvers<void>();
+  const answers: string[] = [];
+  socket.addEventListener("open", () => opened.resolve());
+  socket.addEventListener("message", ({ data }) => answers.push(data));
+  await arrival(opened.promise, "the connection");
+  for (const text of ["one", "two", "three"]) socket.send(text);
+  await roundTrip(socket);
+  expect(heard).toEqual(["one", "two", "three"]);
+  await until(() => answers.length === 3, "the answers");
+  expect(due).toEqual([]);
+
+  await clock.pass(19);
+  expect(due).toEqual([]);
+  await clock.pass(11);
+  expect(due).toEqual([20, 30]);
+  expect(Date.now() - start).toBe(30);
+  socket.close();
 });

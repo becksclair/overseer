@@ -7,6 +7,9 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/operator-contract";
+import type { Ledger } from "./ledger.ts";
+import { createOperatorRuntime } from "./runtime.ts";
+
 export class IdleOperatorManager implements OperatorManagerContract {
   async catalog(): Promise<OperatorCatalog> {
     return { providers: [] };
@@ -59,9 +62,11 @@ export async function openSocket(
       : undefined,
   );
   const queue: Record<string, unknown>[] = [];
+  const messages: Record<string, unknown>[] = [];
   const waiters: Array<(msg: Record<string, unknown>) => void> = [];
   ws.addEventListener("message", (event) => {
     const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+    messages.push(parsed);
     const waiter = waiters.shift();
     if (waiter) waiter(parsed);
     else queue.push(parsed);
@@ -84,8 +89,72 @@ export async function openSocket(
     }
   }
   return {
+    socket: ws,
     epoch: session.connectionEpoch as number,
+    /** Everything received so far, in order. */
+    messages,
     send: (message: object) => ws.send(JSON.stringify(message)),
     close: () => ws.close(),
+  };
+}
+
+type Options = Parameters<typeof createOperatorRuntime>[0];
+type Gateway = NonNullable<Options["openAiRealtime"]>;
+export type LiveCallOptions = Partial<Pick<Gateway, "createCall" | "addBackground">> & {
+  /** What a search of long-term memory gives. */
+  recallBackground?: NonNullable<Options["hindsight"]>["recallBackground"];
+  onError?: (error: unknown) => void;
+};
+/** A daemon over the ledger with a desktop in the session, and a voice that is made up. */
+export async function liveCalls(
+  ledger: Ledger,
+  sessionId: string,
+  { onError, recallBackground, ...gateway }: LiveCallOptions = {},
+) {
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    onError,
+    ...(recallBackground && {
+      hindsight: {
+        bind: () => ({
+          tools: [],
+          invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+        }),
+        spoke() {},
+        recallBackground,
+      },
+    }),
+    openAiRealtime: {
+      createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId: "live-leg" }),
+      async waitUntilConnected() {},
+      async sendFunctionOutput() {},
+      closeCall() {},
+      closeAll() {},
+      addBackground() {},
+      ...gateway,
+    },
+  });
+  const desktop = await openSocket(runtime.port!, {
+    type: "resume",
+    afterSequence: 0,
+    sessionId,
+    provider: "openai",
+    owner: "desktop",
+  });
+  const request = (method: string, body: object) =>
+    fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch: desktop.epoch, ...body }),
+    });
+  return {
+    runtime,
+    desktop,
+    start: (offer: { analysisSwap?: "enter" | "exit" } = {}) =>
+      request("POST", { sdp: "v=0\r\n", ...offer }),
+    end: (reason?: string) => request("DELETE", { ...(reason && { reason }) }),
+    close: () => runtime.close(),
   };
 }

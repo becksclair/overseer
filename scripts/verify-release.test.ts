@@ -192,9 +192,12 @@ async function emulatorWith(details: string) {
   const path = join(directories.make(), "pid_1.ini");
   await writeFile(path, details);
   const calls: string[] = [];
-  const state = { console: path, unanswered: 0 };
+  const state = { console: path, unanswered: 0, refused: "", packages: "" };
   const exec: Run = async (command) => {
-    calls.push(command.slice(3).join(" "));
+    const call = command.slice(3).join(" ");
+    calls.push(call);
+    if (call === state.refused) throw new CommandFailed("adb exited 1: not allowed");
+    if (call.startsWith("shell pm list packages")) return state.packages;
     if (state.unanswered-- > 0)
       throw new CommandFailed("adb exited 1: device 'emulator-5554' not found");
     return command.includes("discoverypath") ? `${state.console}\r\nOK\r\n` : "1\n";
@@ -232,6 +235,27 @@ test("skips a check whose emulator crashes instead of blaming the app", async ()
   crashing.state.unanswered = Infinity;
   const result = await check("calendar", async () => emulator.adb(["shell", "id"]));
   expect(result).toMatchObject({ status: "skipped", detail: expect.stringContaining("crashed") });
+});
+
+test("keeps the store from replacing the WebView under a running check", async () => {
+  const stopUpdates = "shell pm disable-user --user 0 com.android.vending";
+  const details = `cmdline="emulator" "-read-only"\nport.serial=5554\n`;
+  const writable = await emulatorWith(details.replace("-read-only", "@AVD"));
+  await expect(writable.open()).rejects.toThrow("-read-only");
+  expect(writable.calls).not.toContain(stopUpdates);
+
+  const withoutStore = await emulatorWith(details);
+  await withoutStore.open();
+  expect(withoutStore.calls).not.toContain(stopUpdates);
+
+  const withStore = await emulatorWith(details);
+  withStore.state.packages = "package:com.android.vending\r\n";
+  await withStore.open();
+  expect(withStore.calls).toContain(stopUpdates);
+
+  withStore.state.refused = stopUpdates;
+  await expect(withStore.open()).rejects.toThrow("kept its store on");
+  await expect(withStore.open()).rejects.toBeInstanceOf(Skipped);
 });
 
 const notRunning: Run = async () => {

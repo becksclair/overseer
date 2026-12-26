@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { arrival, until } from "@overseer/test-support";
 import { createSkyDesktop, type SkyDesktopElement } from "./sky-desktop.ts";
 import {
   type Action,
@@ -34,10 +36,8 @@ import {
   service,
   stale,
   textSize,
-  timed,
   tinyCell,
   twinRows,
-  until,
   useSkyDesktop,
 } from "./sky-desktop-fixture.ts";
 
@@ -1272,7 +1272,7 @@ describe("input", () => {
     expect(sent.every(({ window }) => window.window_id === "7" && window.pid === 42)).toBe(true);
     expect(new Set(sent.map(({ context }) => context.session_id)).size).toBe(1);
     expect(new Set(sent.map(({ context }) => context.turn_id)).size).toBe(sent.length);
-  }, 30_000);
+  });
 
   test("tells an attempt from a visible change and from a verified result", async () => {
     const first = await observe();
@@ -2164,40 +2164,44 @@ describe("uncertain outcomes and cancellation", () => {
   });
 
   test("waits before it looks, and stops waiting once the owner speaks or calls it off", async () => {
-    const whole = await timed(() => invoke("desktop_observe", { wait_seconds: 1 }));
-    expect(whole.kind).toBe("observation");
-    expect(whole.ms).toBeGreaterThanOrEqual(990);
-
+    using timers = stoppedClock();
     let epoch = 0;
-    const input = { ready: async () => true, dispatchable: () => true, speechEpoch: () => epoch };
-    const spoken = timed(() =>
-      desktop.invoke("desktop_observe", { wait_seconds: 30 }, { isCurrent: () => true, input }),
-    );
-    await Bun.sleep(300);
-    epoch = 1;
-    expect((await spoken).kind).toBe("observation");
-    expect((await spoken).ms).toBeGreaterThanOrEqual(290);
-    expect((await spoken).ms).toBeLessThan(2_000);
-
     let dispatchable = true;
-    const started = timed(() =>
-      desktop.invoke(
-        "desktop_observe",
-        { wait_seconds: 30 },
-        { isCurrent: () => true, input: { ...input, dispatchable: () => dispatchable } },
-      ),
-    );
-    await Bun.sleep(20);
+    const input = {
+      ready: async () => true,
+      dispatchable: () => dispatchable,
+      speechEpoch: () => epoch,
+    };
+    /** Starts a look that is still waiting after `ms`. */
+    const waiting = async (wait_seconds: number, ms: number, live: object = { input }) => {
+      let over = false;
+      const look = desktop
+        .invoke("desktop_observe", { wait_seconds }, { isCurrent: () => true, ...live })
+        .finally(() => (over = true));
+      await timers.pass(ms);
+      expect(over).toBe(false);
+      return { look };
+    };
+    /** The wait looks up every 100 ms. */
+    const ends = async ({ look }: Awaited<ReturnType<typeof waiting>>) => {
+      await timers.pass(100);
+      return (await arrival(look, "the end of the wait")).kind;
+    };
+
+    expect(await ends(await waiting(1, 990))).toBe("observation");
+
+    const spoken = await waiting(30, 300);
+    epoch = 1;
+    expect(await ends(spoken)).toBe("observation");
+
+    const held = await waiting(30, 20);
     dispatchable = false;
-    expect((await started).kind).toBe("observation");
-    expect((await started).ms).toBeLessThan(2_000);
+    expect(await ends(held)).toBe("observation");
 
     const stop = new AbortController();
-    const called = timed(() => invoke("desktop_observe", { wait_seconds: 30 }, stop.signal));
-    await Bun.sleep(20);
+    const called = await waiting(30, 20, { signal: stop.signal });
     stop.abort();
-    expect((await called).kind).toBe("cancelled");
-    expect((await called).ms).toBeLessThan(2_000);
+    expect(await ends(called)).toBe("cancelled");
     expect(await invoke("desktop_observe", { wait_seconds: 31 })).toMatchObject({
       code: "InvalidArguments",
     });
@@ -2264,18 +2268,21 @@ describe("installation", () => {
     const gate = Promise.withResolvers<void>();
     const socketPath = join(root, "parallel.sock");
     const cold = driver(
-      nativeDriver(socketPath, async () => {
+      nativeDriver(socketPath, async (signal) => {
         waking++;
         await gate.promise;
         if (waking !== 1) throw new Error("duplicate service start");
         await restartService(socketPath);
+        signal.throwIfAborted();
       }),
     );
     const cancel = new AbortController();
-    const steps = [cancel.signal, undefined, undefined].map((signal) =>
-      cold.invoke("desktop_list_windows", {}, { isCurrent: () => true, signal }),
+    const asked = [0, 0, 0];
+    const steps = [cancel.signal, undefined, undefined].map((signal, caller) =>
+      cold.invoke("desktop_list_windows", {}, { isCurrent: () => ++asked[caller]! > 0, signal }),
     );
-    await Bun.sleep(20);
+    // Each asks a last time as it joins the start. One that nobody else has joined ends with its caller.
+    await until(() => waking > 0 && new Set(asked).size === 1);
     cancel.abort();
     gate.resolve();
     expect((await Promise.all(steps)).map((result) => result.kind)).toEqual([

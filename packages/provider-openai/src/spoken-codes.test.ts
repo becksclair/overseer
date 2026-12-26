@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { growth } from "@overseer/test-support";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 
 test("puts the exact words beside each code, with every repeated digit", () => {
@@ -64,11 +65,10 @@ test("leaves prices, sizes, dates, times, links and ordinary numbers alone", () 
     expect(withSpokenCodes(text, "es-ES")).toBe(text);
 });
 
-test("reads a long unbroken string quickly", () => {
+test("reads a long unbroken string quickly", async () => {
   const text = "a".repeat(100_000);
-  const started = performance.now();
   expect(withSpokenCodes(text)).toBe(text);
-  expect(performance.now() - started).toBeLessThan(500);
+  expect(await growth((length) => withSpokenCodes("a".repeat(length)), 25_000)).toBeLessThan(8);
 });
 
 test("spells a code of letters only where it is marked as one", () => {

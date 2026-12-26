@@ -1,0 +1,88 @@
+/**
+ * What an operator leaves for the voice alone, such as to answer from a calendar that only the call
+ * holds. It is part of its reply, inside a tag that the daemon names, and no part of what the owner
+ * reads. The operator decides what goes there; this only takes it out again.
+ */
+
+import { createHash } from "node:crypto";
+
+/**
+ * The tag of one conversation, the only one read in it. It is made from the conversation's ID, so a
+ * run that outlives its daemon still writes it, and nothing written outside the conversation, such
+ * as a message or a file that a reply quotes, can hold it beforehand.
+ */
+export const voiceNoteTag = (sessionId: string) =>
+  `for-voice-${createHash("sha256").update(sessionId).digest("hex").slice(0, 8)}`;
+
+const NOTE_TURN = "voice-note:";
+/**
+ * The turn that shows the owner a note that no call could be told. It belongs to no task, so nothing
+ * on it says whether its task is kept out. Only the owner reads it.
+ */
+export const noteTurnId = (of: string) => `${NOTE_TURN}${of}`;
+export const isNoteTurn = (eventId: string) => eventId.startsWith(NOTE_TURN);
+
+/** A reply, or a result, as the record holds it. */
+export type Reply = { text: string; forVoice?: string };
+
+/**
+ * The whole answer of an operator that was asked whether its reply left something out, when nothing
+ * is missing or the rest waits for the owner. Its reply then stands, and they get no second one.
+ */
+export const NOTHING_TO_ADD = "<nothing-to-add/>";
+/** As a model may write it: open, closed or as a pair. */
+const MARK = /<nothing-to-add\s*\/?>(?:\s*<\/nothing-to-add\s*>)?|<\/nothing-to-add\s*>/g;
+/** One layer of emphasis, code or quotes around nothing but the mark. */
+const LAYER = /([*_~`"'])\s*<nothing-to-add\/>\s*\1|[“„«‘]\s*<nothing-to-add\/>\s*[”“»’]/g;
+
+/** What the owner reads of a reply that holds the mark. Nothing if no words stand beside it. */
+export function withoutMark(reply: string): string {
+  let rest = reply.replace(MARK, NOTHING_TO_ADD);
+  if (!rest.includes(NOTHING_TO_ADD)) return reply;
+  let before;
+  do {
+    before = rest;
+    rest = rest.replace(LAYER, NOTHING_TO_ADD);
+  } while (rest !== before);
+  rest = rest.replaceAll(NOTHING_TO_ADD, "").trim();
+  return /[\p{L}\p{N}]/u.test(rest) ? rest : "";
+}
+export const addsNothing = (reply: string) => reply !== "" && !withoutMark(reply);
+
+/** All that it says: what the owner reads, then what was left for the voice. */
+export const wholeReply = (text: string | undefined, forVoice: string | undefined) =>
+  [text, forVoice].filter(Boolean).join("\n\n");
+
+/** The same for the voice, which hears from `lead` that the note is its own to answer. */
+export const replyForVoice = (
+  text: string | undefined,
+  forVoice: string | undefined,
+  lead: string,
+) => wholeReply(text, forVoice && `${lead}\n${forVoice}`);
+
+/** The reply as words, for whoever reads all of it. */
+export const withoutVoiceTags = (reply: string, sessionId: string) =>
+  reply.replace(new RegExp(`</?${voiceNoteTag(sessionId)}>`, "g"), "");
+
+export function splitVoiceNote(reply: string, sessionId: string): Reply {
+  const tag = voiceNoteTag(sessionId);
+  // A note and the line breaks before it. The innermost pair first, so that a note inside a note
+  // leaves no tag behind.
+  const pair = new RegExp(`\\n*<${tag}>((?:(?!<${tag}>)[\\s\\S])*?)</${tag}>`, "g");
+  const notes: string[] = [];
+  let rest = reply;
+  let before;
+  do {
+    before = rest;
+    rest = rest.replace(pair, (_, note: string) => {
+      notes.push(note.trim());
+      return "";
+    });
+  } while (rest !== before);
+  // A tag without its other half marks nothing off, so its words stay the owner's.
+  rest = withoutVoiceTags(rest, sessionId);
+  if (rest === reply) return { text: reply };
+  rest = rest.replace(/^\n+/, "");
+  const forVoice = notes.filter(Boolean).join("\n\n");
+  return { text: rest.trim() ? rest : "", ...(forVoice && { forVoice }) };
+}

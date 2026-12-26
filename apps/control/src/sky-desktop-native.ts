@@ -108,6 +108,8 @@ export type MacOperation =
   /** Sets only the selection of one focused editor. Counted in UTF-16 code units. */
   | { kind: "select_text"; element_index: number; offset: number; length: number }
   | { kind: "press_key"; key: string }
+  /** A command of the app's menu bar, by its position in a list from `menu`. */
+  | { kind: "press_menu"; menu_id: string; command: number }
   | { kind: "scroll"; x: number; y: number; direction: "up" | "down" | "left" | "right" }
   | { kind: "set_value"; element_index: number; value: string }
   | { kind: "type_text"; text: string };
@@ -118,6 +120,8 @@ export type SkyEffect =
   | { kind: "selected"; element_index: number; expected: boolean };
 /** Positions in the sequence. Those in neither list were not pressed. */
 export type SkySequenceOutcome = { verified: number; uncertain: number[]; code?: string };
+/** The commands in the menu bar of the observed window's app. */
+export type SkyMenu = z.infer<typeof menuSchema>;
 export type AxOperation = { action: string; elementIndex: number; arguments: object };
 
 /** An error answer. Only its code is kept: messages can name windows, titles and paths. */
@@ -142,6 +146,8 @@ const SEQUENCE_MS = 4_500;
 const SEQUENCE_WATCH_MS = 5;
 /** Lets the app draw before the service accepts the readback capture. */
 const SETTLE_MS = 80;
+/** An app accepts a menu command at once and runs it a little later. TextEdit took 220 to 620 ms. */
+const MENU_SETTLE_MS = 400;
 
 /** Codes the service reports only before input. Every other error may follow a write. */
 const beforeInput = new Set([
@@ -169,6 +175,7 @@ const ownershipBeforeInput = new Set<MacOperation["kind"]>([
   "press",
   "perform_action",
   "press_key",
+  "press_menu",
   "select_text",
   "type_text",
 ]);
@@ -196,6 +203,8 @@ const causes = {
   occupied:
     /^(?:another element now occupies the observed point|cannot confirm the target at the observed point)/,
   evidence: /^macOS (?:effect evidence|selection) unavailable/,
+  menu: /^macOS menu changed/,
+  command: /^The menu command is not enabled/,
 };
 export type SkyCause = keyof typeof causes;
 
@@ -279,6 +288,22 @@ const elementSchema = z.object({
       space: z.string(),
     })
     .nullish(),
+});
+
+const menuSchema = z.object({
+  menu_id: z.string().min(1),
+  /** The window had the keyboard. Otherwise states can describe another window of the app. */
+  focused: z.boolean(),
+  /** False when the app did not answer for part of its menus. */
+  complete: z.boolean(),
+  commands: z.array(
+    z.object({
+      path: z.array(z.string()).min(1),
+      enabled: z.boolean(),
+      mark: z.string().nullish(),
+      shortcut: z.string().nullish(),
+    }),
+  ),
 });
 
 const windowsSchema = z.object({
@@ -581,6 +606,7 @@ function linuxActionPayload(
         arguments: { text: operation.text, window_id: wireWindowId, pid: target.pid },
       };
     case "select_text":
+    case "press_menu":
       return undefined;
   }
 }
@@ -890,6 +916,39 @@ export function skyNative(
     return proven ? { ...outcome, verified: true } : { kind: "unknown", code: "InvalidAnswer" };
   }
 
+  /** Opens no menu and sends no input. */
+  async function menu(
+    target: SkyWindow,
+    shot: Pick<SkyShot, "appshotId" | "snapshotId">,
+    { signal, isCurrent }: Live,
+  ): Promise<SkyMenu> {
+    const stop = AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]);
+    const sentContext = context(shot.appshotId);
+    const response = await exchange(
+      socketPath,
+      {
+        type: "mac_menu",
+        context: sentContext,
+        window: { window_id: String(target.windowId), pid: target.pid },
+        snapshot_id: shot.snapshotId,
+      },
+      stop,
+      () => !stop.aborted && isCurrent(),
+      MAX_TREE_BYTES,
+    );
+    const code = refusal(response);
+    if (code) throw new SkyRefusal(code);
+    return z
+      .object({
+        type: z.literal("mac_menu"),
+        session_id: z.literal(sessionId),
+        turn_id: z.literal(sentContext.turn_id),
+        snapshot_id: z.literal(shot.snapshotId),
+        menu: menuSchema,
+      })
+      .parse(response).menu;
+  }
+
   /** Closing the connection withdraws the input, even half-way through a gesture or a text. */
   async function input(
     target: SkyWindow,
@@ -939,7 +998,11 @@ export function skyNative(
           operation,
           ...(effect && { effect }),
           // A checked press already waited for what it changes.
-          post_action_sleep_ms: effect ? 0 : SETTLE_MS,
+          post_action_sleep_ms: effect
+            ? 0
+            : operation.kind === "press_menu"
+              ? MENU_SETTLE_MS
+              : SETTLE_MS,
         },
         stop,
         () => (sent = checkInput(stop, live)),
@@ -1145,6 +1208,7 @@ export function skyNative(
     listWindows,
     screen,
     capture,
+    menu,
     input,
     sequence,
     /** An Accessibility operation on one element of the snapshot. */

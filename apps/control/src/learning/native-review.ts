@@ -3,7 +3,8 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { type BrainEvidence, findBrainEvidence } from "./brain-evidence.ts";
+import type { DaemonToolScope } from "../daemon-tool-approvals.ts";
+import { type BrainEvidence, findBrainEvidence, isCorrectable } from "./brain-evidence.ts";
 import { markReviewed, openHistory, recoverSkillWrites, writeLearnedSkill } from "./history.ts";
 import { listArchivedSkillContents } from "./maintenance.ts";
 import {
@@ -227,6 +228,16 @@ export async function openReviewHistory({ workspace, ledgerPath, statePath }: Na
     await ensureProjectSubdirectory(workspace, [".overseer-learning"]);
   else await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
   return openHistory(ledgerPath, statePath);
+}
+
+/** Whether what this request corrects can be learned from, as far as the record shows now. */
+export async function canCorrect(
+  paths: NativeReviewPaths,
+  request: DaemonToolScope,
+  read: string,
+): Promise<boolean> {
+  using history = await openReviewHistory(paths);
+  return history.transaction(() => isCorrectable(history, request, read))();
 }
 
 /** One source per invocation. The host owns the run budget and the current owner/lease check. */

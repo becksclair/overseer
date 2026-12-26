@@ -11,9 +11,10 @@ export function visibleName(value: string) {
 
 // Handles and cursors both come from randomUUID(). A generic UUID schema
 // offers literal nil and max UUIDs on the wire, which are never valid handles.
-const handle = z.uuidv4();
+const handle = z.uuidv4("use one returned in this run");
+const oneName = "use one visible name, without a path";
 const folder = z
-  .union([z.literal("root"), handle])
+  .union([z.literal("root"), handle], 'use "root" or a folder handle returned in this run')
   .describe('Use "root" for the original Finder folder or a folder handle from this run.')
   .optional();
 const cursor = handle
@@ -26,14 +27,14 @@ const new_name = z
   .string()
   .min(1)
   .max(255)
-  .refine(visibleName)
+  .refine(visibleName, oneName)
   .describe("One visible filename including its extension, without a path.");
 const schemas = {
   desktop_list_folder: z
     .strictObject({
       child: z
         .string()
-        .refine(visibleName)
+        .refine(visibleName, oneName)
         .describe(
           "Exact visible subfolder of the original Finder folder, not the root itself. First page only; never pass a folder handle or cursor.",
         )
@@ -43,7 +44,7 @@ const schemas = {
       finish_with: z
         .array(new_name)
         .min(1)
-        .refine((names) => new Set(names).size === names.length)
+        .refine((names) => new Set(names).size === names.length, "name each file once")
         .describe(
           "Only for the last check, once every other requested step is done. List each exact new filename this request must leave in this folder. Omit while any export, reopen or other work remains.",
         )
@@ -53,8 +54,12 @@ const schemas = {
       (args) =>
         args.child === undefined ||
         (args.cursor === undefined && (args.folder === undefined || args.folder === "root")),
+      "child goes without a folder handle or cursor",
     )
-    .refine((args) => args.finish_with === undefined || args.cursor === undefined),
+    .refine(
+      (args) => args.finish_with === undefined || args.cursor === undefined,
+      "finish_with goes without a cursor",
+    ),
   desktop_find_entries: z.strictObject({
     folder,
     name: z
@@ -64,6 +69,7 @@ const schemas = {
       .refine(
         (value) =>
           !!value.trim() && !/[/:\\\p{Cc}\p{Cs}]/u.test(value) && value !== ".." && value !== ".",
+        "use part of a name, without a path",
       ),
     cursor,
   }),

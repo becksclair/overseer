@@ -1,3 +1,6 @@
+# Takes the paid keys that Bun read from `.env` back from a script that names no purpose.
+preload = ["./scripts/no-key.ts"]
+
 [install]
 # Allow immediate updates to the pinned Pi harness packages despite a global
 # minimumReleaseAge policy (e.g. ~/.bunfig.toml's 7-day wait). Bun requires

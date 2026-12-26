@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { startBoundSession, VALID_PNG } from "./test-support.ts";
 import { createControlService } from "./service.ts";
@@ -123,7 +124,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       expect(snapshots.hasActive(sessionId)).toBe(true);
 
       ws.close();
-      await Bun.sleep(50);
+      await until(() => !snapshots.hasActive(sessionId), "the end of the connection");
       expect(snapshots.hasActive(sessionId)).toBe(false);
     } finally {
       await service.close();
@@ -319,6 +320,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       sessionId: string;
       preserveArm?: boolean;
       minClientGeneration?: number;
+      isReplaced?: boolean;
     }> = [];
     const bound: string[] = [];
     const service = createControlService({
@@ -459,7 +461,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       });
       expect(postGen4.status).toBe(201);
       expect(cleared.slice(clearedBeforeGen4)).toEqual([
-        { sessionId, preserveArm: true, minClientGeneration: 4 },
+        { sessionId, preserveArm: true, minClientGeneration: 4, isReplaced: true },
       ]);
       for (let i = 0; i < 3; i += 1) {
         const delayedGen3 = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {

@@ -11,10 +11,25 @@ import {
   type CodingWorkerHost,
 } from "@overseer/t3-operator";
 import { z } from "zod";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
-import { resetBoundSession, startBoundSession } from "./test-support.ts";
+import {
+  lendLegReads,
+  onLegReadsWithdrawn,
+  recordLegReads,
+  settleLentReads,
+  type InstructedWork,
+} from "./leg-reads.ts";
+import {
+  append,
+  excludeTask,
+  reset as clearSession,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
+import { everyCommit, resetBoundSession, startBoundSession } from "./test-support.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 
@@ -155,6 +170,32 @@ function fixture() {
 const call = (toolCallId: string) => ({ toolCallId });
 type Started = { kind: "result"; jobId: string; status: string };
 
+/** The running request that the lane's tools are bound to, as `scope()` names it. */
+function runningRequest(local: ReturnType<typeof fixture>) {
+  const { ledger } = local;
+  const { connectionEpoch } = local.scope();
+  const commit = (commandId: string, fields: object, on = ledger) =>
+    on.commitCommand({
+      protocolVersion: 1,
+      sessionId: "voice-1",
+      provider: "openai",
+      connectionEpoch,
+      eventId: `event-${commandId}`,
+      commandId,
+      taskId: "task-1",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      createdAt: "2026-12-12T10:00:00.000Z",
+      ...fields,
+    });
+  commit("dispatch-1", { type: "TaskSteer", payload: { instruction: "Fix it" } });
+  ledger.claimTaskDispatch("dispatch-1");
+  ledger.transitionTaskDispatch("dispatch-1", "dispatching", "active");
+  return {
+    cancel: (on = ledger) => commit("cancel-1", { type: "TaskCancel", payload: {} }, on),
+  };
+}
+
 test("only owner configuration can opt coding workers into explicit high reasoning", () => {
   const environment = {
     OVERSEER_CODING_PROJECT_ID: "coding",
@@ -244,6 +285,26 @@ test("when the model goes offline the owner can still inspect and stop an existi
     status: "stopped",
   });
   expect(local.names()).toEqual(["launch", "send", "read", "interrupt", "read"]);
+  expect(local.outstanding()).toBe(false);
+});
+
+test("a stop after outside text waits for T3 like any other stop", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  local.state.binding = undefined;
+  const stop = { ...call("stop"), untrustedSources: ["gmail"] };
+  expect(await tools.invoke("coding_cancel", { jobId }, stop)).toEqual({
+    kind: "result",
+    status: "stopping",
+  });
+  local.state.binding = workerBinding;
+  await lane.start();
   expect(local.outstanding()).toBe(false);
 });
 
@@ -341,6 +402,43 @@ test("a failed launch sends nothing, and a refused task stops the new worker", a
   });
   expect(local.names()).toEqual(["launch", "send", "interrupt", "read"]);
   expect(local.outstanding()).toBe(false);
+});
+
+test("coding work that the owner declined gets no other card until they say something", async () => {
+  using local = fixture();
+  const progress = { run: 0, additions: 0 };
+  const shown: boolean[] = [];
+  let answer: "declined" | "approved" = "declined";
+  const tools = (await local.lane()).bind(
+    local.scope(),
+    () => true,
+    async (_action, _target, { wasDeclined }) => {
+      shown.push(wasDeclined === true);
+      return answer;
+    },
+    undefined,
+    () => ({ ...progress }),
+  )!;
+  const ask = (toolCallId: string, untrustedSources: string[] = []) =>
+    tools.invoke("delegate_coding", { task: "Fix it" }, { ...call(toolCallId), untrustedSources });
+  expect(await ask("call-1", ["gmail"])).toMatchObject({ kind: "denied" });
+  progress.run += 1;
+  // Not even if the follow-up itself has read nothing.
+  expect(await ask("call-2")).toMatchObject({
+    reason: expect.stringContaining("they declined it"),
+  });
+  expect(shown).toEqual([false]);
+
+  progress.additions += 1;
+  answer = "approved";
+  expect(await ask("call-3")).toMatchObject({ kind: "result" });
+  expect(shown).toEqual([false, true]);
+  expect(local.names()).toContain("launch");
+
+  // Another job of the same request needs no card.
+  const other = tools.invoke("delegate_coding", { task: "Lint it" }, call("call-4"));
+  expect(await other).toMatchObject({ kind: "result" });
+  expect(shown).toEqual([false, true]);
 });
 
 test("only the stock job replays its unconfirmed send after a restart with the same binding", async () => {
@@ -1394,3 +1492,410 @@ test("schema 52 adds coding worker jobs to an existing ledger", () => {
     upgraded.close();
   }
 });
+
+test("an instruction that waited through the schema 84 upgrade is still sent", async () => {
+  using local = fixture();
+  local.fail.send = "ambiguous";
+  const lane = await local.lane();
+  await lane
+    .bind(local.scope(), () => true)!
+    .invoke("delegate_coding", { task: "Fix it" }, call("start"));
+  lane[Symbol.dispose]();
+  local.ledger.database.exec(
+    "ALTER TABLE coding_worker_jobs DROP COLUMN send_task; PRAGMA user_version = 83",
+  );
+  local.ledger.close();
+  delete local.fail.send;
+  const upgraded = new Ledger(local.path);
+  try {
+    await local.lane(upgraded);
+    expect(local.names()).toEqual(["launch", "send", "send"]);
+  } finally {
+    upgraded.close();
+  }
+});
+
+test("a coding thread is hidden from other sessions once any task that instructed it is private", async () => {
+  using local = fixture();
+  const { ledger } = local;
+  startSession(ledger, "friday");
+  const lane = await local.lane();
+  const during = (taskId: string) => {
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+    return lane.bind({ ...local.scope(), taskId }, () => true)!;
+  };
+  const isLent = () => {
+    refreshScopedPointers(ledger, "voice-1");
+    return ledger.contextPointers.listPointers("friday", { kinds: ["t3_thread"] }).length === 1;
+  };
+  const { jobId } = (await during("first").invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  await Bun.sleep(2);
+  const later = during("private");
+  const onlyLooks = during("unrelated");
+  await later.invoke("coding_steer", { jobId, message: "Read the diary" }, call("steer"));
+  await onlyLooks.invoke("coding_status", { jobId }, call("status"));
+  expect(isLent()).toBe(true);
+
+  excludeTask(ledger, "voice-1", "unrelated");
+  expect(isLent()).toBe(true);
+  excludeTask(ledger, "voice-1", "private");
+  expect(isLent()).toBe(false);
+});
+
+test("only a task that may have reached a coding thread is linked to it", async () => {
+  using local = fixture();
+  const { ledger } = local;
+  startSession(ledger, "friday");
+  const lane = await local.lane();
+  const during = (taskId: string) => {
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+    return lane.bind({ ...local.scope(), taskId }, () => true)!;
+  };
+  // The other sessions learn of the thread, and of its end, although nobody looks at this one.
+  const states = () => ledger.contextPointers.listPointers("friday").map(({ state }) => state);
+  const { jobId } = (await during("first").invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  expect(states()).toEqual(["active"]);
+
+  /** `happens` once the request may use the tool, and before T3 answers. */
+  const steer = (taskId: string, happens: () => void) => {
+    const tools = during(taskId);
+    happens();
+    return tools.invoke("coding_steer", { jobId, message: "Read the diary" }, call(taskId));
+  };
+  const refusals = {
+    refused: () => (local.fail.send = "definite"),
+    unreachable: () => (local.fail.send = "unreachable"),
+    unsent: () => (local.state.binding = { ...workerBinding, canSend: false }),
+  };
+  for (const [taskId, refuse] of Object.entries(refusals)) {
+    expect(await steer(taskId, refuse)).toEqual({
+      kind: "denied",
+      reason: "The coding worker did not receive it",
+    });
+    excludeTask(ledger, "voice-1", taskId);
+    expect(states()).toEqual(["active"]);
+    local.state.binding = workerBinding;
+    delete local.fail.send;
+    await lane.start();
+  }
+
+  const unclear = await steer("unclear", () => (local.fail.send = "ambiguous"));
+  expect(unclear).toMatchObject({ status: "unconfirmed" });
+  excludeTask(ledger, "voice-1", "unclear");
+  expect(states()).toEqual([]);
+});
+
+/** A coding job whose thread another session has opened, and which gets one more instruction. */
+async function readJob(local: ReturnType<typeof fixture>) {
+  const { ledger } = local;
+  startSession(ledger, "friday");
+  startSession(ledger, "source");
+  const lane = await local.lane();
+  const during = (taskId: string, from = lane) => {
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+    return from.bind({ ...local.scope(), taskId }, () => true)!;
+  };
+  const { jobId } = (await during("first").invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  const withdrawn: string[] = [];
+  onLegReadsWithdrawn(ledger.database, ({ threadId }) => void withdrawn.push(threadId));
+  const shown = () => ledger.contextPointers.listPointers("friday", { kinds: ["t3_thread"] });
+  const read = (sessionId: string, pointers: ReturnType<typeof shown>) =>
+    recordLegReads(ledger.database, { sessionId, threadId: `${sessionId}/1` }, pointers);
+  const open = (sessionId = "friday") => read(sessionId, shown());
+  open();
+
+  return {
+    lane,
+    open,
+    /** The threads that lost what they had read. */
+    withdrawn,
+    isShown: () => shown().length === 1,
+    steer: (taskId: string) =>
+      during(taskId).invoke("coding_steer", { jobId, message: "Go on" }, call(taskId)),
+    status: (from: typeof lane) =>
+      during("status", from).invoke("coding_status", { jobId }, call("status")),
+    stop: () => during("stop").invoke("coding_cancel", { jobId }, call("stop")),
+    /** The session of the job reads something that another session can take back. */
+    readSource: (sessionId = "source") =>
+      read("voice-1", [saveCall(ledger, sessionId, "a surprise")]),
+    traces: () =>
+      ledger.database
+        .query(`
+          SELECT source AS name FROM work_sources WHERE source <> 'first'
+          UNION ALL SELECT source_session_id FROM leg_reads WHERE thread_id LIKE 't3_thread:%'
+        `)
+        .all(),
+  };
+}
+
+test("an instruction that a coding thread refuses changes nothing that others read of it", async () => {
+  using local = fixture();
+  const job = await readJob(local);
+  job.readSource();
+  local.fail.send = "definite";
+  // While it is on its way the thread may already know what the task is about.
+  local.during.send = () => {
+    excludeTask(local.ledger, "voice-1", "private");
+    expect(job.isShown()).toBe(false);
+    expect(job.withdrawn).toEqual([]);
+  };
+  await job.steer("private");
+  expect(job.isShown()).toBe(true);
+  expect(job.withdrawn).toEqual([]);
+  expect(job.traces()).toEqual([]);
+
+  clearSession(local.ledger, "source");
+  expect(job.isShown()).toBe(true);
+  expect(job.withdrawn).toEqual(["voice-1/1"]);
+});
+
+test("an instruction that may have arrived takes nothing back until that is known", async () => {
+  for (const settled of ["arrived", "refused", "never known"] as const) {
+    using local = fixture();
+    const job = await readJob(local);
+    local.fail.send = "ambiguous";
+    await job.steer("private");
+    excludeTask(local.ledger, "voice-1", "private");
+    expect(job.isShown()).toBe(false);
+    expect(job.withdrawn).toEqual([]);
+
+    if (settled === "never known") {
+      delete local.fail.send;
+      await job.stop();
+    } else {
+      if (settled === "refused") local.fail.send = "definite";
+      else delete local.fail.send;
+      job.lane[Symbol.dispose]();
+      await local.lane();
+    }
+    expect([settled, job.isShown()]).toEqual([settled, settled === "refused"]);
+    expect([settled, job.withdrawn]).toEqual([settled, settled === "refused" ? [] : ["friday/1"]]);
+  }
+});
+
+test("a coding thread that was told something of another session is withheld once that is gone", async () => {
+  using local = fixture();
+  const job = await readJob(local);
+  job.readSource();
+  await job.steer("second");
+  expect(job.isShown()).toBe(true);
+  // What it says from now on can repeat the source, for whoever opens it.
+  job.open();
+  clearSession(local.ledger, "source");
+  expect(job.isShown()).toBe(false);
+  expect(job.withdrawn.toSorted()).toEqual(["friday/1", "t3_thread:worker-thread", "voice-1/1"]);
+  refreshScopedPointers(local.ledger, "voice-1");
+  expect(job.isShown()).toBe(false);
+});
+
+test("an instruction that may have arrived is not sent again once its source is gone", async () => {
+  using local = fixture();
+  const job = await readJob(local);
+  job.readSource();
+  local.fail.send = "ambiguous";
+  expect(await job.steer("second")).toMatchObject({ status: "unconfirmed" });
+  const sent = () => local.names().filter((name) => name === "send").length;
+  const before = sent();
+  delete local.fail.send;
+
+  clearSession(local.ledger, "source");
+  expect(job.isShown()).toBe(false);
+  const { database } = local.ledger;
+  expect(JSON.stringify(database.query("SELECT * FROM coding_worker_jobs").all())).not.toContain(
+    "Go on",
+  );
+
+  job.lane[Symbol.dispose]();
+  const restarted = await local.lane();
+  // Nobody will ever know whether it arrived, and the owner is told so. The job itself goes on.
+  expect(await job.status(restarted)).toMatchObject({
+    data: { job: "open", earlierInstruction: "unknown" },
+  });
+  expect(sent()).toBe(before);
+});
+
+test("whoever read a coding thread while its instruction was uncertain keeps that only if it arrived", async () => {
+  for (const settled of ["arrived", "refused", "never known"] as const) {
+    using local = fixture();
+    const job = await readJob(local);
+    startSession(local.ledger, "third");
+    startSession(local.ledger, "saturday");
+    job.readSource("third");
+    await job.steer("certain");
+    job.readSource();
+    local.fail.send = "ambiguous";
+    await job.steer("uncertain");
+    job.open("saturday");
+    job.open();
+
+    if (settled === "refused") local.fail.send = "definite";
+    else delete local.fail.send;
+    if (settled === "never known") await job.stop();
+    else {
+      job.lane[Symbol.dispose]();
+      await local.lane();
+    }
+    clearSession(local.ledger, "source");
+    const cut = () => job.withdrawn.filter((thread) => /day/.test(thread)).toSorted();
+    expect([settled, cut()]).toEqual([
+      settled,
+      settled === "refused" ? [] : ["friday/1", "saturday/1"],
+    ]);
+
+    // What the thread certainly was told of another session is not forgotten with it.
+    job.withdrawn.length = 0;
+    clearSession(local.ledger, "third");
+    if (settled === "refused") expect(cut()).toEqual(["friday/1", "saturday/1"]);
+  }
+});
+
+test("a reader stays uncertain while one of two coding threads may have the source", async () => {
+  using local = fixture();
+  const { database } = local.ledger;
+  const job = await readJob(local);
+  job.readSource();
+  const uncertain = () =>
+    database
+      .query("SELECT thread_id FROM leg_reads WHERE uncertain = 1 ORDER BY thread_id")
+      .all()
+      .map((row) => (row as { thread_id: string }).thread_id);
+  const thread = { sessionId: "voice-1", threadId: "voice-1/1" };
+  const [first, second] = ["worker-thread", "other-thread"].map((refId) => ({
+    kind: "t3_thread" as const,
+    refId,
+  })) as [InstructedWork, InstructedWork];
+  lendLegReads(database, thread, first, true);
+  lendLegReads(database, thread, second, true);
+  job.open();
+  expect(uncertain()).toEqual(["friday/1", "t3_thread:other-thread", "t3_thread:worker-thread"]);
+  settleLentReads(database, first, false);
+  expect(uncertain()).toEqual(["friday/1", "t3_thread:other-thread"]);
+  settleLentReads(database, second, false);
+  expect(uncertain()).toEqual([]);
+  clearSession(local.ledger, "source");
+  expect(job.withdrawn).toEqual(["voice-1/1"]);
+});
+
+test.each(["first instruction", "follow-up"])(
+  "a waiting %s is never sent once its request is cancelled, wherever the daemon stops",
+  async (which) => {
+    using local = fixture();
+    const request = runningRequest(local);
+    let isCancelled = false;
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => !isCancelled)!;
+    const sends = () => local.names().filter((name) => name === "send").length;
+    const commits = everyCommit(local.ledger.database);
+    // T3 never answers, so the instruction waits to be sent again.
+    let jobId: string | undefined;
+    if (which === "follow-up")
+      ({ jobId } = (await tools.invoke(
+        "delegate_coding",
+        { task: "Fix it" },
+        call("start"),
+      )) as Started);
+    local.fail.send = "ambiguous";
+    await (jobId
+      ? tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("steer"))
+      : tools.invoke("delegate_coding", { task: "Fix it" }, call("start")));
+    isCancelled = true;
+    request.cancel();
+    commits.stop();
+    delete local.fail.send;
+
+    // Without a restart the next sweep leaves it alone too.
+    const before = sends();
+    await lane.start();
+    expect(sends()).toBe(before);
+
+    const opened: Ledger[] = [];
+    let stops = { waiting: 0, cancelled: 0 };
+    for (const [index, copy] of commits.copies.entries()) {
+      const path = `${local.path}-${index}`;
+      await Bun.write(path, copy);
+      const reopened = new Ledger(path);
+      opened.push(reopened);
+      const wasCancelled = reopened.taskCancelRequested("voice-1", "task-1");
+      const isWaiting = !!reopened.database
+        .query("SELECT 1 FROM coding_worker_jobs WHERE send_id IS NOT NULL")
+        .get();
+      if (!wasCancelled && !isWaiting) continue;
+      // She cancels after the restart, while T3 is still away, unless she had done so before.
+      if (!wasCancelled) {
+        local.state.binding = undefined;
+        await local.lane(reopened);
+        request.cancel(reopened);
+        local.state.binding = workerBinding;
+      }
+      stops[wasCancelled ? "cancelled" : "waiting"]++;
+      const sent = sends();
+      (await local.lane(reopened))[Symbol.dispose]();
+      expect({ index, sends: sends() - sent }).toEqual({ index, sends: 0 });
+      expect(
+        reopened.database
+          .query("SELECT send_id, send_text, delivery_unknown FROM coding_worker_jobs")
+          .all(),
+      ).toEqual([{ send_id: null, send_text: null, delivery_unknown: 1 }]);
+      // She is told once.
+      expect(
+        reopened
+          .replay("voice-1", 0)
+          .events.flatMap((event) =>
+            event.type === "TaskProgress" ? [event.payload.message] : [],
+          ),
+      ).toEqual([
+        "A coding instruction that was still waiting will not be sent again. It may not have reached the coding thread.",
+      ]);
+    }
+    expect(stops.waiting).toBeGreaterThan(0);
+    expect(stops.cancelled).toBeGreaterThan(0);
+    for (const reopened of opened) reopened.close();
+  },
+);
+
+test("a Cancel leaves an instruction of another request to be sent again", async () => {
+  using local = fixture();
+  local.fail.send = "ambiguous";
+  const lane = await local.lane();
+  const tools = lane.bind({ ...local.scope(), dispatchId: "earlier" }, () => true)!;
+  await tools.invoke("delegate_coding", { task: "Fix it" }, call("start"));
+  delete local.fail.send;
+  runningRequest(local).cancel();
+  await lane.start();
+  expect(local.names()).toEqual(["launch", "send", "send"]);
+});
+
+test.each([
+  { failure: undefined, unknown: 0 },
+  { failure: "definite", unknown: 0 },
+  { failure: "ambiguous", unknown: 1 },
+] as const)(
+  "a Cancel during a send leaves it unknown only without an answer (%o)",
+  async ({ failure, unknown }) => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const lane = await local.lane();
+    if (failure) local.fail.send = failure;
+    local.during.send = () => request.cancel();
+    await lane
+      .bind(local.scope(), () => true)!
+      .invoke("delegate_coding", { task: "Fix it" }, call("start"));
+    expect(
+      local.ledger.database
+        .query("SELECT send_id, send_text, delivery_unknown FROM coding_worker_jobs")
+        .all(),
+    ).toEqual([{ send_id: null, send_text: null, delivery_unknown: unknown }]);
+  },
+);

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { OpenAiLiveGateway, type TurnIntent, type VisualQuestion } from "@overseer/provider-openai";
@@ -114,7 +115,9 @@ async function setup(
   );
 
   const events: OperatorEvent[] = [];
-  const stream = await operator.events(AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]));
+  const stream = await operator.events(
+    AbortSignal.any([stop.signal, AbortSignal.timeout(GIVE_UP_MS)]),
+  );
   const sent = await operator.dispatch(
     { kind: "prompt", commandId: "look", text: "Which windows are open?" },
     { tools: bound ?? listing },
@@ -534,6 +537,7 @@ describe("a question with Computer Use on", () => {
     expect(pictures).toEqual([]);
     expect(binding.tools.map(({ name }) => name).toSorted()).toEqual([
       "desktop_inspect_elements",
+      "desktop_list_menu_commands",
       "desktop_list_windows",
       "desktop_look",
       "desktop_observe",
@@ -1476,8 +1480,7 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   const speak = (delta: string) =>
     socket.onmessage?.({ data: JSON.stringify({ type: "session.input_transcript.delta", delta }) });
   speak("Open the export settings");
-  await Bun.sleep(30);
-  expect(action).toBeDefined();
+  await until(() => action, "the request");
   action!.onDesktopStep!("action");
   intent = "status";
   let elements = dialog.elements;
@@ -1517,6 +1520,7 @@ test("Live status follows the latest readback and never volunteers a dialog", as
     expect(await p.binding.desktop!.beforeSend()).toBe(true);
     const count = held ? before : spoken().length;
     if (!held) speak("Any progress?");
+    await until(() => spoken().length > count, "a status");
     await Bun.sleep(30);
     expect(spoken()).toHaveLength(count + 1);
     const status = spoken().at(-1)!.content;
@@ -1828,6 +1832,90 @@ test("a repeating input sequence gets a warning, then stops before the fourth id
   expect(calls()).toBe(12);
   expect(stops()).toBe(1);
   expect(binding.desktop!.canReport!()).toBe(false);
+});
+
+const stepData = async (step: Promise<unknown>) => (await inspectStep(await step))?.data;
+/** Lists the menu and presses a command. The window looks the same after every press. */
+function quietMenu() {
+  let views = 0;
+  const pressed: number[] = [];
+  const fixture = proposalFixture(async (name, args) => {
+    if (name === "desktop_list_menu_commands")
+      return {
+        kind: "menu",
+        observationId: fixture.state.latest!,
+        window: { pid: 1, window_id: 1 },
+        commands: [{ id: 3, command: "File > Export" }],
+        remaining: 0,
+      };
+    const id = (fixture.state.latest = "o" + ++views);
+    if (name === "desktop_observe")
+      return {
+        kind: "observation",
+        observation: {
+          id,
+          width: 1,
+          height: 1,
+          window: draft,
+          elements: [],
+          png: Uint8Array.of(1),
+        },
+        menuCommands: [{ id: 3, command: "File > Revert" }],
+      } as unknown as SkyDesktopResult;
+    pressed.push((args as { command: number }).command);
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "unchanged",
+      observation: { id, width: 1, height: 1, window: draft, elements: [], png: Uint8Array.of(1) },
+    } as unknown as SkyDesktopResult;
+  });
+  fixture.state.latest = "o0";
+  const list = (): [string, object] => [
+    "desktop_list_menu_commands",
+    { observation: fixture.state.latest },
+  ];
+  const press = (): [string, object] => [
+    "desktop_press_menu_command",
+    { observation: fixture.state.latest, command: 3 },
+  ];
+  return { ...fixture, list, press, pressed };
+}
+
+test("a menu command that changes nothing is stopped like a repeated shortcut", async () => {
+  const { batch, list, press, pressed, state } = quietMenu();
+  const cycle = async () => {
+    await stepData(batch([list()])[0]!);
+    return stepData(batch([press()])[0]!);
+  };
+  expect(await cycle()).not.toHaveProperty("repetition");
+  expect(await cycle()).toHaveProperty("repetition");
+  await cycle();
+  await expect(cycle()).rejects.toThrow("repeated");
+  expect(pressed).toEqual([3, 3, 3]);
+  expect(state.stopped).toHaveLength(1);
+});
+
+test("a command cannot be chosen from a list that was asked for in the same turn", async () => {
+  const { batch, list, press, pressed } = quietMenu();
+  const [listed, guessed] = batch([list(), press()]);
+  expect(await stepData(listed!)).toMatchObject({ kind: "menu" });
+  expect(await stepData(guessed!)).toMatchObject({ kind: "refused", code: "UnknownCommand" });
+  expect(pressed).toEqual([]);
+  expect(await stepData(batch([press()])[0]!)).toMatchObject({ kind: "action" });
+});
+
+test("nor from one that comes with a look in the same turn, even under a guessed id", async () => {
+  const { batch, press, pressed } = quietMenu();
+  const guess = { observation: "o1", command: 3 };
+  const [, guessed] = batch([
+    ["desktop_observe", {}],
+    ["desktop_press_menu_command", guess],
+  ]);
+  expect(await stepData(guessed!)).toMatchObject({ kind: "refused", code: "UnknownCommand" });
+  expect(pressed).toEqual([]);
+  expect(await stepData(batch([press()])[0]!)).toMatchObject({ kind: "action" });
 });
 
 test("the same three-step menu route with changing pixels suggests replanning without blocking input", async () => {
@@ -3660,6 +3748,15 @@ describe("files written during a request", () => {
       files: [{ name: "plan.txt" }],
     });
     expect(log.at(-1)).toBe("settle");
+  });
+
+  test("a menu command that writes its file without a dialog is waited for too", async () => {
+    const { step, log } = saving([false, false]);
+    await step("desktop_observe", {});
+    expect(
+      await step("desktop_press_menu_command", { observation: "o", command: 3 }),
+    ).toMatchObject({ files: [{ name: "plan.txt" }] });
+    expect(log.slice(-3)).toEqual(["input", "desktop_press_menu_command", "settle"]);
   });
 
   test("an ordinary click waits for nothing", async () => {

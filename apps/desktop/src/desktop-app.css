@@ -118,25 +118,11 @@ select:focus-visible {
   box-shadow: var(--shadow-panel);
 }
 
-.session-library__status:empty {
-  display: none;
-}
-#delete-all-sessions {
-  margin-left: auto;
-}
-
 .lifecycle-dialog h2 {
   margin: 3px 0 0;
   font-size: 17px;
 }
 
-#recorded-topics {
-  min-width: 0;
-}
-#recorded-topic-picker {
-  margin-block: 6px;
-}
-.session-library__status,
 .lifecycle-dialog p {
   margin: 0;
   color: var(--t3-foreground-secondary);
@@ -163,11 +149,6 @@ select:focus-visible {
   display: grid;
   gap: 13px;
   padding: 22px;
-}
-
-.lifecycle-dialog__error {
-  min-height: 18px;
-  color: var(--t3-danger-foreground) !important;
 }
 
 .timeline {

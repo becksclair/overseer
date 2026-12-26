@@ -1,5 +1,6 @@
 import type { AuxiliaryUsage, UsageOwner } from "@overseer/provider-openai";
 import type { Database } from "bun:sqlite";
+import { legChanged } from "./leg-changes.ts";
 import {
   estimatedStandbySeconds,
   priceLlmUsage,
@@ -628,6 +629,9 @@ export class UsageStore {
           fee,
         ],
       );
+
+      if (input.logicalCallId && !existing?.logical_call_id)
+        legChanged(this.database, input.voiceSessionId, { connection: input.providerSessionId });
 
       const row = this.database
         .query<VoiceCallUsageRow, [string, string]>(

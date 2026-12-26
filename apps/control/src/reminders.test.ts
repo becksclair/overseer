@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { androidEnrollmentQrSchema, reminderListResponseSchema } from "@overseer/protocol";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -89,12 +89,12 @@ test("the foreground reminder list preserves UI ordering and leaves the HTTP lis
   try {
     const store = ledger.reminders;
     const firstCreatedAt = Date.now();
-    for (let index = 0; index < 6; index++) {
+    for (let index = 0; index < 26; index++) {
       const now = firstCreatedAt + index;
       const dueAt = new Date(now + HOUR).toISOString();
-      const title = "🧪".repeat(125);
+      const title = index === 25 ? "🧪".repeat(125) : `Scheduled ${index}`;
       const { reminder } = store.create({ title, dueAt, timezone: "UTC" }, now);
-      store.runNow(reminder.id, `foreground-item-${index}`, now);
+      if (index < 6) store.runNow(reminder.id, `foreground-item-${index}`, now);
       const { reminder: paused } = store.create({ title: `Paused ${index}`, dueAt }, now);
       store.update(paused.id, { revision: paused.revision, enabled: false }, now);
     }
@@ -103,11 +103,11 @@ test("the foreground reminder list preserves UI ordering and leaves the HTTP lis
     const unread = store.unacknowledged();
     const read = store.foregroundList();
 
-    expect(scheduled).toHaveLength(6);
-    expect(paused).toHaveLength(6);
+    expect(scheduled).toHaveLength(26);
+    expect(paused).toHaveLength(26);
     expect(unread).toHaveLength(6);
-    expect(reminderIds(read.reminders.entries)).toEqual(reminderIds(scheduled).slice(0, 5));
-    expect(reminderIds(read.pausedReminders.entries)).toEqual(reminderIds(paused).slice(0, 5));
+    expect(reminderIds(read.reminders.entries)).toEqual(reminderIds(scheduled).slice(0, 25));
+    expect(reminderIds(read.pausedReminders.entries)).toEqual(reminderIds(paused).slice(0, 25));
     expect(reminderIds(read.items.entries)).toEqual(reminderIds(unread).slice(0, 5));
     expect([read.reminders.hasMore, read.pausedReminders.hasMore, read.items.hasMore]).toEqual([
       true,
@@ -705,7 +705,7 @@ describe("one-shot reminders", () => {
       body: JSON.stringify({ title: "Past", dueAt: "2020-01-01T00:00:00Z" }),
     });
     expect(past.status).toBe(400);
-    const dueAt = new Date(Date.now() + 2_000).toISOString();
+    const dueAt = new Date(Date.now() + 60_000).toISOString();
     const body = JSON.stringify({
       title: "Take the bread out",
       dueAt,
@@ -740,7 +740,8 @@ describe("one-shot reminders", () => {
     ledger.close();
 
     // Stopped across the due time.
-    await Bun.sleep(Date.parse(dueAt) - Date.now() + 200);
+    setSystemTime(Date.parse(dueAt) + 200);
+    cleanups.push(() => void setSystemTime());
     ledger = new Ledger(path);
     ({ service, base } = start());
     cleanups.push(async () => {
@@ -1915,7 +1916,7 @@ describe("pausing and enabling", () => {
     // and deleting it stops it once.
     const soonBody = JSON.stringify({
       title: "Soon",
-      dueAt: new Date(Date.now() + 1500).toISOString(),
+      dueAt: new Date(Date.now() + 60_000).toISOString(),
       clientRequestId: "soon",
     });
     const soon = (await (
@@ -1927,7 +1928,8 @@ describe("pausing and enabling", () => {
     expect(await replay.json()).toMatchObject({
       reminder: { id: soon.reminder.id, pausedAt: expect.any(String) },
     });
-    await Bun.sleep(1600);
+    setSystemTime(Date.now() + 61_000);
+    cleanups.push(() => void setSystemTime());
     const late = await patch(soon.reminder.id, { revision: 2, enabled: true });
     expect(late.status).toBe(400);
     expect(await late.json()).toMatchObject({ error: { code: "invalid_request" } });

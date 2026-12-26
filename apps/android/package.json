@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vite build",
-    "typecheck": "tsc -b",
+    "build": "node_modules/.bin/vite build",
+    "typecheck": "../../node_modules/.bin/tsc -b",
     "sync:ios": "bun run build && cap sync ios",
     "sync": "bun run build && cap sync android",
     "build:android": "bun run sync && mise exec -- ./android/gradlew -p android :app:assembleDebug --console=plain",

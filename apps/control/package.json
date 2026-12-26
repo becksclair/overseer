@@ -7,9 +7,9 @@
     "./ledger": "./src/ledger.ts"
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "../../node_modules/.bin/tsc -b",
     "start": "bun run src/main.ts",
-    "typecheck": "tsc -b"
+    "typecheck": "../../node_modules/.bin/tsc -b"
   },
   "dependencies": {
     "@1password/sdk": "0.6.0",

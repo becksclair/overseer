@@ -1,6 +1,8 @@
 # Android assistant screen context
 
-An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. An invocation offers context for the next spoken user turn in the current OpenAI call. A screen-dependent question can use the text. A greeting or unrelated request discards the offer unread and follows the ordinary voice or operator route.
+An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. An invocation offers context for the current OpenAI call. The first screen-dependent question uses the text. A greeting or unrelated request before it follows the ordinary voice or operator route, leaves the text unread and keeps the offer in place. The offer ends when it is used, cleared or replaced, when the phone withdraws it, and with the call.
+
+An offer does not make a turn about the phone's screen. While the camera is on, or a computer screen can be looked at, the judge also names what the turn is about, and hears how much was said since the offer. A turn about the other view leaves the offer in place. If the words fit both, neither is looked at: a wrong source would give a confident wrong answer and could use up the phone's text, while the assistant can still ask. A session that takes over the call for Analysis Mode, or after it, is told of an offer that is still open.
 
 ## Capture and lifetime
 
@@ -8,7 +10,15 @@ The system-bound voice interaction session opens MainActivity in the app’s nor
 
 Only the focused activity contributes text. Extraction is limited to 256 view nodes and 8,000 bytes of UTF-8. Sensitive and editable fields, hidden nodes, and subtrees with nonidentity view transforms are excluded. The extractor ignores arbitrary app bundles, clip data and executable intents. A web origin may accompany usable text. Protected or missing content leaves the call available for voice. Pixels are outside this contract.
 
-The native process holds the text for at most 30 seconds from invocation. The app displays the source and offers Clear. A new invocation supersedes the previous one. A capture cannot migrate to a different connection, provider call, thread or device. Activity restoration and process restart cannot restore a capture.
+A label carries the state of its box or switch after a tab: `checked`, `not checked` or `state unknown`. Unknown is a value of its own and never stands for off. A label without a state says nothing about a box. The extractor turns every tab in a label into a space, so no label can pass for a state. Apps from before the states do the same and never send a tab.
+
+- Android gives the state of its own controls and of Compose controls. A control without words of its own takes the label in the same row. If that could be more than one label, or one label could belong to several controls, the state is unknown.
+- A web page's own checkbox or radio button is always unknown. Android passes on the `checked` attribute the page was written with, which does not follow a tap. A control the page builds itself with `aria-checked` has a known state.
+- Android describes its platform `Switch` without class, label or position, so nothing is sent for it. `SwitchCompat` and Material switches are complete.
+
+The daemon gives the reader each label and its state as separate fields, so a label that says "[checked]" itself is not taken for a state. A label without a state is "not reported". The reader is told what the states mean and what the text can never show, such as colors, pictures, the open tab, typed values and anything out of view (`apps/control/src/vision-lane.ts`).
+
+The native process holds the text for at most 30 seconds from invocation, since it cannot tell whether the screen has changed. The app displays the source and offers Clear for as long as it holds the text, and withdraws the offer when it no longer does. The daemon has no time limit of its own. A new invocation supersedes the previous one. A capture cannot migrate to a different connection, provider call, thread or device. Activity restoration and process restart cannot restore a capture.
 
 ## Transient control messages
 
@@ -20,7 +30,7 @@ Each message carries the current `sessionId`, `connectionEpoch` and opaque `capt
 | `android.screen.read`     | Daemon to phone | Request the offered capture for a screen-dependent question, with a unique `requestId`. |
 | `android.screen.result`   | Phone to daemon | Return bounded text or an empty result for that request ID.                             |
 | `android.screen.clear`    | Phone to daemon | Withdraw that capture and invalidate any pending answer for it.                         |
-| `android.screen.consumed` | Daemon to phone | Release the capture when the read finishes or the offer is discarded.                   |
+| `android.screen.consumed` | Daemon to phone | Release the capture when the read finishes or the offer ends unread.                    |
 
 Only the tool-free reader receives screen text, as untrusted external data. Only its answer returns to the matching voice turn. A failed screen read cannot fall through to an operator with the capture. Clear, expiry, disconnect, call end and supersession invalidate pending use. The transient frames do not participate in command replay, SQLite history, context reconstruction or telemetry. Completed spoken questions and answers retain the existing transcript policy, which excludes visual turns from later ingestion. Clear cannot retract audio already delivered.
 

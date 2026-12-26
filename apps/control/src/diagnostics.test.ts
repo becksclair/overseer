@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -97,7 +98,7 @@ test("the error behind a generic provider failure is kept", async () => {
     model: FIREWORKS_BRAIN_MODEL,
     options: [{ id: "reasoningEffort", value: "high" }],
   });
-  const stream = await operator.events(AbortSignal.timeout(5000));
+  const stream = await operator.events(AbortSignal.timeout(GIVE_UP_MS));
   await operator.dispatch({ kind: "prompt", commandId: "command", text: "Hello" });
   for await (const event of stream) if (event.kind === "failed") break;
   const events = await written(root, log);
@@ -409,7 +410,7 @@ test("turned off, nothing is written and old files still expire", async () => {
     }),
   ).toBeUndefined();
   expect(withToolDiagnostics(tools, task)).toBe(tools);
-  for (let wait = 0; existsSync(old) && wait < 100; wait++) await Bun.sleep(5);
+  await until(() => !existsSync(old), "the old file to go");
   expect(readdirSync(folder)).toEqual([]);
 });
 

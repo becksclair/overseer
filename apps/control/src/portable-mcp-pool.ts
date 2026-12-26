@@ -10,7 +10,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
-import type { OutgoingMessage } from "@overseer/protocol";
+import type { OutgoingMessage, Sources } from "@overseer/protocol";
 import { validateHeaderValue } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -32,12 +32,14 @@ import {
   OnePasswordError,
   type OnePasswordSecretPlane,
 } from "./onepassword-secrets.ts";
+import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type {
   CachedMcpTool,
   CachedMcpToolAnnotations,
   PluginPermissionTier,
   PluginStateStore,
 } from "./plugin-state-store.ts";
+import { answerBehind, CallHttpTransport, makeCall, noteAnswers } from "./portable-mcp-call.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   attachStdioEventsCapabilitySniffer,
@@ -63,6 +65,8 @@ import {
 import {
   createRuntimeOAuthProvider,
   PortableMcpAuthRequiredError,
+  PortableMcpScopeError,
+  PortableMcpSignInChangedError,
   renewExpiredSignIn,
   shareTokenRefreshes,
 } from "./portable-mcp-oauth.ts";
@@ -80,6 +84,7 @@ const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const MAX_CALL_TIMEOUT_MS = 120_000;
 const LIST_TOOLS_TIMEOUT_MS = 15_000;
+const PING_TIMEOUT_MS = 5_000;
 
 const argsSchema = z.record(z.string(), z.json());
 const validator = new CfWorkerJsonSchemaValidator();
@@ -104,6 +109,14 @@ export function evaluatePluginToolPermission(
   }
   return "require_approval";
 }
+
+/**
+ * Whether a tool says that it only reads, or that it neither destroys anything nor reaches beyond
+ * its plugin. A hint that is missing says the opposite, as in the MCP specification.
+ */
+const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
+  hints?.readOnlyHint === true ||
+  (hints?.destructiveHint === false && hints.openWorldHint === false);
 
 /**
  * Filter out MCP Apps UI-only tools (`_meta.ui.visibility` contains `"app"` without `"model"`),
@@ -262,10 +275,66 @@ type PooledConnection = {
   transport: StdioClientTransport | StreamableHTTPClientTransport;
   stagedCleanup?: () => Promise<void>;
   idleTimer?: ReturnType<typeof setTimeout>;
-  inFlightCalls: number;
+  /** Calls that are running, which nothing but a lost connection may end. */
+  calls: number;
+  /** Cards waiting for the owner. They keep an idle connection, but not one that is stuck. */
+  cards: number;
   closed: boolean;
   dirtyCatalog: boolean;
+  /** Whose account and secrets it uses. An approval holds only for the same ones. */
+  actsAs: string;
+  /** Set once a call got no answer or no result, until the server answers or its connection ends. */
+  doubt?: ReturnType<typeof Promise.withResolvers<void>>;
+  /** The question whether it still answers, while it has time for that. */
+  asking?: Promise<void>;
+  /** It did not answer in time either. No other call gets it, and it ends with its last one. */
+  stuck: boolean;
+  ending?: Promise<void>;
 };
+
+/** What a review reads, as it is asked, without the version of it. */
+function subjectOf(
+  server: string,
+  review: { tool: string; arguments: string[]; digest?: string },
+  args: Record<string, unknown>,
+): unknown[] | undefined {
+  const names = review.arguments.filter((name) => name !== review.digest);
+  return names.length ? [server, review.tool, ...names.map((name) => args[name])] : undefined;
+}
+
+/** Whether calls can still go over this connection. The client drops its transport when it ends. */
+function isOpen(conn: PooledConnection): boolean {
+  return !conn.closed && conn.client.transport !== undefined;
+}
+
+/** A call has a time limit in the client, and its web request has one of its own. */
+function ranOutOfTime(error: unknown): boolean {
+  return error instanceof McpError
+    ? error.code === ErrorCode.RequestTimeout
+    : error instanceof Error && error.name === "TimeoutError";
+}
+
+/** The server refused this one call, or Overseer could not use the answer. */
+function leavesConnection(error: unknown): boolean {
+  if (error instanceof PortableMcpAuthRequiredError) return false;
+  if (error instanceof PortableMcpSignInChangedError) return false;
+  return (
+    error instanceof McpError ||
+    error instanceof PortableMcpError ||
+    error instanceof PortableMcpScopeError
+  );
+}
+
+/** What to report when only the owner can help, by signing in again. */
+function signInNeeded(
+  id: PortableMcpServerId,
+  error: unknown,
+): PortableMcpAuthRequiredError | undefined {
+  if (error instanceof PortableMcpAuthRequiredError) return error;
+  if (error instanceof PortableMcpScopeError)
+    return new PortableMcpAuthRequiredError(id, error.message);
+  if (error instanceof UnauthorizedError) return new PortableMcpAuthRequiredError(id);
+}
 
 /**
  * What Overseer does with a plugin for itself, with nobody waiting for the outcome. A replacement
@@ -284,24 +353,91 @@ function hasAuthorizationHeader(headers: Record<string, string>): boolean {
   return Object.keys(headers).some((name) => name.toLowerCase() === "authorization");
 }
 
-export type PortableMcpCallAuthorization = (invocation: {
+/**
+ * What a call came to once it was allowed. `not_run`: nothing reached the server. `refused`: the
+ * server answered with an error. `unreadable`: it answered, and Overseer cannot use the answer.
+ * `unknown`: it was asked, and no answer came.
+ */
+export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unreadable" | "unknown";
+
+/**
+ * What a phone answers when an action has not come about yet: the owner has to tap its notification,
+ * the request went on to another app, or it is due after the call.
+ */
+export type PhoneActionOpen = "awaiting_tap" | "requested" | "after_call";
+
+/** How a tool of Overseer's own ended. */
+export type OwnCallOutcome =
+  | Extract<AllowedCallOutcome, "done" | "refused" | "unknown">
+  | PhoneActionOpen;
+
+/** What the owner answered, or why not. `says` tells it to the model whose call it was. */
+export type OwnerAnswer = {
+  outcome: PluginApprovalOutcome;
+  /** The card that they were shown. */
+  approvalId?: string;
+  to?: string;
+  says: string;
+};
+
+/** A helper that wrote a message, and what it drew on: what it was told and had read by then. */
+export type MessageAuthor = { agentId: string; sources: Sources };
+
+export type PortableMcpCallAuthorization = ((invocation: {
   plugin: string;
   server: string;
   tool: CachedMcpTool;
   arguments: Record<string, unknown>;
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
-  tainted?: boolean;
+  /** Only a follow-up needs approval for it. The owner's settings alone would not ask. */
+  isCardForFollowUp?: boolean;
   /** The exact message this call would send, for the owner to read before approving. */
   message?: OutgoingMessage;
   /** Its attached files that the card can show. They are never part of what a model reads. */
   files?: ReviewedFiles;
+  /** The helper that wrote `message`. Without one, the operator did. */
+  author?: MessageAuthor;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
+  /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
+  isOwnTool?: boolean;
+  /**
+   * What the plugin's review reads for the card: the saved draft, or whatever else the action is
+   * about, without the version of it. For the host to know a later try by, never for a model.
+   */
+  subject?: readonly unknown[];
   /** Says why the answer is no, so the model can report it instead of guessing. */
   refuse?: (reason: string) => void;
+  /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
+  answered?: (answer: OwnerAnswer) => void;
+  /** Settles when the call is over, and never rejects. */
+  outcome?: Promise<AllowedCallOutcome>;
+  /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */
+  ownOutcome?: Promise<OwnCallOutcome>;
   signal?: AbortSignal;
-}) => Promise<boolean> | boolean;
+}) => Promise<boolean> | boolean) & {
+  /**
+   * For a follow-up in which Overseer asks for the rest of a request. `harmless`: the owner has
+   * said nothing since the last reply, so only a tool that says it is harmless goes without a card,
+   * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
+   * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
+   * the owner has said something since, so only they know whether they want it again.
+   */
+  followUpLimit?:
+    | ((call: {
+        plugin: string;
+        server: string;
+        tool: CachedMcpTool;
+        arguments: Record<string, unknown>;
+      }) => "ask" | "harmless" | "low_risk" | undefined)
+    | undefined;
+  /**
+   * The same for a worker that starts now. It works for this run also once Overseer asks for the
+   * rest of the request, so that alone never makes a call of it a repeat.
+   */
+  forThisRun?: (() => PortableMcpCallAuthorization) | undefined;
+};
 
 export type PortableMcpCallOutcome = {
   trust: "untrusted";
@@ -379,6 +515,9 @@ export class PortableMcpPool {
   readonly #allConnecting = new Set<Promise<PooledConnection>>();
   readonly #evictEpoch = new Map<string, number>();
   readonly #pluginEvictEpoch = new Map<string, number>();
+  #evictAllEpoch = 0;
+  /** Every connection until it has ended, also those that no other call gets any more. */
+  readonly #unended = new Set<PooledConnection>();
   readonly #activeWork = new Map<string, Set<Work>>();
   readonly #replacements = new Map<string, Promise<void>>();
   #closed = false;
@@ -818,7 +957,7 @@ export class PortableMcpPool {
         latestGrant.id !== conn.grantId ||
         !latestInstallation?.enabled
       ) {
-        await this.evict(id);
+        await this.#closeConnection(conn);
         throw new PortableMcpError("The MCP server grant or plugin enablement changed.");
       }
 
@@ -918,7 +1057,7 @@ export class PortableMcpPool {
 
     const latestGrant = this.#grants.get(id);
     if (conn.closed || !latestGrant || latestGrant.invalidated || latestGrant.id !== conn.grantId) {
-      await this.evict(id);
+      await this.#closeConnection(conn);
       throw new PortableMcpError("The MCP server grant changed.");
     }
 
@@ -1003,7 +1142,9 @@ export class PortableMcpPool {
     tool: Tool,
     args: Record<string, unknown>,
     signal: AbortSignal | undefined,
-  ): Promise<ReturnType<typeof outgoingMessage> | undefined> {
+  ): Promise<
+    (ReturnType<typeof outgoingMessage> & { subject: unknown[] | undefined }) | undefined
+  > {
     const review = sendReviewOf(tool["_meta"]);
     if (!review) return undefined;
     if ("instead" in review)
@@ -1015,7 +1156,10 @@ export class PortableMcpPool {
       throw new MessageReviewError(
         `The plugin has no message to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
       );
-    return outgoingMessage(shown["_meta"], args[review.digest]);
+    return {
+      ...outgoingMessage(shown["_meta"], args[review.digest]),
+      subject: subjectOf(id.server, review, args),
+    };
   }
 
   /** Reads what a card is about, through the read-only tool its plugin names for that. */
@@ -1031,19 +1175,19 @@ export class PortableMcpPool {
       throw new MessageReviewError("The plugin has no way to show this to the owner.");
     let shown;
     try {
-      shown = await conn.client.callTool(
+      shown = await this.#callOnServer(
+        conn,
         {
           name: review.tool,
           arguments: Object.fromEntries(review.arguments.map((name) => [name, args[name]])),
           ...(meta && { _meta: meta }),
         },
-        undefined,
-        { timeout: this.#defaultCallTimeoutMs, ...(signal && { signal }) },
+        this.#defaultCallTimeoutMs,
+        signal,
       );
     } catch (error) {
-      await this.evict(id);
-      if (error instanceof PortableMcpAuthRequiredError) throw error;
-      if (error instanceof UnauthorizedError) throw new PortableMcpAuthRequiredError(id);
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) throw unauthorized;
       throw new MessageReviewError(
         `It could not be read to show the owner: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1060,6 +1204,7 @@ export class PortableMcpPool {
     toolName: string,
     input: unknown,
     options: NonNullable<Parameters<PortableMcpPool["callTool"]>[3]>,
+    again = false,
   ): Promise<PortableMcpCallOutcome> {
     const parsedArgs = argsSchema.safeParse(input ?? {});
     if (!parsedArgs.success) throw new PortableMcpError("MCP arguments must be a JSON object.");
@@ -1069,7 +1214,16 @@ export class PortableMcpPool {
       throw new PortableMcpError(`Plugin "${id.plugin}" is not enabled.`);
     }
 
-    const conn = await this.#ensureConnected(id, { signal: options.signal });
+    const ended = Promise.withResolvers<AllowedCallOutcome>();
+    let cameTo: AllowedCallOutcome = "not_run";
+    using _ = { [Symbol.dispose]: () => ended.resolve(cameTo) };
+
+    const epoch = this.#currentEpoch(id);
+    const limitMs = Math.min(
+      MAX_CALL_TIMEOUT_MS,
+      Math.max(1_000, options.timeoutMs ?? this.#defaultCallTimeoutMs),
+    );
+    let conn = await this.#ensureConnected(id, { signal: options.signal, limitMs });
     const rawTool = conn.rawTools.get(toolName);
     const cachedTool = conn.tools.find((t) => t.name === toolName);
     if (!rawTool || !cachedTool) {
@@ -1119,38 +1273,62 @@ export class PortableMcpPool {
       tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints
         ? "require_approval"
         : evaluatePluginToolPermission(tier, tool.annotations);
-    const decision = permission(installation.permissionTier);
-    let reviewed: ReturnType<typeof outgoingMessage> | undefined;
+    const limit = options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
+    const decision =
+      limit === "ask" || (limit === "harmless" && !isHarmless(tool.annotations))
+        ? "require_approval"
+        : permission(
+            limit && installation.permissionTier === "full_access"
+              ? "allow_low_risk"
+              : installation.permissionTier,
+          );
+    const needsApproval = decision === "require_approval";
+    const isCardForFollowUp =
+      needsApproval && permission(installation.permissionTier) !== "require_approval";
+    /** What the plugin has for the owner to read before this call. */
+    const readCard = async (over: PooledConnection) => {
+      if (!needsApproval) return {};
+      const reviewed = otherHints
+        ? undefined
+        : await this.#outgoingMessage(id, over, rawTool, args.sent, options.signal);
+      if (reviewed) return { reviewed };
+      const action = actionReviewOf(rawTool["_meta"]);
+      if (!action) return {};
+      const shown = await this.#readReview(id, over, action, args.sent, options.signal);
+      return {
+        details: actionDetails(shown["_meta"], action.arguments),
+        subject: subjectOf(id.server, action, args.sent),
+      };
+    };
+    let card: Awaited<ReturnType<typeof readCard>> = {};
     if (options.authorize) {
       let refusal: string | undefined;
       let allowed = false;
-      // The owner may take minutes to answer, and the approved call needs this connection.
-      conn.inFlightCalls += 1;
-      this.#clearIdleTimer(conn);
       try {
-        if (decision === "require_approval" && !otherHints)
-          reviewed = await this.#outgoingMessage(id, conn, rawTool, args.sent, options.signal);
-        const action =
-          decision === "require_approval" && !reviewed && actionReviewOf(rawTool["_meta"]);
-        const details =
-          action &&
-          actionDetails(
-            (await this.#readReview(id, conn, action, args.sent, options.signal))["_meta"],
-            action.arguments,
-          );
-        allowed = await options.authorize({
-          plugin: id.plugin,
-          server: id.server,
-          tool,
-          arguments: structuredClone(args.shown),
-          permissionTier: installation.permissionTier,
-          decision,
-          ...reviewed,
-          ...(details && { details }),
-          refuse: (reason) => {
-            refusal = reason;
-          },
-          ...(options.signal && { signal: options.signal }),
+        // The owner may take minutes to answer, and the approved call needs this connection.
+        allowed = await this.#use(conn, "cards", async () => {
+          card = await readCard(conn);
+          const approved = await options.authorize!({
+            plugin: id.plugin,
+            server: id.server,
+            tool,
+            arguments: structuredClone(args.shown),
+            permissionTier: installation.permissionTier,
+            decision,
+            ...(isCardForFollowUp && { isCardForFollowUp }),
+            ...card.reviewed,
+            ...(card.details && { details: card.details }),
+            ...(card.subject && { subject: card.subject }),
+            refuse: (reason) => {
+              refusal = reason;
+            },
+            outcome: ended.promise,
+            ...(options.signal && { signal: options.signal }),
+          });
+          // Calls that got no answer meanwhile may mean that this one would not get one either.
+          if (approved && needsApproval && conn.doubt && isOpen(conn))
+            await awaitWithAbort(this.#settleDoubt(conn), options.signal).catch(() => undefined);
+          return approved;
         });
       } catch (error) {
         if (error instanceof MessageReviewError) {
@@ -1158,9 +1336,6 @@ export class PortableMcpPool {
           throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${reason}`);
         }
         throw error;
-      } finally {
-        conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
-        this.#touchIdleTimer(conn);
       }
       if (options.signal?.aborted) {
         throw new PortableMcpError(`MCP tool "${toolName}" was aborted.`);
@@ -1172,30 +1347,78 @@ export class PortableMcpPool {
             : `MCP tool "${toolName}" was denied by policy or approval.`,
         );
       }
-    } else if (decision === "require_approval") {
+    } else if (needsApproval) {
       throw new PortableMcpError(
         `MCP tool "${toolName}" requires owner approval under "${installation.permissionTier}".`,
       );
     }
 
+    /** For a call that was held back. An approval is good for one try. */
+    const notRun = (reason: string) =>
+      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? " Nothing was sent or done. The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card." : ""}`;
+    /** Throws unless the owner still allows this plugin, over the connection the call would use. */
+    const stillEnabled = async () => {
+      const latestGrant = this.#grants.get(id);
+      const latestInstallation = this.#stateStore.getInstallation(id.plugin);
+      if (
+        latestGrant &&
+        !latestGrant.invalidated &&
+        latestGrant.id === conn.grantId &&
+        latestInstallation?.enabled
+      )
+        return latestInstallation;
+      await this.#closeConnection(conn);
+      throw new PortableMcpError(notRun("The MCP server grant or plugin enablement changed."));
+    };
+    /** What the owner approved only stands under the sign-in and settings they saw it with. */
+    const sameSettings = () => {
+      if (needsApproval && this.#currentEpoch(id) !== epoch)
+        throw new PortableMcpError(notRun("The plugin's sign-in or settings changed meanwhile."));
+    };
+    await stillEnabled();
+    sameSettings();
+    if (needsApproval && conn.doubt && isOpen(conn))
+      throw new PortableMcpError(notRun("The plugin does not answer at the moment."));
+
+    // Nothing has been sent yet, so a connection that was lost can be replaced. An approved call
+    // only moves to the new one if the plugin shows that it would still do exactly the same.
+    if (!isOpen(conn) || conn.dirtyCatalog) {
+      const lost = conn;
+      try {
+        if (needsApproval && !card.reviewed && !card.details)
+          throw new PortableMcpError("Nothing shows whether it would still do the same.");
+        conn = await this.#ensureConnected(id, { signal: options.signal, limitMs });
+        if (
+          conn.grantId !== lost.grantId ||
+          !isDeepStrictEqual(conn.rawTools.get(toolName), rawTool)
+        )
+          throw new PortableMcpError("The plugin changed.");
+        if (needsApproval && conn.actsAs !== lost.actsAs)
+          throw new PortableMcpError("The plugin's sign-in or settings changed meanwhile.");
+        if (!isDeepStrictEqual(await readCard(conn), card))
+          throw new PortableMcpError("What it would do now is not what the owner was shown.");
+        if (options.signal?.aborted) throw new PortableMcpError("The call was cancelled.");
+      } catch (error) {
+        const why = withoutHandedBytes(
+          error instanceof Error ? error.message : String(error),
+          files,
+        );
+        const reason = notRun(
+          `The connection to "${id.plugin}" was lost before the call was made. ${why}`,
+        );
+        throw error instanceof PortableMcpAuthRequiredError
+          ? new PortableMcpAuthRequiredError(id, reason)
+          : new PortableMcpError(reason);
+      }
+    }
+
     // Re-check connection state, grant, enablement, and permission tier immediately before wire execution (TOCTOU guard).
-    const latestGrant = this.#grants.get(id);
-    const latestInstallation = this.#stateStore.getInstallation(id.plugin);
-    if (
-      !latestGrant ||
-      latestGrant.invalidated ||
-      latestGrant.id !== conn.grantId ||
-      !latestInstallation?.enabled
-    ) {
-      await this.evict(id);
-      throw new PortableMcpError("The MCP server grant or plugin enablement changed.");
-    }
-    if (conn.closed || conn.dirtyCatalog) {
-      await this.evict(id);
+    const latestInstallation = await stillEnabled();
+    sameSettings();
+    if (!isOpen(conn) || conn.dirtyCatalog)
       throw new PortableMcpError(
-        `MCP tool "${toolName}" did not run: the connection to "${id.plugin}" was replaced before the call was made.`,
+        notRun(`The connection to "${id.plugin}" was lost before the call was made.`),
       );
-    }
     const latestDecision = permission(latestInstallation.permissionTier);
     if (latestDecision === "require_approval" && decision !== "require_approval") {
       throw new PortableMcpError(
@@ -1212,22 +1435,21 @@ export class PortableMcpPool {
     }
 
     // Once the owner has approved a message, stopping halfway would only hide whether it went out.
-    const signal = reviewed ? undefined : options.signal;
-    const timeoutMs = reviewed
-      ? MAX_CALL_TIMEOUT_MS
-      : Math.min(
-          MAX_CALL_TIMEOUT_MS,
-          Math.max(1_000, options.timeoutMs ?? this.#defaultCallTimeoutMs),
-        );
+    const signal = card.reviewed ? undefined : options.signal;
+    const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
-    conn.inFlightCalls += 1;
-    this.#clearIdleTimer(conn);
+    cameTo = "unknown";
+    const maySend = card.reviewed
+      ? " The owner approved this message and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it."
+      : "";
+    const unreadable = (reason: string) =>
+      `The plugin answered the call "${toolName}", but Overseer cannot use the answer. ${reason}${maySend}`;
     try {
-      options.signal?.throwIfAborted();
-      const result = await conn.client.callTool(
+      const result = await this.#callOnServer(
+        conn,
         { name: rawTool.name, arguments: args.sent },
-        undefined,
-        { timeout: timeoutMs, ...(signal && { signal }) },
+        timeoutMs,
+        signal,
       );
       const durationMs = Math.round(performance.now() - started);
       if (
@@ -1236,8 +1458,10 @@ export class PortableMcpPool {
         result.structuredContent !== undefined &&
         !validator.getValidator(rawTool.outputSchema)(result.structuredContent).valid
       ) {
-        throw new PortableMcpError("The MCP result did not match the declared output schema.");
+        cameTo = "unreadable";
+        throw new PortableMcpError(unreadable("It did not match the declared output schema."));
       }
+      cameTo = result.isError ? "refused" : "done";
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
       // The review tool's own answer says that the owner is looking at the message.
       const unseen =
@@ -1255,65 +1479,188 @@ export class PortableMcpPool {
         durationMs,
       };
     } catch (error) {
-      if (error instanceof PortableMcpAuthRequiredError) {
-        await this.evict(id);
-        throw error;
+      // The server refuses these before it does anything, or was never asked.
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) {
+        cameTo = "not_run";
+        throw needsApproval
+          ? new PortableMcpAuthRequiredError(id, notRun(unauthorized.message))
+          : unauthorized;
       }
-      if (error instanceof UnauthorizedError) {
-        await this.evict(id);
-        throw new PortableMcpAuthRequiredError(id);
+      if (error instanceof PortableMcpSignInChangedError) {
+        cameTo = "not_run";
+        // Its connection is closed now, and the next one uses the new sign-in.
+        if (!needsApproval && !again) return this.#callTool(id, toolName, input, options, true);
+        throw new PortableMcpError(notRun(error.message));
       }
       if (error instanceof PortableMcpError) throw error;
-      // Drop potentially broken transport on failure so the next call reconnects cleanly.
-      await this.evict(id);
       const reason = withoutHandedBytes(
         error instanceof Error ? error.message : String(error),
         files,
       );
-      if (reviewed) {
+      const answer = answerBehind(error);
+      if (answer === "result") {
+        cameTo = "unreadable";
+        throw new PortableMcpError(unreadable(`${reason}.`));
+      }
+      if (answer === "error") {
+        cameTo = "refused";
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" got no answer: ${reason}. The owner approved this message and it may or may not have been sent. Find out which before trying again.`,
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? " The owner approved this message and does not know that yet. Unless the error settles it, find out whether it was sent before trying again: sent twice, it arrives twice." : ""}`,
+        );
+      }
+      if (card.reviewed) {
+        throw new PortableMcpError(
+          `Plugin MCP call "${toolName}" got no answer: ${reason}.${maySend}`,
         );
       }
       throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}`);
+    }
+  }
+
+  /** Counts a use of a connection for as long as it lasts. Nothing else changes these counts. */
+  async #use<T>(
+    conn: PooledConnection,
+    use: "calls" | "cards",
+    work: () => Promise<T>,
+  ): Promise<T> {
+    conn[use] += 1;
+    this.#clearIdleTimer(conn);
+    try {
+      return await work();
     } finally {
-      conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
+      conn[use] -= 1;
+      if (conn.stuck && conn.calls === 0) void this.#closeConnection(conn);
       this.#touchIdleTimer(conn);
+    }
+  }
+
+  /**
+   * Makes one request over a connection. Others may be using it, or have a card with the owner, so
+   * a failure only closes it when the connection itself no longer works.
+   */
+  #call<T>(
+    conn: PooledConnection,
+    send: () => Promise<T>,
+    signal: AbortSignal | undefined,
+  ): Promise<T> {
+    return this.#use(conn, "calls", async () => {
+      try {
+        const answer = await makeCall(send, signal);
+        this.#trust(conn);
+        return answer;
+      } catch (error) {
+        // A caller's own deadline tells as much about the server as the limit on the call.
+        if (ranOutOfTime(signal?.aborted ? signal.reason : error))
+          conn.doubt ??= Promise.withResolvers();
+        const broken =
+          !isOpen(conn) || !(signal?.aborted || ranOutOfTime(error) || leavesConnection(error));
+        if (broken && !conn.closed) await this.#closeConnection(conn);
+        throw error;
+      }
+    });
+  }
+
+  async #callOnServer(
+    conn: PooledConnection,
+    params: Parameters<Client["callTool"]>[0],
+    timeout: number,
+    signal: AbortSignal | undefined,
+  ) {
+    const send = () =>
+      conn.client.callTool(params, undefined, { timeout, ...(signal && { signal }) });
+    try {
+      return await this.#call(conn, send, signal);
+    } catch (error) {
+      // A server that passes calls on may answer like this for ever once it has lost the other one.
+      if (error instanceof McpError && !signal?.aborted) conn.doubt ??= Promise.withResolvers();
+      throw error;
+    }
+  }
+
+  /** The server answers, so its connection is as good as any other. */
+  #trust(conn: PooledConnection): void {
+    conn.doubt?.resolve();
+    conn.doubt = undefined;
+    // Another connection may have taken its place, and then it still ends with its last call.
+    conn.stuck &&= this.#connections.get(conn.key) !== conn;
+  }
+
+  /** Asks a doubtful server whether it still answers. Everyone who wants to know shares this. */
+  #settleDoubt(conn: PooledConnection): Promise<void> {
+    if (!conn.doubt || conn.stuck) return Promise.resolve();
+    return (conn.asking ??= this.#ask(conn, conn.doubt.promise).finally(() => {
+      conn.asking = undefined;
+    }));
+  }
+
+  async #ask(conn: PooledConnection, settled: Promise<void>): Promise<void> {
+    // A busy server may answer late, so the question stays open for as long as a call may take.
+    const answered = makeCall(() => conn.client.ping({ timeout: MAX_CALL_TIMEOUT_MS })).then(
+      () => this.#trust(conn),
+      (error) => {
+        if (error instanceof McpError && error.code === ErrorCode.MethodNotFound) this.#trust(conn);
+      },
+    );
+    const late = Promise.withResolvers<void>();
+    const timer = setTimeout(late.resolve, PING_TIMEOUT_MS);
+    await Promise.race([answered, settled, late.promise]);
+    clearTimeout(timer);
+    if (!conn.doubt || conn.closed) return;
+
+    conn.stuck = true;
+    if (conn.calls === 0) void this.#closeConnection(conn);
+    // A plugin's program may own a file, a port or a session, so it never runs twice. It stays
+    // here, and calls wait until it answers or has ended.
+    else if (conn.transport instanceof StreamableHTTPClientTransport)
+      this.#connections.delete(conn.key);
+  }
+
+  /** Waits, no longer than a call may take, until a stuck server answers or its connection ends. */
+  async #waitForStuck(
+    conn: PooledConnection,
+    signal: AbortSignal | undefined,
+    limitMs: number,
+  ): Promise<void> {
+    const late = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      const { plugin, server } = conn.id;
+      late.reject(
+        new PortableMcpError(
+          `Plugin MCP server "${plugin}/${server}" does not answer, and other calls still wait for it. This one was not made.`,
+        ),
+      );
+    }, limitMs);
+    try {
+      await awaitWithAbort(Promise.race([conn.doubt?.promise, late.promise]), signal);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   /** Close and evict one pooled server (or all servers belonging to a plugin). */
   async evict(id: PortableMcpServerId | { plugin: string }): Promise<void> {
-    const targets: PooledConnection[] = [];
     if ("server" in id) {
       const key = serverKey(id);
       this.#evictEpoch.set(key, (this.#evictEpoch.get(key) ?? 0) + 1);
       this.#connecting.delete(key);
-      const conn = this.#connections.get(key);
-      if (conn) targets.push(conn);
     } else {
       this.#pluginEvictEpoch.set(id.plugin, (this.#pluginEvictEpoch.get(id.plugin) ?? 0) + 1);
       for (const [key] of this.#connecting) {
         if (key.startsWith(`${id.plugin}\0`)) this.#connecting.delete(key);
       }
-      for (const conn of this.#connections.values()) {
-        if (conn.id.plugin === id.plugin) targets.push(conn);
-      }
     }
+    const targets = [...this.#unended].filter(
+      (conn) => conn.id.plugin === id.plugin && (!("server" in id) || conn.id.server === id.server),
+    );
     await Promise.all(targets.map((conn) => this.#closeConnection(conn)));
   }
 
   /** Close and evict all currently active connections without closing the pool itself. */
   async evictAll(): Promise<void> {
-    const targets = [...this.#connections.values()];
-    for (const key of this.#connecting.keys()) {
-      this.#evictEpoch.set(key, (this.#evictEpoch.get(key) ?? 0) + 1);
-    }
-    for (const conn of targets) {
-      this.#evictEpoch.set(conn.key, (this.#evictEpoch.get(conn.key) ?? 0) + 1);
-    }
+    this.#evictAllEpoch += 1;
     this.#connecting.clear();
-    await Promise.all(targets.map((conn) => this.#closeConnection(conn)));
+    await Promise.all([...this.#unended].map((conn) => this.#closeConnection(conn)));
   }
 
   /** Tear down every active MCP connection, await in-flight connects, and clear all idle timers. */
@@ -1321,10 +1668,9 @@ export class PortableMcpPool {
     this.#closed = true;
     const inflight = [...this.#allConnecting];
     this.#connecting.clear();
-    const all = [...this.#connections.values()];
     this.#connections.clear();
     await Promise.all([
-      ...all.map((conn) => this.#closeConnection(conn)),
+      ...[...this.#unended].map((conn) => this.#end(conn)),
       Promise.allSettled(inflight),
     ]);
   }
@@ -1335,13 +1681,15 @@ export class PortableMcpPool {
 
   #currentEpoch(id: PortableMcpServerId): number {
     return (
-      (this.#evictEpoch.get(serverKey(id)) ?? 0) + (this.#pluginEvictEpoch.get(id.plugin) ?? 0)
+      this.#evictAllEpoch +
+      (this.#evictEpoch.get(serverKey(id)) ?? 0) +
+      (this.#pluginEvictEpoch.get(id.plugin) ?? 0)
     );
   }
 
   async #ensureConnected(
     id: PortableMcpServerId,
-    options: { forceRefreshCatalog?: boolean; signal?: AbortSignal } = {},
+    options: { forceRefreshCatalog?: boolean; signal?: AbortSignal; limitMs?: number } = {},
   ): Promise<PooledConnection> {
     if (this.#closed) throw new PortableMcpError("The MCP pool is closed.");
     const grant = this.#grants.get(id);
@@ -1354,16 +1702,31 @@ export class PortableMcpPool {
     const key = serverKey(id);
     const existing = this.#connections.get(key);
     if (existing && !existing.closed) {
-      if (
+      const current =
         existing.grantId === grant.id &&
         existing.transportRevision === grant.transportRevision &&
+        isOpen(existing) &&
         !existing.dirtyCatalog &&
-        !options.forceRefreshCatalog
-      ) {
+        !options.forceRefreshCatalog;
+      if (current && !existing.doubt) {
         this.#touchIdleTimer(existing);
         return existing;
       }
-      await awaitWithAbort(this.#closeConnection(existing), options.signal);
+      if (current && existing.calls + existing.cards > 0) {
+        await awaitWithAbort(this.#settleDoubt(existing), options.signal);
+        if (existing.stuck && this.#connections.get(key) === existing)
+          await this.#waitForStuck(
+            existing,
+            options.signal,
+            options.limitMs ?? this.#defaultCallTimeoutMs,
+          );
+      } else {
+        const closed = this.#closeConnection(existing);
+        // A server that is stuck can take long to end. `#connect` waits if it has to.
+        if (!existing.doubt) await awaitWithAbort(closed, options.signal);
+      }
+      // Another call may have connected again meanwhile, and has then read the tools too.
+      return this.#ensureConnected(id, { signal: options.signal, limitMs: options.limitMs });
     }
 
     const epoch = this.#currentEpoch(id);
@@ -1391,6 +1754,15 @@ export class PortableMcpPool {
     initialGrant: NonNullable<ReturnType<PortableMcpGrants["get"]>>,
     connectEpoch: number,
   ): Promise<PooledConnection> {
+    // The last process may still hold a file, a port or a session that the next one needs.
+    await Promise.all(
+      [...this.#unended]
+        .filter(
+          (conn) => conn.key === serverKey(id) && conn.transport instanceof StdioClientTransport,
+        )
+        .map((conn) => this.#closeConnection(conn)),
+    );
+    if (this.#closed) throw new PortableMcpError("The MCP pool is closed.");
     const resolved = await resolvePortableMcpTarget(id, this.#stateDirectory, this.#roots).catch(
       () => undefined,
     );
@@ -1413,6 +1785,7 @@ export class PortableMcpPool {
     );
 
     let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
+    let actsAs: string;
     let dirtyCatalog = false;
     let sniffedInitialize = false;
     let sniffedSupportsEvents = false;
@@ -1440,6 +1813,7 @@ export class PortableMcpPool {
           throw new PortableMcpError("The MCP transport changed. Enable the server again.");
         }
         const resolvedEnv = await this.#resolveSecretsInRecord(id, target.env, "env");
+        actsAs = fingerprint(resolvedEnv);
         transport = new StdioClientTransport({
           command: staged.command,
           args: target.args,
@@ -1472,9 +1846,11 @@ export class PortableMcpPool {
               oauth: target.oauth,
             })
           : undefined;
-        if (target.oauth && authProvider && !(await authProvider.tokens())) {
+        // From here on the connection keeps to this sign-in.
+        if (authProvider && !(await authProvider.tokens()) && target.oauth) {
           throw new PortableMcpAuthRequiredError(id);
         }
+        actsAs = fingerprint([authProvider?.usedSignIn ?? null, resolvedHeaders]);
         const eventsFetch = createMcpEventsFetch({
           baseFetch: preferLocalCamKontrol(id, target, this.#fetch),
           timeoutMs: this.#defaultCallTimeoutMs,
@@ -1484,7 +1860,7 @@ export class PortableMcpPool {
             if (supported) sniffedSupportsEvents = true;
           },
         });
-        transport = new StreamableHTTPClientTransport(new URL(target.url), {
+        transport = new CallHttpTransport(new URL(target.url), {
           requestInit: { headers: resolvedHeaders },
           ...(authProvider && { authProvider }),
           fetch: authProvider
@@ -1493,6 +1869,7 @@ export class PortableMcpPool {
         });
       }
 
+      noteAnswers(transport);
       await client.connect(transport, {
         timeout: LIST_TOOLS_TIMEOUT_MS,
       });
@@ -1564,10 +1941,14 @@ export class PortableMcpPool {
         client,
         transport,
         stagedCleanup: staged?.cleanup,
-        inFlightCalls: 0,
+        calls: 0,
+        cards: 0,
         closed: false,
         dirtyCatalog,
+        actsAs,
+        stuck: false,
       };
+      this.#unended.add(conn);
       if (this.#closed || this.#currentEpoch(id) !== connectEpoch) {
         await this.#closeConnection(conn);
         throw new PortableMcpError(
@@ -1583,9 +1964,8 @@ export class PortableMcpPool {
       }
       await client.close().catch(() => undefined);
       await staged?.cleanup().catch(() => undefined);
-      if (error instanceof UnauthorizedError) {
-        throw new PortableMcpAuthRequiredError(id);
-      }
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) throw unauthorized;
       if (error instanceof PortableMcpError) throw error;
       if (error instanceof OnePasswordError) {
         throw new PortableMcpError(error.message);
@@ -1645,27 +2025,16 @@ export class PortableMcpPool {
     work: () => Promise<T>,
     options: { signal?: AbortSignal; secret?: string } = {},
   ): Promise<T> {
-    conn.inFlightCalls += 1;
-    this.#clearIdleTimer(conn);
     try {
-      return await work();
+      return await this.#call(conn, work, options.signal);
     } catch (error) {
       if (options.signal?.aborted) {
         throw new PortableMcpError(`MCP ${label} was aborted.`);
       }
-      if (error instanceof PortableMcpAuthRequiredError) {
-        await this.evict(id);
-        throw error;
-      }
-      if (error instanceof UnauthorizedError) {
-        await this.evict(id);
-        throw new PortableMcpAuthRequiredError(id);
-      }
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) throw unauthorized;
       if (error instanceof PortableMcpError) throw error;
       if (error instanceof McpError) {
-        if (error.code === ErrorCode.ConnectionClosed) {
-          await this.evict(id);
-        }
         throw new PortableMcpEventError(
           scrubEventErrorText(`Plugin MCP ${label} failed: ${error.message}`, options.secret),
           {
@@ -1674,16 +2043,12 @@ export class PortableMcpPool {
           },
         );
       }
-      await this.evict(id);
       throw new PortableMcpError(
         scrubEventErrorText(
           `Plugin MCP ${label} failed: ${error instanceof Error ? error.message : String(error)}`,
           options.secret,
         ),
       );
-    } finally {
-      conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
-      this.#touchIdleTimer(conn);
     }
   }
 
@@ -1736,16 +2101,32 @@ export class PortableMcpPool {
 
   #touchIdleTimer(conn: PooledConnection): void {
     this.#clearIdleTimer(conn);
-    if (conn.closed || this.#closed || conn.inFlightCalls > 0) return;
+    if (conn.closed || this.#closed || conn.calls + conn.cards > 0) return;
     conn.idleTimer = setTimeout(() => {
       void this.#closeConnection(conn);
     }, this.#idleTtlMs);
     conn.idleTimer.unref?.();
   }
 
+  /**
+   * Takes a connection out of use and waits until nothing of it is in the way of the next one: a
+   * program has to be gone. A remote server only has to be told, while the sign-in for that is still
+   * there. Its answer changes nothing here and can take as long as a call may, so only closing the
+   * pool waits for it.
+   */
   async #closeConnection(conn: PooledConnection): Promise<void> {
-    if (conn.closed) return;
+    const ended = this.#end(conn);
+    const { transport } = conn;
+    await (transport instanceof CallHttpTransport ? Promise.race([ended, transport.left]) : ended);
+  }
+
+  /** Ends a connection. Ending it again waits for the same end, also when nobody else did. */
+  #end(conn: PooledConnection): Promise<void> {
     conn.closed = true;
+    return (conn.ending ??= this.#endConnection(conn).finally(() => this.#unended.delete(conn)));
+  }
+
+  async #endConnection(conn: PooledConnection): Promise<void> {
     if (conn.idleTimer) {
       clearTimeout(conn.idleTimer);
       conn.idleTimer = undefined;
@@ -1753,6 +2134,7 @@ export class PortableMcpPool {
     if (this.#connections.get(conn.key) === conn) {
       this.#connections.delete(conn.key);
     }
+    conn.doubt?.resolve();
     if (conn.transport instanceof StreamableHTTPClientTransport) {
       await conn.transport.terminateSession().catch(() => undefined);
     }

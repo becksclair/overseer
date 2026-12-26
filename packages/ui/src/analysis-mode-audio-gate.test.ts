@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createAnalysisModeAudioGate,
   type AnalysisAudioGatePhase,
 } from "./analysis-mode-audio-gate.ts";
+
+ownClock();
 
 describe("createAnalysisModeAudioGate", () => {
   test("keeps startup greeting unmuted, closes after greeting finishes, pre-opens for readout, and fails open on exit", () => {

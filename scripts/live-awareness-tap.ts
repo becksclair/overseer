@@ -10,6 +10,8 @@ export type Appended = {
   providerSessionId: string;
   kind: string;
   eventId: string;
+  /** Of the handoff that it went out for. Recordings from before it was kept do not have it. */
+  delegationId?: string | null;
   content: string;
 };
 
@@ -36,7 +38,12 @@ if (log) {
   prototype.send = function (...args) {
     const providerSessionId = sessionOf(this);
     if (providerSessionId && typeof args[0] === "string") {
-      const frame = JSON.parse(args[0]) as { type?: string; event_id: string; content: string };
+      const frame = JSON.parse(args[0]) as {
+        type?: string;
+        event_id: string;
+        delegation_id?: string | null;
+        content: string;
+      };
       const kind = /^session\.(thinking|instructions|commentary)\.append$/.exec(
         frame.type ?? "",
       )?.[1];
@@ -46,6 +53,7 @@ if (log) {
           providerSessionId,
           kind,
           eventId: frame.event_id,
+          delegationId: frame.delegation_id ?? null,
           content: frame.content,
         });
     }

@@ -17,6 +17,7 @@ import { basename, join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import { AttachmentStore } from "./attachments.ts";
 import { Ledger, type EventDraft } from "./ledger.ts";
+import { decodesHeic, HEIC_PHOTO, sharp } from "./photo-fixture.ts";
 import { startBoundSession } from "./test-support.ts";
 
 const roots: string[] = [];
@@ -524,6 +525,80 @@ describe("daemon attachment spool", () => {
       ledger.close();
     }
   });
+
+  test.skipIf(!sharp || !decodesHeic)(
+    "a HEIC photo is kept beside its JPEG, checked, and removed with it",
+    async () => {
+      const { ledger, epoch, store } = setup();
+      const upload = () =>
+        store.upload({
+          sessionId: "session-1",
+          ownerId: "desktop-client",
+          epoch,
+          filename: "IMG_1.heic",
+          body: body(new Uint8Array(HEIC_PHOTO)),
+        });
+      const [sent, dropped] = [await upload(), await upload()];
+      expect(sent).toMatchObject({ filename: "IMG_1.heic.jpg", mime: "image/jpeg" });
+      const command = task(epoch, [sent.id]);
+      ledger.commitCommand(
+        command,
+        () => [accepted(command.commandId)],
+        undefined,
+        undefined,
+        "desktop-client",
+      );
+      const files = (id: string) => readdirSync(store.root).filter((name) => name.includes(id));
+      expect(files(dropped.id)).toHaveLength(2);
+      await store.remove(dropped.id, "session-1", "desktop-client", epoch);
+      expect(files(dropped.id)).toEqual([]);
+
+      const shown = await store.submitted("session-1", sent.id);
+      expect(shown).toMatchObject({ filename: "IMG_1.heic.jpg", mime: "image/jpeg" });
+      const original = await store.submitted("session-1", sent.id, true);
+      expect(original).toMatchObject({ filename: "IMG_1.heic", mime: "image/heic" });
+      expect(original!.bytes.equals(HEIC_PHOTO)).toBe(true);
+      writeFileSync(
+        join(
+          store.root,
+          files(sent.id).find((name) => name !== sent.id)!,
+        ),
+        "changed",
+      );
+      await expect(store.submitted("session-1", sent.id, true)).rejects.toThrow("integrity");
+      await store.close();
+      ledger.close();
+    },
+  );
+
+  test.skipIf(!sharp || !decodesHeic)(
+    "a conversation deleted while a HEIC photo is recorded leaves nothing behind",
+    async () => {
+      const { ledger, epoch, store } = setup();
+      const register = ledger.registerAttachment.bind(ledger);
+      let swept: Promise<void> | undefined;
+      ledger.registerAttachment = (record) => {
+        register(record);
+        queueMicrotask(() => {
+          ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("session-1");
+          swept = store.sweep();
+        });
+      };
+      await store
+        .upload({
+          sessionId: "session-1",
+          ownerId: "desktop-client",
+          epoch,
+          filename: "IMG_1.heic",
+          body: body(new Uint8Array(HEIC_PHOTO)),
+        })
+        .catch(() => undefined);
+      await swept;
+      expect(readdirSync(store.root)).toEqual([]);
+      await store.close();
+      ledger.close();
+    },
+  );
 
   test("streams, sniffs, atomically binds in order, and resolves verified bytes", async () => {
     const { ledger, epoch, store } = setup();

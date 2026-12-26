@@ -14,6 +14,7 @@ import {
   findBrainEvidence,
   installBrainHistory,
 } from "./brain-evidence.ts";
+import { isToldTask } from "../source-labels.ts";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
 
 /** Where an owner request can come from: her apps, or a voice call on any supported provider. */
@@ -78,7 +79,8 @@ export function openHistory(ledgerPath: string, statePath: string) {
         AND NOT EXISTS (SELECT 1 FROM ledger.delegation_steers s
           WHERE s.session_id = d.session_id AND s.task_id = d.task_id
             AND s.state IN ('dispatching', 'completed', 'indeterminate'))
-        AND NOT EXISTS (SELECT 1 FROM ledger.deletion_operation_sessions s WHERE s.session_id = e.session_id);
+        AND NOT EXISTS (SELECT 1 FROM ledger.deletion_operation_sessions s WHERE s.session_id = e.session_id)
+        AND ${isToldTask(db)};
       CREATE TEMP VIEW tasks AS SELECT * FROM eligibleEvents
         WHERE (eventType = 'TaskCompleted' AND sourceRef GLOB 't3:?*:completed:completed')
            OR (eventType = 'TaskFailed' AND sourceRef GLOB 't3:?*:failed:failed');

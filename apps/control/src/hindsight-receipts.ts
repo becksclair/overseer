@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { skipSpeech } from "./hindsight-live.ts";
 import { hindsightDocumentId } from "./hindsight-memory.ts";
 
 export type HindsightScope = { sessionId: string; threadGeneration: number };
@@ -104,6 +105,7 @@ export class HindsightReceipts {
     this.database
       .transaction(() => {
         if (this.captureDestination() === destination) return;
+        if (destination !== null) skipSpeech(this.database);
         if (destination !== null)
           this.database.exec(`
           INSERT INTO hindsight_capture_cursors (session_id, thread_generation, sequence)
@@ -112,7 +114,8 @@ export class HindsightReceipts {
           JOIN operator_thread_bindings binding
             ON binding.voice_session_id = entry.voice_session_id
               AND binding.thread_generation = entry.thread_generation
-          WHERE binding.status = 'active' AND binding.driver = 'brain'
+          -- Also of threads that went on in another one, whose turns can still wait.
+          WHERE binding.driver = 'brain'
           GROUP BY entry.voice_session_id, entry.thread_generation
           ON CONFLICT (session_id, thread_generation) DO UPDATE
             SET sequence = MAX(sequence, excluded.sequence)
@@ -133,6 +136,28 @@ export class HindsightReceipts {
       `)
         .get(sessionId, threadGeneration)?.sequence ?? 0
     );
+  }
+
+  /** Passes everything stored so far without sending it. What was said since a Reset stays. */
+  skipCapture({ sessionId, threadGeneration }: HindsightScope) {
+    this.database
+      .query(`
+      INSERT INTO hindsight_capture_cursors (session_id, thread_generation, sequence)
+      SELECT voice_session_id, thread_generation, MAX(sequence) FROM brain_transcript_entries
+      WHERE voice_session_id = ? AND thread_generation = ?
+      GROUP BY voice_session_id, thread_generation
+      ON CONFLICT (session_id, thread_generation) DO UPDATE
+        SET sequence = MAX(sequence, excluded.sequence)
+    `)
+      .run(sessionId, threadGeneration);
+    const hasSpeech = this.database
+      .query(`
+        SELECT 1 FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND thread_generation = ? AND lane = 'work'
+          AND status = 'active'
+      `)
+      .get(sessionId, threadGeneration);
+    if (hasSpeech) skipSpeech(this.database, sessionId);
   }
 
   captureTime({ sessionId, threadGeneration }: HindsightScope, sequence: number) {
@@ -196,6 +221,51 @@ export class HindsightReceipts {
       FROM hindsight_retain_receipts WHERE request_id = ?
     `)
       .get(id);
+  }
+
+  /**
+   * Which of these statements were spoken on a call, by the ID of their request and when they were
+   * said, however that time is written. One is left out if the ledger no longer has what was said,
+   * or never knew it.
+   */
+  spoken(statements: readonly { id: string; at: string }[]): ReadonlySet<string> {
+    const spoken = new Set<string>();
+    if (!statements.length) return spoken;
+    const kept = this.database
+      .query<{ id: string; sessionId: string }, [string]>(`
+        SELECT request_id AS id, session_id AS sessionId FROM hindsight_retain_receipts
+        WHERE origin = 'capture' AND request_id IN (SELECT value FROM json_each(?))
+      `)
+      .all(JSON.stringify(statements.map(({ id }) => id)));
+    const saidAt = new Map(statements.map(({ id, at }) => [id, Date.parse(at)]));
+    for (const sessionId of new Set(kept.map((record) => record.sessionId))) {
+      const records = kept.filter((record) => record.sessionId === sessionId);
+      // A stretch of a call has the time of its first turn, and a request that of its record.
+      const wanted = records.flatMap(({ id }) => {
+        const at = saidAt.get(id)!;
+        return Number.isNaN(at) ? [] : [new Date(at).toISOString()];
+      });
+      const times = new Set(
+        this.database
+          .query<{ at: string }, [string, string]>(`
+            SELECT created_at AS at FROM session_events
+            WHERE session_id = ?1 AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+              AND event_id >= 'voice:' AND event_id < 'voice;'
+              AND created_at IN (SELECT value FROM json_each(?2))
+            UNION
+            SELECT committed_at FROM brain_transcript_entries
+            WHERE voice_session_id = ?1 AND capture_role = 'user'
+              AND committed_at IN (SELECT value FROM json_each(?2))
+              AND payload ->> '$.commandId' IN (
+                SELECT command_id FROM delegations WHERE session_id = ?1
+                UNION SELECT steer_id FROM delegation_steers WHERE session_id = ?1)
+          `)
+          .all(sessionId, JSON.stringify(wanted))
+          .map(({ at }) => Date.parse(at)),
+      );
+      for (const { id } of records) if (times.has(saidAt.get(id)!)) spoken.add(id);
+    }
+    return spoken;
   }
 
   settle(id: string, status: RetainOutcome) {

@@ -342,8 +342,10 @@ describe("runPhoneLineBridgeCli", () => {
     abortController.abort();
     await until(() => peerClosed && endCallBodies.length === 1);
     expect(endCallBodies[0]).toEqual({ sessionId: "cli-sess-1", connectionEpoch: 7 });
-    expect(runner.bridge.gateway.isConnected).toBe(false);
+    await until(() => !runner.bridge.gateway.isConnected);
 
+    // A poll that was on its way arrives before this does.
+    await fetch(`http://127.0.0.1:${overseerServer.port}/`);
     const pollsAfterStop = pollCount;
     await Bun.sleep(130);
     expect(pollCount).toBe(pollsAfterStop);
@@ -494,7 +496,8 @@ describe("runPhoneLineBridgeCli", () => {
 
     const allocator = createOverseerControlSessionAllocator({
       overseerUrl: `http://127.0.0.1:${server.port}`,
-      timeoutMs: 5_000,
+      // Only the answer can end an allocation.
+      timeoutMs: 2 ** 31 - 1,
     });
     cleanups.push(() => allocator.closeAll());
 
@@ -517,7 +520,6 @@ describe("runPhoneLineBridgeCli", () => {
     second.release();
 
     rejectNextStart = true;
-    const startedAt = Date.now();
     await expect(
       allocator.allocate({
         state: "active",
@@ -526,7 +528,6 @@ describe("runPhoneLineBridgeCli", () => {
         direction: "inbound",
       }),
     ).rejects.toThrow("Simulated session rejection");
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 
   it("keeps an error listener on control sockets after ack so post-ack socket resets never crash", async () => {

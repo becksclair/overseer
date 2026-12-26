@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { createMacInputRegionController, type MacBubbleWindow } from "./macos-input-regions.ts";
+
+ownClock();
 
 function fakeWindow() {
   const calls: boolean[] = [];

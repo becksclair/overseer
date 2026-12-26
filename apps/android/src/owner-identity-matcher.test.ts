@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   DEFAULT_SFACE_MODEL_NAME,
   FACE_CROP_PIXELS,
@@ -65,6 +66,8 @@ function makeFakeSfaceEmbedder(vectorByRed: Record<number, readonly number[]>) {
 const LEFT_BOX: OwnerFaceBox = { xMin: 0.05, yMin: 0.2, xMax: 0.28, yMax: 0.65 };
 const CENTER_BOX: OwnerFaceBox = { xMin: 0.38, yMin: 0.2, xMax: 0.62, yMax: 0.65 };
 const RIGHT_BOX: OwnerFaceBox = { xMin: 0.72, yMin: 0.2, xMax: 0.95, yMax: 0.65 };
+
+ownClock();
 
 describe("createMobileOwnerIdentityMatcher", () => {
   test("zero faces stay idle and only a verified solo owner is posted", async () => {
@@ -612,7 +615,7 @@ describe("createMobileOwnerIdentityMatcher", () => {
     } finally {
       rmSync(dist, { recursive: true, force: true });
     }
-  }, 60_000);
+  });
 
   test("dispose() mid-loadEmbedderModel() aborts cleanly without creating an embedder or sending a hint", async () => {
     let resolveModel!: (value: { embedderBytes: Uint8Array }) => void;

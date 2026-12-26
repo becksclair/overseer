@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import {
   assertNotUntrustedPluginScope,
   loadNodeReplSkillGuidance,
@@ -417,19 +418,18 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     const ok = await pool.evalJs("idle-reap-sess", { code: 'nodeRepl.write("hi");' });
     expect(ok.text.trim()).toBe("hi");
     expect(pool.getStatus("idle-reap-sess").running).toBe(true);
-    await Bun.sleep(220);
-    expect(pool.getStatus("idle-reap-sess").running).toBe(false);
+    await until(() => !pool.getStatus("idle-reap-sess").running);
 
     // Queued call rejects instead of spawning an orphan kernel when closeSession runs.
     const p1 = pool
       .evalJs("close-race", {
-        code: 'await new Promise((r) => setTimeout(r, 300)); nodeRepl.write("1");',
+        code: "await new Promise(() => {});",
       })
       .catch((error: unknown) => error);
     const p2 = pool
       .evalJs("close-race", { code: 'nodeRepl.write("2");' })
       .catch((error: unknown) => error);
-    await Bun.sleep(30);
+    await until(() => pool.getStatus("close-race").running);
     await pool.closeSession("close-race");
     expect(await p1).toBeInstanceOf(Error);
     const err2 = await p2;

@@ -1,7 +1,7 @@
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { FakeSocket } from "@overseer/provider-openai/testing";
 
-type GatewayOptions = ConstructorParameters<typeof OpenAiLiveGateway>[0];
+export type GatewayOptions = ConstructorParameters<typeof OpenAiLiveGateway>[0];
 type Message = Record<string, any>;
 
 const authorization = "Bearer local-token";

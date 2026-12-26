@@ -17,7 +17,7 @@ export type AnalysisCallControls = {
 export function analysisRequestElements(root: ParentNode) {
   return Array.from(
     root.querySelectorAll<HTMLElement>(
-      "#question, #approval, #action-approval-root, #draft-card-root, #reminder-pause-root, #reminder-create-root, #reminder-move-root",
+      "#question, #approval, #action-approval-root, #draft-card-root, #owner-cards-root, #reminder-pause-root, #reminder-create-root, #reminder-move-root",
     ),
   );
 }

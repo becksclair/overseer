@@ -279,7 +279,7 @@ test("PluginSubagentRuntime auto-loads single-skill plugins, warms MCP lazily vi
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("codemode store() and load() persist across a runtime rebuilt from SQLite after a restart", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-plugin-store-"));
@@ -421,7 +421,7 @@ test("codemode store() and load() persist across a runtime rebuilt from SQLite a
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("PluginSubagentRuntime never exposes op_list_items or op_resolve_secret and denies direct invocation", async () => {
   using mock = startMockMcpServer();
@@ -513,7 +513,7 @@ test("PluginSubagentRuntime never exposes op_list_items or op_resolve_secret and
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("PluginSubagentRuntime gates single-skill init override on firstLoad and isolates interrupted turns via turnEpoch", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-plugin-rt-epoch-"));
@@ -607,7 +607,7 @@ test("PluginSubagentRuntime gates single-skill init override on firstLoad and is
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("PluginSubagentRuntime preloads spawn skill hints on turn 0 and selectively inlines skill tools for large catalogs", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-plugin-rt-large-"));
@@ -774,7 +774,7 @@ test("PluginSubagentRuntime preloads spawn skill hints on turn 0 and selectively
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("live steering pins the video's native session, even if the worker supplies another", () => {
   for (const tool of ["camera_nudge", "camera_look_at", "camera_inspect"]) {

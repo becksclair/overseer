@@ -13,11 +13,20 @@ final class ControlResume {
     int epoch;
     boolean established;
     boolean ready;
+    /** Only looks after something in this session, so that it does not become the one to go on with. */
+    private final boolean visit;
     private boolean hasSessionFrame;
     private boolean calendarRequested;
+    /** The server reads the owner's answers to invitations. An older one refuses a calendar with them. */
+    boolean calendarAnswers;
     private int attempts;
 
     ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence) {
+        this(sessionId, provider, voiceCallId, afterSequence, false);
+    }
+
+    ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence, boolean visit) {
+        this.visit = visit;
         this.sessionId = sessionId;
         this.provider = provider;
         this.voiceCallId = voiceCallId;
@@ -28,6 +37,7 @@ final class ControlResume {
         ready = false;
         hasSessionFrame = false;
         calendarRequested = false;
+        calendarAnswers = false;
     }
 
     JSONObject bootstrap(String mode, String phoneName, WearCallBinding wrist) throws JSONException {
@@ -35,8 +45,10 @@ final class ControlResume {
             .put("provider", provider).put("owner", "android").put("afterSequence", sequence)
             .put("actionApprovalCards", 1).put("pluginApprovalCards", 1)
             .put("messageApprovalCards", 1).put("chatApprovalCards", 1)
-            .put("approvalFilePreviews", 2).put("draftCards", 1)
+            .put("chatRepeatWarnings", 1)
+            .put("longApprovalCards", 1).put("approvalFilePreviews", 2).put("draftCards", 1).put("conversationCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
+        if (visit) message.put("visit", true);
         // The phone can join for text and actions while the same call still uses wrist audio.
         if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))
             return message.put("voiceCallId", wrist.call());
@@ -47,7 +59,8 @@ final class ControlResume {
                 .put("name", phoneName)
                 .put("timeZone", java.util.TimeZone.getDefault().getID())
         );
-        if (voiceCallId != null && "openai".equals(provider)) message.put("callCalendar", 1);
+        if (voiceCallId != null && "openai".equals(provider))
+            message.put("callCalendar", 1).put("callCalendarAnswers", 1);
         if (voiceCallId != null) message.put("voiceCallId", voiceCallId);
         return message;
     }
@@ -58,6 +71,7 @@ final class ControlResume {
         calendarRequested = recipient != null && recipient.equals(frame.optString("recipientId")) &&
             Integer.valueOf(1).equals(frame.opt("callCalendar")) &&
             "openai".equals(provider) && voiceCallId != null && !voiceCallId.isBlank();
+        calendarAnswers = calendarRequested && Integer.valueOf(1).equals(frame.opt("callCalendarAnswers"));
         return true;
     }
 
@@ -94,11 +108,6 @@ final class ControlResume {
 
     boolean canResume(boolean foreground, boolean ownsService) {
         return established && (foreground || (voiceCallId != null && ownsService));
-    }
-
-    /** A voice call has its own foreground service, so only a live text connection can stay. */
-    boolean canStayAway() {
-        return ready && voiceCallId == null;
     }
 
     boolean ownsMedia(String id, int frameEpoch, String serviceId, boolean ownsService) {

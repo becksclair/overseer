@@ -177,18 +177,41 @@ export const pluginSecretAccessRequestSchema = z.strictObject({
 });
 export type PluginSecretAccessRequest = z.infer<typeof pluginSecretAccessRequestSchema>;
 
+const scopeReviewId = z.string().regex(/^[a-f0-9]{64}$/);
+
 export const pluginOAuthStartRequestSchema = z.strictObject({
   plugin: pluginNameSchema,
   server: z.string().trim().min(1).max(120),
   readOnly: z.boolean().optional(),
+  scopeApproval: scopeReviewId.optional(),
+  scopeDecline: scopeReviewId.optional(),
   force: z.boolean().optional(),
 });
 export type PluginOAuthStartRequest = z.infer<typeof pluginOAuthStartRequestSchema>;
+
+// OAuth scope-token (RFC 6749 §3.3), bounded like the plugin's own scope declarations.
+export const pluginAdditionalScopesSchema = z
+  .array(
+    z
+      .string()
+      .regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/)
+      .max(128),
+  )
+  .min(1)
+  .max(32)
+  .refine((scopes) => scopes.join(" ").length <= 1024);
 
 export const pluginOAuthStartResponseSchema = z.strictObject({
   plugin: pluginNameSchema,
   server: z.string().min(1).max(120),
   alreadyAuthorized: z.boolean(),
+  scopeReview: z
+    .strictObject({
+      additional: pluginAdditionalScopesSchema,
+      readOnly: z.boolean(),
+      approval: scopeReviewId,
+    })
+    .optional(),
   authorizationUrl: z.string().min(1).max(4096).optional(),
   connectId: z.string().min(1).max(128).optional(),
   callbackHost: z.string().min(1).max(255).optional(),

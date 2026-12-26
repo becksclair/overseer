@@ -19,6 +19,7 @@ const vet = {
   dueAt: "2030-01-03T18:00:00+01:00",
   timezone: "Europe/Madrid",
   settledBy: "at six this evening" as string | null,
+  asksFor: "new",
 };
 
 function open(path = ":memory:") {
@@ -50,6 +51,38 @@ test("a bare hour is enough when only one of the two is still ahead", () => {
   expect(save({ ...vet, settledBy: null })).toMatchObject({ saved: true });
 });
 
+test("one with the title of another is saved only if both should ring", () => {
+  const { clock, save } = open();
+  save(vet);
+  const [first] = clock.list().reminders;
+  const later = { ...vet, title: "call the vet", dueAt: "2030-01-03T19:00:00+01:00" };
+
+  expect(save(later, "second")).toEqual({
+    kind: "denied",
+    reason:
+      "Nothing was saved. They have one with this title for Thursday, 3 January 2030 at 18:00: " +
+      `reminderId ${first!.id}, revision 1. If they mean that one, use change_reminder. If both ` +
+      "should ring, save it as 'another'.",
+  });
+  expect(save({ ...later, asksFor: "another" }, "third")).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toHaveLength(2);
+});
+
+test("one with the title of a paused one at another time is not saved beside it", () => {
+  const { clock, save } = open();
+  save(vet);
+  const [first] = clock.list().reminders;
+  clock.update(first!.id, { revision: first!.revision, enabled: false });
+
+  expect(save({ ...vet, dueAt: "2030-01-03T19:00:00+01:00" }, "second")).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining(
+      `at 18:00, paused: reminderId ${first!.id}, revision ${first!.revision + 1}.`,
+    ),
+  });
+  expect(clock.list().reminders).toBeEmpty();
+});
+
 test("a retry of the same request saves one reminder", () => {
   const { clock, save } = open();
   expect(save(vet)).toMatchObject({ saved: true });
@@ -57,11 +90,33 @@ test("a retry of the same request saves one reminder", () => {
   expect(save(vet, "voice:2")).toMatchObject({ saved: true });
   expect(clock.list().reminders).toHaveLength(1);
   // Another time, or another thing at the same time, is another reminder.
-  expect(save({ ...vet, dueAt: "2030-01-03T19:00:00+01:00" }, "voice:3")).toMatchObject({
+  expect(
+    save({ ...vet, title: "Call the plumber", dueAt: "2030-01-03T19:00:00+01:00" }, "voice:3"),
+  ).toMatchObject({
     saved: true,
   });
   expect(save({ ...vet, title: "Feed the cat" }, "voice:4")).toMatchObject({ saved: true });
   expect(clock.list().reminders).toHaveLength(3);
+});
+
+test("one more with the same title and time is not said to be saved", () => {
+  const { clock, save } = open();
+  save(vet);
+  const another = { ...vet, asksFor: "another" };
+  expect(save(another, "voice:2")).toEqual({
+    kind: "denied",
+    reason:
+      'Nothing more was saved. They already have "Call the vet" for Thursday, 3 January 2030 at ' +
+      "18:00, and two with the same title and time are kept as one. A second one needs another " +
+      "title or another time.",
+  });
+  expect(clock.list().reminders).toHaveLength(1);
+
+  // What the refusal names does make a second one, and a retry of that is no further one.
+  const minuteLater = { ...another, dueAt: "2030-01-03T18:01:00+01:00" };
+  expect(save(minuteLater, "voice:3")).toMatchObject({ saved: true });
+  expect(save(minuteLater, "voice:3")).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toHaveLength(2);
 });
 
 test("a paused twin does not count as saved", () => {
@@ -96,6 +151,8 @@ test.each([
     "at 08:00 or",
   ],
   ["a bare hour that has passed", { dueAt: "2030-01-03T05:00:00+01:00", settledBy: null }, "It is"],
+  ["one they speak of as theirs", { asksFor: "existing" }, "use change_reminder"],
+  ["no word on whether it is a new one", { asksFor: undefined }, "asksFor"],
   ["no word on what settles the time", { settledBy: undefined }, "settledBy"],
 ])("saves nothing for %s and says why", (_name, change, reason) => {
   const { clock, save } = open();
@@ -109,9 +166,12 @@ test.each([
 test("either side of a repeated hour is a real time", () => {
   const { clock, save } = open();
   for (const [index, offset] of ["+02:00", "+01:00"].entries())
-    expect(save({ ...vet, dueAt: `2030-10-27T02:30:00${offset}` }, `voice:${index}`)).toMatchObject(
-      { saved: true },
-    );
+    expect(
+      save(
+        { ...vet, title: `Reset clock ${index}`, dueAt: `2030-10-27T02:30:00${offset}` },
+        `voice:${index}`,
+      ),
+    ).toMatchObject({ saved: true });
   expect(
     clock
       .list()
@@ -149,7 +209,7 @@ test("comes due once at the saved instant, after a restart and in another time z
 });
 
 test.each(["desktop", "android"] as const)(
-  "only the owner's own voice call on %s is offered it, and it needs no card",
+  "the owner's own request on %s, typed or on their call, is saved without a card",
   async (owner) => {
     const phoneCalls = new Set<string>();
     await using fixture = toolService(
@@ -157,7 +217,7 @@ test.each(["desktop", "android"] as const)(
       "Remind me tomorrow to call the vet",
     );
     const { ledger, service } = fixture;
-    await fixture.connect("owner", owner);
+    const client = await fixture.connect("owner", owner, { reminderCreateCards: 1 });
     const bind = (trigger: "user" | "read-only", voice: boolean, outside = false) =>
       service.bindOperatorTools(
         fixture.scope("owner"),
@@ -176,25 +236,36 @@ test.each(["desktop", "android"] as const)(
       dueAt,
       timezone: "UTC",
       settledBy: "tomorrow at this time",
+      asksFor: "new",
     };
-    const tryIt = async (tools: ReturnType<typeof bind>) => ({
+    const tryIt = async (tools: ReturnType<typeof bind>, toolCallId = "save") => ({
       offered: tools.tools.some(({ name }) => name === saveReminderTool.name),
-      result: await tools.invoke(saveReminderTool.name, args, { toolCallId: "save" }),
+      result: await tools.invoke(saveReminderTool.name, args, { toolCallId }),
     });
 
-    // A typed request keeps its card. A wake, an outside caller and a phone line get nothing.
-    const refused = [bind("user", false), bind("read-only", false), bind("read-only", true, true)];
+    const refused = [bind("read-only", false), bind("read-only", true, true)];
     phoneCalls.add("owner");
     refused.push(bind("read-only", true));
     phoneCalls.clear();
     for (const tools of refused)
       expect(await tryIt(tools)).toMatchObject({ offered: false, result: { kind: "denied" } });
     expect(ledger.reminders.scheduled()).toEqual([]);
+    // Nothing about reminders reaches a wake, an outside caller or a phone line.
+    for (const tools of refused)
+      expect(tools.tools.filter(({ name }) => name.includes("reminder"))).toEqual([]);
 
-    expect(await tryIt(bind("read-only", true))).toMatchObject({
-      offered: true,
-      result: { saved: true, title: "Call the vet" },
-    });
-    expect(ledger.reminders.scheduled()).toHaveLength(1);
+    for (const [trigger, voice] of [
+      ["user", false],
+      ["read-only", true],
+    ] as const) {
+      expect(await tryIt(bind(trigger, voice), trigger)).toMatchObject({
+        offered: true,
+        result: { saved: true, title: "Call the vet" },
+      });
+      const [saved] = ledger.reminders.scheduled();
+      expect(saved).toMatchObject({ title: "Call the vet" });
+      ledger.reminders.cancel(saved!.id, Date.now());
+    }
+    expect(client.messages.filter(({ type }) => type.startsWith("reminder."))).toEqual([]);
   },
 );

@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { FramePose } from "@overseer/camera-vision";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
 import type { Coordinates, NearbyPlace, PlaceSearch } from "./phone-places.ts";
 import { origin, pose, place, north, east, south, west } from "./look-ray-fixture.ts";
+
+ownClock();
 
 function poseAt(center: Coordinates, headingDeg = 0): FramePose {
   return pose({

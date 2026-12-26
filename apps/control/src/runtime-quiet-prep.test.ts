@@ -1,8 +1,10 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import type { Claim } from "./hindsight-recall.ts";
 import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { roundTrip, until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorContract,
@@ -66,9 +68,9 @@ import {
   FakeOperatorManager,
   managerFor,
   createT3OperatorRuntime,
-  until,
   Inbox,
   FakeOpenAiRealtime,
+  resetCommand,
   taskCommand,
   startSession,
   openAiCall,
@@ -102,7 +104,7 @@ const QUIET_MODEL = {
   options: [{ id: "reasoningEffort", value: "low" }],
 };
 const CONVERSATION = [
-  "Her: Inma's birthday is on Saturday the 29th.",
+  "Her: Irma's birthday is on Saturday the 29th.",
   "Kate: Anything planned?",
   "Her: Dinner at Casa Lumbre at 8.",
 ].join("\n");
@@ -138,6 +140,11 @@ async function quietPrepCall(
      * Decisions fetch when the file is adaptive.
      */
     decisions?: { config: string; fetch: typeof fetch; pickTimeoutMs?: number };
+    whatsappRead?: Parameters<typeof createOperatorRuntime>[0]["whatsappRead"];
+    /** What memory answers to a question for the call. */
+    recall?: (query: string) => Promise<(string | Claim)[]>;
+    /** How long a child may take, in place of the usual limit. */
+    timeoutMs?: number;
   } = {},
 ) {
   const fixture = startCodexSseFixture();
@@ -265,9 +272,24 @@ async function quietPrepCall(
     operators: manager,
     openAiRealtime,
     quietPrep,
+    whatsappRead: options.whatsappRead,
+    ...(options.recall && {
+      hindsight: {
+        bind: () => ({ tools: [], invoke: async () => ({ kind: "unavailable", reason: "test" }) }),
+        spoke() {},
+        recallBackground: async (query) =>
+          (await options.recall!(query)).map((found) =>
+            Object.assign(
+              { domain: "relationship:kate" },
+              typeof found === "string" ? { text: found } : found,
+            ),
+          ),
+      },
+    }),
     ...(options.backgroundChecksEnabled !== undefined && {
       backgroundChecksEnabled: options.backgroundChecksEnabled,
     }),
+    ...(options.timeoutMs !== undefined && { quietPrepTimeoutMs: options.timeoutMs }),
   });
   const { inbox, session } = await startSession(runtime);
   const renewCall = () => openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
@@ -281,6 +303,10 @@ async function quietPrepCall(
       name: "prepare_context",
       instruction,
     });
+  const reset = async () => {
+    inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+    await until(() => runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+  };
   const release = () =>
     inbox.socket.send(
       JSON.stringify({
@@ -319,8 +345,10 @@ async function quietPrepCall(
     openAiRealtime,
     runtime,
     session,
+    socket: inbox.socket,
     prepare,
     renewCall,
+    reset,
     release,
     close,
   };
@@ -332,9 +360,9 @@ describe("the opt-in quietPrep child", () => {
     call.fixture.answer((text) =>
       text.includes("<conversation_excerpt_")
         ? [
-            '"Inma\'s birthday is on Saturday the 29th."',
+            '"Irma\'s birthday is on Saturday the 29th."',
             "Her calendar says dinner is booked (calendar)",
-            '"Inma turns 30"',
+            '"Irma turns 30"',
           ].join("\n")
         : undefined,
     );
@@ -344,8 +372,10 @@ describe("the opt-in quietPrep child", () => {
       expect(call.openAiRealtime.backgrounds[0]).toEqual({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
-        brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        brief: 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
+        sources: [],
         isCurrent: expect.any(Function),
+        onSent: expect.any(Function),
       });
       const [request] = call.fixture.requests;
       expect(request!.tools).toEqual([]);
@@ -380,7 +410,7 @@ describe("the opt-in quietPrep child", () => {
       const delegated = operator.actions.find((action) => action.kind === "prompt");
       if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
       expect(delegated.text).toContain(
-        `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Inma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
+        `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Irma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
       );
       expect(delegated.text).not.toContain("use them as facts");
     } finally {
@@ -414,8 +444,8 @@ describe("the opt-in quietPrep child", () => {
 
   test("a child that finishes after the call changed owner adds nothing", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -435,6 +465,7 @@ describe("the opt-in quietPrep child", () => {
         type: "SessionOwnerChanged",
         payload: { owner: "desktop" },
       });
+      call.fixture.resume();
       // The child receives its whole answer, and the lane drops it.
       await until(() => call.fixture.completed === 1);
       await Bun.sleep(100);
@@ -447,8 +478,8 @@ describe("the opt-in quietPrep child", () => {
 
   test("a child that finishes after its call was replaced adds nothing", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -470,6 +501,7 @@ describe("the opt-in quietPrep child", () => {
         providerSessionId: "rtc_voice_2",
       });
       expect((await call.renewCall()).ok).toBeTrue();
+      call.fixture.resume();
       await until(() => call.fixture.completed + call.fixture.cancelled === 1);
       await Bun.sleep(100);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
@@ -478,10 +510,49 @@ describe("the opt-in quietPrep child", () => {
     }
   });
 
+  test("a check on the next call does not count the late words of the call before as its own", async () => {
+    const call = await quietPrepCall();
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    const { openAiRealtime, runtime } = call;
+    const settled = Promise.withResolvers<void>();
+    const closeCall = openAiRealtime.closeCall.bind(openAiRealtime);
+    openAiRealtime.closeCall = (sessionId) => {
+      closeCall(sessionId);
+      return settled.promise;
+    };
+    try {
+      const { connectionEpoch } = call.session;
+      expect((await openAiCall(runtime, "DELETE", { connectionEpoch })).ok).toBeTrue();
+      openAiRealtime.providerSessionId = "rtc_voice_2";
+      expect((await call.renewCall()).ok).toBeTrue();
+      const late = {
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        role: "user" as const,
+        text: "And tell Irma that.",
+        startMs: 900,
+      };
+      runtime.recordVoiceTurn(late);
+      expect(runtime.ledger.hasEvent("voice:rtc_voice_1:user:900")).toBeTrue();
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_2",
+        providerCallId: "prep-next",
+        name: "prepare_context",
+        instruction: CONVERSATION,
+      });
+      await until(() => openAiRealtime.backgrounds.length === 1);
+      expect(openAiRealtime.backgrounds[0]!.sources).toEqual([]);
+    } finally {
+      settled.resolve();
+      await call.close();
+    }
+  });
+
   test("shutting down while a child runs aborts it and adds nothing", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(200);
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -496,8 +567,8 @@ describe("the opt-in quietPrep child", () => {
 
   test("once shutdown begins, a running child's answer is dropped and no new child starts", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    call.fixture.pause();
     call.manager.holdClose();
     try {
       const started = call.fixture.nextRequest();
@@ -505,6 +576,7 @@ describe("the opt-in quietPrep child", () => {
       await started;
       // Shutdown is held before it aborts the quiet lanes, while the child finishes its answer.
       const closing = call.runtime.close();
+      call.fixture.resume();
       await until(() => call.fixture.completed === 1);
       await Bun.sleep(100);
       expect(call.fixture.cancelled).toBe(0);
@@ -530,8 +602,8 @@ describe("the opt-in quietPrep child", () => {
     for (let at = 1; at <= reads; at++)
       test(`an owner change released at ${route}'s credential read ${at} of ${reads} sends nothing`, async () => {
         const call = await quietPrepCall(callOptions);
-        call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-        call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+        call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+        call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
         const sends = () =>
           call.fixture.requests.length +
           call.messages.requests.length +
@@ -620,19 +692,212 @@ describe("the opt-in quietPrep child", () => {
   });
 });
 
+const quoted = (call: Awaited<ReturnType<typeof quietPrepCall>>) =>
+  call.fixture.answer((text) =>
+    text.includes("kayak") ? '"The surprise is a kayak."' : '"Order the tulips."',
+  );
+
+const said = (text: string, minute: number): Claim => ({
+  text,
+  sourceRole: "user",
+  eventTime: `2026-03-01T10:0${minute}:00.000Z`,
+});
+
+describe("background notes and a Reset", () => {
+  test("the new thread gets what was found since, and what still waits outside the conversation", async () => {
+    const call = await quietPrepCall({
+      whatsappRead: async (tool) =>
+        tool === "search_messages"
+          ? {
+              chats: [{ id: "dm", kind: "direct", name: "Nora" }],
+              messages: [
+                {
+                  id: "in",
+                  chat_id: "dm",
+                  time: new Date().toISOString(),
+                  kind: "text",
+                  text: "See you on Thursday",
+                  from_me: false,
+                },
+              ],
+            }
+          : { chats: [] },
+    });
+    quoted(call);
+    const forgotten: string[] = [];
+    Object.assign(call.openAiRealtime, {
+      forgetConversation: (sessionId: string) => forgotten.push(sessionId),
+    });
+    const heard = (words: string) =>
+      until(() => call.openAiRealtime.backgrounds.some(({ brief }) => brief.includes(words)));
+    try {
+      const now = new Date().toISOString();
+      await call.runtime.whatsappActivity(
+        { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+        now,
+      );
+      await call.runtime.whatsappActivity(
+        { proposal_id: "proposal" },
+        now,
+        "auto",
+        undefined,
+        undefined,
+        "whatsapp.send_failed",
+      );
+      await call.prepare("Her: The surprise is a kayak.");
+      await heard("kayak");
+      await call.reset();
+      await until(() => forgotten.length === 1);
+      expect(forgotten).toEqual(["voice-1"]);
+      await call.prepare("Her: Order the tulips.");
+      await heard("tulips");
+      expect(call.fixture.requests.at(-1)!.userTexts.join("\n")).not.toContain("kayak");
+
+      call.manager.online = true;
+      await call.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegation",
+        name: "delegate_to_operator",
+        instruction: "Order them",
+      });
+      const prompt = () =>
+        [...call.manager.operators.values()]
+          .flatMap(({ actions }) => actions)
+          .find(({ kind }) => kind === "prompt") as { text: string } | undefined;
+      await until(prompt);
+      expect(prompt()!.text).toContain("Order the tulips.");
+      expect(prompt()!.text).toContain("See you on Thursday");
+      expect(prompt()!.text).toContain("A message could not be sent.");
+      expect(prompt()!.text).not.toContain("kayak");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("what memory answers to a question from before the Reset reaches no one", async () => {
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<string[]>();
+    const call = await quietPrepCall({
+      recall: async (query) => {
+        if (!query.includes("kayak")) return query.includes("tulips") ? ["Tulips need sun."] : [];
+        asked.resolve();
+        return answer.promise;
+      },
+    });
+    try {
+      await call.prepare("Her: The surprise is a kayak.");
+      await asked.promise;
+      await call.reset();
+      answer.resolve(["The kayak is behind the boathouse."]);
+      await call.prepare("Her: Order the tulips.");
+      const briefs = () => call.openAiRealtime.backgrounds.map(({ brief }) => brief).join("\n");
+      await until(() => briefs().includes("Tulips need sun."));
+      expect(briefs()).not.toContain("kayak");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a memory that holds again is told again, so that the last one she has is right", async () => {
+    const [onTime, delayed] = ["The ferry is on time.", "The ferry is delayed."];
+    const bank: Claim[] = [];
+    const call = await quietPrepCall({ recall: async () => bank });
+    const told = () =>
+      call.openAiRealtime.backgrounds.flatMap(
+        ({ brief }) => brief.match(/The ferry is [^.]+\./gu) ?? [],
+      );
+    try {
+      bank.push(said(onTime, 0));
+      await call.prepare("Her: Is the ferry running?");
+      await until(() => told().length === 1);
+      bank.push(said(delayed, 1));
+      await call.prepare("Her: And how is the ferry now?");
+      await until(() => told().length === 2);
+      bank.push(said(onTime, 2));
+      await call.prepare("Her: What about the ferry by now?");
+      await until(() => told().length === 3);
+      expect(told()).toEqual([onTime, delayed, onTime]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a lookup that is under way stops, and one that waits never starts", async () => {
+    const call = await quietPrepCall();
+    quoted(call);
+    call.fixture.pause();
+    try {
+      const started = call.fixture.nextRequest();
+      await call.prepare("Her: The surprise is a kayak.");
+      await started;
+      await call.prepare("Her: Hide the kayak behind the boathouse.");
+      await call.reset();
+      await until(() => call.fixture.cancelled === 1);
+      call.fixture.resume();
+      await call.prepare("Her: Order the tulips.");
+      await until(() => call.openAiRealtime.backgrounds.length > 0);
+      expect(call.openAiRealtime.backgrounds.map(({ brief }) => brief).join("\n")).not.toContain(
+        "kayak",
+      );
+      expect(call.fixture.requests).toHaveLength(2);
+      expect(call.fixture.requests[1]!.userTexts.join("\n")).not.toContain("kayak");
+    } finally {
+      await call.close();
+    }
+  });
+});
+
+/** Work for words that were held and then handed over again would tell her the same thing twice. */
+test.each([
+  ["is running", "look-1", { requests: 2, cancelled: 1 }],
+  ["still waits", "look-2", { requests: 1, cancelled: 0 }],
+])("work ends the look for its words that %s, and no other", async (_, endsLook, expected) => {
+  // It does not stop by running out of time.
+  const call = await quietPrepCall({ timeoutMs: 24 * 60 * 60_000 });
+  call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+  call.fixture.pause();
+  try {
+    const started = call.fixture.nextRequest();
+    await call.prepare(CONVERSATION, "look-1");
+    await started;
+    // Its words can be quoted too.
+    await call.prepare(`${CONVERSATION}\nHer: And book the table.`, "look-2");
+    await call.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "again",
+      name: "delegate_to_operator",
+      instruction: "And book the table.",
+      endsLook,
+    });
+    await until(() => call.fixture.cancelled === expected.cancelled);
+    call.fixture.resume();
+    await until(() => call.openAiRealtime.backgrounds.length === 1);
+    await Bun.sleep(100);
+    expect([call.fixture.requests.length, call.fixture.cancelled]).toEqual([
+      expected.requests,
+      expected.cancelled,
+    ]);
+    expect(call.openAiRealtime.backgrounds).toHaveLength(1);
+  } finally {
+    await call.close();
+  }
+});
+
 describe("a quietPrep child on Ollama Cloud", () => {
   test("prepare_context sends only the fenced excerpt to Ollama Cloud, with its own key and the chosen effort", async () => {
     const call = await quietPrepCall({ ollama: { withKey: true } });
     call.completions.answer((text) =>
       text.includes("<conversation_excerpt_")
-        ? '"Inma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
+        ? '"Irma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
         : undefined,
     );
     try {
       await call.prepare();
       await until(() => call.openAiRealtime.backgrounds.length === 1);
       expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       expect(call.completions.requests).toHaveLength(1);
       const [request] = call.completions.requests;
@@ -670,8 +935,8 @@ describe("a quietPrep child on Ollama Cloud", () => {
 
   test("a hang-up while the child streams aborts it and adds nothing", async () => {
     const call = await quietPrepCall({ ollama: { withKey: true } });
-    call.completions.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.completions.pace(100);
+    call.completions.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    call.completions.pause();
     try {
       const started = call.completions.nextRequest();
       await call.prepare();
@@ -692,14 +957,14 @@ describe("a quietPrep child on Anthropic", () => {
     const call = await quietPrepCall({ anthropic: true });
     call.messages.answer((text) =>
       text.includes("<conversation_excerpt_")
-        ? '"Inma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
+        ? '"Irma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
         : undefined,
     );
     try {
       await call.prepare();
       await until(() => call.openAiRealtime.backgrounds.length === 1);
       expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       expect(call.messages.requests).toHaveLength(1);
       const [request] = call.messages.requests;
@@ -751,8 +1016,8 @@ describe("a quietPrep child on Anthropic", () => {
 
   test("a hang-up while the child streams aborts it, once, and adds nothing", async () => {
     const call = await quietPrepCall({ anthropic: true });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.messages.pace(100);
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    call.messages.pause();
     try {
       const started = call.messages.nextRequest();
       await call.prepare();
@@ -772,12 +1037,12 @@ describe("a quietPrep child on Anthropic", () => {
 describe("a quietPrep child with a static fallback", () => {
   test("a brain without a credential sends nothing; Anthropic answers once; the redelivered emission runs nowhere", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare(CONVERSATION, "overseer_emission-1");
       await until(() => call.openAiRealtime.backgrounds.length === 1);
       expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       // The same emission delivered again: already claimed, so neither provider is asked.
       await call.prepare(CONVERSATION, "overseer_emission-1");
@@ -813,7 +1078,7 @@ describe("a quietPrep child with a static fallback", () => {
 
   test("redelivered or policy-held requests do not block subsequent distinct checks past five", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     const claimed = () =>
       call.runtime.ledger.database
         .query<{ id: string; outcome: string | null }, []>(
@@ -870,7 +1135,7 @@ describe("a quietPrep child with a static fallback", () => {
 
   test("an owner change released at the fallback's last key read sends nothing to either provider", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     const anthropic = call.anthropic!;
     const discard = anthropic.discard.bind(anthropic);
     const settled = Promise.withResolvers<void>();
@@ -913,7 +1178,7 @@ describe("a quietPrep child with a static fallback", () => {
 
   test("a malformed brain credential is invalid, not missing: neither provider is sent anything", async () => {
     const call = await quietPrepCall({ fallback: true });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await Bun.write(call.credentialsFile, JSON.stringify({ "openai-codex": {} }));
       await call.prepare(CONVERSATION, "overseer_emission-malformed");
@@ -939,13 +1204,14 @@ describe("a quietPrep child with a static fallback", () => {
     call.fixture.fail(500, "upstream down");
     try {
       await call.prepare(CONVERSATION, "overseer_emission-2");
-      await until(() => call.fixture.requests.length > 0);
+      const failovers = () =>
+        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all();
+      const failed = [{ route: "primary", outcome: "failed" }];
+      await until(() => Bun.deepEquals(failovers(), failed));
       await Bun.sleep(150);
       expect(call.messages.requests).toEqual([]);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
-      expect(
-        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all(),
-      ).toEqual([{ route: "primary", outcome: "failed" }]);
+      expect(failovers()).toEqual(failed);
     } finally {
       await call.close();
     }
@@ -953,12 +1219,12 @@ describe("a quietPrep child with a static fallback", () => {
 });
 
 describe("adaptive quietPrep selection on a call", () => {
-  const BRIEF = 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)';
+  const BRIEF = 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)';
 
   test("each admitted child is picked once, and its tandem runs it", async () => {
     const answer = Promise.withResolvers<string>();
     const call = await quietPrepCall({ pick: () => answer.promise });
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare();
       // A second check while the first is picking joins it rather than starting another child.
@@ -1020,8 +1286,8 @@ describe("adaptive quietPrep selection on a call", () => {
 
   test("an owner change after the child's request began drops its answer", async () => {
     const call = await quietPrepCall({ pick: async () => "quiet-deep" });
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -1033,6 +1299,7 @@ describe("adaptive quietPrep selection on a call", () => {
         type: "SessionOwnerChanged",
         payload: { owner: "operator" },
       });
+      call.fixture.resume();
       await until(() => call.fixture.completed === 1);
       await Bun.sleep(100);
       // Sent before the change, so it was not stopped; its answer reaches no one.
@@ -1052,7 +1319,10 @@ describe("adaptive quietPrep selection on a call", () => {
       try {
         await call.prepare();
         await until(() => call.picks.length === 1);
-        if (end === "hang-up") call.release();
+        if (end === "hang-up") {
+          call.release();
+          await roundTrip(call.socket);
+        }
         if (end === "replacement") {
           const ended = await fetch(`http://127.0.0.1:${call.runtime.port}/v1/openai/calls`, {
             method: "DELETE",
@@ -1187,7 +1457,7 @@ describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
     const call = await quietPrepCall({
       decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
     });
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare();
       await until(() => call.openAiRealtime.backgrounds.length === 1);
@@ -1253,7 +1523,7 @@ describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
   test("a late pick is cancelled at the deadline and the static tandem runs", async () => {
     const decisions = fakeDecisions(hanging);
     const call = await quietPrepCall({
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher, pickTimeoutMs: 20 },
     });
     try {
       await call.prepare();
@@ -1394,8 +1664,12 @@ describe("a typed task's effort choice", () => {
       fixture,
       calls,
       choices,
-      async open(owner: "desktop" | "android" = "desktop", mode: "start" | "resume" = "start") {
-        inbox = await Inbox.open(url);
+      async open(
+        owner: "desktop" | "android" = "desktop",
+        mode: "start" | "resume" = "start",
+        app = "studio",
+      ) {
+        inbox = await Inbox.open(url, { "x-client-id": app });
         inbox.socket.send(
           JSON.stringify({ type: mode, sessionId: SESSION, provider: "openai", owner }),
         );
@@ -1571,21 +1845,25 @@ describe("a typed task's effort choice", () => {
     }
   });
 
-  test("an owner who reconnects during the probe gets no pick; the task goes at the default", async () => {
+  test.each([
+    ["the same app reconnects", "high", "studio"],
+    ["another computer takes over", "low", "laptop"],
+  ])("when %s during the probe, the request goes on at %s effort", async (_, effort, app) => {
     const probe = Promise.withResolvers<void>();
     const d = await daemon({ probe: () => probe.promise });
     try {
       await d.open();
       await d.type("effort-1", "Say hello");
       await until(() => d.choices.lookup("effort-1")?.state === "reserved");
-      // A new connection epoch: the dispatch's owner scope is no longer current.
-      await d.open("desktop", "resume");
+      await d.open("desktop", "resume", app);
       probe.resolve();
-      await until(() => d.choices.lookup("effort-1")?.state === "none");
-      expect(d.choices.lookup("effort-1")).toEqual({ state: "none", reason: "cancelled" });
-      expect(d.calls.picks).toHaveLength(0);
       await until(() => ended(d.events()));
-      expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["low"]);
+      const isPicked = effort === "high";
+      expect(d.choices.lookup("effort-1")).toMatchObject(
+        isPicked ? { state: "chosen", name: "deep" } : { state: "none", reason: "cancelled" },
+      );
+      expect(d.calls.picks).toHaveLength(isPicked ? 1 : 0);
+      expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual([effort]);
     } finally {
       await d.close();
     }
@@ -1769,13 +2047,24 @@ describe("a typed task's effort choice", () => {
     }
   });
 
-  test.each([
-    ["she asked for the transcript tail", { payload: { includeTranscriptTail: true } }],
-    ["it is excluded from ingestion", { ingestionPolicy: "exclude" }],
-  ] as const)("a typed task is never chosen for when %s", async (_, extra) => {
+  test("a typed task that brings the words before it is chosen for by its own", async () => {
     const d = await daemon();
     try {
       await d.open();
+      const extra = { payload: { includeTranscriptTail: true } };
+      await d.type("effort-1", "Say hello", "TaskSteer", extra);
+      await until(() => ended(d.events()));
+      expect(d.calls.picks.map(({ excerpt }) => excerpt)).toEqual(["Say hello"]);
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("a typed task is never chosen for when it is excluded from ingestion", async () => {
+    const d = await daemon();
+    try {
+      await d.open();
+      const extra = { ingestionPolicy: "exclude" } as const;
       const receipt = await d.type("effort-1", "Say hello", "TaskSteer", extra);
       expect(receipt.outcome).toMatchObject({ status: "accepted" });
       await until(() => ended(d.events()));

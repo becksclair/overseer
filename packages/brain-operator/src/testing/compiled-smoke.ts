@@ -1,8 +1,8 @@
 /**
  * Entry point compiled by `compiled.test.ts` with overseerd's `bun build --compile` flags. Runs a
  * turn, a steer and an abort through the operator contract against the loopback fixture, shuts
- * the manager down, then prints `RESULT {json}` and `SETTLED` and returns without
- * `process.exit()`, so the test can time the natural exit.
+ * the manager down, then prints `RESULT {json}` and returns without `process.exit()`,
+ * so the test can tell whether it ends by itself.
  *
  * The stored credential may be expired. Pi's refresh posts to the real OAuth token URL, so this
  * test-only entry sends that one URL to the fixture's `BRAIN_TOKEN_URL` and refuses any other
@@ -10,6 +10,7 @@
  */
 import type { OperatorEvent } from "@overseer/operator-contract";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "../index.ts";
+import { noticeLingering } from "./linger.ts";
 
 const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const outbound: string[] = [];
@@ -66,8 +67,11 @@ const summary = (seen: OperatorEvent[]) => ({
 await operator.dispatch({ kind: "prompt", text: "compiled hello", commandId: "c1" });
 const turn = summary(await run());
 
+// The answer to "slow" ends only once it has been steered.
+await fetch(`${process.env.BRAIN_BASE_URL}/__pause`);
 await operator.dispatch({ kind: "prompt", text: "slow", commandId: "c2" });
 await operator.dispatch({ kind: "prompt", text: "steered", commandId: "c3", delivery: "steer" });
+await fetch(`${process.env.BRAIN_BASE_URL}/__resume`);
 const steer = summary(await run());
 
 const fixtureRequests = async () =>
@@ -83,4 +87,4 @@ const abort = summary(await run());
 controller.abort();
 await manager.close();
 console.log(`RESULT ${JSON.stringify({ turn, steer, abort, outbound })}`);
-console.log("SETTLED");
+noticeLingering();

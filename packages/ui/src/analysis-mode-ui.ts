@@ -5,6 +5,7 @@
  * banner/pill, exposes an accessible toggle button, and routes user actions to the callbacks
  * supplied by the host app. It never decides on its own whether a call is running.
  */
+import { leavesNoFocus } from "./leaving-focus.ts";
 
 export type AnalysisModeUiState = {
   active: boolean;
@@ -226,11 +227,7 @@ export function createAnalysisModeController(
   const exitWith = async (forget: boolean) => {
     if (state.busy || !state.callRunning || !state.active) return;
     const startedEpoch = callEpoch;
-    const restoreFocus =
-      typeof document !== "undefined" &&
-      document.activeElement !== null &&
-      typeof pill.contains === "function" &&
-      pill.contains(document.activeElement);
+    const restoreFocus = typeof document !== "undefined" && leavesNoFocus(pill);
     state.busy = true;
     render();
     try {
@@ -239,7 +236,9 @@ export function createAnalysisModeController(
     } finally {
       state.busy = false;
       render();
-      if (restoreFocus && !state.active && !toggleButton.hidden && !toggleButton.disabled) {
+      // The owner can be writing by the time the answer comes.
+      const isLost = restoreFocus && leavesNoFocus(pill);
+      if (isLost && !state.active && !toggleButton.hidden && !toggleButton.disabled) {
         toggleButton.focus?.();
       }
     }

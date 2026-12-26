@@ -97,6 +97,8 @@ export function preferLocalCamKontrol(
         redirect: "error",
       });
     } catch (error) {
+      // A cancelled or late call says nothing about the socket that other calls use.
+      if (init?.signal?.aborted) throw error;
       // Never replay over HTTPS after dispatch. A failed response may follow a completed move.
       if (!first || route !== socket || !refusedInitialization(error, init)) {
         route = "closed";

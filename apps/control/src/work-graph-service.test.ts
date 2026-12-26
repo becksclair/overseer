@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { roundTrip } from "@overseer/test-support";
 import {
   workGraphChangedControlMessageSchema,
   workGraphSnapshotSchema,
@@ -90,7 +91,8 @@ test("/v1/work-graph, /v1/sessions/:id/work-graph, device auth boundary, and ses
             ]
           : [],
     },
-    { coalesceMs: 10 },
+    // Connecting schedules an update as well. Only the flush below may send one.
+    { coalesceMs: 60_000 },
   );
 
   const service = createControlService({
@@ -168,7 +170,7 @@ test("/v1/work-graph, /v1/sessions/:id/work-graph, device auth boundary, and ses
       activeTask = false;
       projector.markDirty("sess-a");
       projector.flush("sess-a");
-      await Bun.sleep(40);
+      for (const { ws } of [sockA, sockB]) await roundTrip(ws);
 
       const updatesA = sockA.messages.filter(
         (m) => m.type === "WorkGraphChanged",
@@ -352,7 +354,7 @@ test("bindOperatorTools wires deferred tool_search and gates node_repl strictly 
           },
         }),
       );
-      await Bun.sleep(40);
+      await roundTrip(sock.ws);
       expect(closedSessions).toContain("sess-tools");
       expect(deferredTools.loadedTools("sess-tools", gen)).toEqual([]);
     } finally {
@@ -365,7 +367,7 @@ test("bindOperatorTools wires deferred tool_search and gates node_repl strictly 
   }
 });
 
-test("BrainSubagentCoordinator.abortActiveForSession cascades abort and triggers onChanged", async () => {
+test("BrainSubagentCoordinator.abortActive cascades abort and triggers onChanged", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-wg-subagent-"));
   const ledger = new Ledger(":memory:");
   const changedSessions: string[] = [];
@@ -442,7 +444,7 @@ test("BrainSubagentCoordinator.abortActiveForSession cascades abort and triggers
     expect(spawned).toMatchObject({ kind: "untrusted" });
     await Bun.sleep(20);
 
-    const abortedCount = await coordinator.abortActiveForSession("sess-cascade");
+    const abortedCount = await coordinator.abortActive("sess-cascade", 1);
     expect(abortedCount).toBe(1);
     expect(abortDispatched).toBe(true);
     expect(changedSessions).toContain("sess-cascade");

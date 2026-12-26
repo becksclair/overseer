@@ -181,3 +181,40 @@ test("GET /v1/sessions/:id/messages projects user and assistant turns with exact
     ledger.close();
   }
 });
+
+test("a reply that was all for the voice adds no message and repeats no result", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const epoch = ledger.startSessionConnection("desk", "openai", "desktop");
+    const operator = { ingestionPolicy: "eligible", source: "operator", taskId: "task" } as const;
+    ledger.appendEvent("desk", epoch, {
+      ...operator,
+      eventId: "accepted",
+      type: "TaskAccepted",
+      payload: { title: "Investigate" },
+    });
+    for (const [eventId, reply] of [
+      ["first", { text: "First" }],
+      ["voice", { text: "", forVoice: "Give the pickup time from your calendar." }],
+      ["second", { text: "Second" }],
+    ] as const)
+      ledger.appendEvent("desk", epoch, {
+        ...operator,
+        eventId,
+        type: "AssistantTurnFinal",
+        payload: { ...reply, turnId: eventId },
+      });
+    ledger.appendEvent("desk", epoch, {
+      ...operator,
+      eventId: "completed",
+      type: "TaskCompleted",
+      payload: { summary: "First\n\nSecond" },
+    });
+    expect(ledger.sessionChatMessages("desk").messages.map((message) => message.text)).toEqual([
+      "First",
+      "Second",
+    ]);
+  } finally {
+    ledger.close();
+  }
+});

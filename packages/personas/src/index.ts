@@ -19,9 +19,10 @@ import {
   personaContracts,
   type PersonaContracts,
 } from "./contracts/index.ts";
-import { renderMartaVoice } from "./marta.ts";
+import { OWNER_NAME, renderIdentity } from "./identity.ts";
 
-export { PERSONA_CONTRACTS_BY_LOCALE, personaContracts, type PersonaContracts };
+export { OWNER_NAME, PERSONA_CONTRACTS_BY_LOCALE, personaContracts, type PersonaContracts };
+export { kateTextPrompt } from "./text.ts";
 
 export const PERSONA_SCHEMA_VERSION = 1 as const;
 export const MAX_PERSONA_PROMPT_BYTES = 32 * 1024;
@@ -104,6 +105,11 @@ const PUBLIC_FIRST_NAMES = Object.freeze({
 
 export function isPublicPersona(persona?: Pick<PersonaSnapshot, "audience">): boolean {
   return persona?.audience === "public";
+}
+
+/** The owner's own Kate and Marta. They share one memory. */
+export function isPrivatePersona(personaId?: string): boolean {
+  return personaId === "sky" || personaId === "marta";
 }
 
 /**
@@ -373,12 +379,8 @@ export const loadPersonaPackage = (
   const manifestText = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes);
   if (manifestText.includes("\0")) throw new Error("Persona manifest contains NUL");
   const manifest = parseManifest(JSON.parse(manifestText));
-  const template = readPrompt(packageDirectory, manifest.prompts.live);
-  const live =
-    manifest.id === "marta" || manifest.id === "marta-public"
-      ? renderMartaVoice(template)
-      : template;
-  const operator = readPrompt(packageDirectory, manifest.prompts.operator);
+  const live = renderIdentity(readPrompt(packageDirectory, manifest.prompts.live));
+  const operator = renderIdentity(readPrompt(packageDirectory, manifest.prompts.operator));
   const effectiveOperator = `${operator}\n\n${OPERATOR_RUNTIME_CONTRACT}`;
   const hashes = {
     manifest: sha256(stableManifest(manifest)),

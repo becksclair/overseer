@@ -1,6 +1,9 @@
 import type { ApprovalFileRequest } from "@overseer/protocol";
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { createApprovalFiles } from "./approval-files.ts";
+
+ownClock();
 
 const approvalId = "daemon:plugin:11111111-1111-4111-8111-111111111111";
 

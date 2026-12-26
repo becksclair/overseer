@@ -317,6 +317,39 @@ test("wrapping a 34-tool registry defers schemas and cuts upfront tokens by over
   expect((beforeTokens - afterTokens) / beforeTokens).toBeGreaterThan(0.55);
 });
 
+const describeSearch = (wrapped: OperatorToolBinding) =>
+  wrapped.tools.find((tool) => tool.name === TOOL_SEARCH_TOOL_NAME)?.description;
+
+/** What `tool_search` says of itself when these tools are bound. */
+function searchDescription(names: readonly string[], registry = new DeferredToolRegistry()) {
+  const { binding } = makeRegistryBinding();
+  const tools = names.map((name) => binding.tools.find((tool) => tool.name === name)!);
+  const wrapped = registry.wrap({ ...binding, tools }, { sessionId: "s", threadGeneration: 1 });
+  return describeSearch(wrapped);
+}
+
+test("tool_search names the tools behind it and nothing that is not there", async () => {
+  const phone = searchDescription(["memory_recall", "draft_message", "list_watch_rules"]);
+  expect(phone).toContain("Behind it for this request: draft_message, list_watch_rules.");
+  for (const absent of ["Fastmail", "Gmail", "Calendar", "Obsidian", "memory_recall"])
+    expect(phone).not.toContain(absent);
+  expect(searchDescription(["memory_recall"])).toBeUndefined();
+});
+
+test("tool_search describes the same tools in the same words, whatever their order or use", async () => {
+  const registry = new DeferredToolRegistry();
+  const { binding } = makeRegistryBinding();
+  const options = { sessionId: "s", threadGeneration: 1 };
+  const first = registry.wrap(binding, options);
+  const before = describeSearch(first);
+  expect(before).toBeString();
+  await first.invoke(TOOL_SEARCH_TOOL_NAME, { query: "watch rules" }, { toolCallId: "s1" });
+  expect(registry.loadedTools("s", 1)).toContain("list_watch_rules");
+  expect(describeSearch(first)).toBe(before!);
+  const later = registry.wrap({ ...binding, tools: binding.tools.toReversed() }, options);
+  expect(describeSearch(later)).toBe(before!);
+});
+
 test("core tools execute with zero tool_search calls while unloaded deferred tools are denied", async () => {
   const { binding, calls } = makeRegistryBinding();
   const registry = new DeferredToolRegistry();

@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path";
 import { apparitionStateSchema } from "../packages/protocol/src/apparition.ts";
 import { NEARBY_RADIUS_METERS } from "../apps/control/src/phone-places.ts";
 import { readSnapshot } from "./android-apparition-evidence.ts";
+import { labDatabase } from "./lab-wall.ts";
 import { tvLabClient } from "./voice-apparition.ts";
 import {
   check,
@@ -139,7 +140,7 @@ export async function runMadrid(
   const fixture = tvLabClient(bearer);
   const report: Record<string, unknown> = {};
   const runId = basename(folder);
-  using db = new Database(database, { readonly: true });
+  using db = labDatabase(database);
   db.exec("PRAGMA busy_timeout=2000");
   const save = (name: string, data: unknown) =>
     Bun.write(join(folder, name + ".json"), JSON.stringify(data, null, 2));

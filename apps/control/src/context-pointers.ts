@@ -1,9 +1,27 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
+import type { OperatorLane } from "@overseer/operator-contract";
+import {
+  REDACTED_PASSPHRASE_MARKER,
+  areNamed,
+  sourcesSchema,
+  type Sources,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { z } from "zod";
+import { currentThread } from "./operator-lanes.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
+import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
+import { recordLegReads } from "./leg-reads.ts";
+import {
+  hasLegs,
+  isPrivatePointer,
+  isSharedPointer,
+  readableConversation,
+  tableExists,
+} from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
+import { asOutside, hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -12,6 +30,10 @@ export const CONTEXT_POINTER_KINDS = [
   "t3_thread",
   "phone_call",
   "routine_run",
+  /** A session from before the main conversation. Only the other legs of it see this one. */
+  "archived_session",
+  /** Lasting work with a goal. Its leg is a session of its own. */
+  "objective",
 ] as const;
 
 export const contextPointerKindSchema = z.enum(CONTEXT_POINTER_KINDS);
@@ -49,6 +71,8 @@ export const CONTEXT_POINTER_MAX_TOPICS = 8;
 export const CONTEXT_POINTER_MAX_TOPIC_CHARS = 48;
 
 export const DEFAULT_LIVE_POINTER_INDEX_BYTES = 2_400;
+/** On top of that, for the words of other sessions. A handle is never left out for them. */
+export const LIVE_POINTER_TITLE_BYTES = 2_400;
 export const DEFAULT_BRAIN_POINTER_TABLE_BYTES = 3_600;
 export const DEFAULT_POINTER_DELTA_BYTES = 1_400;
 
@@ -293,6 +317,8 @@ export const contextPointerSchema = z
     updatedAt: z.string().trim().min(1).max(64),
     lastTouchedAt: z.string().trim().min(1).max(64),
     completedAt: z.string().trim().min(1).max(64).nullable(),
+    /** The outside sources behind it. None at all on one from before labels. */
+    sources: sourcesSchema.optional(),
   })
   .strict();
 
@@ -352,6 +378,8 @@ export type PointerSalienceConfig = {
   warmParkedMaxAgeMs?: number;
   warmFailedMaxAgeMs?: number;
   warmCancelledMaxAgeMs?: number;
+  /** Who looks. Untouched open work of another leg fades for them instead of staying pinned. */
+  viewerSessionId?: string;
 };
 
 export type PointerSalience = {
@@ -401,6 +429,12 @@ export type RetrieveSearchCandidatesOptions = {
   activePointerIds?: readonly string[];
   activeRefIds?: readonly string[];
   ftsLimit?: number;
+  /**
+   * On a call. Of what the other legs share, only the newest matches are weighed, and a piece of an
+   * ID is not looked for, so that years of sessions cost the same as a few weeks. The rest is left
+   * to a deliberate search.
+   */
+  quick?: boolean;
 };
 
 export type RetrievedSearchCandidates = {
@@ -442,6 +476,10 @@ export type RenderPointerIndexOptions = {
   includeSearchHint?: boolean;
   salienceConfig?: PointerSalienceConfig;
   extraSecrets?: readonly string[];
+  /** Whose index this is. What other legs lend it shows as a bare handle unless it is trusted. */
+  viewerSessionId?: string;
+  /** A sentence on what ended of the work of a call since. Empty if nothing did. */
+  endedSince?: (pointer: ContextPointer) => string;
 };
 
 export type RenderedPointerIndex = {
@@ -452,6 +490,8 @@ export type RenderedPointerIndex = {
   omittedByBudgetCount: number;
   byteLength: number;
   hasUntrusted: boolean;
+  /** Those of other sessions that it tells the title of. */
+  titled: ReadonlySet<string>;
   snapshot: PointerIndexSnapshot;
 };
 
@@ -489,6 +529,8 @@ type ContextPointerRow = {
   updated_at: string;
   last_touched_at: string;
   completed_at: string | null;
+  /** Not there on a ledger whose move to the main conversation failed. */
+  sources?: string | null;
 };
 
 export function isUntrustedPointerTrust(trust: ContextPointerTrust): boolean {
@@ -543,7 +585,8 @@ function extractPointerIdMentions(texts: readonly string[]): string[] {
   return out;
 }
 
-function extractFtsTerms(
+/** The words a search looks for. An indexed word matches if it begins with one of them. */
+export function extractFtsTerms(
   text: string,
   options: { keepStopWordsIfEmpty?: boolean; maxTerms?: number } = {},
 ): string[] {
@@ -788,7 +831,7 @@ export function sliceUtf16Safe(value: string, maxUnits: number): string {
   return value.slice(0, end);
 }
 
-function clipAtWordBoundary(value: string, maxChars: number): string {
+export function clipAtWordBoundary(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const slice = sliceUtf16Safe(value, Math.max(1, maxChars - 1)).trimEnd();
   const wordEnd = slice.lastIndexOf(" ");
@@ -930,12 +973,16 @@ export function generateContextPointerId(): string {
  * Schema v67 migration: creates the unified `context_pointers` table, indexes, synchronized
  * FTS5 virtual table `context_pointers_fts`, and sync triggers idempotently.
  */
-export function migrateContextPointers(database: Database): void {
+export function migrateContextPointers(
+  database: Database,
+  { onlyTable = false }: { onlyTable?: boolean } = {},
+): void {
+  // The kind is checked in code, so that a later one does not have to replace the table.
   database.exec(`
     CREATE TABLE IF NOT EXISTS context_pointers (
       pointer_id TEXT PRIMARY KEY,
       parent_session_id TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('episode', 'live_fork', 'subagent', 't3_thread', 'phone_call', 'routine_run')),
+      kind TEXT NOT NULL,
       ref_id TEXT NOT NULL,
       provider_session_id TEXT,
       parent_pointer_id TEXT,
@@ -949,9 +996,12 @@ export function migrateContextPointers(database: Database): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_touched_at TEXT NOT NULL,
-      completed_at TEXT
+      completed_at TEXT,
+      kept_out INTEGER NOT NULL DEFAULT 0 CHECK (kept_out IN (0, 1))
     ) STRICT;
-
+  `);
+  if (onlyTable) return;
+  database.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_context_pointers_ref
       ON context_pointers (parent_session_id, kind, ref_id);
 
@@ -980,8 +1030,9 @@ export function migrateContextPointers(database: Database): void {
       tokenize = 'unicode61 remove_diacritics 2'
     );
 
+    -- An archived session has an index of its own, so that the archive never slows a call down.
     CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_ai
-    AFTER INSERT ON context_pointers
+    AFTER INSERT ON context_pointers WHEN NEW.kind <> 'archived_session'
     BEGIN
       INSERT INTO context_pointers_fts (
         rowid, pointer_id, parent_session_id, title, summary, open_loops_text, topics_text, ref_id
@@ -999,6 +1050,7 @@ export function migrateContextPointers(database: Database): void {
 
     CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_au
     AFTER UPDATE OF pointer_id, parent_session_id, title, summary, open_loops_json, topics_json, ref_id ON context_pointers
+    WHEN NEW.kind <> 'archived_session'
     BEGIN
       DELETE FROM context_pointers_fts WHERE rowid = OLD.rowid;
       INSERT INTO context_pointers_fts (
@@ -1034,7 +1086,7 @@ export function migrateContextPointers(database: Database): void {
       COALESCE((SELECT group_concat(value, ' ') FROM json_each(cp.topics_json)), ''),
       cp.ref_id
     FROM context_pointers cp
-    WHERE NOT EXISTS (
+    WHERE cp.kind <> 'archived_session' AND NOT EXISTS (
       SELECT 1 FROM context_pointers_fts f WHERE f.rowid = cp.rowid
     );
   `);
@@ -1088,6 +1140,7 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
     updatedAt: row.updated_at,
     lastTouchedAt: row.last_touched_at,
     completedAt: row.completed_at,
+    ...(row.sources != null && { sources: parseSources(row.sources) }),
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -1140,7 +1193,10 @@ export function computePointerSalience(
   const completedAgeMs = Math.max(0, nowMs - completedMs);
   const reasons: string[] = [];
 
-  if (PINNED_STATES.has(pointer.state)) {
+  const isOpen = PINNED_STATES.has(pointer.state);
+  const isLent =
+    config.viewerSessionId !== undefined && pointer.parentSessionId !== config.viewerSessionId;
+  if (isOpen && (!isLent || touchAgeMs <= hotTouchWindowMs)) {
     const base = pointer.state === "waiting" ? 190 : 180;
     const recencyBonus = Math.max(0, 10 * Math.exp(-touchAgeMs / (6 * 60 * 60 * 1_000)));
     const loopBonus = pointer.openLoops.length > 0 ? 2 : 0;
@@ -1190,6 +1246,7 @@ export function computePointerSalience(
 
   if (
     pointer.state === "parked" ||
+    isOpen ||
     (pointer.openLoops.length > 0 && pointer.state !== "cancelled")
   ) {
     if (touchAgeMs <= warmParkedMaxAgeMs) {
@@ -1308,15 +1365,66 @@ function untrustedTagFor(trust: ContextPointerTrust): string {
   return "";
 }
 
+export type Origin = Pick<ContextPointer, "kind" | "trust" | "sources">;
+const isRecap = (kind: ContextPointerKind) => kind === "episode" || kind === "live_fork";
+/**
+ * A recap of a call with the owner that says what it draws on. Naming that tells more than calling
+ * the whole recap untrusted. It is still opened inside a fence.
+ */
+export const isNamedRecap = ({ kind, trust, sources }: Origin): boolean =>
+  isRecap(kind) && trust !== "fenced_phone_caller" && sources !== undefined && areNamed(sources);
+
+const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
+  en: "may repeat something from outside that is not named here",
+  "es-ES": "puede repetir algo de fuera que no se nombra aquí",
+};
+/**
+ * Of a recap the sources that were read on its call, without those that the call only held. Someone
+ * else's words that nobody can place stay, because no other label would say that they are there.
+ */
+const readOnCall = ({ kind, trust, sources }: Origin): Origin => ({
+  kind,
+  trust,
+  sources:
+    isRecap(kind) && sources && areNamed(sources)
+      ? sources.filter((label) => !label.isCarried || label.kind === "outside")
+      : sources,
+});
+/**
+ * What a recap draws on, as far as it can say. Nearly every call is given a calendar and what the
+ * last calls drew on, so naming all that would say the same of each recap. One that is outside text
+ * only through what its call was given says no more than that.
+ */
+const originsOf = (pointer: Origin, locale: VoiceLocale): string[] => {
+  const sources = pointerSources(readOnCall(pointer));
+  if (!areNamed(sources))
+    return isUntrustedPointerTrust(pointer.trust) ? [UNNAMED_OUTSIDE[locale]] : [];
+  const kinds = new Set(sources.map(({ kind }) => kind));
+  const isUnnamed = kinds.delete("outside");
+  return [
+    ...(kinds.size > 0 ? [`from ${[...kinds].join(", ")}`] : []),
+    ...(isUnnamed ? [UNNAMED_OUTSIDE[locale]] : []),
+  ];
+};
+/** What follows the words of a recap that draws on something outside, where no tag marks it. */
+export const recapNote = (pointer: Origin, locale: VoiceLocale): string => {
+  const origins = originsOf(pointer, locale);
+  return origins.length ? ` (${origins.join("; ")})` : "";
+};
+/** The same where a recap that names no sources has the tag of outside text. */
+export const recapOrigin = (pointer: Origin, locale: VoiceLocale = "en"): string =>
+  isNamedRecap(pointer) ? recapNote(pointer, locale) : "";
+
 function formatHotPointerLine(
   pointer: ContextPointer,
   options: {
     locale: VoiceLocale;
     extraSecrets?: readonly string[];
   },
+  note = recapOrigin(pointer, options.locale),
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
-  const tag = untrustedTagFor(pointer.trust);
+  const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
   const title = untrusted
     ? scrubPointerText(pointer.title, {
         extraSecrets: options.extraSecrets,
@@ -1341,7 +1449,7 @@ function formatHotPointerLine(
   const loopSuffix = loops.length > 0 ? ` ${loopLabel}: ${loops.join("; ")}.` : "";
   const forkBadge =
     pointer.forkable && pointer.providerSessionId && !untrusted ? " (forkable)" : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${tag}${title} — ${summary}${loopSuffix}${forkBadge}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${tag}${title} — ${summary}${loopSuffix}${note}${forkBadge}`;
 }
 
 function formatWarmPointerLine(
@@ -1353,7 +1461,7 @@ function formatWarmPointerLine(
   },
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
-  const tag = untrustedTagFor(pointer.trust);
+  const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
   const age = formatRelativeAge(pointer.lastTouchedAt, options.nowMs, options.locale);
   const title = untrusted
     ? scrubPointerText(pointer.title, {
@@ -1367,7 +1475,7 @@ function formatWarmPointerLine(
       : cleanOwnerLine(pointer.openLoops[0], 72, options.extraSecrets)
     : undefined;
   const tail = firstLoop ? ` — ${firstLoop}` : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer, options.locale)}`;
 }
 
 function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line: string): string {
@@ -1386,6 +1494,85 @@ function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line:
     .slice(0, 16);
 }
 
+const READ_WITH_PEEK = "Read with peek_context";
+
+/** A pointer without its words. They are read only inside a fence, with peek_context. */
+export const pointerHandle = (pointer: ContextPointer): ContextPointer => ({
+  ...pointer,
+  sources: undefined,
+  title: pointer.kind,
+  summary: READ_WITH_PEEK,
+  openLoops: [],
+  topics: [],
+});
+
+/**
+ * The pointers that a rendered index, or a later update of it, tells the words of. A line that stands
+ * for a handle tells none, nor does one that only names pointers that left the index.
+ */
+export const pointersToldInIndex = (text: string): string[] =>
+  [...text.matchAll(/^[-+~] \[(ptr_[\w-]+) · (\w+) · [^\]]*\] (?:\[UNTRUSTED [^\]]*\] )?(.*)$/gmu)]
+    .filter(([, , kind, words]) => words !== kind && words !== `${kind} — ${READ_WITH_PEEK}`)
+    .map(([, pointerId]) => pointerId!);
+
+/** A pointer of another leg. What it says is only told where it is opened, which is recorded. */
+const lentPointer = (pointer: ContextPointer): ContextPointer => ({
+  ...pointerHandle(pointer),
+  title: `${pointer.kind} of ${pointer.updatedAt.slice(0, 10)}`,
+  forkable: false,
+});
+
+/** Written by Kate, with everything that they draw on. */
+const TITLED_KINDS: ReadonlySet<ContextPointerKind> = new Set([
+  "episode",
+  "live_fork",
+  "objective",
+]);
+
+/**
+ * What a pointer draws on. One from before labels keeps the rule of its trust. One written since
+ * can say that it is unknown, and then it is.
+ */
+export const pointerSources = ({ kind, sources, trust }: Origin): Sources => {
+  if (!isUntrustedPointerTrust(trust)) return sources ?? [];
+  const known = sources ?? "unknown";
+  // A recap can be outside text through what its call was told, which its labels do not name.
+  return isRecap(kind) ? asOutside(known) : known;
+};
+
+/** One of the owner's own that was written as unknown. */
+export const saysUnknown = ({ sources, trust }: ContextPointer) =>
+  sources === "unknown" && !isUntrustedPointerTrust(trust);
+
+/**
+ * Whether a call may be told what a pointer of another leg is about. That takes a call or objective
+ * whose sources are known, or the owner's own memory, and never what memory must not keep.
+ */
+const isTitled = (pointer: ContextPointer) => {
+  const { kind, trust } = pointer;
+  const sources = pointerSources(pointer);
+  return (
+    sources !== "kept-out" &&
+    trust !== "fenced_phone_caller" &&
+    (trust === "owner_memory" || (areNamed(sources) && TITLED_KINDS.has(kind)))
+  );
+};
+
+/** Its lines from the fullest, each with its date and what it drew on. */
+function titledLines(
+  { summary, ...pointer }: ContextPointer,
+  options: Parameters<typeof formatHotPointerLine>[1],
+): string[] {
+  const note = ` (${[pointer.updatedAt.slice(0, 10), ...originsOf(pointer, options.locale)].join("; ")})`;
+  const line = (words: string) =>
+    formatHotPointerLine(
+      { ...pointer, summary: words, openLoops: [], forkable: false },
+      options,
+      "",
+    ).replace(/ — $/u, "") + note;
+  return [line(summary), line("")];
+}
+
 /**
  * Renders a salience-ranked, UTF-8 byte-bounded Context Pointer Index for either GPT-Live
  * or Brain prompts. Faded pointers consume 0 prompt tokens while staying in SQLite.
@@ -1394,6 +1581,9 @@ export function renderPointerIndex(
   pointers: readonly ContextPointer[],
   options: RenderPointerIndexOptions = {},
 ): RenderedPointerIndex {
+  const { viewerSessionId } = options;
+  const isLent = (pointer: ContextPointer) =>
+    viewerSessionId !== undefined && pointer.parentSessionId !== viewerSessionId;
   const surface = options.surface ?? "live";
   const nowMs = options.nowMs ?? Date.now();
   const locale: VoiceLocale = options.locale ?? "en";
@@ -1401,11 +1591,18 @@ export function renderPointerIndex(
     options.maxBytes ??
     (surface === "brain" ? DEFAULT_BRAIN_POINTER_TABLE_BYTES : DEFAULT_LIVE_POINTER_INDEX_BYTES);
 
-  const ranked = rankPointersBySalience(pointers, nowMs, options.salienceConfig);
+  const ranked = rankPointersBySalience(
+    pointers.map((pointer) => (isLent(pointer) ? lentPointer(pointer) : pointer)),
+    nowMs,
+    { ...options.salienceConfig, viewerSessionId },
+  );
   const hotRanked = ranked.filter((item) => item.salience.tier === "hot");
   const warmRanked = ranked.filter((item) => item.salience.tier === "warm");
   const fadedCount = ranked.length - hotRanked.length - warmRanked.length;
 
+  /** Another leg's recap has no loops here. */
+  const sinceOf = (pointer: ContextPointer) =>
+    isLent(pointer) ? "" : (options.endedSince?.(pointer) ?? "");
   const defaultHeader =
     surface === "brain"
       ? "Context Pointers (active/warm handles; call peek_context(pointerId) for details or search_pointers(query) for faded history):"
@@ -1416,6 +1613,8 @@ export function renderPointerIndex(
 
   const candidateLines: Array<{
     text: string;
+    /** What ended since is news of its own, so it does not make a line one that changed. */
+    since?: string;
     tier?: "hot" | "warm";
     pointer?: ContextPointer;
     isChrome?: boolean;
@@ -1428,11 +1627,14 @@ export function renderPointerIndex(
     if (hotRanked.length > 0) {
       candidateLines.push({ text: "Hot:", isChrome: true });
       for (const item of hotRanked) {
+        const since = sinceOf(item.pointer);
+        const line = formatHotPointerLine(item.pointer, {
+          locale,
+          extraSecrets: options.extraSecrets,
+        });
         candidateLines.push({
-          text: formatHotPointerLine(item.pointer, {
-            locale,
-            extraSecrets: options.extraSecrets,
-          }),
+          text: line + since,
+          since,
           tier: "hot",
           pointer: item.pointer,
         });
@@ -1441,12 +1643,15 @@ export function renderPointerIndex(
     if (warmRanked.length > 0) {
       candidateLines.push({ text: "Warm:", isChrome: true });
       for (const item of warmRanked) {
+        const since = sinceOf(item.pointer);
+        const line = formatWarmPointerLine(item.pointer, {
+          nowMs,
+          locale,
+          extraSecrets: options.extraSecrets,
+        });
         candidateLines.push({
-          text: formatWarmPointerLine(item.pointer, {
-            nowMs,
-            locale,
-            extraSecrets: options.extraSecrets,
-          }),
+          text: line + since,
+          since,
           tier: "warm",
           pointer: item.pointer,
         });
@@ -1461,6 +1666,28 @@ export function renderPointerIndex(
   }
 
   const kept = takeEntriesWithinBytes(candidateLines, maxBytes);
+  const titled = new Set<string>();
+  if (surface === "live" && viewerSessionId !== undefined) {
+    const lent = new Map(
+      pointers
+        .filter((pointer) => isLent(pointer) && isTitled(pointer))
+        .map((pointer) => [pointer.pointerId, pointer]),
+    );
+    let room = LIVE_POINTER_TITLE_BYTES;
+    for (const entry of kept) {
+      const pointer = entry.pointer && lent.get(entry.pointer.pointerId);
+      if (!pointer) continue;
+      const added = (line: string) => Buffer.byteLength(line) - Buffer.byteLength(entry.text);
+      const line = titledLines(pointer, { locale, extraSecrets: options.extraSecrets }).find(
+        (candidate) => added(candidate) <= room,
+      );
+      if (!line) continue;
+      room -= added(line);
+      entry.text = line;
+      entry.since = "";
+      titled.add(pointer.pointerId);
+    }
+  }
   // Drop trailing orphan section headings if budget cut off right after "Hot:" or "Warm:".
   while (kept.length > 0 && kept.at(-1)?.isChrome && kept.at(-1)?.text.endsWith(":")) {
     kept.pop();
@@ -1473,7 +1700,8 @@ export function renderPointerIndex(
 
   for (const entry of kept) {
     if (!entry.pointer || !entry.tier) continue;
-    if (isUntrustedPointerTrust(entry.pointer.trust)) hasUntrusted = true;
+    const isTold = !isLent(entry.pointer) || titled.has(entry.pointer.pointerId);
+    if (isUntrustedPointerTrust(entry.pointer.trust) && isTold) hasUntrusted = true;
     if (entry.tier === "hot") keptHot.push(entry.pointer);
     else keptWarm.push(entry.pointer);
     snapshotEntries.set(entry.pointer.pointerId, {
@@ -1483,7 +1711,11 @@ export function renderPointerIndex(
       trust: entry.pointer.trust,
       tier: entry.tier,
       updatedAt: entry.pointer.updatedAt,
-      contentHash: contentHashOf(entry.pointer, entry.tier, entry.text),
+      contentHash: contentHashOf(
+        entry.pointer,
+        entry.tier,
+        entry.text.slice(0, entry.text.length - (entry.since?.length ?? 0)),
+      ),
       line: entry.text,
     });
   }
@@ -1501,6 +1733,7 @@ export function renderPointerIndex(
     omittedByBudgetCount: Math.max(0, totalEligible - keptPointersCount),
     byteLength,
     hasUntrusted,
+    titled,
     snapshot: {
       generatedAtMs: nowMs,
       entries: snapshotEntries,
@@ -1688,6 +1921,17 @@ export class PointerDeltaTracker {
   }
 }
 
+/** Pointers a session may see: how to reach them from `cp`, which, and the values for both. */
+type PointerScope = { join: string; where: string; params: string[] };
+
+const NEWEST_FIRST = "cp.last_touched_at DESC, cp.updated_at DESC";
+const OPEN_FIRST = `CASE WHEN cp.state IN ('active', 'waiting') THEN 0 ELSE 1 END, ${NEWEST_FIRST}`;
+const FTS_RANK = "bm25(context_pointers_fts, 0.0, 0.0, 4.0, 1.5, 2.5, 3.5, 2.0)";
+/** How many matches in the other legs a call weighs, and how many of them it looks at closely. */
+const QUICK_NEWEST_MATCHES = 1_000;
+const QUICK_BEST_MATCHES = 40;
+const marks = (values: readonly unknown[]) => values.map(() => "?").join(", ");
+
 export class ContextPointerStore {
   readonly #database: Database;
 
@@ -1696,6 +1940,119 @@ export class ContextPointerStore {
     if (options.ensureSchema !== false) {
       migrateContextPointers(database);
     }
+  }
+
+  /** What ended of the work of a call since, if the pointer has the recap of one. */
+  endedSince(pointer: ContextPointer, locale?: VoiceLocale): EndedWork[] {
+    const call = recappedCall(pointer);
+    const ended = call ? endedSince(this.#database, call, locale) : [];
+    return isUntrustedPointerTrust(pointer.trust)
+      ? ended.map(({ title, end }) => ({ title: scrubPointerText(title), end }))
+      : ended;
+  }
+
+  /**
+   * The session's own pointers, then those the other legs of its conversation share. Asked anew for
+   * every read, because a Reset, a deletion or a revoked phone takes effect at once. The two are
+   * read one after the other, so that a long history never crowds out the session's own pointers.
+   *
+   * With `isUnasked`, the others lend only what is the owner's own memory and recaps that say what
+   * they draw on. Anything else would make a call private, or end what memory keeps of it, which
+   * nobody asked for when the daemon looks by itself.
+   */
+  #scopes(sessionId: string, { isUnasked = false } = {}): PointerScope[] {
+    // What the owner cleared is closed to their own session too. And a recap that was written
+    // before what it holds was found to be kept out is given to nobody, which its labels also say
+    // of the recaps that were stored before that rule.
+    const recapped = hasSourceLabels(this.#database)
+      ? `AND NOT (cp.kind IN ('episode', 'live_fork') AND cp.sources IS '"kept-out"')`
+      : "";
+    // As `isNamedRecap`.
+    const named = hasSourceLabels(this.#database)
+      ? ` OR (cp.kind IN ('episode', 'live_fork') AND cp.trust = 'untrusted_external'
+          AND cp.sources LIKE '[%')`
+      : "";
+    const own = {
+      join: "",
+      where: `cp.parent_session_id = ? AND cp.kind <> 'archived_session' ${recapped}${
+        hasLegs(this.#database)
+          ? ` AND cp.created_at > COALESCE(
+              (SELECT cleared_at FROM conversation_legs WHERE session_id = cp.parent_session_id), '')`
+          : ""
+      }`,
+      params: [sessionId],
+    };
+    const conversationId = readableConversation(this.#database, sessionId);
+    if (!conversationId) return [own];
+    // The join order is fixed: the newest pointers are found first, then checked against their leg.
+    const shared = {
+      join: "CROSS JOIN conversation_legs leg ON leg.session_id = cp.parent_session_id",
+      where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}
+        ${recapped} ${isUnasked ? `AND (cp.trust = 'owner_memory'${named})` : ""}`,
+      params: [conversationId, sessionId],
+    };
+    return [own, shared];
+  }
+
+  #select(
+    scope: PointerScope,
+    { from = "context_pointers cp", where = [] as string[], params = [] as string[] },
+    order?: { by: string; params?: (string | number)[]; limit: number },
+  ): ContextPointer[] {
+    const rows = this.#database
+      .query<ContextPointerRow, (string | number)[]>(
+        `SELECT cp.* FROM ${from} ${scope.join}
+         WHERE ${[...where, scope.where].join(" AND ")}
+         ${order ? `ORDER BY ${order.by} LIMIT ?` : ""}`,
+      )
+      .all(...params, ...scope.params, ...(order ? [...(order.params ?? []), order.limit] : []));
+    return this.#parseRows(rows);
+  }
+
+  /** The pointer, if this session may see it now. */
+  getVisiblePointer(sessionId: string, pointerId: string): ContextPointer | undefined {
+    for (const scope of this.#scopes(sessionId)) {
+      const [pointer] = this.#select(scope, {
+        where: ["cp.pointer_id = ?"],
+        params: [pointerId.trim()],
+      });
+      if (pointer) return pointer;
+    }
+    return undefined;
+  }
+
+  /** The Brain thread that this session has now in one of its lanes. */
+  threadOf(sessionId: string, lane: OperatorLane = "work"): string | undefined {
+    if (!tableExists(this.#database, "operator_thread_bindings")) return undefined;
+    return currentThread(this.#database, { sessionId, lane });
+  }
+
+  /** Notes what a thread of this session is about to be told, so that it can be taken back. */
+  recordRead(
+    sessionId: string,
+    threadId: string | undefined,
+    read: readonly ContextPointer[],
+  ): void {
+    if (!threadId || read.length === 0 || !tableExists(this.#database, "leg_reads")) return;
+    recordLegReads(this.#database, { sessionId, threadId }, read);
+  }
+
+  /**
+   * The IDs of those that this session may still be told as they were read. Ask before saying what
+   * waited to be said. An archive is written again without a task that was kept out later.
+   */
+  tellableIds(sessionId: string, read: readonly ContextPointer[]): Set<string> {
+    const ids = read.map(({ pointerId }) => pointerId);
+    const seen = this.#scopes(sessionId).flatMap((scope) =>
+      this.#select(scope, { where: [`cp.pointer_id IN (${marks(ids)})`], params: ids }),
+    );
+    const now = new Map(seen.map((pointer) => [pointer.pointerId, pointer]));
+    const isSame = (was: ContextPointer) => {
+      const is = now.get(was.pointerId);
+      if (is?.kind !== "archived_session") return is !== undefined;
+      return is.title === was.title && is.summary === was.summary;
+    };
+    return new Set(read.filter(isSame).map(({ pointerId }) => pointerId));
   }
 
   upsertPointer(rawInput: UpsertContextPointerInput): ContextPointer {
@@ -1795,13 +2152,16 @@ export class ContextPointerStore {
       completedAt,
     });
 
+    // Written at once with the pointer, so that private work is never there without it.
+    const keepsOut = tableExists(this.#database, "work_sources");
     this.#database
       .query(`
         INSERT INTO context_pointers (
           pointer_id, parent_session_id, kind, ref_id, provider_session_id, parent_pointer_id,
           title, summary, open_loops_json, topics_json, state, forkable, trust,
-          created_at, updated_at, last_touched_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, updated_at, last_touched_at, completed_at${keepsOut ? ", kept_out" : ""}
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+          ${keepsOut ? `, ${isPrivatePointer(this.#database, "?2", "?3", "?4")}` : ""})
         ON CONFLICT(parent_session_id, kind, ref_id) DO UPDATE SET
           provider_session_id = excluded.provider_session_id,
           parent_pointer_id = excluded.parent_pointer_id,
@@ -1815,6 +2175,7 @@ export class ContextPointerStore {
           updated_at = excluded.updated_at,
           last_touched_at = excluded.last_touched_at,
           completed_at = excluded.completed_at
+          ${keepsOut ? ", kept_out = excluded.kept_out" : ""}
       `)
       .run(
         validated.pointerId,
@@ -1836,6 +2197,12 @@ export class ContextPointerStore {
         validated.completedAt,
       );
 
+    labelPointer(
+      this.#database,
+      validated.parentSessionId,
+      validated.kind === "live_fork" ? "episode" : validated.kind,
+      validated.refId,
+    );
     return this.getByRef(validated.parentSessionId, validated.kind, validated.refId) ?? validated;
   }
 
@@ -1877,14 +2244,12 @@ export class ContextPointerStore {
   }
 
   getLatestCompletedEpisode(parentSessionId: string): ContextPointer | undefined {
-    const row = this.#database
-      .query<ContextPointerRow, [string]>(
-        `SELECT * FROM context_pointers
-         WHERE parent_session_id = ? AND kind IN ('episode', 'live_fork') AND state = 'completed'
-         ORDER BY completed_at DESC, created_at DESC LIMIT 1`,
-      )
-      .get(parentSessionId);
-    return row ? rowToContextPointer(row) : undefined;
+    const [own] = this.#scopes(parentSessionId);
+    return this.#select(
+      own!,
+      { where: ["cp.kind IN ('episode', 'live_fork')", "cp.state = 'completed'"] },
+      { by: "cp.completed_at DESC, cp.created_at DESC", limit: 1 },
+    )[0];
   }
 
   getLatestForkableEpisode(parentSessionId: string): ContextPointer | undefined {
@@ -1905,44 +2270,31 @@ export class ContextPointerStore {
     return row ? rowToContextPointer(row) : undefined;
   }
 
+  /** The session's own pointers up to the limit, and as many that the other legs share. */
   listPointers(
     parentSessionId: string,
     options: ListContextPointersOptions = {},
   ): ContextPointer[] {
     const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
-    const clauses = ["parent_session_id = ?"];
-    const params: (string | number)[] = [parentSessionId];
-
+    const where: string[] = [];
+    const params: string[] = [];
     if (options.kinds && options.kinds.length > 0) {
-      clauses.push(`kind IN (${options.kinds.map(() => "?").join(", ")})`);
+      where.push(`cp.kind IN (${marks(options.kinds)})`);
       params.push(...options.kinds);
     }
-
     if (options.states && options.states.length > 0) {
-      clauses.push(`state IN (${options.states.map(() => "?").join(", ")})`);
+      where.push(`cp.state IN (${marks(options.states)})`);
       params.push(...options.states);
     } else if (options.includeCompleted === false) {
-      clauses.push("state NOT IN ('completed', 'failed', 'cancelled')");
+      where.push("cp.state NOT IN ('completed', 'failed', 'cancelled')");
     }
 
-    params.push(limit);
-    const rows = this.#database
-      .query<ContextPointerRow, (string | number)[]>(
-        `SELECT * FROM context_pointers
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY CASE WHEN state IN ('active', 'waiting') THEN 0 ELSE 1 END,
-                  last_touched_at DESC,
-                  updated_at DESC
-         LIMIT ?`,
-      )
-      .all(...params);
-
-    const results: ContextPointer[] = [];
-    for (const row of rows) {
-      const parsed = rowToContextPointer(row);
-      if (parsed) results.push(parsed);
-    }
-    return results;
+    const [own, shared] = this.#scopes(parentSessionId);
+    const pointers = this.#select(own!, { where, params }, { by: OPEN_FIRST, limit });
+    // Open work of another leg fades once nobody touches it, so its time decides here too.
+    if (shared)
+      pointers.push(...this.#select(shared, { where, params }, { by: NEWEST_FIRST, limit }));
+    return pointers;
   }
 
   touchPointer(pointerId: string, nowMs = Date.now()): ContextPointer | undefined {
@@ -1994,39 +2346,82 @@ export class ContextPointerStore {
   }
 
   #queryFtsCandidates(
-    parentSessionId: string,
+    scope: PointerScope,
     matchExpr: string,
     kinds: readonly ContextPointerKind[] | undefined,
     limit: number,
+    { quick = false } = {},
   ): ContextPointer[] {
     if (!this.#hasFtsTable()) return [];
-    const clauses = ["context_pointers_fts MATCH ?", "cp.parent_session_id = ?"];
-    const params: (string | number)[] = [matchExpr, parentSessionId];
-    if (kinds && kinds.length > 0) {
-      clauses.push(`cp.kind IN (${kinds.map(() => "?").join(", ")})`);
-      params.push(...kinds);
-    }
-    params.push(limit);
+    const inKinds = kinds ? [`cp.kind IN (${marks(kinds)})`] : [];
+    const matches = "context_pointers_fts MATCH ?";
     try {
+      // Few rows are the session's own and they lie close together, so only that stretch is matched.
+      // Scoring counts the words in every row there is. A quick look does without if all of them fit.
+      if (!scope.join) {
+        const isCut = `(SELECT COUNT(*) FROM context_pointers cp WHERE ${scope.where}) > ?`;
+        const edge = (which: "MIN" | "MAX") =>
+          `(SELECT ${which}(cp.rowid) FROM context_pointers cp WHERE ${scope.where})`;
+        return this.#select(
+          scope,
+          {
+            from: "context_pointers_fts f CROSS JOIN context_pointers cp ON cp.rowid = f.rowid",
+            where: [matches, `f.rowid BETWEEN ${edge("MIN")} AND ${edge("MAX")}`, ...inKinds],
+            params: [matchExpr, ...scope.params, ...scope.params, ...(kinds ?? [])],
+          },
+          {
+            by: `${quick ? `CASE WHEN ${isCut} THEN ${FTS_RANK} END` : FTS_RANK}, cp.last_touched_at DESC`,
+            params: quick ? [...scope.params, limit] : [],
+            limit,
+          },
+        );
+      }
+      // The best are known by number before any is read whole. Newer pointers have higher numbers.
       const rows = this.#database
-        .query<ContextPointerRow, (string | number)[]>(
-          `SELECT cp.*
-           FROM context_pointers_fts f
-           JOIN context_pointers cp ON cp.rowid = f.rowid
-           WHERE ${clauses.join(" AND ")}
-           ORDER BY bm25(context_pointers_fts, 0.0, 0.0, 4.0, 1.5, 2.5, 3.5, 2.0),
-                    cp.last_touched_at DESC
-           LIMIT ?`,
-        )
-        .all(...params);
+        .query<ContextPointerRow, (string | number)[]>(`
+          WITH hit AS MATERIALIZED (
+            SELECT rowid AS id, ${FTS_RANK} AS score FROM context_pointers_fts
+            WHERE ${matches} ORDER BY rowid DESC LIMIT ?
+          ), best AS MATERIALIZED (
+            SELECT cp.rowid AS id, hit.score, cp.last_touched_at AS touched
+            FROM hit CROSS JOIN context_pointers cp ON cp.rowid = hit.id ${scope.join}
+            WHERE ${[...inKinds, scope.where].join(" AND ")}
+            ORDER BY hit.score, touched DESC LIMIT ?
+          )
+          SELECT cp.* FROM best CROSS JOIN context_pointers cp ON cp.rowid = best.id
+          ORDER BY best.score, best.touched DESC
+        `)
+        .all(
+          matchExpr,
+          quick ? QUICK_NEWEST_MATCHES : -1,
+          ...(kinds ?? []),
+          ...scope.params,
+          quick ? Math.min(limit, QUICK_BEST_MATCHES) : limit,
+        );
       return this.#parseRows(rows);
     } catch {
       return [];
     }
   }
 
+  /** Archived sessions with these words anywhere in them. Better matches come first. */
+  #searchArchives(sessionId: string, matchExpr: string, limit: number) {
+    const shared = this.#scopes(sessionId)[1];
+    if (!shared || !tableExists(this.#database, "archived_transcripts")) return [];
+    return this.#select(
+      shared,
+      {
+        from: `archived_transcripts t CROSS JOIN context_pointers cp
+          ON cp.parent_session_id = t.session_id AND cp.kind = 'archived_session'`,
+        where: ["archived_transcripts MATCH ?"],
+        params: [matchExpr],
+      },
+      { by: "bm25(archived_transcripts)", limit },
+    );
+  }
+
   /**
-   * Retrieves candidate pointers across 100% of `parentSessionId`'s rows using SQLite FTS5
+   * Retrieves candidate pointers across every row that `parentSessionId` may see using SQLite FTS5
    * indexed lookup combined with exact `pointer_id`/`ref_id`, relationship (`parent_pointer_id`),
    * and pinned `active`/`waiting` queries — eliminating 150/500 row preselection cliffs.
    */
@@ -2067,77 +2462,67 @@ export class ContextPointerStore {
       if (t) exactRefs.add(t);
     }
 
+    const scopes = this.#scopes(parentSessionId, { isUnasked: options.quick });
+    const findMatches = (expression: string, ofKind: typeof kinds, limit: number) =>
+      scopes.map((scope) =>
+        this.#queryFtsCandidates(scope, expression, ofKind, limit, { quick: options.quick }),
+      );
+    const addAll = (
+      query: { where?: string[]; params?: string[] },
+      order?: { by: string; limit: number },
+      inScopes = scopes,
+    ): ContextPointer[] => {
+      const found = inScopes.flatMap((scope) => this.#select(scope, query, order));
+      for (const pointer of found) addCandidate(pointer);
+      return found;
+    };
+    const ofKinds = kinds
+      ? { where: [`cp.kind IN (${marks(kinds)})`], params: [...kinds] }
+      : { where: [], params: [] };
+
     // 1. Exact pointer_id / ref_id lookups (also populate anchorPointers for relationship ranking).
     if (exactIds.size > 0 || exactRefs.size > 0) {
-      const orClauses: string[] = [];
-      const params: string[] = [parentSessionId];
-      if (exactIds.size > 0) {
-        orClauses.push(`LOWER(pointer_id) IN (${[...exactIds].map(() => "?").join(", ")})`);
-        params.push(...exactIds);
-      }
-      if (exactRefs.size > 0) {
-        orClauses.push(`LOWER(ref_id) IN (${[...exactRefs].map(() => "?").join(", ")})`);
-        params.push(...exactRefs);
-      }
-      const rows = this.#database
-        .query<ContextPointerRow, string[]>(
-          `SELECT * FROM context_pointers
-           WHERE parent_session_id = ? AND (${orClauses.join(" OR ")})`,
-        )
-        .all(...params);
       const activeIdSetLower = new Set(
         (options.activePointerIds ?? []).map((id) => id.trim().toLowerCase()).filter(Boolean),
       );
       const activeRefSetLower = new Set(
         (options.activeRefIds ?? []).map((id) => id.trim().toLowerCase()).filter(Boolean),
       );
-      for (const pointer of this.#parseRows(rows)) {
-        addCandidate(pointer);
+      const exact = [
+        ...(exactIds.size > 0 ? [`LOWER(cp.pointer_id) IN (${marks([...exactIds])})`] : []),
+        ...(exactRefs.size > 0 ? [`LOWER(cp.ref_id) IN (${marks([...exactRefs])})`] : []),
+      ];
+      for (const pointer of addAll({
+        where: [`(${exact.join(" OR ")})`],
+        params: [...exactIds, ...exactRefs],
+      }))
         if (
           activeIdSetLower.has(pointer.pointerId.toLowerCase()) ||
           activeRefSetLower.has(pointer.refId.toLowerCase())
         ) {
           anchorMap.set(pointer.pointerId, pointer);
         }
-      }
     }
 
-    // 2. Direct FTS5 query on the user query/utterance across 100% of rows (with full-session
-    //    fallback when `ensureSchema: false` is used on a DB without `context_pointers_fts`).
+    // 2. Direct FTS5 query on the user query/utterance across 100% of rows (with a full scan when
+    //    `ensureSchema: false` is used on a DB without `context_pointers_fts`).
     const ftsAvailable = this.#hasFtsTable();
     const queryTerms = extractFtsTerms(trimmedQuery);
     const queryFtsExpr = buildFtsMatchQuery(queryTerms);
     const ftsMatchedParentIds: string[] = [];
     if (!ftsAvailable) {
-      const scanClauses = ["parent_session_id = ?"];
-      const scanParams: string[] = [parentSessionId];
-      if (kinds) {
-        scanClauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
-        scanParams.push(...kinds);
-      }
-      const allRows = this.#database
-        .query<ContextPointerRow, string[]>(
-          `SELECT * FROM context_pointers
-           WHERE ${scanClauses.join(" AND ")}
-           ORDER BY CASE WHEN state IN ('active', 'waiting') THEN 0 ELSE 1 END,
-                    last_touched_at DESC,
-                    updated_at DESC`,
-        )
-        .all(...scanParams);
-      for (const pointer of this.#parseRows(allRows)) {
-        addCandidate(pointer);
-      }
+      addAll(ofKinds, { by: OPEN_FIRST, limit: -1 });
     } else if (queryFtsExpr) {
-      const ftsHits = this.#queryFtsCandidates(parentSessionId, queryFtsExpr, kinds, ftsLimit);
-      for (const [idx, pointer] of ftsHits.entries()) {
-        addCandidate(pointer);
-        if (!ftsRanks.has(pointer.pointerId)) {
-          ftsRanks.set(pointer.pointerId, idx);
+      for (const found of findMatches(queryFtsExpr, kinds, ftsLimit))
+        for (const [idx, pointer] of found.entries()) {
+          addCandidate(pointer);
+          if (!ftsRanks.has(pointer.pointerId)) {
+            ftsRanks.set(pointer.pointerId, idx);
+          }
+          if (ftsMatchedParentIds.length < 24) {
+            ftsMatchedParentIds.push(pointer.pointerId);
+          }
         }
-        if (ftsMatchedParentIds.length < 24) {
-          ftsMatchedParentIds.push(pointer.pointerId);
-        }
-      }
     }
 
     // 3. FTS5 query on recentTurns anchor keywords (resolves indirect queries like "that thing from yesterday").
@@ -2145,13 +2530,11 @@ export class ContextPointerStore {
       const recentTerms = extractFtsTerms(recentTurns.join(" "));
       const recentFtsExpr = buildFtsMatchQuery(recentTerms);
       if (recentFtsExpr) {
-        const recentHits = this.#queryFtsCandidates(
-          parentSessionId,
+        for (const pointer of findMatches(
           recentFtsExpr,
           undefined,
           Math.min(80, ftsLimit),
-        );
-        for (const pointer of recentHits) {
+        ).flat()) {
           addCandidate(pointer);
           if (ftsMatchedParentIds.length < 40) {
             ftsMatchedParentIds.push(pointer.pointerId);
@@ -2173,77 +2556,38 @@ export class ContextPointerStore {
     }
     if (parentLookupIds.size > 0) {
       const ids = [...parentLookupIds].slice(0, 48);
-      const childRows = this.#database
-        .query<ContextPointerRow, string[]>(
-          `SELECT * FROM context_pointers
-           WHERE parent_session_id = ?
-             AND parent_pointer_id IN (${ids.map(() => "?").join(", ")})
-           ORDER BY last_touched_at DESC
-           LIMIT 60`,
-        )
-        .all(parentSessionId, ...ids);
-      for (const pointer of this.#parseRows(childRows)) {
-        addCandidate(pointer);
-      }
+      addAll(
+        { where: [`cp.parent_pointer_id IN (${marks(ids)})`], params: ids },
+        { by: "cp.last_touched_at DESC", limit: 60 },
+      );
     }
     if (targetParentIds.size > 0) {
       const ids = [...targetParentIds].slice(0, 24);
-      const parentRows = this.#database
-        .query<ContextPointerRow, string[]>(
-          `SELECT * FROM context_pointers
-           WHERE parent_session_id = ?
-             AND pointer_id IN (${ids.map(() => "?").join(", ")})`,
-        )
-        .all(parentSessionId, ...ids);
-      for (const pointer of this.#parseRows(parentRows)) {
-        addCandidate(pointer);
-      }
+      addAll({ where: [`cp.pointer_id IN (${marks(ids)})`], params: ids });
     }
 
     // 5. Partial ID/refId fallback when query had a >=4-char substring that FTS5 didn't prefix-match.
     if (foldedQuery.length >= 4 && !foldedQuery.includes(" ")) {
       const escapedLike = foldedQuery.replaceAll(/[\\%_]/g, "\\$&");
       const likePattern = `%${escapedLike}%`;
-      const likeClauses = [
-        "parent_session_id = ?",
-        "(LOWER(pointer_id) LIKE ? ESCAPE '\\' OR LOWER(ref_id) LIKE ? ESCAPE '\\')",
-      ];
-      const likeParams: string[] = [parentSessionId, likePattern, likePattern];
-      if (kinds) {
-        likeClauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
-        likeParams.push(...kinds);
-      }
-      const likeRows = this.#database
-        .query<ContextPointerRow, string[]>(
-          `SELECT * FROM context_pointers
-           WHERE ${likeClauses.join(" AND ")}
-           ORDER BY last_touched_at DESC
-           LIMIT 25`,
-        )
-        .all(...likeParams);
-      for (const pointer of this.#parseRows(likeRows)) {
-        addCandidate(pointer);
-      }
+      addAll(
+        {
+          where: [
+            "(LOWER(cp.pointer_id) LIKE ? ESCAPE '\\' OR LOWER(cp.ref_id) LIKE ? ESCAPE '\\')",
+            ...ofKinds.where,
+          ],
+          params: [likePattern, likePattern, ...ofKinds.params],
+        },
+        { by: "cp.last_touched_at DESC", limit: 25 },
+        options.quick ? scopes.slice(0, 1) : scopes,
+      );
     }
 
     // 6. Always include pinned active/waiting pointers so live work is never missed.
-    const pinnedClauses = ["parent_session_id = ?", "state IN ('active', 'waiting')"];
-    const pinnedParams: string[] = [parentSessionId];
-    if (kinds) {
-      pinnedClauses.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
-      pinnedParams.push(...kinds);
-    }
-    const pinnedRows = this.#database
-      .query<ContextPointerRow, string[]>(
-        `SELECT * FROM context_pointers
-         WHERE ${pinnedClauses.join(" AND ")}
-         ORDER BY last_touched_at DESC, updated_at DESC
-         LIMIT 60`,
-      )
-      .all(...pinnedParams);
-    for (const pointer of this.#parseRows(pinnedRows)) {
-      addCandidate(pointer);
-    }
+    addAll(
+      { where: ["cp.state IN ('active', 'waiting')", ...ofKinds.where], params: ofKinds.params },
+      { by: NEWEST_FIRST, limit: 60 },
+    );
 
     return {
       candidates: [...candidateMap.values()],
@@ -2253,7 +2597,7 @@ export class ContextPointerStore {
   }
 
   /**
-   * Searches ALL pointers for `parentSessionId` in SQLite via FTS5 indexed retrieval
+   * Searches ALL pointers that `parentSessionId` may see in SQLite via FTS5 indexed retrieval
    * (including Faded ones by default) with lightweight relationship and recent-turn boosting,
    * eliminating 150/500 row cliffs while preserving historical recall.
    */
@@ -2278,6 +2622,27 @@ export class ContextPointerStore {
         activeRefIds: options.activeRefIds,
       },
     );
+    const salienceConfig = { ...options.salienceConfig, viewerSessionId: parentSessionId };
+
+    // The words may be anywhere in an archived session. One with all of them beats a weak match
+    // elsewhere. One with only some of them comes last.
+    const inArchives = new Map<string, number>();
+    const words = extractFtsTerms(trimmedQuery).map((term) => buildFtsMatchQuery([term])!);
+    if (words.length > 0 && (options.kinds?.includes("archived_session") ?? true))
+      for (const [expression, points] of [
+        [words.join(" AND "), 4],
+        [words.join(" OR "), 0.5],
+      ] as const)
+        for (const [index, pointer] of this.#searchArchives(
+          parentSessionId,
+          expression,
+          limit,
+        ).entries()) {
+          if (inArchives.has(pointer.pointerId)) continue;
+          inArchives.set(pointer.pointerId, points - index * 0.01);
+          if (!candidates.some((found) => found.pointerId === pointer.pointerId))
+            candidates.push(pointer);
+        }
 
     const foldedQuery = foldPointerSearchText(trimmedQuery);
     const tokens = tokenizePointerSearchText(trimmedQuery);
@@ -2299,7 +2664,7 @@ export class ContextPointerStore {
     const matchedCandidateScores = new Map<string, number>();
 
     for (const pointer of candidates) {
-      const salience = computePointerSalience(pointer, nowMs, options.salienceConfig);
+      const salience = computePointerSalience(pointer, nowMs, salienceConfig);
       if (!includeFaded && salience.tier === "faded") continue;
 
       let score = 0;
@@ -2382,6 +2747,11 @@ export class ContextPointerStore {
       if (recent.matched) {
         score += recent.boost;
         matchedFields.add("recentTurns");
+      }
+      const inArchive = inArchives.get(pointer.pointerId);
+      if (inArchive !== undefined) {
+        score += inArchive;
+        matchedFields.add("transcript");
       }
 
       if (score > 0) {

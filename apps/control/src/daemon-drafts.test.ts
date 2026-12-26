@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import {
   DaemonDrafts,
   draftRevisionHash,
@@ -446,10 +447,9 @@ test("an idle draft reads nothing while it waits and wakes as soon as an edit or
   const { ledger, drafts } = open(transport);
   try {
     const draft = proposed(drafts);
-    let resolvedAt = 0;
-    const waiting = decision(drafts, draft).then((result) => {
-      resolvedAt = performance.now();
-      return result;
+    let woken: unknown;
+    void decision(drafts, draft).then((result) => {
+      woken = result;
     });
 
     const reads: string[] = [];
@@ -489,9 +489,9 @@ test("an idle draft reads nothing while it waits and wakes as soon as an edit or
       reads.length = 0;
       held.resolve();
       expect(await sending).toMatchObject({ outcome: { status: "succeeded" } });
-      const committedAt = performance.now();
-      expect(await waiting).toMatchObject({ revision: 2, outcome: "sent" });
-      expect(resolvedAt - committedAt).toBeLessThan(5);
+      // Before any timer can fire.
+      await new Promise(setImmediate);
+      expect(woken).toMatchObject({ revision: 2, outcome: "sent" });
       expect(reads.filter((sql) => sql.includes("FROM daemon_drafts WHERE draft_id"))).toHaveLength(
         1,
       );
@@ -579,10 +579,7 @@ test("a send interrupted by process death stays indeterminate and is never resen
     const reader = worker.stdout.getReader();
     const line = new TextDecoder().decode((await reader.read()).value);
     const draft = JSON.parse(line) as DraftRevision;
-    for (let attempt = 0; !(await Bun.file(marker).exists()); attempt += 1) {
-      if (attempt > 200) throw new Error("The child never reached its transport");
-      await Bun.sleep(25);
-    }
+    await until(() => Bun.file(marker).exists(), "the child to reach its transport");
     worker.kill("SIGKILL");
     await worker.exited;
 

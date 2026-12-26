@@ -1,8 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { PhoneLineLiveWsCommand } from "@overseer/protocol";
 import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
+
+ownClock();
 
 describe("createAndroidPhoneCallLiveClient", () => {
   it("handles active-call snapshot, whisper-steer, and one-tap hangup over control WS", async () => {

@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   androidPhoneLinePersonasForPicker,
-  androidPrivatePersonasForPicker,
   buildAndroidPhoneLineUpdate,
   describeAndroidNativeAudioStatus,
   describeAndroidPhoneLineDeviceMode,
@@ -61,23 +60,6 @@ describe("androidPhoneLinePersonasForPicker", () => {
     expect(androidPhoneLinePersonasForPicker(noPublic, "marta").map((item) => item.id)).toEqual([
       "sky",
       "marta",
-    ]);
-  });
-});
-
-describe("androidPrivatePersonasForPicker", () => {
-  test("hides public personas except the selected one and falls back when none are private", () => {
-    expect(androidPrivatePersonasForPicker(personas).map((item) => item.id)).toEqual([
-      "sky",
-      "marta",
-    ]);
-    expect(androidPrivatePersonasForPicker(personas, "kate-public").map((item) => item.id)).toEqual(
-      ["kate-public", "sky", "marta"],
-    );
-    const onlyPublic = personas.filter((item) => item.audience === "public");
-    expect(androidPrivatePersonasForPicker(onlyPublic).map((item) => item.id)).toEqual([
-      "marta-public",
-      "kate-public",
     ]);
   });
 });
@@ -311,7 +293,6 @@ describe("phone line Android and iOS wiring", () => {
   test("main.ts renders the Phone Line settings through the native bridge", async () => {
     const source = await read("./main.ts");
     expect(source).toContain("./phone-line-settings.ts");
-    expect(source).toContain("androidPrivatePersonasForPicker");
     expect(source).toContain("renderAndroidPhoneLineSettings");
     expect(source).toContain("getPhoneLineSettings(): Promise<PhoneLineSettings>");
     expect(source).toContain(
@@ -323,7 +304,6 @@ describe("phone line Android and iOS wiring", () => {
     expect(source).toContain('const phoneLineResult = $("#phone-line-settings-result")');
     expect(source).toContain("renderAndroidPhoneLineSettings({");
     expect(source).toContain("personas: capabilities.personas");
-    expect(source).toContain("personas: androidPrivatePersonasForPicker");
   });
 
   test("SecureCredentialPlugin.java exposes GET and PUT phone line routes", async () => {

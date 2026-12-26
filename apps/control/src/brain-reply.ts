@@ -23,6 +23,8 @@ export async function brainReply(input: {
   systemPrompt: string;
   prompt: string;
   signal: AbortSignal;
+  /** Asked right before the prompt goes out. */
+  mayAsk?: () => boolean;
   usageCall?: OperatorDispatchContext["usageCall"];
 }): Promise<string | undefined> {
   const { brain, childId, signal } = input;
@@ -32,6 +34,7 @@ export async function brainReply(input: {
       admit: () => !signal.aborted,
     });
     const events = await operator.events(signal);
+    if (input.mayAsk?.() === false) return undefined;
     const sent = await operator.dispatch(
       { kind: "prompt", text: input.prompt, commandId: childId, ingestionPolicy: "exclude" },
       { usageCall: input.usageCall },

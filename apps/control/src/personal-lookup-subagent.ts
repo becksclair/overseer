@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
+import type { SourceKind, SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import type { ObsidianBindOptions } from "./obsidian-read.ts";
 import {
@@ -16,6 +17,13 @@ import { PERSONAL_REFERENCE_NOTE_PATH } from "./personal-reference-tool.ts";
 export const lookupPersonalContextToolName = "lookup_personal_context";
 export const PERSONAL_LOOKUP_SOURCES = ["obsidian", "email", "whatsapp", "hindsight"] as const;
 export type PersonalLookupSource = (typeof PERSONAL_LOOKUP_SOURCES)[number];
+
+const LOOKUP_KINDS: Readonly<Record<PersonalLookupSource, SourceKind>> = {
+  obsidian: "notes",
+  email: "mail",
+  whatsapp: "whatsapp",
+  hindsight: "memory",
+};
 
 const DEFAULT_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_TURNS = 8;
@@ -477,6 +485,7 @@ export function createPersonalLookupSubagent(options: PersonalLookupSubagentOpti
               return {
                 kind: "untrusted",
                 source: "personal_lookup",
+                sourceLabels: [] as SourceLabel[],
                 data: {
                   answer: "None of the requested personal lookup sources are currently available.",
                   sourcesChecked: [] as PersonalLookupSource[],
@@ -568,6 +577,10 @@ export function createPersonalLookupSubagent(options: PersonalLookupSubagentOpti
             return {
               kind: "untrusted",
               source: "personal_lookup",
+              sourceLabels: [...invokedSources].map((source): SourceLabel => ({
+                kind: LOOKUP_KINDS[source],
+                ref: source,
+              })),
               data: {
                 answer: scrubbedAnswer || "No relevant information found.",
                 sourcesChecked,

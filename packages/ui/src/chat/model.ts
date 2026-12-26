@@ -1,4 +1,5 @@
-import type { OperatorSubagent } from "@overseer/protocol";
+import type { OperatorSubagent, SessionCall } from "@overseer/protocol";
+import type { TableEdits } from "../table-edits.ts";
 
 export function activeSubagent(agent: OperatorSubagent) {
   return agent.status === "pending" || agent.status === "running" || agent.status === "waiting";
@@ -18,18 +19,43 @@ export interface ChatTimelineRow {
   role: "user" | "assistant" | "activity" | "error" | "compaction";
   text: string;
   taskId?: string;
+  /** The task completed, failed or was cancelled here. A later one can have the same ID. */
+  endsTask?: true;
+  /** Never shown: that a request began or ended well, which its live sign and its answer say. */
+  isMark?: true;
+  /** Why a request waits. It goes once there is more of that request. */
+  isWaiting?: true;
   createdAt?: string;
   subagent?: OperatorSubagent;
   parentEnded?: boolean;
   forceScroll?: boolean;
   detail?: { kind: "command" | "diff" | "plan"; text: string };
   assets?: readonly ChatAsset[];
+  /** The leg that carried these words, for a turn spoken on a call. */
+  voiceLeg?: string;
+  /** Can hold the words of someone else, so they are shown as they are and never as Markdown. */
+  verbatim?: true;
+  /** Who said this if it was not the owner or the assistant, or what it is. */
+  speaker?: string;
+  /** The owner typed this request. */
+  typed?: true;
+  /** On a typed request: the failed one that it sends again. */
+  repeats?: string;
+  /** On why a typed request failed: it can be sent again, or some of it may be done already. */
+  sendAgain?: "safe" | "check-first";
+  /** The leg of the conversation it belongs to, and the event there that it is from. */
+  sessionId?: string;
+  sequence?: number;
 }
 
-/** A voice call the app saw connect. The timeline draws one divider for it and never infers one. */
-export interface ChatCallStart {
-  id: string;
-  startedAt: string;
+/** Something that runs or waits on a leg that another device holds. */
+export interface WorkElsewhere {
+  taskId: string;
+  state: "working" | "queued" | "question" | "approval";
+  /** Where it is, like "on your Mac". */
+  place: string;
+  /** What was asked for, or what waits for an answer. */
+  text?: string;
 }
 
 export interface GithubPreview {
@@ -48,37 +74,150 @@ export interface ChatTimelineOptions {
     signal?: AbortSignal,
   ) => Promise<unknown>;
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
-  resolveAssetUrl?: (id: string) => string;
-  downloadAsset?: (asset: ChatAsset) => void;
+  resolveAssetUrl?: (id: string, sessionId?: string) => string;
+  downloadAsset?: (asset: ChatAsset, sessionId?: string) => void;
   openLink?: (url: string) => void;
   composer?: HTMLElement;
+  /** Opens the search. It is hidden while there is nothing to find. */
+  searchButton?: HTMLElement;
   onPinnedChange?: (pinned: boolean) => void;
-  /** Submit an edited `editable-table` card back into the conversation. */
-  onSubmitEditableTable?: (markdown: string) => void | Promise<void>;
+  /** The chat scrolled, so that another part of it is in view. */
+  onMoved?: () => void;
+  /** Submit an edited `editable-table` card back into the conversation, to the leg it came from. */
+  onSubmitEditableTable?: (markdown: string, sessionId?: string) => void | Promise<void>;
+  /**
+   * An edited table that the chat cannot show or send any more, with a sentence for the owner. The
+   * app puts it where they can go on with it.
+   */
+  onLostTable?: (markdown: string, because: string) => void;
+  /** What is edited in tables now. The timeline keeps it. */
+  tableEdits?: TableEdits;
+  /** Sends a failed typed request again, with its files. */
+  onSendAgain?: (request: SendableAgain) => void;
+  /** Shows what was said without a way to change it or to send it again. */
+  readOnly?: boolean;
   assistantName?: string;
+  /** Asks for the missing brief of a call. The changed call arrives through `setCall`. */
+  onRetryBrief?: (callId: string, sessionId?: string) => Promise<void>;
+  /**
+   * The reader comes close to the oldest row there is, or, with `all`, a search needs what is older.
+   * Asked again as long as `setOlder` says that there is more.
+   */
+  onOlder?: (all: boolean) => void;
+  /**
+   * Whether this device writes to this leg now. Tables of any other can only be read, also of an
+   * earlier one of the same device. The timeline knows it from `setLegs`.
+   */
+  writesTo?: (sessionId: string | undefined) => boolean;
+  /** Says where a leg is if another device holds it, like "on your Mac". */
+  elsewhere?: (sessionId: string | undefined) => string | undefined;
 }
 
 export type IdentifiedRow = ChatTimelineRow & {
   id: string;
   /** `createdAt` when the row first appeared. Later updates to a work row keep its place. */
   firstCreatedAt?: string;
-  /** Orders a row without `createdAt` against call starts. Never shown. */
+  /** Orders a row without `createdAt` against calls. Never shown. */
   seenAt?: number;
 };
 export interface TimeDivider {
   kind: "time";
   id: string;
   at: number;
-  callStarted: boolean;
   newDay: boolean;
 }
-export type FeedEntry = IdentifiedRow | TimeDivider;
+/** A written answer that she told on a call. */
+export interface CallAnswer {
+  id: string;
+  request?: string;
+  rows: IdentifiedRow[];
+}
+/** The row or card that a search led to, and the words it was for. A new choice is a new object. */
+export interface Found {
+  id: string;
+  terms: readonly string[];
+}
+export interface CallCard {
+  kind: "call";
+  id: string;
+  call: SessionCall;
+  answers: CallAnswer[];
+}
+/** A call between the assistant and someone else, from the phone inbox. */
+export interface OutsideCall {
+  callId: string;
+  /** Who it was with. */
+  title: string;
+  /** When the first and the last words were said, which is what the inbox knows. */
+  startedAt: string;
+  endedAt: string;
+  outcome: string;
+  /** The message that tells the outcome of exactly this call as well. */
+  toldIn?: string;
+  turns: readonly IdentifiedRow[];
+}
+export interface OutsideCallCard {
+  kind: "outside-call";
+  id: string;
+  call: OutsideCall;
+  /** The chat shows a message with the outcome. */
+  told: boolean;
+}
+export type FeedEntry = IdentifiedRow | TimeDivider | CallCard | OutsideCallCard;
 type AgentGroup = { kind: "agents"; rows: (IdentifiedRow & { subagent: OperatorSubagent })[] };
 export type FeedItem =
   | AgentGroup
   | TimeDivider
+  | CallCard
+  | OutsideCallCard
   | { kind: "row"; row: IdentifiedRow }
   | { kind: "work"; rows: IdentifiedRow[]; taskId?: string };
+
+/** Without case and accents, which nobody types into a search. */
+export const foldText = (text: string) =>
+  text
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    // The same letter at the end of a word.
+    .replace(/ς/gu, "σ");
+
+export const cardId = ({ callId }: Pick<SessionCall, "callId">) => `call:${callId}`;
+
+/** A failed typed request that can be sent again, by the row that says why it failed. */
+export interface SendableAgain {
+  taskId: string;
+  text: string;
+  checkFirst: boolean;
+}
+
+/**
+ * The failures that still offer their request again: not one that was sent again, from this device
+ * or another, or that is on its way from here (`sending`).
+ */
+export function sendableAgain(
+  rows: readonly IdentifiedRow[],
+  sending: ReadonlySet<string>,
+): ReadonlyMap<string, SendableAgain> {
+  const offered = new Map<string, SendableAgain>();
+  if (!rows.some((row) => row.sendAgain)) return offered;
+  const words = new Map<string, string>();
+  const repeated = new Set(sending);
+  for (const { typed, taskId, text, repeats } of rows) {
+    if (typed && taskId) words.set(taskId, text);
+    if (repeats) repeated.add(repeats);
+  }
+  for (const { id, taskId, sendAgain } of rows) {
+    const text = taskId === undefined ? undefined : words.get(taskId);
+    if (sendAgain && text !== undefined && !repeated.has(taskId!))
+      offered.set(id, { taskId: taskId!, text, checkFirst: sendAgain === "check-first" });
+  }
+  return offered;
+}
+
+/** Whether the row shows what someone said or sent, and not only that work went on. */
+export const isMessage = ({ role, subagent, assets }: ChatTimelineRow) =>
+  !subagent && role !== "compaction" && (role !== "activity" || Boolean(assets?.length));
 
 const DIVIDER_GAP_MS = 3 * 60 * 60 * 1000;
 
@@ -86,52 +225,192 @@ export function calendarDayIndex(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000;
 }
 
+/** The time that a row shows. */
+export const rowTime = (row: IdentifiedRow): number | undefined => {
+  const at = Date.parse(row.firstCreatedAt ?? row.createdAt ?? "");
+  return Number.isFinite(at) ? at : undefined;
+};
+
 /**
- * Places a divider at each recorded call start, each new local day and each silence of three hours
- * or more. A first message from an earlier day than `today` also shows its day.
+ * The answers of each call, and by row the call that has it instead of the chat. The work lines of
+ * a completed task go where all of its messages went. They stay around any message that the chat
+ * still shows, and a task that runs, failed or was cancelled always keeps them.
  */
-export function withTimeDividers(
-  rows: readonly IdentifiedRow[],
-  calls: readonly ChatCallStart[],
-  today: Date = new Date(),
-): FeedEntry[] {
-  const starts = calls
-    .map((call) => ({ id: call.id, at: Date.parse(call.startedAt) }))
-    .filter((call) => Number.isFinite(call.at))
-    .toSorted((a, b) => a.at - b.at);
-  const result: FeedEntry[] = [];
-  let previous: number | undefined;
-  let next = 0;
+function callAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall[]) {
+  const answers = new Map<string, CallAnswer[]>();
+  const taken = new Map<string, string>();
+  const callOf = new Map(
+    calls.flatMap(({ callId, answers: given = [] }) =>
+      given.flatMap(({ eventIds }) => eventIds.map((id) => [id, callId])),
+    ),
+  );
+  if (!callOf.size) return { answers, taken };
 
-  function mark(id: string, at: number, callStarted: boolean) {
-    const later = previous === undefined || at > previous;
-    const newDay =
-      later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous ?? today));
-    const silence = previous !== undefined && at - previous >= DIVIDER_GAP_MS;
-    if (callStarted || newDay || silence)
-      result.push({ kind: "time", id, at, callStarted, newDay });
-    if (later) previous = at;
-  }
-  function markCallsThrough(time: number) {
-    while (next < starts.length && starts[next]!.at <= time) {
-      mark(`call:${starts[next]!.id}`, starts[next]!.at, true);
-      next += 1;
-    }
-  }
-
+  const messages = new Map<string, IdentifiedRow>();
+  const tasks = new Map<string, { lines: string[]; messages: string[] }>();
   for (const row of rows) {
-    const parsed = Date.parse(row.firstCreatedAt ?? row.createdAt ?? "");
-    const at = Number.isFinite(parsed) ? parsed : undefined;
-    const placed = at ?? row.seenAt;
-    if (placed !== undefined) markCallsThrough(placed);
-    if (at !== undefined) mark(`time:${row.id}`, at, false);
-    result.push(row);
+    const callId = callOf.get(row.id);
+    if (callId !== undefined && row.role === "assistant") {
+      messages.set(row.id, row);
+      taken.set(row.id, callId);
+    }
+    if (row.taskId === undefined) continue;
+    const task = tasks.get(row.taskId) ?? { lines: [], messages: [] };
+    tasks.set(row.taskId, task);
+    const isRunning = row.subagent && !row.parentEnded && activeSubagent(row.subagent);
+    (row.role === "activity" && !isRunning ? task.lines : task.messages).push(row.id);
+    if (!row.endsTask) continue;
+    tasks.delete(row.taskId);
+    if (callId !== undefined && task.messages.every((id) => taken.get(id) === callId))
+      for (const id of task.lines) taken.set(id, callId);
   }
-  markCallsThrough(Number.POSITIVE_INFINITY);
+
+  for (const { callId, answers: given = [] } of calls) {
+    const shown = given.flatMap(({ eventIds, request }) => {
+      const found = eventIds.flatMap((id) => messages.get(id) ?? []);
+      const last = found.at(-1);
+      // An ending that is a message of its own repeats everything before it.
+      return last ? [{ id: last.id, request, rows: last.endsTask ? [last] : found }] : [];
+    });
+    answers.set(callId, shown);
+  }
+  return { answers, taken };
+}
+
+/**
+ * Puts one card where each call began, in place of what was spoken on it and of the written answers
+ * she told there. The daemon names those once the brief is written, and an answer it does not name
+ * is a message. Everything else that happened during the call keeps its own place. Without
+ * the call, all of it stays as it was. A call with someone else gets a card and replaces nothing. If
+ * nothing was said on it, it only has the time of its report, so it goes right before that message.
+ */
+export function withCallCards(
+  rows: readonly IdentifiedRow[],
+  calls: readonly SessionCall[],
+  outsideCalls: readonly OutsideCall[] = [],
+): (IdentifiedRow | CallCard | OutsideCallCard)[] {
+  const spoken = new Set(calls.flatMap((call) => call.legs));
+  const { answers, taken } = callAnswers(rows, calls);
+  const shown = outsideCalls.length ? new Set(rows.map(({ id }) => id)) : undefined;
+  const others = outsideCalls.map((call) => ({
+    kind: "outside-call" as const,
+    id: cardId(call),
+    call,
+    told: call.toldIn !== undefined && shown!.has(call.toldIn),
+  }));
+  const silent = others.filter(({ call, told }) => told && !call.turns.length);
+  const waiting: (CallCard | OutsideCallCard)[] = [
+    ...calls.map((call) => ({
+      kind: "call" as const,
+      id: cardId(call),
+      call,
+      answers: answers.get(call.callId) ?? [],
+    })),
+    ...others.filter((card) => !silent.includes(card)),
+  ].toSorted((a, b) => Date.parse(a.call.startedAt) - Date.parse(b.call.startedAt));
+  const result: (IdentifiedRow | CallCard | OutsideCallCard)[] = [];
+  const cardsThrough = (time: number) => {
+    while (waiting.length && Date.parse(waiting[0]!.call.startedAt) <= time)
+      result.push(waiting.shift()!);
+  };
+  for (const row of readable(rows)) {
+    if ((row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) || taken.has(row.id)) continue;
+    const at = rowTime(row) ?? row.seenAt;
+    if (at !== undefined) cardsThrough(at);
+    result.push(...silent.filter(({ call }) => call.toldIn === row.id), row);
+  }
+  cardsThrough(Number.POSITIVE_INFINITY);
   return result;
 }
 
-export function groupRows(rows: readonly IdentifiedRow[]): Exclude<FeedItem, TimeDivider>[];
+/** The rows that there is something to read in. */
+export function readable(rows: readonly IdentifiedRow[]): readonly IdentifiedRow[] {
+  const goesOn = new Set<string | undefined>();
+  return rows
+    .toReversed()
+    .filter(({ taskId, isMark, isWaiting }) => {
+      const isPast = isWaiting && goesOn.has(taskId);
+      goesOn.add(taskId);
+      return !isMark && !isPast;
+    })
+    .toReversed();
+}
+
+/** When an entry took its place in the chat. */
+const entryTime = (entry: IdentifiedRow | CallCard | OutsideCallCard) =>
+  "role" in entry ? (rowTime(entry) ?? entry.seenAt) : Date.parse(entry.call.startedAt);
+
+/** What is said on such a call now is in its card, wherever that is. */
+const lastsBeyond = (entry: IdentifiedRow | CallCard | OutsideCallCard, time: number) =>
+  "kind" in entry &&
+  entry.kind === "call" &&
+  (entry.call.endedAt === null || Date.parse(entry.call.endedAt) > time);
+
+/**
+ * Leaves out what is not later than `since`. A request that began long ago and moved just now is
+ * known from the start, but what happened around its beginning is not loaded yet.
+ */
+export function entriesSince<T extends IdentifiedRow | CallCard | OutsideCallCard>(
+  entries: readonly T[],
+  since: number,
+): readonly T[] {
+  if (since === Number.NEGATIVE_INFINITY) return entries;
+  const first = entries.findIndex((entry) => (entryTime(entry) ?? Infinity) > since);
+  return entries.filter(
+    (entry, index) => (first >= 0 && index >= first) || lastsBeyond(entry, since),
+  );
+}
+
+/**
+ * What was said on a call, with its answers and everything that reached the chat of its leg while it
+ * lasted.
+ */
+export function callTranscript(
+  rows: readonly IdentifiedRow[],
+  call: SessionCall,
+  sessionId?: string,
+): readonly IdentifiedRow[] {
+  const from = Date.parse(call.startedAt);
+  const to = call.endedAt === null ? Number.POSITIVE_INFINITY : Date.parse(call.endedAt);
+  const { taken } = callAnswers(rows, [call]);
+  return readable(rows).filter((row) => {
+    if (taken.has(row.id)) return true;
+    if (row.voiceLeg !== undefined) return call.legs.includes(row.voiceLeg);
+    if (sessionId !== undefined && row.sessionId !== undefined && row.sessionId !== sessionId)
+      return false;
+    const at = rowTime(row) ?? row.seenAt;
+    return at !== undefined && at >= from && at <= to;
+  });
+}
+
+/** Places a heading over each local day, and a divider at each silence of three hours or more. */
+export function withTimeDividers(
+  entries: readonly (IdentifiedRow | CallCard | OutsideCallCard)[],
+): FeedEntry[] {
+  const result: FeedEntry[] = [];
+  let previous: number | undefined;
+  for (const entry of entries) {
+    const at = "role" in entry ? rowTime(entry) : Date.parse(entry.call.startedAt);
+    if (at !== undefined) {
+      const later = previous === undefined || at > previous;
+      const newDay =
+        previous === undefined ||
+        (later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous)));
+      const silence = previous !== undefined && at - previous >= DIVIDER_GAP_MS;
+      if (newDay || silence) result.push({ kind: "time", id: `time:${entry.id}`, at, newDay });
+      if (later) previous = at;
+      // The silence that counts is the one after they hung up.
+      if (!("role" in entry) && entry.call.endedAt)
+        previous = Math.max(previous ?? at, Date.parse(entry.call.endedAt));
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
+export function groupRows(
+  rows: readonly IdentifiedRow[],
+): Exclude<FeedItem, TimeDivider | CallCard | OutsideCallCard>[];
 export function groupRows(entries: readonly FeedEntry[]): FeedItem[];
 export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   const result: FeedItem[] = [];
@@ -143,7 +422,8 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   }
   for (const entry of entries) {
     if (!("role" in entry)) {
-      dividers.push(entry);
+      if (entry.kind === "time") dividers.push(entry);
+      else push(entry);
       continue;
     }
     const row = entry;
@@ -167,18 +447,45 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
       previous.rows.push(row);
     else push({ kind: "work", rows: [row], taskId: row.taskId });
   }
-  result.push(...dividers.filter((divider) => divider.callStarted));
   return result;
-}
-
-export function mediaKind(source: string): ChatAsset["kind"] | undefined {
-  if (!/^https:\/\//i.test(source)) return;
-  const path = source.split(/[?#]/, 1)[0] ?? "";
-  if (/\.(avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i.test(path)) return "image";
-  if (/\.(aac|aiff?|flac|m4a|midi?|mp3|oga|ogg|opus|wav)$/i.test(path)) return "audio";
-  if (/\.(m4v|mov|mp4|ogv|webm)$/i.test(path)) return "video";
 }
 
 export function assetId(source: string) {
   return source.startsWith("overseer-asset:") ? source.slice("overseer-asset:".length) : undefined;
+}
+
+/** Names an item for as long as it stands for the same thing. */
+export const itemKey = (item: FeedItem): string =>
+  "id" in item ? item.id : item.kind === "row" ? item.row.id : item.rows[0]!.id;
+
+/** Whether this item shows the row or card. */
+export function showsRow(item: FeedItem, id: string): boolean {
+  if ("id" in item)
+    return (
+      item.id === id ||
+      (item.kind === "call" &&
+        item.answers.some((answer) => answer.rows.some((row) => row.id === id)))
+    );
+  return item.kind === "row" ? item.row.id === id : item.rows.some((row) => row.id === id);
+}
+
+/**
+ * What shows this row: itself, or the card of the call that it was said on or told on. Nothing if it
+ * is not in the chat, for example because it is not loaded that far back.
+ */
+export function shownIn(
+  entries: readonly (IdentifiedRow | CallCard | OutsideCallCard)[],
+  row: IdentifiedRow,
+): string | undefined {
+  for (const entry of entries) {
+    if (entry.id === row.id) return row.id;
+    if (!("role" in entry) && entry.kind === "call") {
+      const { call, answers } = entry;
+      if (row.voiceLeg !== undefined && call.legs.includes(row.voiceLeg)) return entry.id;
+      const told = answers.flatMap((answer) => answer.rows);
+      if (told.some(({ id }) => id === row.id)) return row.id;
+      if (row.role === "activity" && told.some(({ taskId }) => taskId && taskId === row.taskId))
+        return entry.id;
+    }
+  }
 }

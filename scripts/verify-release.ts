@@ -179,12 +179,15 @@ async function verify(tag: string, options: { serial?: string; mac?: string }) {
   await mkdir(join(root, "dist"), { recursive: true });
   const work = await mkdtemp(join(root, "dist/verify-release-"));
   const source = join(work, "source");
-  const cleanUp = async () => {
-    await run(["git", "-C", root, "worktree", "remove", "--force", source], 300_000, {
-      signal: undefined,
-    }).catch(() => undefined);
-    await rm(work, { recursive: true, force: true });
-  };
+  let cleaned: Promise<void> | undefined;
+  /** Once: an interrupted run gets here twice, and on macOS two removals of a folder can collide. */
+  const cleanUp = () =>
+    (cleaned ??= (async () => {
+      await run(["git", "-C", root, "worktree", "remove", "--force", source], 300_000, {
+        signal: undefined,
+      }).catch(() => undefined);
+      await rm(work, { recursive: true, force: true });
+    })());
   for (const [signal, status] of [
     ["SIGINT", 130],
     ["SIGTERM", 143],

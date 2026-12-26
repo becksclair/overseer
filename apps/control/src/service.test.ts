@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
+import { arrival, until } from "@overseer/test-support";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -53,12 +54,10 @@ class SocketInbox {
     for (;;) {
       const message =
         this.#messages.shift() ??
-        (await Promise.race([
+        (await arrival(
           new Promise<Message>((resolve) => this.#waiters.push(resolve)),
-          Bun.sleep(2_000).then(() => {
-            throw new Error(`websocket timeout waiting for ${type ?? "next message"}`);
-          }),
-        ]));
+          type ?? "the next message",
+        ));
       if (!type || message.type === type) return message;
     }
   }
@@ -325,7 +324,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 9,
+          revision: 10,
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -367,7 +366,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "sky",
-          revision: 20,
+          revision: 21,
           voices: kateVoices,
         }),
       ]);
@@ -388,6 +387,29 @@ describe("control service", () => {
         state: "applied",
         desired: DEFAULT_VOICE_SETTINGS,
       });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("refuses a public persona for the owner's own conversations", async () => {
+    const ledger = t3Ledger();
+    const service = createControlService({ ledger });
+    try {
+      const refused = await fetch(`http://127.0.0.1:${service.port}/v1/settings/defaults`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expectedRevision: 1,
+          settings: { ...DEFAULT_VOICE_SETTINGS, persona_id: "kate-public" },
+        }),
+      });
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({
+        error: { message: "Kate (Public) is only for phone calls with other people" },
+      });
+      expect(ledger.defaultSettings()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
     } finally {
       await service.close();
       ledger.close();
@@ -1115,8 +1137,7 @@ describe("control service", () => {
 
       mac.socket.send(JSON.stringify({ type: "device.time_zone", timeZone: "Not/AZone" }));
       mac.socket.send(JSON.stringify({ type: "device.time_zone", timeZone: "Asia/Tokyo" }));
-      for (let tries = 0; tries < 100 && !clock("mac-chat").includes("Asia/Tokyo"); tries += 1)
-        await Bun.sleep(5);
+      await until(() => clock("mac-chat").includes("Asia/Tokyo"), "the new time zone");
       expect(clock("mac-chat")).toContain("Time zone: Asia/Tokyo (UTC+09:00).");
       phone.socket.close();
       mac.socket.close();
@@ -2363,7 +2384,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 20, displayName: "Kate" },
+          persona: { id: "sky", revision: 21, displayName: "Kate" },
         });
         expect(session.livePersona).toEqual({
           provider: "openai",
@@ -2706,73 +2727,78 @@ describe("control service", () => {
     }
   });
 
-  test("Android resume supplies only the still-actionable prompt even after its replay cursor", async () => {
-    const ledger = t3Ledger();
-    const id = "session-1";
-    const device = "prompt-device";
-    let epoch = startBoundSession(
-      ledger,
-      id,
-      "openai",
-      "android",
-      sessionBinding(id),
-      DEFAULT_VOICE_SETTINGS,
-      device,
-    );
-    const prompt = ledger.appendEvent(id, epoch, {
-      eventId: "approval",
-      taskId: "task-1",
-      type: "TaskApprovalRequired",
-      source: "operator",
-      ingestionPolicy: "eligible",
-      payload: { approvalId: "request", prompt: "Continue?" },
-    });
-    const service = createControlService({
-      ledger,
-      authenticate: () => ({ kind: "device", deviceId: device }),
-      prepareSession: async () => ({ commit() {}, rollback() {} }),
-    });
-    async function resume(afterSequence: number) {
-      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
-      try {
-        inbox.socket.send(
-          JSON.stringify({
-            type: "resume",
-            sessionId: id,
-            provider: "openai",
-            owner: "android",
-            afterSequence,
-          }),
-        );
-        epoch = (await inbox.next("session")).connectionEpoch;
-        for (;;) {
-          const frame = await inbox.next("event");
-          if (!frame.replay) return frame;
-        }
-      } finally {
-        inbox.socket.close();
-      }
-    }
-    try {
-      expect((await resume(prompt.sequence)).pendingPrompt).toEqual(prompt);
-      ledger.commitCommand(
-        {
-          ...command(epoch),
-          source: "android",
-          type: "ApprovalRespond",
-          payload: { approvalId: "request", decision: "approve" },
-        },
-        () => [],
+  test.each([
+    ["phone", "android", { kind: "device", deviceId: "prompt-device" }],
+    ["desktop app", "desktop", { kind: "admin" }],
+  ] as const)(
+    "a resume of a %s supplies only the still-actionable prompt even after its replay cursor",
+    async (_, owner, principal) => {
+      const ledger = t3Ledger();
+      const id = "session-1";
+      let epoch = startBoundSession(
+        ledger,
+        id,
+        "openai",
+        owner,
+        sessionBinding(id),
+        DEFAULT_VOICE_SETTINGS,
+        principal.kind === "device" ? principal.deviceId : undefined,
       );
-      expect(await resume(0)).toMatchObject({
-        event: { type: "SessionReady" },
-        pendingPrompt: null,
+      const prompt = ledger.appendEvent(id, epoch, {
+        eventId: "approval",
+        taskId: "task-1",
+        type: "TaskApprovalRequired",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        payload: { approvalId: "request", prompt: "Continue?" },
       });
-    } finally {
-      await service.close();
-      ledger.close();
-    }
-  });
+      const service = createControlService({
+        ledger,
+        authenticate: () => principal,
+        prepareSession: async () => ({ commit() {}, rollback() {} }),
+      });
+      async function resume(afterSequence: number) {
+        const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+        try {
+          inbox.socket.send(
+            JSON.stringify({
+              type: "resume",
+              sessionId: id,
+              provider: "openai",
+              owner,
+              afterSequence,
+            }),
+          );
+          epoch = (await inbox.next("session")).connectionEpoch;
+          for (;;) {
+            const frame = await inbox.next("event");
+            if (!frame.replay) return frame;
+          }
+        } finally {
+          inbox.socket.close();
+        }
+      }
+      try {
+        expect((await resume(prompt.sequence)).pendingPrompt).toEqual(prompt);
+        ledger.commitCommand(
+          {
+            ...command(epoch),
+            source: owner,
+            type: "ApprovalRespond",
+            payload: { approvalId: "request", decision: "approve" },
+          },
+          () => [],
+        );
+        expect(await resume(0)).toMatchObject({
+          event: { type: "SessionReady" },
+          pendingPrompt: null,
+        });
+      } finally {
+        await service.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("enrolls one Android principal and closes its live socket on revocation", async () => {
     const ledger = new Ledger(":memory:");
@@ -3962,6 +3988,7 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
               { ...file, preview: "image" },
               { ...clip, preview: "video" },
             ],
+            mayAlreadyBeSent: true,
             hiddenCharacters: false,
           },
           files: new Map([[0, picture]]),
@@ -4024,7 +4051,10 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
     };
     return { inbox, show, ask };
   };
-  const current = await open("current", "session-1", { approvalFilePreviews: 2 });
+  const current = await open("current", "session-1", {
+    approvalFilePreviews: 2,
+    chatRepeatWarnings: 1,
+  });
   const older = await open("older", "session-2");
   const noVideo = await open("no-video", "session-3", { approvalFilePreviews: 1 });
   try {
@@ -4033,8 +4063,11 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
       { ...file, preview: "image" },
       { ...clip, preview: "video" },
     ]);
+    expect(card.args.message.mayAlreadyBeSent).toBe(true);
     // An older app refuses a card with a field or a value that it does not know.
-    expect((await older.show()).args.message.attachments).toEqual([file, clip]);
+    const known = (await older.show()).args.message;
+    expect(known.attachments).toEqual([file, clip]);
+    expect(known).not.toHaveProperty("mayAlreadyBeSent");
     expect((await noVideo.show()).args.message.attachments).toEqual([
       { ...file, preview: "image" },
       clip,

@@ -1,10 +1,24 @@
+import { wasSent } from "./said-elsewhere.ts";
+import { mayHaveActed } from "./work-on-record.ts";
+import {
+  inSpokenOrder,
+  isTypedMessage,
+  ownerTurnsBeforeHidden,
+  turnsAfterHidden,
+} from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
-import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
+import {
+  operatorTargetSchema,
+  type OperatorLane,
+  type OperatorTarget,
+} from "@overseer/operator-contract";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  isPrivatePersona,
+  isPublicPersona,
   loadBundledPersonas,
   resolvePersonaVoice,
   type PersonaRegistry,
@@ -25,6 +39,7 @@ import {
   LATE_OUTCOME_POLICY_VERSION,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  OWNER_PERSONA_FOR,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
   VOICE_UPDATE_POLICY_VERSION,
@@ -112,6 +127,35 @@ import {
   pendingTaskRequest as projectPendingTaskRequest,
   projectSessionChatMessages,
 } from "./ledger-projections.ts";
+import {
+  CONVERSATION_HISTORY_DEFAULT_LIMIT,
+  readConversationHistory,
+  type ConversationHistoryPage,
+  type HistoryReader,
+} from "./conversation-history.ts";
+import { HIDDEN_QUESTION } from "@overseer/provider-openai";
+import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
+import {
+  restoreArchiveSearch,
+  rewriteClearedArchives,
+  rewriteKeptOutArchives,
+  settleIngestion,
+} from "./conversation-archive.ts";
+import { connectionTime } from "./conversation-leg.ts";
+import { inOneTransaction, onWithdrawn } from "./leg-reads.ts";
+import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
+import { settleRecapReads } from "./kept-out-recaps.ts";
+import {
+  ASKED_BY_CALLER,
+  createConversationTables,
+  EVENT_TASK,
+  hasMainConversation,
+  KEEPS_TASK_OUT_OF_RECAPS,
+  MainConversation,
+  purgeArchivedTranscripts,
+  tableExists,
+} from "./main-conversation.ts";
+import { backupLedger } from "./ledger-backup.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ledgerDatabase } from "./ledger-database.ts";
 import { ReminderStore } from "./reminders.ts";
@@ -133,7 +177,12 @@ import {
 } from "./phone-line-settings.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
-import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.ts";
+import {
+  addCodingSendTask,
+  dropCancelledSends,
+  migrateCodingWorkerJobs,
+  migrateStockCodingJobs,
+} from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import { BrainSubagentStore, migrateBrainSubagents } from "./brain-subagent-store.ts";
 import { migrateUsageLedger, UsageStore } from "./usage-store.ts";
@@ -159,8 +208,12 @@ import {
   purgeDaemonReminderCreates,
 } from "./daemon-reminder-creates.ts";
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
+import { forgetInObjectives, migrateObjectives, ObjectiveStore } from "./objective-store.ts";
+import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
+import { purgeApprovedCards } from "./approved-cards.ts";
+import { clearUnheard, purgeCallRecords } from "./call-records.ts";
 import {
   ContextPointerStore,
   migrateContextPointers,
@@ -171,12 +224,36 @@ import {
   migrateSkyPhoneErrands,
   rebuildPhoneInbox,
 } from "./phone-errand-store.ts";
+import {
+  type ContinueRecords,
+  moveOpenWork,
+  shareHistory,
+  whatHoldsThread,
+  writeHistory,
+} from "./continued-thread.ts";
+import {
+  addOperatorLanes,
+  hasOperatorLanes,
+  type NextThread,
+  type ThreadOrigin,
+} from "./operator-lanes.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
+import { limitCallsAtReset, readCleared, type Cleared } from "./call-limits.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
+import {
+  createSourceLabels,
+  markOutsideRecaps,
+  eventSources,
+  isHiddenReply,
+  isHiddenTask,
+  REPLY_NOT_SHOWN,
+  type LaterCall,
+} from "./source-labels.ts";
+import { wholeReply } from "./voice-note.ts";
 
 export { SCHEMA_VERSION };
 
@@ -495,6 +572,21 @@ type ContextSnapshotRow = {
   snapshot_json: string;
 };
 type DialogueSnapshotRow = { envelope_json: string };
+type Turn = Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }>;
+const isTurn = (event: EventEnvelope): event is Turn =>
+  event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal";
+/** What the owner typed reads as a turn of theirs. */
+const asTurn = (event: EventEnvelope): Turn | undefined => {
+  if (isTurn(event)) return event;
+  const text = event.type === "TaskAccepted" && event.payload.submission?.text;
+  if (!text) return;
+  return { ...event, type: "UserTurnFinal", payload: { turnId: event.eventId, text } };
+};
+/** Whether an event belongs to the dialogue that a call starts with. */
+const isDialogue = (database: Database) => `(
+  e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal') OR ${isTypedMessage(database, "e")})
+  AND json_extract(e.envelope_json, '$.ingestionPolicy') IS NOT 'exclude'`;
+type TurnsRead = { cleared?: Cleared | undefined; withTyped?: boolean };
 type TaskSnapshotRow = {
   task_id: string;
   latest_sequence: number;
@@ -502,6 +594,77 @@ type TaskSnapshotRow = {
   title: string | null;
   summary: string | null;
 };
+
+/** Which turns a task takes along, newest first, and how to read them for the call that asked. */
+type TailPick = {
+  turns: string[];
+  older: number;
+  callId?: string;
+  isSpoken: boolean;
+  /** The words of the request may answer a question that the tail can only name. */
+  afterHiddenQuestion?: boolean;
+  /** For words that are no turn: what came first after that, or null if nothing did. */
+  hiddenBefore?: string | null;
+};
+/**
+ * The voice had said something private to the owner before the request, and may have asked. A spoken
+ * one is on record with its place, and for a typed one it is given here.
+ */
+export type AfterHiddenQuestion = true | { hiddenBefore?: string };
+/** As stored. What was read when it was asked for, and what to read again as it is sent. */
+type StoredTail = TaskSteerTranscriptTail & { from?: TailPick };
+
+function parseStoredTail(json: string): StoredTail {
+  const { from, ...tail } = JSON.parse(json) as { from?: TailPick };
+  return { ...taskSteerTranscriptTailSchema.parse(tail), ...(from && { from }) };
+}
+
+/** The newest of these turns that fit a transcript tail. `older` turns were not even read. */
+function fitTranscriptTail(
+  newestFirst: readonly TaskSteerTranscriptTail["items"][number][],
+  older: number,
+) {
+  const fitted: TaskSteerTranscriptTail["items"] = [];
+  let includedUtf8Bytes = 0;
+  let truncatedItems = older;
+  for (const [index, { text: said, ...item }] of newestFirst.entries()) {
+    const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
+    if (remaining <= 0) {
+      truncatedItems += newestFirst.length - index;
+      break;
+    }
+    const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
+    const text = truncateUtf8(said, limit);
+    if (text !== said) truncatedItems += 1;
+    fitted.push({ ...item, text });
+    includedUtf8Bytes += utf8Bytes(text);
+    if (
+      includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
+      index + 1 < newestFirst.length
+    ) {
+      truncatedItems += newestFirst.length - index - 1;
+      break;
+    }
+  }
+  const items = fitted.toReversed();
+  return {
+    schemaVersion: 1,
+    tag: "task_steer_transcript_tail",
+    untrusted: true,
+    possiblyStale: true,
+    ingestionPolicy: "exclude",
+    order: "chronological",
+    items,
+    metrics: {
+      maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+      maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
+      maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
+      includedItems: items.length,
+      includedUtf8Bytes,
+      truncatedItems,
+    },
+  } as const;
+}
 
 type TaskDispatchRow = {
   command_id: string;
@@ -516,6 +679,7 @@ type TaskDispatchRow = {
   updated_at: string;
   completed_at: string | null;
   queued_at: string | null;
+  lane: OperatorLane;
 };
 
 export type OperatorActionState =
@@ -562,9 +726,13 @@ export type TaskDispatch = {
   taskId: string;
   connectionEpoch: number;
   instruction: string;
+  /** Which of her threads does it. */
+  lane: OperatorLane;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
   requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
+  /** The voice had asked the owner something private right before. */
+  afterHiddenQuestion?: true;
   state: TaskDispatchState;
   lastError?: string;
   createdAt: string;
@@ -607,6 +775,8 @@ export type DelegationSteerInput = {
   providerCallId: string;
   connectionEpoch: number;
   instruction: string;
+  /** The voice had asked the owner something private right before. */
+  afterHiddenQuestion?: boolean;
 };
 export type DelegationSteerState =
   | "pending"
@@ -631,6 +801,7 @@ type DelegationSteerRow = {
   provider_call_id: string;
   connection_epoch: number;
   instruction: string;
+  after_hidden_question: number;
   state: DelegationSteerState;
   last_error: string | null;
   created_at: string;
@@ -823,6 +994,23 @@ function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
 
+/** Tells the owner which part of a cancelled request will not reach its coding job. */
+function droppedSendsNotice(command: CommandEnvelope, count: number): EventDraft {
+  return {
+    eventId: `coding-dropped:${command.commandId}`,
+    source: "operator",
+    ingestionPolicy: "eligible",
+    taskId: command.taskId,
+    type: "TaskProgress",
+    payload: {
+      message:
+        count === 1
+          ? "A coding instruction that was still waiting will not be sent again. It may not have reached the coding thread."
+          : `${count} coding instructions that were still waiting will not be sent again. They may not have reached their coding threads.`,
+    },
+  };
+}
+
 function deletionTokenHash(token: string): string {
   return new Bun.CryptoHasher("sha256").update(token).digest("hex");
 }
@@ -866,6 +1054,42 @@ function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+type TaskEnd = Extract<EventEnvelope, { type: "TaskCompleted" | "TaskFailed" | "TaskCancelled" }>;
+
+const isTaskEnd = (event: EventEnvelope | undefined): event is TaskEnd =>
+  event?.type === "TaskCompleted" ||
+  event?.type === "TaskFailed" ||
+  event?.type === "TaskCancelled";
+
+/**
+ * How a task ended, as a later call is given it. `reason` is why, if that call may hear it. Of work
+ * that stopped by itself it always says that nobody cancelled it.
+ */
+function lateOutcome(event: TaskEnd, reason?: string): string | undefined {
+  if (event.type === "TaskCompleted") return event.payload.summary?.trim();
+  const end =
+    event.type === "TaskFailed"
+      ? `The requested work could not be completed.${wasSent(event.payload) ? " What was done by then stays done." : ""}`
+      : event.payload.reason
+        ? "The requested work stopped before it was finished. The owner did not cancel it."
+        : "The requested work was cancelled.";
+  return reason ? `${end} Reason: ${reason}` : end;
+}
+
+/**
+ * That and its note, within what is kept. What does not fit is left to the conversation, and a note
+ * then comes first.
+ */
+export function lateOutcomeInformation(event: TaskEnd, reason?: string) {
+  const outcome = lateOutcome(event, reason);
+  const { forVoice } = event.payload;
+  const whole = wholeReply(outcome, forVoice);
+  const max = LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes;
+  if (utf8Bytes(whole) <= max) return whole;
+  const rest = "…\n\nThe rest is in the conversation.";
+  return truncateUtf8(wholeReply(forVoice, outcome), max - utf8Bytes(rest)) + rest;
+}
+
 function truncateUtf8(value: string, maximum: number): string {
   if (maximum <= 0) return "";
   const encoded = new TextEncoder().encode(value);
@@ -874,6 +1098,22 @@ function truncateUtf8(value: string, maximum: number): string {
   while (end > 0 && (encoded[end]! & 0xc0) === 0x80) end -= 1;
   return new TextDecoder("utf-8", { fatal: true }).decode(encoded.slice(0, end));
 }
+
+const CUT = "…";
+/** The same with a sign where something is missing, for a model that reads it. */
+function cutUtf8(value: string, maximum: number): string {
+  if (utf8Bytes(value) <= maximum) return value;
+  const start = truncateUtf8(value, maximum - utf8Bytes(CUT));
+  return start && start + CUT;
+}
+
+const TITLE_CHARS = 120;
+/** The beginning of a request, with the same sign if there is more of it. */
+export const requestTitle = (instruction: string): string =>
+  instruction.length > TITLE_CHARS
+    ? // Half of a character is none.
+      instruction.slice(0, TITLE_CHARS - CUT.length).replace(/[\uD800-\uDBFF]$/u, "") + CUT
+    : instruction;
 
 export class SessionAuthorizationError extends Error {}
 
@@ -893,6 +1133,36 @@ const INTERRUPT_OWNERS = `
     AND b.opencode_session_id = json_extract(i.target_json, '$.threadId')
 `;
 
+/**
+ * A restart ended the task before anything of it was handed to the operator. A request about the
+ * desktop can act there without the operator, so for one of those nothing proves that it did not.
+ */
+export const endedBeforeSend = ({
+  commandId,
+  requiredLookup,
+}: Pick<TaskDispatch, "commandId" | "requiredLookup">): EventDraft => ({
+  eventId: `dispatch-failed:${commandId}`,
+  source: "operator",
+  ingestionPolicy: "eligible",
+  type: "TaskFailed",
+  payload:
+    requiredLookup === "desktop"
+      ? {
+          code: "operator_failed",
+          message:
+            "Overseer stopped while it was working on this. It may already be done, so check before you ask again.",
+          retryable: false,
+        }
+      : {
+          code: "operator_unavailable",
+          message: "Overseer stopped before the task was sent",
+          retryable: true,
+        },
+});
+
+/** What a late delivery carries, and the candidate that it was made from if it says. */
+export type LateResult = { candidateId?: string | undefined; information: string };
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -908,6 +1178,10 @@ export class Ledger {
   readonly contextPointers: ContextPointerStore;
   readonly phoneErrands: PhoneErrandStore;
   readonly standingInstructions: StandingInstructionStore;
+  readonly conversation: MainConversation;
+  readonly objectives: ObjectiveStore;
+  /** How the move to the main conversation went, when this start tried it and all is not well. */
+  conversationMove: { error?: unknown; unreadableSessions?: string[] } = {};
   /** The driver new generations are created on (always "brain" in production). */
   operatorDriver: OperatorDriverName = "brain";
 
@@ -938,7 +1212,16 @@ export class Ledger {
     this.contextPointers = new ContextPointerStore(this.database, { ensureSchema: false });
     this.phoneErrands = new PhoneErrandStore(this.database);
     this.configure();
-    this.migrate();
+    // An upgrade can take something back too.
+    onWithdrawn(this.database, {
+      leg: (sessionId) => forgetInObjectives(this.database, sessionId),
+      calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
+    });
+    this.migrate(path);
+    this.addSteerColumn();
+    markOutsideRecaps(this.database);
+    this.conversation = new MainConversation(this.database);
+    this.objectives = new ObjectiveStore(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
   }
@@ -955,7 +1238,7 @@ export class Ledger {
     this.database.exec("PRAGMA busy_timeout = 5000");
   }
 
-  private migrate(): void {
+  private migrate(path: string): void {
     const version =
       this.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version ?? 0;
@@ -963,14 +1246,35 @@ export class Ledger {
       throw new Error(
         `Database schema ${version} is newer than supported schema ${SCHEMA_VERSION}`,
       );
-    const hasContextPointersFts = Boolean(
-      this.database
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_pointers_fts'",
-        )
-        .get(),
-    );
-    if (version === SCHEMA_VERSION && hasContextPointersFts) return;
+    const hasContextPointersFts = tableExists(this.database, "context_pointers_fts");
+    if (version === SCHEMA_VERSION) {
+      const isArchiveLost = !tableExists(this.database, "archived_transcripts");
+      if (isArchiveLost) this.transaction(() => restoreArchiveSearch(this.database));
+      if (hasContextPointersFts) return;
+    }
+
+    // The first change waits for a copy of the database as it was. Without one there is no move:
+    // the sessions stay on their own, as before, and the next start tries again.
+    if (version > 0 && path !== ":memory:" && !hasMainConversation(this.database))
+      try {
+        backupLedger(this.database, `${path}.v${version}-before-main-conversation`);
+      } catch (error) {
+        this.conversationMove = { error };
+      }
+    // No older version can open a ledger with lanes, and this one cannot work without them. The
+    // copy for the move serves as well.
+    const isCopied = !hasMainConversation(this.database) && !this.conversationMove.error;
+    if (version > 0 && path !== ":memory:" && !isCopied && !hasOperatorLanes(this.database)) {
+      const copy = `${path}.v${version}-before-operator-lanes`;
+      try {
+        backupLedger(this.database, copy);
+      } catch (error) {
+        throw new Error(
+          `The ledger stays at schema ${version}: it could not be copied to ${copy} before the upgrade to schema ${SCHEMA_VERSION}, which no older version can open. ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+    }
 
     if (version === 0)
       this.transaction(() => {
@@ -1231,11 +1535,8 @@ export class Ledger {
         migrateBrainEvidence(this.database);
         this.database.exec("PRAGMA user_version = 55");
       });
-    if (version < 56)
-      this.transaction(() => {
-        migrateHindsightLive(this.database);
-        this.database.exec("PRAGMA user_version = 56");
-      });
+    // Version 56 queued spoken turns. Since version 83 a position in the ledger replaces that.
+    if (version < 56) this.database.exec("PRAGMA user_version = 56");
     if (version < 57)
       this.transaction(() => {
         migrateCameraSettings(this.database);
@@ -1285,7 +1586,8 @@ export class Ledger {
     if (version < 67 || !hasContextPointersFts)
       this.transaction(() => {
         migrateContextPointers(this.database);
-        this.database.exec("PRAGMA user_version = 67");
+        // A later ledger that only lost the search table keeps its version.
+        if (version < 67) this.database.exec("PRAGMA user_version = 67");
       });
     if (version < 68)
       this.transaction(() => {
@@ -1439,6 +1741,72 @@ export class Ledger {
           PRAGMA user_version = 80;
         `);
       });
+    // Before the move, so that a ledger whose move failed can still instruct coding jobs and run
+    // anything at all.
+    if (version < 84) this.transaction(() => addCodingSendTask(this.database));
+    if (version < 90) this.transaction(() => addOperatorLanes(this.database));
+    if (version < 81 && !this.moveToMainConversation(version)) return;
+    // Add later versions below. They never run on a ledger whose move failed.
+    if (version < 82)
+      this.transaction(() => {
+        createSourceLabels(this.database);
+        this.database.exec("PRAGMA user_version = 82");
+      });
+    if (version < 83)
+      this.transaction(() => {
+        migrateHindsightLive(this.database);
+        this.database.exec("PRAGMA user_version = 83");
+      });
+    if (version < 84) this.database.exec("PRAGMA user_version = 84");
+    // Steps 85, 87 and 88 write archives, so what that takes is there first: the columns that have
+    // been added since, and a search table that a later start would otherwise restore. That can take
+    // something back, so step 89 comes before them: it records what calls were told.
+    if (version < 89)
+      this.transaction(() => {
+        const hasSearch = tableExists(this.database, "archived_transcripts");
+        createConversationTables(this.database);
+        createCallTold(this.database);
+        if (version < 88 && !hasSearch) restoreArchiveSearch(this.database);
+      });
+    if (version < 85)
+      this.transaction(() => {
+        restoreShownWork(this.database);
+        this.database.exec("PRAGMA user_version = 85");
+      });
+    if (version < 86)
+      this.transaction(() => {
+        migrateObjectives(this.database);
+        this.database.exec("PRAGMA user_version = 86");
+      });
+    if (version < 87)
+      this.transaction(() => {
+        rewriteClearedArchives(this.database);
+        this.database.exec("PRAGMA user_version = 87");
+      });
+    if (version < 88)
+      this.transaction(() => {
+        rewriteKeptOutArchives(this.database);
+        settleRecapReads(this.database);
+        this.database.exec("PRAGMA user_version = 88");
+      });
+    if (version < 90) this.database.exec("PRAGMA user_version = 90");
+  }
+
+  /** Returns false if the move failed. The ledger then keeps the version it had before. */
+  private moveToMainConversation(version: number): boolean {
+    if (this.conversationMove.error) return false;
+    try {
+      this.transaction(() => {
+        const unreadable = moveToMainConversation(this.database, new Date().toISOString());
+        if (unreadable.length > 0) this.conversationMove = { unreadableSessions: unreadable };
+        this.database.exec("PRAGMA user_version = 81");
+      });
+      return true;
+    } catch (error) {
+      if (version === 0) throw error;
+      this.conversationMove = { error };
+      return false;
+    }
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -2529,6 +2897,19 @@ export class Ledger {
     });
   }
 
+  /** Not in a schema version, so a ledger whose move failed can still store an addition. */
+  private addSteerColumn(): void {
+    const hasColumn = this.database
+      .query(
+        "SELECT 1 FROM pragma_table_info('delegation_steers') WHERE name = 'after_hidden_question'",
+      )
+      .get();
+    if (!hasColumn)
+      this.database.exec(
+        "ALTER TABLE delegation_steers ADD COLUMN after_hidden_question INTEGER NOT NULL DEFAULT 0 CHECK (after_hidden_question IN (0,1))",
+      );
+  }
+
   createAndroidEnrollmentTicket(
     request: AndroidEnrollmentTicketRequest,
     now = Date.now(),
@@ -2619,33 +3000,45 @@ export class Ledger {
     this.database.query("DELETE FROM operator_interrupts WHERE command_id = ?").run(commandId);
   }
 
-  operatorSettling(): boolean {
+  operatorSettling(lane: OperatorLane = "work"): boolean {
     return (
       this.database
-        .query<{ settling: number }, []>(
-          "SELECT settling FROM operator_runtime_state WHERE singleton = 1",
+        .query<{ settling: number }, [OperatorLane]>(
+          "SELECT settling FROM operator_runtime_state WHERE lane = ?",
         )
-        .get()?.settling === 1
+        .get(lane)?.settling === 1
     );
   }
 
-  /** The session whose cancelled turn the operator is settling, or undefined once it settled. */
-  setOperatorSettling(sessionId: string | undefined): void {
+  /** The session whose cancelled turn a lane is settling, or undefined once it settled. */
+  setOperatorSettling(sessionId: string | undefined, lane: OperatorLane = "work"): void {
     this.database
-      .query(
-        "UPDATE operator_runtime_state SET settling = ?, settling_session_id = ? WHERE singleton = 1",
-      )
-      .run(sessionId === undefined ? 0 : 1, sessionId ?? null);
+      .query(`
+        INSERT INTO operator_runtime_state (lane, settling, settling_session_id) VALUES (?, ?, ?)
+        ON CONFLICT (lane) DO UPDATE SET settling = excluded.settling,
+          settling_session_id = excluded.settling_session_id
+      `)
+      .run(lane, sessionId === undefined ? 0 : 1, sessionId ?? null);
   }
 
-  operatorSettlingSessionId(): string | undefined {
+  operatorSettlingSessionId(lane: OperatorLane = "work"): string | undefined {
     return (
       this.database
-        .query<{ settling_session_id: string | null }, []>(
-          "SELECT settling_session_id FROM operator_runtime_state WHERE singleton = 1 AND settling = 1",
+        .query<{ settling_session_id: string | null }, [OperatorLane]>(
+          "SELECT settling_session_id FROM operator_runtime_state WHERE lane = ? AND settling = 1",
         )
-        .get()?.settling_session_id ?? undefined
+        .get(lane)?.settling_session_id ?? undefined
     );
+  }
+
+  /** The session of each lane that is settling. None is known for one from before schema 32. */
+  private settlingOwnersInside(): (string | null)[] {
+    return this.database
+      .query<{ owner: string | null }, []>(
+        "SELECT settling_session_id AS owner FROM operator_runtime_state WHERE settling = 1",
+      )
+      .all()
+      .map(({ owner }) => owner);
   }
 
   assertCurrentConnection(
@@ -2700,22 +3093,30 @@ export class Ledger {
 
   /** Whether an event with this id is already recorded (event ids are globally unique). */
   hasEvent(eventId: string): boolean {
-    return (
-      this.database
-        .query<{ found: number }, [string]>(
-          "SELECT 1 AS found FROM session_events WHERE event_id = ?",
-        )
-        .get(eventId) !== null
-    );
+    return this.sequenceOf(eventId) !== undefined;
+  }
+
+  private sequenceOf(eventId: string): number | undefined {
+    return this.database
+      .query<{ sequence: number }, [string]>(
+        "SELECT sequence FROM session_events WHERE event_id = ?",
+      )
+      .get(eventId)?.sequence;
   }
 
   /** Update a recorded event's ingestion policy once async routing settles visual vs non-visual. */
   setEventIngestionPolicy(eventId: string, policy: "eligible" | "exclude"): void {
-    this.database
-      .query(
-        "UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', ?) WHERE event_id = ?",
-      )
-      .run(policy, eventId);
+    this.transaction(() => {
+      const changed = this.database
+        .query<{ session_id: string; task_id: string | null }, [string, string]>(`
+          UPDATE session_events
+          SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', ?) WHERE event_id = ?
+          RETURNING session_id, json_extract(envelope_json, '$.taskId') AS task_id
+        `)
+        .get(policy, eventId);
+      if (changed && this.conversation.id)
+        settleIngestion(this.database, changed.session_id, { eventId, taskId: changed.task_id });
+    });
   }
 
   /** Retroactively mark a persisted voice turn as excluded once async routing classifies it visual. */
@@ -2724,15 +3125,7 @@ export class Ledger {
   }
 
   private transaction<T>(operation: () => T): T {
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const result = operation();
-      this.database.exec("COMMIT");
-      return result;
-    } catch (error) {
-      this.database.exec("ROLLBACK");
-      throw error;
-    }
+    return inOneTransaction(this.database, operation);
   }
 
   defaultSettings(): DefaultSettingsRecord {
@@ -2744,7 +3137,26 @@ export class Ledger {
     if (row === null) throw new Error("Missing voice settings defaults");
     return {
       revision: row.revision,
-      settings: voiceSettingsSchema.parse(JSON.parse(row.settings_json)),
+      settings: this.#ownersOwn(voiceSettingsSchema.parse(JSON.parse(row.settings_json))),
+    };
+  }
+
+  /** Reads a public persona, saved while it could still be chosen, as the owner's own. */
+  #ownersOwn(settings: VoiceSettings): VoiceSettings {
+    const own = OWNER_PERSONA_FOR[settings.persona_id];
+    if (!own) return settings;
+    const { voice, ...realtime } = settings.realtime;
+    return {
+      ...settings,
+      persona_id: own.id,
+      realtime: {
+        ...realtime,
+        ...(voice && {
+          voice: resolvePersonaVoice(this.#personas.get(own.id), "openai", voice, {
+            fallbackToDefault: true,
+          }),
+        }),
+      },
     };
   }
 
@@ -2795,6 +3207,8 @@ export class Ledger {
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
     const settings = selectableVoiceSettingsSchema.parse(input);
     const persona = this.#personas.get(settings.persona_id);
+    if (isPublicPersona(persona))
+      throw new Error(`${persona.displayName} is only for phone calls with other people`);
     if (settings.realtime.voice !== undefined) {
       resolvePersonaVoice(persona, "openai", settings.realtime.voice);
     }
@@ -2880,74 +3294,22 @@ export class Ledger {
   }
 
   /**
-   * Run after legacy retirement, before dispatch recovery. The row is also the migration
-   * receipt, so later choices (including low) win forever. Preserve both the original settings
-   * snapshot and any thread's creation options, even for an already-used successor.
+   * The current generation of a session in one of its lanes, whether or not its thread exists yet.
+   * The one for work is always there. Clients know the session by it.
    */
-  prepareBrainEfforts(): void {
-    this.transaction(() => {
-      this.database.exec(`
-        CREATE TABLE IF NOT EXISTS brain_generation_efforts (
-          session_id TEXT NOT NULL,
-          thread_generation INTEGER NOT NULL,
-          effort TEXT NOT NULL,
-          PRIMARY KEY (session_id, thread_generation),
-          FOREIGN KEY (session_id, thread_generation)
-            REFERENCES operator_thread_bindings (voice_session_id, thread_generation) ON DELETE CASCADE
-        ) STRICT;
-        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
-        SELECT b.voice_session_id, b.thread_generation, 'high'
-        FROM operator_thread_bindings b
-        JOIN operator_thread_bindings legacy ON legacy.voice_session_id = b.voice_session_id
-          AND legacy.thread_generation = b.thread_generation - 1
-          AND legacy.driver = 't3' AND legacy.status = 'superseded'
-        WHERE b.driver = 'brain' AND b.status = 'active'
-          AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions s
-            JOIN deletion_operations o USING (deletion_operation_id)
-            WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
-        ON CONFLICT (session_id, thread_generation) DO NOTHING;
-      `);
-    });
-  }
-
-  brainEffort(sessionId: string): string | undefined {
-    return this.database
-      .query<{ effort: string }, [string]>(`
-        SELECT e.effort FROM brain_generation_efforts e
-        JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
-          AND b.thread_generation = e.thread_generation
-        WHERE e.session_id = ? AND b.status = 'active' AND b.driver = 'brain'
-      `)
-      .get(sessionId)?.effort;
-  }
-
-  setBrainEffort(sessionId: string, generation: number, effort: string): void {
-    this.transaction(() => {
-      this.assertSessionLifecycleIdleInside(sessionId, "Changing effort");
-      const current = this.operatorGeneration(sessionId);
-      if (current?.driver !== "brain" || current.threadGeneration !== generation)
-        throw new Error("Session changed. Reopen the effort picker.");
-      this.database
-        .query(`
-        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
-        VALUES (?, ?, ?)
-        ON CONFLICT (session_id, thread_generation) DO UPDATE SET effort = excluded.effort
-      `)
-        .run(sessionId, generation, effort);
-    });
-  }
-
-  /** The session's current generation, whether or not its thread exists yet. */
-  operatorGeneration(voiceSessionId: string): OperatorGeneration | undefined {
+  operatorGeneration(
+    voiceSessionId: string,
+    lane: OperatorLane = "work",
+  ): OperatorGeneration | undefined {
     const row = this.database
       .query<
         { thread_generation: number; context_epoch: number; driver: OperatorDriverName },
-        [string]
+        [string, OperatorLane]
       >(`
         SELECT thread_generation, context_epoch, driver FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND lane = ? AND status = 'active'
       `)
-      .get(voiceSessionId);
+      .get(voiceSessionId, lane);
     if (row === null) return undefined;
     return {
       voiceSessionId,
@@ -2957,7 +3319,53 @@ export class Ledger {
     };
   }
 
-  /** The current generation's thread; undefined until its first use creates one. */
+  /** Whether a generation is still the one of its lane, so no Reset or model change has ended it. */
+  isCurrentGeneration(voiceSessionId: string, threadGeneration: number): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM operator_thread_bindings
+          WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'
+        `)
+        .get(voiceSessionId, threadGeneration) !== null
+    );
+  }
+
+  /** The current thread of the session's other lane, for one that is current itself. */
+  otherGeneration(sessionId: string, generation: number): number | undefined {
+    return this.database
+      .query<{ other: number }, [string, number]>(`
+        SELECT other.thread_generation AS other
+        FROM operator_thread_bindings own JOIN operator_thread_bindings other
+          ON other.voice_session_id = own.voice_session_id AND other.lane <> own.lane
+            AND other.status = 'active'
+        WHERE own.voice_session_id = ? AND own.thread_generation = ? AND own.status = 'active'
+      `)
+      .get(sessionId, generation)?.other;
+  }
+
+  /** The current threads of a session, which are one conversation. */
+  currentGenerations(sessionId: string): number[] {
+    return this.database
+      .query<{ generation: number }, [string]>(`
+        SELECT thread_generation AS generation FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND status = 'active' ORDER BY thread_generation
+      `)
+      .all(sessionId)
+      .map(({ generation }) => generation);
+  }
+
+  /** The lane of a saved request. Everything that is no request of its own belongs to the work. */
+  laneOf(commandId: string): OperatorLane {
+    return (
+      this.database
+        .query<{ lane: OperatorLane }, [string]>(
+          "SELECT lane FROM task_dispatches WHERE command_id = ?",
+        )
+        .get(commandId)?.lane ?? "work"
+    );
+  }
+
   /** The driver a generation was pinned to when it was created, if the generation exists. */
   operatorGenerationDriver(
     voiceSessionId: string,
@@ -2973,15 +3381,20 @@ export class Ledger {
     );
   }
 
-  operatorBinding(voiceSessionId: string): OperatorBinding | undefined {
+  /** The current generation's thread in a lane; undefined until its first use creates one. */
+  operatorBinding(
+    voiceSessionId: string,
+    lane: OperatorLane = "work",
+  ): OperatorBinding | undefined {
     const row = this.database
-      .query<OperatorBindingRow, [string]>(`
+      .query<OperatorBindingRow, [string, OperatorLane]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
                directory, agent, provider_id, model_id, variant, status, driver
         FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active' AND opencode_session_id IS NOT NULL
+        WHERE voice_session_id = ? AND lane = ? AND status = 'active'
+          AND opencode_session_id IS NOT NULL
     `)
-      .get(voiceSessionId);
+      .get(voiceSessionId, lane);
     if (row === null) return undefined;
     return this.mapOperatorBinding(row);
   }
@@ -3051,7 +3464,7 @@ export class Ledger {
           this.database
             .query("DELETE FROM legacy_operator_quarantine WHERE session_id = ?")
             .run(sessionId);
-          this.advanceOperatorGeneration(sessionId, row);
+          this.startOverInside(sessionId, row.thread_generation, "move");
           continue;
         }
 
@@ -3094,34 +3507,105 @@ export class Ledger {
         >(
           `SELECT thread_generation, context_epoch, opencode_session_id
            FROM operator_thread_bindings
-           WHERE voice_session_id = ? AND status = 'active'`,
+           WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'`,
         )
         .get(voiceSessionId);
       if (!current || current.opencode_session_id === null) return false;
-      this.advanceOperatorGeneration(voiceSessionId, current);
+      this.startOverInside(voiceSessionId, current.thread_generation, "unlock");
       return true;
     });
   }
 
-  private advanceOperatorGeneration(
-    voiceSessionId: string,
-    current: { thread_generation: number; context_epoch: number },
-  ) {
-    const now = new Date().toISOString();
+  /**
+   * Goes on with another model in a new thread, which begins with the history of the present one and
+   * takes over what it has open. A stop leaves either the old one or all of the new one.
+   */
+  changeBrainModel(
+    {
+      sessionId,
+      threadGeneration: from,
+      lane,
+    }: { sessionId: string; threadGeneration: number; lane: OperatorLane },
+    continueRecords: ContinueRecords,
+    bindingOf: (generation: OperatorGeneration) => OperatorBinding,
+  ): OperatorGeneration {
+    return this.transaction(() => {
+      this.assertSessionLifecycleIdleInside(sessionId, "Changing the model");
+      const held = whatHoldsThread(this.database, sessionId, from);
+      if (held) throw new Error(`Changing the model is blocked ${held}`);
+      const old = this.database
+        .query<
+          { driver: OperatorDriverName; start: number | null },
+          [string, number, OperatorLane]
+        >(`
+          SELECT driver, context_start_sequence AS start FROM operator_thread_bindings
+          WHERE voice_session_id = ? AND thread_generation = ? AND lane = ? AND status = 'active'
+        `)
+        .get(sessionId, from, lane);
+      if (old?.driver !== "brain") throw new Error("Session changed. Reopen the model picker.");
+      const now = new Date().toISOString();
+      this.database
+        .query(`
+          UPDATE operator_thread_bindings SET status = 'superseded', updated_at = ?
+          WHERE voice_session_id = ? AND thread_generation = ?
+        `)
+        .run(now, sessionId, from);
+      const begun = this.beginThreadInside(
+        { sessionId, lane, origin: "model", predecessor: from, contextStartSequence: old.start },
+        now,
+      );
+      const moved = { sessionId, from, to: begun.threadGeneration };
+      writeHistory(this.database, moved, continueRecords);
+      moveOpenWork(this.database, { ...moved, contextEpoch: begun.contextEpoch });
+      if (!this.bindOperatorThread(bindingOf(begun)))
+        throw new Error("The new thread could not be recorded");
+      return begun;
+    });
+  }
+
+  /** Whether the work of this session goes on in a thread that was made for somebody who called. */
+  isCallersThread(sessionId: string): boolean {
+    const threadGeneration = this.operatorGeneration(sessionId)?.threadGeneration;
+    return (
+      threadGeneration !== undefined &&
+      this.brainTranscripts.isCallers({ voiceSessionId: sessionId, threadGeneration })
+    );
+  }
+
+  /**
+   * Gives the chat's new thread the history of the work, before anything is sent to it. It gets
+   * none from a thread that was made for somebody who called.
+   */
+  shareHistoryWithChat(sessionId: string, continueRecords: ContinueRecords): void {
+    this.transaction(() => {
+      const from = this.operatorGeneration(sessionId)?.threadGeneration;
+      const to = this.operatorGeneration(sessionId, "chat")?.threadGeneration;
+      if (from && to && !this.isCallersThread(sessionId))
+        shareHistory(this.database, { sessionId, from, to }, continueRecords);
+    });
+  }
+
+  /** Ends the threads of a session in both lanes. The next one of the chat begins when it is used. */
+  private startOverInside(
+    sessionId: string,
+    predecessor: number,
+    origin: ThreadOrigin,
+    now = new Date().toISOString(),
+  ): OperatorGeneration {
     this.database
-      .query(
-        `UPDATE operator_thread_bindings
-           SET status = 'superseded', updated_at = ?
-           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
-      )
-      .run(now, voiceSessionId, current.thread_generation);
-    this.insertOperatorGenerationInside(
+      .query(`
+        UPDATE operator_thread_bindings SET status = 'superseded', updated_at = ?
+        WHERE voice_session_id = ? AND status = 'active'
+      `)
+      .run(now, sessionId);
+    return this.beginThreadInside(
       {
-        voiceSessionId,
-        threadGeneration: current.thread_generation + 1,
-        contextEpoch: current.context_epoch + 1,
+        sessionId,
+        lane: "work",
+        origin,
+        predecessor,
+        contextStartSequence: this.session(sessionId).last_event_sequence,
       },
-      this.session(voiceSessionId).last_event_sequence,
       now,
     );
   }
@@ -3242,7 +3726,7 @@ export class Ledger {
                json_extract(p.snapshot_json, '$.language') AS persona_language
         FROM sessions s
         JOIN operator_thread_bindings b
-          ON b.voice_session_id = s.session_id AND b.status = 'active'
+          ON b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active'
         JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE ${scope}${afterClause}
         ORDER BY s.updated_at DESC, s.session_id DESC
@@ -3288,7 +3772,7 @@ export class Ledger {
                json_extract(p.snapshot_json, '$.language') AS persona_language
         FROM sessions s
         JOIN operator_thread_bindings b
-          ON b.voice_session_id = s.session_id AND b.status = 'active'
+          ON b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active'
         JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE ${scope} AND s.session_id = ?
         LIMIT 1
@@ -3308,7 +3792,7 @@ export class Ledger {
         SELECT s.session_id
         FROM sessions s
         JOIN operator_thread_bindings b
-          ON b.voice_session_id = s.session_id AND b.status = 'active'
+          ON b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active'
         JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE ${scope}
       )`;
@@ -3345,12 +3829,8 @@ export class Ledger {
           UNION SELECT session_id FROM legacy_operator_quarantine
         ) outstanding JOIN visible USING (session_id) LIMIT 1`)
         .get(...scopeParams) !== null;
-    if (this.operatorSettling()) {
-      const settlingSessionId = this.operatorSettlingSessionId();
-      hasOutstandingWork = settlingSessionId
-        ? hasOutstandingWork || this.sessionExists(androidDeviceId, settlingSessionId)
-        : hasOutstandingWork || hasSessions;
-    }
+    for (const settling of this.settlingOwnersInside())
+      hasOutstandingWork ||= settling ? this.sessionExists(androidDeviceId, settling) : hasSessions;
     const hasNonFinalizedDeletions =
       this.database
         .query<{ found: number }, Array<string>>(`${visibleCte}
@@ -3425,13 +3905,13 @@ export class Ledger {
       FROM operator_thread_bindings b
       LEFT JOIN operator_thread_bindings legacy ON b.driver = 'brain'
         AND legacy.voice_session_id = b.voice_session_id AND legacy.driver = 't3'
-        AND legacy.thread_generation = b.thread_generation - 1
+        AND legacy.thread_generation = b.predecessor
       LEFT JOIN session_events e ON e.session_id = b.voice_session_id AND e.sequence = (
         SELECT s.sequence FROM session_events s WHERE s.session_id = b.voice_session_id
           AND s.sequence > b.context_start_sequence AND s.event_type IN
           ('TaskAccepted','TaskProgress','TaskQuestion','TaskApprovalRequired','TaskCompleted','TaskFailed','TaskCancelled')
         ORDER BY s.sequence DESC LIMIT 1)
-      WHERE b.status = 'active'
+      WHERE b.lane = 'work' AND b.status = 'active'
         AND b.voice_session_id IN (${ids.map(() => "?").join(",")})
     `)
       .all(...ids);
@@ -3458,7 +3938,7 @@ export class Ledger {
     return summaries;
   }
 
-  androidResumePrompt(sessionId: string) {
+  resumePrompt(sessionId: string) {
     return this.androidThreadStates([sessionId]).get(sessionId)?.prompt ?? null;
   }
 
@@ -3525,11 +4005,8 @@ export class Ledger {
         .all(...Array.from({ length: 8 }, () => ids).flat())
         .map((row) => row.session_id),
     );
-    if (this.operatorSettling()) {
-      const settlingSessionId = this.operatorSettlingSessionId();
-      if (settlingSessionId && ids.includes(settlingSessionId)) blocked.add(settlingSessionId);
-      else if (!settlingSessionId) for (const id of ids) blocked.add(id);
-    }
+    for (const settling of this.settlingOwnersInside())
+      for (const id of settling ? [settling] : ids) blocked.add(id);
     return rows.map((row) => {
       const deletion = deletions.get(row.session_id);
       const quarantineReason = !deletion && quarantines.get(row.session_id);
@@ -3713,6 +4190,8 @@ export class Ledger {
           deletion_operation_id, session_id, history_generation, deleted_through_sequence
         ) VALUES (?, ?, ?, ?)
       `);
+      // The deletion may wait for a backend. The other legs forget these sessions now.
+      this.conversation.withholdForDeletion(snapshot.sessions.map((s) => s.session_id));
       for (const session of snapshot.sessions)
         insertSession.run(
           deletionOperationId,
@@ -3987,13 +4466,14 @@ export class Ledger {
       );
   }
 
-  assertSessionResetAllowed(input: unknown): OperatorGeneration {
+  /** Throws if this Reset would be refused, now or once `endedTaskId` has ended. */
+  assertSessionResetAllowed(input: unknown, endedTaskId?: string): OperatorGeneration {
     const command = parseCommandEnvelope(input);
     if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
-    return this.transaction(() => this.assertSessionResetAllowedInside(command));
+    return this.transaction(() => this.assertSessionResetAllowedInside(command, endedTaskId));
   }
 
-  /** Supersede the current generation. The next one's thread is created on its first use. */
+  /** Supersede what is current in both lanes. The next thread is created on its first use. */
   commitSessionReset(input: unknown): CommitResult {
     const command = parseCommandEnvelope(input);
     if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
@@ -4017,21 +4497,12 @@ export class Ledger {
 
       const current = this.assertSessionResetAllowedInside(command);
       const now = new Date().toISOString();
-      const superseded = this.database
-        .query(`
-          UPDATE operator_thread_bindings
-          SET status = 'superseded', updated_at = ?
-          WHERE voice_session_id = ? AND thread_generation = ?
-            AND context_epoch = ? AND status = 'active'
-        `)
-        .run(now, command.sessionId, current.threadGeneration, current.contextEpoch);
-      if (superseded.changes !== 1) throw new Error("Active Reset binding changed concurrently");
-      this.insertOperatorGenerationInside(
-        {
-          voiceSessionId: command.sessionId,
-          threadGeneration: current.threadGeneration + 1,
-          contextEpoch: current.contextEpoch + 1,
-        },
+      const begun = this.startOverInside(command.sessionId, current.threadGeneration, "reset", now);
+      limitCallsAtReset(this.database, command.sessionId);
+      purgeApprovedCards(this.database, command.sessionId);
+      clearUnheard(this.database, command.sessionId);
+      this.conversation.clear(
+        command.sessionId,
         this.session(command.sessionId).last_event_sequence,
         now,
       );
@@ -4040,9 +4511,9 @@ export class Ledger {
         eventRefs: [],
         reset: {
           previousThreadGeneration: current.threadGeneration,
-          threadGeneration: current.threadGeneration + 1,
+          threadGeneration: begun.threadGeneration,
           previousContextEpoch: current.contextEpoch,
-          contextEpoch: current.contextEpoch + 1,
+          contextEpoch: begun.contextEpoch,
         },
       };
       const historyGeneration = this.database
@@ -4074,28 +4545,75 @@ export class Ledger {
     });
   }
 
-  private insertOperatorGenerationInside(
-    generation: OperatorGeneration,
-    contextStartSequence: number,
+  /**
+   * The chat goes on from the history of the thread for work when its first request arrives, and
+   * after a Reset again. A request therefore always has a generation that will answer it.
+   */
+  private beginChatInside(sessionId: string, now: string): void {
+    if (this.operatorGeneration(sessionId, "chat")) return;
+    const work = this.database
+      .query<{ generation: number; start: number | null }, [string]>(`
+        SELECT thread_generation AS generation, context_start_sequence AS start
+        FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
+      `)
+      .get(sessionId);
+    if (!work) throw new Error(`Session ${sessionId} has no active operator binding`);
+    this.beginThreadInside(
+      {
+        sessionId,
+        lane: "chat",
+        origin: "chat",
+        predecessor: work.generation,
+        contextStartSequence: work.start,
+      },
+      now,
+    );
+  }
+
+  /**
+   * Begins the next thread of a session in one of its lanes. The one it takes the place of has to be
+   * `superseded` first. Whatever has to be there from the start, such as records of the history it
+   * goes on from, belongs in the same transaction.
+   */
+  private beginThreadInside(
+    { sessionId, lane, origin, predecessor, contextStartSequence }: NextThread,
     now: string,
-  ): void {
+  ): OperatorGeneration {
+    const { generation, epoch } = this.database
+      .query<{ generation: number; epoch: number }, [string]>(`
+        SELECT COALESCE(max(thread_generation), 0) + 1 AS generation,
+               COALESCE(max(context_epoch), 0) + 1 AS epoch
+        FROM operator_thread_bindings WHERE voice_session_id = ?
+      `)
+      .get(sessionId)!;
+    // Pinned in the transaction that creates the generation (always "brain" in production).
+    const driver = this.operatorDriver;
     this.database
       .query(`
         INSERT INTO operator_thread_bindings (
           voice_session_id, thread_generation, context_epoch, status, context_start_sequence,
-          created_at, updated_at, driver
-        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?)
+          created_at, updated_at, driver, lane, origin, predecessor
+        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
-        generation.voiceSessionId,
-        generation.threadGeneration,
-        generation.contextEpoch,
+        sessionId,
+        generation,
+        epoch,
         contextStartSequence,
         now,
         now,
-        // Pinned in the transaction that creates the generation (always "brain" in production).
-        this.operatorDriver,
+        driver,
+        lane,
+        origin,
+        predecessor ?? null,
       );
+    return {
+      voiceSessionId: sessionId,
+      threadGeneration: generation,
+      contextEpoch: epoch,
+      driver,
+    };
   }
 
   startSessionConnection(
@@ -4104,6 +4622,7 @@ export class Ledger {
     owner: SessionOwner,
     settings: VoiceSettings = this.defaultSettings().settings,
     androidDeviceId?: string,
+    { phoneCall = false }: { phoneCall?: boolean } = {},
   ): number {
     return this.transaction(() => {
       const tombstone = this.database
@@ -4133,9 +4652,8 @@ export class Ledger {
           ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
         .run(sessionId, provider, historyGeneration, owner, androidDeviceId ?? null, now, now);
-      this.insertOperatorGenerationInside(
-        { voiceSessionId: sessionId, threadGeneration: 1, contextEpoch: 1 },
-        0,
+      this.beginThreadInside(
+        { sessionId, lane: "work", origin: "session", contextStartSequence: 0 },
         now,
       );
       const snapshot = selectableVoiceSettingsSchema.parse(settings);
@@ -4167,6 +4685,8 @@ export class Ledger {
           now,
           now,
         );
+      if (isPrivatePersona(persona.id) && !phoneCall)
+        this.conversation.join(sessionId, "session", now);
       return this.advanceConnectionInside(sessionId, owner, now);
     });
   }
@@ -4231,7 +4751,12 @@ export class Ledger {
     return row.connection_epoch;
   }
 
-  beginConnection(sessionId: string, provider: VoiceProvider, owner: SessionOwner): number {
+  beginConnection(
+    sessionId: string,
+    provider: VoiceProvider,
+    owner: SessionOwner,
+    { phoneCall = false }: { phoneCall?: boolean } = {},
+  ): number {
     return this.transaction(() => {
       const now = new Date().toISOString();
       const tombstone = this.database
@@ -4269,6 +4794,8 @@ export class Ledger {
             JSON.stringify({ ...persona, createdAt: now }),
             now,
           );
+        if (isPrivatePersona(persona.id) && !phoneCall)
+          this.conversation.join(sessionId, "session", now);
       }
 
       const session = this.session(sessionId);
@@ -4311,14 +4838,26 @@ export class Ledger {
      */
     {
       queued = false,
-      transcriptTail: frozenTail,
+      transcriptTailOf,
       desktop = false,
       needsOwner = false,
+      isElsewhere = false,
+      afterHiddenQuestion,
+      lane = "work",
+      copies,
     }: {
       queued?: boolean;
-      transcriptTail?: TaskSteerTranscriptTail;
+      /** The command whose transcript this one takes along. */
+      transcriptTailOf?: string;
       desktop?: boolean;
       needsOwner?: boolean;
+      /** An answer from another device, which was checked. This session may have reconnected since. */
+      isElsewhere?: boolean;
+      afterHiddenQuestion?: AfterHiddenQuestion;
+      /** Settled here for good, so neither a later call nor a restart changes who does it. */
+      lane?: OperatorLane;
+      /** For a message sent again, the copies of its files that were made for this command. */
+      copies?: readonly string[];
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4358,32 +4897,64 @@ export class Ledger {
       const commandSession = this.session(command.sessionId);
       if (commandSession.provider !== command.provider)
         throw new Error(`Provider mismatch for ${command.sessionId}`);
-      if (commandSession.connection_epoch !== command.connectionEpoch) {
+      if (!isElsewhere && commandSession.connection_epoch !== command.connectionEpoch) {
         throw new Error(
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
-      const transcriptTail =
-        frozenTail ??
-        (command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
-          ? this.buildTaskSteerTranscriptTailInside(
+      // A caller's request takes nothing along, also if she said something in private before it.
+      const isCallers =
+        command.type === "TaskSteer" &&
+        command.source === "openai" &&
+        command.payload.includeTranscriptTail === false;
+      const transcriptTail = transcriptTailOf
+        ? this.storedTail(transcriptTailOf)?.stored
+        : command.type === "TaskSteer" &&
+            !isCallers &&
+            // What was typed says nothing of the call, and here it may only make sense with it.
+            (command.payload.includeTranscriptTail === true || afterHiddenQuestion)
+          ? this.pickTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
+              this.askingCallId(command.sessionId, finalDelegation),
+              command.source === "openai",
+              afterHiddenQuestion,
             )
-          : undefined);
+          : undefined;
 
+      const repeats = command.type === "TaskSteer" ? command.payload.repeats : undefined;
+      if (command.type === "TaskSteer" && repeats !== undefined)
+        this.assertCanSendAgainInside(repeats, command.payload, copies?.length ?? 0);
       const taskAttachments =
         command.type === "TaskSteer"
           ? this.bindTaskAttachmentsInside(
               command.sessionId,
               command.connectionEpoch,
               command.commandId,
-              command.payload.attachmentIds,
+              copies ?? command.payload.attachmentIds,
               actorId,
             )
           : [];
 
-      const eventDrafts = decide(command).map((draft) => {
+      const decided = decide(command);
+      // Two devices can answer the same request. The operator gets the first answer it takes.
+      const request =
+        command.type === "ApprovalRespond"
+          ? command.payload.approvalId
+          : command.type === "QuestionRespond"
+            ? command.payload.questionId
+            : undefined;
+      if (request && this.answerTo(command.sessionId, command.taskId!, request))
+        throw new Error("This request was already answered");
+      // A Cancel also calls off what the request still waits to tell a coding job.
+      const dropped =
+        command.type === "TaskCancel"
+          ? dropCancelledSends(this.database, command.sessionId, command.taskId!)
+          : 0;
+      const eventDrafts = [
+        ...decided,
+        ...(dropped ? [droppedSendsNotice(command, dropped)] : []),
+      ].map((draft) => {
         if (command.type !== "TaskSteer" || draft.type !== "TaskAccepted") return draft;
         // A request spoken in an OpenAI call is already in the session as her turn.
         if (command.source === "openai") return draft;
@@ -4393,6 +4964,7 @@ export class Ledger {
               text: command.payload.instruction,
               attachments: taskAttachments,
             },
+            ...(repeats !== undefined && { repeats }),
           }),
         });
       });
@@ -4423,12 +4995,13 @@ export class Ledger {
       this.insertCommandReceipt(command, hash, outcome, completedAt, desktop, needsOwner);
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
+        if (lane === "chat") this.beginChatInside(command.sessionId, completedAt);
         this.database
           .query(`
           INSERT INTO task_dispatches
             (command_id, session_id, task_id, connection_epoch, instruction,
-             transcript_tail_json, state, created_at, updated_at, queued_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             transcript_tail_json, state, created_at, updated_at, queued_at, lane)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
           .run(
             command.commandId,
@@ -4436,11 +5009,18 @@ export class Ledger {
             taskId,
             command.connectionEpoch,
             command.payload.instruction,
-            transcriptTail ? JSON.stringify(transcriptTail) : null,
+            // Its labels are read again with its turns. An older version may not know each of them.
+            transcriptTail
+              ? JSON.stringify({
+                  ...transcriptTail,
+                  ...(transcriptTail.from && { sources: undefined }),
+                })
+              : null,
             queued ? "queued" : "pending",
             completedAt,
             completedAt,
             queued ? completedAt : null,
+            lane,
           );
         if (finalDelegation) {
           if (
@@ -4496,11 +5076,7 @@ export class Ledger {
             command.sessionId,
             command.taskId!,
             kind,
-            command.type === "ApprovalRespond"
-              ? command.payload.approvalId
-              : command.type === "QuestionRespond"
-                ? command.payload.questionId
-                : null,
+            request ?? null,
             command.type === "QuestionRespond" ? JSON.stringify(command.payload.answers) : null,
             completedAt,
             completedAt,
@@ -4675,33 +5251,19 @@ export class Ledger {
 
   recoverTaskDispatches(): TaskDispatch[] {
     // A generation's thread is bound before anything is sent to it, and Reset waits for the
-    // dispatch to end, so a claim whose generation still has no thread was never sent. One she
+    // dispatch to end, so a claim whose lane still has no thread was never sent. One she
     // chose to hold until T3 answers waits again; any other fails.
     const unsent = this.database
-      .query<{ command_id: string; queued_at: string | null }, []>(`
-        SELECT d.command_id, d.queued_at FROM task_dispatches d
-        JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id AND b.status = 'active'
+      .query<TaskDispatchRow, []>(`
+        SELECT d.* FROM task_dispatches d
+        JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id
+          AND b.lane = d.lane AND b.status = 'active'
         WHERE d.state = 'dispatching' AND d.quarantined_session_id IS NULL AND b.opencode_session_id IS NULL
       `)
       .all();
-    for (const { command_id, queued_at } of unsent)
-      if (queued_at !== null) this.requeueTaskDispatch(command_id);
-      else
-        this.appendTaskEvent(
-          command_id,
-          {
-            eventId: `dispatch-failed:${command_id}`,
-            source: "operator",
-            ingestionPolicy: "eligible",
-            type: "TaskFailed",
-            payload: {
-              code: "operator_unavailable",
-              message: "Overseer stopped before the task was sent",
-              retryable: true,
-            },
-          },
-          "failed",
-        );
+    for (const row of unsent)
+      if (row.queued_at !== null) this.requeueTaskDispatch(row.command_id);
+      else this.appendTaskEvent(row.command_id, endedBeforeSend(this.mapDispatch(row)), "failed");
     // A Cancel is acknowledged before the task it ends is recorded cancelled. Recorded or not, a
     // task that was never sent is ended here, before startup can send it. The same append
     // completes the Cancel.
@@ -4771,11 +5333,197 @@ export class Ledger {
     });
   }
 
+  /** Whether an outside caller asked for it. */
+  isAskedByCaller(commandId: string): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM command_receipts receipt
+          WHERE command_id = ? AND ${ASKED_BY_CALLER("receipt")}
+        `)
+        .get(commandId) !== null
+    );
+  }
+
   taskDispatchForCommand(commandId: string): TaskDispatch | null {
     return this.taskDispatch(commandId);
   }
 
-  /** A pending task, or a queued one while no other task holds the slot, becomes dispatching. */
+  /**
+   * The connection that a request of the owner came in on, typed or spoken, while the same kind of
+   * device still has the session. A release or a handoff since then ends it for good.
+   */
+  ownerRequestEpoch(
+    sessionId: string,
+    commandId: string,
+    owner: "android" | "desktop",
+  ): number | undefined {
+    return this.database
+      .query<{ epoch: number }, [string, string, string]>(`
+        SELECT dispatch.connection_epoch AS epoch
+        FROM task_dispatches dispatch
+        JOIN command_receipts receipt ON receipt.command_id = dispatch.command_id
+        JOIN session_events accepted ON accepted.event_id = 'accepted:' || dispatch.command_id
+        WHERE dispatch.command_id = ?2 AND dispatch.session_id = ?1
+          AND receipt.envelope_json ->> '$.source' IN (?3, 'openai')
+          -- What was picked on the desktop is only looked up while that app is connected.
+          AND COALESCE(receipt.envelope_json ->> '$.requiresWindowSelection',
+            receipt.envelope_json ->> '$.requiresDriveSelection',
+            receipt.envelope_json ->> '$.requiresContactSelection') IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM session_events INDEXED BY session_events_type
+            WHERE session_id = ?1 AND event_type IN ('SessionReady', 'SessionOwnerChanged')
+              AND sequence > accepted.sequence
+              AND envelope_json ->> '$.payload.owner' IS NOT ?3
+          )
+      `)
+      .get(sessionId, commandId, owner)?.epoch;
+  }
+
+  /** The latest request that a task ID was used for, and the event that ended it. */
+  taskOutcome(
+    sessionId: string,
+    taskId: string,
+  ): { commandId: string; terminalEventSequence: number | null } | null {
+    return this.database
+      .query<{ commandId: string; terminalEventSequence: number | null }, [string, string]>(`
+        SELECT command_id AS commandId, (
+          SELECT max(sequence) FROM session_events INDEXED BY session_events_task_projection
+          WHERE session_id = ?1 AND event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
+            AND json_extract(envelope_json, '$.taskId') = ?2
+            AND command_id = task_dispatches.command_id
+        ) AS terminalEventSequence
+        FROM task_dispatches WHERE session_id = ?1 AND task_id = ?2
+        ORDER BY created_at DESC LIMIT 1
+      `)
+      .get(sessionId, taskId);
+  }
+
+  /**
+   * A request that the owner typed, by its task, with its words and files. Not one with a one-use
+   * lookup, whose words alone would not ask for the same again.
+   */
+  typedRequest(taskId: string) {
+    const row = this.database
+      .query<{ sessionId: string; submission: string; canBeSentAgain: number }, [string]>(`
+        SELECT d.session_id AS sessionId,
+          json_extract(accepted.envelope_json, '$.payload.submission') AS submission,
+          EXISTS (
+            SELECT 1 FROM session_events failed INDEXED BY session_events_task_projection
+            WHERE failed.session_id = d.session_id AND failed.event_type = 'TaskFailed'
+              AND json_extract(failed.envelope_json, '$.taskId') = d.task_id
+              AND json_extract(failed.envelope_json, '$.payload.sendAgain') IS NOT NULL
+          ) AS canBeSentAgain
+        FROM task_dispatches d
+        JOIN command_receipts r USING (command_id)
+        JOIN session_events accepted INDEXED BY session_events_task_projection
+          ON accepted.session_id = d.session_id AND accepted.event_type = 'TaskAccepted'
+            AND json_extract(accepted.envelope_json, '$.taskId') = d.task_id
+        WHERE d.task_id = ? AND submission IS NOT NULL AND r.envelope_json IS NOT NULL
+          AND coalesce(
+            r.envelope_json ->> '$.requiresContactSelection',
+            r.envelope_json ->> '$.requiresDriveSelection',
+            r.envelope_json ->> '$.requiresWindowSelection',
+            r.envelope_json ->> '$.requiresDesktopDispatch') IS NULL
+      `)
+      .get(taskId);
+    if (!row) return undefined;
+    const { text, attachments } = JSON.parse(row.submission) as {
+      text: string;
+      attachments: AttachmentMetadata[];
+    };
+    return {
+      sessionId: row.sessionId,
+      text,
+      attachments,
+      canBeSentAgain: row.canBeSentAgain === 1,
+    };
+  }
+
+  private assertCanSendAgainInside(
+    taskId: string,
+    payload: Extract<CommandEnvelope, { type: "TaskSteer" }>["payload"],
+    copies: number,
+  ): void {
+    const { instruction, attachmentIds, contactNamePrefix, driveLookup, windowLookup } = payload;
+    const original = this.typedRequest(taskId);
+    if (!original?.canBeSentAgain) throw new Error("This message cannot be sent again");
+    const isAlreadySent = this.database
+      .query(
+        `SELECT 1 FROM task_dispatches JOIN command_receipts r USING (command_id)
+         WHERE r.envelope_json ->> '$.payload.repeats' = ?`,
+      )
+      .get(taskId);
+    if (isAlreadySent) throw new Error("This message was already sent again");
+    if (
+      instruction !== original.text ||
+      attachmentIds?.length ||
+      copies !== original.attachments.length ||
+      contactNamePrefix !== undefined ||
+      driveLookup ||
+      windowLookup
+    )
+      throw new Error("A message sent again keeps its words and files");
+  }
+
+  /** Whether the owner sent this request from the chat, and did not say it on a call. */
+  isTyped(commandId: string): boolean {
+    return (
+      this.database
+        .query(
+          `SELECT 1 FROM session_events WHERE event_id = ?
+             AND json_extract(envelope_json, '$.payload.submission') IS NOT NULL`,
+        )
+        .get(`accepted:${commandId}`) !== null
+    );
+  }
+
+  /**
+   * Whether a call handed over this request: it has a delegation, or brings what was just said. One
+   * that was typed during a call can bring that as well.
+   */
+  isFromCall(
+    task: Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "transcriptTail">,
+  ): boolean {
+    return (
+      (task.transcriptTail !== undefined && !this.isTyped(task.commandId)) ||
+      this.delegationForTask(task.sessionId, task.taskId) !== null
+    );
+  }
+
+  /** When this event was written. */
+  eventTime(sessionId: string, sequence: number): string | undefined {
+    return this.database
+      .query<{ at: string }, [string, number]>(
+        "SELECT created_at AS at FROM session_events WHERE session_id = ? AND sequence = ?",
+      )
+      .get(sessionId, sequence)?.at;
+  }
+
+  eventAt(sessionId: string, sequence: number): EventEnvelope | undefined {
+    const row = this.database
+      .query<{ envelope_json: string }, [string, number]>(
+        "SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?",
+      )
+      .get(sessionId, sequence);
+    return row ? parseEventEnvelope(JSON.parse(row.envelope_json)) : undefined;
+  }
+
+  /** Whether the owner asked to cancel this task. */
+  taskCancelRequested(sessionId: string, taskId: string): boolean {
+    return this.cancelRequestOf(sessionId, taskId) !== undefined;
+  }
+
+  /** The first command by which the owner asked to cancel this task. */
+  cancelRequestOf(sessionId: string, taskId: string): string | undefined {
+    return this.database
+      .query<{ command_id: string }, [string, string]>(
+        "SELECT command_id FROM operator_actions WHERE session_id = ? AND task_id = ? AND kind = 'abort' ORDER BY rowid LIMIT 1",
+      )
+      .get(sessionId, taskId)?.command_id;
+  }
+
+  /** A pending task, or a queued one while no other holds the slot of its lane, becomes dispatching. */
   claimTaskDispatch(commandId: string): TaskDispatch | null {
     const now = new Date().toISOString();
     return this.transaction(() => {
@@ -4786,7 +5534,7 @@ export class Ledger {
             state = 'pending' OR (
               state = 'queued' AND NOT EXISTS (
                 SELECT 1 FROM task_dispatches held
-                WHERE held.quarantined_session_id IS NULL
+                WHERE held.lane = task_dispatches.lane AND held.quarantined_session_id IS NULL
                   AND held.state IN ('pending','dispatching','active','indeterminate')
               )
             )
@@ -4923,8 +5671,10 @@ export class Ledger {
     draft: EventDraft,
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
     publish?: (event: EventEnvelope) => void,
+    /** Follows from the event but belongs to no task. Both are saved, or neither. */
+    beside?: EventDraft,
   ): EventEnvelope {
-    const committed = this.transaction(() => {
+    const { committed, follows } = this.transaction(() => {
       const dispatch = this.taskDispatch(commandId);
       if (!dispatch) throw new Error(`Unknown task dispatch ${commandId}`);
       if (["completed", "failed", "cancelled"].includes(dispatch.state)) {
@@ -4942,6 +5692,9 @@ export class Ledger {
         commandId,
       );
       this.projectVoiceEventInside(event);
+      // The call can be told of it, or what was left for the voice, long before the work ends.
+      if (event.type === "AssistantTurnFinal")
+        recordWorkTold(this.database, dispatch.sessionId, dispatch.taskId);
       const state =
         terminalState ??
         (event.type === "TaskCompleted"
@@ -4977,6 +5730,10 @@ export class Ledger {
               AND state IN ('pending','dispatching','indeterminate')
           `)
           .run(now, now, dispatch.sessionId, dispatch.taskId);
+        this.settleOpenSteersInside();
+        // The call that asked is told how it ended.
+        if (state === "completed")
+          recordWorkTold(this.database, dispatch.sessionId, dispatch.taskId);
         if (["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type)) {
           this.database
             .query(`
@@ -4996,9 +5753,14 @@ export class Ledger {
             );
         }
       }
-      return event;
+      return {
+        committed: event,
+        follows:
+          beside && this.appendEventInside(dispatch.sessionId, session.connection_epoch, beside),
+      };
     });
     publish?.(committed);
+    if (follows) publish?.(follows);
     return committed;
   }
 
@@ -5344,6 +6106,17 @@ export class Ledger {
     return row ? this.mapDelegation(row) : null;
   }
 
+  /** The tasks whose outcome this call has yet to be given to say. */
+  tasksOwedTo(call: { sessionId: string; providerSessionId: string }): string[] {
+    return this.database
+      .query<{ task_id: string }, [string, string]>(
+        `SELECT task_id FROM delegations WHERE session_id = ? AND provider_session_id = ?
+           AND callback_state IN ('waiting_terminal', 'eligible', 'sending')`,
+      )
+      .all(call.sessionId, call.providerSessionId)
+      .map(({ task_id }) => task_id);
+  }
+
   delegationForProviderCall(
     sessionId: string,
     providerSessionId: string,
@@ -5412,22 +6185,20 @@ export class Ledger {
     );
   }
 
-  eligibleDelegation(sessionId: string, providerSessionId: string): DurableDelegation | null {
-    const row = this.database
-      .query<DelegationRow, [string, string]>(`
-      SELECT * FROM delegations
-      WHERE session_id = ? AND provider_session_id = ? AND callback_state = 'eligible'
-        AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
-        AND NOT EXISTS (
-          SELECT 1 FROM late_outcome_candidates c
-          WHERE c.session_id = delegations.session_id
-            AND c.delegation_id = delegations.delegation_id
-            AND c.task_id = delegations.task_id
-        )
-      ORDER BY updated_at LIMIT 1
-    `)
-      .get(sessionId, providerSessionId);
-    return row ? this.mapDelegation(row) : null;
+  /** Nothing was sent after all, and the call can be given it later. */
+  releaseDelegationCallback(
+    delegationId: string,
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegation | null {
+    return this.transitionDelegationCallback(
+      delegationId,
+      sessionId,
+      providerSessionId,
+      providerCallId,
+      "eligible",
+    );
   }
 
   recoverEligibleDelegations(call?: {
@@ -5450,6 +6221,32 @@ export class Ledger {
       `)
       .all(...(call ? ([call.sessionId, call.providerSessionId] as const) : []))
       .map((row) => this.mapDelegation(row));
+  }
+
+  /**
+   * The spoken requests of a session that have ended and whose outcome no call has been given yet,
+   * oldest first. One that ended after a hang-up counts until its late outcome was presented, or
+   * belongs to a conversation from before a Reset.
+   */
+  untoldEndings(sessionId: string): TaskDispatch[] {
+    return this.database
+      .query<{ command_id: string }, [string]>(
+        `SELECT command_id FROM delegations d
+         WHERE session_id = ? AND callback_state IN ('eligible', 'sending')
+           AND NOT EXISTS (
+             SELECT 1 FROM late_outcome_candidates c
+             WHERE c.session_id = d.session_id AND c.delegation_id = d.delegation_id
+               AND c.task_id = d.task_id
+               AND (c.state <> 'hidden' OR NOT EXISTS (
+                 SELECT 1 FROM operator_thread_bindings b
+                 WHERE b.voice_session_id = c.session_id AND b.status = 'active'
+                   AND b.thread_generation = c.thread_generation
+                   AND b.context_epoch = c.context_epoch))
+           )
+         ORDER BY updated_at`,
+      )
+      .all(sessionId)
+      .flatMap(({ command_id: commandId }) => this.taskDispatch(commandId) ?? []);
   }
 
   issueCoordinatorWorkerTask(input: unknown): CoordinatorWorkerTaskIssueResult {
@@ -5950,9 +6747,10 @@ export class Ledger {
   /**
    * Materializes one bounded candidate from the authoritative parent TaskCompleted event after
    * the originating provider call has expired. Coordinator child reports are not session events
-   * and cannot enter this seam directly.
+   * and cannot enter this seam directly. `reason` is why the work has no result. Only the runtime
+   * knows whether a later call may hear that, so it is never taken from the event here.
    */
-  createLateOutcomeCandidate(input: unknown): LateOutcomeCandidateCreateResult {
+  createLateOutcomeCandidate(input: unknown, reason?: string): LateOutcomeCandidateCreateResult {
     const request = lateOutcomeCandidateCreateSchema.parse(input);
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(request.voiceSessionId);
@@ -6007,33 +6805,18 @@ export class Ledger {
         delegation.terminal_event_sequence !== request.terminalEventSequence
       )
         throw new Error("Late outcome requires an eligible expired-call terminal callback");
-      const eventRow = this.database
-        .query<EventJsonRow, [string, number]>(`
-          SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?
-        `)
-        .get(request.voiceSessionId, request.terminalEventSequence);
-      if (!eventRow) throw new Error("Unknown late outcome terminal event");
-      const event = parseEventEnvelope(JSON.parse(eventRow.envelope_json));
+      const event = this.eventAt(request.voiceSessionId, request.terminalEventSequence);
       if (
-        !["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type) ||
+        !isTaskEnd(event) ||
         event.source !== "operator" ||
         event.ingestionPolicy !== "eligible" ||
         event.taskId !== request.taskId ||
         event.commandId !== delegation.command_id
       )
         throw new Error("Late outcome source is not the normalized parent terminal event");
-      const information =
-        event.type === "TaskCompleted"
-          ? event.payload.summary?.trim()
-          : event.type === "TaskFailed"
-            ? "The requested work could not be completed."
-            : event.type === "TaskCancelled"
-              ? "The requested work was cancelled."
-              : undefined;
+      const information = lateOutcomeInformation(event, reason);
       if (!information) throw new Error("Late outcome parent completion has no user-safe summary");
       const informationUtf8Bytes = utf8Bytes(information);
-      if (informationUtf8Bytes > LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes)
-        throw new Error("Late outcome information exceeds its UTF-8 budget");
 
       const now = new Date().toISOString();
       const candidate = lateOutcomeCandidateSchema.parse({
@@ -6109,6 +6892,28 @@ export class Ledger {
       ORDER BY c.terminal_event_sequence
     `)
       .all(sessionId);
+  }
+
+  /** The daemon itself has told a call of this outcome. */
+  presentedLateOutcome(candidateId: string): void {
+    this.transaction(() => {
+      if (this.claimLateOutcomeInside(candidateId, "presented"))
+        this.recordLateOutcomeDecisionInside("eligible");
+    });
+  }
+
+  /** Whether later calls are given only that this has no result, and not why. */
+  wasToldWithoutReason(end: EventEnvelope): boolean {
+    if (!isTaskEnd(end) || end.type === "TaskCompleted") return false;
+    return (
+      this.database
+        .query<{ found: number }, [string, number, string]>(`
+          SELECT 1 AS found FROM late_outcome_candidates
+          WHERE session_id = ? AND terminal_event_sequence = ?
+            AND information = ?
+        `)
+        .get(end.sessionId, end.sequence, lateOutcomeInformation(end)) !== null
+    );
   }
 
   lateOutcomeCandidate(candidateId: string): LateOutcomeCandidate | null {
@@ -6214,22 +7019,27 @@ export class Ledger {
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "explicitly_retrieved");
       if (!claimed) return null;
       this.recordLateOutcomeDecisionInside("explicitly_retrieved");
-      return this.enqueueClientDeliveryInside({
-        deliveryId,
-        voiceSessionId: request.voiceSessionId,
-        recipientId: request.recipientId,
-        owner: request.owner,
-        connectionEpoch: request.connectionEpoch,
-        expectedThreadGeneration: request.expectedThreadGeneration,
-        expectedContextEpoch: request.expectedContextEpoch,
-        payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
-      });
+      return this.enqueueClientDeliveryInside(
+        {
+          deliveryId,
+          voiceSessionId: request.voiceSessionId,
+          recipientId: request.recipientId,
+          owner: request.owner,
+          connectionEpoch: request.connectionEpoch,
+          expectedThreadGeneration: request.expectedThreadGeneration,
+          expectedContextEpoch: request.expectedContextEpoch,
+          payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
+        },
+        claimed.candidateId,
+      );
     });
   }
 
+  /** With `rest` it gives that, and the candidate keeps all of it. */
   claimLatestLateOutcomeReentry(
     input: unknown,
     recoveringCommandId?: string,
+    rest?: string,
   ): { duplicate: boolean; delivery: ClientDelivery } | null {
     const request = lateOutcomeReentryRequestSchema.parse(input);
     return this.transaction(() => {
@@ -6238,7 +7048,15 @@ export class Ledger {
       const existing = this.database
         .query<ClientDeliveryRow, [string]>("SELECT * FROM client_deliveries WHERE delivery_id = ?")
         .get(deliveryId);
-      if (existing) return { duplicate: true, delivery: this.mapClientDelivery(existing) };
+      if (existing) {
+        // What was handed out before a Reset is not told after it.
+        if (
+          existing.thread_generation !== binding.threadGeneration ||
+          existing.context_epoch !== binding.contextEpoch
+        )
+          return null;
+        return { duplicate: true, delivery: this.mapClientDelivery(existing) };
+      }
       const row = this.database
         .query<LateOutcomeCandidateRow, [string]>(`
         SELECT * FROM late_outcome_candidates WHERE candidate_id = ? AND state = 'hidden'
@@ -6279,22 +7097,29 @@ export class Ledger {
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "presented");
       if (!claimed) return null;
       this.recordLateOutcomeDecisionInside("eligible");
-      return this.enqueueClientDeliveryInside({
-        deliveryId,
-        voiceSessionId: request.voiceSessionId,
-        recipientId: request.recipientId,
-        owner: request.owner,
-        connectionEpoch: request.connectionEpoch,
-        expectedThreadGeneration: request.expectedThreadGeneration,
-        expectedContextEpoch: request.expectedContextEpoch,
-        payload: {
-          kind: "late_outcome",
-          outcome: {
-            ...this.lateOutcomeMaterialization(claimed),
-            presentation: "automatic_reentry",
+      return this.enqueueClientDeliveryInside(
+        {
+          deliveryId,
+          voiceSessionId: request.voiceSessionId,
+          recipientId: request.recipientId,
+          owner: request.owner,
+          connectionEpoch: request.connectionEpoch,
+          expectedThreadGeneration: request.expectedThreadGeneration,
+          expectedContextEpoch: request.expectedContextEpoch,
+          payload: {
+            kind: "late_outcome",
+            outcome: {
+              ...this.lateOutcomeMaterialization(claimed),
+              ...(rest &&
+                utf8Bytes(rest) <= LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes && {
+                  information: rest,
+                }),
+              presentation: "automatic_reentry",
+            },
           },
         },
-      });
+        claimed.candidateId,
+      );
     });
   }
 
@@ -6375,8 +7200,9 @@ export class Ledger {
           .query(`
             INSERT INTO delegation_steers (
               steer_id, session_id, delegation_id, task_id, provider_session_id,
-              provider_call_id, connection_epoch, instruction, state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+              provider_call_id, connection_epoch, instruction, after_hidden_question, state,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
           `)
           .run(
             input.steerId,
@@ -6387,6 +7213,7 @@ export class Ledger {
             input.providerCallId,
             input.connectionEpoch,
             input.instruction,
+            input.afterHiddenQuestion ? 1 : 0,
             now,
             now,
           );
@@ -6407,8 +7234,27 @@ export class Ledger {
            WHERE state = 'dispatching' AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)`,
         )
         .run(new Date().toISOString());
-      return this.delegationSteerRows();
+      this.settleOpenSteersInside();
+      return this.delegationSteers();
     });
+  }
+
+  /** Nothing comes of an open addition once its task has ended, so it may not block a Reset. */
+  private settleOpenSteersInside(): void {
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        UPDATE delegation_steers SET state = 'failed', updated_at = ?, completed_at = ?
+        WHERE state IN ('pending','indeterminate')
+          AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
+          AND NOT EXISTS (
+            SELECT 1 FROM task_dispatches t
+            WHERE t.session_id = delegation_steers.session_id
+              AND t.task_id = delegation_steers.task_id
+              AND t.state IN ('queued','pending','dispatching','active','indeterminate')
+          )
+      `)
+      .run(now, now);
   }
 
   claimDelegationSteer(steerId: string): DurableDelegationSteer | null {
@@ -6480,7 +7326,7 @@ export class Ledger {
     sessionId: string,
     providerSessionId: string,
     providerCallId: string,
-    state: "sent" | "indeterminate",
+    state: "sent" | "indeterminate" | "eligible",
   ): DurableDelegation | null {
     return this.transaction(() => {
       const row = this.database
@@ -6803,14 +7649,16 @@ export class Ledger {
     return row ? this.mapDelegationSteer(row) : null;
   }
 
-  private delegationSteerRows(): DurableDelegationSteer[] {
+  /** All of them, or those of one delegation. */
+  delegationSteers(delegationId?: string): DurableDelegationSteer[] {
     return this.database
-      .query<DelegationSteerRow, []>(
+      .query<DelegationSteerRow, [string | null]>(
         `SELECT * FROM delegation_steers
          WHERE session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
-         ORDER BY created_at, steer_id`,
+           AND (?1 IS NULL OR delegation_id = ?1)
+         ORDER BY rowid`,
       )
-      .all()
+      .all(delegationId ?? null)
       .map((row) => this.mapDelegationSteer(row));
   }
 
@@ -6824,6 +7672,7 @@ export class Ledger {
       providerCallId: row.provider_call_id,
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
+      ...(row.after_hidden_question === 1 && { afterHiddenQuestion: true }),
       state: row.state,
       ...(row.last_error === null ? {} : { lastError: row.last_error }),
       createdAt: row.created_at,
@@ -7096,9 +7945,13 @@ export class Ledger {
       throw new Error("History deletion is blocked by an outstanding coding job");
   }
 
-  private assertSessionLifecycleIdleInside(sessionId: string, action: string): void {
+  private assertSessionLifecycleIdleInside(
+    sessionId: string,
+    action: string,
+    endedTaskId?: string,
+  ): void {
     this.assertSessionNotFrozenInside(sessionId);
-    const reason = this.sessionLifecycleBlockerInside(sessionId);
+    const reason = this.sessionLifecycleBlockerInside(sessionId, endedTaskId);
     if (reason) throw new Error(`${action} is blocked ${reason}`);
   }
 
@@ -7119,7 +7972,10 @@ export class Ledger {
       return "while the operator is settling";
   }
 
-  private sessionLifecycleBlockerInside(sessionId: string): string | undefined {
+  private sessionLifecycleBlockerInside(
+    sessionId: string,
+    endedTaskId: string | null = null,
+  ): string | undefined {
     const activeChildWork = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found FROM coordinator_worker_tasks
@@ -7145,10 +8001,11 @@ export class Ledger {
       const placeholders = states.map(() => "?").join(",");
       return (
         this.database
-          .query<{ found: number }, Array<string>>(
-            `SELECT 1 AS found FROM ${table} WHERE session_id = ? AND state IN (${placeholders}) LIMIT 1`,
+          .query<{ found: number }, Array<string | null>>(
+            `SELECT 1 AS found FROM ${table}
+             WHERE session_id = ? AND task_id IS NOT ? AND state IN (${placeholders}) LIMIT 1`,
           )
-          .get(sessionId, ...states) !== null
+          .get(sessionId, endedTaskId, ...states) !== null
       );
     };
     if (
@@ -7166,9 +8023,9 @@ export class Ledger {
     if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
       return "by an outstanding delegation steer";
     const outstandingCallback = this.database
-      .query<{ found: number }, [string]>(`
+      .query<{ found: number }, [string, string | null]>(`
         SELECT 1 AS found FROM delegations d
-        WHERE d.session_id = ? AND (
+        WHERE d.session_id = ? AND d.task_id IS NOT ? AND (
           d.callback_state IN ('waiting_terminal','sending','indeterminate')
           OR (
             d.callback_state = 'eligible'
@@ -7181,7 +8038,7 @@ export class Ledger {
           )
         ) LIMIT 1
       `)
-      .get(sessionId);
+      .get(sessionId, endedTaskId);
     if (outstandingCallback !== null) return "by an outstanding delegation callback";
     const pendingSettings = this.database
       .query<{ found: number }, [string]>(`
@@ -7190,15 +8047,13 @@ export class Ledger {
       `)
       .get(sessionId);
     if (pendingSettings !== null) return "by a pending settings update";
-    if (this.operatorSettling()) {
-      const settlingSessionId = this.operatorSettlingSessionId();
-      if (!settlingSessionId || settlingSessionId === sessionId)
-        return "while the operator is settling";
-    }
+    if (this.settlingOwnersInside().some((settling) => !settling || settling === sessionId))
+      return "while the operator is settling";
   }
 
   private assertSessionResetAllowedInside(
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
+    endedTaskId?: string,
   ): OperatorGeneration {
     const session = this.session(command.sessionId);
     if (session.provider !== command.provider)
@@ -7217,7 +8072,7 @@ export class Ledger {
         `Stale Reset generation ${command.payload.expectedThreadGeneration}/${command.payload.expectedContextEpoch}; current generation is ${binding.threadGeneration}/${binding.contextEpoch}`,
       );
 
-    this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset");
+    this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset", endedTaskId);
     const pendingLateOutcome = this.database
       .query<{ found: number }, [string, number, number]>(`
         SELECT 1 AS found FROM client_deliveries
@@ -7289,19 +8144,21 @@ export class Ledger {
         FROM command_receipts WHERE command_id = ?
       `)
       .get(row.command_id);
-    const transcriptTail =
-      row.transcript_tail_json === null
-        ? undefined
-        : taskSteerTranscriptTailSchema.parse(JSON.parse(row.transcript_tail_json));
+    let transcriptTail: TaskSteerTranscriptTail | undefined;
+    let picked: TailPick | undefined;
+    if (row.transcript_tail_json !== null)
+      ({ from: picked, ...transcriptTail } = parseStoredTail(row.transcript_tail_json));
     return {
       commandId: row.command_id,
       sessionId: row.session_id,
       taskId: row.task_id,
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
+      lane: row.lane,
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(transcriptTail ? { transcriptTail } : {}),
+      ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),
       createdAt: row.created_at,
@@ -7367,15 +8224,59 @@ export class Ledger {
     });
   }
 
-  private buildTaskSteerTranscriptTailInside(
+  /**
+   * One page of everything said across the main conversation, in time order. A phone must be
+   * enrolled at the moment it asks. Reading grants nothing else in the sessions it shows.
+   */
+  conversationHistory(
+    reader: HistoryReader,
+    options: { limit?: number; before?: string | null } = {},
+  ): ConversationHistoryPage {
+    if (
+      reader.kind === "device" &&
+      this.database
+        .query("SELECT 1 FROM android_devices WHERE device_id = ? AND status = 'active'")
+        .get(reader.deviceId) === null
+    )
+      throw new SessionAuthorizationError("This Android device may not read the conversation");
+    if (!this.conversation.id) throw new Error("The main conversation is not available");
+    return readConversationHistory(this.database, this.conversation.id, {
+      limit: options.limit ?? CONVERSATION_HISTORY_DEFAULT_LIMIT,
+      before: options.before,
+    });
+  }
+
+  /** The call that is up in a session, if any. The runtime says which. */
+  liveCallId: (sessionId: string) => string | undefined = () => undefined;
+
+  /**
+   * The call that a spoken request was made on. A request can be finished after the hang-up, when no
+   * call is up or already the next one, so its own connection comes first.
+   */
+  private askingCallId(
+    sessionId: string,
+    delegation?: Pick<DelegationInput, "providerSessionId">,
+  ): string | undefined {
+    if (!delegation) return this.liveCallId(sessionId);
+    const { providerSessionId } = delegation;
+    return this.usage.logicalCallForLeg(sessionId, providerSessionId) ?? providerSessionId;
+  }
+
+  private pickTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
-  ): TaskSteerTranscriptTail {
+    /** The call that asks. It keeps what it said itself. */
+    callId?: string,
+    /** Only what is spoken on the call also gets what was said in it since a Reset. */
+    isSpoken = false,
+    afterHiddenQuestion?: AfterHiddenQuestion,
+    since?: { isOutside: boolean },
+  ): StoredTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
         SELECT context_start_sequence
         FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
       `)
       .get(sessionId);
     if (binding === null) throw new Error(`Session ${sessionId} has no active OpenCode binding`);
@@ -7384,29 +8285,14 @@ export class Ledger {
     if (binding.context_start_sequence > capturedThroughSequence)
       throw new Error("TaskSteer transcript boundary exceeds the committed session timeline");
 
-    const candidates = this.database
-      .query<DialogueSnapshotRow, [string, number, number, number]>(`
-        SELECT envelope_json FROM session_events
-        WHERE session_id = ? AND sequence > ? AND sequence <= ?
-          AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-        ORDER BY sequence DESC
-        LIMIT ?
-      `)
-      .all(
-        sessionId,
-        binding.context_start_sequence,
-        capturedThroughSequence,
-        TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-      )
-      .map((row) => parseEventEnvelope(JSON.parse(row.envelope_json)))
-      .filter(
-        (
-          event,
-        ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-          event.ingestionPolicy !== "exclude",
-      );
+    const cleared = readCleared(this.database, sessionId, isSpoken ? callId : undefined);
+    const candidates = this.newestTurnsInside(
+      sessionId,
+      binding.context_start_sequence,
+      capturedThroughSequence,
+      TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+      { cleared },
+    );
     const eligibleCount = this.database
       .query<{ count: number }, [string, number, number]>(`
         SELECT COUNT(*) AS count FROM session_events
@@ -7417,52 +8303,158 @@ export class Ledger {
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
 
-    const newestFirst: TaskSteerTranscriptTail["items"] = [];
-    let includedUtf8Bytes = 0;
-    let truncatedItems = eligibleCount - candidates.length;
-    for (const [index, event] of candidates.entries()) {
-      const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
-      if (remaining <= 0) {
-        truncatedItems += candidates.length - index;
-        break;
-      }
-      const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
-      const text = truncateUtf8(event.payload.text, limit);
-      if (text !== event.payload.text) truncatedItems += 1;
-      newestFirst.push({
-        role: event.type === "UserTurnFinal" ? "user" : "assistant",
-        text,
-      });
-      includedUtf8Bytes += utf8Bytes(text);
-      if (
-        includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
-        index + 1 < candidates.length
-      ) {
-        truncatedItems += candidates.length - index - 1;
-        break;
-      }
-    }
-    const items = newestFirst.toReversed();
-    return taskSteerTranscriptTailSchema.parse({
-      schemaVersion: 1,
-      tag: "task_steer_transcript_tail",
-      untrusted: true,
-      possiblyStale: true,
-      ingestionPolicy: "exclude",
-      order: "chronological",
-      items,
-      metrics: {
-        maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-        maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
-        maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
-        includedItems: items.length,
-        includedUtf8Bytes,
-        truncatedItems,
-      },
+    const from = {
+      turns: candidates.map(({ eventId }) => eventId),
+      older: eligibleCount - candidates.length,
+      ...(callId !== undefined && { callId }),
+      isSpoken,
+      ...(afterHiddenQuestion && { afterHiddenQuestion: true }),
+      ...(typeof afterHiddenQuestion === "object" && {
+        hiddenBefore: afterHiddenQuestion.hiddenBefore ?? null,
+      }),
+    };
+    // Only this one is not stored. An older version could not read the marks.
+    const marked =
+      since && ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
+    return { ...this.readTailInside(sessionId, candidates, from, marked, since), from };
+  }
+
+  /**
+   * What was said on a call since the voice last said something private, for running work that is
+   * sent words which may be the answer to either. `isOutside` is for a reader that is no part of the
+   * call, as in `transcriptTailNow`.
+   */
+  saidSinceHidden(
+    sessionId: string,
+    providerSessionId: string,
+    isOutside: boolean,
+  ): TaskSteerTranscriptTail {
+    return this.transaction(() => {
+      const { last_event_sequence } = this.session(sessionId);
+      const callId = this.askingCallId(sessionId, { providerSessionId });
+      const pick = [sessionId, last_event_sequence, callId, true, undefined] as const;
+      const { from: _, ...tail } = this.pickTaskSteerTranscriptTailInside(...pick, { isOutside });
+      return tail;
     });
   }
 
-  captureContextSnapshot(input: unknown): {
+  /**
+   * What the picked turns, newest first, may give to the call that asked, as things stand now. With
+   * `since` only what was said after her last private reply, and to a reader outside the call only
+   * what any later one may read.
+   */
+  private readTailInside(
+    sessionId: string,
+    turns: readonly Turn[],
+    { older, callId: askingId, hiddenBefore: beforeRequest }: TailPick,
+    /** Turns of the owner with later words that are not shown. */
+    marked?: ReadonlySet<string>,
+    since?: { isOutside: boolean },
+  ): TaskSteerTranscriptTail {
+    const callId = since?.isOutside ? undefined : askingId;
+    const hidden = new Set(
+      turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
+    );
+    // Without the line, words that answer such a question read like the answer to the one before. It
+    // stands where the reply was, once for all their turns since.
+    const next = beforeRequest ? this.sequenceOf(beforeRequest) : undefined;
+    const nextToRequest =
+      next === undefined ? undefined : turns.findLast(({ sequence }) => sequence >= next);
+    const isAfterHidden = turnsAfterHidden(this.database, sessionId, turns, true);
+    const hiddenLine = {
+      event: undefined,
+      item: { role: "assistant" as const, text: HIDDEN_QUESTION },
+    };
+    let lines = turns.flatMap((event) => {
+      const isUser = event.type === "UserTurnFinal";
+      const line = {
+        event: hidden.has(event) ? undefined : event,
+        item: {
+          role: isUser ? ("user" as const) : ("assistant" as const),
+          text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
+          ...(marked?.has(event.eventId) && { laterWordsNotShown: true as const }),
+        },
+      };
+      return event === nextToRequest || isAfterHidden.has(event) ? [line, hiddenLine] : [line];
+    });
+    if (beforeRequest !== undefined && !nextToRequest) lines.unshift(hiddenLine);
+    // Without the line nobody knows where it would be, so nothing is told.
+    if (since) lines = lines.slice(0, lines.indexOf(hiddenLine) + 1);
+    const { maxItems } = TASK_STEER_TRANSCRIPT_TAIL_LIMITS;
+    const tail = fitTranscriptTail(
+      lines.slice(0, maxItems).map(({ item }) => item),
+      older + Math.max(0, lines.length - maxItems),
+    );
+    const sources = eventSources(
+      this.database,
+      sessionId,
+      lines.slice(0, tail.items.length).flatMap(({ event }) => event ?? []),
+    );
+    return taskSteerTranscriptTailSchema.parse({ ...tail, ...(sources && { sources }) });
+  }
+
+  private storedTail(commandId: string) {
+    const row = this.database
+      .query<{ sessionId: string; json: string | null }, [string]>(`
+        SELECT session_id AS sessionId, transcript_tail_json AS json
+        FROM task_dispatches WHERE command_id = ?
+      `)
+      .get(commandId);
+    return row?.json ? { sessionId: row.sessionId, stored: parseStoredTail(row.json) } : undefined;
+  }
+
+  /**
+   * The transcript that a waiting task takes along. Its turns were picked when it was asked for. Ask
+   * for their words and labels right before sending, since both can have changed since. A reader
+   * `outside` the call, on another provider and in a project, gets what `since` gives.
+   */
+  transcriptTailNow(commandId: string, isOutside = false): TaskSteerTranscriptTail | undefined {
+    const task = this.storedTail(commandId);
+    if (!task) return;
+    const { from, ...tail } = task.stored;
+    // One written before the turns were kept cannot be checked, so it gives no reply.
+    if (!from)
+      return taskSteerTranscriptTailSchema.parse({
+        ...fitTranscriptTail(
+          tail.items.toReversed().map(({ role, text }) => ({
+            role,
+            text: role === "assistant" ? REPLY_NOT_SHOWN : text,
+          })),
+          tail.metrics.truncatedItems,
+        ),
+        sources: tail.sources,
+      });
+    const cleared = readCleared(
+      this.database,
+      task.sessionId,
+      from.isSpoken ? from.callId : undefined,
+    );
+    const turns = this.database
+      .query<{ envelope_json: string }, [string, string]>(`
+        SELECT envelope_json FROM json_each(?2) picked
+        JOIN session_events ON session_id = ?1 AND event_id = picked.value
+        WHERE COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+        ORDER BY picked.key
+      `)
+      .all(task.sessionId, JSON.stringify(from.turns))
+      .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
+      .filter(isTurn)
+      .filter((event) => !cleared.hides(event));
+    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, { cleared });
+    const since = isOutside ? { isOutside } : undefined;
+    return this.readTailInside(task.sessionId, turns, from, marked, since);
+  }
+
+  /**
+   * `later` names the call that will read it, if what other calls cleared is left out and their
+   * other replies may be hidden from it. `whyEnded` gives the reason of work without a result, if the
+   * call may hear it.
+   */
+  captureContextSnapshot(
+    input: unknown,
+    later?: LaterCall,
+    whyEnded?: (event: EventEnvelope) => string | undefined,
+  ): {
     duplicate: boolean;
     snapshot: ContextSnapshot;
     allTasksTerminal?: boolean;
@@ -7472,6 +8464,7 @@ export class Ledger {
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(request.voiceSessionId);
       const { session, boundary } = this.assertContextSnapshotRequest(request);
+      const cleared = later && readCleared(this.database, request.voiceSessionId, later.callId);
       const existing = this.database
         .query<ContextSnapshotRow, [string]>(`
           SELECT request_hash, snapshot_json FROM context_snapshots WHERE snapshot_id = ?
@@ -7482,44 +8475,49 @@ export class Ledger {
           throw new Error(`snapshot_id_reuse: ${request.snapshotId}`);
         return {
           duplicate: true,
-          snapshot: contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
+          snapshot: this.markTurns(
+            contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
+            cleared,
+          ),
         };
       }
 
-      const dialogueRows = this.database
-        .query<DialogueSnapshotRow, [string, number, number, number]>(`
-          SELECT envelope_json FROM session_events
-          WHERE session_id = ? AND sequence > ? AND sequence <= ?
-            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-          ORDER BY sequence DESC
-          LIMIT ?
-        `)
-        .all(
-          request.voiceSessionId,
-          boundary,
-          session.last_event_sequence,
-          CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
-        )
-        .map((row) => parseEventEnvelope(JSON.parse(row.envelope_json)));
+      const dialogueRows = this.newestTurnsInside(
+        request.voiceSessionId,
+        boundary,
+        session.last_event_sequence,
+        CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
+        { cleared, withTyped: true },
+      );
+      // What is left may still hold what a camera or a screen showed.
+      if (later) {
+        for (const { eventId, payload } of dialogueRows) {
+          if (isHiddenReply(this.database, request.voiceSessionId, eventId, later.callId)) {
+            payload.text = REPLY_NOT_SHOWN;
+          }
+        }
+      }
       const dialogueCount = this.database
         .query<{ count: number }, [string, number, number]>(`
-          SELECT COUNT(*) AS count FROM session_events
-          WHERE session_id = ? AND sequence > ? AND sequence <= ?
-            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+          SELECT COUNT(*) AS count FROM session_events e
+          WHERE e.session_id = ? AND e.sequence > ? AND e.sequence <= ?
+            AND ${isDialogue(this.database)}
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");
-      // An excluded event taints the whole task, including an otherwise
-      // eligible title or terminal summary. Filter before counting or capping.
+      // A task that is kept out takes its eligible title and summary along. Filter before
+      // counting or capping.
       const eligibleTasks = `
         WITH excluded_tasks AS (
-          SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
-          FROM session_events
-          WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
-            AND json_type(envelope_json, '$.taskId') = 'text'
-            AND json_extract(envelope_json, '$.ingestionPolicy') = 'exclude'
+          SELECT DISTINCT ${EVENT_TASK("e")} AS task_id
+          FROM session_events e
+          WHERE e.session_id = ?1 AND e.sequence > ?2 AND e.sequence <= ?3
+            AND json_type(e.envelope_json, '$.taskId') = 'text'
+            AND ${KEEPS_TASK_OUT_OF_RECAPS(this.database, "e")}
+          UNION
+          -- A task from before the Reset can still end after it.
+          SELECT json_extract(envelope_json, '$.taskId') FROM session_events
+          WHERE session_id = ?1 AND event_type = 'TaskAccepted' AND sequence <= ?2
         ), task_events AS (
             SELECT sequence, event_type, envelope_json,
                    json_extract(envelope_json, '$.taskId') AS task_id
@@ -7530,6 +8528,7 @@ export class Ledger {
                 'TaskCompleted', 'TaskFailed', 'TaskCancelled'
               )
               AND json_type(envelope_json, '$.taskId') = 'text'
+              AND json_extract(envelope_json, '$.ingestionPolicy') IS NOT 'exclude'
               AND json_extract(envelope_json, '$.taskId') NOT IN (SELECT task_id FROM excluded_tasks)
           )`;
       const taskRows = this.database
@@ -7566,6 +8565,19 @@ export class Ledger {
           session.last_event_sequence,
           CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems,
         );
+      if (later)
+        for (const row of taskRows)
+          if (isHiddenTask(this.database, request.voiceSessionId, row.task_id, later.callId))
+            row.summary = null;
+      for (const row of taskRows) {
+        if (row.event_type !== "TaskFailed" && row.event_type !== "TaskCancelled") continue;
+        const event = this.eventAt(request.voiceSessionId, row.latest_sequence);
+        if (!isTaskEnd(event)) continue;
+        const reason = whyEnded?.(event);
+        // Without a reason the status says it all, but for work that nobody cancelled.
+        const isStopped = event.type === "TaskCancelled" && event.payload.reason;
+        if (reason || isStopped) row.summary = lateOutcome(event, reason) ?? null;
+      }
       // Fork admission needs the latest state of every eligible task, not
       // just those that fit in the presentation budget.
       const taskState = this.database
@@ -7581,11 +8593,13 @@ export class Ledger {
       if (!taskState) throw new Error("Unable to count snapshot tasks");
       const snapshot = this.buildContextSnapshot(
         request,
+        boundary,
         session.last_event_sequence,
         dialogueRows,
         dialogueCount,
         taskRows,
         taskState.count,
+        cleared,
       );
       this.database
         .query(`
@@ -7604,8 +8618,61 @@ export class Ledger {
           JSON.stringify(snapshot),
           new Date().toISOString(),
         );
-      return { duplicate: false, snapshot, allTasksTerminal: taskState.outstanding === 0 };
+      return {
+        duplicate: false,
+        snapshot: this.markTurns(snapshot, cleared),
+        allTasksTerminal: taskState.outstanding === 0,
+      };
     });
+  }
+
+  /**
+   * Says after which words of the owner some are missing, before which turn the voice said
+   * something private, what was typed and what they spoke over.
+   * The stored snapshot does not, because an older version could not read it.
+   */
+  private markTurns(snapshot: ContextSnapshot, cleared?: Cleared): ContextSnapshot {
+    const turns = this.database
+      .query<
+        { eventId: string; sequence: number; isTyped: number; isSpokenOver: number | null },
+        [string, string]
+      >(`
+        SELECT event_id AS eventId, sequence, envelope_json ->> '$.payload.spokenOver' AS isSpokenOver,
+          event_type = 'TaskAccepted' OR event_type = 'AssistantTurnFinal'
+            AND event_id NOT GLOB 'voice:*' AND ${EVENT_TASK("session_events")} IS NOT NULL AS isTyped
+        FROM json_each(?2) turn
+        JOIN session_events ON session_id = ?1 AND sequence = turn.value
+      `)
+      .all(
+        snapshot.voiceSessionId,
+        JSON.stringify(snapshot.dialogue.map(({ sequence }) => sequence)),
+      );
+    const marked = ownerTurnsBeforeHidden(
+      this.database,
+      snapshot.voiceSessionId,
+      turns.map(({ eventId }) => eventId),
+      { cleared, withTyped: true },
+    );
+    const events = new Map(turns.map((turn) => [turn.sequence, turn]));
+    const isAfterHidden = turnsAfterHidden(
+      this.database,
+      snapshot.voiceSessionId,
+      snapshot.dialogue,
+    );
+    return {
+      ...snapshot,
+      dialogue: snapshot.dialogue.map((turn) => {
+        const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
+        return Object.assign(
+          {},
+          turn,
+          marked.has(eventId) && { laterWordsNotShown: true },
+          isAfterHidden.has(turn) && { hiddenReplyBefore: true },
+          isTyped && { typed: true },
+          isSpokenOver && { spokenOver: true },
+        );
+      }),
+    };
   }
 
   restoreContextSnapshot(input: unknown, resumedConnectionEpoch?: number): ContextSnapshot {
@@ -7645,7 +8712,7 @@ export class Ledger {
       >(`
         SELECT thread_generation, context_epoch, context_start_sequence
         FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
       `)
       .get(request.voiceSessionId);
     if (row === null)
@@ -7666,40 +8733,130 @@ export class Ledger {
     return { session, boundary: row.context_start_sequence };
   }
 
+  /**
+   * The turns that are part of the conversation after one event and up to another, the one said last
+   * first. With `withTyped`, what the owner typed is there as well.
+   */
+  private *turnsInside(
+    sessionId: string,
+    after: number,
+    through: number,
+    { cleared, withTyped = false }: TurnsRead,
+  ) {
+    const rows = this.database
+      .query<DialogueSnapshotRow, [string, number, number]>(`
+        SELECT e.envelope_json FROM session_events e
+        WHERE e.session_id = ? AND e.sequence > ? AND e.sequence <= ? AND ${isDialogue(this.database)}
+          ${withTyped ? "" : "AND e.event_type <> 'TaskAccepted'"}
+        ORDER BY e.sequence DESC
+      `)
+      .iterate(sessionId, after, through);
+    const events = function* () {
+      for (const row of rows) yield parseEventEnvelope(JSON.parse(row.envelope_json));
+    };
+    for (const event of inSpokenOrder(this.database, sessionId, events())) {
+      const turn = asTurn(event);
+      if (turn && !cleared?.hides(event)) yield turn;
+    }
+  }
+
+  /** The newest of them. */
+  private newestTurnsInside(
+    sessionId: string,
+    after: number,
+    through: number,
+    limit: number,
+    read: TurnsRead,
+  ): Turn[] {
+    const newestFirst: Turn[] = [];
+    for (const turn of this.turnsInside(sessionId, after, through, read))
+      if (newestFirst.push(turn) >= limit) break;
+    return newestFirst;
+  }
+
+  /** The latest turn of the caller's before one of the turns up to another event. */
+  private userTurnBefore(
+    turn: number,
+    sessionId: string,
+    after: number,
+    through: number,
+    read: TurnsRead,
+  ): Turn | undefined {
+    let isBefore = false;
+    for (const event of this.turnsInside(sessionId, after, through, read)) {
+      if (isBefore && event.type === "UserTurnFinal") return event;
+      isBefore ||= event.sequence === turn;
+    }
+  }
+
   private buildContextSnapshot(
     request: ContextSnapshotRequest,
+    boundary: number,
     capturedThroughSequence: number,
-    dialogueEvents: EventEnvelope[],
+    dialogueEvents: Turn[],
     dialogueCount: number,
     taskRows: TaskSnapshotRow[],
     taskCount: number,
+    cleared?: Cleared,
   ): ContextSnapshot {
-    const dialogueCandidates = dialogueEvents.filter(
-      (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-        event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
-    );
     const dialogue: ContextSnapshot["dialogue"] = [];
     let dialogueBytes = 0;
-    let dialogueTruncated = dialogueCount - dialogueCandidates.length;
-    for (const [index, event] of dialogueCandidates.entries()) {
-      if (dialogue.length >= CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems) {
-        dialogueTruncated += dialogueCandidates.length - index;
-        break;
-      }
+    const shortened = new Set<ContextSnapshot["dialogue"][number]>();
+    for (const event of dialogueEvents.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
       const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
-      if (remaining <= 0) {
-        dialogueTruncated += dialogueCandidates.length - index;
-        break;
-      }
-      const text = truncateUtf8(event.payload.text, remaining);
-      if (text !== event.payload.text) dialogueTruncated += 1;
-      dialogue.push({
+      if (remaining <= 0) break;
+      const text = cutUtf8(event.payload.text, remaining);
+      if (!text && event.payload.text) break;
+      const item = {
         sequence: event.sequence,
-        role: event.type === "UserTurnFinal" ? "user" : "assistant",
+        role: event.type === "UserTurnFinal" ? ("user" as const) : ("assistant" as const),
         text,
-      });
+      };
+      if (text !== event.payload.text) shortened.add(item);
+      dialogue.push(item);
       dialogueBytes += utf8Bytes(text);
     }
+    // The budget can cut between a question and its answer. Leave the answer out with it, or make
+    // room for the question if everything here answers it.
+    const oldest = dialogue.at(-1);
+    const question =
+      oldest?.role === "assistant" &&
+      this.userTurnBefore(
+        oldest.sequence,
+        request.voiceSessionId,
+        boundary,
+        capturedThroughSequence,
+        { cleared, withTyped: true },
+      );
+    if (question) {
+      const { maxItems, maxUtf8Bytes } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
+      const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
+      if (oldestUser >= 0) dialogue.length = oldestUser + 1;
+      else {
+        const text = cutUtf8(question.payload.text, maxUtf8Bytes / 2);
+        const asked = { sequence: question.sequence, role: "user" as const, text };
+        if (text !== question.payload.text) shortened.add(asked);
+        dialogue.length = Math.min(dialogue.length, maxItems - 1);
+        let room = dialogue.reduce(
+          (left, item) => left - utf8Bytes(item.text),
+          maxUtf8Bytes - utf8Bytes(text),
+        );
+        while (room < 0) {
+          const answer = dialogue.pop()!;
+          room += utf8Bytes(answer.text);
+          const start = cutUtf8(answer.text, room);
+          if (!start) continue;
+          const item = { ...answer, text: start };
+          shortened.add(item);
+          dialogue.push(item);
+          room -= utf8Bytes(start);
+        }
+        dialogue.push(asked);
+      }
+      dialogueBytes = dialogue.reduce((total, { text }) => total + utf8Bytes(text), 0);
+    }
+    const dialogueTruncated =
+      dialogueCount - dialogue.length + dialogue.filter((item) => shortened.has(item)).length;
 
     const tasks: ContextSnapshot["tasks"] = [];
     let taskBytes = 0;
@@ -7729,13 +8886,13 @@ export class Ledger {
       };
       let clipped = false;
       if (candidate.title !== null && remaining > 0) {
-        const title = truncateUtf8(candidate.title, remaining);
+        const title = cutUtf8(candidate.title, remaining);
         item.title = title;
         remaining -= utf8Bytes(title);
         clipped ||= title !== candidate.title;
       }
       if (candidate.summary !== null && remaining > 0) {
-        const summary = truncateUtf8(candidate.summary, remaining);
+        const summary = cutUtf8(candidate.summary, remaining);
         item.summary = summary;
         remaining -= utf8Bytes(summary);
         clipped ||= summary !== candidate.summary;
@@ -7778,7 +8935,14 @@ export class Ledger {
     return this.transaction(() => this.enqueueClientDeliveryInside(request));
   }
 
-  private enqueueClientDeliveryInside(request: ClientDeliveryEnqueue): {
+  /**
+   * `candidateId` names what a late delivery carries. It is stored with the payload, which a client
+   * gets without it.
+   */
+  private enqueueClientDeliveryInside(
+    request: ClientDeliveryEnqueue,
+    candidateId?: string,
+  ): {
     duplicate: boolean;
     delivery: ClientDelivery;
   } {
@@ -7849,10 +9013,10 @@ export class Ledger {
         delivery.contextEpoch,
         delivery.cursor,
         delivery.payload.kind,
-        JSON.stringify(delivery.payload),
+        JSON.stringify({ ...delivery.payload, ...(candidateId && { candidateId }) }),
         delivery.createdAt,
       );
-    return { duplicate: false, delivery };
+    return { duplicate: false, delivery: this.handOut(delivery, candidateId) };
   }
 
   recoverPendingLateOutcomeDeliveries(input: unknown): ClientDelivery[] {
@@ -8114,20 +9278,57 @@ export class Ledger {
     }
   }
 
+  /**
+   * Told of a late result as it is handed out to a client, before the client has it. The runtime
+   * limits the call that hears it.
+   */
+  onLateResult: (sessionId: string, result: LateResult) => void = () => {};
+
+  /**
+   * The tasks whose result a late delivery carries. A delivery stored by an earlier version, or
+   * enqueued by another route, names no candidate, so there its words find every task that it can
+   * be of. One from before a Reset is not among them: it can limit nothing that was said since.
+   */
+  lateResultTasks(sessionId: string, { candidateId, information }: LateResult): string[] {
+    const { through } = readCleared(this.database, sessionId);
+    return this.database
+      .query<{ taskId: string }, [string, string, number]>(`
+        SELECT task_id AS taskId FROM late_outcome_candidates
+        WHERE session_id = ? AND ${candidateId ? "candidate_id" : "information"} = ?
+          AND terminal_event_sequence > ?
+      `)
+      .all(sessionId, candidateId ?? information, through)
+      .map(({ taskId }) => taskId);
+  }
+
+  /** Every delivery that a client is given passes here. */
+  private handOut(delivery: ClientDelivery, candidateId?: string): ClientDelivery {
+    if (delivery.payload.kind === "late_outcome")
+      this.onLateResult(delivery.voiceSessionId, {
+        candidateId,
+        information: delivery.payload.outcome.information,
+      });
+    return delivery;
+  }
+
   private mapClientDelivery(row: ClientDeliveryRow): ClientDelivery {
-    return clientDeliverySchema.parse({
-      schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
-      deliveryId: row.delivery_id,
-      voiceSessionId: row.session_id,
-      recipientId: row.recipient_id,
-      owner: row.owner,
-      connectionEpoch: row.connection_epoch,
-      threadGeneration: row.thread_generation,
-      contextEpoch: row.context_epoch,
-      cursor: row.cursor,
-      payload: JSON.parse(row.payload_json),
-      createdAt: row.created_at,
-    });
+    const { candidateId, ...payload } = JSON.parse(row.payload_json) as { candidateId?: string };
+    return this.handOut(
+      clientDeliverySchema.parse({
+        schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
+        deliveryId: row.delivery_id,
+        voiceSessionId: row.session_id,
+        recipientId: row.recipient_id,
+        owner: row.owner,
+        connectionEpoch: row.connection_epoch,
+        threadGeneration: row.thread_generation,
+        contextEpoch: row.context_epoch,
+        cursor: row.cursor,
+        payload,
+        createdAt: row.created_at,
+      }),
+      candidateId,
+    );
   }
 
   private mapClientDeliveryReceipt(row: ClientDeliveryReceiptRow): ClientDeliveryReceipt {
@@ -8172,14 +9373,17 @@ export class Ledger {
   projectedTaskRequest(sessionId: string, taskId: string) {
     const request = projectPendingTaskRequest(this.database, sessionId, taskId);
     if (!request) return null;
-    const action = this.database
+    return this.answerTo(sessionId, taskId, request.requestId) ? null : request;
+  }
+
+  /** The answer to a request of the operator. One that it refused is none. */
+  private answerTo(sessionId: string, taskId: string, requestId: string) {
+    return this.database
       .query<{ command_id: string }, [string, string, string]>(`
         SELECT command_id FROM operator_actions
         WHERE session_id = ? AND task_id = ? AND request_id = ? AND state != 'failed' LIMIT 1
       `)
-      .get(sessionId, taskId, request.requestId);
-    if (action) return null;
-    return request;
+      .get(sessionId, taskId, requestId);
   }
 
   private session(sessionId: string): SessionRow {
@@ -8227,6 +9431,12 @@ export class Ledger {
       .get(new Date().toISOString(), sessionId, connectionEpoch);
     if (allocated === null) throw new Error(`Unable to allocate sequence for ${sessionId}`);
 
+    const sendAgain =
+      draft.type === "TaskFailed" && draft.taskId && this.typedRequest(draft.taskId)
+        ? mayHaveActed(this.database, sessionId, draft.taskId)
+          ? "check-first"
+          : "safe"
+        : undefined;
     const event = parseEventEnvelope({
       protocolVersion: 1,
       sessionId,
@@ -8239,9 +9449,13 @@ export class Ledger {
       taskId: draft.taskId,
       source: draft.source,
       ingestionPolicy: draft.ingestionPolicy,
-      createdAt: draft.createdAt ?? new Date().toISOString(),
+      createdAt:
+        draft.createdAt ??
+        (draft.type === "SessionReady" && this.conversation.id
+          ? connectionTime(this.database, sessionId)
+          : new Date().toISOString()),
       type: draft.type,
-      payload: draft.payload,
+      payload: sendAgain ? { ...draft.payload, sendAgain } : draft.payload,
     });
     const eventClass =
       event.type === "UserTurnFinal" ||
@@ -8269,6 +9483,8 @@ export class Ledger {
         JSON.stringify(event),
         event.createdAt,
       );
+    if (event.ingestionPolicy === "exclude" && this.conversation.id)
+      settleIngestion(this.database, sessionId, event);
     return event;
   }
 
@@ -8333,6 +9549,10 @@ export class Ledger {
         .run(JSON.stringify(["all", row.command_id]), generation - 1, row.command_id, now);
     }
 
+    purgeArchivedTranscripts(
+      this.database,
+      frozen.map((session) => session.session_id),
+    );
     const events: EventEnvelope[] = [];
     for (const expected of frozen) {
       const current = this.session(expected.session_id);
@@ -8356,6 +9576,17 @@ export class Ledger {
           true,
         ),
       );
+      // A first attempt in another part was sent again from this one, and stays sent. "All" from a
+      // phone takes only that phone's parts. Where every part goes, there is none to keep it in.
+      if (row.global_scope === 0)
+        this.database
+          .query(`
+            UPDATE session_events
+            SET envelope_json = json_remove(envelope_json, '$.payload.sendAgain')
+            WHERE event_type = 'TaskFailed' AND json_extract(envelope_json, '$.taskId') IN (
+              SELECT envelope_json ->> '$.payload.repeats' FROM command_receipts WHERE session_id = ?)
+          `)
+          .run(expected.session_id);
       this.database
         .query(`
           UPDATE command_receipts
@@ -8369,7 +9600,9 @@ export class Ledger {
       purgeQuietPrepFailovers(this.database, expected.session_id);
       purgeDaemonReminderCreates(this.database, expected.session_id);
       purgeSessionPlans(this.database, expected.session_id);
+      purgeObjectiveWake(this.database, expected.session_id);
       purgeCallEpisodes(this.database, expected.session_id);
+      purgeCallRecords(this.database, expected.session_id);
       purgeContextPointers(this.database, expected.session_id);
       this.phoneErrands.purgeSession(expected.session_id);
       this.database

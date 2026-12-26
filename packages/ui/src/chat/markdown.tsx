@@ -1,18 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import highlight from "highlight.js/lib/common";
 import katex from "katex";
 import type { Element, Nodes, Root } from "hast";
-import { Code2, Network, WrapText } from "lucide-react";
-import { EDITABLE_TABLE_FENCE, parseEditableMarkdownTable } from "@overseer/protocol";
+import { Code2, Link, Network, WrapText } from "lucide-react";
+import { EDITABLE_TABLE_FENCE, mediaKind, parseEditableMarkdownTable } from "@overseer/protocol";
 import { EditableTableCard } from "../editable-table-card.tsx";
 import { embedApparitionScenes } from "./apparition-scene.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
-import { assetId, mediaKind, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
+import { assetId, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
 
 function MarkdownTable({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLTableElement>(null);
@@ -120,7 +120,15 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
   return <PreviewableImage url={image.url} title="Mermaid diagram" />;
 }
 
-function Fence({ node, options }: { node: Element | undefined; options: ChatTimelineOptions }) {
+function Fence({
+  node,
+  options,
+  row: { id: rowId, sessionId, createdAt },
+}: {
+  node: Element | undefined;
+  options: ChatTimelineOptions;
+  row: ChatTimelineRow;
+}) {
   const codeElement = node?.children.find(
     (child) => child.type === "element" && child.tagName === "code",
   );
@@ -146,12 +154,49 @@ function Fence({ node, options }: { node: Element | undefined; options: ChatTime
   if (["math", "latex", "tex"].includes(language)) return <MathExpression value={code} block />;
   if (language === EDITABLE_TABLE_FENCE) {
     const table = parseEditableMarkdownTable(code);
+    const elsewhere = options.elsewhere?.(sessionId);
+    if (table && (options.readOnly || options.writesTo?.(sessionId) === false))
+      return (
+        <MarkdownTable>
+          {(table.title || elsewhere) && (
+            <caption>
+              {table.title}
+              {elsewhere && (
+                <span className="chat-table-place">You can edit this table {elsewhere}.</span>
+              )}
+            </caption>
+          )}
+          <thead>
+            <tr>
+              {table.headers.map((header, column) => (
+                <th key={column}>{header}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {table.rows.map((row, index) => (
+              <tr key={index}>
+                {table.headers.map((_, column) => (
+                  <td key={column}>{row[column]}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </MarkdownTable>
+      );
     if (table) {
       const onSubmit = options.onSubmitEditableTable;
       return (
         <EditableTableCard
           table={table}
-          onSubmit={onSubmit ? (markdown) => onSubmit(markdown) : undefined}
+          onSubmit={onSubmit ? (markdown) => onSubmit(markdown, sessionId) : undefined}
+          edits={options.tableEdits}
+          place={{
+            key: `${rowId}:${node?.position?.start.offset}`,
+            rowId,
+            sessionId,
+            at: Date.parse(createdAt ?? "") || undefined,
+          }}
         />
       );
     }
@@ -216,15 +261,21 @@ export function ChatMarkdown({
   row: ChatTimelineRow;
   options: ChatTimelineOptions;
 }) {
+  const latest = useRef({ row, options });
+  latest.current = { row, options };
+  // The same components with every change, so that nothing the reader has open or edits is lost.
   const renderers = useMemo<Components>(() => {
+    const now = () => latest.current;
     const openLink = (event: MouseEvent<HTMLAnchorElement>) => {
-      if (!options.openLink || event.button > 1) return;
+      const { openLink: open } = now().options;
+      if (!open || event.button > 1) return;
       event.preventDefault();
-      options.openLink(event.currentTarget.href);
+      open(event.currentTarget.href);
     };
     const showMedia = (source: string, label: string, imageSyntax: boolean) => {
+      const { assets, sessionId } = now().row;
       const id = assetId(source);
-      const asset = row.assets?.find((item) => item.id === id);
+      const asset = assets?.find((item) => item.id === id);
       if (id !== undefined && !asset) return <span>{label || "Attachment"} · Unavailable</span>;
       const kind = asset?.kind ?? mediaKind(source) ?? (imageSyntax ? "image" : undefined);
       if (!kind) return undefined;
@@ -234,18 +285,20 @@ export function ChatMarkdown({
           source={source}
           kind={kind}
           title={asset?.title || label || source.split("/").at(-1) || "Attachment"}
-          options={options}
+          options={now().options}
+          sessionId={sessionId}
         />
       );
     };
-    const request = options.apparition;
     return {
-      ...(row.role === "assistant" && {
-        p: ({ children, className }) => (
-          <p className={className}>{embedApparitionScenes(children, request)}</p>
-        ),
-      }),
-      pre: ({ node }) => <Fence node={node} options={options} />,
+      p: ({ children, className }) => (
+        <p className={className}>
+          {now().row.role === "assistant"
+            ? embedApparitionScenes(children, now().options.apparition)
+            : children}
+        </p>
+      ),
+      pre: ({ node }) => <Fence node={node} {...now()} />,
       code: ({ className, children }) =>
         className?.includes("math-inline") ? (
           <MathExpression value={String(children)} block={false} />
@@ -261,7 +314,7 @@ export function ChatMarkdown({
             title={title}
             containsMedia={node !== undefined && containsImage(node)}
             openLink={openLink}
-            preview={options.githubPreview}
+            preview={now().options.githubPreview}
           >
             {children}
           </MarkdownLink>
@@ -270,7 +323,7 @@ export function ChatMarkdown({
         )),
       table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
     };
-  }, [options, row.assets, row.role]);
+  }, []);
 
   // Append unmentioned attachments after parsing, so code examples and escaped Markdown
   // never hide a real attachment and reference-style links resolve like inline links.
@@ -311,3 +364,58 @@ export function ChatMarkdown({
     </Markdown>
   );
 }
+
+const words = (node: Nodes): string =>
+  node.type === "text" ? node.value : "children" in node ? node.children.map(words).join("") : "";
+
+/** What can format text, wherever it stands or at the beginning of a line. */
+const MARKUP = /[*_`~[\]<>\\&#|$]|^\s*(?:[-+=]|\d+[.)])/mu;
+
+/** The words that the reader sees, without the signs that format them. */
+export function plainText(text: string): string {
+  if (!MARKUP.test(text)) return text;
+  let plain = "";
+  Markdown({
+    children: text,
+    remarkPlugins: [remarkGfm, remarkMath],
+    rehypePlugins: [() => (tree: Root) => void (plain = words(tree))],
+    skipHtml: true,
+  });
+  return plain;
+}
+
+const hasLink = (node: Nodes): boolean =>
+  (node.type === "element" && node.tagName === "a") ||
+  ("children" in node && node.children.some(hasLink));
+
+/** Leaves the words of the first block, and one link without words if there is any in the text. */
+const openingOnly = () => (tree: Root) => {
+  const linked = hasLink(tree);
+  const opening = tree.children.map(words).find((text) => text.trim()) ?? "";
+  tree.children = [
+    {
+      type: "element",
+      tagName: "span",
+      properties: { className: ["chat-call-begins"], dir: "auto" },
+      children: [{ type: "text", value: opening }],
+    },
+  ];
+  if (linked) tree.children.push({ type: "element", tagName: "a", properties: {}, children: [] });
+};
+const openingParts: Components = {
+  a: () => <Link className="chat-call-link" role="img" aria-label="Has links" />,
+};
+
+/** How an answer begins, for a single line, and a sign if there are links in it. */
+export const AnswerOpening = memo(function AnswerOpening({ text }: { text: string }) {
+  return (
+    <Markdown
+      remarkPlugins={[remarkGfm, remarkMath]}
+      rehypePlugins={[openingOnly]}
+      components={openingParts}
+      skipHtml
+    >
+      {text}
+    </Markdown>
+  );
+});

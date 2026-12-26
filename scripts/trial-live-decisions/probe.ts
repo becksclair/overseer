@@ -19,6 +19,7 @@ import {
   createDecisionsClassifier,
 } from "../../packages/provider-openai/src/index.ts";
 import { activeQuestion, measure, type Delta, type Prediction, type Verdict } from "./measure.ts";
+import { projectOpenAiKey } from "../project-env.ts";
 
 const sleep = "Run the shell command sleep forty-five and tell me when it has finished.";
 const branch = "Please check the branch.";
@@ -342,8 +343,8 @@ if (import.meta.main) {
       "One paid call: --live-control or --live-trigger followed by " +
         Object.keys(cases).join(" | "),
     );
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) throw new Error("Set OPENAI_API_KEY for this trial");
+  const key = projectOpenAiKey();
+  if (!key) throw new Error("OPENAI_API_KEY is needed for this trial");
   const dir = mkdtempSync(join(tmpdir(), "live-decisions-"));
   console.log("Trial directory", dir);
   const browser = await chromium.launch({

@@ -1,18 +1,23 @@
 import { readFile } from "node:fs/promises";
+import { isPrivatePersona } from "@overseer/personas";
 import type { VoiceLocale } from "@overseer/protocol";
-import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import {
   callEpisodeSummarySchema,
+  describeEpisodeCall,
+  endedSentence,
   formatEpisodesForBriefing,
   formatRelativeAge,
   type CallEpisodeSummary,
 } from "./call-episodes.ts";
 import {
+  calendarNotCovered,
   googleCalendarReadToolName,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
-import { eventVersion, foldTitle } from "./device-calendar.ts";
+import { eventMarks, eventVersion, foldTitle, reachItem, startOfDay } from "./device-calendar.ts";
+import type { EndedWork } from "./ended-work.ts";
 import {
   ownerCardEntries,
   type OwnerCardEntries,
@@ -21,12 +26,19 @@ import {
 import {
   AmbientSlots,
   calendarOutdatesCalls,
+  isKnownOf,
+  isOwners,
+  isWhole,
+  statedBy,
   type AmbientItem,
   type AmbientOutcome,
   type AmbientSource,
   type AmbientState,
 } from "./ambient-context.ts";
+import { recapNote, type Origin } from "./context-pointers.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
+import { statements } from "./hindsight-collective.ts";
+import { saidLater, WHOLE_MEMORY_CHARS } from "./hindsight-recall.ts";
 import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-tool.ts";
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import {
@@ -47,12 +59,51 @@ import type { WorkGraphSnapshot } from "./work-graph.ts";
 export const MAX_OWNER_BRIEFING_BYTES = 9_800;
 export const DEFAULT_PRECONNECT_BUDGET_MS = 750;
 /** Nothing waits for a slow source, so this only stops a read that will never finish. */
-const READ_TIMEOUT_MS = 20_000;
+export const READ_TIMEOUT_MS = 20_000;
 /** Lets the local notes, which take a few milliseconds, into the startup of a call that is ready. */
 const LOCAL_NOTES_GRACE_MS = 25;
 const FAST_CACHE_TTL_MS = 60_000;
 const DOSSIER_CACHE_TTL_MS = 180_000;
 const CALENDAR_RANGE_MS = 36 * 60 * 60_000;
+/**
+ * Told with the plans, so that it is known what a gap between them means. It claims only what a look
+ * found, and when.
+ */
+const calendarReach = {
+  en: {
+    // The call can have the calendars of the device too, now or later.
+    others: () => "every other calendar that you were not given",
+    read: (when, without) =>
+      `Read ${when}. In the 36 hours from then, the one Google calendar that Bex selected lists nothing besides the plans you have been told. It leaves out ${without}, and what those hold is unknown here. What comes later is unknown too, and nothing on this call can look it up.`,
+    cut: (when) =>
+      `Read ${when}, but it was cut short. More events follow the plans you were given from it. What comes after them is unknown here, and nothing on this call can look it up.`,
+    cutAtOnce: (when) =>
+      `Read ${when}, but it was cut short before the first plan. There are more events, so what is in it is unknown here, not empty, and nothing on this call can look it up.`,
+    inDoubt: (when) =>
+      `Last read ${when}. Later tries failed, so what is in it now is unknown, not empty. What you were given from it may have changed since, and nothing on this call can look it up.`,
+    unread: () =>
+      "The Google calendar that Bex selected could not be read. What is in it is unknown here, not empty, and nothing on this call can look it up.",
+  },
+  "es-ES": {
+    others: () => "cualquier otro calendario que no te hayan dado",
+    read: (when, without) =>
+      `Leído ${when}. En las 36 horas siguientes, el único calendario de Google que eligió Bex no muestra nada aparte de los planes que ya te han dicho. No incluye ${without}, y aquí no se sabe qué hay en ellos. Lo que viene después tampoco se sabe, y en esta llamada no hay nada con que consultarlo.`,
+    cut: (when) =>
+      `Leído ${when}, pero quedó cortado. Después de los planes que te dio hay más citas. Lo que viene luego no se sabe aquí, y en esta llamada no hay nada con que consultarlo.`,
+    cutAtOnce: (when) =>
+      `Leído ${when}, pero quedó cortado antes del primer plan. Hay más citas, así que no se sabe qué hay en él, no es que esté vacío, y en esta llamada no hay nada con que consultarlo.`,
+    inDoubt: (when) =>
+      `Leído por última vez ${when}. Los intentos posteriores fallaron, así que no se sabe qué hay en él ahora, no es que esté vacío. Lo que te dio puede haber cambiado, y en esta llamada no hay nada con que consultarlo.`,
+    unread: () =>
+      "No se ha podido leer el calendario de Google que eligió Bex. No se sabe qué hay en él, no es que esté vacío, y en esta llamada no hay nada con que consultarlo.",
+  },
+} satisfies Record<
+  VoiceLocale,
+  Record<
+    "others" | "read" | "cut" | "cutAtOnce" | "inDoubt" | "unread",
+    (when: string, without: string) => string
+  >
+>;
 
 export const STARTUP_HINDSIGHT_DOSSIER_QUERY =
   "Bex profile identity work projects people relationships preferences shorthand communication style ongoing priorities";
@@ -63,6 +114,9 @@ export type LiveContextCalendarEvent = {
   endExclusive?: string;
   allDay?: boolean;
   status?: string;
+  /** What the owner answered to the invitation. */
+  responseStatus?: string;
+  availability?: string;
 };
 
 export type LiveContextT3Thread = {
@@ -71,6 +125,7 @@ export type LiveContextT3Thread = {
   title: string;
   status: string;
   pendingRequestCount?: number;
+  movedTo?: T3MovedTo;
   updatedAt?: string;
 };
 
@@ -416,11 +471,18 @@ export type OwnerBriefingSources = {
   listRecentEpisodes?: (options?: {
     nowMs?: number;
     limit?: number;
+    sessionId?: string;
   }) => readonly CallEpisodeSummary[];
+  /** What ended of the work of a call after it. Its recap can still call that work open. */
+  endedSince?: (episode: CallEpisodeSummary, locale: VoiceLocale) => readonly EndedWork[];
+  /** The pointer of a recap, which says whose words it can hold and what it draws on. */
+  recapPointer?: (episode: CallEpisodeSummary) => Origin | undefined;
+  /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */
+  isEpisodeShown?: (sessionId: string, episode: CallEpisodeSummary) => boolean;
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
   recallHindsight?: (
     query: string,
-    options?: { limit?: number; signal?: AbortSignal },
+    options?: { signal?: AbortSignal },
   ) => Promise<readonly HindsightBackgroundItem[]>;
   /** Changes whenever this daemon saves a memory, so an earlier answer is not reused. */
   recallRevision?: () => number;
@@ -478,8 +540,10 @@ export function coveredAreas(knowledge: {
   return allAreas.filter((area) => complete.has(area) && !partial.has(area));
 }
 
-/** Her own memory and records. What is said after reading anything else is not saved as memory. */
-const trusted = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "reminders"]);
+const ownRecords = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "reminders"]);
+/** Her own memory and records, unless a memory repeats what someone else claimed. */
+const isTrusted = (source: AmbientSource, items: readonly AmbientItem[]) =>
+  ownRecords.has(source) && items.every(isOwners);
 
 export type OwnerBriefing = {
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
@@ -515,13 +579,45 @@ function clean(value: string, maxChars: number): string {
   return `${wordEnd > maxChars / 2 ? slice.slice(0, wordEnd) : slice}…`;
 }
 
+/** The whole of a line without its label. Two that differ only at the end are not the same. */
 export function normalizeBriefFingerprint(text: string): string {
-  return text
-    .replace(/^\s*[-*•]\s*(?:\([^)]{1,40}\)|\[[^\]]{1,48}\])\s*/u, "")
-    .toLowerCase()
-    .replaceAll(/[^a-z0-9áéíóúñü]+/gu, " ")
-    .trim()
-    .slice(0, 160);
+  return (
+    text
+      .replace(/^\s*[-*•]\s*(?:\((?:[^)]{1,40}|[^);]{1,40}; [^)]*)\)|\[[^\]]{1,48}\])\s*/u, "")
+      .toLowerCase()
+      // A hyphen before a number is a minus sign, unless something stands right before it.
+      .replaceAll(/(?<![\p{L}\p{N}])-(?=\p{N})/gu, "−")
+      .replaceAll(/[^\p{L}\p{M}\p{N}\p{S}%]+/gu, " ")
+      .trim()
+  );
+}
+
+const CUT = "…";
+/** By its own words, however they begin. The label that is taken off is ours. */
+const memoryFingerprint = (body: string) => normalizeBriefFingerprint("- (m) " + body);
+
+/** What a call was told, by fingerprint, and as of when that held. */
+export type ToldTimes = Map<string, number>;
+/** Notes in one what another holds. What was told twice holds as of the later time. */
+export function addTold(told: ToldTimes, more: Iterable<readonly [string, number]>): void {
+  for (const [fp, atMs] of more) told.set(fp, Math.max(atMs, told.get(fp) ?? -Infinity));
+}
+/**
+ * Notes what a call is told, for `exclude` of a later look-up. A start alone is not the whole. What
+ * has no time of its own holds as of now.
+ */
+export function noteTold(
+  told: ToldTimes,
+  items: Iterable<Pick<AmbientItem, "text" | "toldAs" | "saidAtMs">>,
+): void {
+  const nowMs = Date.now();
+  for (const { text, toldAs, saidAtMs = nowMs } of items)
+    addTold(
+      told,
+      [normalizeBriefFingerprint("- " + text), toldAs].flatMap((fp) =>
+        fp ? [[fp, saidAtMs] as const] : [],
+      ),
+    );
 }
 
 type BriefingLine = {
@@ -730,6 +826,9 @@ function errandLines(source: AmbientSource, items: readonly AmbientItem[]): Brie
   }));
 }
 
+/** The notes that hold the owner's errands. */
+export const errandNotes = { groceries: "Groceries.md", shopping: "Shopping.md" } as const;
+
 const localNotes = {
   reference: {
     path: "",
@@ -743,12 +842,12 @@ const localNotes = {
     fixture: "homeText",
   },
   groceries: {
-    path: "Groceries.md",
+    path: errandNotes.groceries,
     summarize: (text: string) => openErrands(text, "Groceries"),
     fixture: "groceriesText",
   },
   shopping: {
-    path: "Shopping.md",
+    path: errandNotes.shopping,
     summarize: (text: string) => openErrands(text, "Shopping"),
     fixture: "shoppingText",
   },
@@ -761,40 +860,173 @@ function domainPriority(domain?: string): number {
   return 2;
 }
 
+function domainTagOf(domain: string | undefined, isEs: boolean): string {
+  if (domain?.startsWith("relationship:")) return isEs ? "relación" : "relationship";
+  return domain && !domain.startsWith("private:") ? domain : isEs ? "recuerdo" : "memory";
+}
+
+/** A longer memory is told in parts, one each time it is found again. */
+const MEMORY_PART_BYTES = 4_000;
+
 export function formatHindsightMemories(
   items: readonly HindsightBackgroundItem[],
   options: {
+    /** How many of the best matches count, with those that `exclude` names. */
     maxItems?: number;
     maxBytes?: number;
-    exclude?: ReadonlySet<string>;
+    /** The room up to which long memories stay whole, if it is not `maxBytes`. */
+    wholeBytes?: number;
+    /**
+     * What she was told already, by `noteTold`. What was cut then is told again, whole, or the next
+     * part of it if it is very long. So is what was said again since, because something else can have
+     * held in between.
+     */
+    exclude?: ReadonlyMap<string, number>;
     locale?: VoiceLocale;
+    timeZone?: string;
   } = {},
-): string[] {
+): AmbientItem[] {
   const maxItems = options.maxItems ?? 10;
   const maxBytes = options.maxBytes ?? 1_800;
   const isEs = options.locale === "es-ES";
-  const ordered = items.toSorted((a, b) => domainPriority(a.domain) - domainPriority(b.domain));
-  const seen = new Set<string>(options.exclude);
-  const lines: string[] = [];
-  for (const item of ordered) {
-    const body = clean(item.text, 190);
-    if (!body) continue;
-    const fp = normalizeBriefFingerprint(body);
-    if (!fp || seen.has(fp)) continue;
-    seen.add(fp);
-    const domainTag = item.domain?.startsWith("relationship:")
-      ? isEs
-        ? "relación"
-        : "relationship"
-      : item.domain?.startsWith("private:")
-        ? isEs
-          ? "recuerdo"
-          : "memory"
-        : item.domain || (isEs ? "recuerdo" : "memory");
-    lines.push(`- (${domainTag}) ${body}`);
-    if (lines.length >= maxItems) break;
+  // A search always finds something, so being found says little and only the rank counts.
+  type Close = HindsightBackgroundItem & { body: string; domainTag: string; fp: string };
+  const close = new Map<string, Close>();
+  for (const item of items) {
+    const body = clean(item.text, item.text.length);
+    const fp = memoryFingerprint(body);
+    const same = close.get(fp);
+    // What the owner said again holds from the last time.
+    if (fp && (same ? saidLater(item, same) : close.size < maxItems))
+      close.set(fp, { ...item, body, domainTag: domainTagOf(item.domain, isEs), fp });
   }
-  return takeWithinBytes(lines, maxBytes);
+  const { exclude = new Map<string, number>() } = options;
+  const left: Close[] = [];
+  const saidAgain = new Set(
+    [...close.values()].filter(({ fp, derived, eventTime = "" }) => {
+      const toldAtMs = exclude.get(fp);
+      // A summary's date moves with its sources, also while it says the same.
+      return !derived && toldAtMs !== undefined && Date.parse(eventTime) > toldAtMs;
+    }),
+  );
+  const untold = [...close.values()].filter((item) => !exclude.has(item.fp) || saidAgain.has(item));
+  const cutBefore = untold.filter((item) => !saidAgain.has(item) && exclude.has(CUT + item.fp));
+  // These have the same room once more, and the best one left always comes. Each comes back once.
+  const [best] = untold;
+  const whole = new Map<Close, { words: string; part?: string; toldAs?: string }>();
+  let wholeBytes = 0;
+  for (const item of cutBefore) {
+    const parts = statements(item.body, MEMORY_PART_BYTES, true);
+    // In other words or signs the parts can end elsewhere, so they start again.
+    const partAs = (index: number) => `${CUT}${index} ${item.body}`;
+    const next = parts.findIndex((_, index) => !exclude.has(partAs(index)));
+    const words = parts[next]!.text.trim();
+    const size = Buffer.byteLength(words);
+    if (item !== best && wholeBytes + size > maxBytes) continue;
+    wholeBytes += size;
+    whole.set(item, {
+      words,
+      ...(parts.length > 1 && {
+        part: `${isEs ? "parte" : "part"} ${next + 1} ${isEs ? "de" : "of"} ${parts.length}`,
+        toldAs: next + 1 < parts.length ? partAs(next) : item.fp,
+      }),
+    });
+  }
+  const waiting = cutBefore.filter((item) => !whole.has(item));
+  const ordered = untold
+    .filter((item) => !waiting.includes(item))
+    .toSorted((a, b) => domainPriority(a.domain) - domainPriority(b.domain));
+  const fresh = ordered.filter((item) => !whole.has(item));
+  // The room is for memories. What a tag adds must not push one out.
+  let maxChars = Math.max(WHOLE_MEMORY_CHARS, ...fresh.map(({ body }) => body.length));
+  const sizeOf = ({ domainTag, body }: Close) =>
+    Buffer.byteLength(`- (${domainTag}) ${clean(body, maxChars)}\n`);
+  const isOver = () =>
+    fresh.reduce((total, item) => total + sizeOf(item), 0) > (options.wholeBytes ?? maxBytes) + 1;
+  // Only the longest are cut, and no more than it takes.
+  while (maxChars > WHOLE_MEMORY_CHARS && isOver())
+    maxChars = Math.max(WHOLE_MEMORY_CHARS, Math.floor(maxChars * 0.95));
+  const kept: Close[] = [];
+  let bytes = 0;
+  for (const item of ordered) {
+    const size = whole.has(item) ? 0 : sizeOf(item);
+    if (size && (left.length || bytes + size > maxBytes + 1)) {
+      left.push(item);
+      continue;
+    }
+    bytes += size;
+    kept.push(item);
+  }
+  const isCut = (item: Close) => !whole.has(item) && clean(item.body, maxChars) !== item.body;
+  const toldAsOf = (item: Close) => {
+    if (!isCut(item)) return whole.get(item)?.toldAs;
+    // The rest of what was said again is known already.
+    return saidAgain.has(item) ? item.fp : CUT + item.fp;
+  };
+  // What was said later can also be in a part that is still to come.
+  const isPartial = (item: Close) => (toldAsOf(item) ?? item.fp) !== item.fp;
+  const missing = [...left, ...waiting, ...kept.filter(isPartial)];
+  return kept.map((item) => {
+    const { sources, domainTag, eventTime = "" } = item;
+    const retold = whole.get(item);
+    const body = retold?.words ?? clean(item.body, maxChars);
+    // The name comes from outside, and a bracket would end the tags.
+    const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
+    const kinds = (isCarried: boolean) => [
+      ...new Set(
+        sources?.flatMap(({ kind, ...label }) => {
+          // The author says it already.
+          const isSaid = author && (kind === "memory" || kind === "outside");
+          if (!!label.isCarried !== isCarried || isSaid) return [];
+          if (kind !== "outside") return kind;
+          return isEs ? "palabras de otra persona" : "someone else's words";
+        }),
+      ),
+    ];
+    const read = kinds(false);
+    const held = kinds(true).filter((kind) => !read.includes(kind));
+    const [writtenBy, partlyFrom] = isEs
+      ? ["escrito por", "en parte de"]
+      : ["written by", "partly from"];
+    const tags = [
+      domainTag,
+      item.derived && (isEs ? "resumen" : "summary"),
+      author && `${item.othersWrotePart ? partlyFrom : writtenBy} ${author}`,
+      item.heard &&
+        (isEs ? "oído en una llamada, escrito como sonó" : "heard on a call, spelled by ear"),
+      read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,
+      held.length && `${isEs ? "puede venir de" : "may go back to"} ${held.join(", ")}`,
+    ];
+    const line = (words: string, ...more: (string | false | undefined)[]) =>
+      `(${[...tags, ...more].filter(Boolean).join("; ")}) ${words}`;
+    const same = line(item.body);
+    const said = Date.parse(eventTime);
+    // To the second, because a correction can follow at once.
+    const date =
+      !Number.isNaN(said) && new Date(said).toLocaleString("sv-SE", { timeZone: options.timeZone });
+    // What a summary says can be older than its date.
+    const newest = isEs ? "su fuente más reciente es de" : "its newest source is from";
+    const told: AmbientItem = {
+      // The same memory, wherever the owner is and whatever fits beside it.
+      key: same,
+      version: item.derived || Number.isNaN(said) ? same : `${same} ${said}`,
+      text: line(
+        body,
+        date && item.derived ? `${newest} ${date}` : date,
+        retold?.part,
+        isCut(item) && (isEs ? "recortado, sigue" : "cut short, there is more"),
+        missing.some((later) => saidLater(later, item)) &&
+          (isEs
+            ? "algo que Bex dijo después no cabía aquí"
+            : "something Bex said later did not fit here"),
+      ),
+    };
+    if (sources) told.sources = sources;
+    const toldAs = toldAsOf(item);
+    if (toldAs) told.toldAs = toldAs;
+    if (!Number.isNaN(said)) told.saidAtMs = said;
+    return told;
+  });
 }
 
 function formatEventTime(
@@ -802,6 +1034,7 @@ function formatEventTime(
   allDay: boolean | undefined,
   timeZone: string | undefined,
   locale: VoiceLocale = "en",
+  withDate = false,
 ): string {
   if (allDay) return iso.slice(0, 10);
   const parsed = Date.parse(iso);
@@ -810,12 +1043,25 @@ function formatEventTime(
     return new Intl.DateTimeFormat(locale === "es-ES" ? "es-ES" : "en-US", {
       ...(timeZone ? { timeZone } : {}),
       weekday: "short",
+      ...(withDate && { month: "short", day: "numeric" }),
       hour: "numeric",
       minute: "2-digit",
     }).format(new Date(parsed));
   } catch {
     return iso;
   }
+}
+
+/** When a calendar was read. A copy can be weeks old, so one of another day comes with its date. */
+function formatReadTime(
+  readAtMs: number,
+  nowMs: number,
+  timeZone: string | undefined,
+  locale: VoiceLocale,
+): string {
+  const day = (ms: number) => new Date(ms).toLocaleDateString("en", { timeZone });
+  const isPast = day(readAtMs) !== day(nowMs);
+  return formatEventTime(new Date(readAtMs).toISOString(), false, timeZone, locale, isPast);
 }
 
 /** The weekday that opens a formatted time. */
@@ -841,29 +1087,32 @@ function formatEventSpan(
 function calendarItems(
   events: readonly LiveContextCalendarEvent[],
   hasMore: boolean,
-  nowMs: number,
+  { nowMs, readAtMs }: { nowMs: number; readAtMs: number },
   timeZone: string | undefined,
   locale: VoiceLocale = "en",
 ): AmbientItem[] {
+  const instant = ({ allDay }: LiveContextCalendarEvent, at: string) =>
+    allDay ? startOfDay(at, timeZone) : Date.parse(at);
   const windowEndMs = nowMs + CALENDAR_RANGE_MS;
   const items = new Map<string, AmbientItem>();
   for (const event of events) {
     if (event.status === "cancelled") continue;
-    const startMs = Date.parse(event.start);
-    const endMs = event.endExclusive ? Date.parse(event.endExclusive) : startMs;
+    const startMs = instant(event, event.start);
+    const endMs = event.endExclusive ? instant(event, event.endExclusive) : startMs;
     const effectiveEnd = Number.isFinite(endMs) ? Math.max(startMs, endMs) : startMs;
     if (Number.isFinite(startMs) && (effectiveEnd < nowMs - 15 * 60_000 || startMs > windowEndMs))
       continue;
     const when = formatEventSpan(event, timeZone, locale);
-    const isTentative = event.status === "tentative";
-    const tentative = isTentative ? (locale === "es-ES" ? " (tentativo)" : " (tentative)") : "";
+    // Without these an event that the owner turned down would be told as one they go to.
+    const marked = eventMarks(event, locale);
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = event.start.slice(0, 10) + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + event.start : name;
     items.set(key, {
       key,
-      text: `${when}: ${clean(event.title, 100)}${tentative}`,
-      version: eventVersion(event) + tentative,
+      text: `${when}: ${clean(event.title, 100)}${marked}`,
+      version: eventVersion(event) + marked,
+      ...(marked && { fact: eventVersion(event) }),
       order: event.start,
       ...(Number.isFinite(effectiveEnd) && {
         sinceMs: startMs - CALENDAR_RANGE_MS,
@@ -872,18 +1121,17 @@ function calendarItems(
     });
   }
   const last = events.at(-1);
-  if (hasMore && last && !(Date.parse(last.start) > windowEndMs))
-    items.set("more", {
-      key: "more",
-      // It comes and goes with the page, which is not news.
-      sinceMs: Infinity,
-      untilMs: 0,
-      text:
-        locale === "es-ES"
-          ? "Hay más citas después de estas. Delega para verlas."
-          : "More events follow these. Delegate to see them.",
-    });
-  return [...items.values()];
+  const isCut = hasMore && !(last && instant(last, last.start) > windowEndMs);
+  const say = calendarReach[locale];
+  const when = formatReadTime(readAtMs, nowMs, timeZone, locale);
+  const without = new Intl.ListFormat(locale, { type: "conjunction" }).format([
+    ...calendarNotCovered[locale],
+    say.others(),
+  ]);
+  const reach = isCut
+    ? reachItem("calendar", "cut", (items.size ? say.cut : say.cutAtOnce)(when))
+    : reachItem("calendar", "read", say.read(when, without));
+  return [...items.values(), reach];
 }
 
 function reminderItems(
@@ -973,6 +1221,16 @@ function threadItems(
   locale: VoiceLocale = "en",
 ): AmbientItem[] {
   return threads.map((thread) => {
+    const project = thread.projectId ? `${clean(thread.projectId, 32)} / ` : "";
+    const name = `${project}${clean(thread.title, 90)}`;
+    if (thread.movedTo) {
+      // Its status and requests are those of the copy left here, so they are not passed on.
+      const moved = locale === "es-ES" ? "movido a" : "moved to";
+      return {
+        key: thread.threadId,
+        text: `[${moved} ${clean(thread.movedTo.label, 48)}] ${name}`,
+      };
+    }
     const requests = thread.pendingRequestCount ?? 0;
     const pending =
       requests > 0
@@ -980,12 +1238,11 @@ function threadItems(
           ? ` (${requests} esperando aprobación/respuesta)`
           : ` (${requests} waiting for approval/input)`
         : "";
-    const project = thread.projectId ? `${clean(thread.projectId, 32)} / ` : "";
     const waiting =
       requests > 0 || /waiting|approval|input|question|esperando|aprobaci/iu.test(thread.status);
     return {
       key: thread.threadId,
-      text: `[${clean(thread.status, 24)}] ${project}${clean(thread.title, 90)}${pending}`,
+      text: `[${clean(thread.status, 24)}] ${name}${pending}`,
       ...(waiting && { waiting }),
     };
   });
@@ -1025,8 +1282,9 @@ type Read = Required<Pick<BriefingCall, "sessionId" | "locale">> & {
   fresh: boolean;
 };
 
-export const isPrivatePersona = (personaId?: string) =>
-  personaId === "sky" || personaId === "marta";
+/** What a fixture says of earlier calls is the owner's own. */
+const SEEDED_RECAP: Origin = { kind: "episode", trust: "owner_memory", sources: [] };
+
 const disabled: Loaded = { outcome: "disabled", items: [] };
 /** Without a lifetime, a copy is only as good as its moment and is read again before it is reused. */
 const found = (items: readonly AmbientItem[], freshUntilMs = 0): Loaded => ({
@@ -1036,14 +1294,14 @@ const found = (items: readonly AmbientItem[], freshUntilMs = 0): Loaded => ({
 });
 /** Contents from a copy that is still fresh. Finding nothing stays `empty`. */
 const reused = (loaded: Loaded): Loaded =>
-  loaded.items.length ? { ...loaded, outcome: "cached" } : loaded;
+  loaded.outcome === "empty" ? loaded : { ...loaded, outcome: "cached" };
 const wait = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms).unref?.();
   });
 
 /** Settles as soon as the signal aborts, for work that does not watch it. */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
   const aborted = Promise.withResolvers<never>();
   const abort = () => aborted.reject(signal.reason);
@@ -1133,13 +1391,17 @@ export class LiveContextBriefingBuilder {
   ): ReadonlyMap<BriefingSource, Promise<void>> {
     const read = this.#context(call, call.signal, call.fresh);
     const tasks = new Map<BriefingSource, Promise<void>>();
-    const start = (source: BriefingSource, load: () => Loaded | Promise<Loaded>) => {
+    const start = (
+      source: BriefingSource,
+      load: () => Loaded | Promise<Loaded>,
+      onFailure?: () => readonly AmbientItem[],
+    ) => {
       if (call.sources && !call.sources.includes(source)) return;
       const startedAt = performance.now();
       const settle = (loaded: Loaded) =>
         report({
           source,
-          trust: trusted.has(source) ? "owner_memory" : "untrusted",
+          trust: isTrusted(source, loaded.items) ? "owner_memory" : "untrusted",
           observedAtMs: read.nowMs,
           ...(loaded.outcome !== "disabled" && {
             latencyMs: Math.round(performance.now() - startedAt),
@@ -1148,9 +1410,10 @@ export class LiveContextBriefingBuilder {
         });
       tasks.set(
         source,
-        untilAborted((async () => load())(), read.signal).then(settle, () =>
-          settle({ outcome: failure(read.signal), items: [] }),
-        ),
+        untilAborted((async () => load())(), read.signal).then(settle, () => {
+          const outcome = failure(read.signal);
+          settle({ outcome, items: (outcome !== "cancelled" && onFailure?.()) || [] });
+        }),
       );
     };
 
@@ -1189,7 +1452,11 @@ export class LiveContextBriefingBuilder {
     start("groceries", () => list("groceries", "Groceries"));
     start("shopping", () => list("shopping", "Shopping"));
     start("recall", () => this.#recall(read));
-    start("calendar", () => this.#calendar(read));
+    start(
+      "calendar",
+      () => this.#calendar(read),
+      () => this.#calendarFailed(read),
+    );
     start("threads", () => this.#threads(read));
     start("rules", () => this.#rules(read));
     start("episodes", () => this.#episodes(read));
@@ -1242,6 +1509,11 @@ export class LiveContextBriefingBuilder {
           ]
         : []),
     ]);
+    // A recap can be hidden while a slower source is read. The others still belong in the briefing.
+    if (slots.outdated("episodes"))
+      await Promise.all(
+        this.read({ ...input, sources: ["episodes"] }, (state) => slots.update(state)).values(),
+      );
     return this.compose(input, slots.states());
   }
 
@@ -1264,8 +1536,8 @@ export class LiveContextBriefingBuilder {
     const group = (title: string, body: readonly BriefingLine[]) =>
       body.length ? [{ text: title }, ...body] : [];
     // Her devices mostly show the same events as her main calendar.
-    const events = new Set(of("calendar").map(({ version }) => version));
-    const isShared = ({ version }: AmbientItem) => events.has(version);
+    const events = statedBy(of("calendar"));
+    const isShared = ({ version, text }: AmbientItem) => events.has(version ?? text);
 
     const sections = [
       section(
@@ -1339,27 +1611,34 @@ export class LiveContextBriefingBuilder {
       included.get(source)!.push(...items);
     }
     // An event that both calendars show is written once and known from either.
-    const told = new Set(included.get("calendar")?.map(({ version }) => version));
+    const told = statedBy(included.get("calendar") ?? []);
     const isKnown = (source: AmbientSource) => {
       const written = new Set(included.get(source)?.map(({ key }) => key));
-      return of(source).every(
-        ({ key, version }) =>
-          written.has(key) || (source === "deviceCalendar" && told.has(version)),
+      return (
+        isWhole(source, of(source)) &&
+        of(source).every(
+          ({ key, version, text }) =>
+            written.has(key) || (source === "deviceCalendar" && told.has(version ?? text)),
+        )
       );
     };
     const [complete, partial] = [true, false].map((all) =>
-      [...known.keys()].filter((source) => isKnown(source) === all),
+      [...known]
+        .filter(([source, items]) => isKnownOf(source, items) && isKnown(source) === all)
+        .map(([source]) => source),
     ) as [AmbientSource[], AmbientSource[]];
     const covered = coveredAreas({ complete, partial });
     const counts = [...known].map(
       ([source, items]) => `${source}=${included.get(source)?.length ?? 0}/${items.length}`,
     );
 
-    const greetingHint = this.#greeting(call, sections.length > 0);
+    const greetingHint = this.#greeting(call, sections.length > 0, included);
     return {
       included,
       coveredAreas: covered,
-      hasUntrustedExternal: [...included.keys()].some((source) => !trusted.has(source)),
+      hasUntrustedExternal: [...included].some(
+        ([source, items]) => !isTrusted(source, items) && items.some(({ isOwn }) => !isOwn),
+      ),
       ...(instructionsBlock && {
         instructionsBlock,
         diagnosticSummary: `${Buffer.byteLength(instructionsBlock, "utf8")} B, covers=[${covered.join(",")}] (${counts.join(", ")})`,
@@ -1368,11 +1647,36 @@ export class LiveContextBriefingBuilder {
     };
   }
 
-  #greeting(call: BriefingCall, hasContext: boolean): string | undefined {
+  /**
+   * The same briefing by what is known now. What was taken back since is gone, what changed says so,
+   * and what is new is left for later.
+   */
+  refresh(
+    call: BriefingCall,
+    { included, coveredAreas: covered }: OwnerBriefing,
+    states: readonly AmbientState[],
+  ): OwnerBriefing {
+    const kept = states.flatMap((state) => {
+      const keys = new Set(included.get(state.source)?.map(({ key }) => key));
+      const items = state.items.filter(({ key }) => keys.has(key));
+      return items.length ? [{ ...state, items }] : [];
+    });
+    const briefing = this.compose(call, kept);
+    return {
+      ...briefing,
+      coveredAreas: briefing.coveredAreas.filter((area) => covered.includes(area)),
+    };
+  }
+
+  #greeting(
+    call: BriefingCall,
+    hasContext: boolean,
+    included: OwnerBriefing["included"],
+  ): string | undefined {
     const { locale = "en" } = call;
     const isEs = locale === "es-ES";
     const clock = this.#clock(call);
-    const latestEpisode = this.#recentEpisodes()[0];
+    const latestEpisode = this.#recentEpisodes(call.sessionId)[0];
     if (!latestEpisode) {
       if (!hasContext) return;
       return isEs
@@ -1380,7 +1684,12 @@ export class LiveContextBriefingBuilder {
         : `It is ${clock.formatted}. She has not spoken yet—greet her briefly and naturally for the time of day without listing her calendar or tasks.`;
     }
     const age = formatRelativeAge(latestEpisode.endedAt, this.#now(), locale);
-    const openLoop = latestEpisode.openLoops[0];
+    const [openLoop] = latestEpisode.openLoops;
+    const endedSince = this.sources.endedSince?.(latestEpisode, locale) ?? [];
+    const ended = endedSentence(endedSince, locale);
+    // The greeting is an instruction, so nothing that someone else may have written belongs in it.
+    const isOwn = this.#recapPointer(latestEpisode)?.trust === "owner_memory";
+    const isBriefed = included.get("episodes")?.some(({ key }) => key === latestEpisode.episodeId);
     if (isEs) {
       const toneNote =
         latestEpisode.registerArc === "upset"
@@ -1388,7 +1697,13 @@ export class LiveContextBriefingBuilder {
           : latestEpisode.registerArc === "flirting"
             ? " La última llamada fue juguetona y con tonteo."
             : "";
-      const loopHint = openLoop ? ` Hilo pendiente de entonces: ${clean(openLoop, 90)}.` : "";
+      const loopHint = !openLoop
+        ? ""
+        : isOwn
+          ? ended
+            ? ` Quedaba pendiente al terminar: ${clean(openLoop, 90)}.${ended}`
+            : ` Hilo pendiente de entonces: ${clean(openLoop, 90)}.`
+          : ` ${ended ? "Al terminar quedaba algo pendiente y desde entonces ha terminado parte de ese trabajo" : "De entonces queda algo pendiente"}${isBriefed ? "; está en tu contexto privado" : ""}.`;
       return `Es ${clock.formatted}. Tu última llamada con Bex fue ${age}.${toneNote}${loopHint} Todavía no ha hablado: no comentes cómo suena su voz ahora mismo; abre breve y cercana dejándole hueco, sin soltar la agenda ni enumerar tareas en el saludo.`;
     }
     const toneNote =
@@ -1397,13 +1712,26 @@ export class LiveContextBriefingBuilder {
         : latestEpisode.registerArc === "flirting"
           ? " The last call was playful and flirty."
           : "";
-    const loopHint = openLoop ? ` Unfinished thread from then: ${clean(openLoop, 90)}.` : "";
+    const loopHint = !openLoop
+      ? ""
+      : isOwn
+        ? ended
+          ? ` Open when it ended: ${clean(openLoop, 90)}.${ended}`
+          : ` Unfinished thread from then: ${clean(openLoop, 90)}.`
+        : ` ${ended ? "Something was open when it ended, and some of its work has ended since" : "Something from then is still open"}${isBriefed ? "; it is in your briefing" : ""}.`;
     return `It is ${clock.formatted}. Your last call with Bex was ${age}.${toneNote}${loopHint} She has not spoken yet—do not comment on how she sounds right now; keep your opening brief and warm and leave space for her, without reciting an agenda or listing tasks.`;
   }
 
-  #recentEpisodes(): readonly CallEpisodeSummary[] {
+  #recapPointer(episode: CallEpisodeSummary): Origin | undefined {
+    const isSeeded = this.sources.fixture?.seededEpisodes.some(
+      ({ episodeId }) => episodeId === episode.episodeId,
+    );
+    return isSeeded ? SEEDED_RECAP : this.sources.recapPointer?.(episode);
+  }
+
+  #recentEpisodes(sessionId: string): readonly CallEpisodeSummary[] {
     const { fixture, listRecentEpisodes } = this.sources;
-    const stored = listRecentEpisodes?.({ nowMs: this.#now(), limit: 5 }) ?? [];
+    const stored = listRecentEpisodes?.({ nowMs: this.#now(), limit: 5, sessionId }) ?? [];
     if (!fixture) return stored;
     const byId = new Map(
       [...fixture.seededEpisodes, ...stored].map((episode) => [episode.episodeId, episode]),
@@ -1413,18 +1741,31 @@ export class LiveContextBriefingBuilder {
       .slice(0, 5);
   }
 
-  #episodes({ nowMs, locale }: Read): Loaded {
+  #episodes({ sessionId, nowMs, locale }: Read): Loaded {
     if (!this.sources.listRecentEpisodes && !this.sources.fixture) return disabled;
-    return found(
-      this.#recentEpisodes().flatMap((episode) =>
-        formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
-          key: episode.episodeId,
-          text: line.replace(/^- /u, ""),
-          // Its age is part of the line and changes by itself.
-          version: "episode:" + episode.episodeId,
-        })),
+    const episodes = this.#recentEpisodes(sessionId);
+    const isShown = this.sources.fixture ? undefined : this.sources.isEpisodeShown;
+    return {
+      ...found(
+        episodes.flatMap((episode) => {
+          const recap = this.#recapPointer(episode);
+          const note = recap ? recapNote(recap, locale) : "";
+          const endedSince = () => this.sources.endedSince?.(episode, locale) ?? [];
+          return formatEpisodesForBriefing([episode], nowMs, locale, endedSince).map((line) => ({
+            key: episode.episodeId,
+            text: line.replace(/^- /u, "") + note,
+            label:
+              (locale === "es-ES" ? "la llamada de " : "the call from ") +
+              describeEpisodeCall(episode, nowMs, locale),
+            // Its age is part of the line and changes by itself.
+            version: "episode:" + episode.episodeId,
+          }));
+        }),
       ),
-    );
+      ...(isShown && {
+        isCurrent: () => episodes.every((episode) => isShown(sessionId, episode)),
+      }),
+    };
   }
 
   #rules({ locale }: Read): Loaded {
@@ -1514,10 +1855,17 @@ export class LiveContextBriefingBuilder {
     return found(items);
   }
 
-  async #recall({ nowMs, signal, locale, fresh }: Read): Promise<Loaded> {
+  async #recall({ nowMs, zone: timeZone, signal, locale, fresh }: Read): Promise<Loaded> {
     const { fixture, recallHindsight, recallRevision, recallGrant } = this.sources;
     const items = (memories: readonly HindsightBackgroundItem[]) =>
-      asItems(formatHindsightMemories(memories, { maxItems: 12, maxBytes: Infinity, locale }));
+      formatHindsightMemories(memories, {
+        maxItems: 12,
+        // What the section has no room for follows on its own.
+        maxBytes: Infinity,
+        wholeBytes: 2_600,
+        locale,
+        timeZone,
+      });
     if (fixture) return found(items(fixture.hindsightStartupMemories));
     if (!recallHindsight) return disabled;
     const revision = recallRevision?.();
@@ -1533,7 +1881,7 @@ export class LiveContextBriefingBuilder {
     }
     let value: readonly HindsightBackgroundItem[];
     try {
-      value = await recallHindsight(STARTUP_HINDSIGHT_DOSSIER_QUERY, { limit: 12, signal });
+      value = await recallHindsight(STARTUP_HINDSIGHT_DOSSIER_QUERY, { signal });
     } catch (error) {
       if (isCurrent()) throw error;
       return { outcome: "cleared", items: [] };
@@ -1553,9 +1901,11 @@ export class LiveContextBriefingBuilder {
       fetchedAt?: number,
     ) => ({
       ...found(
-        calendarItems(events, hasMore, nowMs, zone, locale),
+        calendarItems(events, hasMore, { nowMs, readAtMs: fetchedAt ?? nowMs }, zone, locale),
         fetchedAt === undefined ? undefined : fetchedAt + FAST_CACHE_TTL_MS,
       ),
+      // That there are no plans is told too, and is still nothing found.
+      ...(!events.length && !hasMore && { outcome: "empty" as const }),
       ...(hasMore && { reaches: events.at(-1)?.start ?? "" }),
     });
     if (fixture) return load({ events: fixture.calendarEvents, hasMore: false });
@@ -1585,12 +1935,23 @@ export class LiveContextBriefingBuilder {
         ...(typeof e.endExclusive === "string" ? { endExclusive: e.endExclusive } : {}),
         ...(typeof e.allDay === "boolean" ? { allDay: e.allDay } : {}),
         ...(typeof e.status === "string" ? { status: e.status } : {}),
+        ...(typeof e.responseStatus === "string" ? { responseStatus: e.responseStatus } : {}),
+        ...(typeof e.availability === "string" ? { availability: e.availability } : {}),
       });
     }
     signal.throwIfAborted();
     const value = { events, hasMore: data.hasMore === true || data.truncated === true };
     this.#calendarCache = latest(this.#calendarCache, { value, fetchedAt: nowMs });
     return load(value, nowMs);
+  }
+
+  /** What a look that failed says. Whoever holds what the last one found waits before they tell it. */
+  #calendarFailed({ nowMs, zone, locale }: Read): readonly AmbientItem[] {
+    const readAtMs = this.#calendarCache?.fetchedAt;
+    const say = calendarReach[locale];
+    if (readAtMs === undefined) return [reachItem("calendar", "unread", say.unread())];
+    const when = formatReadTime(readAtMs, nowMs, zone, locale);
+    return [reachItem("calendar", "unread", say.inDoubt(when))];
   }
 
   async #threads({ nowMs, signal, locale, fresh }: Read): Promise<Loaded> {
@@ -1613,6 +1974,7 @@ export class LiveContextBriefingBuilder {
         ...(typeof thread.pendingRequestCount === "number" && {
           pendingRequestCount: thread.pendingRequestCount,
         }),
+        ...(thread.movedTo && { movedTo: thread.movedTo }),
         ...(thread.updatedAt && { updatedAt: thread.updatedAt }),
       });
     }

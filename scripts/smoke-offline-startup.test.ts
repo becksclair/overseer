@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { GIVE_UP_MS } from "../packages/test-support/src/index.ts";
 import { verifyArchivedHelper } from "./build-mac-app.ts";
 import { builtHelper, loopbackJson } from "./smoke-offline-startup.ts";
 
@@ -36,12 +37,17 @@ test("importing the smoke check and the Mac builder builds and starts nothing", 
       `await import(${JSON.stringify(join(import.meta.dir, "smoke-offline-startup.ts"))});
        await import(${JSON.stringify(join(import.meta.dir, "build-mac-app.ts"))});`,
     ],
-    { env: { ...process.env, TMPDIR: temporary }, stdout: "pipe", stderr: "pipe", timeout: 20_000 },
+    {
+      env: { ...process.env, TMPDIR: temporary },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: GIVE_UP_MS,
+    },
   );
   expect(imported.stdout.toString()).toBe("");
   expect(imported.exitCode).toBe(0);
   expect(await readdir(temporary)).toEqual([]);
-}, 60_000);
+});
 
 test("--helper takes only an executable overseerd in an app's Contents/Helpers", async () => {
   const directory = await root();
@@ -104,13 +110,18 @@ test("a helper that cannot start fails the check and leaves no temporary directo
       `const { smoke } = await import(${JSON.stringify(join(import.meta.dir, "smoke-offline-startup.ts"))});
        await smoke("helper", [${JSON.stringify(helper)}]);`,
     ],
-    { env: { ...process.env, TMPDIR: temporary }, stdout: "pipe", stderr: "pipe", timeout: 20_000 },
+    {
+      env: { ...process.env, TMPDIR: temporary },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: GIVE_UP_MS,
+    },
   );
   expect(checked.exitCode).not.toBe(0);
   expect(checked.stderr.toString()).toContain("overseerd exited with 3");
   expect(checked.stderr.toString()).toContain("refusing");
   expect(await readdir(temporary)).toEqual([]);
-}, 60_000);
+});
 
 /** Run the real daemon with one fault in its Brain boot. The default session still works. */
 async function checkBrokenBrain(setup: string, reason: string) {
@@ -134,7 +145,7 @@ async function checkBrokenBrain(setup: string, reason: string) {
       `const { smoke } = await import(${JSON.stringify(smoke)});
        await smoke("helper", ${JSON.stringify(command)});`,
     ],
-    { env: { PATH: process.env.PATH, HOME: home, TMPDIR: temporary }, timeout: 30_000 },
+    { env: { PATH: process.env.PATH, HOME: home, TMPDIR: temporary }, timeout: GIVE_UP_MS },
   );
   expect(checked.stdout.toString()).toContain("voice session started and resumed");
   expect(checked.exitCode).not.toBe(0);
@@ -147,7 +158,7 @@ test("a helper that starts and resumes but cannot recall memory fails the offlin
     "delete process.env.OVERSEER_HINDSIGHT_MCP_URL;",
     "The Brain did not offer memory_recall",
   );
-}, 45_000);
+});
 
 test("the offline check rejects a helper that only sees the grant at startup", async () => {
   await checkBrokenBrain(
@@ -159,7 +170,7 @@ test("the offline check rejects a helper that only sees the grant at startup", a
      }`,
     "The Brain did not admit the task after the grant appeared",
   );
-}, 45_000);
+});
 
 test("the build checks the helper extracted from its ZIP, and removes a ZIP that fails", async () => {
   const directory = await root();
@@ -232,7 +243,7 @@ test("a helper that cannot be spawned is rejected, and the caller exits with not
         env: { ...process.env, TMPDIR: temporary },
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 15_000,
+        timeout: GIVE_UP_MS,
       },
     );
     // A normal exit: nothing such as the egress trap is left holding the caller open.
@@ -241,7 +252,7 @@ test("a helper that cannot be spawned is rejected, and the caller exits with not
     expect(caught.stdout.toString().trim()).toBe("caught");
     expect(await readdir(temporary)).toEqual([]);
   }
-}, 40_000);
+});
 
 test("the check's own loopback reads bypass an inherited proxy", async () => {
   let proxied = 0;
@@ -278,7 +289,7 @@ test("the check's own loopback reads bypass an inherited proxy", async () => {
         env,
         stdout: "pipe",
         stderr: "ignore",
-        timeout: 45_000,
+        timeout: GIVE_UP_MS,
       });
       const [stdout] = await Promise.all([new Response(child.stdout).text(), child.exited]);
       return stdout.trim();
@@ -287,7 +298,7 @@ test("the check's own loopback reads bypass an inherited proxy", async () => {
     // What the check uses: its JSON reads and the control WebSocket.
     expect(
       await run(`const { loopbackJson } = await import(${smokeModule});
-        const body = await loopbackJson("http://127.0.0.1:${daemon.port}/health", 2_000);
+        const body = await loopbackJson("http://127.0.0.1:${daemon.port}/health", ${GIVE_UP_MS});
         const ws = await new Promise((done) => {
           const socket = new WebSocket("ws://127.0.0.1:${daemon.port}/");
           socket.onmessage = (event) => { done(event.data); socket.close(); };
@@ -302,10 +313,12 @@ test("the check's own loopback reads bypass an inherited proxy", async () => {
     await writeFile(
       helper,
       `#!${process.execPath}
-Bun.serve({ hostname: "127.0.0.1", port: Number(process.env.OVERSEER_PORT), fetch: () =>
-  Response.json({ ok: true, operator: { status: "unavailable", reason: "credential-missing" } }) });
+Bun.serve({ hostname: "127.0.0.1", port: Number(process.env.OVERSEER_PORT), fetch() {
+  setTimeout(() => process.exit(0), 500);
+  return Response.json({ ok: true, operator: { status: "unavailable", reason: "credential-missing" } });
+} });
 // Never outlive a cancelled test run.
-setTimeout(() => process.exit(0), 30_000);
+setTimeout(() => process.exit(0), ${GIVE_UP_MS});
 `,
     );
     const temporary = await mkdtemp(join(directory, "tmp-"));
@@ -313,7 +326,7 @@ setTimeout(() => process.exit(0), 30_000);
       await run(`process.env.TMPDIR = ${JSON.stringify(temporary)};
         const { smoke } = await import(${smokeModule});
         await smoke("helper", [${JSON.stringify(helper)}]).catch((error) => console.log(error.message));`),
-    ).toBe("the control token was not published within 5000 ms");
+    ).toBe("the control token was not published: overseerd exited with 0");
     expect(proxied).toBe(0);
     expect(await readdir(temporary)).toEqual([]);
     // The control: fetch from the same environment does reach the sentinel.
@@ -323,7 +336,7 @@ setTimeout(() => process.exit(0), 30_000);
     sentinel.stop(true);
     daemon.stop(true);
   }
-}, 60_000);
+});
 
 test("a loopback read ends at its deadline even while the body keeps arriving", async () => {
   const server = Bun.serve({
@@ -333,14 +346,14 @@ test("a loopback read ends at its deadline even while the body keeps arriving", 
       const url = new URL(request.url);
       if (url.pathname === "/json") return Response.json({ ok: true });
       if (url.pathname === "/status") return new Response("{}", { status: 503 });
-      // "[", then a space every 35 ms, completing as valid JSON after about 2 s.
+      // "[", then a space every 35 ms. The rest of the JSON comes only when it is asked to finish.
       let sent = 0;
       let timer: ReturnType<typeof setInterval> | undefined;
       const body = new ReadableStream<string>({
         start(controller) {
           controller.enqueue("[");
           timer = setInterval(() => {
-            if (++sent < 57) return controller.enqueue(" ");
+            if (url.pathname === "/trickle" || ++sent < 5) return controller.enqueue(" ");
             clearInterval(timer);
             controller.enqueue("1]");
             controller.close();
@@ -353,16 +366,13 @@ test("a loopback read ends at its deadline even while the body keeps arriving", 
   });
   try {
     const base = `http://127.0.0.1:${server.port}`;
-    expect(await loopbackJson(`${base}/json`, 1_000)).toEqual({ ok: true });
-    expect(await loopbackJson(`${base}/status`, 1_000)).toBeUndefined();
+    expect(await loopbackJson(`${base}/json`, GIVE_UP_MS)).toEqual({ ok: true });
+    expect(await loopbackJson(`${base}/status`, GIVE_UP_MS)).toBeUndefined();
     const started = performance.now();
     expect(await loopbackJson(`${base}/trickle`, 170)).toBeUndefined();
-    const elapsed = performance.now() - started;
-    expect(elapsed).toBeGreaterThanOrEqual(160);
-    // Well before the body would have finished.
-    expect(elapsed).toBeLessThan(1_500);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(160);
     // With room to finish, the same reply is read whole.
-    expect(await loopbackJson(`${base}/trickle`, 5_000)).toEqual([1]);
+    expect(await loopbackJson(`${base}/finish`, GIVE_UP_MS)).toEqual([1]);
   } finally {
     server.stop(true);
   }

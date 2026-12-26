@@ -175,7 +175,7 @@ public final class WearPhoneService extends WearableListenerService {
         if (error instanceof SecureCredentialPlugin.HttpStatusException status) {
             if (status.code == 401) return "Reconnect Overseer on your phone.";
             if (status.code == 402) {
-                return "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
+                return AssistantVoiceControl.OUT_OF_CREDITS;
             }
         }
         return "Phone could not reach this conversation. Try again.";

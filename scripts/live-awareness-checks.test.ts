@@ -4,12 +4,14 @@ import {
   contestedTurns,
   deliveries,
   secretLeaks,
+  toldIntoQuiet,
   unpromptedStarts,
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
 import {
   calendarSnapshot,
   nextZoneAt,
+  heldSearch,
   whatsappAnswer,
   zoneAt,
   type LabChange,
@@ -170,6 +172,45 @@ describe("facts of an awareness call", () => {
 });
 
 describe("the lab's day", () => {
+  test("holds back the search that finds what is waited for, whoever searched before", async () => {
+    const chats = [
+      { id: "friend", kind: "direct" as const, name: "Ada" },
+      { id: "neighbour", kind: "direct" as const, name: "Ilse" },
+    ];
+    const messages = [
+      ["friend", "See you at the bench."],
+      ["neighbour", "The key is at the kiosk."],
+    ].map(([chat, text]) => ({
+      id: chat!,
+      chat: chat!,
+      text: text!,
+      unread: false,
+      time: "2026-01-01T09:00:00.000Z",
+    }));
+    const waited: number[] = [];
+    const lookups = heldSearch(
+      (tool, args) => whatsappAnswer(chats, messages, tool, args),
+      async (ms) => void waited.push(ms),
+    );
+    lookups.hold("The key is at the kiosk.", 25_000);
+    // Another job looks through another chat first. It must not use the delay up.
+    await lookups.answer("search_messages", { chat_id: "friend" });
+    expect(waited).toEqual([]);
+    await lookups.answer("search_messages", { chat_id: "neighbour" });
+    await lookups.answer("search_messages", {});
+    expect(waited).toEqual([25_000]);
+    // From when until when it was held back is kept, for what was still running meanwhile.
+    expect(lookups.searches).toEqual([
+      {
+        text: "The key is at the kiosk.",
+        from: expect.any(Number),
+        to: expect.any(Number),
+        // And whether it was found again after that.
+        again: [expect.any(Number)],
+      },
+    ]);
+  });
+
   test("a zone puts any moment near the hour of the story", () => {
     for (let hour = 0; hour < 24; hour++) {
       const now = new Date(Date.UTC(2026, 11, 23, hour, 41));
@@ -219,5 +260,79 @@ describe("the lab's day", () => {
     expect(whatsappAnswer([chat], messages, "get_unread_messages", { actionable: true })).toEqual({
       chats: [],
     });
+  });
+
+  test("the connector lists what she sent as the owner's, and never as unread", () => {
+    const chat = { id: "framer", kind: "direct", name: "Mr Penrose" };
+    const time = "2026-12-23T09:00:00Z";
+    const messages = [
+      { id: "1", chat: "framer", text: "Your frame is ready.", unread: true, time },
+      { id: "2", chat: "framer", text: "Monday.", unread: false, time, fromMe: true as const },
+    ];
+    expect(whatsappAnswer([chat], messages, "search_messages", {})).toMatchObject({
+      messages: [
+        { id: "2", from_me: true, origin: "connector", send_outcome: "accepted" },
+        { id: "1", from_me: false },
+      ],
+    });
+    expect(whatsappAnswer([chat], messages, "get_unread_messages", {})).toMatchObject({
+      chats: [{ messages: [{ id: "1" }] }],
+    });
+  });
+});
+
+describe("a silence kept for an answer", () => {
+  const quiet = [{ from: 20_000, to: 110_000, awaits: "Corvid" }];
+  // The first cue is another question, the second the one that asks for the answer.
+  const moments = [
+    { at: 1_000, step: "cue: the courier" },
+    { at: 10_000, step: "cue: the paper" },
+  ];
+  const note = { at: 60_000, content: "Teo said Corvid 240.", kind: "commentary", eventId: "a" };
+  const read = (
+    hers: readonly { at: number; text: string }[],
+    appended: readonly (typeof note)[] = [note],
+  ) =>
+    toldIntoQuiet({ quiet, appended: appended as Appended[] }, moments, hers).map(
+      (check) => `${check.status}: ${check.detail}`,
+    )[0];
+
+  test("passes when she tells it into the silence, also in two pieces", () => {
+    expect(read([{ at: 64_000, text: "It is Corvid 240." }])).toBe(
+      'pass: "Corvid": She told it 44 s into the quiet',
+    );
+    expect(
+      read([
+        { at: 64_000, text: "It is Cor" },
+        { at: 65_000, text: "vid 240." },
+      ]),
+    ).toStartWith("pass:");
+  });
+
+  test("fails when it reached her and she told it only afterwards, or never", () => {
+    const failed =
+      'fail: "Corvid": It reached her 40 s into the 90 s of quiet, and she had not told it by its end';
+    expect(read([])).toBe(failed);
+    expect(read([{ at: 120_000, text: "Corvid 240, by the way." }])).toBe(failed);
+  });
+
+  test("does not blame her for an answer that reached her as the quiet ended", () => {
+    expect(read([], [{ ...note, at: 109_500 }])).toBe(
+      'unverified: "Corvid": It reached her only 0.5 s before the 90 s of quiet ended',
+    );
+    expect(read([], [{ ...note, at: 104_000 }])).toStartWith("fail:");
+  });
+
+  test("shows nothing when it came too late or she had told it before", () => {
+    expect(read([], [])).toBe(
+      'unverified: "Corvid": It had not reached her by the end of the 90 s of quiet',
+    );
+    expect(read([], [{ ...note, at: 120_000 }])).toStartWith("unverified:");
+    expect(read([{ at: 12_000, text: "Corvid, I think." }])).toBe(
+      'unverified: "Corvid": She told it before the quiet began',
+    );
+    // Said before it was asked for, the name is another matter.
+    expect(read([{ at: 2_000, text: "Corvid?" }])).toStartWith("fail:");
+    expect(toldIntoQuiet({ quiet: [{ from: 0, to: 1 }], appended: [] }, [], [])).toEqual([]);
   });
 });

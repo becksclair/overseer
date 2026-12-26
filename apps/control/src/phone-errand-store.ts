@@ -17,6 +17,7 @@ import {
   phoneInboxSnapshotSchema,
   whatsappAudioSchema,
   speakerAttributedFactSchema,
+  type DeviceHealthReport,
   type PhoneDecisionCard,
   type PhoneDecisionOption,
   type PhoneDecisionReplyRequest,
@@ -648,14 +649,28 @@ export class PhoneErrandStore {
   listWorkItems(sessionId: string, generation: number) {
     return this.#database
       .query<
-        Pick<PhoneErrandRecord, "errandId" | "goal" | "state" | "createdAt" | "updatedAt">,
+        Pick<PhoneErrandRecord, "errandId" | "goal" | "state" | "createdAt" | "updatedAt"> & {
+          isRehearsal: number;
+        },
         [string, number]
       >(
-        `SELECT errand_id AS errandId, goal, state, created_at AS createdAt, updated_at AS updatedAt
+        `SELECT errand_id AS errandId, goal, state, created_at AS createdAt, updated_at AS updatedAt,
+         json_extract(brief_json, '$.rehearsal') IS NOT NULL AS isRehearsal
        FROM phone_errands WHERE originating_session_id = ?
          AND json_extract(brief_json, '$.originatingGeneration') = ?`,
       )
       .all(sessionId, generation);
+  }
+
+  /** The sessions that asked for an errand which is in one of these states. */
+  sessionsWith(states: readonly PhoneErrandState[]): string[] {
+    return this.#database
+      .query<{ sessionId: string }, [string]>(
+        `SELECT DISTINCT originating_session_id AS sessionId FROM phone_errands
+         WHERE state IN (SELECT value FROM json_each(?)) ORDER BY sessionId`,
+      )
+      .all(JSON.stringify(states))
+      .map(({ sessionId }) => sessionId);
   }
 
   readonly #inboxListeners = new Set<() => void>();
@@ -1851,6 +1866,38 @@ export class PhoneErrandStore {
     });
   }
 
+  /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
+  reportDeviceHealth({ key, alert }: DeviceHealthReport): void {
+    const dedupeKey = `device-health:${key}`;
+    this.#runTx(() => {
+      if (!alert) {
+        this.#database.query("DELETE FROM phone_inbox_items WHERE dedupe_key = ?").run(dedupeKey);
+        this.#inboxChanged();
+        return;
+      }
+      // Said again, it keeps what the owner did with it.
+      const isThere = this.#database
+        .query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?")
+        .get(dedupeKey);
+      if (isThere) return;
+      const itemId = `inbox_${randomUUID()}`;
+      const now = new Date().toISOString();
+      this.upsertInboxItem({
+        itemId,
+        kind: "device_health",
+        priority: "high",
+        state: "unread",
+        ...alert,
+        lockScreenSummary: "A device needs your attention.",
+        actions: [],
+        deepLink: `overseer://phone-inbox/${itemId}`,
+        createdAt: now,
+        updatedAt: now,
+        dedupeKey,
+      });
+    });
+  }
+
   /** The owner deleted this conversation, and with it what it left in the inbox. */
   purgeSession(sessionId: string): void {
     purgePhoneErrandsForSession(this.#database, sessionId);
@@ -1920,14 +1967,16 @@ export class PhoneErrandStore {
       return rows.map(rowToInboxItem);
     }
     const nowIso = toCanonicalUtcIso(options?.nowIso ?? new Date().toISOString());
-    // A busy chat must not push the unread result of an errand or a job past the limit.
+    // A busy chat must not push past the limit the unread result of an errand or a job, or what only
+    // the owner can fix on a device.
     const rows = this.#database
       .query<PhoneInboxItemRow, [string, string | null, string | null, number]>(
         `
         SELECT * FROM (
           SELECT * FROM phone_inbox_items
           WHERE state <> 'expired' AND expires_at > ? AND (? IS NULL OR kind=?)
-          ORDER BY (errand_id IS NOT NULL OR kind = 'job_result') AND state = 'unread' DESC, updated_at DESC
+          ORDER BY (errand_id IS NOT NULL OR kind IN ('job_result', 'device_health'))
+            AND state = 'unread' DESC, updated_at DESC
           LIMIT ?
         ) ORDER BY updated_at DESC
       `,

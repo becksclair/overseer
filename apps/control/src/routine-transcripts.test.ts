@@ -36,7 +36,10 @@ describe("routine transcripts", () => {
     const runId = scheduleLearning(db);
     const { transcripts } = db.routineTranscripts;
     const thread = routineThreadId(runId);
-    transcripts.commit(thread, { ...record("evidence"), capture: { role: "user", text: "x" } });
+    transcripts.commit(thread, {
+      ...record("evidence"),
+      capture: { role: "user", text: "x", sources: [] },
+    });
     transcripts.commit(thread, record("answer"));
     expect(transcripts.load(thread)).toEqual([record("evidence"), record("answer")]);
     expect(db.routineTranscripts.records(runId)).toEqual(transcripts.load(thread));

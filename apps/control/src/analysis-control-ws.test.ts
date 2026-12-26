@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { roundTrip, until } from "@overseer/test-support";
 import { CameraSessions, type CameraVideoUsageUpdate } from "./camera-sessions.ts";
 import { createControlService, type LiveVideoStatsReport } from "./service.ts";
 import type {
@@ -209,9 +210,9 @@ describe("Control WebSocket analysis-mode.set", () => {
     };
 
     const first = await openSocket("client-1");
-    const second = await openSocket("client-2");
-
-    // Second connection superseded first; first's toggle must fail without invoking setAnalysisMode.
+    // Another connection holds the session, and the first is not closed yet. Its toggle must fail
+    // without invoking setAnalysisMode.
+    service.ledger.beginConnection("sess-epoch", "openai", "desktop");
     const staleResult = await first.sendAndWait({
       type: "analysis-mode.set",
       requestId: "req-stale",
@@ -222,6 +223,7 @@ describe("Control WebSocket analysis-mode.set", () => {
     expect(typeof staleResult.reason).toBe("string");
     expect(calls).toBe(0);
 
+    const second = await openSocket("client-2");
     const secondResult = await second.sendAndWait({
       type: "analysis-mode.set",
       requestId: "req-second",
@@ -372,7 +374,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         stats: validStats,
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(first.socket);
     expect(service.inspectLiveVideo(sessionId)).toMatchObject({
       sessionId,
       activeSource: "camera",
@@ -429,7 +431,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
     for (const bad of malformedPayloads) {
       first.socket.send(JSON.stringify(bad));
     }
-    await Bun.sleep(40);
+    await roundTrip(first.socket);
     expect(service.inspectLiveVideo(sessionId)).toMatchObject({
       activeSource: "camera",
       outboundWebRtc: {
@@ -453,10 +455,12 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         stats: { ...validStats, bytesSent: 500_000 },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(second.socket);
 
-    // Superseded socket tries to overwrite with stale epoch.
-    first.socket.send(
+    // Neither the late close of the first socket nor its epoch changes that.
+    if (first.socket.readyState !== WebSocket.CLOSED)
+      await new Promise((resolve) => first.socket.addEventListener("close", resolve));
+    second.socket.send(
       JSON.stringify({
         type: "client.live_video.stats",
         sessionId,
@@ -465,7 +469,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         stats: { ...validStats, bytesSent: 1 },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(second.socket);
     expect(service.inspectLiveVideo(sessionId)).toMatchObject({
       activeSource: "screen",
       outboundWebRtc: { bytesSent: 500_000 },
@@ -488,7 +492,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         stats: validStats,
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(mismatched.socket);
     expect(service.inspectLiveVideo(mismatchSession).outboundWebRtc).toBeNull();
 
     // Global camera disable clears camera entries in liveVideoTelemetry while preserving screen share.
@@ -503,7 +507,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         stats: { ...validStats, bytesSent: 77_000 },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(camConn.socket);
     expect(service.inspectLiveVideo(camSession).outboundWebRtc?.bytesSent).toBe(77_000);
 
     const base = `http://127.0.0.1:${service.port}/v1`;
@@ -632,7 +636,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(screenConn.socket);
     expect(cameras.isOn("sess-screen-e2e")).toBe(false);
     expect(cameras.isVideoTransmitting("sess-screen-e2e")).toBe(true);
 
@@ -654,7 +658,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(screenConn.socket);
     expect(
       usageUpdates.some((u) => u.sessionId === "sess-screen-e2e" && u.source === "screen"),
     ).toBe(true);
@@ -685,7 +689,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         stats: null,
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(screenConn.socket);
     expect(forwardedReports.at(-1)).toMatchObject({
       sessionId: "sess-screen-e2e",
       activeSource: "none",
@@ -714,7 +718,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(camConn.socket);
 
     clock = 28_000;
     camConn.socket.send(
@@ -734,7 +738,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(camConn.socket);
     expect(usageUpdates.some((u) => u.sessionId === "sess-cam-e2e" && u.source === "camera")).toBe(
       true,
     );
@@ -765,7 +769,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(camConn.socket);
 
     clock = 36_000;
     camConn.socket.send(
@@ -785,7 +789,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(camConn.socket);
     expect(cameras.videoActiveSeconds("sess-cam-e2e", "ps-cam-2")).toBeCloseTo(6, 3);
 
     // Delayed old-leg packet (swapGeneration: 0, high counters, screen source) arrives AFTER swap!
@@ -841,7 +845,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
     ]) {
       camConn.socket.send(JSON.stringify(staleOrInvalid));
     }
-    await Bun.sleep(50);
+    await roundTrip(camConn.socket);
 
     // Verify ZERO counter/source corruption and ZERO double-billing.
     expect(service.inspectLiveVideo("sess-cam-e2e")).toMatchObject({
@@ -907,7 +911,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(camConn.socket);
     expect(service.inspectLiveVideo("sess-cam-e2e")).toMatchObject({
       activeSource: "camera",
       outboundWebRtc: { bytesSent: 125_000, framesSent: 96 },
@@ -1007,7 +1011,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(30);
+    await roundTrip(ws);
     clock = 6_000;
     ws.send(
       JSON.stringify({
@@ -1026,7 +1030,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         },
       }),
     );
-    await Bun.sleep(40);
+    await roundTrip(ws);
     expect(cameras.isVideoTransmitting("sess-nocam-screen")).toBe(true);
     expect(cameras.videoActiveSeconds("sess-nocam-screen", "ps-nocam-1")).toBeCloseTo(5, 3);
     expect(
@@ -1169,7 +1173,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     });
     expect(entered?.active).toBe(true);
     service.broadcastAnalysisCompanion("sess-comp-ws", entered!);
-    await Bun.sleep(30);
+    await roundTrip(ownerConn.socket);
     expect(ownerConn.companionMessages.at(-1)).toMatchObject({
       type: "analysis-mode.companion",
       active: true,
@@ -1193,7 +1197,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       view: "inspector",
     });
     expect(okRes).toMatchObject({ requestId: "sel-ok", ok: true, revision: 2 });
-    await Bun.sleep(30);
+    await roundTrip(ownerConn.socket);
     expect(ownerConn.companionMessages.at(-1)).toMatchObject({
       type: "analysis-mode.companion",
       selectedTurnId: "turn-1",
@@ -1253,7 +1257,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     });
 
     ownerConn.socket.close();
-    await Bun.sleep(40);
+    await until(() => !companion.isActive("sess-comp-ws"), "the end of the companion");
     expect(disconnected.some((item) => item.sessionId === "sess-comp-ws")).toBe(true);
     expect(companion.isActive("sess-comp-ws")).toBe(false);
   });
@@ -1321,9 +1325,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
         },
         async waitUntilConnected() {},
         async sendFunctionOutput() {},
-        closeCall() {
-          return true;
-        },
+        closeCall() {},
         closeAll() {},
         isAnalysisMode() {
           return analysisActive;
@@ -1429,7 +1431,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       forget: false,
       source: "ui",
     });
-    await Bun.sleep(50);
+    await until(() => conn1.companionFrames.at(-1)?.active, "the companion");
 
     const firstFrame = conn1.companionFrames.at(-1) as
       | {
@@ -1444,12 +1446,15 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     expect(firstFrame?.live.boundToolCount).toBeGreaterThan(0);
 
     conn1.socket.close();
-    await Bun.sleep(50);
+    await until(
+      () => !runtime.analysisCompanion.isActive("sess-reconnect-s5"),
+      "the end of the companion",
+    );
     expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(false);
 
-    const conn2 = await connectControl("resume", "desktop-2");
+    const conn2 = await connectControl("resume", "desktop-1");
     expect(conn2.epoch).toBeGreaterThan(conn1.epoch);
-    await Bun.sleep(60);
+    await until(() => conn2.companionFrames.at(-1)?.active, "the companion again");
 
     expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(true);
     const resumedFrame = conn2.companionFrames.at(-1) as
@@ -1476,8 +1481,11 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       ok: true,
     });
     conn2.socket.close();
-    await Bun.sleep(50);
-    const mismatch = await connectControl("resume", "admin-as-android", "android");
+    await until(
+      () => !runtime.analysisCompanion.isActive("sess-reconnect-s5"),
+      "the end of the companion",
+    );
+    const mismatch = await connectControl("resume", "desktop-1", "android");
     expect(
       await mismatch.sendSelect({
         type: "analysis-mode.select",
@@ -1493,7 +1501,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       querySeq: 1,
       analysisEpoch: resumedFrame!.analysisEpoch,
     });
-    await Bun.sleep(50);
+    await roundTrip(mismatch.socket);
     expect(mismatch.companionFrames.map((frame) => frame.revision)).toEqual([]);
     expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(false);
   });

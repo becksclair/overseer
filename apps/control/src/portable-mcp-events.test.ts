@@ -4,6 +4,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { arrival, until } from "@overseer/test-support";
 import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -525,7 +527,7 @@ test("sniffs capabilities.events on both application/json and text/event-stream 
       await fixture.cleanup();
     }
   }
-}, 15_000);
+});
 
 test("listEvents treats JSON-RPC -32601 (Method not found) as unsupported without throwing", async () => {
   // Case 1: Server does NOT advertise capabilities.events; refresh: true probes once and handles -32601.
@@ -568,7 +570,7 @@ test("listEvents treats JSON-RPC -32601 (Method not found) as unsupported withou
   } finally {
     await fixture2.cleanup();
   }
-}, 15_000);
+});
 
 test("subscribeEvent validates inputSchema, attaches Mcp-Name header, parses wire response, and enforces webhook delivery", async () => {
   using server = startMockEventsHttpServer({ responseMode: "sse" });
@@ -683,7 +685,7 @@ test("subscribeEvent validates inputSchema, attaches Mcp-Name header, parses wir
   } finally {
     await nonWebhookFixture.cleanup();
   }
-}, 15_000);
+});
 
 test("subscribeEvent registers delivery.secret for protection and never leaks it even if the server echoes it in errors", async () => {
   const secret = "whsec_top_secret_do_not_leak_8675309";
@@ -728,7 +730,7 @@ test("subscribeEvent registers delivery.secret for protection and never leaks it
   } finally {
     await fixture.cleanup();
   }
-}, 15_000);
+});
 
 test("unsubscribeEvent sends Mcp-Name header, handles {} idempotently, works even for events absent from catalog, and fails closed after grant invalidation", async () => {
   using server = startMockEventsHttpServer();
@@ -775,7 +777,7 @@ test("unsubscribeEvent sends Mcp-Name header, handles {} idempotently, works eve
   } finally {
     await fixture.cleanup();
   }
-}, 15_000);
+});
 
 test("callReadOnlyTool and callTool({ readOnlyOnly: true }) allow readOnlyHint tools and refuse non-read-only or unannotated tools even under full_access", async () => {
   using server = startMockEventsHttpServer();
@@ -842,12 +844,16 @@ test("callReadOnlyTool and callTool({ readOnlyOnly: true }) allow readOnlyHint t
   } finally {
     await fixture.cleanup();
   }
-}, 15_000);
+});
 
 test("in-flight event RPCs protect connections from idle eviction, restore idle timer after completion, and respect AbortSignal", async () => {
+  using timers = stoppedClock();
+  const answer = Promise.withResolvers<void>();
   using server = startMockEventsHttpServer({
     subscribeHandler: async () => {
-      await Bun.sleep(1_250);
+      // The second one never gets an answer.
+      if (server.counts().subscribeCount > 1) await new Promise(() => {});
+      await answer.promise;
       return {
         resultType: "complete",
         id: "sub_slow_1",
@@ -861,7 +867,7 @@ test("in-flight event RPCs protect connections from idle eviction, restore idle 
   const fixture = await createPoolFixture(server.url, { idleTtlMs: 1_000 });
   try {
     // Slow subscribe outlives idleTtlMs (1000ms) while in-flight without being evicted.
-    const slowSub = await fixture.pool.subscribeEvent(fixture.id, {
+    const pending = fixture.pool.subscribeEvent(fixture.id, {
       name: "whatsapp.chat_activity",
       delivery: {
         mode: "webhook",
@@ -869,6 +875,10 @@ test("in-flight event RPCs protect connections from idle eviction, restore idle 
         secret: "whsec_slow_inflight_secret",
       },
     });
+    await until(() => server.counts().subscribeCount === 1, "the subscription to arrive");
+    await timers.pass(1_250);
+    answer.resolve();
+    const slowSub = await pending;
     expect(slowSub.id).toBe("sub_slow_1");
     expect(slowSub.cursor).toBe("cur-1");
     expect(slowSub.truncated).toBe(true);
@@ -888,7 +898,8 @@ test("in-flight event RPCs protect connections from idle eviction, restore idle 
       },
       { signal: controller.signal },
     );
-    setTimeout(() => controller.abort(), 100);
+    await until(() => server.counts().subscribeCount === 2, "the second one to arrive");
+    controller.abort();
     await expect(abortedPromise).rejects.toThrow("aborted");
 
     // Pre-aborted signal fails immediately before hitting the wire.
@@ -908,12 +919,12 @@ test("in-flight event RPCs protect connections from idle eviction, restore idle 
     expect(server.counts().unsubscribeCount).toBe(unsubBefore);
 
     // Once no calls are in flight, the restored idle timer evicts the connection after idleTtlMs.
-    await Bun.sleep(1_250);
-    expect(fixture.pool.activeConnectionCount()).toBe(0);
+    await timers.pass(1_000);
+    await until(() => fixture.pool.activeConnectionCount() === 0, "the idle connection to close");
   } finally {
     await fixture.cleanup();
   }
-}, 15_000);
+});
 
 test("normalizeEventCatalog enforces cardinality and uniqueness, and stdio sniffer detects capabilities.events", async () => {
   const duplicate = [WHATSAPP_EVENTS[0]!, WHATSAPP_EVENTS[0]!];
@@ -1036,16 +1047,14 @@ test("sniffing an open streaming SSE initialize response does not deadlock", asy
     },
   });
 
-  const response = await Promise.race([
+  const response = await arrival(
     wrappedFetch("http://127.0.0.1/mcp", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
     }),
-    Bun.sleep(1_500).then(() => {
-      throw new Error("SSE initialize sniff deadlocked waiting on tee cancel");
-    }),
-  ]);
+    "the SSE initialize response",
+  );
   expect(detected).toBe(true);
   // Consumer branch still reads the original SSE payload cleanly.
   const reader = response.body!.getReader();
@@ -1053,7 +1062,7 @@ test("sniffing an open streaming SSE initialize response does not deadlock", asy
   expect(new TextDecoder().decode(firstChunk.value)).toContain('"events":{}');
   streamController?.close();
   await reader.cancel();
-}, 5_000);
+});
 
 test("does not serve stale eventCache after grant re-enable or when server stops advertising events", async () => {
   using server = startMockEventsHttpServer({ responseMode: "json" });
@@ -1091,13 +1100,15 @@ test("does not serve stale eventCache after grant re-enable or when server stops
   } finally {
     await fixture.cleanup();
   }
-}, 15_000);
+});
 
 test("event RPCs with explicit timeoutMs above defaultCallTimeoutMs are not cut off by fetch deadline", async () => {
+  using timers = stoppedClock();
+  const answer = Promise.withResolvers<void>();
   using server = startMockEventsHttpServer({
     responseMode: "json",
     subscribeHandler: async () => {
-      await Bun.sleep(1_300);
+      await answer.promise;
       return {
         resultType: "complete",
         id: "sub_slow",
@@ -1108,7 +1119,7 @@ test("event RPCs with explicit timeoutMs above defaultCallTimeoutMs are not cut 
   });
   const fixture = await createPoolFixture(server.url, { defaultCallTimeoutMs: 1_000 });
   try {
-    const res = await fixture.pool.subscribeEvent(
+    const pending = fixture.pool.subscribeEvent(
       fixture.id,
       {
         name: "whatsapp.send_failed",
@@ -1120,8 +1131,12 @@ test("event RPCs with explicit timeoutMs above defaultCallTimeoutMs are not cut 
       },
       { timeoutMs: 4_000 },
     );
+    await until(() => server.counts().subscribeCount === 1, "the subscription to arrive");
+    await timers.pass(1_300);
+    answer.resolve();
+    const res = await pending;
     expect(res.id).toBe("sub_slow");
   } finally {
     await fixture.cleanup();
   }
-}, 15_000);
+});

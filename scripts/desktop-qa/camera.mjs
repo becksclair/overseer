@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { openConversation } from "./conversation.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -145,7 +146,7 @@ export function installMainStandIns({ ipcMain }) {
   ipcMain.handle("openai-create-call", () => ({ available: true, answerSdp: "v=0\r\n" }));
 }
 
-export async function proveCamera({ app, page, selectQaSession, useTheme }) {
+export async function proveCamera({ app, page, useTheme }) {
   await mkdir("test-results", { recursive: true });
   const shots = [];
   const shot = async (name, target = page) => {
@@ -171,8 +172,7 @@ export async function proveCamera({ app, page, selectQaSession, useTheme }) {
   const fps = process.argv.includes("--admin-30fps") ? 30 : 10;
   await page.addInitScript(installPageStandIns, fps);
   await page.reload();
-  await page.getByRole("button", { name: "Sessions", exact: true }).click();
-  await selectQaSession(page, true);
+  await openConversation(page);
 
   const startCall = async () => {
     await voice.click();

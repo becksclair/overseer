@@ -41,7 +41,6 @@ import {
   type AndroidEnrollmentQr,
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
-import { installPanelScrollbar } from "./panel-scrollbar.ts";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -54,7 +53,6 @@ import {
 } from "./device-management.ts";
 
 type Panel =
-  | "sessions"
   | "settings"
   | "phone-line"
   | "devices"
@@ -62,6 +60,7 @@ type Panel =
   | "plugins"
   | "onepassword"
   | "standing"
+  | "history"
   | "workers"
   | "usage";
 
@@ -776,7 +775,6 @@ function DesktopShell() {
 
 const root = document.querySelector("#app-chrome-root");
 if (!root) throw new Error("Desktop app chrome root is missing");
-installPanelScrollbar();
 createRoot(root).render(<DesktopShell />);
 onAppearanceChoice((next) => window.overseer.appearance.set(next));
 
@@ -791,6 +789,7 @@ document.addEventListener("click", (event) => {
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-onepassword]")) setPanel("onepassword");
   else if (target.closest("[data-open-standing]")) setPanel("standing");
+  else if (target.closest("[data-open-history]")) setPanel("history");
   else if (target.closest("[data-open-workers]")) setPanel("workers");
   else if (target.closest("[data-open-usage]")) setPanel("usage");
 });

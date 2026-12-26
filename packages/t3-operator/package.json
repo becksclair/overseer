@@ -4,11 +4,14 @@
   "type": "module",
   "exports": "./src/index.ts",
   "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc -b"
+    "build": "../../node_modules/.bin/tsc -b",
+    "typecheck": "../../node_modules/.bin/tsc -b"
   },
   "dependencies": {
     "@overseer/operator-contract": "workspace:*",
     "@overseer/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@overseer/test-support": "workspace:*"
   }
 }

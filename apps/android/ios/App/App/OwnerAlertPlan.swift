@@ -3,7 +3,7 @@ import Foundation
 /// What `GET /v1/alerts` answers. `reminders`, `items` and `pendingDecisions` leave out what this
 /// iPad reported as shown. `due` lists every due reminder, and `scheduled` the next ones.
 struct OwnerAlertList: Decodable {
-  struct Item: Decodable { let itemId: String, job: String? }
+  struct Item: Decodable { let itemId: String, errandId: String?, job: String? }
   struct Card: Decodable { let cardId: String, revision: Int }
   struct Reminder: Decodable { let id: String }
   struct Due: Decodable { let id: String, reminderId: String, title: String, dueAt: String }
@@ -88,7 +88,9 @@ struct OwnerAlertPlan {
         case "finished": "A job you handed over is finished."
         case "failed": "A job you handed over could not be finished."
         case "needs_decision": "A job you handed over needs your decision."
-        default: "A phone errand has a result for you."
+        default:
+          item.errandId == nil
+            ? "Open Overseer to review this update." : "A phone errand has a result for you."
         }
       add("item:" + item.itemId, body, delivered.union(earlier), ["itemId": item.itemId])
     }

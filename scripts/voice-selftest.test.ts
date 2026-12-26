@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   configureNowFollowupWrite,
   NOW_FOLLOWUP_NOTE_PATH,
 } from "../apps/control/src/now-followup-tool.ts";
+import { Ledger } from "../apps/control/src/ledger.ts";
 import { paCalendarCreateEventToolName } from "../apps/control/src/phone-calendar-tools.ts";
 import { PhoneLinePassphraseStore } from "../apps/control/src/phone-line-passphrase.ts";
 import {
@@ -28,6 +29,7 @@ import {
   concatStereoWavs,
   countAssistantTurnsFromTrace,
   countExpectedRecordingSegments,
+  createTimeline,
   DEFAULT_PARTNER_VOICES,
   dtmfPartnerBridgeCue,
   FEMALE_PARTNER_VOICES,
@@ -40,6 +42,9 @@ import {
   modelBrainEffort,
   paidExtras,
   parseVoiceSelftestOptions,
+  copySignIns,
+  readBrainEvidence,
+  partnerDelegationAnswer,
   partnerSessionPayload,
   partnerSilentSince,
   placeCall,
@@ -306,6 +311,37 @@ test("keeps the English partner framing and plain voice for Kate", () => {
   expect(payload.session.input[0]?.content[0]?.text).toBe(
     "Kate just picked up and said hello. Open the call in character now.",
   );
+});
+
+test("a partner is told to hand nothing on, and waits before it would say it will", () => {
+  const { session } = partnerSessionPayload({ brief: "You are drawing.", voice: "willow" });
+  expect(session.delegation).toEqual({ type: "client", acknowledgement_delay_ms: 800 });
+  expect(session.instructions).toContain("never delegate");
+});
+
+test("what a partner does hand on is answered, which calls off its acknowledgement", () => {
+  const sent: unknown[] = [];
+  let listener: ((message: { data: string }) => void) | undefined;
+  const window = {
+    __partnerEvents: {
+      addEventListener: (_type: string, added: NonNullable<typeof listener>) =>
+        void (listener = added),
+      send: (data: string) => void sent.push(JSON.parse(data)),
+    },
+  };
+  new Function("window", `return ${partnerDelegationAnswer("Nobody to hand it to.")}`)(window);
+  listener!({ data: JSON.stringify({ type: "session.output_transcript.delta", delta: "Hi" }) });
+  listener!({
+    data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "item_1" } }),
+  });
+  expect(sent).toEqual([
+    {
+      type: "session.thinking.append",
+      event_id: "partner_unheard_item_1",
+      delegation_id: "item_1",
+      content: "Nobody to hand it to.",
+    },
+  ]);
 });
 
 test("defaults Spanish partner voice to Dani Valencia Vivo and English to willow", () => {
@@ -1405,6 +1441,20 @@ test("phone tools telemetry records every event kind and scrubs passphrases befo
   }
 });
 
+test("a run that the environment can serve starts without a daemon.env", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-no-env-"));
+  try {
+    const envPath = join(dir, "daemon.env");
+    await expect(loadSelftestBrainEnv({ envPath })).rejects.toThrow("was not found");
+    expect(await loadSelftestBrainEnv({ envPath, optional: true })).toEqual({});
+    // One that is there but cannot be read is still an error.
+    await mkdir(envPath);
+    await expect(loadSelftestBrainEnv({ envPath, optional: true })).rejects.toThrow("EISDIR");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allowlisted Brain/Fireworks vars without leaking prod config", async () => {
   expect(parseVoiceSelftestOptions(["--say", "Hi"]).withBrain).toBe(false);
   expect(parseVoiceSelftestOptions(["--say", "Hi", "--with-brain"]).withBrain).toBe(true);
@@ -1626,4 +1676,113 @@ test("what a call spends besides the voices is kept apart by who is paid", () =>
   extras.addLedger(ledger);
   expect(extras.spent.openaiUsd).toBeCloseTo(0.03);
   expect(extras.spent.otherUsd).toBeCloseTo(0.03);
+});
+
+test("a run reads the spoken turns that the chat keeps inside a call card", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "overseer-timeline-"));
+  try {
+    const path = join(folder, "ledger.sqlite");
+    const ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop");
+    const say = (eventId: string, type: "UserTurnFinal" | "AssistantTurnFinal", text: string) =>
+      ledger.appendEvent("voice-1", epoch, {
+        eventId,
+        source: "openai",
+        ingestionPolicy: "eligible",
+        type,
+        payload: { turnId: eventId, text },
+      });
+    const read = createTimeline(path, "Marta");
+    say("voice:leg:assistant:0", "AssistantTurnFinal", "Hola.");
+    const opening = read([]);
+    expect(opening).toEqual([{ label: "Marta", text: "Hola.", kind: "voice" }]);
+
+    say("voice:leg:user:900", "UserTurnFinal", "The nine o'clock one.");
+    say("typed", "UserTurnFinal", "Typed, so the page shows it.");
+    const typed = {
+      id: "typed",
+      label: "You",
+      text: "Typed, so the page shows it.",
+      kind: "voice",
+    };
+    expect(
+      read([typed])
+        .slice(opening.length)
+        .map(({ text }) => text),
+    ).toEqual(["The nine o'clock one.", typed.text]);
+    expect(read([typed])).toHaveLength(3);
+
+    // What a poll finds together follows the order it was said, with a card behind the row above it.
+    say("typed-first", "UserTurnFinal", "Typed first.");
+    await Bun.sleep(5);
+    say("voice:leg:user:1800", "UserTurnFinal", "Said second.");
+    const first = { ...typed, id: "typed-first", text: "Typed first." };
+    const card = { id: "call:1", label: "Voice call", text: "", kind: "voice" };
+    expect(
+      read([typed, first, card])
+        .slice(3)
+        .map(({ label, text }) => text || label),
+    ).toEqual(["Typed first.", "Voice call", "Said second."]);
+    ledger.close();
+  } finally {
+    await rm(folder, { recursive: true });
+  }
+});
+
+const askedOn = (more: string[], platform = "linux") =>
+  parseVoiceSelftestOptions(["--say", "Hello", ...more], false, platform);
+
+test("the program tool is asked for by name, behind the wall and never beside a secret", () => {
+  expect(askedOn([]).programTool).toBe(false);
+  expect(askedOn(["--program-tool"]).programTool).toBe(true);
+  expect(() =>
+    askedOn(["--program-tool", "--seed-plugins-from", "/somewhere", "--seed-plugin", "one"]),
+  ).toThrow("never goes with --seed-plugins-from");
+  expect(() => askedOn(["--program-tool", "--apparition-lab", "/somewhere"])).toThrow(
+    "never goes with --apparition-lab",
+  );
+  expect(() => askedOn(["--program-tool"], "darwin")).toThrow("only Linux");
+  expect(askedOn([], "darwin").programTool).toBe(false);
+});
+
+test("real sign-ins are copied only for the plugins a run names", async () => {
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--seed-plugins-from", "/somewhere"]),
+  ).toThrow("--seed-plugin");
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-signins-"));
+  try {
+    const [from, into] = [join(dir, "from"), join(dir, "into")];
+    await mkdir(join(from, "oauth"), { recursive: true });
+    for (const plugin of ["asked-for", "another"])
+      await writeFile(join(from, "oauth", `${plugin}.json`), JSON.stringify({ plugin }), {
+        mode: 0o600,
+      });
+    await copySignIns(from, into, ["asked-for", "with-none-kept"]);
+    expect(await readdir(join(into, "oauth"))).toEqual(["asked-for.json"]);
+    // The daemon reads a sign-in only where nobody else can.
+    expect((await stat(join(into, "oauth", "asked-for.json"))).mode & 0o077).toBe(0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a link a daemon left where its evidence is read is not followed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-links-"));
+  try {
+    const [home, outside] = [join(dir, "home"), join(dir, "outside")];
+    await mkdir(home);
+    await mkdir(outside);
+    await writeFile(join(outside, "diagnostics-1.jsonl"), '{"seq":1}\n');
+    const database = join(home, "ledger.sqlite");
+    using ledger = new Database(database);
+    ledger.run("CREATE TABLE brain_transcript_entries (kind, payload, committed_at)");
+    ledger.run("CREATE TABLE usage_events (id)");
+    await expect(readBrainEvidence(home, database)).resolves.toMatchObject({
+      log: [],
+    });
+    await symlink(outside, join(home, "diagnostics"));
+    await expect(readBrainEvidence(home, database)).rejects.toThrow("is not followed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

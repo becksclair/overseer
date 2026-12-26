@@ -663,7 +663,6 @@ describe("DOM binding, markup, keyboard, and theme checks", () => {
     expect(ambientCss).toContain("@media (forced-colors: active)");
     expect(ambientCss).toContain("@media (prefers-reduced-motion: reduce)");
     expect(ambientCss).toContain("@media (max-width: 460px)");
-    expect(ambientCss).toContain(".panel-scrollbar");
     expect(ambientCss).toMatch(/\.computer-use-tooltip\s*\{[^}]*z-index:\s*25;/s);
   });
 });

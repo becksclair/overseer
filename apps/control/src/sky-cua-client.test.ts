@@ -546,7 +546,7 @@ describe("the cleanup child", () => {
     ]);
     expect(compiled.stderr.toString()).not.toContain("error:");
     expect(compiled.exitCode).toBe(0);
-  }, 120_000);
+  });
   afterAll(() => rmSync(work, { recursive: true, force: true }));
 
   const daemons: [string, string[]][] = [
@@ -593,7 +593,6 @@ describe("the cleanup child", () => {
         held.resolve(undefined);
       }
     },
-    20_000,
   );
 
   test("ends with a capture that needs no cleanup", async () => {

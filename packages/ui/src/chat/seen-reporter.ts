@@ -4,36 +4,48 @@ const afterPaint = (run: () => void) =>
 
 /**
  * Tells what the owner had in front of them, as opposed to what the app only received: the newest
- * event, once it was painted while `showing()` says that the end of the conversation is in view.
+ * event of each leg, once it was painted while `showing()` says that the end of the conversation is
+ * in view.
  */
 export function createSeenReporter(options: {
   showing: () => boolean;
-  report: (sessionId: string, sequence: number) => void;
+  /** Resolves with whether it was delivered. What was not is reported with the next check. */
+  report: (sessionId: string, sequence: number) => Promise<boolean>;
   afterPaint?: (run: () => void) => void;
 }) {
-  let latest: { sessionId: string; sequence: number } | undefined;
-  let reported: typeof latest;
+  /** The newest event of each leg that is still to be reported. */
+  let latest = new Map<string, number>();
   let waiting = false;
-  /** Call it whenever the conversation may have come into view. */
+
+  async function deliver(sessionId: string, sequence: number) {
+    const from = latest;
+    if (from.get(sessionId) === sequence) from.delete(sessionId);
+    if (await options.report(sessionId, sequence).catch(() => false)) return;
+    if ((from.get(sessionId) ?? 0) < sequence) from.set(sessionId, sequence);
+  }
+  /** Call it whenever the conversation may have come into view, and with each new connection. */
   function check() {
-    if (waiting || !latest || latest === reported || !options.showing()) return;
+    if (waiting || !latest.size || !options.showing()) return;
     waiting = true;
-    const shown = latest;
+    const shown = Array.from(latest);
     (options.afterPaint ?? afterPaint)(() => {
       waiting = false;
-      if (shown.sessionId === latest?.sessionId && options.showing()) {
-        reported = shown;
-        options.report(shown.sessionId, shown.sequence);
-      }
-      if (latest !== shown) check();
+      if (options.showing())
+        for (const [sessionId, sequence] of shown)
+          if (latest.has(sessionId)) void deliver(sessionId, sequence);
+      check();
     });
   }
   return {
     check,
     /** Call it once the event was handed to the conversation. */
     received(sessionId: string, sequence: number) {
-      latest = { sessionId, sequence };
+      latest.set(sessionId, sequence);
       check();
+    },
+    /** The chat does not show any of it any more. */
+    clear() {
+      latest = new Map();
     },
   };
 }

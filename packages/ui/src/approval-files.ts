@@ -5,8 +5,11 @@ import {
 } from "@overseer/protocol";
 
 export type ApprovalFiles = {
-  /** Loads an attached file of the card on screen, by its place in the message. */
-  load(approvalId: string, index: number): Promise<Uint8Array<ArrayBuffer>>;
+  /**
+   * Loads an attached file of the card on screen, by its place in the message. A card of another
+   * device names the leg that asked.
+   */
+  load(approvalId: string, index: number, sessionId?: string): Promise<Uint8Array<ArrayBuffer>>;
   handleMessage(message: unknown): boolean;
 };
 
@@ -44,8 +47,7 @@ export function createApprovalFiles(transport: {
   }
 
   return {
-    async load(approvalId, index) {
-      const sessionId = transport.sessionId();
+    async load(approvalId, index, sessionId = transport.sessionId()) {
       if (!sessionId) throw new Error("Overseer is not connected.");
       const parts: Uint8Array<ArrayBuffer>[] = [];
       let offset: number | undefined = 0;

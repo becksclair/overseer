@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
 import type { VoiceLocale } from "@overseer/protocol";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "./live-session-rate-limit.ts";
 import { generateOpenAiVoicePreview } from "./voice-preview.ts";
 
@@ -77,7 +79,7 @@ const preview = (
 ) =>
   generateOpenAiVoicePreview(
     { apiKey: API_KEY, voice: "marin", language: "en", ...input },
-    { url, timeoutMs: 1_000, closeGraceMs: 50, ...timing },
+    { url, timeoutMs: GIVE_UP_MS, closeGraceMs: 50, ...timing },
   );
 
 const speakLine =
@@ -132,12 +134,14 @@ test("returns the whole line without the silence around it", async () => {
 });
 
 test("advances the session with silent 20 ms frames only", async () => {
-  const live = provider((send) => setTimeout(() => speakLine()(send), 120));
+  const frames = () => live.received.filter(({ type }) => type === "session.input_audio.append");
+  const live = provider(async (send) => {
+    await until(() => frames().length > 2, "the first frames");
+    speakLine()(send);
+  });
   await preview(live.url);
 
-  const frames = live.received.filter(({ type }) => type === "session.input_audio.append");
-  expect(frames.length).toBeGreaterThan(2);
-  for (const frame of frames) expect(Buffer.from(frame.audio, "base64")).toEqual(pcm(20));
+  for (const frame of frames()) expect(Buffer.from(frame.audio, "base64")).toEqual(pcm(20));
 });
 
 test("a pause between clauses does not end the sample", async () => {
@@ -213,8 +217,14 @@ test.each<[string, (send: Send, drop: () => void) => unknown, string]>([
     "ended early",
   ],
 ])("rejects %s", async (_name, script, message) => {
+  using timers = stoppedClock();
   const live = provider(script);
-  expect((await failure(preview(live.url, {}, { timeoutMs: 250 }))).message).toContain(message);
+  const failing = failure(preview(live.url, {}, { timeoutMs: 250 }));
+  if (message === "timed out") {
+    await until(() => live.received.length, "the session to start");
+    await timers.pass(250);
+  }
+  expect((await failing).message).toContain(message);
   await live.closed;
 });
 

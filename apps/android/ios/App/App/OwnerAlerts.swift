@@ -121,7 +121,7 @@ import UIKit
   private func sync(_ device: Enrollment) async throws {
     let status = await center.notificationSettings().authorizationStatus
     guard status == .authorized || status == .provisional else { return }
-    let (data, _) = try await DeviceAPI.perform(device.request("/v1/alerts"))
+    let (data, _) = try await DeviceAPI.perform(device.request("/v1/alerts?cards=1"))
     let alerts = try JSONDecoder().decode(OwnerAlertList.self, from: data)
     let plan = OwnerAlertPlan(
       alerts, delivered: Set(await center.deliveredNotifications().map(\.request.identifier)),

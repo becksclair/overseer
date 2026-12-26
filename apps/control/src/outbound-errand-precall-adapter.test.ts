@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { createDaemonPreCallSources, type DaemonOutboundResearchDeps } from "./outbound-errand.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { runFastPreCallResearch } from "./precall-research.ts";
+
+ownClock();
 
 const OWNER_PHONE = "+34669910242";
 const OWNER_DIGITS = "34669910242";
@@ -120,8 +124,8 @@ describe("createDaemonPreCallSources", () => {
       getOwnerPhoneNumbers: () => [OWNER_PHONE],
     });
 
-    const places = await sources.places!(makeQuery(), AbortSignal.timeout(2_000));
-    const publicWeb = await sources.public_web!(makeQuery(), AbortSignal.timeout(2_000));
+    const places = await sources.places!(makeQuery(), AbortSignal.timeout(GIVE_UP_MS));
+    const publicWeb = await sources.public_web!(makeQuery(), AbortSignal.timeout(GIVE_UP_MS));
 
     expect(placeQueries).toEqual([VENUE]);
     expect(webQueries).toEqual([`${VENUE} phone number opening hours`]);
@@ -178,7 +182,7 @@ describe("createDaemonPreCallSources", () => {
       getOwnerPhoneNumbers: () => [OWNER_PHONE],
     });
 
-    const places = await sources.places!(makeQuery(), AbortSignal.timeout(2_000));
+    const places = await sources.places!(makeQuery(), AbortSignal.timeout(GIVE_UP_MS));
     expect(places).toEqual([]);
     expect(publicWebCalls).toBe(0);
     expect(fetchBodies).toHaveLength(1);
@@ -251,7 +255,7 @@ describe("createDaemonPreCallSources", () => {
       getOwnerPhoneNumbers: () => [OWNER_PHONE],
     });
 
-    const signal = AbortSignal.timeout(2_000);
+    const signal = AbortSignal.timeout(GIVE_UP_MS);
     await sources.hindsight!.recall(`${VENUE} — ${PRIVATE_GOAL}`, signal, VENUE);
     const emailHits = await sources.email!(makeQuery(), signal);
     const whatsappHits = await sources.whatsapp!(makeQuery(), signal);
@@ -324,7 +328,7 @@ describe("createDaemonPreCallSources", () => {
       getOwnerPhoneNumbers: () => [OWNER_PHONE],
     });
 
-    const signal = AbortSignal.timeout(2_000);
+    const signal = AbortSignal.timeout(GIVE_UP_MS);
     const goalOnlyQuery = {
       goal: PRIVATE_GOAL,
       phoneNumber: OWNER_PHONE,
@@ -376,7 +380,7 @@ describe("createDaemonPreCallSources", () => {
     });
     const recalled = await productionSources.hindsight!.recall(
       `${VENUE} — ${PRIVATE_GOAL}`,
-      AbortSignal.timeout(2_000),
+      AbortSignal.timeout(GIVE_UP_MS),
       VENUE,
     );
     expect(invokedTools).toEqual(["memory_recall"]);
@@ -414,7 +418,7 @@ describe("createDaemonPreCallSources", () => {
     });
     const fixtureRecalled = await fixtureSources.hindsight!.recall(
       `${VENUE} — ${PRIVATE_GOAL}`,
-      AbortSignal.timeout(2_000),
+      AbortSignal.timeout(GIVE_UP_MS),
       VENUE,
     );
     expect(fixtureRecalled).toEqual([{ id: "fixture-1", text: `${VENUE} fixture fact` }]);
@@ -433,7 +437,7 @@ describe("createDaemonPreCallSources", () => {
     expect(
       await inactiveFixtureSources.hindsight!.recall(
         `${VENUE} — ${PRIVATE_GOAL}`,
-        AbortSignal.timeout(2_000),
+        AbortSignal.timeout(GIVE_UP_MS),
         VENUE,
       ),
     ).toEqual([]);
@@ -827,7 +831,7 @@ describe("createDaemonPreCallSources", () => {
         now: () => fixedNow,
         perSourceTimeoutMs: 2_000,
         totalTimeoutMs: 4_000,
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.timeout(GIVE_UP_MS),
       },
     );
 

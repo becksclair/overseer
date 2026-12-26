@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { createMcpEventsFetch } from "./portable-mcp-events.ts";
 
@@ -83,7 +84,7 @@ unixTest("the MCP SDK sends an authenticated camera call to the private socket",
         requestInit: { headers: { authorization: "Bearer dummy" } },
         fetch: createMcpEventsFetch({
           baseFetch: preferLocalCamKontrol(id, target, remote, home),
-          timeoutMs: 2000,
+          timeoutMs: GIVE_UP_MS,
           onEventsCapability: () => {},
         }),
       });
@@ -95,6 +96,35 @@ unixTest("the MCP SDK sends an authenticated camera call to the private socket",
       }
       expect(received).toEqual([["POST", "http://camera.heliasar.com/mcp", "Bearer dummy", rpc]]);
       expect(remote).not.toHaveBeenCalled();
+    },
+  );
+});
+
+unixTest("a cancelled call leaves the socket to the others", async () => {
+  const asked = Promise.withResolvers<void>();
+  const answered = Promise.withResolvers<Response>();
+  let calls = 0;
+  await withSocket(
+    () => {
+      calls += 1;
+      if (calls !== 2) return new Response("local");
+      asked.resolve();
+      return answered.promise;
+    },
+    async (home) => {
+      const remote = mock(async () => new Response("remote"));
+      const route = preferLocalCamKontrol(id, target, remote, home);
+      await route(target.url, initialize);
+      const cancelled = new AbortController();
+      const cut = route(target.url, { ...move, signal: cancelled.signal });
+      cut.catch(() => {});
+      await asked.promise;
+      cancelled.abort(new Error("No longer needed"));
+      await expect(cut).rejects.toThrow("No longer needed");
+      expect(await (await route(target.url, move)).text()).toBe("local");
+      expect(calls).toBe(3);
+      expect(remote).not.toHaveBeenCalled();
+      answered.resolve(new Response("too late"));
     },
   );
 });

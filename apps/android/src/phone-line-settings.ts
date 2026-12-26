@@ -168,16 +168,6 @@ export function androidPhoneLinePersonasForPicker(
   return publicOnes;
 }
 
-export function androidPrivatePersonasForPicker(
-  personas: readonly AndroidPhoneLinePersonaOption[],
-  selectedId?: string,
-): AndroidPhoneLinePersonaOption[] {
-  const privateOnes = personas.filter(
-    (item) => item.audience !== "public" || item.id === selectedId,
-  );
-  return privateOnes.length > 0 ? privateOnes : [...personas];
-}
-
 export function validateAndroidOwnerPhoneNumber(
   raw: string,
   existing: readonly string[],

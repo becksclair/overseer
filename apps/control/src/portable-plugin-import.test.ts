@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { installPortablePlugin, planPortablePluginImport } from "./portable-plugin-import.ts";
 import { ContainedDirectory } from "./contained-directory.ts";
 import { agentManifest, manifestPaths } from "./portable-plugins-schema.ts";
@@ -40,7 +41,7 @@ function fixture() {
         env: { HOME: home, PATH: process.env.PATH, OVERSEER_DATABASE: ledger },
         stdout: "pipe",
         stderr: "pipe",
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(GIVE_UP_MS),
       });
       const [stdout, stderr, status] = await Promise.all([
         new Response(child.stdout).text(),
@@ -315,7 +316,7 @@ test("only deliberate desktop imports offer bounded, pinned command drafts offli
   chmodSync(dir, 0o700);
   rmSync(join(dir, ".overseer-commands.json"));
   expect(JSON.parse((await list()).stdout)).toEqual([]);
-}, 20000);
+});
 
 test("desktop import aborts before publication on a command change during staging", async () => {
   using local = fixture();
@@ -385,7 +386,7 @@ test("desktop capacity is checked at preview and publication without hiding earl
   expect(JSON.parse((await local.cli("desktop-commands", commands[255].id)).stdout)).toBe(
     "Fixture",
   );
-}, 20000);
+});
 
 test("concurrent desktop imports cannot both reserve the last package slot", async () => {
   using local = fixture();
@@ -412,7 +413,7 @@ test("concurrent desktop imports cannot both reserve the last package slot", asy
   const missing = plans.find((candidate) => !existsSync(candidate.destination))!;
   await expect(plan(missing.manifest.name)).rejects.toThrow("256 packages");
   expect(JSON.parse((await local.cli("desktop-commands")).stdout)).toHaveLength(1);
-}, 20000);
+});
 
 test("one selected skill and a same-named command have independent desktop previews", async () => {
   using local = fixture();
@@ -459,7 +460,7 @@ test("one selected skill and a same-named command have independent desktop previ
   expect(JSON.parse((await local.cli("desktop-commands", command.id)).stdout)).toBe(
     "Run a comparison",
   );
-}, 20000);
+});
 
 test("desktop skill selection requires one exact catalogued file and a stable private copy", async () => {
   using local = fixture();
@@ -499,7 +500,7 @@ test("desktop skill selection requires one exact catalogued file and a stable pr
   expect((await read()).status).toBe(1);
   chmodSync(join(original.destination, ".overseer-skill.json"), 0o644);
   expect(await list()).toEqual([]);
-}, 20000);
+});
 
 test("skill-only import rejects a package name the desktop chooser cannot list", async () => {
   using local = fixture();

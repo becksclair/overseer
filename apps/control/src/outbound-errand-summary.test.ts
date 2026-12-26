@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
 import type { EventEnvelope, PhoneErrandMandate } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+
+ownClock();
 
 const venueName = "Taberna del Mar";
 const phoneNumber = "+34960000000";
@@ -140,7 +143,7 @@ async function finish(call: {
     });
     expect(settled?.errandId).toBe(placed.errandId);
   }
-  const items = ledger.phoneErrands.listInboxItems();
+  const items = ledger.phoneErrands.listInboxItems({ nowIso: now });
   const inbox = items.find((item) => !call.callback || item.kind === "callback_update")!;
   return {
     message: messages.at(call.callback ? 1 : 0) ?? "",

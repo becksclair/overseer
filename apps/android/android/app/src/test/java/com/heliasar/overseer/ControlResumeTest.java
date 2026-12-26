@@ -16,8 +16,11 @@ public class ControlResumeTest {
         assertEquals(1, coPresence.getInt("pluginApprovalCards"));
         assertEquals(1, coPresence.getInt("messageApprovalCards"));
         assertEquals(1, coPresence.getInt("chatApprovalCards"));
+        assertEquals(1, coPresence.getInt("chatRepeatWarnings"));
+        assertEquals(1, coPresence.getInt("longApprovalCards"));
         assertEquals(2, coPresence.getInt("approvalFilePreviews"));
         assertEquals(1, coPresence.getInt("draftCards"));
+        assertEquals(1, coPresence.getInt("conversationCards"));
 
         for (String provider : new String[]{"openai", "other"}) {
             var phone = new ControlResume("thread", provider, "new-call", 8).bootstrap("resume", "My Galaxy", wrist);
@@ -25,6 +28,14 @@ public class ControlResumeTest {
             assertEquals("phone", phone.getJSONObject("callDevice").getString("kind"));
             assertEquals("My Galaxy", phone.getJSONObject("callDevice").getString("name"));
         }
+    }
+
+    @Test public void aVisitSaysSoAlsoWhenItReconnects() throws Exception {
+        var visit = new ControlResume("thread", "openai", null, 8, true);
+        assertTrue(visit.bootstrap("resume", "My Galaxy", null).getBoolean("visit"));
+        visit.beginAttempt();
+        assertTrue(visit.bootstrap("resume", "My Galaxy", null).getBoolean("visit"));
+        assertFalse(call.bootstrap("resume", "My Galaxy", null).has("visit"));
     }
 
     @Test public void onlyAFreshOwningSessionAndLiveReadyEnableLockedResume() {
@@ -45,20 +56,6 @@ public class ControlResumeTest {
         silent.ready("thread", 1, false);
         assertFalse(silent.canResume(false, true));
         assertTrue(silent.canResume(true, false));
-    }
-
-    @Test public void onlyALiveTextConnectionStaysWhileAnotherAppIsInFront() {
-        ControlResume typed = new ControlResume("thread", "openai", null, 0);
-        assertFalse(typed.canStayAway());
-        typed.session("thread", "android", "openai", 1);
-        typed.ready("thread", 1, false);
-        assertTrue(typed.canStayAway());
-        typed.beginAttempt();
-        assertFalse(typed.canStayAway());
-
-        call.session("thread", "android", "openai", 1);
-        call.ready("thread", 1, false);
-        assertFalse(call.canStayAway());
     }
 
     @Test public void resumeUsesOnlyTheAppliedCursorAndCurrentServiceForMedia() {

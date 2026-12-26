@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "../../packages/test-support/src/clock.ts";
 import { createOpenAIJudge, JUDGE_MODEL } from "./judge.ts";
 import type { JudgeInput } from "./score.ts";
+
+ownClock();
 
 const input: JudgeInput = {
   question: { id: "pan", kind: "where-now", text: "Where is the pan?" },

@@ -18,6 +18,7 @@ import {
   type IpcMainInvokeEvent,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
+import { createConversationIpc, takenCommand } from "./conversation-ipc.ts";
 import { connectorEventSubscriptionPath } from "./plugin-events-ipc.ts";
 import { handleMediapipeAssetRequest, resolveMediapipeWasmDirs } from "./mediapipe-assets.ts";
 import { handleOnnxAssetRequest, resolveOnnxWasmDirs } from "./onnx-assets.ts";
@@ -30,6 +31,7 @@ import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
 import { desktopCallDevice, watchTimeZone } from "./call-device.ts";
 import { getMacLocation } from "./mac-location.ts";
+import { isMacLocked, lockBeforeStart } from "./mac-lock.ts";
 import {
   captureDesktopRegionSnapshot,
   captureDesktopWindowSnapshot,
@@ -64,8 +66,14 @@ import {
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
 import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle.ts";
-import { alertInstallationId, savedAlerts, startDesktopAlerts } from "./desktop-alerts.ts";
+import {
+  alertInstallationId,
+  type ComputerPresence,
+  savedAlerts,
+  startDesktopAlerts,
+} from "./desktop-alerts.ts";
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
+import { createPickedFiles, type PickedFile } from "./picked-files.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { installLinuxReleaseUpdater } from "./linux-release-updater.ts";
 import {
@@ -86,11 +94,8 @@ import { requestCamera } from "./cam-kontrol.ts";
 import { createCameraFollow } from "./camera-follow.ts";
 import { createCameraHost, type CameraHost } from "./camera-host.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
-import {
-  attachmentSelectionError,
-  attachmentUploadHeaders,
-  uploadedAttachment,
-} from "./attachment-policy.ts";
+import { bootstrapFrame, readBootstrap } from "./control-bootstrap.ts";
+import { attachmentSelectionError, attachmentUploadHeaders } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
   type DesktopControlRoute,
@@ -98,7 +103,6 @@ import {
   readBoundedResponseText,
   resolveDesktopControlRoute,
 } from "./control-routing.ts";
-import { recordedTopicIpc } from "./recorded-topic-ipc.ts";
 import {
   connectionPreferenceView,
   nextConnectionPreference,
@@ -118,7 +122,6 @@ import {
 } from "./main-runtime-computer-use.ts";
 import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
-  approvalFileRequestSchema,
   btwAskCommandSchema,
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
@@ -130,7 +133,6 @@ import {
   PhoneInboxSnapshotSchema,
   problemReportRequestSchema,
   problemReportResultSchema,
-  voiceProviderSchema,
   reminderAckPath,
   reminderResumeRequest,
   voicePreviewRequestSchema,
@@ -143,6 +145,8 @@ type ControlSendResult = {
   outcome?: unknown;
   uncertain?: boolean;
   reason?: string;
+  /** The one of the daemon's refusal, or `disconnected`. */
+  code?: string;
 };
 
 type PendingControlCommand = {
@@ -314,8 +318,7 @@ const desktopMapHost = {
     await shell.openExternal(url);
   },
 };
-// Browsing history disconnects the control socket after replay. Its media stays readable.
-let displayedSessionId: string | undefined;
+const conversationIpc = createConversationIpc(controlHttpRequest);
 let activeRegionCaptureHandler:
   | (() => Promise<{ available: boolean; reason?: string }>)
   | undefined;
@@ -701,18 +704,32 @@ function windowControls() {
   };
 }
 
+const lockAtStart = lockBeforeStart(async () => process.platform === "darwin" && isMacLocked());
+async function computerPresence(): Promise<ComputerPresence> {
+  const wasLockedAtStart = await lockAtStart.isLocked();
+  return {
+    idleSeconds: powerMonitor.getSystemIdleTime(),
+    isLocked: wasLockedAtStart || powerMonitor.getSystemIdleState(60) === "locked",
+    uptimeSeconds: process.uptime(),
+  };
+}
+
 /** Alerts come from the main process, because the owner usually keeps the window closed. */
 function installAlerts(window: BrowserWindow) {
   if (!Notification.isSupported()) return;
   const mac = process.platform === "darwin";
   let stop: (() => void) | undefined;
   window.once("closed", () => stop?.());
-  void alertInstallationId(path.join(app.getPath("userData"), "alerts-installation-id"))
+  const installation = alertInstallationId(
+    path.join(app.getPath("userData"), "alerts-installation-id"),
+  );
+  void installation
     .then((installationId) => {
       if (window.isDestroyed()) return;
       stop = startDesktopAlerts({
         installationId,
         request: controlHttpRequest,
+        presence: computerPresence,
         saved: savedAlerts(path.join(app.getPath("userData"), "alerts-waiting.json")),
         notifications: {
           create: (options) => new Notification(options),
@@ -877,16 +894,10 @@ function createWindow() {
     ...(ownsDaemon
       ? {
           isDaemonIdle: async () => {
-            const [activeCall, deviceActivity] = await Promise.all([
-              controlHttpRequest("/v1/phone-line/active-call", {
-                signal: AbortSignal.timeout(3_000),
-              }),
-              controlHttpRequest("/v1/android/devices/activity", {
-                signal: AbortSignal.timeout(3_000),
-              }),
-            ]);
-            if (!activeCall.available || !deviceActivity.available) return false;
-            return isDaemonActivityIdle(activeCall.body, deviceActivity.body);
+            const activity = await controlHttpRequest("/v1/android/devices/activity", {
+              signal: AbortSignal.timeout(3_000),
+            });
+            return activity.available && isDaemonActivityIdle(activity.body);
           },
         }
       : {}),
@@ -1632,15 +1643,24 @@ function createWindow() {
       displayMediaCoordinator.clearActiveSource();
     }
   });
+  window.webContents.ipc.handle("screen-presence", computerPresence);
+  const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
+    tellLock(true);
     void cameraHost.stop("system");
     stopScreenShareForWindow("system");
   };
+  const unlocked = () => {
+    lockAtStart.unlocked();
+    tellLock(false);
+  };
   powerMonitor.on("suspend", stopMediaForSleep);
   powerMonitor.on("lock-screen", stopMediaForSleep);
+  powerMonitor.on("unlock-screen", unlocked);
   window.once("closed", () => {
     powerMonitor.off("suspend", stopMediaForSleep);
     powerMonitor.off("lock-screen", stopMediaForSleep);
+    powerMonitor.off("unlock-screen", unlocked);
     cameraByWindow.delete(ownerWebContentsId);
   });
   bubbleController = installVoiceBubble({
@@ -1706,26 +1726,15 @@ function createWindow() {
   else void window.loadFile(path.join(sourceRoot, "renderer.html"));
 }
 
-ipcMain.handle("control-connect", async (event, bootstrap) => {
+ipcMain.handle("control-connect", async (event, request) => {
   const token = controlToken();
   if (!token)
     return {
       available: false,
       reason: "No control token: start overseerd once, or set OVERSEER_CONTROL_TOKEN",
     };
-  if (
-    !bootstrap ||
-    typeof bootstrap !== "object" ||
-    (bootstrap.mode !== "start" && bootstrap.mode !== "resume") ||
-    typeof bootstrap.sessionId !== "string" ||
-    !bootstrap.sessionId ||
-    !voiceProviderSchema.safeParse(bootstrap.provider).success ||
-    typeof bootstrap.clientId !== "string" ||
-    !bootstrap.clientId ||
-    !Number.isInteger(bootstrap.afterSequence) ||
-    bootstrap.afterSequence < 0
-  )
-    return { available: false, reason: "invalid control bootstrap" };
+  const bootstrap = readBootstrap(request);
+  if (!bootstrap) return { available: false, reason: "invalid control bootstrap" };
 
   closeControl(event.sender.id);
   const ownedDesktop = Boolean(
@@ -1922,7 +1931,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       typeof message.sessionId === "string" &&
       Number.isInteger(message.connectionEpoch)
     ) {
-      displayedSessionId = message.sessionId;
+      conversationIpc.connected(message.sessionId);
       record.identity = {
         sessionId: message.sessionId,
         connectionEpoch: message.connectionEpoch,
@@ -1931,6 +1940,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       void cameraByWindow.get(event.sender.id)?.reconcile();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
+    if (message) conversationIpc.received(message);
     if (message?.type === "computer-use.state") {
       const compact = resolveBubbleCompactFromControlMessage(message, {
         platform: process.platform,
@@ -1946,11 +1956,12 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     ) {
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
-    if (message?.type === "command" && typeof message.commandId === "string") {
-      const pending = record.pending.get(message.commandId);
+    const taken = message && takenCommand(message);
+    if (taken !== undefined) {
+      const pending = record.pending.get(taken);
       if (pending) {
         clearTimeout(pending.timer);
-        record.pending.delete(message.commandId);
+        record.pending.delete(taken);
         pending.resolve({
           sent: true,
           duplicate: message.duplicate === true,
@@ -1971,6 +1982,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         pending.resolve({
           sent: false,
           reason: message.error?.message ?? "control command failed",
+          code: message.error?.code,
         });
         return;
       }
@@ -2010,22 +2022,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       clearTimeout(timer);
       socket.send(
         JSON.stringify({
-          type: bootstrap.mode,
-          sessionId: bootstrap.sessionId,
-          provider: bootstrap.provider,
-          owner: "desktop",
+          ...bootstrapFrame(bootstrap),
           callDevice: device,
           ...selftestPhoneCallMetadata(),
-          actionApprovalCards: 1,
-          codingApprovalCards: 1,
-          pluginApprovalCards: 1,
-          messageApprovalCards: 1,
-          chatApprovalCards: 1,
-          approvalFilePreviews: 2,
-          draftCards: 1,
-          reminderPauseCards: 1,
-          reminderCreateCards: 1,
-          reminderMoveCards: 1,
           ...(isSupportedDesktop
             ? {
                 desktopMapActions: 1,
@@ -2033,7 +2032,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                 ...(process.platform === "darwin" ? { callLocality: 1 } : {}),
               }
             : {}),
-          afterSequence: bootstrap.afterSequence,
         }),
       );
       // This connection stays up while the computer sleeps, so it can outlast a trip.
@@ -2068,7 +2066,7 @@ function sendControlFrame(socket: WebSocketClient, payload: unknown): Promise<Co
 ipcMain.handle("control-send", (event, message) => {
   const record = controlSockets.get(event.sender.id);
   if (!record || record.socket.readyState !== WebSocketClient.OPEN)
-    return { sent: false, reason: "control is disconnected" };
+    return { sent: false, code: "disconnected", reason: "control is disconnected" };
   const payload = JSON.stringify(message);
   if (payload.length > 256 * 1024) return { sent: false, reason: "control message is too large" };
   if (message?.type === "btw.ask" || message?.type === "btw.cancel") {
@@ -2081,12 +2079,11 @@ ipcMain.handle("control-send", (event, message) => {
       return { sent: false, reason: "side question session is stale" };
     return sendControlFrame(record.socket, parsed.data);
   }
-  if (message?.type === "approval.file.request") {
-    const parsed = approvalFileRequestSchema.safeParse(message);
-    if (!parsed.success || parsed.data.sessionId !== record.identity?.sessionId)
-      return { sent: false, reason: "The approval is no longer on screen." };
-    return sendControlFrame(record.socket, parsed.data);
-  }
+  const forwarded = conversationIpc.forward(message, record.identity?.sessionId);
+  if (forwarded)
+    return "frame" in forwarded
+      ? sendControlFrame(record.socket, forwarded.frame)
+      : { sent: false, reason: forwarded.reason };
   if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {
     const validated = validateDesktopAnalysisSelectMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };
@@ -2120,8 +2117,7 @@ ipcMain.handle("control-send", (event, message) => {
   if (
     message?.type === "ClientAck" ||
     message?.type === "client.delivery.read" ||
-    message?.type === "client.delivery.ack" ||
-    message?.type === "client.late_outcome.retrieve"
+    message?.type === "client.delivery.ack"
   ) {
     record.socket.send(payload);
     return { sent: true };
@@ -2146,7 +2142,7 @@ ipcMain.handle("control-send", (event, message) => {
       if (!error) return;
       clearTimeout(timer);
       record.pending.delete(commandId);
-      resolve({ sent: false, reason: error.message });
+      resolve({ sent: false, code: "disconnected", reason: error.message });
     });
   });
 });
@@ -2163,6 +2159,13 @@ ipcMain.handle("microphone-access", () =>
     : resolveMicrophoneAccess(process.platform, systemPreferences),
 );
 ipcMain.handle("service-health", () => controlHealth());
+ipcMain.handle("service-address", () => {
+  try {
+    return controlUrl();
+  } catch {
+    return undefined;
+  }
+});
 
 ipcMain.handle("open-chat-link", (event, value) => {
   if (event.senderFrame !== event.sender.mainFrame || typeof value !== "string") return;
@@ -2170,20 +2173,31 @@ ipcMain.handle("open-chat-link", (event, value) => {
   if (["https:", "http:", "mailto:"].includes(url.protocol)) return shell.openExternal(url.href);
 });
 
+const pickedFiles = createPickedFiles({
+  connection: (windowId) => controlSockets.get(windowId)?.identity,
+  upload: (windowId, { sessionId, connectionEpoch }, filePath) =>
+    controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+      method: "POST",
+      headers: attachmentUploadHeaders({
+        clientId: controlSockets.get(windowId)!.clientId,
+        connectionEpoch,
+        filename: path.basename(filePath),
+      }),
+      body: createReadStream(filePath),
+      duplex: "half",
+    }),
+});
 ipcMain.handle("attachments-pick", async (event, request) => {
   const record = controlSockets.get(event.sender.id);
   if (
     !record?.identity ||
     !request ||
-    typeof request.requestId !== "string" ||
-    !request.requestId ||
     !Number.isInteger(request.existingCount) ||
     request.existingCount < 0 ||
     !Number.isInteger(request.existingSizeBytes) ||
     request.existingSizeBytes < 0
   )
     return { available: false, reason: "Control session is not ready" };
-  const requestId = request.requestId;
   const parentWindow = BrowserWindow.fromWebContents(event.sender);
   const dialogOptions = {
     title: "Attach files",
@@ -2208,54 +2222,18 @@ ipcMain.handle("attachments-pick", async (event, request) => {
   );
   if (selectionError) return { available: false, reason: selectionError };
 
-  const identity = { ...record.identity };
-  for (const { filePath } of files) {
-    const uploadId = crypto.randomUUID();
-    const filename = path.basename(filePath);
-    const publish = (update: Record<string, unknown>) => {
-      if (!event.sender.isDestroyed())
-        event.sender.send("attachment-upload-update", {
-          requestId,
-          uploadId,
-          filename,
-          sessionId: identity.sessionId,
-          connectionEpoch: identity.connectionEpoch,
-          ...update,
-        });
-    };
-    publish({ state: "uploading" });
-    try {
-      const current = controlSockets.get(event.sender.id);
-      if (
-        current !== record ||
-        current.identity?.sessionId !== identity.sessionId ||
-        current.identity?.connectionEpoch !== identity.connectionEpoch
-      )
-        throw new Error("Control session changed before upload");
-      const response = await controlHttpRequest(
-        `/v1/sessions/${encodeURIComponent(identity.sessionId)}/attachments`,
-        {
-          method: "POST",
-          headers: attachmentUploadHeaders({
-            clientId: record.clientId,
-            connectionEpoch: identity.connectionEpoch,
-            filename,
-          }),
-          body: createReadStream(filePath),
-          duplex: "half",
-        },
-      );
-      if (!response.available) throw new Error(response.reason);
-      publish({ state: "ready", attachment: uploadedAttachment(response.body) });
-    } catch (error) {
-      publish({
-        state: "failed",
-        error: error instanceof Error ? error.message : "Attachment upload failed",
-      });
-    }
-  }
+  const picked = files.map(({ filePath }) => pickedFiles.add(event.sender.id, filePath));
+  const publish = (file: PickedFile) => {
+    if (!event.sender.isDestroyed()) event.sender.send("attachment-upload-update", file);
+  };
+  picked.forEach(publish);
+  for (const { uploadId } of picked) publish(await pickedFiles.upload(event.sender.id, uploadId));
   return { available: true };
 });
+/** A file that the owner picked before, which the window knows by its ID. */
+ipcMain.handle("attachments-upload", (event, uploadId) =>
+  pickedFiles.upload(event.sender.id, String(uploadId)),
+);
 
 ipcMain.handle("attachments-remove", async (event, attachmentId) => {
   const record = controlSockets.get(event.sender.id);
@@ -2430,18 +2408,6 @@ ipcMain.handle("bookmarks-clear", (event) => {
   );
 });
 
-ipcMain.handle("session-operator-model", (_event, sessionId: string, choice?: unknown) =>
-  controlHttpRequest(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/operator-model`,
-    choice === undefined
-      ? undefined
-      : {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(choice),
-        },
-  ),
-);
 ipcMain.handle(
   "settings-capabilities",
   (_event, search?: string, includeFavorites?: boolean, includeBrain?: boolean) => {
@@ -2684,33 +2650,9 @@ ipcMain.handle("history-catalog-page", (_event, options) => {
     return { available: false, reason: error instanceof Error ? error.message : "invalid options" };
   }
 });
-const topicIpc = recordedTopicIpc(
-  (event: IpcMainInvokeEvent) => ({
-    trustedPage: snapshotUiByWindow.get(event.sender.id)?.fromDesktopPage(event) === true,
-    instance: ownsDaemon ? daemon?.desktopInstance : undefined,
-    ownedRoute,
-    route: ownsDaemon && ownedRoute ? controlRoute() : undefined,
-  }),
-  controlHttpRequest,
-);
-ipcMain.handle("history-catalog-status", topicIpc.status);
-ipcMain.handle("history-recorded-topics", topicIpc.list);
-ipcMain.handle("history-catalog-item", (_event, sessionId) => {
-  if (typeof sessionId !== "string" || !sessionId)
-    return { available: false, reason: "invalid session id" };
-  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}`);
-});
-ipcMain.handle("history-messages", (_event, sessionId, before) => {
-  if (
-    typeof sessionId !== "string" ||
-    !sessionId ||
-    (before !== undefined && (!Number.isSafeInteger(before) || before < 1))
-  )
-    return { available: false, reason: "Invalid chat history request" };
-  return controlHttpRequest(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/messages${before ? "?beforeSequence=" + before : ""}`,
-  );
-});
+ipcMain.handle("history-catalog-status", () => controlHttpRequest("/v1/sessions/status"));
+ipcMain.handle("conversation-page", (_event, options) => conversationIpc.page(options));
+ipcMain.handle("conversation-updates", (_event, after) => conversationIpc.updates(after));
 ipcMain.handle("history-deletion-preview", (_event, clientId, scope) => {
   if (typeof clientId !== "string" || !clientId)
     return { available: false, reason: "invalid client id" };
@@ -2849,15 +2791,6 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
       return { available: false, reason: "invalid swapGeneration option" };
     if (candidate.desktopAttemptId !== undefined)
       swapBody.desktopAttemptId = candidate.desktopAttemptId;
-    if (candidate.forkPointerId !== undefined) {
-      if (
-        typeof candidate.forkPointerId !== "string" ||
-        !/^[A-Za-z0-9_-]{1,128}$/.test(candidate.forkPointerId) ||
-        candidate.analysisSwap !== undefined
-      )
-        return { available: false, reason: "invalid recorded topic" };
-      swapBody.forkPointerId = candidate.forkPointerId;
-    }
     if (candidate.supportsAnalysisSwap !== undefined)
       swapBody.supportsAnalysisSwap = candidate.supportsAnalysisSwap;
     if (candidate.analysisSwap !== undefined) swapBody.analysisSwap = candidate.analysisSwap;
@@ -2868,7 +2801,6 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
     response = await fetch(controlHttpUrl(), {
       method: "POST",
       headers: {
-        ...topicIpc.offerHeaders(event, swapBody.forkPointerId),
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
@@ -3008,7 +2940,7 @@ if (!primaryInstance) {
       isPackaged: app.isPackaged,
       isDevRenderer,
     });
-    registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
+    registerChatAssets(controlHttpBaseUrl, controlToken, conversationIpc.has);
     protocol.handle("overseer-mediapipe", (request) =>
       handleMediapipeAssetRequest(request, mediapipeWasmDirs),
     );

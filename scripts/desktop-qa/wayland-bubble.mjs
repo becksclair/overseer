@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { openConversation } from "./conversation.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -24,6 +25,9 @@ function installPageStandIns() {
       return new Channel();
     }
     addTrack() {}
+    addTransceiver() {
+      return { currentDirection: "inactive", sender: { track: null, async replaceTrack() {} } };
+    }
     async createOffer() {
       return { type: "offer", sdp: "v=0\r\n" };
     }
@@ -41,18 +45,12 @@ function installMainStandIns({ ipcMain }) {
   ipcMain.handle("openai-end-call", () => ({ available: true, body: { closed: true } }));
 }
 
-export async function proveWaylandBubble({ app, page, selectQaSession }) {
+export async function proveWaylandBubble({ app, page }) {
   await mkdir("test-results", { recursive: true });
   await app.evaluate(installMainStandIns);
   await page.addInitScript(installPageStandIns);
   await page.reload();
-  await page.waitForSelector("#start-session");
-
-  const browse = page.getByRole("button", { name: "Sessions", exact: true });
-  if (await browse.isVisible()) {
-    await browse.click();
-    await selectQaSession(page, true);
-  }
+  await openConversation(page);
 
   const bootstrap = await app.evaluate(() => {
     const state = globalThis[Symbol.for("electron-wayland-clickthrough.runtime.v1")] ?? null;

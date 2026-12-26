@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "../packages/test-support/src/clock.ts";
 import { getEventListeners } from "node:events";
 import { measureTextTurn } from "./trial-text-timing.ts";
+
+ownClock();
 
 const trial = {
   driver: "brain",

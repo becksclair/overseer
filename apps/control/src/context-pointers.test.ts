@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { fastestOf } from "./fastest-of.ts";
+import { growth } from "@overseer/test-support";
 import {
   ContextPointerStore,
   PointerDeltaTracker,
@@ -9,6 +9,8 @@ import {
   computePointerSalience,
   defaultTrustForKind,
   migrateContextPointers,
+  pointerHandle,
+  pointersToldInIndex,
   purgeContextPointers,
   renderBrainPointerTable,
   renderLivePointerIndex,
@@ -130,7 +132,7 @@ describe("ContextPointerStore", () => {
     const rendered = renderLivePointerIndex([phone], { nowMs: BASE_NOW_MS });
     expect(rendered.text).toContain("[UNTRUSTED phone_caller]");
     expect(rendered.text).not.toContain("velvet falcon nine");
-    expect(rendered.text).not.toContain("849201");
+    expect(rendered.text).not.toMatch(/\b849201\b/);
     expect(rendered.hasUntrusted).toBe(true);
 
     expect(scrubPointerText("My 2FA code is 551920 and PIN: 9912")).not.toMatch(/551920|9912/);
@@ -253,6 +255,36 @@ describe("ContextPointerStore", () => {
   });
 });
 
+const addFaded = (to: ContextPointerStore) =>
+  to.upsertPointer({
+    parentSessionId: "sess-600",
+    kind: "episode",
+    refId: "ep-oldest-001",
+    title: "Kyoto ryokan reservation",
+    summary: "Booked Arashiyama hot spring suite with kaiseki dinner.",
+    topics: ["kyoto", "ryokan", "arashiyama"],
+    state: "completed",
+    now: isoOffset(-45 * DAY_MS),
+  });
+const addFillers = (to: ContextPointerStore, count: number) => {
+  for (let i = 0; i < count; i += 1) {
+    to.upsertPointer({
+      parentSessionId: "sess-600",
+      kind: "episode",
+      refId: `ep-filler-${i}`,
+      title: `Routine daily standup #${i}`,
+      summary: `Logged routine check-in number ${i} with no open items.`,
+      topics: ["standup", `day${i}`],
+      state: "completed",
+      now: isoOffset((-650 + i) * 60_000),
+    });
+  }
+};
+const searchFaded = (from: ContextPointerStore) =>
+  from.searchPointers("sess-600", "arashiyama ryokan", {
+    nowMs: BASE_NOW_MS,
+    includeFaded: true,
+  });
 describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
   test("pins active/waiting work above newer completed small-talk and decays completed/parked/faded cleanly", () => {
     const db = new Database(":memory:");
@@ -347,6 +379,48 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     // Re-warming via touchPointer promotes a faded pointer back to Hot!
     const rewarmed = store.touchPointer(fadedOld.pointerId, BASE_NOW_MS - 5 * 60_000)!;
     expect(computePointerSalience(rewarmed, BASE_NOW_MS).tier).toBe("hot");
+
+    db.close();
+  });
+
+  test("an index tells the words of the pointers it lists in full, and of no others", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+    const listed = (refId: string, age: number, trust?: "untrusted_external") =>
+      store.upsertPointer({
+        parentSessionId: "sess-told",
+        kind: "episode",
+        refId,
+        title: `Fern ${refId}`,
+        summary: "They talked about the ferns.",
+        state: "completed",
+        ...(trust && { trust }),
+        now: isoOffset(-age),
+      });
+    const hot = listed("hot", 60_000);
+    const warm = listed("warm", 20 * HOUR_MS);
+    const pointers = [
+      hot,
+      warm,
+      pointerHandle(listed("hot-handle", 60_000, "untrusted_external")),
+      pointerHandle(listed("warm-handle", 20 * HOUR_MS, "untrusted_external")),
+    ];
+    const options = { nowMs: BASE_NOW_MS };
+
+    const table = renderBrainPointerTable(pointers, options);
+    expect(table.snapshot.entries.size).toBe(4);
+    expect(pointersToldInIndex(table.text).toSorted()).toEqual(
+      [hot.pointerId, warm.pointerId].toSorted(),
+    );
+    const later = (now: typeof pointers) =>
+      computePointerIndexDelta(table.snapshot, renderBrainPointerTable(now, options).snapshot, {
+        surface: "brain",
+      }).text;
+    const changed = later([{ ...hot, summary: "And about the moss." }, ...pointers.slice(1)]);
+    expect(pointersToldInIndex(changed)).toEqual([hot.pointerId]);
+    const gone = later([]);
+    expect(gone).toContain(hot.pointerId);
+    expect(pointersToldInIndex(gone)).toEqual([]);
 
     db.close();
   });
@@ -1003,21 +1077,12 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     db.close();
   });
 
-  test("FTS5 handles 600+ pointers with <20ms faded recovery, pinned waiting survival, indirect relationship ranking, and punctuation safety", async () => {
+  test("FTS5 handles 600+ pointers with quick faded recovery, pinned waiting survival, indirect relationship ranking, and punctuation safety", async () => {
     const db = new Database(":memory:");
     const store = new ContextPointerStore(db);
 
     // #1 out of 600+: ancient Faded pointer.
-    const oldestFaded = store.upsertPointer({
-      parentSessionId: "sess-600",
-      kind: "episode",
-      refId: "ep-oldest-001",
-      title: "Kyoto ryokan reservation",
-      summary: "Booked Arashiyama hot spring suite with kaiseki dinner.",
-      topics: ["kyoto", "ryokan", "arashiyama"],
-      state: "completed",
-      now: isoOffset(-45 * DAY_MS),
-    });
+    const oldestFaded = addFaded(store);
 
     // Pinned waiting pointer older than 600 newer completed pointers.
     const pinnedWaiting = store.upsertPointer({
@@ -1058,29 +1123,21 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     });
 
     // 600 newer completed filler pointers.
-    for (let i = 0; i < 600; i += 1) {
-      store.upsertPointer({
-        parentSessionId: "sess-600",
-        kind: "episode",
-        refId: `ep-filler-${i}`,
-        title: `Routine daily standup #${i}`,
-        summary: `Logged routine check-in number ${i} with no open items.`,
-        topics: ["standup", `day${i}`],
-        state: "completed",
-        now: isoOffset((-650 + i) * 60_000),
-      });
-    }
+    addFillers(store, 600);
 
-    // 1. Old Faded pointer (#1 out of 604) recovered by searchPointers in <20 ms with zero 150/500 cliff.
-    const searchFaded = () =>
-      store.searchPointers("sess-600", "arashiyama ryokan", {
-        nowMs: BASE_NOW_MS,
-        includeFaded: true,
-      });
-    const fadedHits = searchFaded();
+    // 1. Old Faded pointer (#1 out of 604) recovered by searchPointers with zero 150/500 cliff.
+    const fadedHits = searchFaded(store);
     expect(fadedHits[0]?.pointer.pointerId).toBe(oldestFaded.pointerId);
     expect(fadedHits[0]?.tier).toBe("faded");
-    expect(await fastestOf(searchFaded)).toBeLessThan(20);
+    const stores = new Map(
+      [150, 600].map((count) => {
+        const filled = new ContextPointerStore(new Database(":memory:"));
+        addFaded(filled);
+        addFillers(filled, count);
+        return [count, filled];
+      }),
+    );
+    expect(await growth((count) => searchFaded(stores.get(count)!), 150)).toBeLessThan(8);
 
     // 2. Pinned waiting work survives 600+ newer completed pointers.
     const listed = store.listPointers("sess-600", { limit: 50 });

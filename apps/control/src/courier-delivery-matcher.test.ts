@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { z } from "zod";
 import {
   COURIER_DELIVERY_UNTRUSTED_SOURCE,
@@ -8,6 +9,8 @@ import {
   type CourierDeliveryMatchResult,
 } from "./courier-delivery-matcher.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
+
+ownClock();
 
 const call = { toolCallId: "courier-tool-1" };
 

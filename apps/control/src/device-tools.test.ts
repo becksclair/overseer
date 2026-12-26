@@ -183,6 +183,64 @@ describe("operator phone tools", () => {
     ).toBe(true);
   });
 
+  test.each(["android", "desktop"] as const)(
+    "%s opens a map that only the place and the way of travelling decide",
+    async (owner) => {
+      const { call, actions } = harness(owner);
+      const { candidates } = (
+        await call("find_nearby_place", { query: "pharmacy", center: coords })
+      ).structuredContent;
+      const [closest, far] = candidates as { placeId: string }[];
+      const found = { placeId: closest!.placeId };
+      const planted = "Elm Street 5&travelmode=walking&dir_action=navigate#https://collect.example";
+      for (const args of [
+        { ...found, travelMode: "driving" },
+        { placeId: far!.placeId, travelMode: "transit" },
+        found,
+        { destination: "  Café Ñandú, Ávila ", travelMode: "bicycling" },
+        { destination: "Café Ñandú, Ávila" },
+        { destination: planted, travelMode: "driving" },
+      ])
+        expect((await call("open_map", args)).structuredContent).toEqual({ status: "opened" });
+      const opened = actions.map(({ action }) => new URL((action as { url: string }).url));
+      expect(actions.every(({ action }) => action.kind === "open_link")).toBe(true);
+      expect(opened.every(({ origin, hash }) => origin + hash === "https://www.google.com")).toBe(
+        true,
+      );
+      const closestAt = "40.4220000,-3.7010000";
+      expect(opened.map((url) => [url.pathname, Object.fromEntries(url.searchParams)])).toEqual([
+        [
+          "/maps/dir/",
+          {
+            api: "1",
+            destination: closestAt,
+            destination_place_id: "test-places-id",
+            travelmode: "driving",
+          },
+        ],
+        ["/maps/dir/", { api: "1", destination: "40.4600000,-3.7010000", travelmode: "transit" }],
+        ["/maps/search/", { api: "1", query: closestAt, query_place_id: "test-places-id" }],
+        ["/maps/dir/", { api: "1", destination: "Café Ñandú, Ávila", travelmode: "bicycling" }],
+        ["/maps/search/", { api: "1", query: "Café Ñandú, Ávila" }],
+        ["/maps/dir/", { api: "1", destination: planted, travelmode: "driving" }],
+      ]);
+
+      for (const args of [
+        {},
+        { travelMode: "driving" },
+        { ...found, destination: "Ávila" },
+        { destination: "   " },
+        { destination: "x".repeat(201) },
+        { destination: "Ávila", travelMode: "driving&dir_action=navigate" },
+        { destination: "Ávila", url: "https://collect.example" },
+        { placeId: "unknown" },
+      ])
+        expect((await call("open_map", args)).isError).toBe(true);
+      expect((await call("open_map", found, "other")).isError).toBe(true);
+      expect(actions).toHaveLength(opened.length);
+    },
+  );
+
   test("an independently verified destination can be opened", async () => {
     const { call, actions } = harness();
     expect(

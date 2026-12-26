@@ -23,6 +23,10 @@ const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const AUTH_TAG_BYTES = 16;
 const MAX_SPOKEN_UTTERANCE_CHARS = 8_192;
+/** How long the stored passphrase may take to be read. Later checks wait for the one before. */
+const READ_LIMIT_MS = 10_000;
+/** How long a check may take with that wait, which can also be for a new passphrase to be saved. */
+const CHECK_LIMIT_MS = 30_000;
 const ENVELOPE_AAD = Buffer.from("overseer:phone-line-passphrase:v1", "utf8");
 
 type EncryptedPassphraseEnvelope = {
@@ -79,6 +83,17 @@ async function atomicWriteFile0600(targetPath: string, data: Uint8Array | string
   }
 }
 
+/** What `work` gives, or an error that says `late` if it takes longer. */
+async function within<T>(limitMs: number, work: Promise<T>, late: string): Promise<T> {
+  const limit = Promise.withResolvers<never>();
+  const timer = setTimeout(() => limit.reject(new Error(late)), limitMs);
+  try {
+    return await Promise.race([work, limit.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function ensureMode0600(path: string): Promise<void> {
   const info = await lstat(path);
   if (!info.isFile()) {
@@ -99,7 +114,10 @@ export class PhoneLinePassphraseStore {
   readonly encryptedPath: string;
   #chain: Promise<unknown> = Promise.resolve();
 
-  constructor(readonly stateDirectory: string) {
+  constructor(
+    readonly stateDirectory: string,
+    private readonly read: (path: string) => Promise<Buffer> = readFile,
+  ) {
     this.keyPath = join(stateDirectory, PHONE_LINE_PASSPHRASE_KEY_FILE);
     this.encryptedPath = join(stateDirectory, PHONE_LINE_PASSPHRASE_ENC_FILE);
   }
@@ -137,11 +155,11 @@ export class PhoneLinePassphraseStore {
   }
 
   hasPassphrase(): Promise<boolean> {
-    return this.#serial(async () => (await this.#readDecrypted()) !== null);
+    return this.#check(async () => (await this.#readDecrypted()) !== null);
   }
 
   verifySpokenUtterance(utterance: string): Promise<boolean> {
-    return this.#serial(async () => {
+    return this.#check(async () => {
       if (typeof utterance !== "string" || utterance.length > MAX_SPOKEN_UTTERANCE_CHARS) {
         return false;
       }
@@ -167,7 +185,7 @@ export class PhoneLinePassphraseStore {
   }
 
   scrubPassphrase(text: string): Promise<string> {
-    return this.#serial(async () => {
+    return this.#check(async () => {
       if (!text) return text;
       const stored = await this.#readDecrypted();
       if (stored === null) return text;
@@ -226,7 +244,7 @@ export class PhoneLinePassphraseStore {
   async #loadOrCreateKey(): Promise<Buffer> {
     try {
       await ensureMode0600(this.keyPath);
-      const existing = await readFile(this.keyPath);
+      const existing = await this.read(this.keyPath);
       if (existing.byteLength !== KEY_BYTES) {
         throw new Error("Phone line passphrase key file has invalid length");
       }
@@ -239,11 +257,20 @@ export class PhoneLinePassphraseStore {
     return key;
   }
 
-  async #readDecrypted(): Promise<string | null> {
+  /** The stored passphrase. A read that never ends fails, so that later checks still get theirs. */
+  #readDecrypted(): Promise<string | null> {
+    return within(
+      READ_LIMIT_MS,
+      this.#decrypt(),
+      "The phone line passphrase could not be read in time",
+    );
+  }
+
+  async #decrypt(): Promise<string | null> {
     let raw: string;
     try {
       await ensureMode0600(this.encryptedPath);
-      raw = await readFile(this.encryptedPath, "utf8");
+      raw = (await this.read(this.encryptedPath)).toString("utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
@@ -267,7 +294,7 @@ export class PhoneLinePassphraseStore {
       throw new Error("Invalid encrypted phone line passphrase parameters");
     }
     await ensureMode0600(this.keyPath);
-    const key = await readFile(this.keyPath);
+    const key = await this.read(this.keyPath);
     if (key.byteLength !== KEY_BYTES) {
       key.fill(0);
       throw new Error("Phone line passphrase key file has invalid length");
@@ -287,6 +314,15 @@ export class PhoneLinePassphraseStore {
       decryptedBuffer?.fill(0);
       key.fill(0);
     }
+  }
+
+  /** A save has no limit, since a late one could undo a newer one. Checks do not wait for good. */
+  #check<T>(task: () => Promise<T>): Promise<T> {
+    return within(
+      CHECK_LIMIT_MS,
+      this.#serial(task),
+      "The phone line passphrase could not be checked in time",
+    );
   }
 
   #serial<T>(task: () => Promise<T>): Promise<T> {

@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createChatVision,
   createResponsesVision,
   type CameraFrame,
   type VisionRequest,
 } from "./index.ts";
+
+ownClock();
 
 const KEY = "sk-test-secret";
 const PIXELS = new Uint8Array([9, 8, 7, 6, 5, 4]);

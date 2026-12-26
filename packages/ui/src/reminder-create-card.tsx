@@ -18,9 +18,12 @@ const outcomeText: Record<Extract<Proposal, { state: "resolved" }>["outcome"], s
 export function ReminderCreateCard({
   create,
   respond,
+  decided,
 }: {
   create: Proposal;
   respond: (create: PendingCreate, decision: Decision) => Promise<void>;
+  /** What was decided elsewhere. It takes the place of the buttons. */
+  decided?: string;
 }) {
   const [expired, setExpired] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -69,9 +72,9 @@ export function ReminderCreateCard({
         </dd>
       </dl>
       <p>It fires once. A reminder that has fired can't be taken back.</p>
-      {error && <p role="alert">{error}</p>}
-      {expired ? (
-        <p role="status">Approval expired.</p>
+      {error && !decided && <p role="alert">{error}</p>}
+      {decided || expired ? (
+        <p role="status">{decided ?? "Approval expired."}</p>
       ) : (
         <div className="action-approval-card__actions">
           <Button

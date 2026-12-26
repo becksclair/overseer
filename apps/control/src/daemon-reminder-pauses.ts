@@ -2,8 +2,10 @@ import type { Database } from "bun:sqlite";
 import type { ReminderMoveCard, ReminderPause } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { displayableTitle, namedZone, reminderDueAt } from "./daemon-reminder-creates.ts";
+import { displayableTitle, namedZone, reminderDueAt } from "./reminder-input.ts";
 import {
+  cardHolder,
+  cardLifetime,
   daemonToolScopeKey,
   type DaemonApprovalCommand,
   type DaemonToolOwner,
@@ -67,6 +69,29 @@ type ChangeDecision =
   | { kind: "denied"; reason: string };
 export type ReminderPauseDecision = ChangeDecision;
 export type ReminderMoveDecision = ChangeDecision;
+
+/** What a settled or closed card came to, in the words of someone who cannot see it. */
+const CARD_STATE = {
+  superseded: "unanswered",
+  claimed: "unknown",
+  indeterminate: "unknown",
+  paused: "done",
+  moved: "done",
+  denied: "declined",
+  elapsed: "failed",
+  stale: "failed",
+  absent: "failed",
+  failed: "failed",
+} as const satisfies Record<Exclude<ChangeStatus, "pending">, string>;
+
+export type ReminderCardReport = {
+  action: ChangeAction;
+  title: string;
+  timezone: string;
+  /** The new time a move asks for. */
+  toDueAt?: number;
+  state: "waiting" | (typeof CARD_STATE)[keyof typeof CARD_STATE];
+};
 
 type ChangeRow = {
   approval_id: string;
@@ -230,11 +255,13 @@ class DaemonReminderChanges {
         }
         if (!reminder) return "unavailable";
         const approvalId = `${PREFIX[proposal.action]}${randomUUID()}`;
-        // A move's card closes before either slot arrives: after that it can only be stale.
-        const expiresAt =
-          target === null
-            ? now + CHANGE_LIFETIME_MS
-            : Math.min(now + CHANGE_LIFETIME_MS, reminder.nextDueAt, target);
+        // A card closes before the slot it would change, or move to, arrives: after that it can
+        // only be stale.
+        const expiresAt = Math.min(
+          now + cardLifetime(scope, CHANGE_LIFETIME_MS),
+          reminder.nextDueAt,
+          target ?? Infinity,
+        );
         this.database
           .query(
             `INSERT INTO daemon_reminder_pauses
@@ -247,7 +274,7 @@ class DaemonReminderChanges {
             approvalId,
             scope.dispatchId,
             scope.sessionId,
-            scope.ownerId,
+            cardHolder(scope),
             key,
             proposal.action,
             reminderId,
@@ -286,7 +313,7 @@ class DaemonReminderChanges {
         WHERE change.session_id = ? AND change.owner_id = ?
         ORDER BY change.seq DESC LIMIT 1
       `)
-      .get(owner.sessionId, owner.ownerId);
+      .get(owner.sessionId, cardHolder(owner));
     if (!row || row.action !== action || row.status === "superseded") return null;
     if (row.status === "pending") {
       const now = this.now();
@@ -306,19 +333,8 @@ class DaemonReminderChanges {
       return { state: "pending", row, taskId: scope.taskId, sameTitleCount };
     }
     if (!row.receipt_state) return null;
-    const generation = this.ledger.operatorGeneration(owner.sessionId);
-    const [, , , threadGeneration, contextEpoch] = JSON.parse(row.scope_key) as [
-      string,
-      string,
-      string,
-      number,
-      number,
-    ];
-    if (
-      generation?.threadGeneration !== threadGeneration ||
-      generation.contextEpoch !== contextEpoch
-    )
-      return null;
+    const [, , , threadGeneration] = JSON.parse(row.scope_key) as [string, string, string, number];
+    if (!this.ledger.isCurrentGeneration(owner.sessionId, threadGeneration)) return null;
     return {
       state: "resolved",
       row,
@@ -407,6 +423,20 @@ class DaemonReminderChanges {
     }
   }
 
+  /** The card behind `approvalId` as it stands now. */
+  report(approvalId: string, action: ChangeAction): ReminderCardReport | undefined {
+    const row = this.change(approvalId, action);
+    if (!row) return;
+    const open = row.expires_at > this.now() ? "waiting" : "unanswered";
+    return {
+      action,
+      title: row.title,
+      timezone: row.timezone,
+      ...(row.target_due_at !== null && { toDueAt: row.target_due_at }),
+      state: row.status === "pending" ? open : CARD_STATE[row.status],
+    };
+  }
+
   /** Waits for the owner's durable answer; a run that ends or loses its owner withdraws the card. */
   async awaitDecision(
     approvalId: string,
@@ -455,7 +485,7 @@ class DaemonReminderChanges {
       row.status === "superseded" ||
       row.session_id !== owner.sessionId ||
       row.session_id !== command.sessionId ||
-      row.owner_id !== owner.ownerId
+      row.owner_id !== cardHolder(owner)
     )
       throw new Error(`${LABEL[action]} is stale or unavailable`);
     return this.receiptFor(command, row);
@@ -620,6 +650,10 @@ export class DaemonReminderPauses {
     return this.changes.respond(command, currentScope, "pause");
   }
 
+  report(approvalId: string) {
+    return this.changes.report(approvalId, "pause");
+  }
+
   awaitDecision(
     approvalId: string,
     options: { signal?: AbortSignal; isCurrent: () => boolean },
@@ -674,6 +708,10 @@ export class DaemonReminderMoves {
 
   respond(command: DaemonApprovalCommand, currentScope: () => DaemonToolScope | undefined) {
     return this.changes.respond(command, currentScope, "move");
+  }
+
+  report(approvalId: string) {
+    return this.changes.report(approvalId, "move");
   }
 
   awaitDecision(

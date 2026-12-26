@@ -8,10 +8,13 @@ import Foundation
     "QuestionRespond",
     "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
     "analysis-mode.set", "analysis-mode.select", "analysis-mode.action",
-    "btw.ask", "btw.cancel", "approval.file.request",
+    "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief",
+    "conversation.seen", "conversation.answer", "conversation.attention",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
     "client.live_video.stats", "phone_inbox.request",
+    "phone_line.active_call.get", "phone_line.active_call.whisper",
+    "phone_line.active_call.hangup", "phone_line.active_call.take_over",
   ]
 
   private weak var plugin: DevicePlugin?
@@ -22,6 +25,8 @@ import Foundation
   private let provider: String
   private var callId: String?
   private let name: String
+  /// Only looks after something in this thread, so that it does not become the one to go on with.
+  private let isVisit: Bool
   private var cursor: Int
   private var epoch = 0
   private var established = false
@@ -38,6 +43,7 @@ import Foundation
     provider = try call.required("provider")
     callId = call.getString("voiceCallId")
     name = device.displayName
+    isVisit = call.getBool("visit") ?? false
     cursor = call.getInt("afterSequence") ?? 0
     guard provider == "openai", cursor >= 0 else {
       throw DeviceError("Invalid control session")
@@ -109,9 +115,11 @@ import Foundation
             "owner": "android", "sessionId": sessionId, "provider": provider,
             "afterSequence": cursor,
             "actionApprovalCards": 1, "pluginApprovalCards": 1, "messageApprovalCards": 1,
-            "chatApprovalCards": 1, "approvalFilePreviews": 2, "draftCards": 1,
+            "chatApprovalCards": 1, "chatRepeatWarnings": 1, "longApprovalCards": 1, "approvalFilePreviews": 2,
+            "draftCards": 1, "conversationCards": 1,
             "callDevice": ["kind": "ipad", "name": name, "timeZone": TimeZone.current.identifier],
           ]
+          if isVisit { first["visit"] = true }
           if let callId {
             first["voiceCallId"] = callId
             if provider == "openai" {
@@ -140,8 +148,8 @@ import Foundation
         stopCalendar()
         plugin?.locality.cancel()
         let status = (current.response as? HTTPURLResponse)?.statusCode ?? 0
-        let code = current.closeCode.rawValue
-        let terminal = refused || [4003, 1008, 1009].contains(code) || [401, 403].contains(status)
+        let code = status >= 400 ? status : current.closeCode.rawValue
+        let terminal = refused || [4003, 1008, 1009, 401, 403].contains(code)
         plugin?.notifyListeners(
           "controlStatus", data: ["state": "closed", "terminal": terminal, "code": code])
         guard established && !terminal else {

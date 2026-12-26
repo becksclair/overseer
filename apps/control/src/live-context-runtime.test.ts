@@ -1,4 +1,4 @@
-import { eventEnvelopeSchema } from "@overseer/protocol";
+import { eventEnvelopeSchema, type Sources } from "@overseer/protocol";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { describe, expect, spyOn, test } from "bun:test";
@@ -6,8 +6,9 @@ import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer
 import { until } from "@overseer/test-support";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
-import { onOwnClock } from "@overseer/test-support/clock";
+import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
+import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { createOperatorRuntime, isQuietNothingRelevant } from "./runtime.ts";
@@ -19,7 +20,7 @@ describe("GPT-Live owner context integration", () => {
       voiceSessionId: string;
       instructions: string;
       greetingHint?: string;
-      allowCleanStartupCapture?: boolean;
+      startup?: { sources: Sources };
       ownerBriefingCovers?: readonly string[];
       analysisSwap?: "enter" | "exit";
     }> = [];
@@ -43,7 +44,7 @@ describe("GPT-Live owner context integration", () => {
         voiceSessionId: string;
         persona: { effectiveLiveInstructions: string };
         greetingHint?: string;
-        allowCleanStartupCapture?: boolean;
+        startup?: { sources: Sources };
         ownerBriefingCovers?: readonly string[];
         analysisSwap?: "enter" | "exit";
       }) {
@@ -52,7 +53,7 @@ describe("GPT-Live owner context integration", () => {
           voiceSessionId: input.voiceSessionId,
           instructions: input.persona.effectiveLiveInstructions,
           greetingHint: input.greetingHint,
-          allowCleanStartupCapture: input.allowCleanStartupCapture,
+          startup: input.startup,
           ownerBriefingCovers: input.ownerBriefingCovers,
           analysisSwap: input.analysisSwap,
         });
@@ -156,8 +157,11 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[0]!.instructions).toContain("Bex builds Overseer");
       expect(createdCalls[0]!.instructions).toContain("cursed plans");
       expect(createdCalls[0]!.instructions).toContain("Auth middleware cleanup");
-      // Personal Reference / Now.md / T3 count as personal reads -> keep startup capture caller-only.
-      expect(createdCalls[0]!.allowCleanStartupCapture).toBeUndefined();
+      // Notes and coding threads are in her instructions, so what she says may draw on them.
+      expect(createdCalls[0]!.startup?.sources).toEqual([
+        { kind: "notes", isCarried: true },
+        { kind: "coding", isCarried: true },
+      ]);
 
       const endpoint = `http://127.0.0.1:${runtime.port}/v1/settings/standing-instructions`;
       const rule =
@@ -176,6 +180,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_1",
         role: "user",
         text: "Still need to decide whether to delete the legacy retry shim tomorrow.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -183,6 +188,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_1",
         role: "assistant",
         text: "Let's sleep on it and nuke it in the morning if tests stay green.",
+        sources: [],
         startMs: 250,
       });
 
@@ -235,12 +241,13 @@ describe("GPT-Live owner context integration", () => {
       await Bun.sleep(20);
       const restored = (text: string) =>
         backgrounds.slice(before).filter((entry) => entry.brief.includes(text));
-      for (const [text, trust] of [
+      // The recap of the first call is also listed among the pointers.
+      for (const [text, ...trusts] of [
         ["Bex builds Overseer", "untrusted"],
-        ["delete the legacy retry shim", "owner_memory"],
+        ["delete the legacy retry shim", "untrusted", "owner_memory"],
         ["Auth middleware cleanup", "untrusted"],
       ] as const)
-        expect(restored(text)).toMatchObject([{ trust, volatile: true }]);
+        expect(restored(text)).toMatchObject(trusts.map((trust) => ({ trust, volatile: true })));
       expect(restored("stressed or drained")).toEqual([]);
       s2.close();
 
@@ -298,12 +305,9 @@ describe("GPT-Live owner context integration", () => {
     }
   });
 
-  test("OpenAiLiveGateway preserves bidirectional ordinary dialogue capture for owner_memory background while still tainting untrusted briefings", async () => {
-    const settled: Array<{
-      providerSessionId: string;
-      userStartMs: number;
-      assistantStartMs?: number;
-    }> = [];
+  test("the owner's own memory leaves her replies fit for memory, and an unnamed briefing does not", async () => {
+    using timers = stoppedClock();
+    const turns = new Map<string, unknown>();
     let push!: (frame: Record<string, unknown>) => void;
     const gw = new OpenAiLiveGateway({
       apiKey: "test",
@@ -320,14 +324,14 @@ describe("GPT-Live owner context integration", () => {
       timing: { userTurnGapMs: 15, assistantTurnGapMs: 5, missedDelegationMs: 10 },
       classify: async () => "none",
       onFunctionCall() {},
-      onTurn() {},
+      onTurn: ({ text, sources }) => void turns.set(text, sources),
     });
 
     await gw.createCall({
       voiceSessionId: "cap-1",
       sdp: "v=0\r\n",
       persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
-      allowCleanStartupCapture: true,
+      startup: { sources: [] },
       contextSnapshot: {
         schemaVersion: 1,
         snapshotId: "snap-1",
@@ -359,7 +363,6 @@ describe("GPT-Live owner context integration", () => {
           },
         },
       },
-      onOrdinaryDialogue: (pair) => settled.push(pair),
     });
 
     gw.addBackground({
@@ -381,16 +384,15 @@ describe("GPT-Live owner context integration", () => {
       end_ms: 190,
       delta: "From Lisbon?",
     });
-    await Bun.sleep(60);
+    await timers.pass(60);
 
-    // Next user turn sets the boundary for exchange 1 so it settles before any untrusted briefing arrives.
     push({
       type: "session.input_transcript.delta",
       start_ms: 300,
       end_ms: 340,
       delta: "What else?",
     });
-    await Bun.sleep(30);
+    await timers.pass(30);
 
     // Untrusted briefing now taints subsequent assistant turns.
     gw.addBackground({
@@ -404,13 +406,11 @@ describe("GPT-Live owner context integration", () => {
       end_ms: 390,
       delta: "Not much.",
     });
-    await Bun.sleep(60);
+    await timers.pass(60);
     gw.closeCall("cap-1");
 
-    expect(settled).toEqual([
-      { providerSessionId: "live_cap", userStartMs: 100, assistantStartMs: 160 },
-      { providerSessionId: "live_cap", userStartMs: 300 },
-    ]);
+    expect(turns.get("From Lisbon?")).toEqual([]);
+    expect(turns.get("Not much.")).toBe("unknown");
   });
 
   test("only the exact quiet-lookup sentinel counts as no facts", () => {
@@ -428,6 +428,7 @@ describe("GPT-Live owner context integration", () => {
   });
 
   test("triggers immediate spoken-only onMemoryRecall even when macOS desktopMode provisionalVisual is active", async () => {
+    using timers = stoppedClock();
     const recalled: string[] = [];
     let push!: (frame: Record<string, unknown>) => void;
     const gw = new OpenAiLiveGateway({
@@ -468,7 +469,7 @@ describe("GPT-Live owner context integration", () => {
     });
     // Must fire immediately after userTurnGapMs (15ms), well before missedDelegationMs (250ms),
     // and without depending on judgeBackground (which returns false here).
-    await Bun.sleep(50);
+    await timers.pass(50);
     gw.closeCall("mac-1");
 
     expect(recalled).toHaveLength(1);
@@ -477,10 +478,14 @@ describe("GPT-Live owner context integration", () => {
 
   test("preserves clean capture, Analysis exit briefing/taint, episode exclusions, multi-segment episodes, and fixture/lateBriefs isolation", async () => {
     const ledger = new Ledger(":memory:");
+    const ownPointers = (sessionId: string) =>
+      ledger.contextPointers
+        .listPointers(sessionId)
+        .filter((pointer) => pointer.parentSessionId === sessionId);
     const createdCalls: Array<{
       voiceSessionId: string;
       instructions: string;
-      allowCleanStartupCapture?: boolean;
+      startup?: { sources: Sources };
       ownerBriefingCovers?: readonly string[];
       analysisSwap?: "enter" | "exit";
     }> = [];
@@ -515,7 +520,7 @@ describe("GPT-Live owner context integration", () => {
       async createCall(input: {
         voiceSessionId: string;
         persona: { effectiveLiveInstructions: string };
-        allowCleanStartupCapture?: boolean;
+        startup?: { sources: Sources };
         ownerBriefingCovers?: readonly string[];
         analysisSwap?: "enter" | "exit";
       }) {
@@ -523,7 +528,7 @@ describe("GPT-Live owner context integration", () => {
         createdCalls.push({
           voiceSessionId: input.voiceSessionId,
           instructions: input.persona.effectiveLiveInstructions,
-          allowCleanStartupCapture: input.allowCleanStartupCapture,
+          startup: input.startup,
           ownerBriefingCovers: input.ownerBriefingCovers,
           analysisSwap: input.analysisSwap,
         });
@@ -567,7 +572,7 @@ describe("GPT-Live owner context integration", () => {
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
         }),
-        beginLiveCapture: () => () => {},
+        spoke() {},
         recallBackground: async () => {
           liveRecallHits += 1;
           return [
@@ -595,7 +600,7 @@ describe("GPT-Live owner context integration", () => {
     });
 
     try {
-      // 1. Clean Collective-only startup preserves allowCleanStartupCapture: true.
+      // 1. The owner's own memory is no outside source.
       const s1 = await openSocket(runtime.port!, {
         type: "start",
         sessionId: "sess-clean",
@@ -612,8 +617,8 @@ describe("GPT-Live owner context integration", () => {
           sdp: "v=0\r\n",
         }),
       });
-      expect(createdCalls[0]!.allowCleanStartupCapture).toBe(true);
-      expect(createdCalls[0]!.ownerBriefingCovers).toEqual(["memory"]);
+      expect(createdCalls[0]!.startup?.sources).toEqual([]);
+      expect(createdCalls[0]!.ownerBriefingCovers).toEqual(["memory", "calendar"]);
 
       // Mid-call recall uses fixture only (never calls live hindsight.recallBackground) and
       // does NOT attach owner_memory to delegated Brain UNTRUSTED BACKGROUND.
@@ -645,6 +650,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_edge_1",
         role: "user",
         text: "We should remember to review the pre-swap retry shim later.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -652,6 +658,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_edge_1",
         role: "assistant",
         text: "Got it, we will check the retry shim.",
+        sources: [{ kind: "mail" }],
         startMs: 200,
       });
       ledger.appendEvent("sess-clean", s1.epoch, {
@@ -682,7 +689,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(enterRes.status).toBe(200);
-      expect(createdCalls[1]!.allowCleanStartupCapture).toBeUndefined();
+      expect(createdCalls[1]!.startup?.sources).toBe("unknown");
 
       const exitRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
@@ -695,9 +702,9 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(exitRes.status).toBe(200);
-      expect(createdCalls[2]!.allowCleanStartupCapture).toBeUndefined();
+      expect(createdCalls[2]!.startup?.sources).toBe("unknown");
       expect(createdCalls[2]!.instructions).toContain("Bex loves dry humor.");
-      expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory"]);
+      expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory", "calendar"]);
 
       // Hang up after swap -> episode preserves pre-swap turns AND omits the excluded desktop task!
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -713,7 +720,7 @@ describe("GPT-Live owner context integration", () => {
       expect(JSON.stringify(indexed)).not.toContain("private banking screen details");
       expect(JSON.stringify(indexed)).not.toContain("Inspect sensitive desktop window");
 
-      // Second call on the same session without Reset has prior dialogue -> no allowCleanStartupCapture.
+      // The next call starts with the dialogue of this one, and with its sources.
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -723,7 +730,7 @@ describe("GPT-Live owner context integration", () => {
           sdp: "v=0\r\n",
         }),
       });
-      expect(createdCalls[3]!.allowCleanStartupCapture).toBeUndefined();
+      expect(createdCalls[3]!.startup?.sources).toEqual([{ kind: "mail", isCarried: true }]);
       expect(createdCalls[3]!.instructions).toContain("pre-swap retry shim");
       expect(createdCalls[3]!.instructions).not.toContain("private banking screen details");
       expect(createdCalls[3]!.instructions).not.toContain("Inspect sensitive desktop window");
@@ -782,6 +789,14 @@ describe("GPT-Live owner context integration", () => {
         ),
       ).toEqual([]);
       expect(backgrounds.some((entry) => entry.providerSessionId === "live_edge_5")).toBe(false);
+      // The list of recent pointers does, because only the session before was told it.
+      expect(
+        backgrounds.filter(
+          (entry) =>
+            entry.providerSessionId === "live_edge_6" &&
+            entry.brief.includes(indexed[0]!.pointerId),
+        ),
+      ).toHaveLength(1);
       s1.close();
 
       // 2. Session excluded from Hindsight (e.g. 1Password secret turn) must NOT persist an episode.
@@ -806,6 +821,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: `live_edge_${callCounter}`,
         role: "user",
         text: "Private 1Password secret discussion.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -813,6 +829,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: `live_edge_${callCounter}`,
         role: "assistant",
         text: "Keeping this out of memory.",
+        sources: [],
         startMs: 200,
       });
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -825,7 +842,7 @@ describe("GPT-Live owner context integration", () => {
         .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
         .all("sess-secret");
       expect(secretRows).toEqual([]);
-      expect(ledger.contextPointers.listPointers("sess-secret")).toEqual([]);
+      expect(ownPointers("sess-secret")).toEqual([]);
 
       // 3. Unrecovered media-recovery disconnect followed by permanent hangup MUST still persist episode.
       const sDrop = await openSocket(runtime.port!, {
@@ -849,6 +866,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: dropProviderId,
         role: "user",
         text: "Remind me tomorrow to check the tunnel disconnect logs.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -856,6 +874,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: dropProviderId,
         role: "assistant",
         text: "Got it, we will look at the tunnel disconnect logs.",
+        sources: [],
         startMs: 200,
       });
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -868,7 +887,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       // Still recovering -> no episode saved yet.
-      expect(ledger.contextPointers.listPointers("sess-drop")).toEqual([]);
+      expect(ownPointers("sess-drop")).toEqual([]);
       expect(
         ledger.database
           .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
@@ -888,7 +907,7 @@ describe("GPT-Live owner context integration", () => {
         .all("sess-drop");
       expect(dropRows).toHaveLength(1);
       expect(dropRows[0]!.summary).toContain("tunnel disconnect logs");
-      expect(ledger.contextPointers.listPointers("sess-drop")).toHaveLength(1);
+      expect(ownPointers("sess-drop")).toHaveLength(1);
     } finally {
       await runtime.close();
       ledger.close();
@@ -936,7 +955,7 @@ describe("GPT-Live owner context integration", () => {
             tools: [],
             invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
           }),
-          beginLiveCapture: () => () => {},
+          spoke() {},
           recallBackground: async () => {
             callNum += 1;
             if (callNum === 1) await startup.promise;
@@ -1008,6 +1027,77 @@ describe("GPT-Live owner context integration", () => {
   );
 });
 
+test("a memory that takes seconds to find still reaches the call", async () => {
+  const ledger = new Ledger(":memory:");
+  const limits = new Map<AbortSignal, { ms: number; abort: () => void }>();
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const controller = new AbortController();
+    limits.set(controller.signal, { ms, abort: () => controller.abort() });
+    return controller.signal;
+  });
+  const told = Promise.withResolvers<string>();
+  let recalls = 0;
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    openAiRealtime: {
+      createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId: "live_1" }),
+      async waitUntilConnected() {},
+      async sendFunctionOutput() {},
+      closeCall() {},
+      closeAll() {},
+      addBackground: ({ brief }: { brief: string }) => told.resolve(brief),
+    },
+    hindsight: {
+      bind: () => ({
+        tools: [],
+        invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+      }),
+      spoke() {},
+      recallBackground: async (_query, { signal } = {}) => {
+        if (++recalls === 1) return [];
+        // The slowest answer that was measured took 5.9 seconds.
+        const limit = [...limits.values()].at(-1)!;
+        if (limit.ms <= 6_000) limit.abort();
+        if (signal!.aborted) told.resolve("The search was given up");
+        signal!.throwIfAborted();
+        return [{ text: "Sara moved to Lisbon last autumn.", domain: "relationship:kate" }];
+      },
+    },
+  });
+  try {
+    const socket = await openSocket(runtime.port!, {
+      type: "start",
+      sessionId: "sess-slow",
+      provider: "openai",
+      owner: "desktop",
+    });
+    await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "sess-slow",
+        connectionEpoch: socket.epoch,
+        sdp: "v=0\r\n",
+      }),
+    });
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "sess-slow",
+      providerSessionId: "live_1",
+      providerCallId: "prepare",
+      name: "prepare_context",
+      instruction: "Her: Sara texted from Lisbon!",
+    });
+    expect(await told.promise).toContain("Sara moved to Lisbon");
+    socket.close();
+  } finally {
+    timeout.mockRestore();
+    await runtime.close();
+    ledger.close();
+  }
+});
+
 test.each(["failed", "empty", "found"] as const)(
   "Analysis records a recall during the call as %s",
   async (status) => {
@@ -1049,7 +1139,7 @@ test.each(["failed", "empty", "found"] as const)(
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
         }),
-        beginLiveCapture: () => () => {},
+        spoke() {},
         recallBackground: async () => {
           if (++recalls === 1) return [];
           if (status === "failed") throw new Error("CANARY failure");
@@ -1234,7 +1324,7 @@ test("a provider context-window drop restores current ambient facts and hot and 
         calls: Map<string, { ackDueUntil: number; ownerBriefingCovers?: string[] }>;
       }
     ).calls.get(sessionId)!;
-    expect(leg.ownerBriefingCovers).toEqual(["memory", "reminders"]);
+    expect(leg.ownerBriefingCovers).toEqual(["memory", "calendar", "reminders"]);
     const blocked = pointer("PENDING_CANARY", true, 0);
     reminders[0]!.title = "REVOKED_REMINDER";
     await onOwnClock(async () => {
@@ -1252,12 +1342,14 @@ test("a provider context-window drop restores current ambient facts and hot and 
       ...identity,
       role: "user",
       text: "Tell me about the shipping quote again.",
+      sources: [],
       startMs: 120,
     });
     runtime.recordVoiceTurn({
       ...identity,
       role: "assistant",
       text: "The caller requested a shipping quote.",
+      sources: [],
       startMs: 240,
     });
     const end = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -1391,6 +1483,13 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
         content: "La Barraca — 22 euros por persona, 44 € para 2.",
       },
     ]);
+    // Later calls and typed requests list it with what the owner was told.
+    for (const surface of ["brain", "live"] as const) {
+      const pointers = ledger.contextPointers.listPointers("origin");
+      const { text } = renderPointerIndex(pointers, { surface, viewerSessionId: "origin" });
+      expect(text).toContain("Phone errand: La Barraca");
+      expect(text).toContain("22 euros por persona, 44 € para 2.");
+    }
   } finally {
     for (const socket of owners) socket.close();
     await runtime.close();
@@ -1421,7 +1520,7 @@ test("Analysis exit keeps the current owner profile and drops it on revocation",
         tools: [],
         invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
       }),
-      beginLiveCapture: () => () => {},
+      spoke() {},
       ownerCard: { refresh: async () => "fresh", current: () => entries },
     },
   });
@@ -1531,6 +1630,7 @@ test("a new conversation knows what she advised at the start of a long earlier c
         providerSessionId: "live_1",
         role: index % 2 ? "assistant" : "user",
         text,
+        sources: [],
         startMs: index * 100,
       });
     expect((await call("DELETE", "sess-first", first.epoch)).ok).toBe(true);

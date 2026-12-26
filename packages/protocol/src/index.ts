@@ -1,11 +1,23 @@
 import { z } from "zod";
 export * from "./standing-instructions.ts";
 export * from "./worker-profiles.ts";
+export * from "./call-card.ts";
+export * from "./media-address.ts";
+export * from "./source-labels.ts";
+export * from "./objective.ts";
 
 /** Said when OpenAI refuses a call because the account has no credits left. */
 export const OPENAI_OUT_OF_CREDITS =
-  "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
-import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
+  "Calls stopped because your OpenAI account is out of credits. Top it up to call again. You can still type.";
+import { sourcesSchema } from "./source-labels.ts";
+import { sessionCallSchema } from "./call-card.ts";
+import { actionApprovalControlMessageSchema } from "./action-approval.ts";
+import {
+  draftCardControlMessageSchema,
+  draftEditPayloadSchema,
+  draftRespondPayloadSchema,
+} from "./draft-card.ts";
+import { reminderCreateControlMessageSchema } from "./reminder-create.ts";
 export {
   apparitionMarker,
   apparitionLayoutSchema,
@@ -127,6 +139,7 @@ export {
   approvalFileRequestSchema,
   approvalFileResponseSchema,
   codingInstructionSchema,
+  SHORT_APPROVAL_SUMMARY,
   isDaemonApprovalId,
   outgoingMessageSchema,
   pluginMcpApprovalSchema,
@@ -276,6 +289,7 @@ export {
   marketplaceCatalogEntrySummarySchema,
   marketplaceIdSchema,
   marketplaceSummarySchema,
+  pluginAdditionalScopesSchema,
   pluginAppliedUpdateSchema,
   pluginEnableRequestSchema,
   pluginInstallRequestSchema,
@@ -387,6 +401,7 @@ export {
   phoneLineWhisperResponseSchema,
   vocalisHealthSummarySchema,
 } from "./phone-line.ts";
+export { isSignOfLife } from "./signs-of-life.ts";
 export type {
   ActivePhoneCallSnapshot,
   PhoneLineAudioBackend,
@@ -592,6 +607,7 @@ export {
   phoneErrandAcceptedTermsSchema,
   phoneErrandAlternateVenueSchema,
   phoneErrandAttemptSchema,
+  PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
   phoneErrandBriefSnapshotSchema,
   phoneErrandMandateSchema,
   type PhoneErrandMandate,
@@ -652,10 +668,17 @@ export {
   phoneInboxItemSchema,
   phoneInboxItemStateSchema,
   phoneInboxPrioritySchema,
+  callOutcomeTurnId,
+  callQuestionTurnId,
+  alertedCard,
+  cardItemKey,
+  ownerMessageEventId,
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,
+  deviceHealthReportSchema,
   whatsappAudioSchema,
+  type DeviceHealthReport,
   type PhoneInboxWsRequest,
   type PhoneInboxWsResponse,
 } from "./phone-inbox.ts";
@@ -769,11 +792,27 @@ const contextSnapshotBudgetSchema = (limits: { maxItems: number; maxUtf8Bytes: n
 
 const utf8Length = (value: string) => new TextEncoder().encode(value).byteLength;
 
+/**
+ * Something was said after this that is kept out of memory, and it may correct it. Never
+ * stored, because an older version could not read that.
+ */
+const laterWordsNotShown = z.literal(true).optional();
+
 const dialogueSnapshotItemSchema = z
   .object({
     sequence: z.number().int().positive(),
     role: z.enum(["user", "assistant"]),
     text: z.string(),
+    laterWordsNotShown,
+    /**
+     * The voice said something private before this that is not shown, and it may have been a
+     * question. Added when it is read, like the one above.
+     */
+    hiddenReplyBefore: z.literal(true).optional(),
+    /** Written in the app. Added when it is read, like the one above. */
+    typed: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
+    spokenOver: z.literal(true).optional(),
   })
   .strict();
 
@@ -831,14 +870,21 @@ function validateSnapshotMetrics(
         message: `${source} includedUtf8Bytes does not match content`,
         path: ["metrics", source, "includedUtf8Bytes"],
       });
-    for (let index = 1; index < items.length; index += 1)
-      if (items[index]!.sequence >= items[index - 1]!.sequence)
-        context.addIssue({
-          code: "custom",
-          message: `${source} items must be newest first`,
-          path: [source, index, "sequence"],
-        });
   }
+  // It is in the order in which it was said, and some words are recorded late.
+  if (new Set(value.dialogue.map(({ sequence }) => sequence)).size !== value.dialogue.length)
+    context.addIssue({
+      code: "custom",
+      message: "dialogue items must not repeat",
+      path: ["dialogue"],
+    });
+  for (let index = 1; index < value.tasks.length; index += 1)
+    if (value.tasks[index]!.sequence >= value.tasks[index - 1]!.sequence)
+      context.addIssue({
+        code: "custom",
+        message: "tasks items must be newest first",
+        path: ["tasks", index, "sequence"],
+      });
 }
 
 export const contextSnapshotRequestSchema = z
@@ -875,6 +921,7 @@ const taskSteerTranscriptTailItemSchema = z
   .object({
     role: z.enum(["user", "assistant"]),
     text: z.string(),
+    laterWordsNotShown,
   })
   .strict();
 
@@ -902,6 +949,8 @@ export const taskSteerTranscriptTailSchema = z
     possiblyStale: z.literal(true),
     ingestionPolicy: z.literal("exclude"),
     order: z.literal("chronological"),
+    /** What these turns drew on. */
+    sources: sourcesSchema.default("unknown"),
     items: z
       .array(taskSteerTranscriptTailItemSchema)
       .max(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems),
@@ -1170,6 +1219,16 @@ export const DEFAULT_VOICE_SETTINGS = {
   operator: DEFAULT_OPERATOR_SETTINGS,
 } as const satisfies VoiceSettings;
 
+/**
+ * The owner's own persona in the language of each public one. Public personas speak with other
+ * people on the phone and are never the owner's choice for their own conversations.
+ */
+export const OWNER_PERSONA_FOR: Readonly<Record<string, { id: string; name: string } | undefined>> =
+  {
+    "kate-public": { id: "sky", name: "Kate" },
+    "marta-public": { id: "marta", name: "Marta" },
+  };
+
 export const SETTINGS_CAPABILITIES_BASE = {
   schema_version: SETTINGS_SCHEMA_VERSION,
   realtime: {
@@ -1365,7 +1424,7 @@ const OPERATOR_REASONING_OPTION_IDS = new Set([
   "variant",
 ]);
 
-/** The only operator settings editable from the chat composer. */
+/** An operator model with its effort, such as the one for a problem report. */
 export const operatorModelChoiceSchema = z.strictObject({
   instanceId: operatorSettingsSchema.shape.provider_instance_id,
   model: operatorSettingsSchema.shape.model,
@@ -1373,17 +1432,9 @@ export const operatorModelChoiceSchema = z.strictObject({
 });
 export type OperatorModelChoice = z.infer<typeof operatorModelChoiceSchema>;
 
-/** Generation fencing applies to Brain changes only. Report and T3 choices remain separate. */
-export const sessionModelUpdateSchema = operatorModelChoiceSchema.extend({
-  expectedThreadGeneration: z.number().int().positive().optional(),
-});
-export type SessionModelUpdate = z.infer<typeof sessionModelUpdateSchema>;
-
 export const sessionModelSchema = operatorModelChoiceSchema.extend({
   modelLabel: brainCapabilitiesSchema.shape.model_label.optional(),
   threadGeneration: z.number().int().positive().optional(),
-  efforts: z.array(z.string().min(1)).optional(),
-  adaptive: z.boolean().optional(),
 });
 export type SessionModel = z.infer<typeof sessionModelSchema>;
 
@@ -1980,7 +2031,15 @@ const commandPayloadSchemas = {
   }),
   RevokeDevice: z.object({ deviceId: z.string().min(1) }),
   SessionStart: z.object({}),
-  SessionResume: z.object({ afterSequence: z.number().int().nonnegative() }),
+  SessionResume: z.object({
+    afterSequence: z.number().int().nonnegative(),
+    /**
+     * The device connects only to do something to an older session, such as a Reset, and does not
+     * go on with it. The main conversation then stays where it was, unless the owner sends a
+     * message on this connection. What the connection may do is the same as without it.
+     */
+    visit: z.literal(true).optional(),
+  }),
   SessionRelease: z.object({}),
   SessionReset: z.strictObject({
     expectedThreadGeneration: z.number().int().positive(),
@@ -1999,6 +2058,11 @@ const commandPayloadSchemas = {
       driveLookup: z.literal(true).optional(),
       windowLookup: windowLookupSchema.optional(),
       includeTranscriptTail: z.boolean().optional(),
+      /**
+       * The failed typed request that this sends again, with its words. The daemon adds its files,
+       * and takes each request only once.
+       */
+      repeats: z.string().min(1).optional(),
       attachmentIds: z
         .array(z.string().min(1))
         .max(MAX_ATTACHMENT_FILES)
@@ -2044,6 +2108,8 @@ const eventPayloadSchemas = {
     owner: sessionOwnerSchema,
     resumed: z.boolean(),
     replayFrom: z.number().int().nonnegative().optional(),
+    /** The device resumed the session as a visit. */
+    visit: z.literal(true).optional(),
   }),
   SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
   VoiceStandbyChanged: z.strictObject({ standby: z.boolean() }),
@@ -2057,18 +2123,34 @@ const eventPayloadSchemas = {
     turnId: z.string().min(1),
     text: z.string(),
     analysis: z.literal(true).optional(),
+    /** The voice had said something private before, and may have asked. Nothing else here shows it. */
+    afterHiddenQuestion: z.literal(true).optional(),
+    /** The turn that came first after that, if it is not this one. */
+    hiddenBefore: z.string().min(1).optional(),
   }),
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
     text: z.string(),
+    /** What an operator left for the voice alone. It is no part of what the owner reads. */
+    forVoice: z.string().min(1).optional(),
+    /**
+     * From the operator: a TaskDisplay already showed this reply, so the chat does not repeat it.
+     * From `system`: the daemon wrote it for the owner's screen, often with the words of someone
+     * else, and the chat shows it. Either way this event stays out of shared history, call
+     * records, recaps and memory.
+     */
     displayed: z.literal(true).optional(),
     analysis: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. */
+    spokenOver: z.literal(true).optional(),
   }),
   TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({
     title: z.string().min(1).optional(),
     /** Held until T3 Code answers: it does not hold the operator until it starts. */
     queued: z.literal(true).optional(),
+    /** The failed request that this one sends again. */
+    repeats: z.string().min(1).optional(),
     submission: z
       .object({
         text: z.string(),
@@ -2131,13 +2213,25 @@ const eventPayloadSchemas = {
     uri: z.string().min(1),
     title: z.string().min(1).optional(),
   }),
-  TaskCompleted: z.object({ summary: z.string().optional() }),
+  TaskCompleted: z.object({
+    summary: z.string().optional(),
+    forVoice: z.string().min(1).optional(),
+  }),
   TaskFailed: z.object({
     code: z.string().min(1),
     message: z.string().min(1),
     retryable: z.boolean(),
+    forVoice: z.string().min(1).optional(),
+    /**
+     * Set for a typed request that can be sent again: `check-first` if it may have done something
+     * that a second run would do twice.
+     */
+    sendAgain: z.enum(["safe", "check-first"]).optional(),
   }),
-  TaskCancelled: z.object({ reason: z.string().optional() }),
+  TaskCancelled: z.object({
+    reason: z.string().optional(),
+    forVoice: z.string().min(1).optional(),
+  }),
   HistoryDeleted: z.discriminatedUnion("scope", [
     z.object({ scope: z.literal("session"), targetSessionId: z.string().min(1) }).strict(),
     z.object({ scope: z.literal("all"), targetSessionId: z.never().optional() }).strict(),
@@ -2810,6 +2904,7 @@ export const owningClientSessionSchema = z
     livePersona: livePersonaConfigurationSchema,
     openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
     callCalendar: z.literal(1).optional(),
+    callCalendarAnswers: z.literal(1).optional(),
   })
   .strict();
 
@@ -3006,3 +3101,243 @@ export {
   type OwningClientDeliveryControllerOptions,
 } from "./client-delivery-controller.ts";
 export * from "./call-latency.ts";
+
+/**
+ * The owner's one conversation as every device shows it (ADR 0005). Sessions are its legs. A device
+ * writes to its own leg only, and reads all of them.
+ */
+
+/** Opaque to clients. It outlives a restart of the daemon. */
+const positionSchema = z.string().min(1);
+
+/**
+ * The leg that this device goes on with. The daemon chooses it, so no client ever asks the owner to
+ * pick or begin one. A `start` leg does not exist yet: it begins with its first connection, and
+ * until then the daemon names the same one again.
+ */
+export const conversationLegSchema = z.object({
+  sessionId: z.string().min(1),
+  provider: voiceProviderSchema,
+  mode: z.enum(["start", "resume"]),
+  /**
+   * What the newest page already holds of this leg. Connecting with it as the replay cursor misses
+   * nothing and repeats nothing.
+   */
+  afterSequence: z.number().int().nonnegative(),
+});
+export type ConversationLeg = z.infer<typeof conversationLegSchema>;
+
+/** The device that holds a leg, for saying where something waits. */
+export const conversationDeviceSchema = z.object({
+  sessionId: z.string().min(1),
+  /** Not known for every enrolled device. */
+  kind: z.enum(["desktop", "phone", "watch", "ipad"]).optional(),
+  /** What the owner called it when it was enrolled. */
+  name: z.string().min(1).optional(),
+});
+export type ConversationDevice = z.infer<typeof conversationDeviceSchema>;
+
+/** The devices of all legs in the same answer, except those whose device nobody recorded. */
+const devicesSchema = z.array(conversationDeviceSchema);
+
+/** The calls of a leg, each as its card shows it. */
+export const conversationCallSchema = z.object({
+  sessionId: z.string().min(1),
+  call: sessionCallSchema,
+});
+export type ConversationCall = z.infer<typeof conversationCallSchema>;
+
+/**
+ * One page of the conversation, in time order across its legs. It holds events, not messages, so
+ * that files, charts, approvals and cards look as they did when they arrived. A request, all that
+ * belongs to it, and a call are never split between two pages.
+ */
+export const conversationPageSchema = z.object({
+  leg: conversationLegSchema,
+  /** Oldest first. Each names its own session. */
+  events: z.array(eventEnvelopeSchema),
+  /** Every call that has a turn in `events`, and calls of this time in which nothing was said. */
+  calls: z.array(conversationCallSchema),
+  devices: devicesSchema,
+  /**
+   * On the newest page, all that belongs to requests that are not finished and lie further back, of
+   * every leg. It tells what still runs or waits. The chat shows it in its place once that page is
+   * loaded, so it can arrive twice. Empty on older pages.
+   */
+  open: z.array(eventEnvelopeSchema),
+  /**
+   * Pages go by when a request, message or call last moved. This is when the one on this page that
+   * rested longest did. All that is later is on this page or a newer one, so the chat is complete
+   * down to here. Earlier events of a long request wait until the chat is loaded that far.
+   */
+  since: z.iso.datetime(),
+  /** For the page before this one. Null once nothing older is left. */
+  before: positionSchema.nullable(),
+  /** Where this read ended, for asking later what came after it. */
+  through: positionSchema,
+});
+export type ConversationPage = z.infer<typeof conversationPageSchema>;
+
+/** What came after a `through`, for a device that was away. */
+export const conversationUpdatesSchema = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("current"),
+    events: z.array(eventEnvelopeSchema),
+    calls: z.array(conversationCallSchema),
+    devices: devicesSchema,
+    /** More is waiting. Ask again with the new `through`. */
+    hasMore: z.boolean(),
+    through: positionSchema,
+  }),
+  /** Something that was shown may be gone, or the position is too old. Read the newest page again. */
+  z.object({ state: z.literal("reload") }),
+]);
+export type ConversationUpdates = z.infer<typeof conversationUpdatesSchema>;
+
+/**
+ * Sent on the control connection of each of the owner's devices when another leg changes. Its own
+ * leg keeps arriving as `event` and `session.call`.
+ */
+export const conversationControlMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("conversation.event"),
+    event: eventEnvelopeSchema,
+    device: conversationDeviceSchema.optional(),
+  }),
+  conversationCallSchema.extend({
+    type: z.literal("conversation.call"),
+    device: conversationDeviceSchema.optional(),
+  }),
+  /** Something that was shown was deleted, cleared or taken out of the history. */
+  z.object({ type: z.literal("conversation.reload") }),
+]);
+export type ConversationControlMessage = z.infer<typeof conversationControlMessageSchema>;
+
+/**
+ * The owner has read a leg that this device does not hold, up to an event, so nothing alerts them to
+ * it any more. It acknowledges nothing for the device that holds the leg. For its own leg a device
+ * sends `ClientAck`.
+ */
+export const conversationSeenSchema = z.strictObject({
+  type: z.literal("conversation.seen"),
+  sessionId: z.string().min(1),
+  throughSequence: z.number().int().nonnegative(),
+});
+export type ConversationSeen = z.infer<typeof conversationSeenSchema>;
+
+/** A card that waits for the owner, as the leg that asked shows it. */
+const waitingCardSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("action"),
+    card: actionApprovalControlMessageSchema.shape.approval.unwrap(),
+  }),
+  z.object({ kind: z.literal("draft"), card: draftCardControlMessageSchema.shape.draft.unwrap() }),
+  z.object({
+    kind: z.literal("reminder.create"),
+    card: reminderCreateControlMessageSchema.shape.create.unwrap(),
+  }),
+  z.object({ kind: z.literal("approval"), card: eventPayloadSchemas.TaskApprovalRequired }),
+  z.object({ kind: z.literal("question"), card: eventPayloadSchemas.TaskQuestion }),
+]);
+const cardPlaceSchema = z.object({
+  /** The leg that asked. */
+  sessionId: z.string().min(1),
+  /** Of the approval, the draft or the question. */
+  cardId: z.string().min(1),
+  /** The device that holds the leg. */
+  device: conversationDeviceSchema.optional(),
+});
+export const conversationCardSchema = cardPlaceSchema
+  .extend({ taskId: z.string().min(1), connectionEpoch: z.number().int().positive() })
+  .and(waitingCardSchema);
+export type ConversationCard = z.infer<typeof conversationCardSchema>;
+
+/** Its text may repeat a secret, so it can only be answered on the device that holds the leg. */
+export const withheldCardSchema = cardPlaceSchema.extend({ isConnected: z.boolean() });
+export type WithheldCard = z.infer<typeof withheldCardSchema>;
+
+export const cardDecisionSchema = z.object({
+  sessionId: z.string().min(1),
+  cardId: z.string().min(1),
+  outcome: z.enum([
+    "approved",
+    "declined",
+    "answered",
+    "sending",
+    "sent",
+    "cancelled",
+    "failed",
+    /** It was answered, and nobody knows whether that had its effect. */
+    "uncertain",
+    /** It closed without an answer, because it expired or its request ended or changed. */
+    "closed",
+  ]),
+  /** The device it was answered on, if it is known. */
+  device: conversationDeviceSchema.optional(),
+});
+export type CardDecision = z.infer<typeof cardDecisionSchema>;
+
+/** Every app that starts or resumes with `conversationCards: 1` gets these. */
+export const conversationCardsMessageSchema = z.discriminatedUnion("type", [
+  /** All that waits in the legs that this connection does not hold. It replaces what came before. */
+  z.object({
+    type: z.literal("conversation.cards"),
+    /** The rest follows at once. A phone closes its connection on a frame that is too long. */
+    more: z.literal(true).optional(),
+    open: z.array(conversationCardSchema),
+    withheld: z.array(withheldCardSchema),
+    /** What became of the last card of each leg, also of the device's own, until the next one. */
+    decided: z.array(cardDecisionSchema),
+  }),
+  /** Instead of a receipt, for an answer to a card that was no longer open. */
+  z.object({
+    type: z.literal("conversation.decided"),
+    commandId: z.string().min(1),
+    decision: cardDecisionSchema,
+  }),
+]);
+export type ConversationCardsMessage = z.infer<typeof conversationCardsMessageSchema>;
+
+/**
+ * The owner answers a card of another leg on this device. The command names that leg and its
+ * connection, and comes from this device. `lookup` asks for the receipt and answers nothing.
+ */
+export const conversationAnswerSchema = z.strictObject({
+  type: z.literal("conversation.answer"),
+  command: z.unknown(),
+  lookup: z.boolean().optional(),
+});
+export type ConversationAnswer = Omit<z.infer<typeof conversationAnswerSchema>, "command"> & {
+  command: CommandEnvelope;
+};
+
+/**
+ * Whether the owner is at this device now, and the cards they have in front of them there. Sent
+ * whenever either changes, so that a card alerts them where they are, and not where they see it.
+ */
+export const conversationAttentionSchema = z.strictObject({
+  type: z.literal("conversation.attention"),
+  here: z.boolean(),
+  cards: z.array(z.string().min(1)),
+});
+export type ConversationAttention = z.infer<typeof conversationAttentionSchema>;
+
+/**
+ * How the daemon closes a control connection once another one with the control token holds its leg.
+ * All desktop apps share the leg, so without this the earlier one could not know. An enrolled
+ * device never gets it.
+ */
+export const CONTROL_TAKEN_OVER = { code: 4009, reason: "Taken over" } as const;
+
+/**
+ * The error of a start or resume with the control token while another app has a call in that leg.
+ * The control connection stays open without a session, so the app can ask again after the call.
+ */
+export const CONTROL_CALL_ELSEWHERE = {
+  code: "call_elsewhere",
+  message: "Another computer is in a call",
+} as const;
+
+/** Counts requests, single messages and calls, not events. */
+export const CONVERSATION_PAGE_DEFAULT_LIMIT = 40;
+export const CONVERSATION_PAGE_MAX_LIMIT = 100;

@@ -372,7 +372,7 @@ test("one discovery attempt can start per binding, and revocation suppresses the
   }
 });
 
-test("Control offers note reads only to the admitted admin desktop brain run", async () => {
+test("Control offers note reads only to what the owner types to the Brain", async () => {
   using local = fixture();
   local.put(notePath, noteText);
   using reader = await configureObsidianRead(local.root, () => {}, {
@@ -426,7 +426,11 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
     enabled = true;
     await connect("fixture-device", "android");
     expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
-    expect(noteTools(offered("fixture-device"))).toEqual([]);
+    expect(noteTools(offered("fixture-device", "read-only"))).toEqual([]);
+    expect(noteTools(offered("fixture-device"))).toEqual([
+      obsidianReadNoteToolName,
+      obsidianFindNotesToolName,
+    ]);
     control.finish("fixture-device");
 
     ledger.operatorDriver = "t3";

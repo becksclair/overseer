@@ -39,7 +39,7 @@ import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
 import { FakeRealtime, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
-import { until } from "@overseer/test-support";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 
 // Strictly synthetic RFC / fictional phone numbers (zero real user numbers or vaults).
 const REPAIR_SHOP_NUMBER = "+34900111222";
@@ -267,7 +267,7 @@ describe("Callback recovery through the control runtime", () => {
       cleanups.push(() => rmSync(rootDir, { recursive: true, force: true }));
       const outbound = Bun.spawnSync([process.execPath, "test", import.meta.path], {
         env: { ...process.env, OVERSEER_TEST_OUTBOUND_ROOT: rootDir },
-        timeout: 10_000,
+        timeout: GIVE_UP_MS,
       });
       if (!outbound.success) throw new Error(outbound.stderr.toString());
     } else {

@@ -11,6 +11,13 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 /** A messaging plugin that takes a photo as base64, like the WhatsApp connector's drafts. */
 function startMessenger() {
   const received: string[] = [];
+  const calls: string[] = [];
+  /** What the answers to its messages and notes wait for. */
+  let mayAnswer: Promise<void> | undefined;
+  const done = (name: string, text = "") => {
+    calls.push(`${name} ${text}`.trim());
+    return { content: [{ type: "text" as const, text: `${name} ${calls.length}` }] };
+  };
   const http = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -27,18 +34,109 @@ function startMessenger() {
           },
           annotations: { readOnlyHint: false, destructiveHint: true },
         },
-        async ({ media, caption }) => {
+        async ({ media, caption, to }) => {
+          if (to === "Nobody") throw new Error("No such contact");
           received.push(media.data_base64);
+          await mayAnswer;
           // Like a draft tool that answers with the draft it saved.
           return { content: [{ type: "text", text: JSON.stringify({ media, caption }) }] };
         },
+      );
+      server.registerTool(
+        "remember",
+        {
+          description: "Keep a note in the plugin.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+        async ({ text }) => {
+          const answer = done("remember", text);
+          await mayAnswer;
+          return answer;
+        },
+      );
+      server.registerTool(
+        "look",
+        {
+          description: "Look something up.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: true },
+        },
+        async ({ text }) => done("look", text),
+      );
+      // Says that it destroys nothing, and leaves out that it reaches other people.
+      server.registerTool(
+        "post",
+        {
+          description: "Post a status.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        async ({ text }) => done("post", text),
+      );
+      // Shows the owner a message before it goes out, like the WhatsApp connector.
+      const shown = { text: z.string(), proof: z.string() };
+      const review = "heliasar/message-review";
+      server.registerTool(
+        "show_message",
+        { inputSchema: shown, annotations: { readOnlyHint: true } },
+        async ({ text, proof }) => ({
+          content: [{ type: "text", text: "A message" }],
+          _meta: {
+            [review]: {
+              version: 1,
+              kind: "chat",
+              digest: proof,
+              service: "Messenger",
+              recipient: { kind: "person", name: "Nora" },
+              text,
+              attachments: [],
+              disappearsAfterSeconds: 0,
+              complete: true,
+            },
+          },
+        }),
+      );
+      server.registerTool(
+        "send_message",
+        {
+          description: "Send a message to Nora.",
+          inputSchema: shown,
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+          _meta: {
+            [review]: { tool: "show_message", arguments: ["text", "proof"], digest: "proof" },
+          },
+        },
+        async ({ text }) => {
+          const answer = done("send_message", text);
+          await mayAnswer;
+          return answer;
+        },
+      );
+      // Says nothing of what it does, as many plugins do.
+      server.registerTool("next", { description: "Turn to the next page." }, async () =>
+        done("next"),
       );
       const transport = new WebStandardStreamableHTTPServerTransport({});
       await server.connect(transport);
       return transport.handleRequest(request);
     },
   });
-  return { url: `http://127.0.0.1:${http.port}/mcp`, received, stop: () => http.stop(true) };
+  return {
+    url: `http://127.0.0.1:${http.port}/mcp`,
+    received,
+    calls,
+    /** Keeps it from answering for a message that it got, until the returned function runs. */
+    holdAnswers() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayAnswer = promise;
+      return () => {
+        mayAnswer = undefined;
+        resolve();
+      };
+    },
+    stop: () => http.stop(true),
+  };
 }
 
 /** The messaging plugin installed, enabled and connected in a test's own folder and ledger. */
@@ -62,26 +160,33 @@ export async function installMessenger(dir: string, ledger: Ledger) {
       mcpServers: { messenger: { type: "streamable-http", url: messenger.url } },
     }),
   );
-  const grants = new PortableMcpGrants(ledger.database);
   const id = { plugin: "messenger", server: "messenger" };
-  grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
+  new PortableMcpGrants(ledger.database).enable(
+    id,
+    (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision,
+  );
   ledger.plugins.upsertInstallation({
     plugin: "messenger",
     enabled: true,
     permissionTier: "allow_low_risk",
   });
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const pools: PortableMcpPool[] = [];
+  /** What a worker coordinator needs to reach the plugin, also on a copy of the ledger. */
+  const workersOn = ({ database, plugins: stateStore }: Ledger) => {
+    const grants = new PortableMcpGrants(database);
+    const pool = new PortableMcpPool({ grants, stateStore, stateDirectory, roots: [pluginsRoot] });
+    pools.push(pool);
+    return { stateStore, pool, stateDirectory, pluginsRoots: [pluginsRoot] };
+  };
   return {
     received: messenger.received,
-    /** What a worker coordinator needs to reach the plugin. */
-    workers: { stateStore: ledger.plugins, pool, stateDirectory, pluginsRoots: [pluginsRoot] },
+    /** The other tools that reached it, in order. */
+    calls: messenger.calls,
+    holdAnswers: messenger.holdAnswers,
+    workers: workersOn(ledger),
+    workersOn,
     async close() {
-      await pool.close();
+      await Promise.all(pools.map((pool) => pool.close()));
       messenger.stop();
     },
   };

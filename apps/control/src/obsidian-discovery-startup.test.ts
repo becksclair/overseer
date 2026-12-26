@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { toolNames as allToolNames } from "./personal-read-fixture.ts";
-import { freePort } from "@overseer/test-support";
+import { arrival, freePort } from "@overseer/test-support";
 
 const query = "orchard visit";
 const notePath = "Plans/October.md";
@@ -73,18 +73,15 @@ function modelReply(
 async function waitForListener(stdout: ReadableStream<Uint8Array>, port: number) {
   const listenerLine = `overseerd listening on 127.0.0.1:${port}\n`;
   const reader = stdout.getReader();
-  const deadline = Promise.withResolvers<never>();
-  const timer = setTimeout(() => deadline.reject(new Error("Fixture daemon did not start")), 5_000);
   const decoder = new TextDecoder();
   let output = "";
   try {
     while (!output.includes(listenerLine)) {
-      const { done, value } = await Promise.race([reader.read(), deadline.promise]);
+      const { done, value } = await arrival(reader.read(), "the fixture daemon to start");
       if (done) throw new Error("Fixture daemon exited before announcing its listener");
       output += decoder.decode(value, { stream: true });
     }
   } finally {
-    clearTimeout(timer);
     reader.releaseLock();
   }
 }
@@ -256,10 +253,7 @@ test.each(["exact-only", "invalid-discovery", "discovery"] as const)(
             completion.reject(new Error("Fixture task failed"));
         }
       });
-      const reply = await Promise.race([
-        completion.promise,
-        Bun.sleep(7_000).then(() => undefined),
-      ]);
+      const reply = await arrival(completion.promise, "the answer");
       expect(reply).toContain("October 12");
       expect(t3Requests).toBe(0);
       expect(requests).toHaveLength(discovery ? 5 : 2);
@@ -302,5 +296,4 @@ test.each(["exact-only", "invalid-discovery", "discovery"] as const)(
       await rm(dirname(credentials), { recursive: true, force: true });
     }
   },
-  15_000,
 );

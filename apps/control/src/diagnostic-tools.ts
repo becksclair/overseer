@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
+import {
+  describeComputerObservation,
+  type OperatorToolBinding,
+  type ProposalRejection,
+  type WrongProposal,
+} from "@overseer/operator-contract";
 import { diagnosticsOn, note, protectText, withDiagnosticScope } from "./diagnostic-note.ts";
 
 const uuid = /\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/giu;
@@ -135,11 +140,15 @@ export function withToolDiagnostics<T extends OperatorToolBinding | false | unde
           },
         }),
         ...(desktop.onRejected && {
-          onRejected(stage: Parameters<NonNullable<typeof desktop.onRejected>>[0]) {
-            note("proposal.rejected", { ...scope, stage });
-            desktop.onRejected!(stage);
+          onRejected(stage: ProposalRejection, wrong?: WrongProposal) {
+            note("proposal.rejected", { ...scope, stage, wrong });
+            desktop.onRejected!(stage, wrong);
           },
         }),
+        onCorrected(stage: ProposalRejection, wrong?: WrongProposal) {
+          note("proposal.corrected", { ...scope, stage, wrong });
+          desktop.onCorrected?.(stage, wrong);
+        },
       },
     }),
     invoke(name, args, call) {

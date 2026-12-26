@@ -8,6 +8,7 @@
 
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { answerPause } from "./answer-pause.ts";
 import { freshTestDirectory } from "./test-directory.ts";
 import { messageText as text } from "./message-text.ts";
 
@@ -42,6 +43,7 @@ export type CompletionsEnding = {
   finishReason?: "stop" | "length" | "tool_calls";
   toolCall?: string | string[];
   toolArguments?: string;
+  toolCallId?: string;
 };
 
 export function startCompletionsFixture() {
@@ -52,7 +54,7 @@ export function startCompletionsFixture() {
   let redirectTo: string | undefined;
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
-  let delayMs = 0;
+  const pause = answerPause();
   let ending: CompletionsEnding = {};
   let inspect: Inspect | undefined;
   const started: Array<() => void> = [];
@@ -61,6 +63,8 @@ export function startCompletionsFixture() {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // A paused answer waits as long as the test does.
+    idleTimeout: 0,
     async fetch(req) {
       if (new URL(req.url).pathname === "/v1/__state") {
         return Response.json({ requests: requests.length, completed });
@@ -103,18 +107,21 @@ export function startCompletionsFixture() {
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
       const response = inspect?.(messages, body.tools ?? []);
+      const { promise: released } = held ?? {};
+      // A held answer waits, with nothing sent, until it is released or the fixture stops. So does
+      // a refusal, or what the test does meanwhile would race with what follows it.
+      if (response || redirectTo || failure) await released;
       if (response) return response;
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
-      // A held answer waits, with nothing sent, until it is released or the fixture stops.
-      if (held) await held.promise;
+      await released;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
-      const { usage, finishReason, toolCall } = ending;
+      const { usage, finishReason, toolCall, toolCallId = "call_fixture" } = ending;
       const call = toolCall && {
         tool_calls: [toolCall].flat().map((name, index) => ({
           index,
-          id: index ? `call_fixture_${index}` : "call_fixture",
+          id: index ? `${toolCallId}_${index}` : toolCallId,
           type: "function",
           function: { name, arguments: ending.toolArguments ?? "{}" },
         })),
@@ -143,14 +150,14 @@ export function startCompletionsFixture() {
               },
             ]),
       ];
-      const pace = delayMs;
+      const pausing = pause.next();
       let done = false;
       const stream = new ReadableStream({
         async start(controller) {
           try {
             for (const event of chunks) {
+              if ("choices" in event && event.choices[0]?.finish_reason) await pausing?.();
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
-              if (pace) await Bun.sleep(pace);
             }
             controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
             completed++;
@@ -198,10 +205,7 @@ export function startCompletionsFixture() {
     end(next: CompletionsEnding) {
       ending = next;
     },
-    /** Milliseconds between streamed chunks. */
-    pace(ms: number) {
-      delayMs = ms;
-    },
+    ...pause.controls,
     /** Holds every answer, unsent, until the returned function runs or the fixture stops. */
     hold() {
       held ??= Promise.withResolvers<void>();

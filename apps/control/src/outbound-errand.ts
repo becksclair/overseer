@@ -12,6 +12,9 @@ import { withMarkedCodes } from "@overseer/provider-openai";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
+  PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
+  callOutcomeTurnId,
+  callQuestionTurnId,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
   phoneErrandPolicySchema,
@@ -38,6 +41,8 @@ import {
   isSandboxedPhoneContext,
   type ExternalPhonePolicyContext,
 } from "./external-phone-policy.ts";
+import type { ActionDetails } from "./action-review.ts";
+import { errandCard } from "./errand-card.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
@@ -70,6 +75,7 @@ import {
   type StartupRecoveryResult,
 } from "./phone-errand-store.ts";
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
+import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
@@ -98,6 +104,7 @@ import type {
   PreCallRawHit,
   PreCallResearchSources,
 } from "./precall-research.ts";
+import { TWO_PART_PUBLIC_SUFFIXES } from "./public-suffixes.ts";
 import { checkExfiltrationRisk, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 
 export const placeOutboundPhoneErrandToolName = "place_outbound_phone_errand" as const;
@@ -171,6 +178,23 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
   preferredTime: boundedText(160).optional(),
   policy: phoneErrandPolicySchema.optional(),
 });
+
+type AskOnCard = (
+  /** All that the call may do, in plain words. */
+  details: ActionDetails["details"],
+  signal?: AbortSignal,
+) => Promise<string | undefined>;
+
+const ownerErrandArgsSchema = placeOutboundPhoneErrandArgsSchema
+  .required({ mandate: true })
+  .extend({
+    asksFor: z
+      .enum(["new", "another"])
+      .optional()
+      .describe(
+        "'another' only if the owner wants one more call to a number that this request already called.",
+      ),
+  });
 
 export type PlaceOutboundPhoneErrandInput = z.infer<typeof placeOutboundPhoneErrandArgsSchema>;
 
@@ -459,12 +483,13 @@ export type OutboundErrandOrchestratorOptions = {
   researchSourceTimeoutMs?: number;
   researchTotalTimeoutMs?: number;
   now?: () => Date;
+  /** Also when the venue has called back. `summary` is what the owner is told of it. */
   onWrapUpComplete?: (
-    result: OutboundErrandWrapUpResult,
+    result: OutboundErrandWrapUpResult | InboundCallbackWrapUpResult,
     origin: Pick<
       PendingOutboundCallContext,
       "originatingSessionId" | "originatingGeneration" | "createdAt"
-    >,
+    > & { summary: string },
   ) => void;
   onError?: (error: unknown) => void;
 };
@@ -852,28 +877,6 @@ const TRUSTED_PHONE_NUMBER_SOURCES: ReadonlySet<OutboundResearchSourceId> = new 
 const TRUSTED_ORDER_DETAILS_SOURCES: ReadonlySet<OutboundResearchSourceId> = new Set([
   "hindsight",
   "obsidian",
-]);
-
-const TWO_PART_PUBLIC_SUFFIXES = new Set([
-  "co.uk",
-  "org.uk",
-  "ac.uk",
-  "gov.uk",
-  "com.es",
-  "nom.es",
-  "org.es",
-  "gob.es",
-  "com.au",
-  "net.au",
-  "org.au",
-  "co.nz",
-  "co.jp",
-  "com.br",
-  "com.mx",
-  "com.ar",
-  "com.co",
-  "co.za",
-  "co.in",
 ]);
 
 function extractIndependentWebDomain(rawUrl: string | undefined): string | undefined {
@@ -1390,7 +1393,6 @@ function extractStructuredOutcomeFromTranscript(
     orderOrDetails: active.brief.orderOrDetails,
     theUsual: active.brief.theUsual,
     preferredTime: active.brief.preferredTime,
-    openingHours: active.brief.openingHours,
     escalated: active.escalated,
     lastEscalationQuestion: active.lastEscalation?.question,
     callbackDeadlineAt: active.policy?.callbackDeadlineAt,
@@ -1596,7 +1598,9 @@ function briefToSnapshot(
     orderOrDetails: truncateChars(baseOrderOrDetails, 1_000),
     ...(brief.theUsual ? { theUsual: truncateChars(brief.theUsual, 600) } : {}),
     ...(brief.preferredTime ? { preferredTime: truncateChars(brief.preferredTime, 160) } : {}),
-    ...(brief.openingHours ? { openingHours: truncateChars(brief.openingHours, 240) } : {}),
+    ...(brief.openingHours
+      ? { openingHours: truncateChars(brief.openingHours, PHONE_ERRAND_OPENING_HOURS_MAX_CHARS) }
+      : {}),
     ...(brief.venueAddress ? { venueAddress: truncateChars(brief.venueAddress, 240) } : {}),
     officialBusiness: brief.officialBusiness,
     clientNameForExternalParty: truncateChars(brief.clientNameForExternalParty, 120),
@@ -1952,7 +1956,6 @@ function callbackAnswers(
     orderOrDetails: matchedErrand.brief?.orderOrDetails,
     theUsual: matchedErrand.brief?.theUsual,
     preferredTime: matchedErrand.brief?.preferredTime,
-    openingHours: matchedErrand.brief?.openingHours,
     callbackDeadlineAt: matchedErrand.policy?.callbackDeadlineAt,
     phoneSessionId,
     isCallback: true,
@@ -2066,6 +2069,51 @@ async function readBoundedResponseJson(
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(combined));
 }
 
+type GooglePlaceHours = {
+  businessStatus?: string;
+  regularOpeningHours?: { weekdayDescriptions?: string[] };
+  /** The next seven days, with holiday and other special hours applied. */
+  currentOpeningHours?: {
+    weekdayDescriptions?: string[];
+    specialDays?: { date?: { year?: number; month?: number; day?: number } }[];
+  };
+};
+
+const splitWeekday = (description: string): [day: string | undefined, hours: string] => {
+  const [, day, hours] = /^(\w+):\s+(.+)$/u.exec(description.trim()) ?? [];
+  return day && hours ? [day, hours] : [undefined, description.trim()];
+};
+
+/** The whole usual week, led by any closure and the special dates of the next seven days. */
+function googlePlaceHours(place: GooglePlaceHours): string | undefined {
+  const parts: string[] = [];
+  if (place.businessStatus === "CLOSED_PERMANENTLY") return "Permanently closed";
+  if (place.businessStatus === "CLOSED_TEMPORARILY") parts.push("Temporarily closed");
+  if (place.businessStatus === "FUTURE_OPENING") parts.push("Not open yet");
+
+  const upcoming = (place.currentOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  for (const { date } of place.currentOpeningHours?.specialDays ?? []) {
+    if (!date?.year || !date.month || !date.day) continue;
+    const at = new Date(Date.UTC(date.year, date.month - 1, date.day));
+    const weekday = at.toLocaleDateString("en", { weekday: "long", timeZone: "UTC" });
+    const hours = upcoming.find(([day]) => day === weekday)?.[1];
+    if (hours) parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours}`);
+  }
+
+  const usual = (place.regularOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  if (!usual.length && upcoming.length) parts.push("Next seven days only");
+  const week: { from?: string; to?: string; hours: string }[] = [];
+  for (const [day, hours] of usual.length ? usual : upcoming) {
+    const previous = week.at(-1);
+    if (day && previous?.from && previous.hours === hours) previous.to = day;
+    else week.push({ from: day, hours });
+  }
+  for (const { from, to, hours } of week)
+    parts.push(from ? `${to ? `${from}–${to}` : from}: ${hours}` : hours);
+
+  return parts.join("; ") || undefined;
+}
+
 /**
  * Helper adapter wrapping Google Places (`places.googleapis.com/v1/places:searchText` with phone &
  * hours fields) or a fallback `PlaceSearch` into an `OutboundResearchSourceFn` for `"places_web"`.
@@ -2104,6 +2152,7 @@ export function createPlacesWebResearchSource(options: {
         const body: Record<string, unknown> = {
           textQuery: rawLookupQuery,
           pageSize: 3,
+          languageCode: "en",
         };
         if (center) {
           body.locationBias = {
@@ -2116,7 +2165,7 @@ export function createPlacesWebResearchSource(options: {
             "content-type": "application/json",
             "x-goog-api-key": options.googlePlacesApiKey,
             "x-goog-fieldmask":
-              "places.id,places.displayName,places.formattedAddress,places.internationalPhoneNumber,places.regularOpeningHours",
+              "places.id,places.displayName,places.formattedAddress,places.internationalPhoneNumber,places.businessStatus,places.regularOpeningHours,places.currentOpeningHours",
           },
           body: JSON.stringify(body),
           redirect: "error",
@@ -2129,19 +2178,20 @@ export function createPlacesWebResearchSource(options: {
             MAX_GOOGLE_PLACES_RESPONSE_BYTES,
           )) as
             | {
-                places?: Array<{
-                  id?: string;
-                  displayName?: { text?: string };
-                  formattedAddress?: string;
-                  internationalPhoneNumber?: string;
-                  regularOpeningHours?: { weekdayDescriptions?: string[] };
-                }>;
+                places?: Array<
+                  GooglePlaceHours & {
+                    id?: string;
+                    displayName?: { text?: string };
+                    formattedAddress?: string;
+                    internationalPhoneNumber?: string;
+                  }
+                >;
               }
             | undefined;
           for (const place of data?.places ?? []) {
             const name = place.displayName?.text?.trim();
             const phone = normalizeE164PhoneNumber(place.internationalPhoneNumber);
-            const hours = place.regularOpeningHours?.weekdayDescriptions?.slice(0, 2).join("; ");
+            const hours = googlePlaceHours(place);
             if (name || phone) {
               hits.push({
                 source: "places_web",
@@ -3642,7 +3692,10 @@ export class OutboundErrandOrchestrator {
             ? truncateChars(collapseWhitespace(await scrubStrict(raw.venueName, scrubOpts)), 200)
             : undefined;
           const scrubbedHours = raw.openingHours
-            ? truncateChars(collapseWhitespace(await scrubStrict(raw.openingHours, scrubOpts)), 240)
+            ? truncateChars(
+                collapseWhitespace(await scrubStrict(raw.openingHours, scrubOpts)),
+                PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
+              )
             : undefined;
           const scrubbedAddress = raw.address
             ? truncateChars(collapseWhitespace(await scrubStrict(raw.address, scrubOpts)), 240)
@@ -3720,7 +3773,14 @@ export class OutboundErrandOrchestrator {
     originatingSessionId: string,
     rawInput: PlaceOutboundPhoneErrandInput,
     signal?: AbortSignal,
-    options?: { canCommit?: () => boolean; rehearsal?: { onDispatch: () => void } },
+    options?: {
+      canCommit?: () => boolean;
+      /** Told just before the call is placed or promised. Returns why it must not be, if so. */
+      claim?: (call: { errandId: string; phoneNumber: string }) => string | undefined;
+      /** Told whom the call goes to before that, and may wait for the owner. Returns the same. */
+      confirm?: (brief: OutboundCallBrief) => Promise<string | undefined>;
+      rehearsal?: { onDispatch: () => void };
+    },
   ): Promise<
     | {
         status: "dialing";
@@ -4267,6 +4327,9 @@ export class OutboundErrandOrchestrator {
       renderedPrompt,
     };
 
+    const unwanted = await options?.confirm?.(brief);
+    if (unwanted) return { status: "unavailable", errandId, reason: unwanted, brief };
+
     // Asked before a later call is promised too. That call reads the setting again when it is due.
     // It can wait on the provider, so the last checks below come after it.
     const chosen = await this.#options.businessCallModel?.();
@@ -4288,6 +4351,8 @@ export class OutboundErrandOrchestrator {
         reason:
           "The private plan changed during research. Reassess the objective and dependencies.",
       };
+    const claimed = options?.claim?.({ errandId, phoneNumber: brief.phoneNumber });
+    if (claimed) return { status: "unavailable", errandId, reason: claimed, brief };
     // Respect configured business-hours window before dialing!
     const nowDate = this.#now();
     const nowIso = nowDate.toISOString();
@@ -4640,7 +4705,7 @@ export class OutboundErrandOrchestrator {
         chatResult = await this.#options.deliverOwnerChat({
           ...(originatingSessionId ? { sessionId: originatingSessionId } : {}),
           text: chatMessage,
-          turnId: `escalation:${cleanEscalation.escalationId}`,
+          turnId: callQuestionTurnId(cleanEscalation.escalationId),
           urgency: cleanEscalation.urgency,
           ...(meta.origin === "mid_call_external" ? { offFullLine: true as const } : {}),
         });
@@ -5158,7 +5223,7 @@ export class OutboundErrandOrchestrator {
             const delivery = await this.#options.deliverOwnerChat({
               sessionId: active.originatingSessionId,
               text: chatPayload,
-              turnId: `errand-summary:${active.errandId}:${active.phoneSessionId}`,
+              turnId: callOutcomeTurnId("summary", active.errandId, active.phoneSessionId),
               urgency: outcome.status === "escalated" ? "high" : "normal",
               offFullLine: true,
             });
@@ -5310,6 +5375,7 @@ export class OutboundErrandOrchestrator {
         originatingSessionId,
         originatingGeneration,
         createdAt,
+        summary: formatOwnerSummaryMessage(outcome),
       });
       this.#tryDrainQueuedOwnerCallback();
       return wrapUp;
@@ -5705,10 +5771,11 @@ export class OutboundErrandOrchestrator {
             const delivery = await this.#options.deliverOwnerChat({
               sessionId: updatedErrand.originatingSessionId,
               text: chatText,
-              turnId:
-                isResolved && !legacyReplay
-                  ? `errand-callback:${updatedErrand.errandId}:resolved`
-                  : `errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
+              turnId: callOutcomeTurnId(
+                "callback",
+                updatedErrand.errandId,
+                isResolved && !legacyReplay ? "resolved" : input.phoneSessionId,
+              ),
               urgency: isResolved ? "normal" : "high",
               offFullLine: true,
             });
@@ -5777,7 +5844,7 @@ export class OutboundErrandOrchestrator {
         ownerChatPosted,
       });
 
-      return {
+      const wrapUp: InboundCallbackWrapUpResult = {
         errandId: updatedErrand.errandId,
         phoneSessionId: input.phoneSessionId,
         matchConfidence,
@@ -5788,6 +5855,13 @@ export class OutboundErrandOrchestrator {
         inboxUpserted: inboxRes.executed,
         hindsightRetained,
       };
+      this.#options.onWrapUpComplete?.(wrapUp, {
+        originatingSessionId: updatedErrand.originatingSessionId,
+        originatingGeneration: updatedErrand.brief?.originatingGeneration,
+        createdAt: updatedErrand.createdAt,
+        summary: formatOwnerSummaryMessage(outcome, { isCallback: true }),
+      });
+      return wrapUp;
     } finally {
       finishCallback?.();
       this.#inFlightInboundSessions.delete(input.phoneSessionId);
@@ -6088,7 +6162,14 @@ export class OutboundErrandOrchestrator {
     sessionId: string;
     isCurrent: () => boolean;
     getPolicyContext: () => ExternalPhonePolicyContext;
+    /** How far the request has come. A follow-up of Overseer's own may repeat a call it placed. */
+    progress?: () => RequestProgress;
+    /** Asks the owner on a card. Returns why the call must not be placed, if so. */
+    refusedOnCard?: AskOnCard;
   }): OperatorToolBinding {
+    /** The calls of this request that were placed or promised. */
+    const placed = new RequestRecord<{ errandId: string; phoneNumber: string }>(input.progress);
+    const cameToNothing = new Set<string>();
     const stale = { kind: "denied", reason: "Outbound errand tool is no longer active." } as const;
     const ownerOnlyDenied = {
       kind: "denied",
@@ -6117,7 +6198,7 @@ export class OutboundErrandOrchestrator {
             "+34 venues, `kate-public` for English / +44/+1 venues). Queries Hindsight, Obsidian, " +
             "Email (including Uber Eats / Glovo / Just Eat receipts), WhatsApp, and Places/Web " +
             "automatically and dials directly without an approval card when venue details are clear.",
-          inputSchema: placeOutboundPhoneErrandArgsSchema.required({ mandate: true }),
+          inputSchema: ownerErrandArgsSchema,
           validateRawArguments: true as const,
         },
       ],
@@ -6127,14 +6208,45 @@ export class OutboundErrandOrchestrator {
         if (!isOwnerAuthorized()) return ownerOnlyDenied;
         if (name !== placeOutboundPhoneErrandToolName) return invalid;
 
-        const parsed = placeOutboundPhoneErrandArgsSchema
-          .required({ mandate: true })
-          .safeParse(rawArgs);
+        const parsed = ownerErrandArgsSchema.safeParse(rawArgs);
         if (!parsed.success) return invalid;
+        const { asksFor, ...errand } = parsed.data;
+        // As it stands now: what the owner says while the venue is looked up has not been read yet.
+        const { isOwnerSilent } = placed;
+        // This holds although the owner has said something since: no card asks them then.
+        const isRepeat = (phoneNumber: string) => {
+          const before = placed
+            .earlier()
+            .find(
+              ({ what }) => what.phoneNumber === phoneNumber && !cameToNothing.has(what.errandId),
+            );
+          if (before && asksFor !== "another")
+            return `No second call was placed. This request already has the errand ${before.what.errandId} for ${phoneNumber}. If the owner asked for one more call to that number, place it with asksFor 'another'.`;
+        };
 
-        const result = await this.executeOutboundErrand(input.sessionId, parsed.data, signal, {
+        const result = await this.executeOutboundErrand(input.sessionId, errand, signal, {
           canCommit: () => current() && isOwnerAuthorized(),
+          async confirm(brief) {
+            if (!isOwnerSilent) return;
+            const repeat = isRepeat(brief.phoneNumber);
+            if (repeat) return repeat;
+            if (!input.refusedOnCard)
+              return "The owner has said nothing since the last reply, and no card can ask them.";
+            const retries = {
+              most: errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS,
+              minutesApart: DEFAULT_IN_HOURS_RETRY_DELAY_MS / 60_000,
+            };
+            return input.refusedOnCard(errandCard(brief, retries, errand.policy), signal);
+          },
+          claim({ errandId, phoneNumber }) {
+            const repeat = isRepeat(phoneNumber);
+            if (repeat) return repeat;
+            placed.add({ errandId, phoneNumber });
+          },
         });
+        // One that is still pending may have been dialed although the phone did not answer in time.
+        if (result.status === "unavailable" && !this.#pendingByErrandId.has(result.errandId))
+          cameToNothing.add(result.errandId);
         if (!current()) return stale;
         if (!isOwnerAuthorized()) return ownerOnlyDenied;
         if (result.status === "aborted") return stale;
@@ -8058,6 +8170,8 @@ export type OutboundErrandToolBindingFactory = (input: {
   sessionId: string;
   isCurrent: () => boolean;
   getPolicyContext: () => ExternalPhonePolicyContext;
+  progress?: () => RequestProgress;
+  refusedOnCard?: AskOnCard;
 }) => OperatorToolBinding;
 
 export function assertOutboundErrandOwnerTier(trustTier: TrustTier): boolean {

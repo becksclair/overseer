@@ -145,6 +145,22 @@ test("checkpoints individual completed tasks only after disposition; a reopened 
   expect(() => markReviewed(db, "foreign")).toThrow("no longer eligible");
 });
 
+test("work that is kept out of what later models read is not learned from", async () => {
+  const { add, ledger, file, stateFile } = fixture();
+  add(1);
+  const told = add(2);
+  ledger.exec(`
+    CREATE TABLE source_labels (session_id TEXT, source TEXT, labels TEXT);
+    INSERT INTO source_labels VALUES
+      ('session', 'command-1', '"kept-out"'), ('session', 'command-2', '[]');
+  `);
+  const db = openHistory(file, stateFile);
+  databases.push(db);
+  expect((await nextEvidence(db, empty))?.sourceRef).toBe(told);
+  markReviewed(db, told);
+  expect(await nextEvidence(db, empty)).toBeNull();
+});
+
 test("excludes superseded, pending-deletion, ineligible, old and reset history before reading T3", async () => {
   const { db, add, ledger } = fixture();
   add(1);

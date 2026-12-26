@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   coordinateStartupAssistantLaunch,
   coordinateWarmAssistantResume,
@@ -6,6 +7,8 @@ import {
   type AssistantLaunchConsumption,
   type VoicePhase,
 } from "./assistant-launch.ts";
+
+ownClock();
 
 function fakeDocument(initialHidden: boolean) {
   const target = new EventTarget();
@@ -253,10 +256,12 @@ async function runStartupCase(
       events.push("offerLocation");
     },
     readLocation: () => events.push("readLocation"),
-    async loadBackgroundReads(includeCatalog) {
-      events.push(`loadBackgroundReads:${includeCatalog}`);
+    openChat: () => events.push("openChat"),
+    showFirstScreen: () => events.push("showFirstScreen"),
+    async loadBackgroundReads() {
+      events.push("loadBackgroundReads");
     },
-    startBackgroundReads: (includeCatalog) => events.push(`startBackgroundReads:${includeCatalog}`),
+    startBackgroundReads: () => events.push("startBackgroundReads"),
     async offerNotifications() {
       events.push("offerNotifications");
     },
@@ -268,11 +273,13 @@ async function runStartupCase(
   return events;
 }
 
+// The app stays covered until the chat is open, so its closed sheet never shows first.
 test("cold startup suppresses prompts on both accepted and rejected assistant invocations", async () => {
   // Unenrolled rejected assistant launch: zero prompts.
   expect(await runStartupCase(false, { invoked: true, launch: false })).toEqual([
     "consume",
     "appReady",
+    "showFirstScreen",
     "unenrolled",
   ]);
 
@@ -281,8 +288,10 @@ test("cold startup suppresses prompts on both accepted and rejected assistant in
     "consume",
     "appReady",
     "enrolledReady",
+    "openChat",
+    "showFirstScreen",
     "readLocation",
-    "startBackgroundReads:true",
+    "startBackgroundReads",
   ]);
 
   // Enrolled eligible assistant launch: voice first, quiet reads, no prompts.
@@ -291,8 +300,9 @@ test("cold startup suppresses prompts on both accepted and rejected assistant in
     "appReady",
     "enrolledReady",
     "startAssistantVoice",
+    "showFirstScreen",
     "readLocation",
-    "startBackgroundReads:false",
+    "startBackgroundReads",
   ]);
 
   // Normal launcher open: offers location and notifications only while voice stays idle.
@@ -300,16 +310,20 @@ test("cold startup suppresses prompts on both accepted and rejected assistant in
     "consume",
     "appReady",
     "enrolledReady",
+    "openChat",
+    "showFirstScreen",
     "offerLocation",
-    "loadBackgroundReads:true",
+    "loadBackgroundReads",
     "offerNotifications",
   ]);
   expect(await runStartupCase(true, { invoked: false, launch: false }, "connecting")).toEqual([
     "consume",
     "appReady",
     "enrolledReady",
+    "openChat",
+    "showFirstScreen",
     "offerLocation",
-    "loadBackgroundReads:true",
+    "loadBackgroundReads",
   ]);
 });
 

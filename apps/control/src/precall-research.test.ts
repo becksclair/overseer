@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fastestOf } from "./fastest-of.ts";
+import { onOwnClock } from "@overseer/test-support/clock";
 import {
   configureObsidianBusinessStore,
   DEFAULT_BUSINESSES_DIR,
@@ -27,6 +27,15 @@ async function makeTempVault(): Promise<string> {
   await mkdir(join(dir, DEFAULT_BUSINESSES_DIR), { recursive: true });
   await mkdir(join(dir, DEFAULT_PREFERENCES_DIR), { recursive: true });
   return dir;
+}
+
+/** Runs it on a clock of its own, and says how many milliseconds of that clock it `took`. */
+async function timed<T extends object>(work: () => Promise<T>) {
+  return onOwnClock(async () => {
+    const from = performance.now();
+    const result = await work();
+    return { ...result, took: performance.now() - from };
+  });
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -221,29 +230,25 @@ describe("runFastPreCallResearch", () => {
         },
       };
 
-      const research = () =>
-        runFastPreCallResearch(
-          {
-            goal: "Call Kebab Ejemplo and order the usual",
-            venueName: "Kebab Ejemplo",
-            mandate: USUAL,
+      const result = await runFastPreCallResearch(
+        {
+          goal: "Call Kebab Ejemplo and order the usual",
+          venueName: "Kebab Ejemplo",
+          mandate: USUAL,
+        },
+        {
+          obsidianStore: store,
+          sources: slowSources,
+          scopedUnprivilegedSynthesizer: async () => {
+            synthesizerCalls += 1;
+            return { summary: "should never run on fast path" };
           },
-          {
-            obsidianStore: store,
-            sources: slowSources,
-            scopedUnprivilegedSynthesizer: async () => {
-              synthesizerCalls += 1;
-              return { summary: "should never run on fast path" };
-            },
-            now: () => fixedNow,
-          },
-        );
-      const result = await research();
-      const fastest = await fastestOf(research);
+          now: () => fixedNow,
+        },
+      );
 
       expect(result.shortCircuited).toBe(true);
       expect(result.stageReached).toBe(0);
-      expect(fastest).toBeLessThan(100);
       expect(slowSourceCalls).toBe(0);
       expect(synthesizerCalls).toBe(0);
       expect(result.sourcesSkipped).toEqual(["hindsight", "places", "email", "whatsapp"]);
@@ -259,35 +264,34 @@ describe("runFastPreCallResearch", () => {
     }
   });
 
-  test("Stage 1 parallel speedup: 4 mocked sources @ 150ms complete in ~150-280ms (not 600ms) with deterministic merge order independent of completion order", async () => {
+  test("Stage 1 parallel speedup: 4 mocked sources take as long as the slowest, not as long as all of them, with deterministic merge order independent of completion order", async () => {
     const fixedNow = new Date("2026-12-19T12:00:00.000Z");
 
     // Run 1: all 4 sources ~150ms (places fastest, whatsapp slowest)
     const events: string[] = [];
-    const t0 = performance.now();
-    const runA = await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
-      {
-        sources: buildParallelMockSources(
-          {
-            places: 150,
-            public_web: 155,
-            email: 160,
-            whatsapp: 165,
-          },
-          events,
-        ),
-        now: () => fixedNow,
-      },
+    const runA = await timed(() =>
+      runFastPreCallResearch(
+        { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
+        {
+          sources: buildParallelMockSources(
+            {
+              places: 150,
+              public_web: 155,
+              email: 160,
+              whatsapp: 165,
+            },
+            events,
+          ),
+          now: () => fixedNow,
+        },
+      ),
     );
-    const elapsedA = performance.now() - t0;
 
-    // Parallel proof: every source starts before any finishes, and together they beat the
-    // sequential 630ms.
+    // Parallel proof: every source starts before any finishes, and together they take
+    // as long as the slowest.
     expect(events.slice(0, 4)).toEqual(Array(4).fill("start"));
     expect(events).toHaveLength(8);
-    expect(elapsedA).toBeLessThan(600);
-    expect(elapsedA).toBeGreaterThanOrEqual(140);
+    expect(runA.took).toBeWithin(165, 175);
     expect(runA.stageReached).toBe(1);
     expect(runA.shortCircuited).toBe(false);
     expect(runA.sourcesConsulted).toEqual(["places", "public_web", "email", "whatsapp"]);
@@ -337,78 +341,81 @@ describe("runFastPreCallResearch", () => {
 
     // Case 1: Hung source aborted cleanly by perSourceTimeoutMs while fast source succeeds.
     let hungSourceAborted = false;
-    const t0 = performance.now();
-    const resTimeout = await runFastPreCallResearch(
-      { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
-      {
-        perSourceTimeoutMs: 120,
-        totalTimeoutMs: 8_000,
-        sources: {
-          places: async (_q, sig) => {
-            await delay(20, sig);
-            return [
-              {
-                venueName: "Kebab Ejemplo",
-                phoneNumber: "+34900333444",
-                snippet: "Kebab Ejemplo",
-                observedAt: "2026-12-19",
-              },
-            ];
+    const resTimeout = await timed(() =>
+      runFastPreCallResearch(
+        { goal: "Order the usual from Kebab Ejemplo", venueName: "Kebab Ejemplo", mandate: USUAL },
+        {
+          perSourceTimeoutMs: 120,
+          totalTimeoutMs: 8_000,
+          sources: {
+            places: async (_q, sig) => {
+              await delay(20, sig);
+              return [
+                {
+                  venueName: "Kebab Ejemplo",
+                  phoneNumber: "+34900333444",
+                  snippet: "Kebab Ejemplo",
+                  observedAt: "2026-12-19",
+                },
+              ];
+            },
+            email: async (_q, sig) => {
+              sig.addEventListener("abort", () => {
+                hungSourceAborted = true;
+              });
+              await delay(10_000, sig);
+              return [];
+            },
           },
-          email: async (_q, sig) => {
-            sig.addEventListener("abort", () => {
-              hungSourceAborted = true;
-            });
-            await delay(10_000, sig);
-            return [];
-          },
+          now: () => fixedNow,
         },
-        now: () => fixedNow,
-      },
+      ),
     );
-    const elapsedTimeout = performance.now() - t0;
 
     expect(hungSourceAborted).toBe(true);
-    expect(elapsedTimeout).toBeLessThan(2_000);
+    expect(resTimeout.took).toBeWithin(120, 130);
     expect(resTimeout.phoneNumber?.value).toBe("+34900333444");
     expect(resTimeout.sourcesAborted).toContain("email");
 
     // Case 2: Early straggler cancellation when fast verified Places satisfies a non-usual call.
     let emailCancelledEarly = false;
-    const t1 = performance.now();
-    const resEarly = await runFastPreCallResearch(
-      { goal: "Ask Taller Ficticio Norte if my car is ready", venueName: "Taller Ficticio Norte" },
-      {
-        perSourceTimeoutMs: 4_000,
-        totalTimeoutMs: 8_000,
-        earlyCancelStragglers: true,
-        sources: {
-          places: async (_q, sig) => {
-            await delay(25, sig);
-            return [
-              {
-                venueName: "Taller Ficticio Norte",
-                phoneNumber: "+34900111222",
-                snippet: "Taller Ficticio Norte",
-                observedAt: "2026-12-19",
-              },
-            ];
-          },
-          email: async (_q, sig) => {
-            sig.addEventListener("abort", () => {
-              emailCancelledEarly = true;
-            });
-            await delay(4_000, sig);
-            return [];
-          },
+    const resEarly = await timed(() =>
+      runFastPreCallResearch(
+        {
+          goal: "Ask Taller Ficticio Norte if my car is ready",
+          venueName: "Taller Ficticio Norte",
         },
-        now: () => fixedNow,
-      },
+        {
+          perSourceTimeoutMs: 4_000,
+          totalTimeoutMs: 8_000,
+          earlyCancelStragglers: true,
+          sources: {
+            places: async (_q, sig) => {
+              await delay(25, sig);
+              return [
+                {
+                  venueName: "Taller Ficticio Norte",
+                  phoneNumber: "+34900111222",
+                  snippet: "Taller Ficticio Norte",
+                  observedAt: "2026-12-19",
+                },
+              ];
+            },
+            email: async (_q, sig) => {
+              sig.addEventListener("abort", () => {
+                emailCancelledEarly = true;
+              });
+              await delay(4_000, sig);
+              return [];
+            },
+          },
+          now: () => fixedNow,
+        },
+      ),
     );
-    const elapsedEarly = performance.now() - t1;
 
     expect(emailCancelledEarly).toBe(true);
-    expect(elapsedEarly).toBeLessThan(2_000);
+    expect(resEarly.took).toBeWithin(25, 35);
     expect(resEarly.phoneNumber?.value).toBe("+34900111222");
     expect(resEarly.sourcesAborted).toContain("email");
   });

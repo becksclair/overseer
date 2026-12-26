@@ -2287,3 +2287,24 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     expect(f.service.reuseListing!({}, liveGrant)).toBeUndefined();
   });
 });
+
+test("every refused argument says what is expected", () => {
+  const known = crypto.randomUUID();
+  for (const [name, args] of [
+    [list, { child: "a/b" }],
+    [list, { folder: "Desktop" }],
+    [list, { child: "Plans", folder: known }],
+    [list, { cursor: "next" }],
+    [list, { cursor: known, finish_with: ["a.txt"] }],
+    [list, { finish_with: ["a.txt", "a.txt"] }],
+    [find, { name: "a/b" }],
+    [metadata, { entry: "a.txt" }],
+    [move, { source: known, folder: "Plans" }],
+    [rename, { source: known, new_name: "a/b.txt" }],
+  ] as const) {
+    const tool = desktopFileTools.find((item) => item.name === name)!;
+    const messages = tool.inputSchema.safeParse(args).error?.issues.map(({ message }) => message);
+    expect(messages).toHaveLength(1);
+    expect(messages![0]).not.toMatch(/^Invalid/u);
+  }
+});

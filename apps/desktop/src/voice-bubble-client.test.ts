@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
+import { bubbleCaption, createVoiceBubbleClient } from "./voice-bubble-client.ts";
+
+test("the bubble says what was said here, not what the daemon reports about a call", () => {
+  expect(bubbleCaption({ role: "assistant", text: "At nine." })).toBe("At nine.");
+  expect(bubbleCaption({ role: "user", text: "When?" })).toBe("When?");
+  expect(bubbleCaption({ role: "activity", text: "Started working" })).toBeUndefined();
+  expect(
+    bubbleCaption({ role: "assistant", text: "Norte (Confirmed)", verbatim: true }),
+  ).toBeUndefined();
+});
 
 describe("voice bubble renderer client", () => {
   test("fences each entry with a new epoch and publishes only while active", async () => {

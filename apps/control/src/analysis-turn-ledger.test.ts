@@ -88,6 +88,7 @@ test("real diagnostic tool and report gates follow the originating request even 
   note("report.withheld", { session: sessionId, task: "cmd", claim: "effect" });
   note("tool", { session: sessionId, task: "cmd2", name: "other", outcome: "approval_required" });
   note("tool", { session: sessionId, task: "unrelated", name: "unrelated", outcome: "completed" });
+  note("judge.reply", { session: sessionId, task: "cmd", outcome: "partial" });
   const first = ring.inspectTurn(sessionId, { turnSeq: 1 })!;
   expect(first.concurrentTaskIds).toEqual(["waiting", "running"]);
   expect(first.tools.map((t) => t.gateStatus)).toEqual(["allowed", "denied", "withheld"]);
@@ -97,6 +98,7 @@ test("real diagnostic tool and report gates follow the originating request even 
     provenance: "observed",
   });
   expect(first.delivery?.withheldReason).toContain("withheld");
+  expect(first.decisions).toMatchObject([{ kind: "other", choice: "partial" }]);
   expect(JSON.stringify(first)).not.toMatch(/private-output|never store typed text/u);
   expect(ring.inspectTurn(sessionId)?.tools.map((t) => t.gateStatus)).toEqual([
     "approval_required",

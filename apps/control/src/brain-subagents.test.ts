@@ -5,11 +5,16 @@ import type { OperatorDispatchContext, OperatorModelSelection } from "@overseer/
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
+import { append, excludeTask, startSession } from "./main-conversation-fixture.ts";
+import { recordSources } from "./source-labels.ts";
 import { PLUGIN_DISCOVERY_PROMPT } from "./operator-drivers.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -465,7 +470,7 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
       }),
     ).toBe(false);
 
-    // Subagent AbortSignal clears the approval card immediately and strips hidden/control chars.
+    // Subagent AbortSignal clears the approval card immediately. What a reader cannot see is written out.
     const abortCtrl = new AbortController();
     const abortedCall = authorize({
       plugin: "tidal-connector\u200B",
@@ -480,10 +485,36 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
       decision: "require_approval",
       signal: abortCtrl.signal,
     });
-    expect(approvals.currentCard(scope)?.args.plugin).toBe("tidal-connector");
+    expect(approvals.currentCard(scope)?.args).toMatchObject({
+      plugin: "tidal-connector\\u200b",
+      summary: '{"note":"bad\\u0000text\\u202e"}',
+    });
     abortCtrl.abort();
     expect(await abortedCall).toBe(false);
     expect(approvals.currentCard(scope)).toBeUndefined();
+
+    // An argument that is hidden is named as hidden. An uploaded file is only counted.
+    const upload = new AbortController();
+    const uploading = authorize({
+      plugin: "tracker",
+      server: "tracker",
+      tool: { name: "attach", inputSchema: { type: "object" } },
+      arguments: {
+        ticket: "OPS-12",
+        file: "QUJD".repeat(600),
+        url: "https://a.example/?code=made",
+      },
+      permissionTier: "ask",
+      decision: "require_approval",
+      signal: upload.signal,
+    });
+    expect(approvals.currentCard(scope)?.args.summary?.split("\n")).toEqual([
+      '{"ticket":"[redacted]","file":"[omitted data, 2400 characters]","url":"https://a.example/?code=[redacted]"}',
+      "ticket: hidden, because its name looks like that of a password or sign-in code",
+      "url: partly hidden, because that part looks like a password or sign-in code",
+    ]);
+    upload.abort();
+    await uploading;
   } finally {
     approvals.close();
     ledger.close();
@@ -536,18 +567,14 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
   );
 
   try {
-    const deadline = performance.now() + 2_000;
-    let epoch: number | undefined;
-    while (performance.now() < deadline && epoch === undefined) {
-      const found = frames.find((f) => f.type === "session");
-      if (found?.connectionEpoch !== undefined) epoch = found.connectionEpoch;
-      else await Bun.sleep(5);
-    }
-    expect(epoch).toBeDefined();
+    const epoch = await until(
+      () => frames.find((frame) => frame.type === "session")?.connectionEpoch,
+      "the session",
+    );
     const generation = ledger.operatorGeneration(sessionId)!;
     activeScope = {
       sessionId,
-      connectionEpoch: epoch!,
+      connectionEpoch: epoch,
       ownerId: "desktop-test",
       taskId: "task-voice-1",
       dispatchId: "dispatch-voice-1",
@@ -782,7 +809,7 @@ test("idle, completed and interrupted subagents survive a daemon restart and res
     firstLedger.close();
     rmSync(dir, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/effort overrides and restores defaults on turn end", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-skill-override-"));
@@ -916,7 +943,7 @@ test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
   }
-}, 25_000);
+});
 
 test("skill override respects model thinkingLevelMap when effort: off is unsupported on target model", async () => {
   const provider = reviewProvider([
@@ -985,7 +1012,7 @@ test("skill override respects model thinkingLevelMap when effort: off is unsuppo
     await manager.close();
     await provider.stop();
   }
-}, 20_000);
+});
 
 test("skill override restores defaults after failed turn and evaluates compaction against the overridden model window", async () => {
   let turnIndex = 0;
@@ -1088,7 +1115,7 @@ test("skill override restores defaults after failed turn and evaluates compactio
     await manager.close();
     await provider.stop();
   }
-}, 25_000);
+});
 
 test("spawn_agent skills[] preloads matching multi-skill plugin skills on turn 0 and rejects invalid hints", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-subagents-skills-"));
@@ -1239,4 +1266,273 @@ test("spawn_agent skills[] preloads matching multi-skill plugin skills on turn 0
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 20_000);
+});
+
+test("a helper is hidden from other sessions once any task that used it is kept out of memory", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-tasks-"));
+  const ledger = new Ledger(":memory:");
+  startSession(ledger, "monday");
+  startSession(ledger, "friday");
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: dir,
+    roots: [],
+  });
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory((_id, prompt) => `handled: ${prompt}`),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: dir,
+    pluginsRoots: [],
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    const during = (taskId: string) => {
+      append(ledger, "monday", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+      return coordinator.bind({
+        sessionId: "monday",
+        threadGeneration: 1,
+        taskId,
+        isCurrent: () => true,
+      });
+    };
+    const spawn = async (taskId: string, name: string) => {
+      const { data } = (await during(taskId).invoke(
+        "spawn_agent",
+        { task_name: name, message: name },
+        { toolCallId: name },
+      )) as { data: { agentId: string } };
+      return data.agentId;
+    };
+    const kept = await spawn("first", "Compare suits");
+    const reused = await spawn("second", "Compare gloves");
+    const fresh = await spawn("private", "Read the diary");
+    await during("private-too").invoke(
+      "send_input",
+      { target: reused, message: "Now the diary" },
+      { toolCallId: "reuse" },
+    );
+    refreshScopedPointers(ledger, "monday");
+    const lent = () =>
+      ledger.contextPointers
+        .listPointers("friday")
+        .map((pointer) => pointer.refId)
+        .toSorted();
+    expect(lent()).toEqual([kept, reused, fresh].toSorted());
+
+    excludeTask(ledger, "monday", "private");
+    expect(lent()).toEqual([kept, reused].toSorted());
+    excludeTask(ledger, "monday", "private-too");
+    expect(lent()).toEqual([kept]);
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("what a helper found reaches the Brain and its pointer with what the helper read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-sources-"));
+  const ledger = new Ledger(":memory:");
+  startSession(ledger, "monday");
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: dir,
+    roots: [],
+  });
+  const reads = (agentId: string, source: string, details?: object) =>
+    ledger.subagents.transcripts.commit(`subagent:${agentId}`, {
+      kind: "message",
+      payload: JSON.stringify({
+        message: {
+          role: "toolResult",
+          content: [
+            { type: "text", text: `<untrusted_data_${"a".repeat(32)} source="${source}">"Found"` },
+          ],
+          ...details,
+        },
+      }),
+    });
+  const club = { kind: "whatsapp", ref: "whatsapp-mcp" } as const;
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory((agentId, prompt) => {
+      if (prompt === "club") reads(agentId, "portable-mcp", { details: { sourceLabels: [club] } });
+      if (prompt === "screen") reads(agentId, "sky-cua");
+      return "They meet on Tuesday";
+    }),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: dir,
+    pluginsRoots: [],
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    append(ledger, "monday", { type: "TaskAccepted", payload: { title: "Ask" }, taskId: "ask" });
+    recordSources(ledger.database, "monday", "ask", [{ kind: "calendar" }]);
+    const tools = coordinator.bind({
+      sessionId: "monday",
+      threadGeneration: 1,
+      taskId: "ask",
+      isCurrent: () => true,
+    });
+    const invoke = (name: string, args: object) => tools.invoke(name, args, { toolCallId: name });
+    const spawn = async (message: string) =>
+      (await invoke("spawn_agent", { task_name: message, message })) as {
+        data: { agentId: string };
+      };
+    const pointerOf = (agentId: string) => {
+      refreshScopedPointers(ledger, "monday");
+      return ledger.contextPointers.getByRef("monday", "subagent", agentId);
+    };
+
+    const plain = await spawn("sums");
+    expect(plain).toMatchObject({ sourceLabels: [] });
+    expect(pointerOf(plain.data.agentId)?.sources).toEqual([{ kind: "calendar" }]);
+
+    const asked = await spawn("club");
+    expect(asked).toMatchObject({ sourceLabels: [club] });
+    expect(pointerOf(asked.data.agentId)?.sources).toEqual([{ kind: "calendar" }, club]);
+    expect(await invoke("list_agents", {})).toMatchObject({ sourceLabels: [club] });
+
+    const saw = await spawn("screen");
+    expect(saw).toMatchObject({ sourceLabels: "kept-out" });
+    expect(pointerOf(saw.data.agentId)?.sources).toBe("kept-out");
+    expect(await invoke("list_agents", {})).toMatchObject({ sourceLabels: "kept-out" });
+    expect(await invoke("close_agent", { target: saw.data.agentId })).toMatchObject({
+      sourceLabels: [],
+    });
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a request that a helper refused does not make it private", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-refusal-"));
+  const ledger = new Ledger(":memory:");
+  startSession(ledger, "monday");
+  startSession(ledger, "friday");
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: dir,
+    roots: [],
+  });
+  const works = makeFakeBrainFactory((_id, prompt) => `handled: ${prompt}`);
+  let refuses = false;
+  const brain: SubagentBrainFactory = {
+    ...works,
+    async createSubagent(...args) {
+      const operator = await works.createSubagent(...args);
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = async (command, options) =>
+        refuses && command.kind === "prompt"
+          ? { kind: "rejected", commandId: command.commandId, reason: "no usable brain credential" }
+          : dispatch(command, options);
+      return operator;
+    },
+  };
+  const coordinator = new BrainSubagentCoordinator({
+    brain,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: dir,
+    pluginsRoots: [],
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    const during = (taskId: string) => {
+      append(ledger, "monday", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+      return coordinator.bind({
+        sessionId: "monday",
+        threadGeneration: 1,
+        taskId,
+        isCurrent: () => true,
+      });
+    };
+    const { data } = (await during("first").invoke(
+      "spawn_agent",
+      { task_name: "Compare suits", message: "Compare suits" },
+      { toolCallId: "spawn" },
+    )) as { data: { agentId: string } };
+    const instruct = (taskId: string) =>
+      during(taskId).invoke(
+        "send_input",
+        { target: data.agentId, message: "Now the diary" },
+        { toolCallId: taskId },
+      );
+    const isLent = () => {
+      refreshScopedPointers(ledger, "monday");
+      return ledger.contextPointers.listPointers("friday").length === 1;
+    };
+
+    refuses = true;
+    expect(await instruct("refused")).toMatchObject({ data: { status: "failed" } });
+    excludeTask(ledger, "monday", "refused");
+    expect(isLent()).toBe(true);
+
+    refuses = false;
+    expect(await instruct("accepted")).toMatchObject({ data: { status: "completed" } });
+    excludeTask(ledger, "monday", "accepted");
+    expect(isLent()).toBe(false);
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a wait for a worker ends when the owner adds something, so that it gets read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-wait-"));
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const stateDirectory = join(dir, "plugin-state");
+  const work = Promise.withResolvers<string>();
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory(() => work.promise),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool: new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory,
+    }),
+    stateDirectory,
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    ledger.startSessionConnection("voice-1", "openai", "desktop");
+    using timers = stoppedClock();
+    let added = false;
+    let returned = false;
+    const waiting = Promise.resolve(
+      coordinator
+        .bind({ sessionId: "voice-1", threadGeneration: 1, isCurrent: () => true })
+        .invoke(
+          "spawn_agent",
+          { task_name: "Look", message: "Find the note", timeout_ms: 60_000 },
+          { toolCallId: "spawn", ownerAdded: () => added },
+        ),
+    ).finally(() => (returned = true));
+    await timers.pass(1_000);
+    expect(returned).toBe(false);
+
+    added = true;
+    await timers.pass(400);
+    expect(returned).toBe(true);
+    expect(await waiting).toMatchObject({ data: { status: "running" } });
+  } finally {
+    work.resolve("done");
+    await coordinator.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

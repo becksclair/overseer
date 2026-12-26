@@ -1,7 +1,8 @@
-import { afterEach, expect } from "bun:test";
+import { afterEach, expect, onTestFinished } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { arrival, until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorCatalog,
@@ -21,25 +22,28 @@ import {
   type ContextSnapshot,
   type OpenAiSpeechEagerness,
   type OperatorModelChoice,
+  type Sources,
   type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import { createOperatorRuntime } from "./runtime.ts";
+import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
+import type { FactReach, HeardState, StillUnheard } from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
+/** Other folders that a test file makes. It calls `cleanUpRuntimeDatabases` once to remove them. */
 export const runtimeTemporaryDirectories: string[] = [];
-/** Call once in each test file that uses `runtimeDatabasePath`. */
 export const cleanUpRuntimeDatabases = () =>
   afterEach(() => {
     for (const path of runtimeTemporaryDirectories.splice(0))
       rmSync(path, { recursive: true, force: true });
   });
 
+/** In a folder of its own, which goes with the test that asked for it, whether it passed or not. */
 export function runtimeDatabasePath(): string {
   const directory = mkdtempSync(join(tmpdir(), "overseer-runtime-"));
-  runtimeTemporaryDirectories.push(directory);
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   return join(directory, "overseer.sqlite");
 }
 
@@ -76,10 +80,10 @@ export class FakeOperator implements OperatorContract {
     context?: OperatorDispatchContext,
   ): Promise<OperatorResult> {
     await this.signIn?.();
-    const late = context?.background?.();
+    const late = context?.background?.([]);
     this.actions.push(
       late && action.kind === "prompt"
-        ? { ...action, background: [action.background, late].filter(Boolean).join("\n\n") }
+        ? { ...action, background: [action.background, late.text].filter(Boolean).join("\n\n") }
         : action,
     );
     return { kind: "accepted", commandId: action.commandId };
@@ -319,18 +323,10 @@ export class HeldSendOperator extends FakeOperator {
   }
 }
 
-export async function until(read: () => boolean): Promise<void> {
-  const deadline = Date.now() + 2_000;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(10);
-  }
-}
-
 export class Inbox {
   readonly socket: WebSocket;
   readonly #messages: Array<Record<string, any>> = [];
-  #wake: (() => void) | undefined;
+  readonly #wakes: Array<() => void> = [];
 
   private constructor(url: string, headers?: Record<string, string>) {
     this.socket = headers
@@ -340,8 +336,7 @@ export class Inbox {
       : new WebSocket(url);
     this.socket.addEventListener("message", (event) => {
       this.#messages.push(JSON.parse(String(event.data)) as Record<string, any>);
-      this.#wake?.();
-      this.#wake = undefined;
+      for (const wake of this.#wakes.splice(0)) wake();
     });
   }
 
@@ -354,18 +349,12 @@ export class Inbox {
   }
 
   async type(type: string): Promise<Record<string, any>> {
-    const deadline = Date.now() + 2_000;
-    for (;;) {
-      const index = this.#messages.findIndex((message) => message.type === type);
-      if (index >= 0) return this.#messages.splice(index, 1)[0]!;
-      if (Date.now() >= deadline) throw new Error(`timeout waiting for ${type}`);
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          this.#wake = resolve;
-        }),
-        Bun.sleep(10),
-      ]);
-    }
+    const found = await this.#wait(
+      () => this.#messages.find((message) => message.type === type),
+      type,
+    );
+    this.#messages.splice(this.#messages.indexOf(found), 1);
+    return found;
   }
 
   drain(): Array<Record<string, any>> {
@@ -373,17 +362,14 @@ export class Inbox {
   }
 
   async next(): Promise<Record<string, any>> {
-    const deadline = Date.now() + 2_000;
+    return this.#wait(() => this.#messages.shift(), "a websocket message");
+  }
+
+  async #wait<T>(read: () => T | undefined, what: string): Promise<T> {
     for (;;) {
-      const message = this.#messages.shift();
-      if (message) return message;
-      if (Date.now() >= deadline) throw new Error("timeout waiting for websocket message");
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          this.#wake = resolve;
-        }),
-        Bun.sleep(10),
-      ]);
+      const found = read();
+      if (found) return found;
+      await arrival(new Promise<void>((resolve) => this.#wakes.push(resolve)), what);
     }
   }
 }
@@ -414,10 +400,11 @@ export const openAiCall = (
   server: Server,
   method: "POST" | "DELETE",
   call: { connectionEpoch: unknown } & Record<string, unknown>,
+  headers: Record<string, string> = {},
 ) =>
   fetch(`http://127.0.0.1:${server.port}/v1/openai/calls`, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({
       sessionId: "voice-1",
       ...(method === "POST" ? { sdp: "v=0\r\n" } : {}),
@@ -425,18 +412,53 @@ export const openAiCall = (
     }),
   });
 
+type Heard = (states: readonly HeardState[]) => void;
+
 export class FakeOpenAiRealtime {
   waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
-  readonly watched: { key: string; brief: string; standing?: { whenSending?: string } }[] = [];
-  noteWatch({ key, brief, standing }: (typeof this.watched)[number]) {
-    this.watched.push({ key, brief, ...(standing && { standing }) });
+  readonly watched: {
+    key: string;
+    brief: string;
+    standing?: { whenSending?: string };
+    toSay?: () => string | undefined;
+    thisConnectionOnly?: boolean;
+    isPassing?: boolean;
+  }[] = [];
+  /** How far each of these has got, by its key. */
+  readonly reached = new Map<string, FactReach>();
+  reachOf(_voiceSessionId: string, key: string) {
+    return this.reached.get(key);
+  }
+  noteWatch({
+    key,
+    brief,
+    standing,
+    toSay,
+    thisConnectionOnly,
+    isPassing,
+  }: (typeof this.watched)[number]) {
+    this.watched.push({
+      key,
+      brief,
+      ...(standing && { standing }),
+      ...(toSay && { toSay }),
+      ...(thisConnectionOnly && { thisConnectionOnly }),
+      ...(isPassing && { isPassing }),
+    });
     return true;
   }
-  enqueueIdleNudge({ content }: { content: string | (() => string | undefined) }) {
+  enqueueIdleNudge({
+    content,
+    onSent,
+  }: {
+    content: string | (() => string | undefined);
+    onSent?: () => void;
+  }) {
     const text = typeof content === "string" ? content : content();
     if (!text) return false;
     this.nudges.push(text);
+    onSent?.();
     return true;
   }
 
@@ -452,6 +474,8 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    greetingHint?: string;
+    startup?: { sources: Sources };
   }> = [];
   readonly outputs: Array<{
     voiceSessionId: string;
@@ -460,7 +484,21 @@ export class FakeOpenAiRealtime {
     output: unknown;
     createResponse?: boolean;
     responseInstructions?: string;
+    sources?: Sources;
+    request?: string;
+    isPending?: () => boolean;
   }> = [];
+  /** What the device of the call gives her itself. */
+  readonly late: StillUnheard["answers"][number][] = [];
+  followLateResult(_call: object, result: (typeof this.late)[number]) {
+    this.late.push(result);
+  }
+  /** By output, what learns whether the owner has heard it. */
+  readonly heard: (Heard | undefined)[] = [];
+  /** Nothing from before a Reset is open any more, and whoever keeps it learns that. */
+  forgetConversation(_voiceSessionId: string) {
+    for (const learns of this.heard) learns?.(["settled"]);
+  }
   connected = true;
   closed = false;
   providerSessionId = "rtc_voice_1";
@@ -480,6 +518,7 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    greetingHint?: string;
   }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
     this.activeSessions.add(input.voiceSessionId);
@@ -519,9 +558,26 @@ export class FakeOpenAiRealtime {
     output: unknown;
     createResponse?: boolean;
     responseInstructions?: string;
+    beforeTold?: () => void;
+    onHeard?: Heard;
+    onTold?: () => void;
   }): Promise<void> {
     if (!this.connected) throw new Error("unavailable before send");
-    this.outputs.push(input);
+    const { beforeTold, onHeard, onTold: _, ...output } = input;
+    beforeTold?.();
+    this.outputs.push(output);
+    // The gateway follows whatever has words, from the moment she was given it.
+    const { summary, message, reason } = output.output as Record<string, unknown>;
+    const isFollowed = Boolean(summary || message || reason);
+    this.heard.push(isFollowed ? onHeard : undefined);
+    if (isFollowed) onHeard?.([]);
+  }
+
+  looksObserver?: Parameters<
+    NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["setLooksObserver"]>
+  >[0];
+  setLooksObserver(observer: FakeOpenAiRealtime["looksObserver"]) {
+    this.looksObserver = observer;
   }
 
   closeAll(): void {
@@ -538,7 +594,9 @@ export class FakeOpenAiRealtime {
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
+    sources?: Sources;
     isCurrent?: () => boolean;
+    onSent?: () => void;
   }> = [];
 
   addBackground(input: { voiceSessionId: string; providerSessionId: string; brief: string }) {
@@ -650,6 +708,7 @@ export function androidCallTransport(
     control,
     call,
     nextDelivery: () => socket!.type("client.delivery"),
+    send: (command: unknown) => socket!.socket.send(JSON.stringify(command)),
     async dropControl() {
       const live = socket!.socket;
       const closed = new Promise<void>((resolve) =>
@@ -834,22 +893,24 @@ export const operatorReply = (operator: FakeOperator, eventId: string, text: str
   operator.emit({
     kind: "assistant-text",
     eventId,
-    threadId: "operator-session",
+    threadId: operator.target.threadId,
     messageID: eventId,
     text,
     finalized: true,
   });
 export const operatorFail = (operator: FakeOperator, eventId: string, message = "T3 run failed") =>
-  operator.emit({ kind: "failed", eventId, threadId: "operator-session", message });
+  operator.emit({ kind: "failed", eventId, threadId: operator.target.threadId, message });
 export const operatorFinish = (operator: FakeOperator, eventId: string) =>
-  operator.emit({ kind: "completed", eventId, threadId: "operator-session" });
+  operator.emit({ kind: "completed", eventId, threadId: operator.target.threadId });
 
 /** A voice session with one delegated task running on the fake operator. */
 export async function voiceTask(
   operator: FakeOperator,
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
   onRuntime?: (runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>>) => void,
-  capabilities: Record<string, 1> = {},
+  start: Record<string, unknown> = {},
+  /** Names the app that connects, for requests that have to come from the same one. */
+  clientId?: string,
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
   const operators = options.operators ?? managerFor(operator);
@@ -860,14 +921,17 @@ export async function voiceTask(
     ...options,
   });
   onRuntime?.(runtime);
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const inbox = await Inbox.open(
+    `ws://127.0.0.1:${runtime.port}/v1/control`,
+    clientId ? { "x-client-id": clientId } : undefined,
+  );
   inbox.socket.send(
     JSON.stringify({
       type: "start",
       sessionId: "voice-1",
       provider: "openai",
       owner: "desktop",
-      ...capabilities,
+      ...start,
     }),
   );
   const session = await inbox.type("session");

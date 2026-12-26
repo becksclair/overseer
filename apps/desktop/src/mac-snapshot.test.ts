@@ -385,7 +385,6 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
       const [exit, diagnostic] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
       expect(exit, diagnostic).toBe(0);
     },
-    30_000,
   );
 
   test("listEligibleMacWindows passes policy flags and re-filters helper output fail-closed", async () => {

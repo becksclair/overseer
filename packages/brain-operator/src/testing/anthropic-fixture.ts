@@ -7,6 +7,7 @@
 
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { answerPause } from "./answer-pause.ts";
 import { freshTestDirectory } from "./test-directory.ts";
 import { messageText as text } from "./message-text.ts";
 
@@ -21,6 +22,9 @@ export type MessagesRequest = {
   outputConfig: unknown;
   /** The system field exactly as sent. */
   system: unknown;
+  /** The tool list of the request, and its messages, exactly as sent. */
+  tools: unknown;
+  messages: readonly { role?: unknown; content?: unknown }[];
   apiKey: string | null;
   authorization: string | null;
   version: string | null;
@@ -31,10 +35,16 @@ export type MessagesRequest = {
   /** Every top-level field the request sent, so an unexpected one shows up. */
   fields: string[];
   roles: string[];
+  /** Each message with text, as `role: text`. */
+  dialogue: string[];
   lastUserText: string;
+  /** The content of the last user message as sent, with its images. */
+  lastUserContent: unknown;
   /** The effort marker at the end of the conversation, which a foreground Brain request carries. */
   effort: unknown;
 };
+
+type Refusal = { status: number; body: string; headers?: Record<string, string> };
 
 export function startAnthropicFixture() {
   const requests: MessagesRequest[] = [];
@@ -42,21 +52,23 @@ export function startAnthropicFixture() {
   let cancelled = 0;
   let stray = 0;
   let redirectTo: string | undefined;
-  let failure: { status: number; body: string } | undefined;
+  let failure: Refusal | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
-  let delayMs = 0;
+  const pause = answerPause();
   let holdOpen = false;
   let callTool = false;
   let toolName = "lookup";
   let toolCalls = 0;
   let servedModel: string | undefined;
   let edit: ((events: SseEvent[]) => SseEvent[]) | undefined;
-  const refusals: Array<{ status: number; body: string }> = [];
+  const refusals: Refusal[] = [];
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // A paused answer waits as long as the test does.
+    idleTimeout: 0,
     async fetch(req) {
       const url = new URL(req.url);
       if (url.pathname === "/__state")
@@ -70,7 +82,8 @@ export function startAnthropicFixture() {
         messages?: Message[];
       };
       const messages = body.messages ?? [];
-      const lastUserText = text(messages.findLast((m) => m.role === "user"));
+      const lastUser = messages.findLast((m) => m.role === "user");
+      const lastUserText = text(lastUser);
       requests.push({
         search: url.search,
         model: body.model,
@@ -78,6 +91,8 @@ export function startAnthropicFixture() {
         thinking: body.thinking,
         outputConfig: body.output_config,
         system: body.system,
+        tools: body.tools,
+        messages,
         apiKey: req.headers.get("x-api-key"),
         authorization: req.headers.get("authorization"),
         version: req.headers.get("anthropic-version"),
@@ -86,15 +101,17 @@ export function startAnthropicFixture() {
         headers: [...req.headers.keys()].toSorted(),
         fields: Object.keys(body).toSorted(),
         roles: messages.map((m) => String(m.role)),
+        dialogue: messages.flatMap((m) => (text(m) ? [`${m.role}: ${text(m)}`] : [])),
         lastUserText,
+        lastUserContent: lastUser?.content,
         effort: (messages.at(-1) as { output_config?: { effort?: unknown } } | undefined)
           ?.output_config?.effort,
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
       if (redirectTo) return Response.redirect(redirectTo, 307);
-      if (failure) return new Response(failure.body, { status: failure.status });
+      if (failure) return new Response(failure.body, failure);
       const refusal = refusals.shift();
-      if (refusal) return new Response(refusal.body, { status: refusal.status });
+      if (refusal) return new Response(refusal.body, refusal);
       started.shift()?.();
       const callsTool = callTool || toolCalls-- > 0;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
@@ -125,18 +142,18 @@ export function startAnthropicFixture() {
         ["message_stop", {}],
       ];
       const events = edit?.(whole) ?? whole;
-      const pace = delayMs;
+      const pausing = pause.next();
       let done = false;
       const stream = new ReadableStream({
         async start(controller) {
           try {
             for (const [type, data] of events) {
+              if (type === "content_block_stop") await pausing?.();
               controller.enqueue(
                 new TextEncoder().encode(
                   `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`,
                 ),
               );
-              if (pace) await Bun.sleep(pace);
             }
             if (holdOpen) return;
             completed++;
@@ -197,16 +214,13 @@ export function startAnthropicFixture() {
       holdOpen = true;
     },
     /** Refuse the next request only; calls queue up. */
-    refuseOnce(status: number, body: string) {
-      refusals.push({ status, body });
+    refuseOnce(status: number, body: string, headers?: Record<string, string>) {
+      refusals.push({ status, body, headers });
     },
-    fail(status: number, body: string) {
-      failure = { status, body };
+    fail(status: number, body: string, headers?: Record<string, string>) {
+      failure = { status, body, headers };
     },
-    /** Milliseconds between streamed events. */
-    pace(ms: number) {
-      delayMs = ms;
-    },
+    ...pause.controls,
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
     stop: () => server.stop(true),

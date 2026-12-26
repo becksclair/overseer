@@ -86,4 +86,4 @@ test("a stopped batch hangs up its calls and waits for them", async () => {
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
-}, 20_000);
+});

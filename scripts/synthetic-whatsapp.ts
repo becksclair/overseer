@@ -13,11 +13,39 @@ export const whatsappActivity = "whatsapp.chat_activity";
 export type SyntheticChat = { id: string; kind: string; name: string };
 type Delivery = { url: string; secret: string };
 type Answer = (tool: string, args: Record<string, unknown>) => unknown;
-type Draft = { chat: SyntheticChat; text: string; proof: string; status: string };
+type Draft = {
+  chat: SyntheticChat;
+  text: string;
+  proof: string;
+  status: string;
+  /** How often it was told to send this one, and when it first was. */
+  sends: number;
+  sentAt?: number;
+};
+/** A message as it stood in the end. One that nobody approved has no `sentAt`. */
+export type DraftKept = {
+  to: string;
+  text: string;
+  status: string;
+  sentAt?: number;
+  /** Only if it was sent again. */
+  sends?: number;
+};
+/**
+ * What becomes of every approved send. `not_run`: the connector is replaced while the card is up, so
+ * the daemon never makes the call. `no_answer`: the call arrives, and nobody learns what came of it.
+ * `no_answer_once` does that to the first approved send only, so that another try goes out.
+ */
+export type SendFault = "not_run" | "no_answer" | "no_answer_once";
 
 const REVIEW = "heliasar/message-review";
 const readTool = (name: string) => ({
   name,
+  // Said so that a worker does not try one argument after another to search by words.
+  ...(name === "search_messages" && {
+    description:
+      "Messages of one chat or of all, newest first, between optional times. It does not search by words.",
+  }),
   inputSchema: { type: "object" },
   annotations: { readOnlyHint: true },
 });
@@ -63,13 +91,32 @@ const draftTools = [
 
 export function syntheticWhatsApp(
   answer: Answer,
-  { drafts: chats }: { drafts?: readonly SyntheticChat[] } = {},
+  {
+    drafts: chats,
+    refuses = {},
+    sendFault,
+    onSent,
+  }: {
+    drafts?: readonly SyntheticChat[];
+    /** Chats that cannot be written to, each with the reason the connector gives. */
+    refuses?: Readonly<Record<string, string>>;
+    sendFault?: SendFault | undefined;
+    /** A message went out, so whatever answers the read tools should list it from now on. */
+    onSent?: (chatId: string, text: string) => void;
+  } = {},
 ) {
   const drafts = new Map<string, Draft>();
+  // Where a send can go unanswered the inbox never lists what the owner wrote, so that its silence
+  // says nothing of whether a message went out.
+  const canGoUnanswered = sendFault === "no_answer" || sendFault === "no_answer_once";
+  let lost = false;
   let origin: string;
   let replacement: string;
   let subscriptions = 0;
+  let connections = 0;
   let delivery: Delivery | undefined;
+  let reachable = true;
+  let refused = 0;
 
   /** What a draft tool returns, or nothing for a tool that only reads messages. */
   function draftResult(tool: string, args: Record<string, unknown>) {
@@ -78,9 +125,11 @@ export function syntheticWhatsApp(
     if (tool === "prepare_draft") {
       const chat = chats.find(({ id }) => id === args.chat_id);
       if (!chat) return { data: { error: "not_found", message: "There is no such chat." } };
+      if (refuses[chat.id])
+        return { data: { error: "recipient_unavailable", message: refuses[chat.id] } };
       const [id, proof] = [crypto.randomUUID(), crypto.randomUUID()];
       const text = String(args.text);
-      drafts.set(id, { chat, text, proof, status: "awaiting_confirmation" });
+      drafts.set(id, { chat, text, proof, status: "awaiting_confirmation", sends: 0 });
       return {
         data: { status: "awaiting_confirmation", proposal_id: id, proof, chat: chat.name, text },
       };
@@ -90,7 +139,18 @@ export function syntheticWhatsApp(
     if (!draft || draft.proof !== args.proof)
       return { data: { error: "not_found", message: "There is no such draft." } };
     if (tool === "confirm_draft") {
+      if (args.decision === "send") {
+        draft.sends += 1;
+        draft.sentAt ??= Date.now();
+      }
+      const isLost = sendFault === "no_answer" || (sendFault === "no_answer_once" && !lost);
+      if (args.decision === "send" && isLost) {
+        lost = true;
+        draft.status = "unconfirmed";
+        return undefined;
+      }
       draft.status = args.decision === "send" ? "sent" : "cancelled";
+      if (draft.status === "sent" && !canGoUnanswered) onSent?.(draft.chat.id, draft.text);
       return { data: { status: draft.status } };
     }
     const review = {
@@ -103,7 +163,14 @@ export function syntheticWhatsApp(
       attachments: [],
       complete: true,
     };
-    return { data: { status: draft.status, text: draft.text }, meta: { [REVIEW]: review } };
+    const data = {
+      status: draft.status,
+      text: draft.text,
+      ...(draft.status === "unconfirmed" && {
+        message: "WhatsApp never confirmed this one, so it may or may not have gone out.",
+      }),
+    };
+    return { data, meta: { [REVIEW]: review } };
   }
 
   async function post(target: Delivery, body: string) {
@@ -131,17 +198,30 @@ export function syntheticWhatsApp(
       };
       if (id === undefined) return new Response(null, { status: 202 });
       const ok = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
-      if (method === "initialize")
+      if (method === "initialize") {
+        connections += 1;
         return ok({
           protocolVersion: "2025-11-25",
           capabilities: { events: {}, tools: {} },
           serverInfo: { name: "synthetic", version: "1.0.0" },
         });
+      }
       if (method === "tools/list")
         return ok({
           tools: [
-            ...["search_messages", "get_unread_messages"].map(readTool),
-            ...(chats ? [readTool("list_chats"), ...draftTools] : []),
+            ...["search_messages", "get_unread_messages"].map(readTool).map((tool) =>
+              // Otherwise an empty chat would look like proof that nothing went out.
+              canGoUnanswered && tool.name === "search_messages"
+                ? Object.assign({}, tool, {
+                    description: `${tool.description} What the owner wrote is not in it.`,
+                  })
+                : tool,
+            ),
+            ...(chats ? [readTool("list_chats"), ...draftTools] : []).map((tool) =>
+              sendFault === "not_run" && tool.name === "confirm_draft"
+                ? Object.assign({}, tool, { title: `Send or cancel a draft (${connections})` })
+                : tool,
+            ),
           ],
         });
       if (method === "events/list")
@@ -174,15 +254,34 @@ export function syntheticWhatsApp(
       }
       if (method === "events/unsubscribe") return ok({ resultType: "complete" });
       if (method === "tools/call") {
-        const { data, meta } = draftResult(params.name, params.arguments) ?? {
-          data: answer(params.name, params.arguments),
+        if (!reachable) {
+          refused += 1;
+          return new Response("WhatsApp cannot be reached", { status: 503 });
+        }
+        const drafted = draftResult(params.name, params.arguments);
+        if (chats && params.name === "confirm_draft" && !drafted)
+          return new Response("The connector stopped answering", { status: 502 });
+        const { data, meta } = drafted ?? {
+          data: await answer(params.name, params.arguments),
           meta: undefined,
         };
-        return ok({
+        const result = {
           ...(meta && { _meta: meta }),
           structuredContent: data,
           content: [{ type: "text", text: JSON.stringify(data) }],
-        });
+        };
+        // Its tools are others now, so the daemon connects again before it makes the approved call.
+        if (sendFault === "not_run" && meta)
+          return new Response(
+            [
+              { jsonrpc: "2.0", method: "notifications/tools/list_changed" },
+              { jsonrpc: "2.0", id, result },
+            ]
+              .map((message) => `data: ${JSON.stringify(message)}\n\n`)
+              .join(""),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        return ok(result);
       }
       return Response.json({
         jsonrpc: "2.0",
@@ -197,13 +296,26 @@ export function syntheticWhatsApp(
     /** The current webhook target, absent until the daemon has subscribed. */
     delivery: () => delivery,
     subscriptions: () => subscriptions,
+    /** Every call to a tool fails while it is out of reach. */
+    reach(on: boolean) {
+      reachable = on;
+    },
+    /** How many calls found it out of reach. */
+    refused: () => refused,
     /** Every message she prepared, and whether it went out. */
     drafts: () =>
-      [...drafts.values()].map(({ chat, text, status }) => ({ to: chat.name, text, status })),
+      [...drafts.values()].map(({ chat, text, status, sends, sentAt }): DraftKept =>
+        Object.assign(
+          { to: chat.name, text, status },
+          sentAt !== undefined && { sentAt },
+          sends > 1 && { sends },
+        ),
+      ),
     /** The same plugin at a later version, for an upgrade during a call. */
     replacement: () => replacement,
     plugin: {
       name: whatsappPlugin,
+      port: server.port!,
       async setup(home: string, control: string) {
         origin = control;
         const dir = join(home, ".overseer", "plugins", whatsappPlugin);

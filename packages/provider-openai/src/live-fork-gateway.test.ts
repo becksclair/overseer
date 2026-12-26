@@ -1,8 +1,46 @@
 import { expect, spyOn, test } from "bun:test";
-import { OpenAiLiveGateway, openAiPrompts, type LiveDiagnostic } from "./index.ts";
+import {
+  OpenAiLiveGateway,
+  openAiPrompts,
+  type LiveCallStart,
+  type LiveDiagnostic,
+} from "./index.ts";
+import type { ContextSnapshot } from "@overseer/protocol";
+
+const budget = (maxItems: number, maxUtf8Bytes: number) => ({
+  maxItems,
+  maxUtf8Bytes,
+  includedItems: 0,
+  includedUtf8Bytes: 0,
+  truncatedItems: 0,
+});
+/** A snapshot of one reply of the assistant. */
+const heard = (text: string, voiceSessionId = "owner"): ContextSnapshot => {
+  return {
+    schemaVersion: 1,
+    snapshotId: "snapshot",
+    voiceSessionId,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    capturedThroughSequence: 1,
+    tag: "overseer_context_snapshot",
+    possiblyStale: true,
+    dialogue: [{ sequence: 1, role: "assistant", text }],
+    tasks: [],
+    metrics: {
+      dialogue: {
+        ...budget(12, 12_000),
+        includedItems: 1,
+        includedUtf8Bytes: Buffer.byteLength(text),
+      },
+      tasks: budget(8, 4_000),
+    },
+  };
+};
 
 function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<Response>) {
   const offers: string[] = [];
+  const bodies: string[] = [];
   const hangups: string[] = [];
   const sent: string[] = [];
   const diagnostics: LiveDiagnostic[] = [];
@@ -20,6 +58,7 @@ function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<
           headers: { "content-type": "audio/wav" },
         });
       offers.push(endpoint);
+      bodies.push(String(init?.body));
       if (response && endpoint.endsWith("/fork")) return response(init?.signal);
       return Response.json(
         {
@@ -45,10 +84,40 @@ function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<
     voiceSessionId: "owner",
     sdp: "v=0\r\n",
     persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", assistantName: "Kate" },
-    forkFrom: { providerSessionId: "parent", required: false, briefing: "BRIEFING_TANGERINE" },
+    forkFrom: {
+      providerSessionId: "parent",
+      required: false,
+    },
+    current: (): LiveCallStart | undefined => ({
+      effectiveLiveInstructions: "Be concise.",
+      briefing: "BRIEFING_TANGERINE",
+      greetingHint: "GREETING_VIOLET",
+      ownerBriefingCovers: undefined,
+      startup: { sources: [] },
+      contextSnapshot: heard("Reply at send."),
+    }),
     greetingHint: "GREETING_VIOLET",
-  } as const;
-  return { gateway, offers, sent, hangups, diagnostics, input };
+  };
+  return { gateway, offers, bodies, sent, hangups, diagnostics, input };
+}
+
+for (const forked of [false, true]) {
+  test(`what is sent of the conversation is read as it is sent, forked=${forked}`, async () => {
+    const f = fixture();
+    try {
+      await f.gateway.createCall({
+        ...f.input,
+        contextSnapshot: heard("Reply withdrawn since."),
+        ...(!forked && { forkFrom: undefined }),
+      });
+      // A fork gets it as context afterwards, another call in its offer.
+      const given = forked ? f.sent.join() : f.bodies.join();
+      expect(given).toContain("Reply at send.");
+      expect(f.sent.join() + f.bodies.join()).not.toContain("Reply withdrawn since.");
+    } finally {
+      f.gateway.closeAll();
+    }
+  });
 }
 
 for (const recovering of [false, true]) {
@@ -204,6 +273,43 @@ for (const status of [404, 410, 502, 200]) {
   });
 }
 
+test.each(["the fork", "the fallback offer"])(
+  "what is taken back while the provider answers is not in %s",
+  async (sentIn) => {
+    let briefing = "RECAP_MARZIPAN";
+    const f = fixture(() => {
+      briefing = "RECAP_NONE";
+      return sentIn === "the fork"
+        ? Response.json(
+            {
+              session: { id: "child", store: true },
+              transport: { type: "webrtc", sdp: "v=0\r\nanswer" },
+            },
+            { status: 201 },
+          )
+        : new Response("{}", { status: 404 });
+    });
+    const current = () => ({
+      ...f.input.current()!,
+      briefing,
+      effectiveLiveInstructions: `Be concise. ${briefing}`,
+    });
+    try {
+      const { forkedFrom } = await f.gateway.createCall({
+        ...f.input,
+        persona: { ...f.input.persona, ...current() },
+        current,
+      });
+      expect(!!forkedFrom).toBe(sentIn === "the fork");
+      const sent = [...f.sent, ...f.bodies.slice(1)].join("");
+      expect(sent).toContain("RECAP_NONE");
+      expect(sent).not.toContain("RECAP_MARZIPAN");
+    } finally {
+      f.gateway.closeAll();
+    }
+  },
+);
+
 test("a strict checkpoint never falls back and a stale binding receives no refresh", async () => {
   for (const refused of [false, true]) {
     const f = fixture(refused ? () => new Response("{}", { status: 404 }) : undefined);
@@ -211,7 +317,9 @@ test("a strict checkpoint never falls back and a stale binding receives no refre
       await expect(
         f.gateway.createCall({
           ...f.input,
-          forkFrom: { ...f.input.forkFrom, required: true, isCurrent: () => false },
+          forkFrom: { ...f.input.forkFrom, required: true },
+          // It goes stale while the provider answers.
+          current: () => (f.offers.length ? undefined : f.input.current()),
         }),
       ).rejects.toThrow();
       expect(f.offers).toHaveLength(1);
@@ -222,3 +330,22 @@ test("a strict checkpoint never falls back and a stale binding receives no refre
     }
   }
 });
+
+test.each(["a fork", "a new session"])(
+  "what goes stale before the offer is not sent with %s",
+  async (sentIn) => {
+    const f = fixture();
+    try {
+      await expect(
+        f.gateway.createCall({
+          ...f.input,
+          ...(sentIn === "a new session" && { forkFrom: undefined }),
+          current: () => undefined,
+        }),
+      ).rejects.toThrow("The conversation changed");
+      expect(f.offers).toEqual([]);
+    } finally {
+      f.gateway.closeAll();
+    }
+  },
+);

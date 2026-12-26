@@ -56,7 +56,7 @@ select {
 }
 .topbar button,
 /* Panels cover the draggable top bar's region; without this, their fields would drag the window. */
-:is(.devices-panel, #sessions-panel) {
+.devices-panel {
   app-region: no-drag;
 }
 .halo-header__actions {
@@ -217,31 +217,6 @@ select {
   border-radius: 999px;
   background: color-mix(in srgb, var(--t3-chevron) 52%, transparent);
 }
-#phone-inbox-root {
-  position: absolute;
-  top: calc(var(--grip-height, var(--drawer-handle-height, 1.25rem)) + 0.35rem);
-  right: max(0.75rem, env(safe-area-inset-right));
-  z-index: 26;
-  width: min(38rem, calc(100% - 1.5rem));
-  bottom: 0.65rem;
-  pointer-events: none;
-}
-#phone-inbox-root:empty,
-.chat-drawer[data-open="false"] #phone-inbox-root:not(:has(.phone-inbox-arrival)) {
-  display: none;
-}
-.chat-drawer[data-open="false"] #phone-inbox-root {
-  inset-block: auto calc(100% + 0.6rem);
-  width: auto;
-}
-#phone-inbox-root .phone-inbox-drawer-mount {
-  justify-items: end;
-}
-#phone-inbox-root .phone-inbox-drawer__trigger,
-#phone-inbox-root .phone-inbox-drawer {
-  pointer-events: auto;
-}
-
 .chat-drawer__content {
   flex: 1;
   min-height: 0;
@@ -254,17 +229,6 @@ select {
 .chat-drawer__content > .conversation,
 .chat-drawer__content > .composer {
   grid-area: 1 / 1;
-}
-.chat-drawer .composer {
-  anchor-name: --drawer-composer;
-}
-.chat-drawer .plan-checklist-host {
-  bottom: calc(anchor(--drawer-composer top) + 0.5rem);
-}
-.chat-drawer .plan-checklist:not([data-collapsed]) {
-  margin-top: 3rem;
-  max-height: calc(100% - 3rem);
-  overflow: auto;
 }
 @media (min-width: 760px) and (width < 880px) {
   .chat-drawer:has(.plan-checklist:not([data-collapsed])) .conversation {
@@ -285,6 +249,7 @@ select {
     .question,
     #action-approval-root,
     #draft-card-root,
+    #owner-cards-root,
     #reminder-pause-root,
     #reminder-create-root,
     #reminder-move-root
@@ -319,7 +284,13 @@ select {
   grid-area: timeline;
   position: relative;
   min-height: 0;
+  /* It ends above the composer, and so does a scrollbar that is always visible. */
+  margin-bottom: var(--chat-composer-height, 0px);
   overflow: hidden;
+}
+/* So the composer covers nothing of the chat. */
+.conversation > * {
+  --chat-composer-height: 0px;
 }
 .timeline {
   display: block;
@@ -433,11 +404,6 @@ select {
   height: var(--composer-row-height);
   gap: 0.08rem;
 }
-#operator-picker-root {
-  display: flex;
-  align-items: center;
-  height: var(--composer-row-height);
-}
 .icon-button {
   display: grid;
   place-items: center;
@@ -507,7 +473,7 @@ select {
 .attachment-chip[data-entering="true"] {
   animation: desktop-float-in 180ms var(--t3-ease-drawer);
 }
-.attachment-chip[data-state="failed"] {
+.attachment-chip:is([data-state="failed"], [data-state="missing"]) {
   border-color: var(--t3-danger-border);
   color: var(--t3-danger-foreground);
 }
@@ -555,6 +521,18 @@ select {
   display: none;
 }
 
+/* The chat goes on behind these cards, and the drawer ends below the head of the call. */
+#owner-cards-root {
+  margin-bottom: 0.5rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 1.2rem;
+  padding: 0.5rem;
+  background: var(--t3-card);
+}
+:root[data-shell="phone"] #owner-cards-root {
+  max-height: calc(100dvh - var(--titlebar-height) - var(--call-head-height, 108px) - 9rem);
+}
+
 .approval,
 .question {
   position: absolute;
@@ -595,53 +573,11 @@ select {
   z-index: 60;
   width: min(32rem, calc(100vw - 2rem));
   overflow: auto;
-  scrollbar-width: none;
   visibility: hidden;
   pointer-events: none;
   transition:
     transform 240ms var(--t3-ease-drawer),
     visibility 0s linear 240ms;
-}
-#sessions-panel {
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-}
-:root:not([data-panel="sessions"]) #sessions-panel {
-  display: none;
-}
-:root[data-shell="phone"] #sessions-panel {
-  position: fixed;
-  z-index: 60;
-  inset: var(--titlebar-height) 0 0;
-  padding: 0 1rem 1rem;
-}
-/* Keep one scroll surface per pane, including long session histories. */
-#sessions-panel .session-list {
-  min-height: min-content;
-  max-height: none;
-  overflow: visible;
-}
-.panel-scrollbar {
-  position: fixed;
-  z-index: 61;
-  width: 14px;
-  padding-inline: 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--halo-ink) 38%, transparent) content-box;
-  opacity: 0;
-  pointer-events: none;
-  touch-action: none;
-  transition: opacity 160ms ease;
-}
-.panel-scrollbar.visible {
-  pointer-events: auto;
-  opacity: 1;
-  transition-duration: 60ms;
-}
-.panel-scrollbar:is(:hover, :active) {
-  padding-inline: 4px;
-  background-color: color-mix(in srgb, var(--halo-ink) 55%, transparent);
 }
 .settings-panel {
   right: 1rem;
@@ -663,6 +599,7 @@ select {
 :root[data-panel="plugins"] .plugins-panel,
 :root[data-panel="onepassword"] .onepassword-panel,
 :root[data-panel="standing"] .standing-panel,
+:root[data-panel="history"] .history-panel,
 :root[data-panel="workers"] .worker-panel,
 :root[data-panel="usage"] .usage-panel {
   transform: translateX(0);
@@ -875,7 +812,6 @@ select {
   color: var(--t3-foreground-secondary);
   font-size: 0.72rem;
 }
-.session-library__status,
 .settings-status {
   color: var(--t3-foreground-secondary);
   font-size: 0.78rem;

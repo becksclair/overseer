@@ -8,10 +8,12 @@ import {
   BRAIN_PROVIDER,
   brainCatalog,
   claudeBrainCatalog,
+  claudeKeyProblem,
   FOREGROUND_PROVIDER,
   foregroundCatalog,
   isClaudeBrainModel,
   isForegroundModel,
+  isClaudeBrainSelection,
   BrainOperatorManager,
   type BrainOperatorOptions,
   type BrainDiagnostic,
@@ -39,6 +41,7 @@ import {
   type OperatorCatalog,
   type OperatorContract,
   type OperatorDeletionResult,
+  type OperatorLane,
   type OperatorManagerContract,
   type OperatorModelSelection,
   type OperatorTarget,
@@ -46,9 +49,10 @@ import {
   type ProblemReportLaunch,
   type TrustTier,
 } from "@overseer/operator-contract";
-import type { PersonaSnapshot } from "@overseer/personas";
+import { kateTextPrompt, type PersonaSnapshot } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
+import { describeSaid } from "./said-elsewhere.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { loadNodeReplSkillGuidance, TWO_TIER_ROUTING_GUIDANCE } from "./node-repl-worker.ts";
 
@@ -58,12 +62,23 @@ export type OperatorDriver = "t3" | "brain";
 /** The brain model new brain generations use unless `OVERSEER_BRAIN_MODEL` names another. */
 export const DEFAULT_BRAIN_MODEL = "gpt-6.1-terra";
 
+/** What the chat runs unless `OVERSEER_CHAT_MODEL` and `OVERSEER_CHAT_EFFORT` say otherwise. */
+export const DEFAULT_CHAT_MODEL = "claude-sonnet-5-6";
+export const DEFAULT_CHAT_EFFORT = "medium";
+
 /** Project id that marks brain targets. T3 project ids never contain a colon. */
 export const BRAIN_PROJECT_ID = "overseer:brain";
 
 const BRAIN_SYSTEM_PROMPT = [
   "You are Overseer's operator brain. You receive tasks relayed from a voice conversation.",
   "Answer plainly and concisely; your reply is read back to the user.",
+].join(" ");
+
+const EDITABLE_TABLES = [
+  "When presenting a structured list or table the user is likely to edit (such as a grocery list,",
+  "budget, itinerary, or tracklist), you may format it inside a fenced ```editable-table block",
+  "containing a single GFM Markdown table (optionally preceded by a title line) so the UI renders",
+  "an inline editor they can submit back.",
 ].join(" ");
 
 /** Follows the persona's operator projection in a session generation's system prompt. */
@@ -75,10 +90,21 @@ const BRAIN_OPERATOR_CONTRACT = [
   "recommendation. Never invent or conceal tool results, changes, completion, cancellation or",
   "approvals. Report the result, and any step that failed or was skipped, exactly enough to be",
   "relayed faithfully.",
-  "When presenting a structured list or table the user is likely to edit (such as a grocery list,",
-  "budget, itinerary, or tracklist), you may format it inside a fenced ```editable-table block",
-  "containing a single GFM Markdown table (optionally preceded by a title line) so the UI renders",
-  "an inline editor they can submit back.",
+  EDITABLE_TABLES,
+].join(" ");
+
+/** The same limits and honesty for a request that Kate answers herself, in the chat. */
+const CHAT_CONTRACT = [
+  "You do the work yourself, with your own tools and the helpers you send. Act only within the",
+  "authority that her request and the host's approval boundaries grant. Look at what you can reach",
+  "before you ask her, and ask when a missing decision really blocks the work. Preserve her exact",
+  "intent and where things come from, and keep confirmed evidence, inference, uncertainty and your",
+  "own opinion distinct. Never invent or conceal tool results, changes, completion, cancellation or",
+  "approvals. Something is done only once its result is in. What failed, was skipped or still waits",
+  "for her yes comes before what went well. A caveat is said once, not with every answer. Code and",
+  "whatever you write for other people are precise and professional, in a voice that suits their",
+  "reader. What you tell her about your work is still you talking to her.",
+  EDITABLE_TABLES,
 ].join(" ");
 
 /** Static prompt keeping prefix cacheable while plugins change dynamically mid-session. */
@@ -141,13 +167,38 @@ export function brainForegroundPrompt(
   return [
     BRAIN_SYSTEM_PROMPT,
     operator,
-    ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
-    ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
-    ...(offersPlugins ? [PLUGIN_DISCOVERY_PROMPT] : []),
-    ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
+    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
+
+const ownerGuidance = (
+  rule: string | undefined,
+  offersProcedures: boolean,
+  offersPlugins: boolean,
+  offersNodeRepl: boolean,
+) => [
+  ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
+  ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
+  ...(offersPlugins ? [PLUGIN_DISCOVERY_PROMPT] : []),
+  ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
+];
+
+/**
+ * The system prompt of a request that the owner typed in the chat: Kate herself, whichever of her
+ * voices the session has. It is not frozen with the session, so a later edit reaches every thread.
+ */
+export const brainChatPrompt = (
+  rule?: string,
+  offersProcedures = false,
+  offersPlugins = false,
+  offersNodeRepl = false,
+): string =>
+  [
+    kateTextPrompt(),
+    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl),
+    CHAT_CONTRACT,
+  ].join("\n\n");
 
 /**
  * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider
@@ -179,18 +230,13 @@ export function brainCapabilitiesFor(providerId: string, modelId: string): Brain
   };
 }
 
-/** An unused generation may change providers before its first task. Apply the same catalog
- * fallback in previews and on every send, including sends on a cached, already-bound thread. */
-export function brainEffortOverride(
-  selection: OperatorModelSelection,
-  override: string | undefined,
-  capabilities?: BrainCapabilities,
-) {
-  if (!override) return undefined;
-  const { effort } = capabilities ?? brainCapabilitiesFor(selection.instanceId, selection.model);
+/** `wanted` as the model can run it, or the model's own default where it does not offer that. */
+export function brainEffortFor(selection: OperatorModelSelection, wanted: string | undefined) {
+  if (!wanted) return undefined;
+  const { effort } = brainCapabilitiesFor(selection.instanceId, selection.model);
   if (!effort) return undefined;
   return runEffortSchema.parse(
-    resolveBrainEffort([{ id: effort.id, value: override }], effort).value,
+    resolveBrainEffort([{ id: effort.id, value: wanted }], effort).value,
   );
 }
 
@@ -206,6 +252,8 @@ export type BrainDriver = {
   alternatives?: () => BrainModel[];
   /** The speed a model's requests ask for now, from the environment or Settings. */
   speed?: NonNullable<BrainOperatorOptions["speed"]>;
+  /** What the chat lane runs, while that is on. */
+  chat?: OperatorModelSelection;
   foreground?: {
     provider: typeof FOREGROUND_PROVIDER | typeof ANTHROPIC_PROVIDER;
     model: string;
@@ -281,6 +329,53 @@ export function anthropicBrainKeyFromEnvironment(environment: NodeJS.ProcessEnv)
   return file;
 }
 
+/** The model and effort that the chat's own settings name. Throws if they cannot be run. */
+export function chatModelFromEnvironment(environment: NodeJS.ProcessEnv): OperatorModelSelection {
+  const selection = {
+    instanceId: ANTHROPIC_PROVIDER,
+    model: environment.OVERSEER_CHAT_MODEL || DEFAULT_CHAT_MODEL,
+    options: [
+      { id: "reasoningEffort", value: environment.OVERSEER_CHAT_EFFORT || DEFAULT_CHAT_EFFORT },
+    ],
+  };
+  if (!isClaudeBrainSelection(selection))
+    throw new Error(
+      `OVERSEER_CHAT_MODEL must be one of ${CLAUDE_BRAIN_MODELS.join(", ")}, and OVERSEER_CHAT_EFFORT one of low, medium, high, xhigh or max`,
+    );
+  return selection;
+}
+
+/**
+ * The chat lane, decided at startup: the model it runs if it is on, and if it cannot be, why. It is
+ * on unless `OVERSEER_CHAT_LANE=0` switches it off. Nothing else is off with it, so this never stops
+ * the daemon.
+ */
+export async function chatLaneFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+): Promise<{ model?: OperatorModelSelection; problem?: string }> {
+  const { OVERSEER_CHAT_LANE: lane } = environment;
+  if (lane === "0") return {};
+  if (lane && lane !== "1") return { problem: "OVERSEER_CHAT_LANE must be 0 or 1" };
+  try {
+    const model = chatModelFromEnvironment(environment);
+    const ambient = anthropicAmbientSettings(environment);
+    if (ambient.length > 0) return { problem: `${ambient.join(", ")} is set` };
+    const file = environment.OVERSEER_ANTHROPIC_CREDENTIALS;
+    const reason = await claudeKeyProblem(
+      file && isAbsolute(file) ? file : undefined,
+      [
+        environment.OVERSEER_BRAIN_CREDENTIALS,
+        environment.OVERSEER_FIREWORKS_KEY_FILE,
+        environment.OVERSEER_OLLAMA_CREDENTIALS,
+      ].flatMap((other) => other || []),
+    );
+    if (reason) return { problem: `OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${reason})` };
+    return { model };
+  } catch (error) {
+    return { problem: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /**
  * By default the brain uses the owner-only credential file in `OVERSEER_BRAIN_CREDENTIALS`.
  * Without it, its threads still resume from their transcripts, so recovered work ends and frees
@@ -340,6 +435,7 @@ export function brainFromEnvironment(
     systemPrompt: BRAIN_SYSTEM_PROMPT,
     ...(ownerClock && { localClock: () => ownerClock.describe() }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
+    describeTold: (told) => describeSaid(told, ownerClock?.timeZone),
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId: string) => {
         const sessionId = parseThreadId(threadId).voiceSessionId;
@@ -359,6 +455,8 @@ export function brainFromEnvironment(
         );
       },
     }),
+    chatSystemPrompt: () =>
+      brainChatPrompt(foregroundRule, offersProcedures, offersPlugins, offersNodeRepl),
     projectId: BRAIN_PROJECT_ID,
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),
@@ -474,7 +572,7 @@ export function brainChoice({ provider, model }: BrainModel): BrainChoice {
   const limits = "No Mac control or attachments.";
   const note =
     provider === ANTHROPIC_PROVIDER
-      ? `Experimental, billed to your Anthropic key. ${limits}`
+      ? "Experimental, billed to your Anthropic key. No Mac control."
       : provider === BRAIN_PROVIDER
         ? limits
         : model === FIREWORKS_GLM_MODEL
@@ -582,6 +680,7 @@ export class OperatorDrivers implements OperatorManagerContract {
   readonly #brain: BrainOperatorManager;
   readonly #configured: BrainModel;
   readonly #alternatives: () => BrainModel[];
+  readonly #chat: OperatorModelSelection | undefined;
   readonly #generationDriver: GenerationDriver;
 
   constructor(
@@ -598,7 +697,21 @@ export class OperatorDrivers implements OperatorManagerContract {
     this.#brain = brain.manager;
     this.#configured = brain.foreground ?? { provider: BRAIN_PROVIDER, model: brain.model };
     this.#alternatives = brain.alternatives ?? (() => []);
+    this.#chat = brain.chat;
     this.#generationDriver = generationDriver;
+  }
+
+  /** Whether what is typed outside a call gets a thread and a model of its own. */
+  get isChatLaneOn(): boolean {
+    return this.#chat !== undefined;
+  }
+
+  /**
+   * While the chat has a model of its own, has a session's usual model answer what the owner typed
+   * when Anthropic refuses the account. `usual` is the one that the session of a thread has.
+   */
+  answerForClaude(usual: (threadId: string) => OperatorModelSelection): void {
+    if (this.#chat) this.#brain.standInForClaude(usual);
   }
 
   /** What a new chat can run, with the daemon's configured model first. */
@@ -616,18 +729,30 @@ export class OperatorDrivers implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier; exact?: boolean },
+    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
       return Promise.reject(
         new OperatorBackendError("No active Brain generation for this session"),
       );
     }
-    const brainModel = options?.exact ? model : this.brainSelection(model);
+    const brainModel = options?.exact ? model : this.brainSelection(model, options?.lane);
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
-  brainSelection(model: OperatorModelSelection): OperatorModelSelection {
+  /** What a Brain thread begins with to go on from these records of another one. */
+  readonly continuedRecords: BrainOperatorManager["continuedRecords"] = (records, threadId) =>
+    this.#brain.continuedRecords(records, threadId);
+
+  /**
+   * The model a new thread of `lane` runs. `model` is what the session asks for; the chat has a
+   * setting of its own and ignores it. With the chat lane off, `chat` runs what `work` does.
+   */
+  brainSelection(
+    model: OperatorModelSelection,
+    lane: OperatorLane = "work",
+  ): OperatorModelSelection {
+    if (lane === "chat" && this.#chat) return this.#chat;
     const chosen = this.#chosen(model.options);
     const resolved = chosen.effort && resolveBrainEffort(model.options, chosen.effort);
     // Fireworks and Claude always need a valid effort; Codex preserves omitted effort when

@@ -10,7 +10,9 @@ import type { PortableMcpPool, PortableMcpCallAuthorization } from "./portable-m
 
 const uuid = z.uuid();
 const revision = z.int().positive();
-const target = { plugin: "apparition", server: "apparition" };
+/** The plugin that shows scenes to the owner. It writes nowhere else. */
+export const SCENE_PLUGIN = "apparition";
+const target = { plugin: SCENE_PLUGIN, server: "apparition" };
 const mutation = { id: uuid, revision };
 const offer = z.object({
   ...mutation,
@@ -73,9 +75,10 @@ export function authorizeSceneTools(
   phone?: VoiceScenes,
   steer = () => 0,
   taskId?: string,
+  /** The instruction that used up its one send, also if a worker made it. */
+  attempted: { steer?: number } = {},
 ): PortableMcpCallAuthorization {
-  let attemptedSteer: number | undefined;
-  return async (call) => {
+  const authorize: PortableMcpCallAuthorization = async (call) => {
     if (call.plugin === target.plugin && call.server === target.server) {
       const { tool, arguments: args } = call;
       if (tool.name === "present") {
@@ -83,7 +86,7 @@ export function authorizeSceneTools(
         const ticket = phone?.presentation;
         const request = taskId === undefined ? undefined : `${taskId}:${turn}`;
         const blocked = () =>
-          attemptedSteer === turn ||
+          attempted.steer === turn ||
           steer() !== turn ||
           ticket?.used ||
           ticket !== phone?.presentation ||
@@ -91,7 +94,7 @@ export function authorizeSceneTools(
         if (blocked()) return false;
         if (!(await approve(call)) || call.signal?.aborted || blocked()) return false;
         // Consume before the MCP write, including when its response is a rejection.
-        attemptedSteer = turn;
+        attempted.steer = turn;
         if (ticket) {
           ticket.used = true;
           ticket.replyTaskId = taskId;
@@ -110,6 +113,12 @@ export function authorizeSceneTools(
     }
     return approve(call);
   };
+  const { followUpLimit, forThisRun } = approve;
+  return Object.assign(authorize, {
+    followUpLimit,
+    forThisRun:
+      forThisRun && (() => authorizeSceneTools(forThisRun(), phone, steer, taskId, attempted)),
+  });
 }
 
 export class VoiceScenes {

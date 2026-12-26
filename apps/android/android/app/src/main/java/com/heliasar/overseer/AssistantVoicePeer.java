@@ -33,11 +33,10 @@ final class AssistantVoicePeer extends OpenAiRtcPeer {
 
     @Override protected void onText(String message) {
         try {
-            switch (new JSONObject(message).optString("type")) {
-                case "session.started" -> owner.mediaReady();
-                case "session.closed" -> owner.finish("Voice call ended.");
-                default -> {}
-            }
+            JSONObject event = new JSONObject(message);
+            if ("session.started".equals(event.optString("type"))) owner.mediaReady();
+            String reason = AssistantVoiceControl.mediaEndReason(event);
+            if (reason != null) owner.finish(reason);
         } catch (JSONException ignored) {}
     }
 

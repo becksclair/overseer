@@ -7,6 +7,12 @@ import {
   BRAIN_PROVIDER,
   FIREWORKS_PROVIDER,
 } from "../../packages/brain-operator/src/index";
+import { AndroidHandoffs } from "../../apps/control/src/android-handoffs";
+import { CallRecords } from "../../apps/control/src/call-records";
+import { chooseLeg } from "../../apps/control/src/conversation-leg";
+import { ConversationReader } from "../../apps/control/src/conversation-reader";
+import { JobAlerts } from "../../apps/control/src/job-alerts";
+import { PhoneLineControlBridge } from "../../apps/control/src/phone-line-control";
 import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
 import type { CommandEnvelope } from "../../packages/protocol/src/index";
 import { type EventDraft, Ledger } from "../../apps/control/src/ledger";
@@ -78,27 +84,91 @@ const codingWorkers = permissions
     })
   : undefined;
 if (codingWorkers) await codingWorkers.start();
-if (process.argv.includes("--shell")) {
-  for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
-}
-if (process.argv.includes("--attachments")) {
-  const id = "qa-quarantined";
-  ledger.operatorDriver = "t3";
-  const epoch = ledger.startSessionConnection(id, "openai", "desktop");
-  for (let i = 1; i <= 41; i++)
-    ledger.appendEvent(id, epoch, {
+/** One conversation of a phone and this computer. The daemon can be stopped and started again. */
+const conversation = process.argv.includes("--conversation");
+const isRestart = ledger.database.query("SELECT 1 FROM sessions WHERE session_id = ?").get(marker);
+/** What is typed is only done at the signal, and its result alerts the owner. */
+const hasResults = process.argv.includes("--results");
+let typed: CommandEnvelope | undefined;
+const report = (entry: object) => console.log(JSON.stringify({ ...entry, at: Date.now() }));
+const hasPhoneCard = process.argv.includes("--phone-card") && !isRestart;
+/** A part of this computer from before the one that it goes on with. */
+const earlierEpoch =
+  conversation && !isRestart
+    ? ledger.startSessionConnection("qa-earlier-leg", "openai", "desktop")
+    : 0;
+const epoch = isRestart ? 0 : ledger.startSessionConnection(marker, "openai", "desktop");
+const answered = (taskId: string, text: string, answer: string) =>
+  [
+    ["TaskAccepted", { title: text, submission: { text, attachments: [] } }],
+    ["AssistantTurnFinal", { turnId: taskId, text: answer }],
+    ["TaskCompleted", {}],
+  ].map(
+    ([type, payload]) =>
+      ({
+        eventId: `${type}:${taskId}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        taskId,
+        type,
+        payload,
+      }) as EventDraft,
+  );
+if (conversation && !isRestart) {
+  ledger.database.run(
+    `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+     VALUES ('qa-phone', 'Pixel', 'synthetic', 'active', ?)`,
+    [new Date().toISOString()],
+  );
+  const phoneEpoch = ledger.startSessionConnection(
+    "qa-phone-leg",
+    "openai",
+    "android",
+    undefined,
+    "qa-phone",
+  );
+  const ask = (onPhone: boolean, text: string, answer: string) => {
+    for (const draft of answered(crypto.randomUUID(), text, answer))
+      ledger.appendEvent(onPhone ? "qa-phone-leg" : marker, onPhone ? phoneEpoch : epoch, draft);
+  };
+  for (const draft of answered(crypto.randomUUID(), "Where is the pier?", "Behind the church."))
+    ledger.appendEvent("qa-earlier-leg", earlierEpoch, draft);
+  for (let day = 1; day <= 60; day++)
+    ask(day % 2 === 0, `When does the ferry go on day ${day}?`, `On day ${day} it goes at nine.`);
+  if (hasPhoneCard) {
+    // The phone asks for a car and leaves. Its card opens once the service runs.
+    ledger.appendEvent("qa-phone-leg", phoneEpoch, {
       eventId: crypto.randomUUID(),
-      source: "operator",
-      ingestionPolicy: "exclude",
-      type: "AssistantTurnFinal",
-      payload: { turnId: crypto.randomUUID(), text: `Saved message number ${i}.` },
+      source: "system",
+      ingestionPolicy: "eligible",
+      type: "SessionReady",
+      payload: { owner: "android", resumed: false },
     });
-  ledger.database
-    .query("INSERT INTO legacy_operator_quarantine (session_id, reason, settling) VALUES (?, ?, 1)")
-    .run(id, "while the operator is settling");
-  ledger.operatorDriver = "brain";
+    ledger.commitCommand(
+      {
+        protocolVersion: 1,
+        sessionId: "qa-phone-leg",
+        provider: "openai",
+        connectionEpoch: phoneEpoch,
+        eventId: crypto.randomUUID(),
+        commandId: "qa-car",
+        taskId: "qa-car",
+        source: "android",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskSteer",
+        payload: { instruction: "Book the car", attachmentIds: [] },
+      },
+      (command) => [
+        {
+          ...event(command, "TaskAccepted", { title: "Book the car" }),
+          eventId: `accepted:${command.commandId}`,
+        },
+      ],
+    );
+  }
+  ask(false, "Which ferry is the last one?", `The last one goes at eleven. Run ${marker}.`);
 }
-const epoch = ledger.startSessionConnection(marker, "openai", "desktop");
 if (apparition) {
   new SessionPlanStore(ledger.database).replacePlan({
     voiceSessionId: marker,
@@ -245,16 +315,76 @@ const brains = [
   { provider: ANTHROPIC_PROVIDER, model: "claude-sonnet-5-6" },
 ].map(brainChoice);
 const brain = brains[0]!;
-ledger.prepareBrainEfforts();
 const workerModels = [...brains];
 const profiles = new WorkerProfileSettingsStore(
   ledger.database,
   { spentUsd: () => 1.84 },
   () => workerModels,
 );
-// The daemon loses its Claude key while the settings page is open.
-process.on("SIGUSR2", () => void workerModels.pop());
+const callRecords = new CallRecords(ledger.database);
+const noBriefs = { writing: () => false, canWrite: false };
+let isOnCall = false;
+const hasLiveCall = (sessionId: string) => isOnCall && sessionId === marker;
+const jobAlerts = new JobAlerts({
+  ledger,
+  callActive: () => false,
+  mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
+  workers: () => ({ running: false, onCard: false, finished: [] }),
+  leftForCall: (_sessionId, note) => note,
+  onSaved(sessionId, dedupeKey) {
+    report({ saved: dedupeKey });
+    service.resultSaved(sessionId, dedupeKey);
+  },
+  onError: (error) => console.error(error),
+  // An app that shows the result says so at once.
+  seenWaitMs: 3_000,
+});
+function finishTyped() {
+  const { sessionId, commandId, taskId = commandId, payload } = typed!;
+  const { instruction } = payload as { instruction: string };
+  const [, answer, end] = answered(taskId, instruction, `Done: ${instruction}`);
+  ledger.appendTaskEvent(commandId, answer!, undefined, service.publish);
+  ledger.appendTaskEvent(commandId, end!, "completed", service.publish);
+  jobAlerts.changed(sessionId, taskId);
+}
+if (hasResults) new AndroidHandoffs(ledger.database).register("qa-phone", "synthetic-token");
+process.on("SIGUSR2", () => {
+  if (hasResults) finishTyped();
+  // Another computer starts or ends a call.
+  else if (conversation) isOnCall = !isOnCall;
+  // The daemon loses its Claude key while the settings page is open.
+  else workerModels.pop();
+});
 const service = createControlService({
+  hasLiveCall,
+  // As the runtime does, so that a part which begins gets all that belongs to one.
+  prepareSession: async () => ({ commit() {}, rollback() {} }),
+  onSeen: (sessionId, throughSequence) => {
+    if (conversation) console.log(JSON.stringify({ seen: sessionId }));
+    if (!hasResults) return;
+    report({ read: throughSequence });
+    jobAlerts.seen(sessionId, throughSequence);
+    service.cardsSeen(sessionId, throughSequence);
+  },
+  phoneLineControl: hasResults
+    ? new PhoneLineControlBridge({ outboundCompanionDeviceId: "qa-phone" })
+    : undefined,
+  phoneInboxPush: hasResults
+    ? async (_token, _wakeId, { urgent }) => report({ push: urgent })
+    : undefined,
+  conversation: new ConversationReader({
+    database: ledger.database,
+    conversationId: () => ledger.conversation.id,
+    calls: (sessionId) => callRecords.list(sessionId, noBriefs),
+    call: (sessionId, callId) => callRecords.get(sessionId, callId, noBriefs),
+    unsettledCalls: () => [],
+    chooseLeg: ({ deviceId }) =>
+      chooseLeg(ledger, deviceId, {
+        brainSelection: () => ({ instanceId: brain.provider, model: brain.model, options: [] }),
+        hasLiveCall,
+      }),
+    onError: (error) => console.error(error),
+  }),
   generateVoicePreview: async () => {
     const tone = Int16Array.from({ length: 48_000 }, (_, i) => 800 * Math.sin(i / 10));
     return new Uint8Array(tone.buffer);
@@ -262,28 +392,19 @@ const service = createControlService({
   readWhatsAppAudio: (itemId) => whatsappAudio.read(itemId),
   answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
   hostname: "127.0.0.1",
-  port: 0,
+  port: Number(process.env.OVERSEER_QA_PORT ?? 0),
   ledger,
-  threadModel: async (id, change) => {
-    const efforts = brain.effort!.values.map(String);
-    if (change) {
-      if (!change.effort || !efforts.includes(change.effort) || !change.expectedThreadGeneration)
-        throw new Error("Invalid effort choice");
-      ledger.setBrainEffort(id, change.expectedThreadGeneration, change.effort);
-    }
-    return {
-      instanceId: brain.provider,
-      model: brain.model,
-      modelLabel: brain.model_label,
-      threadGeneration: ledger.operatorGeneration(id)?.threadGeneration,
-      efforts,
-      effort: ledger.brainEffort(id) ?? "high",
-    };
-  },
+  threadModel: async (id) => ({
+    instanceId: brain.provider,
+    model: brain.model,
+    modelLabel: brain.model_label,
+    threadGeneration: ledger.operatorGeneration(id)?.threadGeneration,
+    effort: "high",
+  }),
   brainChoices: () => brains,
   brainSubagents: process.argv.includes("--workers")
     ? ({ profiles } as BrainSubagentCoordinator)
-    : media
+    : media || conversation
       ? ({
           bind(context) {
             authorizeSend = context.authorizePluginCall;
@@ -354,7 +475,7 @@ const service = createControlService({
         },
       }
     : undefined,
-  activeToolDispatch: () => active,
+  activeToolDispatch: (sessionId) => (active?.sessionId === sessionId ? active : undefined),
   draftTransport: permissions
     ? {
         channel: "Local fixture",
@@ -375,6 +496,16 @@ const service = createControlService({
         ]
       : undefined,
   async afterCommit(command, result, scope) {
+    if (hasResults && command.type === "TaskSteer" && !result.duplicate) {
+      typed = command;
+      jobAlerts.track(command.sessionId, command.taskId ?? command.commandId);
+      report({ typed: true });
+    } else if (conversation && command.type === "TaskSteer" && !result.duplicate)
+      ledger.transitionTaskDispatch(command.commandId, "pending", "completed");
+    if (media && command.type === "TaskCancel")
+      for (const queued of ledger.queuedTaskDispatches())
+        if (queued.taskId === command.taskId)
+          ledger.transitionTaskDispatch(queued.commandId, "queued", "cancelled");
     if (media && scope && command.type === "TaskSteer" && !busy) {
       busy = true;
       active = scope;
@@ -436,23 +567,58 @@ const service = createControlService({
   decide: (command) =>
     media && command.type === "TaskCancel"
       ? [event(command, "TaskCancelled", { reason: "Cancelled" })]
-      : command.type === "TaskSteer"
-        ? [
-            {
-              eventId: `accepted:${command.commandId}`,
-              source: "operator",
-              ingestionPolicy: "eligible",
-              taskId: command.taskId ?? command.commandId,
-              type: "TaskAccepted",
-              payload: { title: command.payload.instruction.slice(0, 120) },
-            },
-          ]
-        : [],
-  authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,
+      : conversation && command.type === "TaskSteer"
+        ? answered(
+            command.taskId ?? command.commandId,
+            command.payload.instruction,
+            `Noted: ${command.payload.instruction}`,
+          ).slice(0, hasResults ? 1 : undefined)
+        : command.type === "TaskSteer"
+          ? [
+              {
+                eventId: `accepted:${command.commandId}`,
+                source: "operator",
+                ingestionPolicy: "eligible",
+                taskId: command.taskId ?? command.commandId,
+                type: "TaskAccepted",
+                payload: { title: command.payload.instruction.slice(0, 120) },
+              },
+            ]
+          : [],
+  authenticate(request) {
+    const { pathname, searchParams } = new URL(request.url);
+    if (hasResults && pathname === "/v1/alerts") {
+      searchParams.delete("desktop");
+      report({ asks: String(searchParams) });
+    }
+    return request.headers.get("authorization") === `Bearer ${token}`;
+  },
 });
 console.log(JSON.stringify({ port: service.port }));
+if (hasPhoneCard) {
+  const car = { taskId: "qa-car", dispatchId: "qa-car" };
+  const scope = service.daemonToolScopeForDispatch("qa-phone-leg", car)!;
+  active = scope;
+  service.bindOperatorTools(scope, "user", Promise.resolve(true), () => active === scope);
+  const allowed = await authorizeSend!({
+    plugin: "city-cars",
+    server: "bookings",
+    tool: { name: "book_car", inputSchema: {}, annotations: { destructiveHint: true } },
+    arguments: { car: "Small estate", days: 2, total: "38.00 GBP" },
+    permissionTier: "ask",
+    decision: "require_approval",
+  });
+  const text = allowed ? "The car is booked." : "The car was not booked.";
+  const [, ...ended] = answered(car.taskId, "Book the car", text);
+  for (const draft of ended)
+    service.publish(ledger.appendEvent(scope.sessionId, scope.connectionEpoch, draft));
+  ledger.transitionTaskDispatch(car.dispatchId, "pending", "completed");
+  active = undefined;
+  console.log(JSON.stringify({ booked: allowed }));
+}
 process.once("SIGTERM", async () => {
   codingWorkers?.[Symbol.dispose]();
+  jobAlerts.close();
   await service.close();
   ledger.close();
   process.exit(0);

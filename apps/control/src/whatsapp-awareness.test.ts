@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import {
   recordWhatsApp,
@@ -7,6 +9,8 @@ import {
   whatsappServer,
   startWhatsAppSubscriptions,
 } from "./whatsapp-awareness.ts";
+
+ownClock();
 
 test("delayed activity reads through the burst, excludes pre-subscription messages and retains the outgoing question across an aside", async () => {
   const direct = { id: "dm", kind: "direct", name: "Nora" };
@@ -35,7 +39,7 @@ test("delayed activity reads through the burst, excludes pre-subscription messag
           },
     { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
     "2026-12-21T17:00:00Z",
-    AbortSignal.timeout(1000),
+    AbortSignal.timeout(GIVE_UP_MS),
     "2026-12-21T11:30:00Z",
   );
   expect(updates.map((m) => [m.summary, m.sentAt])).toEqual([
@@ -116,7 +120,7 @@ test("owner self-chat and canonical aliases settle without blocking the next cha
       }),
       { chat_id: "old", chat_kind: "direct", kinds: ["message"] },
       "2026-12-21T11:01:00Z",
-      AbortSignal.timeout(1000),
+      AbortSignal.timeout(GIVE_UP_MS),
     );
   expect(await push(true)).toEqual([]);
   expect(await push(false)).toMatchObject([
@@ -159,7 +163,7 @@ test("an explicit quote answers the earlier of two sends even when delivered out
             },
       event,
       "2026-12-21T11:41:00Z",
-      AbortSignal.timeout(1000),
+      AbortSignal.timeout(GIVE_UP_MS),
       undefined,
       ledger,
       sends,

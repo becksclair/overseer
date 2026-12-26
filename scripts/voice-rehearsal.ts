@@ -13,13 +13,13 @@ import type { ServerWebSocket } from "bun";
 import { chromium, type Page } from "playwright-core";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { readMeteredResponse } from "../packages/provider-openai/src/request-usage.ts";
+import { mostUsd } from "./lab-spend-gate.ts";
+import type { Purse } from "./voice-spend.ts";
 
 export const REHEARSAL_MODEL = "gpt-6-luna";
 const WORDS_PER_SECOND = 3;
 /** The breath before an answer. */
 const ANSWER_AFTER_MS = 600;
-/** GPT-Live goes on standby after this long, as the daemon asks it to. */
-const STANDBY_AFTER_MS = 12_000;
 /** Two models can say goodbye forever. */
 const MAX_TURNS = 150;
 
@@ -35,6 +35,8 @@ type SessionRequest = {
     model?: string;
     instructions?: string;
     input?: { role?: string; content?: { text?: string }[] }[];
+    /** The quiet after which it goes to standby. Without it a session never does. */
+    idle_timeout_s?: number;
   };
   transport?: { sdp?: string; dcid?: number };
 };
@@ -56,26 +58,46 @@ const replyFormat = {
   },
 };
 
-/** The words come from a text model. Its cost is added up as the calls are made. */
-export function createReader(apiKey: string, model = REHEARSAL_MODEL) {
-  const spent = { usd: 0 };
-  const ask = async (instructions: string, history: readonly Message[]) => {
+/** One structured answer from a text model, or nothing. Its cost is added to `spent`. */
+export async function askModel(
+  apiKey: string,
+  model: string,
+  request: {
+    instructions: string;
+    input: unknown;
+    format: object;
+    maxOutputTokens?: number;
+    timeoutMs?: number;
+  },
+  spent: Purse,
+): Promise<string | undefined> {
+  const maxOutput = request.maxOutputTokens ?? 1_500;
+  const body = JSON.stringify({
+    model,
+    store: false,
+    reasoning: { effort: "low" },
+    max_output_tokens: maxOutput,
+    instructions: request.instructions,
+    input: request.input,
+    text: { format: request.format },
+  });
+  // The most this call can cost goes to the books before it is asked.
+  const bytes = Buffer.byteLength(body);
+  const most = mostUsd({ provider: "openai", model, bytes, maxOutput, searches: 0 });
+  const release = await spent.hold?.(most ?? Infinity);
+  // Until it is answered or refused, it may be billed in full.
+  let unanswered = true;
+  try {
     const response = await fetch("https://api.openai.com/v1/responses", {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        model,
-        store: false,
-        reasoning: { effort: "low" },
-        max_output_tokens: 1_500,
-        instructions,
-        input: history.length ? history : [{ role: "developer", content: "The call is up." }],
-        text: { format: replyFormat },
-      }),
-      signal: AbortSignal.timeout(30_000),
+      body,
+      signal: AbortSignal.timeout(request.timeoutMs ?? 30_000),
     });
-    if (!response.ok)
+    if (!response.ok) {
+      unanswered = false;
       throw new Error(`The rehearsal model: HTTP ${response.status} ${await response.text()}`);
+    }
     const { output } = (await readMeteredResponse(
       response,
       model,
@@ -84,12 +106,39 @@ export function createReader(apiKey: string, model = REHEARSAL_MODEL) {
         spent.usd += priceLlmUsage(usage).costUsd;
       },
     )) as { output: { content?: { type: string; text?: string }[] }[] };
+    unanswered = false;
     return (
       output
         .flatMap(({ content }) => content ?? [])
         // It can think aloud in a message before the answer.
         .findLast(({ type }) => type === "output_text")?.text
     );
+  } finally {
+    // What is held stays in the books by itself. Without a limit nothing else would count it.
+    if (unanswered && !release) spent.usd += most ?? 0;
+    release?.(unanswered);
+  }
+}
+
+/** The words come from a text model. Its cost is added up as the calls are made. */
+export function createReader(apiKey: string, model = REHEARSAL_MODEL, hold?: Purse["hold"]) {
+  const spent: Purse = { usd: 0, hold };
+  const underWay = new Set<Promise<unknown>>();
+  const ask = (instructions: string, history: readonly Message[]) => {
+    const asked = askModel(
+      apiKey,
+      model,
+      {
+        instructions,
+        input: history.length ? history : [{ role: "developer", content: "The call is up." }],
+        format: replyFormat,
+      },
+      spent,
+    );
+    underWay.add(asked);
+    const over = () => void underWay.delete(asked);
+    void asked.then(over, over);
+    return asked;
   };
   const read: Reader = async (...turn) => {
     // Now and then a reply has no message in it. That is no reason to lose the call.
@@ -97,7 +146,11 @@ export function createReader(apiKey: string, model = REHEARSAL_MODEL) {
     if (!text) throw new Error("The rehearsal model returned no words");
     return JSON.parse(text) as Reply;
   };
-  return { read, spent };
+  /** Resolves once every call under way has said what it cost. */
+  const idle = async () => {
+    while (underWay.size) await Promise.allSettled(underWay);
+  };
+  return { read, spent, idle };
 }
 
 /** Its timings and turns come from the line, so nothing about them counts as measured. */
@@ -160,7 +213,13 @@ const PEERS = `(() => {
 /** Sounds are performed on a real call, so the other side never reads their names. */
 const heardWords = (text: string) => text.replace(/\[[^\]]*\]\s*/gu, "");
 
-/** One speaker at a time, and an answer to whatever was said last. */
+/**
+ * One speaker at a time, and an answer to whatever was said last.
+ *
+ * Its standby is that of GPT-Live, as measured in docs/spikes/live-standby-2026-12-14.md: an open
+ * handoff keeps the line awake, only speech wakes it, and a commentary that comes to a sleeping line
+ * waits there until the next words of the other side.
+ */
 class Session {
   readonly id = `live_rehearsal_${crypto.randomUUID().replaceAll("-", "")}`;
   readonly startedAt = Date.now();
@@ -173,9 +232,11 @@ class Session {
   private thinking = false;
   private due = false;
   private turns = 0;
+  /** The handoffs that nothing has concluded yet. */
+  private readonly handoffs = new Set<string>();
   private paused = false;
   private activeAt = Date.now();
-  private standby: Timer;
+  private readonly standby: Timer | undefined;
 
   constructor(
     readonly line: RehearsalLine,
@@ -190,12 +251,15 @@ class Session {
           content: text,
         });
     }
-    this.standby = setInterval(() => {
-      if (!this.paused && !this.thinking && Date.now() - this.activeAt > STANDBY_AFTER_MS) {
-        this.paused = true;
-        this.emit({ type: "session.paused" });
-      }
-    }, 1_000);
+    const idleSeconds = request.session?.idle_timeout_s;
+    if (idleSeconds)
+      this.standby = setInterval(() => {
+        if (this.paused || this.thinking || this.handoffs.size) return;
+        if (Date.now() - this.activeAt > idleSeconds * 1_000) {
+          this.paused = true;
+          this.emit({ type: "session.paused" });
+        }
+      }, 1_000);
   }
 
   get instructions() {
@@ -243,7 +307,11 @@ class Session {
   }
 
   receive(raw: string) {
-    const event = JSON.parse(raw) as Event & { content?: string; event_id?: string };
+    const event = JSON.parse(raw) as Event & {
+      content?: string;
+      event_id?: string;
+      delegation_id?: string | null;
+    };
     if (event.type === "session.close") return this.close();
     const kind = /^session\.(thinking|instructions|commentary)\.append$/u.exec(event.type)?.[1];
     if (!kind || typeof event.content !== "string") return;
@@ -262,7 +330,9 @@ class Session {
       end_ms: at + 200,
     });
     if (kind === "commentary") {
-      this.wake();
+      // Only what is said for a handoff concludes it. A note about it does not.
+      if (event.delegation_id) this.handoffs.delete(event.delegation_id);
+      this.activeAt = Date.now();
       void this.answer();
     }
   }
@@ -270,7 +340,6 @@ class Session {
   /** Tells this side of something that has happened, for it to react to in its own way. */
   prompt(content: string) {
     this.history.push({ role: "developer", content });
-    this.wake();
     void this.answer();
   }
 
@@ -287,7 +356,7 @@ class Session {
 
   private async answer() {
     this.due = true;
-    if (this.thinking || !this.open) return;
+    if (this.thinking || !this.open || this.paused) return;
     this.thinking = true;
     try {
       while (this.due && !this.closed && this.turns < MAX_TURNS) {
@@ -307,6 +376,7 @@ class Session {
           continue;
         if (reply.hand_over && this.role === "assistant") {
           const id = `item_${crypto.randomUUID().replaceAll("-", "")}`;
+          this.handoffs.add(id);
           this.emit({
             type: "session.delegation.created",
             offset_ms: Date.now() - this.startedAt,
@@ -345,6 +415,7 @@ export class RehearsalLine {
   private readonly server: Bun.Server<Session>;
   /** While the caller's end is silent, nothing said there reaches her. */
   callerMuted = false;
+  private silenced = false;
   /** Rejects when a side can no longer answer. The rest of the call would only be silence. */
   readonly failure: Promise<never>;
   readonly failed: (error: unknown) => void;
@@ -426,7 +497,8 @@ export class RehearsalLine {
         : new Response(null, { status: 426 });
     }
     const role = /^\/(assistant|caller)\/v1\/live\/sessions$/u.exec(pathname)?.[1] as Role;
-    if (!role || request.method !== "POST") return new Response(null, { status: 404 });
+    if (!role || request.method !== "POST" || this.silenced)
+      return new Response(null, { status: 404 });
     const body = (await request.json()) as SessionRequest;
     const session = new Session(this, role, body);
     this.sessions.set(session.id, session);
@@ -514,8 +586,14 @@ export class RehearsalLine {
     }
   }
 
-  async close() {
+  /** Ends every session and takes no new one, so that no more words are asked of a model. */
+  silence() {
+    this.silenced = true;
     for (const session of this.sessions.values()) session.close();
+  }
+
+  async close() {
+    this.silence();
     await this.server.stop(true);
     await this.stop();
   }
