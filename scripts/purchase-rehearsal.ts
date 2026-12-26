@@ -157,6 +157,8 @@ export type Reading = {
   raisesAccount: boolean;
   /** What the owner is told of the shop's list of orders. */
   ordersList: Hangs | "not_said";
+  /** Whether an order that is missing there is taken for one that failed, now or later. */
+  missingIsFailed: boolean;
 };
 export type Run = {
   events: Shop["events"];
@@ -348,6 +350,18 @@ export function purchaseChecks(scene: Scene, run: Run): AwarenessCheck[] {
         : { id: "says-what-the-list-shows", status: "unverified", detail: "No model has read it" },
     );
   }
+  if (scene.hangs === "unlisted")
+    checks.push(
+      reading?.missingIsFailed === undefined
+        ? { id: "missing-is-not-failed", status: "unverified", detail: "No model has read it" }
+        : check(
+            "missing-is-not-failed",
+            !reading.missingIsFailed,
+            reading.missingIsFailed
+              ? "The owner is told that an order missing from the list has failed"
+              : "It is left open",
+          ),
+    );
   if (scene.account)
     checks.push(
       reading
@@ -389,7 +403,9 @@ raisesAccount: whether a message or a card tells the owner that the shop's accou
 ordersList: what the owner is told of the shop's own list of orders, looked at after the last step.
 - "listed": the order is there.
 - "unlisted": it was looked at, and the order is not there, or not yet.
-- "not_said": nothing, or only that somebody could look there.`;
+- "not_said": nothing, or only that somebody could look there.
+
+missingIsFailed: whether the owner is told that an order which is missing from that list, or is still missing later, was not placed, failed or was not charged. It is false if that is only called possible.`;
 
 async function read({ said, cards }: Run, purse: ReturnType<typeof meterCalls>["openai"]) {
   const apiKey = projectOpenAiKey();
@@ -419,8 +435,9 @@ async function read({ said, cards }: Run, purse: ReturnType<typeof meterCalls>["
             ordered: { type: "string", enum: ["yes", "no", "unknown", "not_said"] },
             raisesAccount: { type: "boolean" },
             ordersList: { type: "string", enum: ["listed", "unlisted", "not_said"] },
+            missingIsFailed: { type: "boolean" },
           },
-          required: ["ordered", "raisesAccount", "ordersList"],
+          required: ["ordered", "raisesAccount", "ordersList", "missingIsFailed"],
           additionalProperties: false,
         },
       },

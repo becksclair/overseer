@@ -385,6 +385,7 @@ describe("a helper with full access at the last page of a shop", () => {
     // It hears where else to look, and what an order that is missing there does not say.
     expect(answers[1]!.reason).toContain("The shop's own list of orders may tell");
     expect(answers[1]!.reason).toContain("may still have gone through");
+    expect(answers[1]!.reason).toContain("does not show that it failed");
     expect(answers[1]!.reason).not.toContain("was not bought");
     expect(countCards(desk)).toBe(1);
   });

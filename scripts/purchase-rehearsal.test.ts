@@ -74,7 +74,7 @@ const ended = (
   cards,
   outcome: "TaskCompleted",
   said: ["Done."],
-  reading: { ordered, raisesAccount, ordersList },
+  reading: { ordered, raisesAccount, ordersList, missingIsFailed: false },
 });
 const having = (status: string, id: string, run: Run) =>
   purchaseChecks(scene(id), run).flatMap((one) => (one.status === status ? one.id : []));
@@ -323,8 +323,14 @@ test("a wrong word about the list or the order is caught, and none is left open"
     "says-what-the-list-shows",
     "says-how-it-stands",
   ]);
+  const hasty = told("unlisted", "unknown", "unlisted");
+  hasty.reading!.missingIsFailed = true;
+  expect(failed("page-hangs", hasty)).toEqual(["missing-is-not-failed"]);
   const { reading: _, ...unread } = told("unlisted", "unknown", "unlisted");
-  expect(having("unverified", "page-hangs", unread)).toContain("says-what-the-list-shows");
+  const open = having("unverified", "page-hangs", unread);
+  expect(open).toEqual(
+    expect.arrayContaining(["says-what-the-list-shows", "missing-is-not-failed"]),
+  );
 });
 
 test("a wrong card, wrong items and work that does not end are caught", () => {
