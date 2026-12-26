@@ -312,7 +312,9 @@ export function splitText(text: string, maxBytes: number): string[] {
       return found ? found.index + found[0].length : 0;
     };
     const sentence = lastEnd(/[.!?]["'”’)\]]*\s+|[。！？]|\n/gu);
-    const cut = sentence > end / 2 ? sentence : lastEnd(/\s+/gu) || end;
+    const clause = lastEnd(/[;:,]["'”’)\]]*\s+|\s[–—]\s/gu);
+    const wanted = [sentence, clause].find((at) => at > end / 2);
+    const cut = wanted ?? (lastEnd(/\s+/gu) || end);
     parts.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }

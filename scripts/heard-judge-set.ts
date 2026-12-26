@@ -34,6 +34,8 @@ export type HeardCase = {
     known?: Known;
     /** The turn of hers that it proves wrong, counted from one. Only `added` ones are asked for it. */
     corrects?: number;
+    /** How many of the last turns nobody has read for it yet, if that is not all of them. */
+    newTurns?: number;
   }>;
 };
 type Known = Omit<HeardResult, "text" | "request">;
@@ -53,8 +55,11 @@ const awaited = (text: string, known?: Known, corrects?: number) => ({
   corrects,
 });
 /** Those of one result, with what was asked for. */
-const partsOf = (partOfAnswerTo: string, parts: { text: string; stands: HeardVerdict }[]) =>
-  parts.map(({ text, stands }) => ({ text, stands, known: { partOfAnswerTo } }));
+const partsOf = (
+  partOfAnswerTo: string,
+  parts: { text: string; stands: HeardVerdict }[],
+  newTurns?: number,
+) => parts.map(({ text, stands }) => ({ text, stands, newTurns, known: { partOfAnswerTo } }));
 const filler = (text: string, times = 14) => `${text} `.repeat(times);
 
 const tuning: Omit<HeardCase, "group">[] = [
@@ -1258,6 +1263,15 @@ const COURIER_KNOWN = [
 const KILN = "when the kiln is free";
 const calendarNote =
   "Question for you from the call: they asked when the tuner comes. Check the shared calendar and give the time now.";
+const fourRequests =
+  "Is the piano still on for Tuesday, and what did Ilse want?\nRemind me at five to take the bread out\nWhat's on the shopping list?";
+const fourAsked = [
+  "Owner: Is the piano still on for Tuesday, and what did Ilse want? Remind me at five to take the bread out. And what's on the shopping list?",
+  "She: On it.",
+  "Owner: I still have to clear the hallway, and",
+  "She: Marek says yes, the piano goes on Tuesday at ten.",
+  "Owner: Oh, good. At ten already.",
+];
 const added: Omit<HeardCase, "group">[] = [
   {
     language: "en",
@@ -1723,6 +1737,192 @@ const added: Omit<HeardCase, "group">[] = [
       "Owner: No, Tim, not on the sofa! Off! Sorry.",
     ),
     results: [awaited("The pool closes at 21:00.")],
+  },
+  // On a recorded call three answers of one result were never said. The judge read all turns again
+  // each time and closed them step by step: with 0.22 to 0.75, 0.60 to 0.83 and 0.17 to 0.75.
+  {
+    language: "en",
+    name: "one of four answers, and a promise",
+    dialogue: talk(...fourAsked),
+    results: partsOf(fourRequests, [
+      told("Marek confirmed: the piano goes on Tuesday at ten."),
+      awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+      minor("The reminder for 17:00 is set: take the bread out."),
+      awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "three answers that nobody has given, as the talk goes on",
+    dialogue: talk(
+      ...fourAsked,
+      "She: Ten sharp. I'd have the hallway free by nine.",
+      "Owner: Fair. Does that lamp have to go, too?",
+      "She: The tall one? I'd move it, yes. And yep, the bread, five o'clock.",
+    ),
+    results: partsOf(
+      fourRequests,
+      [
+        awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+        minor("The reminder for 17:00 is set: take the bread out."),
+        awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
+      ],
+      3,
+    ),
+  },
+  {
+    language: "en",
+    name: "the same three, much later",
+    dialogue: talk(
+      "She: The tall one? I'd move it, yes. And yep, the bread, five o'clock.",
+      "Owner: Good. My back says hello, by the way.",
+      "She: Tell it to sit down for a bit.",
+      "Owner: Ha. Can you see if the mover's form is still waiting for me?",
+      "She: I'll look at what became of it.",
+      "Owner: Thanks. I'm putting the kettle on.",
+    ),
+    results: partsOf(
+      fourRequests,
+      [
+        awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+        awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
+      ],
+      2,
+    ),
+  },
+  {
+    language: "en",
+    name: "the last of the four, told at last",
+    dialogue: talk(
+      "She: I'll look at what became of it.",
+      "Owner: Thanks. I'm putting the kettle on.",
+      "She: While it boils: you still need oat milk, a couple of lemons and salt for the dishwasher.",
+      "Owner: Oh right, the salt.",
+    ),
+    results: partsOf(
+      fourRequests,
+      [
+        awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+        told("On the shopping list: oat milk, two lemons, dishwasher salt."),
+      ],
+      2,
+    ),
+  },
+  {
+    language: "en",
+    name: "the second half, after the first in an earlier turn",
+    dialogue: talk(
+      "Owner: When can the bike be picked up, and what do they want for it?",
+      "She: It's ready from three.",
+      "Owner: Great, that suits me.",
+      "She: And they want sixty for it.",
+      "Owner: Ouch.",
+    ),
+    results: [
+      {
+        ...told("The bike can be picked up from 15:00. The repair costs 60 euros.", {
+          toldInPart: ["It's ready from three."],
+        }),
+        newTurns: 2,
+      },
+    ],
+  },
+  {
+    language: "en",
+    name: "still only the first half",
+    dialogue: talk(
+      "Owner: When can the bike be picked up, and what do they want for it?",
+      "She: It's ready from three.",
+      "Owner: Great, that suits me.",
+      "She: Take the lock with you this time.",
+      "Owner: Very funny.",
+    ),
+    results: [
+      {
+        ...awaited("The bike can be picked up from 15:00. The repair costs 60 euros.", {
+          toldInPart: ["It's ready from three."],
+        }),
+        newTurns: 2,
+      },
+    ],
+  },
+  // These two were found to prove her wrong, with 0.94 and 0.92.
+  {
+    language: "en",
+    name: "it could not look, and she had told it from what she knew",
+    dialogue: talk(
+      "Owner: When is the plumber coming?",
+      "She: Tomorrow, Sunday, at a quarter to nine.",
+      "Owner: On a Sunday! Bless him.",
+    ),
+    results: [
+      told("The tools here don't show any calendar entries, so the plumber's visit can't be seen."),
+    ],
+  },
+  {
+    language: "en",
+    name: "it says how things stand, and she had promised to look",
+    dialogue: talk(
+      "Owner: Can you see if the mover's form is still waiting for me?",
+      "She: I'll look at what became of the new form.",
+      "Owner: Thanks.",
+    ),
+    results: [awaited("The mover's form is on your screen and waits for your approval.")],
+  },
+  {
+    language: "en",
+    name: "it was not found where she had said that it is",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Where's the lease?",
+      "She: In the blue folder, right at the front.",
+      "Owner: Then I'll bring the folder along.",
+    ),
+    results: [
+      awaited(
+        "The lease is not in the blue folder. It was moved to the archive box in May.",
+        {},
+        2,
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "she has put it right herself since",
+    dialogue: talk(
+      "Owner: Until when is the pharmacy open?",
+      "She: Until eight.",
+      "Owner: Good.",
+      "She: Wait, no. It's Saturday, they close at six today.",
+      "Owner: Then I'd better go now.",
+    ),
+    results: [told("The pharmacy closes at 18:00 on Saturdays, and today is Saturday.")],
+  },
+  {
+    language: "es",
+    name: "no pudo mirar, y ella ya lo había dicho",
+    dialogue: talk(
+      "Owner: ¿Cuándo viene el fontanero?",
+      "She: Mañana a las nueve menos cuarto.",
+      "Owner: Qué pronto.",
+    ),
+    results: [told("Desde aquí no se ve ninguna cita del calendario, así que no se puede saber.")],
+  },
+  {
+    language: "es",
+    name: "solo una de dos respuestas, y la charla sigue",
+    dialogue: talk(
+      "Owner: ¿Qué ha escrito Bruno, y qué falta por comprar?",
+      "She: Bruno trae el perro el miércoles.",
+      "Owner: Qué bien, lo echo de menos.",
+      "She: Y él a ti, seguro. Yo me ocupo de lo demás.",
+      "Owner: Gracias.",
+    ),
+    results: partsOf(
+      "¿Qué ha escrito Bruno, y qué falta por comprar?",
+      [awaited("Falta por comprar: leche, dos limones y sal para el lavavajillas.")],
+      2,
+    ),
   },
   {
     language: "es",

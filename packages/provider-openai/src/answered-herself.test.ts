@@ -42,7 +42,9 @@ async function asked(
     classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
     judgeHeard: async (input) => {
       judged.push(input);
-      return { verdicts: [await heard()], mayBegin: false };
+      const { dialogue } = input;
+      const hers = dialogue.findLastIndex(({ role }) => role === "assistant");
+      return { verdicts: [await heard()], settledIn: [hers], mayBegin: false };
     },
     onFunctionCall: async (call) => void calls.push(call),
     onError: (error) => errors.push(error),
@@ -131,6 +133,7 @@ test("a result that says what she has just said is not given to her to say again
         { role: "assistant", text: HERS },
       ],
       results: [{ text: RESULT }],
+      unread: [[0, 1]],
       isSilent: false,
     },
   ]);
@@ -275,6 +278,17 @@ test("what she said before the question is no answer to it", async () => {
   expect(c.spoken()).toEqual([RESULT]);
 });
 
+test("only what she said since the question can answer it, and the rest is there to read", async () => {
+  const c = await asked({}, "Tomorrow? The bakery opens at seven.");
+  await handedOver();
+  c.owner(20_000, 21_000, QUESTION);
+  await turnEnds();
+  c.she(23_000, 24_000, HERS);
+  await handedOver();
+  await c.answer({ summary: RESULT }, { providerCallId: c.calls[1]!.providerCallId });
+  expect(c.judged).toMatchObject([{ dialogue: { length: 4 }, unread: [[2, 3]] }]);
+});
+
 test("the work is over once its result is there, told or not", async () => {
   const c = await asked({}, HERS, { workingNudges: "commentary" });
   await handedOver();
@@ -310,6 +324,7 @@ test("the judge reads a note that leaves the question to her, and all that was s
         { role: "assistant", text: "Lovely, Friday it is." },
       ],
       results: [{ text: note }],
+      unread: [[0, 1, 2, 3]],
       isSilent: false,
     },
   ]);
@@ -582,6 +597,31 @@ test("what they talked over earlier is brought back, though she had finished by 
   c.owner(20_000, 21_000, "Sorry about that.");
   await turnEnds();
   expect(read()).toHaveLength(2);
+});
+
+test("what they talk over after she has told it takes nothing back", async () => {
+  const judged: Parameters<HeardJudge>[0][] = [];
+  const c = await asked({}, HERS, {
+    // Her first turn since the question is the one that says it.
+    judgeHeard: async (input) => {
+      judged.push(input);
+      return {
+        verdicts: [judged.length > 1 ? "awaited" : "told"],
+        settledIn: [1],
+        mayBegin: false,
+      };
+    },
+  });
+  await turnEnds();
+  c.she(9_000, 11_000, "Shall I remind you?");
+  c.owner(10_000, 10_500, "Tim, not on the sofa!");
+  await handedOver();
+  await c.answer({ summary: RESULT });
+  c.confirm();
+  c.owner(30_000, 31_000, "Sorry about that.");
+  await turnEnds();
+  expect(judged).toHaveLength(1);
+  expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(1);
 });
 
 test("the judge knows if the result can answer several requests", async () => {

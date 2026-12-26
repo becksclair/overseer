@@ -65,6 +65,12 @@ async function call(
     mayAdd?: (asked: Asked) => boolean;
     /** Which turn of what the judge read a result proves wrong. */
     corrects?: (result: string, asked: Asked) => number | undefined;
+    /** The turns that the judge cannot rule out for that. */
+    mayCorrect?: readonly number[];
+    /** Which of several requests a result answers. */
+    answersRequest?: (result: string) => number | undefined;
+    /** Whether she gave a part of a result in the turns that are new to it. */
+    isInPart?: (result: string, asked: Asked) => boolean;
     language?: "en" | "es-ES";
     /** What an earlier process had stored of this call, which goes on here. */
     stored?: StillUnheard;
@@ -78,6 +84,9 @@ async function call(
     mayBegin = () => true,
     mayAdd,
     corrects,
+    mayCorrect,
+    answersRequest,
+    isInPart,
     language = "en",
     stored,
     ...rest
@@ -96,12 +105,24 @@ async function call(
     judgeHeard: async (input) => {
       asked.push(input);
       const said = await Promise.all(read(input).map((result) => heard(result, input)));
+      // It goes by the last turn that is new to it, one of hers if there is any.
+      const turns = said.map((each, index) => {
+        const unread = input.unread![index]!;
+        const hers = unread.findLast((turn) => input.dialogue[turn]!.role === "assistant");
+        return each === "awaited" || each === "minor" ? undefined : (hers ?? unread.at(-1));
+      });
       return {
         verdicts: said.map((each) => (each === "unclear" ? "awaited" : each)),
-        isUnclear: said.map((each) => each === "unclear" || each === "likely_told"),
+        settledIn: turns,
+        doubtful: turns.map((turn) => (turn === undefined ? [] : [turn])),
         corrects: input.results.map(({ text }, index) =>
-          input.mayCorrect?.includes(index) ? corrects?.(text, input) : undefined,
+          input.compare?.[index]?.length ? corrects?.(text, input) : undefined,
         ),
+        ...(mayCorrect && { mayCorrect: input.results.map(() => mayCorrect) }),
+        answersRequest: input.results.map(({ text }, index) =>
+          input.requests?.[index]?.length ? answersRequest?.(text) : undefined,
+        ),
+        isInPart: input.results.map(({ text }) => isInPart?.(text, input) === true),
         readings: said.map(() => ({ closed: 0.2 })),
         mayBegin: input.isSilent && mayBegin(),
         ...(input.isReplyDue && { mayAdd: mayAdd?.(input) === true }),
@@ -249,8 +270,9 @@ test("an answer passed over is with her before she replies to the next words, un
         { role: "assistant", text: "Let me look." },
       ],
       results: [{ text: TULIPS, cameAfterHerLastWords: true }],
+      unread: [[0, 1]],
       isSilent: false,
-      mayCorrect: [0],
+      compare: [[1]],
     },
   ]);
   c.owner(5_700, 6_000, "to me.");
@@ -301,7 +323,9 @@ describe("a result that answers several requests", () => {
   const DRAFT = "The draft for Nora is on your screen.";
   const REQUEST = "Set the reminder, find the spare key and write to Nora";
   const ALL = [PLANTS, KEY, DRAFT].join("\n\n");
-  const rest = (...parts: string[]) => `“About “${REQUEST}”: ${parts.join("\n\n")}”`;
+  const rest = (part: string) => `“About “${REQUEST}”: ${part}”`;
+  /** A note for each part, and nothing of another one in it. */
+  const EACH = [PLANTS, KEY, DRAFT].map((part) => expect.stringContaining(`“${part}”`));
 
   test("is split at its own blank lines, into a few parts that hold all of it", () => {
     expect(partsOf(PLANTS)).toEqual([PLANTS]);
@@ -376,9 +400,11 @@ describe("a result that answers several requests", () => {
     for (const { results } of c.asked)
       for (const result of results) expect(result.partOfAnswerTo).toBe(REQUEST);
     // The key is what the draft is not, something that they wait for.
-    const [draft, ...waitedFor] = c.notes();
+    const [draft, plants, ...key] = c.notes();
     expect(draft).toContain(rest(DRAFT));
-    expect(`“${quoted(waitedFor)}”`).toBe(rest(PLANTS, `${KEY}About “${REQUEST}”: ${KEY}`));
+    expect(plants).toContain(rest(PLANTS));
+    // One note is too short for it, and she is told of it twice.
+    expect(`“${quoted(key)}”`).toBe(rest(`${KEY}About “${REQUEST}”: ${KEY}`));
     expect(c.states.at(-1)).toEqual(["unclear", "noted"]);
     expect(c.states).not.toContainEqual(["settled"]);
 
@@ -441,7 +467,7 @@ describe("a result that answers several requests", () => {
     });
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.notes()).toEqual([expect.stringContaining(rest(GATE, DRAFT))]);
+    expect(c.notes()).toEqual([GATE, DRAFT].map((part) => expect.stringContaining(rest(part))));
     expect(c.compact()).toContain(
       `Result 1 she was told: (partial) ${PLANTS}\nResult 1 she may not have heard: About “${REQUEST}”: (partial) ${GATE}\n\n${DRAFT}\n`,
     );
@@ -450,7 +476,7 @@ describe("a result that answers several requests", () => {
     c.owner(6_000, 7_000, "And now?");
     await turnEnds();
     await longSilence();
-    expect(c.notes()).toHaveLength(1);
+    expect(c.notes()).toHaveLength(2);
     expect(c.cues()).toEqual([]);
   });
 
@@ -575,7 +601,7 @@ describe("a result that answers several requests", () => {
     c.owner(500, 2_000, "And the plants?");
     await turnEnds();
     const over = c.contents("thinking").filter((text) => /still talking/u.test(text));
-    expect(over).toEqual([expect.stringContaining(`“${ALL}”`)]);
+    expect(over).toEqual(EACH);
   });
 
   test("stays the rest on a new connection, and is one again after a restart", async () => {
@@ -607,7 +633,9 @@ describe("a result that answers several requests", () => {
     restarted.owner(2_000, 3_000, "Hello?");
     await turnEnds();
     // What was unclear of the whole is so of each part, until it turns out to be told.
-    expect(restarted.lastNotes()).toEqual([expect.stringContaining(rest(KEY, DRAFT))]);
+    expect(restarted.lastNotes()).toEqual(
+      [KEY, DRAFT].map((part) => expect.stringContaining(rest(part))),
+    );
     expect(known).toEqual([["unclear", "noted"]]);
   });
 
@@ -631,7 +659,7 @@ describe("a result that answers several requests", () => {
     c.refuse(id);
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.lastNotes()).toEqual([expect.stringContaining(`“${ALL}”`)]);
+    expect(c.lastNotes()).toEqual(EACH);
   });
 
   test("is not split if its words are kept out", async () => {
@@ -1090,7 +1118,7 @@ test("what passed for a small thing is with her again once somebody waits for it
 
 test("one that becomes unclear after three notes waits no longer than others for the next", async () => {
   let asked = 0;
-  const c = await call(() => (asked++ === 4 ? "unclear" : "awaited"));
+  const c = await call(() => (asked++ >= 4 ? "unclear" : "awaited"));
   // What she says as it comes may be of it.
   c.she(900, 1_200, "Mm-hm.");
   await c.result(TULIPS, 1_000);
@@ -1367,7 +1395,7 @@ test("one of which no judge was ever sure is told of once", async () => {
   await turnEnds();
   c.owner(44_000, 45_000, "So.");
   await longSilence();
-  expect(c.lastNotes()).toEqual([expect.stringContaining(all.join("\n"))]);
+  expect(c.lastNotes()).toEqual(all.map((each) => expect.stringContaining(`“${each}”`)));
   expect([...c.cues(), ...c.notes()]).toEqual([]);
 });
 
@@ -1711,10 +1739,12 @@ test("of several open answers she reads those that still count, oldest first", a
   c.owner(2_000, 3_000, "So?");
   await turnEnds();
   expect(read(c.asked[0]!)).toEqual([TULIPS, ROSES, NEWER]);
-  expect(c.notes()).toEqual([expect.stringContaining(`${ROSES}\n${NEWER}`)]);
+  expect(c.notes()).toEqual([ROSES, NEWER].map((each) => expect.stringContaining(`“${each}”`)));
   await longSilence();
   expect(read(c.asked[1]!)).toEqual([ROSES, NEWER]);
-  expect(c.cues()).toEqual([expect.stringContaining(`${ROSES}\n${NEWER}`)]);
+  // Each comes by itself, and only the last is a cue.
+  expect(c.notes().slice(2)).toEqual([expect.stringContaining(`“${ROSES}”`)]);
+  expect(c.cues()).toEqual([expect.stringContaining(`“${NEWER}”`)]);
 });
 
 test("a confirmation that nobody waits for is noted once and left to her", async () => {
@@ -1726,8 +1756,23 @@ test("a confirmation that nobody waits for is noted once and left to her", async
   await longSilence();
   expect(c.notes()).toHaveLength(1);
   expect(c.cues()).toEqual([]);
+  // So no judge is asked in the silence either.
+  expect(c.asked.map(({ isSilent }) => isSilent)).toEqual([false, false]);
   // Nothing has shown that they heard it.
   expect(c.compact()).toContain("Result 1 she may not have heard: The reminder is set.");
+});
+
+test("a long sentence goes on in the next note after a pause in it", async () => {
+  const items = Array.from({ length: 24 }, (_, at) => `vase ${at + 1} with the green handle`);
+  const long = `On the shelf there are ${items.join(", ")}.`;
+  const c = await call(() => "awaited");
+  await c.result(long, 1_000);
+  c.owner(2_000, 3_000, "So?");
+  await turnEnds();
+  const parts = c.notes().map((note) => /“(.*)”$/su.exec(note)![1]!);
+  expect(parts.length).toBeGreaterThan(1);
+  expect(parts.join("")).toBe(long);
+  for (const part of parts.slice(0, -1)) expect(part).toEndWith("handle, ");
 });
 
 test("a judge that fails or is unsure changes nothing, and is asked again", async () => {
@@ -1747,12 +1792,12 @@ test("a judge that fails or is unsure changes nothing, and is asked again", asyn
   expect([...c.cues(), ...c.notes()]).toEqual([]);
 });
 
-test("what she has probably told is not called unheard later, however unsure the judge becomes", async () => {
+test("what she has probably told is not called unheard while a judge is in doubt of it", async () => {
   // As on a recorded call: she told all of it, and each turn after that made the judge less sure.
-  const readings: HeardVerdict[] = ["likely_told", "likely_told", "awaited", "minor", "awaited"];
+  const readings = ["likely_told", "likely_told", "unclear", "unclear", "unclear"];
   let silences = 0;
   const c = await call((_result, { isSilent }) => {
-    if (!isSilent) return readings.shift();
+    if (!isSilent) return readings.shift() as HeardVerdict;
     silences++;
     return "awaited";
   });
@@ -1794,16 +1839,16 @@ test("one that she told in part after a note is told of once more", async () => 
   }
 });
 
-test("what was unclear once is not a fact later, and she reads it once", async () => {
+test("what is unclear is no fact, and she reads it once", async () => {
   let asked = 0;
-  const c = await call(() => (asked++ === 1 ? "unclear" : "awaited"));
+  const c = await call(() => (asked++ ? "unclear" : "awaited"));
   // What she says as it comes may be of it.
   c.she(900, 1_200, "Mm-hm.");
   await c.result(TULIPS, 1_000);
   c.owner(2_000, 3_000, "So.");
   await turnEnds();
   expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([1, 0]);
-  // She tells a part of it, which she has not read of yet. The next reading is surer again.
+  // Then she says something that could be it.
   for (const at of [6_000, 10_000, 14_000]) {
     c.owner(at, at + 1_000, "And now?");
     await turnEnds();
@@ -1888,7 +1933,9 @@ test("parts that had come in before a failure are followed with it until they ar
   c.owner(2_000, 3_000, "So.");
   await turnEnds();
   expect(c.asked[0]!.results).toMatchObject([{ text: "The shop is closed." }, { text: TULIPS }]);
-  expect(c.notes()).toEqual([expect.stringContaining(TULIPS)]);
+  expect(c.notes()).toEqual(
+    ["The shop is closed.", TULIPS].map((each) => expect.stringContaining(`“${each}”`)),
+  );
 });
 
 test("a silence without a verdict leaves it to the next one", async () => {
@@ -2215,7 +2262,8 @@ describe("a result that came after her last words", () => {
   test("is not taken for perhaps told before she could tell it", async () => {
     const c = await justIn("unclear", "awaited", "awaited");
     expect(c.notes()).toEqual([expect.stringContaining(AFTER)]);
-    expect(c.notes()[0]).not.toContain("still want to know");
+    // Those turns are read again.
+    expect(c.asked[0]!.unread).toEqual([[0, 1]]);
     c.she(8_000, 9_000, "Good luck with the hedge.");
     await turnEnds();
     c.owner(11_000, 12_000, "I'll need it.");
@@ -2239,23 +2287,19 @@ describe("a result that came after her last words", () => {
     expect(c.asked.at(-1)!.results[0]).not.toHaveProperty("cameAfterHerLastWords");
   });
 
-  test("is told apart from one that she may have told, and from one that they may not want", async () => {
+  test("is told apart from one that she may have told", async () => {
     const request = "What do the flowers cost?";
-    const c = await justIn("awaited", "awaited", "awaited", "unclear");
+    const c = await justIn("awaited", "unclear", "awaited");
     c.she(8_000, 9_000, "Good luck with the hedge.");
     await turnEnds();
     await c.result(ROSES, 10_000, { request });
-    await c.result("Lilies are three euros.", 10_100, { request });
     c.owner(11_000, 12_000, "I'll need it.");
     await turnEnds();
-    const [tulips, roses, lilies, ...others] = c.notes().slice(1);
-    expect(tulips).toStartWith(WANTED);
-    expect(tulips).not.toContain(AFTER);
+    expect(c.lastNotes()).toEqual([expect.stringContaining(TULIPS)]);
+    expect(c.lastNotes()[0]).not.toContain("still want to know");
+    const [roses, ...others] = c.notes().slice(1);
     expect(roses).toStartWith(`${WANTED} It ${AFTER}`);
     expect(roses).toContain(ROSES);
-    expect(lilies).toContain(AFTER);
-    expect(lilies).toContain("Lilies");
-    expect(lilies).not.toContain("still want to know");
     expect(others).toEqual([]);
   });
 });
@@ -2314,7 +2358,7 @@ describe("a result that proves her wrong", () => {
       heard: () => verdicts[reading++] ?? "likely_told",
       corrects: (text) => (reading >= verdicts.length ? isAbout(text) : undefined),
     });
-    c.she(6_000, 6_500, "Anything else?");
+    c.she(5_200, 5_700, "Anything else?");
     await turnEnds();
     for (let turn = 1; turn <= verdicts.length; turn += 1) {
       expect(quotes(c)).toEqual([]);
@@ -2453,8 +2497,30 @@ describe("a result that proves her wrong", () => {
     await c.result("The code is 4711.", 5_000, { sources: "kept-out", request: "the door code" });
     c.owner(6_000, 7_000, "I see.");
     await turnEnds();
-    expect(c.asked.at(-1)!.mayCorrect).toEqual([]);
+    expect(c.asked.at(-1)!.compare).toEqual([[]]);
     expect(c.contents("thinking").join()).not.toContain(SAID);
+  });
+
+  test("is not asked about if it was left for her", async () => {
+    const note = "I looked for tulips. Ask them which color.";
+    const c = await call(() => "awaited", { corrects: () => 0 });
+    c.she(0, 900, SAID);
+    await turnEnds();
+    await c.result(note, 5_000, { notesToHer: [note] });
+    c.owner(6_000, 7_000, "I see.");
+    await turnEnds();
+    expect(c.asked.at(-1)!.compare).toEqual([[]]);
+  });
+
+  test("is compared once with each turn that it surely does not", async () => {
+    const c = await corrected({ corrects: () => undefined, mayCorrect: [1] });
+    c.she(6_000, 6_500, "Anything else?");
+    await turnEnds();
+    for (const at of [8_000, 12_000]) {
+      c.owner(at, at + 1_000, "I see.");
+      await turnEnds();
+    }
+    expect(c.asked.map(({ compare }) => compare)).toEqual([[[1, 2]], [[1]]]);
   });
 });
 
@@ -2550,8 +2616,8 @@ describe("an answer that she has passed over twice", () => {
   test.each([
     ["is late", () => new Promise<HeardVerdict>(() => {}), [3, 0, 0]],
     ["fails", () => Promise.reject<HeardVerdict>(new Error("Offline")), [3, 0, 0]],
-    ["finds it less sure", () => "unclear" as const, [2, 1, 0]],
-    ["leans to their having heard it", () => "likely_told" as const, [2, 0, 0]],
+    ["finds it less sure", () => "unclear" as const, [3, 0, 0]],
+    ["leans to their having heard it", () => "likely_told" as const, [3, 0, 0]],
   ])("is read silently if the judge of their last words %s", async (_, answer, expected) => {
     const c = await passedOverTwice((_result, { isReplyDue }) =>
       isReplyDue ? answer() : "awaited",
@@ -2639,10 +2705,269 @@ test("one that became unclear is not pressed on her either once she has lost wha
   await c.result(TULIPS, 0);
   await ask(c, 2);
   c.compact();
+  const { length } = c.lastNotes();
   c.owner(12_000, 13_000, "And now?");
+  await verdict();
+  // She has it before they have finished, as nothing waits for that.
+  expect(c.lastNotes()).toHaveLength(length + 1);
   await turnEnds();
   expect(c.asked.at(-1)!.results).toEqual([{ text: TULIPS }]);
   expect(c.contents("commentary")).toHaveLength(1);
+});
+
+/** What the judge may choose from for this result. */
+const newTo = (result: string, { dialogue, unread, results }: Asked) =>
+  unread![results.findIndex(({ text }) => text === result)]!.map((turn) => dialogue[turn]!.text);
+const counts = (c: Awaited<ReturnType<typeof call>>) =>
+  [c.notes(), c.lastNotes(), c.cues()].map(({ length }) => length);
+/** Told once a turn that is new to it has these words. */
+const by =
+  (...words: string[]) =>
+  (result: string, asked: Asked): HeardVerdict =>
+    newTo(result, asked).some((text) => words.includes(text)) ? "told" : "awaited";
+/** They and she each say this, `at` seconds into the call. */
+const exchange = async (
+  c: Awaited<ReturnType<typeof call>>,
+  at: number,
+  theirs: string,
+  hers?: string,
+) => {
+  c.owner(at * 1_000, at * 1_000 + 900, theirs);
+  await turnEnds();
+  if (hers) c.she(at * 1_000 + 2_000, at * 1_000 + 2_900, hers);
+  await turnEnds();
+};
+
+describe("only a turn that says it settles an answer", () => {
+  const SAID = "The tulips are four euros.";
+  test("so one that nobody says stays owed, and each turn is offered for it once", async () => {
+    const c = await call(by(SAID));
+    await c.result(TULIPS, 1_000);
+    const talk = Array.from({ length: 8 }, (_, turn) => [`Question ${turn}`, `Reply ${turn}`]);
+    for (const [turn, [theirs, hers]] of talk.entries())
+      await exchange(c, 2 + turn * 5, theirs!, hers);
+    const asked = c.asked.filter(({ isReplyDue }) => !isReplyDue);
+    expect(asked.flatMap((each) => newTo(TULIPS, each))).toEqual(talk.flat().slice(0, -2));
+    // What went before is there to understand it.
+    expect(c.asked.at(-1)!.dialogue).toHaveLength(12);
+    expect(counts(c)).toEqual([3, 0, 0]);
+    expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+  });
+
+  test("also one that she had said from what she knew, before it came", async () => {
+    const c = await call(by(SAID));
+    await exchange(c, 0, "What do the tulips cost?", SAID);
+    await c.result(TULIPS, 5_000);
+    await exchange(c, 6, "I see.");
+    expect(c.asked).toHaveLength(1);
+    expect(counts(c)).toEqual([0, 0, 0]);
+    expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+  });
+
+  test.each([
+    ["fails", () => Promise.reject<HeardVerdict>(new Error("Offline"))],
+    ["leaves it out", () => undefined],
+    ["is unsure of it", () => "unclear" as const],
+    ["comes too late", () => Bun.sleep(8_000).then(() => "awaited" as const)],
+  ])("a turn is offered again if the reading %s", async (_, first) => {
+    let reading = 0;
+    const c = await call((result, asked) => (reading++ ? by(SAID)(result, asked) : first()));
+    await exchange(c, 0, "Hello.", "Hi.");
+    await c.result(TULIPS, 4_500);
+    await exchange(c, 5, "What do the tulips cost?", SAID);
+    await exchange(c, 10, "And the roses?");
+    expect(newTo(TULIPS, c.asked[1]!)).toContain(SAID);
+    expect(newTo(TULIPS, c.asked[1]!)).toContain("Hi.");
+    expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+  });
+
+  test("a late reading takes back nothing that a newer one was unsure of", async () => {
+    let reading = 0;
+    const c = await call(() =>
+      reading++ ? "unclear" : Bun.sleep(6_000).then(() => "awaited" as const),
+    );
+    await exchange(c, 0, "Hello.", "Perhaps four.");
+    await c.result(TULIPS, 4_500);
+    await exchange(c, 5, "So?");
+    await exchange(c, 10, "And now?");
+    await exchange(c, 15, "And now?");
+    expect(c.asked).toHaveLength(3);
+    expect(newTo(TULIPS, c.asked[2]!)).toContain("Perhaps four.");
+  });
+
+  test("words that they are only finishing are offered again as a turn", async () => {
+    const c = await passedOverTwice(by("Never mind the tulips."));
+    c.owner(10_000, 11_000, "Hm.");
+    await turnEnds();
+    const last = c.asked.at(-1)!;
+    expect(last).toMatchObject({ isReplyDue: true, dialogue: { length: 4 } });
+    expect(newTo(TULIPS, last)).toEqual(["Hm."]);
+    await c.speak(3, 1);
+    expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(["Hm."]);
+  });
+
+  test("the second half settles it, since the first one stays known", async () => {
+    const HALF = "Four euros each.";
+    const c = await call(
+      (result, asked) => {
+        const { toldInPart } = asked.results.find(({ text }) => text === result)!;
+        return toldInPart?.includes(HALF) ? by("Until Tuesday.")(result, asked) : "awaited";
+      },
+      { isInPart: (result, asked) => newTo(result, asked).includes(HALF) },
+    );
+    const result = "The tulips cost four euros until Tuesday.";
+    await c.result(result, 1_000);
+    await exchange(c, 2, "And the tulips?", HALF);
+    expect(counts(c)).toEqual([1, 0, 0]);
+    // The rest is still owed, as often as any other, and nothing is called unheard that was not.
+    await exchange(c, 7, "I see.", "Lovely.");
+    await exchange(c, 12, "I see.", "Until Tuesday.");
+    expect(counts(c)).toEqual([1, 2, 0]);
+    await exchange(c, 17, "Thanks.");
+    expect(counts(c)).toEqual([1, 2, 0]);
+    expect(c.compact()).toContain(`Result 1 she was told: ${result}`);
+  });
+
+  test("not one that they spoke over, which she can only have told", async () => {
+    const c = await call(by(SAID, `${SAID} Again.`));
+    await c.result(TULIPS, 1_000);
+    c.she(2_000, 4_000, SAID);
+    c.owner(3_500, 5_000, "Wait, the door.");
+    await turnEnds();
+    await turnEnds();
+    await exchange(c, 10, "I'm back.");
+    expect(counts(c)).toEqual([0, 1, 0]);
+    expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+    await exchange(c, 15, "So?", `${SAID} Again.`);
+    await exchange(c, 20, "Good.");
+    expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+  });
+
+  test.each([
+    ["once, also if a turn is read again", "unclear" as const],
+    ["though each turn is read only once", "awaited" as const],
+  ])("all that she gave of it so far stays known %s", async (_, first) => {
+    let isFirst = true;
+    const c = await call(() => (isFirst ? first : "awaited"), { isInPart: () => true });
+    await c.result(TULIPS, 1_000);
+    await exchange(c, 2, "And the tulips?", "Four euros.");
+    await exchange(c, 7, "I see.", "Each.");
+    isFirst = false;
+    await exchange(c, 12, "I see.", "Lovely.");
+    await exchange(c, 17, "Thanks.");
+    expect(c.asked.at(-1)!.results).toEqual([
+      { text: TULIPS, toldInPart: ["Four euros.", "Each."] },
+    ]);
+  });
+
+  test("one that was probably told is owed again once a judge finds that it was not", async () => {
+    let now: HeardVerdict = "likely_told";
+    const c = await call(() => now);
+    await c.result(TULIPS, 1_000);
+    await exchange(c, 2, "And the tulips?", "Perhaps four.");
+    await exchange(c, 7, "And now?");
+    const { length } = c.notes();
+    now = "awaited";
+    await exchange(c, 12, "And now?");
+    expect(c.notes()).toHaveLength(length + 1);
+    await longSilence();
+    expect(c.cues()).toHaveLength(1);
+  });
+
+  test("a doubt outlasts the connection if its turn is not there to be read again", async () => {
+    let now: HeardVerdict | "unclear" = "unclear";
+    const c = await call(() => now);
+    await c.result(TULIPS, 1_000);
+    await exchange(c, 2, "And the tulips?", "Perhaps four.");
+    await exchange(c, 7, "And now?");
+    now = "awaited";
+    await c.reconnect(snapshot("And now?"));
+    await exchange(c, 1, "Can you hear me?");
+    expect(counts(c)).toEqual([0, 1, 0]);
+    await longSilence();
+    expect(c.cues()).toEqual([]);
+  });
+
+  test("a doubt ends once a judge finds that the turn did not say it", async () => {
+    let isUnsure = true;
+    const c = await call(() => (isUnsure ? "unclear" : "awaited"));
+    await exchange(c, 0, "Hello.", "Perhaps four.");
+    await c.result(TULIPS, 4_500);
+    c.she(5_000, 5_500, "So.");
+    await turnEnds();
+    await exchange(c, 8, "And now?");
+    expect(counts(c)).toEqual([0, 1, 0]);
+    isUnsure = false;
+    await exchange(c, 13, "And now?");
+    await exchange(c, 18, "And now?");
+    expect(counts(c)).toEqual([2, 1, 0]);
+    await longSilence();
+    expect(counts(c)).toEqual([2, 1, 1]);
+  });
+
+  test.each(["awaited", "unclear"] as const)(
+    "on a new connection its turns are read once more, also if they were %s",
+    async (before) => {
+      let now: HeardVerdict | "unclear" = before;
+      const c = await call(() => now);
+      await exchange(c, 0, "Hello.", "Perhaps four.");
+      await c.result(TULIPS, 4_500);
+      c.she(5_000, 5_500, "So.");
+      await turnEnds();
+      await exchange(c, 8, "And now?");
+      now = "awaited";
+      // Newest first.
+      const kept = snapshot("And now?", "So.", "Perhaps four.");
+      for (const hers of kept.dialogue.slice(1)) hers.role = "assistant";
+      await c.reconnect(kept);
+      await exchange(c, 1, "Can you hear me?");
+      expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(["Perhaps four.", "So.", "And now?"]);
+      const { length } = c.notes();
+      expect(length).toBeGreaterThan(0);
+      await exchange(c, 6, "And now?");
+      expect(c.notes().length).toBe(length + 1);
+      await longSilence();
+      expect(c.cues()).toHaveLength(1);
+    },
+  );
+
+  test("not a half that they spoke over, which is not known to be told", async () => {
+    const c = await call(() => "awaited", { isInPart: () => true });
+    await c.result(TULIPS, 1_000);
+    c.she(2_000, 4_000, "Four euros and");
+    c.owner(3_500, 5_000, "Wait, the door.");
+    await turnEnds();
+    await turnEnds();
+    await exchange(c, 10, "I'm back.", "Good.");
+    await exchange(c, 15, "So?");
+    expect(c.asked[0]!.dialogue.map(({ text }) => text)).toContain("Four euros and");
+    expect(c.asked[1]!.results).toEqual([{ text: TULIPS }]);
+  });
+
+  test("two that she has passed over twice come with one cue, and no silence is broken for either", async () => {
+    const c = await call(() => "awaited", { mayAdd: () => true });
+    for (const result of [TULIPS, ROSES]) await c.result(result, 1_000);
+    for (const at of [2, 6, 10]) {
+      c.owner(at * 1_000, at * 1_000 + 900, "And now?");
+      await turnEnds();
+    }
+    expect(c.notes().slice(4)).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+    expect(c.cues()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
+    for (let silence = 0; silence < 2; silence += 1) await longSilence();
+    expect(c.cues()).toHaveLength(1);
+  });
+
+  test("one that came later has a cue of its own in the silence", async () => {
+    const c = await passedOverTwice();
+    await c.result(ROSES, 9_500);
+    await c.speak(2, 1);
+    expect(c.cues()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+    await c.speak(3, 2);
+    await longSilence();
+    await longSilence();
+    // One in the reply to them, and one in the silence for what came later.
+    expect(c.cues().map((text) => text.includes(ROSES))).toEqual([false, true]);
+  });
 });
 
 describe("what was left for her to deal with", () => {
@@ -2717,19 +3042,34 @@ describe("what was left for her to deal with", () => {
 
 describe("the requests that a result can be to", () => {
   const PARTS = `${TULIPS}\n\n${ROSES}`;
-  const noted = async (request: string) => {
-    const c = await call((text) => (text === ROSES ? "told" : "awaited"));
+  const noted = async (request: string, answersRequest?: number) => {
+    const c = await call((text) => (text === ROSES ? "told" : "awaited"), {
+      answersRequest: () => answersRequest,
+    });
     await c.result(PARTS, 1_000, { request });
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    return { note: c.notes().at(-1)!, state: c.compact() };
+    return { asked: c.asked[0]!, note: c.notes().at(-1)!, state: c.compact() };
   };
+  const BOTH = "Write to Nora\nWhat do the tulips cost?";
 
-  test("are all named, because nothing says which one it is", async () => {
-    for (const text of Object.values(await noted("Write to Nora\nWhat do the tulips cost?")))
-      expect(text).toContain(
-        `On one or more of their requests (“Write to Nora”; “What do the tulips cost?”): ${TULIPS}`,
-      );
+  test("are down to the one that the judge is sure of", async () => {
+    const { asked, note, state } = await noted(BOTH, 1);
+    expect(asked.requests).toEqual([BOTH.split("\n"), BOTH.split("\n")]);
+    for (const text of [note, state]) {
+      expect(text).toContain(`About “What do the tulips cost?”: ${TULIPS}`);
+      expect(text).not.toContain("Write to Nora");
+    }
+  });
+
+  test("are not named in a note while nobody knows which one it is", async () => {
+    const { note, state } = await noted(BOTH);
+    expect(note).toContain(`“${TULIPS}”`);
+    for (const request of BOTH.split("\n")) expect(note).not.toContain(request);
+    // After a compaction she has nothing else to go by.
+    expect(state).toContain(
+      `On one or more of their requests (“Write to Nora”; “What do the tulips cost?”): ${TULIPS}`,
+    );
   });
 
   test("are named by their start and their end if they are long", async () => {
@@ -2745,7 +3085,8 @@ describe("the requests that a result can be to", () => {
       { length: 12 },
       (_, at) => `Request ${at}: ${"tell me more ".repeat(5)}`,
     );
-    for (const text of Object.values(await noted(many.join("\n")))) {
+    const { note, state } = await noted(many.join("\n"));
+    for (const text of [note, state]) {
       expect(text).toContain(TULIPS);
       expect(text).not.toContain("their requests");
     }
@@ -2889,15 +3230,24 @@ const judge = (respond: (body: any) => Response) =>
   });
 
 const asked = (...results: string[]): Asked => ({
-  dialogue: [],
+  dialogue: [{ role: "assistant", text: "They are red." }],
   results: results.map((text) => ({ text })),
   isSilent: false,
 });
 
-/** Its two answers about one result. */
-const answers = (closed: number, missed: number) => [
-  { choice: "closed", confidence: 0.1, probabilities: [{ value: "closed", probability: closed }] },
-  { choice: "missed", confidence: 0.1, probabilities: [{ value: "missed", probability: missed }] },
+/** How likely each of these is, as the judge answers a question. */
+const likely = (probabilities: Record<string, number>) => ({
+  choice: Object.keys(probabilities)[0],
+  confidence: 0.1,
+  probabilities: Object.entries(probabilities).map(([value, probability]) => ({
+    value,
+    probability,
+  })),
+});
+/** Its two answers about one result: whether the first turn settled it, and whether they miss it. */
+const answers = (settled: number, missed: number) => [
+  likely({ turn_1: settled, none: 1 - settled }),
+  likely({ missed }),
 ];
 
 test("the judge is asked once about all results, and one it is unsure of stays open", async () => {
@@ -2918,7 +3268,7 @@ test("the judge is asked once about all results, and one it is unsure of stays o
   });
   expect(verdicts).toEqual(["told", "awaited", "likely_told", "minor"]);
   expect(body.questions).toHaveLength(8);
-  expect(body.input.at(-1).content).toContain(`{"result":2,"text":"${ROSES}"}`);
+  expect(body.input.at(-2).content).toContain(`{"result":2,"text":"${ROSES}"}`);
 });
 
 test("what she had told before it came stays open if the connection ends before she has read it", () => {
@@ -2954,13 +3304,13 @@ test("the judge knows if one text can answer several requests", async () => {
 test("only what was hardly told at all is sure to be unheard", async () => {
   // The highest reading of a result that she had not told, one that she had told in part and one
   // that she had answered in another way, on recorded calls and invented moments.
-  const { verdicts, isUnclear } = await judge(() =>
+  const { verdicts, doubtful } = await judge(() =>
     Response.json({
       answers: [...answers(0.07, 0.99), ...answers(0.34, 0.99), ...answers(0.18, 0.99)],
     }),
   )(asked(TULIPS, ROSES, "Perhaps."));
   expect(verdicts).toEqual(["awaited", "awaited", "awaited"]);
-  expect(isUnclear).toEqual([false, true, true]);
+  expect(doubtful).toEqual([[], [0], [0]]);
 });
 
 test("what speaks for having told it does not count before she has said a word since", async () => {
@@ -3000,9 +3350,85 @@ for (const [kept, asks, mayBegin] of [
       body = request;
       return Response.json({ answers: [...answers(0.1, 0.9), ...held] });
     })({ ...asked(TULIPS), isSilent: true });
-    expect(judged).toMatchObject({ verdicts: ["awaited"], isUnclear: [false], mayBegin });
+    expect(judged).toMatchObject({ verdicts: ["awaited"], doubtful: [[]], mayBegin });
     expect(body.questions).toHaveLength(4);
   });
+
+describe("which turn settles a result", () => {
+  const dialogue: Asked["dialogue"] = [
+    { role: "user", text: "What do the tulips cost?" },
+    { role: "assistant", text: "Four euros, I think." },
+    { role: "user", text: "And the roses?" },
+    { role: "assistant", text: "They are red." },
+  ];
+  /** One result of two, with these answers of the judge about it by the name of the question. */
+  const settled = (found: Record<string, Record<string, number>>, input: Partial<Asked> = {}) => {
+    let body: any;
+    return judge((request) => {
+      body = request;
+      return Response.json({
+        answers: body.questions.map(({ name }: { name: string }) =>
+          likely(found[name] ?? (name.startsWith("missed") ? { missed: 0.9 } : { none: 1 })),
+        ),
+      });
+    })({ ...asked(TULIPS, ROSES), dialogue, unread: [[2, 3], [3]], ...input }).then((judged) => ({
+      ...judged,
+      messages: JSON.stringify(body.input),
+      choices: (name: string): string[] | undefined =>
+        body.questions
+          .find((question: { name: string }) => question.name === name)
+          ?.choices.map(({ value }: { value: string }) => value),
+    }));
+  };
+
+  test("is chosen among those that are new to it, and all of them are there to read", async () => {
+    const { choices, messages } = await settled({});
+    expect(choices("result_1")).toEqual(["none", "part", "turn_3", "turn_4", "replaced"]);
+    expect(choices("result_2")).toEqual(["none", "part", "turn_4"]);
+    for (const { text } of dialogue) expect(messages).toContain(text);
+  });
+
+  test("is the likeliest, also if two of them share it", async () => {
+    const { verdicts, settledIn, doubtful, readings } = await settled({
+      result_1: { turn_3: 0.35, turn_4: 0.55, none: 0.1 },
+      result_2: { turn_4: 0.09, none: 0.9 },
+    });
+    expect(verdicts).toEqual(["told", "awaited"]);
+    expect(settledIn).toEqual([3, undefined]);
+    expect(doubtful).toEqual([[3, 2], []]);
+    expect(readings![0]!.closed).toBeCloseTo(0.9);
+  });
+
+  test("can be none, though she gave a part of it or a later result replaces it", async () => {
+    const part = await settled({ result_1: { part: 0.8, none: 0.2 } });
+    expect(part).toMatchObject({ verdicts: ["awaited", "awaited"], isInPart: [true, false] });
+    const replaced = await settled({ result_1: { replaced: 0.9, none: 0.1 } });
+    expect(replaced).toMatchObject({
+      verdicts: ["told", "awaited"],
+      settledIn: [undefined, undefined],
+    });
+  });
+
+  test("is not asked without a new one, and the result stays open", async () => {
+    const { choices, verdicts, readings } = await settled({}, { unread: [[], [3]] });
+    expect(choices("result_1")).toBeUndefined();
+    expect(verdicts).toEqual(["awaited", "awaited"]);
+    expect(readings![0]!.closed).toBeUndefined();
+  });
+
+  test.each([
+    [0.85, 1],
+    [0.7, undefined],
+  ])("and which request it answers only if the judge is sure of that: %p", async (share, which) => {
+    const { answersRequest, choices } = await settled(
+      { request_1: { request_2: share, unsure: 1 - share } },
+      { requests: [["Write to Nora", "What do the tulips cost?"], []] },
+    );
+    expect(choices("request_1")).toEqual(["unsure", "request_1", "request_2"]);
+    expect(choices("request_2")).toBeUndefined();
+    expect(answersRequest).toEqual([which, undefined]);
+  });
+});
 
 describe("whether a result proves her wrong", () => {
   const dialogue: Asked["dialogue"] = [
@@ -3022,14 +3448,14 @@ describe("whether a result proves her wrong", () => {
       const found = { choice: "turn_1", confidence: 0.1, probabilities };
       const replies = body.questions.length > 2 ? [found] : [];
       return Response.json({ answers: [...answers(0.1, 0.9), ...replies] });
-    })({ ...asked(TULIPS), dialogue, mayCorrect: [0], ...input });
+    })({ ...asked(TULIPS), dialogue, compare: [[0, 2]], ...input });
     return judged.then((result) => ({ ...result, questions }));
   };
 
   test("is asked with each of her turns, and names the likeliest", async () => {
     const { corrects, readings, questions } = await compared(0.3, 0.6);
     expect(corrects).toEqual([2]);
-    expect(readings).toEqual([{ closed: 0.1, missed: 0.9, corrects: expect.closeTo(0.9) }]);
+    expect(readings).toMatchObject([{ closed: 0.1, missed: 0.9, corrects: expect.closeTo(0.9) }]);
     expect(questions).toHaveLength(3);
     expect(JSON.stringify(questions[2])).toContain("The tulips are sold out.");
     expect(JSON.stringify(questions[2])).not.toContain("And the roses?");
@@ -3042,19 +3468,19 @@ describe("whether a result proves her wrong", () => {
   });
 
   test.each([
-    ["she has said nothing", { dialogue: dialogue.slice(1, 2) }],
-    ["it is not to be compared", { mayCorrect: [] }],
-  ])("is not asked if %s", async (_, input) => {
-    const { corrects, questions } = await compared(1, 0, input);
-    expect(corrects?.[0]).toBeUndefined();
+    ["with no turn of hers", [[]]],
+    ["not at all", undefined],
+  ])("is not asked if it is to be compared %s", async (_, compare) => {
+    const { corrects, mayCorrect, questions } = await compared(1, 0, { compare });
+    expect([corrects?.[0], mayCorrect?.[0]]).toEqual([undefined, undefined]);
     expect(questions).toHaveLength(2);
   });
 
   test("stays unsaid if the judge left it out, and the rest counts", async () => {
-    const { corrects, verdicts } = await judge(() => Response.json({ answers: answers(0.1, 0.9) }))(
-      { ...asked(TULIPS), dialogue, mayCorrect: [0] },
-    );
-    expect(corrects?.[0]).toBeUndefined();
+    const { corrects, mayCorrect, verdicts } = await judge(() =>
+      Response.json({ answers: answers(0.1, 0.9) }),
+    )({ ...asked(TULIPS), dialogue, compare: [[0, 2]] });
+    expect([corrects?.[0], mayCorrect?.[0]]).toEqual([undefined, undefined]);
     expect(verdicts).toEqual(["awaited"]);
   });
 });

@@ -40,8 +40,16 @@ export type StoredAnswer = Pick<
  * told one that is kept out is harder to judge, and each note invites her to read a password out
  * again. One of which they may have heard something could be repeated, too.
  */
-const maxNotes = ({ sources, isUnclear }: UnheardAnswer) =>
-  sources === "kept-out" || isUnclear ? 1 : 3;
+const maxNotes = (answer: UnheardAnswer) =>
+  answer.sources === "kept-out" || isDoubted(answer) ? 1 : 3;
+
+/** She may have told all of it: in a turn that is doubtful, or that nobody can read any more. */
+export const isDoubted = ({ isUnclear, doubtful }: Pick<UnheardAnswer, "isUnclear" | "doubtful">) =>
+  Boolean(isUnclear || doubtful?.size);
+
+/** That they have not heard it is not certain, or not of all of it. */
+export const isHedged = (answer: Pick<UnheardAnswer, "isUnclear" | "doubtful" | "toldInPart">) =>
+  isDoubted(answer) || Boolean(answer.toldInPart?.length);
 
 /**
  * After those notes it stays open, and she reads of it again once this many turns have gone by, then
@@ -62,10 +70,12 @@ export function noteDue(answer: UnheardAnswer): "soon" | "late" | undefined {
   if (sinceNote >= TURNS_BETWEEN_NOTES * (lateNotes + 1)) return "late";
 }
 
+/** What she said in a turn, as long as it may be used. */
+type Words = () => string | undefined;
+
 /** A turn of hers that a result proves wrong. All results that do share it. */
 export type Correction = {
-  /** What she said there, as long as it may be used. */
-  words: () => string | undefined;
+  words: Words;
   /** She has read once that it was wrong, and still has that. */
   isQuoted?: boolean;
 };
@@ -112,6 +122,16 @@ export type UnheardAnswer = {
   judgedIn?: number;
   /** The end of her last words of which a judge has read whether she told it there. */
   readToMs?: number | undefined;
+  /** The turns that a judge has read for it and that did not settle it. None is read for it twice. */
+  read?: WeakSet<object>;
+  /** Those of hers that it does not prove wrong. */
+  compared?: WeakSet<object>;
+  /** Those that may have. A judge reads them again. */
+  doubtful?: Set<{ role: string; text: string }>;
+  /** Where she gave a part of it, by her words there as long as they may be used. */
+  toldInPart?: Words[];
+  /** Which of several requests it answers, once a judge is sure of that. */
+  answers?: string;
   /** The appends with its parts that Live has not confirmed. Missing once she may have lost it. */
   unread?: Set<string>;
   /** Live refused some of it, so she can neither have read nor told all of it. */
@@ -119,12 +139,11 @@ export type UnheardAnswer = {
   /** The turn of theirs in which the judge was asked a last time whether she told it. */
   askedIn?: object;
   /**
-   * On one reading of the call she had more likely told it than not. The same words are judged with
-   * less certainty as other talk follows them, but what was said once stays said: no later reading
-   * makes it unheard. It can still turn out to be told.
+   * A turn has more likely settled it than not. That stays so until a judge finds that none of the
+   * doubtful ones has.
    */
   isLikelyTold?: true;
-  /** On one reading something spoke for her having told it, or a part. That stays so as well. */
+  /** She may have told it where nobody can read that again. */
   isUnclear?: true;
   /** On the last reading she had not spoken since it came. */
   isFresh?: boolean;
@@ -358,21 +377,24 @@ export function forJudge({
   whole,
   isForHer,
   isFresh,
+  toldInPart = [],
 }: Pick<
   UnheardAnswer,
-  "about" | "sources" | "request" | "task" | "whole" | "isForHer" | "isFresh"
+  "about" | "sources" | "request" | "task" | "whole" | "isForHer" | "isFresh" | "toldInPart"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
+  const inPart = [...new Set(toldInPart.flatMap((words) => words() ?? []))];
+  const known = { ...isAfterHer, ...(inPart.length && { toldInPart: inPart }) };
   if (sources === "kept-out")
-    return request ? { request: shortened(request), text: "(private)", ...isAfterHer } : undefined;
+    return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
   return {
     text: shortened(about),
     ...(isPart && request && { partOfAnswerTo: shortened(request) }),
     ...(!isPart && request?.includes("\n") && { answersOneOrMoreOf: shortened(request) }),
     ...(task && { helperTask: shortened(task) }),
     ...(isForHer && { isNoteToAssistant: true as const }),
-    ...isAfterHer,
+    ...known,
   };
 }
 
@@ -390,7 +412,7 @@ function statesOf(answer: UnheardAnswer): HeardState[] {
   if (isReminded(answer)) answer.wasNoted = true;
   return [
     ...(answer.isLikelyTold ? (["likely"] as const) : []),
-    ...(answer.isUnclear ? (["unclear"] as const) : []),
+    ...(isHedged(answer) ? (["unclear"] as const) : []),
     ...(answer.wasNoted ? (["noted"] as const) : []),
     ...(answer.turns === Infinity ? (["unsure"] as const) : []),
   ];
@@ -431,7 +453,7 @@ function forgetNote(answer: UnheardAnswer): void {
 }
 
 /** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
-export function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
+function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
   const hers = heard.filter(
     ({ role, startMs }) => role === "assistant" && startMs >= fromMs && startMs < toMs,
   );
@@ -704,12 +726,44 @@ export class UnheardAnswers {
    * It proves this turn of hers wrong. That it sounds like something she has told says nothing then,
    * until she has read that those words were wrong and may have put them right.
    */
-  provesWrong(answer: UnheardAnswer, turn: object, words: Correction["words"]): void {
+  provesWrong(answer: UnheardAnswer, turn: object, words: Words): void {
     const correction = this.#corrections.get(turn) ?? { words };
     this.#corrections.set(turn, correction);
     answer.corrects = correction;
     delete answer.isLikelyTold;
-    if (!correction.isQuoted) delete answer.isUnclear;
+    if (correction.isQuoted) return;
+    delete answer.isUnclear;
+    delete answer.doubtful;
+  }
+
+  /**
+   * A judge has read these turns for it, and none of them has settled it. The `doubtful` ones may
+   * have, so they are read again. If she gave a part of it in one of hers, that stays known, and
+   * the rest is open.
+   */
+  readTurns(
+    answer: UnheardAnswer,
+    turns: readonly { role: string; text: string }[],
+    { doubtful, inPart }: { doubtful: ReadonlySet<object>; inPart: readonly Words[] },
+  ): void {
+    const read = (answer.read ??= new WeakSet());
+    const doubts = (answer.doubtful ??= new Set());
+    const wasDoubtful = doubts.size > 0;
+    for (const turn of turns)
+      if (doubtful.has(turn)) doubts.add(turn);
+      else {
+        doubts.delete(turn);
+        read.add(turn);
+      }
+    // On a new connection the same turn is another object.
+    for (const old of doubts)
+      if (
+        !turns.includes(old) &&
+        turns.some(({ role, text }) => role === old.role && text === old.text)
+      )
+        doubts.delete(old);
+    if (wasDoubtful && !doubts.size) delete answer.isLikelyTold;
+    if (inPart.length) answer.toldInPart = [...(answer.toldInPart ?? []), ...inPart];
   }
 
   /** A judge has read the first `turns` of those since it came, and found it told in none. */
@@ -771,6 +825,7 @@ export class UnheardAnswers {
         readToMs: undefined,
         judgedIn: undefined,
         isLeftToHer: undefined,
+        doubtful: new Set(answer.doubtful),
       };
       next.#answers.add(copy);
       copies.set(answer, copy);

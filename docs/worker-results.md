@@ -100,9 +100,24 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   That goes only for one that looked something up. If it had a card or called a tool that can change
   something, the owner hears that it failed, and one that is unsure can contradict the other.
 - **Which request it is to.** One run can take on several requests, and nothing says which of them a
-  result answers. So a reminder names all of them, or none if they do not fit.
+  result answers. A judge is asked that for each part of it. A reminder names the one that it is sure
+  of, and none before. What she reads of the call after a compaction names all of them until then, or
+  none if they do not fit.
 - **What Kate reads of one that stays open.** The judge reads each part of an answer by itself: what
   its blank lines and the items of its lists set apart.
+  - Told needs a turn that says it. The judge has the last turns of the call as context and names the
+    one that settles the part: one of hers that says it, or one of theirs that shows that they need no
+    word of it. It chooses only among turns that nobody has read for that part yet, also those from
+    before the result came. So each turn is read once, and what they go on to talk about closes
+    nothing that nobody has said.
+  - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
+    words that they were only finishing, and on a new connection every turn that it still shows. A
+    doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
+    they may have heard it, and no cue follows. A turn of hers that they spoke over leaves such a
+    doubt and does not close the part.
+  - If she gave only some of a part, that stays known and the judge reads it with later turns. The
+    rest is owed like any other. She reads that they may not have heard all of it.
+  - Each part has a note of its own, with what was asked for.
   - She reads whether they asked for it and still want to know. She also reads that it came after her
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
     only a clear verdict closes it.
@@ -120,9 +135,12 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     still hers to deal with, not that the owner has not heard it. It is never given to her to say.
   - If a result shows that something she said is wrong, she reads all that she had said in that turn
     ahead of it, once for all results that show it. Until then it does not count as perhaps told,
-    since it was her wrong words that sounded like it. An unsure judge says nothing of that.
+    since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result
+    that only says that something was not found or could not be looked up proves nothing wrong, and
+    neither does one on something that she had only promised to do.
   - The log event `unheard` names the parts of an answer by number, with the probabilities that the
-    judge gave for each, and holds none of their words.
+    judge gave for each, and holds none of their words. `unread` counts the turns that were new to a
+    part. `settledIn` and `correctsTurn` are places among the turns that the judge read, from zero.
 - **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,
   `partly` or `no` for what a worker says now, from the ledger. That Kate has it among what she knows
   is a `no`, and so is a correction of what they have heard. An answer that they heard counts only as

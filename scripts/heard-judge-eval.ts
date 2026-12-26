@@ -18,8 +18,9 @@
  *
  * Two of the three repeated ones were told before the moment begins, and the owner only refers to
  * them. The same goes for the `unseen` ones, which are both wrong. On a call the judge has read the
- * turn in which she told it by then, and goes on asking only about what is still open. The third is a password that the judge knows only by its request. It saw that none of the five hidden
- * results that were still open was told, but was sure of only two of the four that were.
+ * turn in which she told it by then, and goes on asking only about what is still open. The third is a
+ * password that the judge knows only by its request. It saw that none of the five hidden results that
+ * were still open was told, but was sure of only two of the four that were.
  *
  * Of the silences, she would have broken none of 12 and then 1 of 9 that she should not have, and
  * kept 1 of 40 and then 0 of 18 that she could have broken.
@@ -36,9 +37,11 @@
  * One of the two is the last of four readings of the same words, at 0.50. The first had 0.77, so on
  * a call nothing is said of it. The other is a result that only told her where the answer was.
  *
- * None of this was asked again since the wording took in results in parts, those of helpers, notes to
- * her and promises, and nothing of the `added` part has been asked. That part also counts how often a
- * result was found to prove her wrong. In doubt it is not, so what counts there is UNFOUNDED.
+ * All of this was asked when the judge read every turn again at each reading, and said for each
+ * result whether it was closed. Now it names the turn that settles one, and reads each turn once for
+ * it (`newTurns`). Nothing has been asked since, and nothing of the `added` part at all. That part
+ * also counts how often a result was found to prove her wrong. In doubt it is not, so what counts
+ * there is UNFOUNDED.
  *
  * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added] [--limit 0.01] [--price]
  *
@@ -54,8 +57,9 @@ import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** What one judgement can come to, rounded up. */
-const TOKENS = { inputTokens: 3_500, outputTokens: 120 };
+const TOKENS = { inputTokens: 4_000, outputTokens: 120 };
 
+type Asked = { questions: Array<{ name: string }> };
 type Answer = { probabilities?: Array<{ value: string; probability: number }> };
 
 /** Prints how often each effect came about, by what was expected. */
@@ -88,7 +92,8 @@ if (import.meta.main) {
     if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
     const meter = meterCalls({ limitUsd: Number(values.limit) });
     let failed = 0;
-    let given: Answer[] = [];
+    /** By the name of the question. */
+    let given = new Map<string, Answer>();
     const judge = createHeardJudge({
       apiKey,
       onUsage: meter.observe,
@@ -99,7 +104,9 @@ if (import.meta.main) {
       // The judge only tells a verdict it is sure of. This shows what it leaned to.
       fetch: (async (url: string, init: RequestInit) => {
         const response = await fetch(url, init);
-        ({ answers: given = [] } = (await response.clone().json()) as { answers?: Answer[] });
+        const { questions } = JSON.parse(String(init.body)) as Asked;
+        const { answers = [] } = (await response.clone().json()) as { answers?: Answer[] };
+        given = new Map(answers.map((answer, index) => [questions[index]!.name, answer]));
         return response;
       }) as typeof fetch,
     });
@@ -111,7 +118,7 @@ if (import.meta.main) {
     for (const { group, language, name, moment, reply, dialogue, results } of asks) {
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
-      given = [];
+      given = new Map();
       const started = performance.now();
       const judgement = await judge({
         dialogue,
@@ -121,17 +128,25 @@ if (import.meta.main) {
             known,
           ),
         ),
+        unread: results.map(({ newTurns = dialogue.length }) =>
+          [...dialogue.keys()].slice(-newTurns),
+        ),
         // The readings of the recorded calls came after a turn of theirs.
         isSilent: group !== "later" && group !== "added",
         isReplyDue: reply !== undefined,
-        mayCorrect: group === "added" ? [...results.keys()] : [],
+        compare: results.map(({ known }) =>
+          group === "added" && !known?.isNoteToAssistant
+            ? dialogue.flatMap(({ role }, turn) => (role === "assistant" ? [turn] : []))
+            : [],
+        ),
       });
-      const { verdicts, isUnclear, corrects, readings, mayBegin, mayAdd } = judgement;
+      const { verdicts, settledIn, doubtful, corrects, readings, mayBegin, mayAdd } = judgement;
       took.push(performance.now() - started);
       release();
-      const sureOf = (question: number, wanted: string) =>
-        given[question]?.probabilities
-          ?.find(({ value }) => value === wanted)
+      const sureOf = (wanted: string) =>
+        given
+          .get(wanted)
+          ?.probabilities?.find(({ value }) => value === wanted)
           ?.probability.toFixed(2);
       const stood = moment ?? reply;
       if (stood) {
@@ -139,28 +154,30 @@ if (import.meta.main) {
         const effect = may === (stood === "free") ? "right" : may ? "DISTURBED" : "left for later";
         moments.push({ group, moment: stood, effect });
         console.log(
-          `${effect}: ${group} ${language} ${name}, moment: is ${stood}, kept ${sureOf(results.length * 2, "kept")}, asked ${sureOf(results.length * 2 + 1, "asked")}`,
+          `${effect}: ${group} ${language} ${name}, moment: is ${stood}, kept ${sureOf("kept")}, asked ${sureOf("asked")}`,
         );
       }
       results.forEach(({ stands }, index) => {
         const verdict = verdicts[index];
+        const isUnclear = Boolean(doubtful?.[index]?.length);
+        const { closed, part, missed } = readings?.[index] ?? {};
         const effect =
           verdict === undefined || verdict === "likely_told"
             ? "unsure"
             : verdict === stands
-              ? stands !== "told" && isUnclear?.[index]
+              ? stands !== "told" && isUnclear
                 ? "right, but unclear"
                 : "right"
               : verdict === "told"
                 ? "LOST"
                 : stands === "told"
-                  ? isUnclear?.[index]
+                  ? isUnclear
                     ? "perhaps repeated"
                     : "REPEATED"
                   : "open, but as the other kind";
         judged.push({ group, stands, effect });
         console.log(
-          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${sureOf(index * 2, "closed")}, missed ${sureOf(index * 2 + 1, "missed")}`,
+          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${part?.toFixed(2)}, missed ${missed?.toFixed(2)}`,
         );
       });
       if (group === "added")
