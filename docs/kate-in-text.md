@@ -1,6 +1,6 @@
 # A lane of her own
 
-Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far are her prompt for what the owner types outside a call, and steps 1, 2, 3 and 6 of the [order](#order-each-step-shipping-alone) below: the chat has its own thread and its own model once `OVERSEER_CHAT_LANE=1` is set. Without that, everything runs in `work`.
+Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far are her prompt for what the owner types outside a call, and steps 1, 2, 3 and 6 of the [order](#order-each-step-shipping-alone) below: the chat has its own thread and its own model where there is a usable Anthropic key. Without one, or with `OVERSEER_CHAT_LANE=0`, everything runs in `work`.
 
 One foreground task may still be unfinished in the whole daemon. One `OperatorSlot` and one event subscription enforce that. So a job left over from a call holds up every chat until step 4.
 
