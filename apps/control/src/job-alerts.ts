@@ -7,8 +7,13 @@ import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import { wholeReply } from "./voice-note.ts";
 
-/** How long an open app gets to report that the owner has the result in front of them. */
-const SEEN_WAIT_MS = 3_000;
+/**
+ * How long an open app gets to report that the owner has the result in front of them. Somebody who
+ * reads the beginning of a long answer, or was only thinking, touches the app within that time.
+ */
+const SEEN_WAIT_MS = 30_000;
+/** How long an app that lost its connection gets to come back. It is not closed until then. */
+const RECONNECT_WAIT_MS = 3_000;
 /** After a restart a phone that was on a call reconnects first, and hears the result there. */
 const START_DELAY_MS = 10_000;
 
@@ -51,24 +56,29 @@ type JobAlertsOptions = {
   judge?: (input: Parameters<JobJudge>[0], commandId: string) => ReturnType<JobJudge>;
   /** Whether a call of this conversation is up, starting or reconnecting. */
   callActive: (sessionId: string) => boolean;
-  /** Whether an app has this conversation open now. */
-  appConnected: (sessionId: string) => boolean;
+  /** Whether an open app shows this conversation, so that it can still report it as seen. */
+  mayBeSeen: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
+  /** Decides which devices the saved outcome alerts, before any of them is woken. */
+  onSaved?: (sessionId: string, dedupeKey: string) => void;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
+  reconnectWaitMs?: number;
   startDelayMs?: number;
 };
 
 /**
- * Puts the outcome of a job that the owner delegated by voice, or typed on their phone or tablet,
- * into the phone inbox, from where it alerts a locked phone, unless they were given it on the call
- * or on a screen. A job is checked only once no call is up, because until then it can still be told
- * there. What it asks them meanwhile is left to `CardAlerts`.
+ * Puts the outcome of a job that the owner delegated by voice, or typed on any device, into the
+ * phone inbox, from where `CardAlerts` brings it to the device they are at, unless they were given
+ * it on the call or on a screen. A job is checked only once no call is up, because until then it
+ * can still be told there. What it asks them meanwhile is left to `CardAlerts`.
  */
 export class JobAlerts {
   readonly #database: Database;
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
+  /** When an app was last closed or lost its connection. */
+  #leftAt = Number.NEGATIVE_INFINITY;
   #start: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
 
@@ -87,7 +97,7 @@ export class JobAlerts {
     }, this.options.startDelayMs ?? START_DELAY_MS);
   }
 
-  /** The owner delegated a job on their own voice call, or typed it on their phone or tablet. */
+  /** The owner delegated a job on their own voice call, or typed it on any device. */
   track(sessionId: string, taskId: string): void {
     this.#database.run(
       "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
@@ -119,16 +129,29 @@ export class JobAlerts {
       "UPDATE job_alerts SET seen_sequence = MAX(seen_sequence, ?) WHERE session_id = ?",
       [throughSequence, sessionId],
     );
-    for (const wake of this.#seenWaiters) wake();
+    this.#wake();
     for (const item of this.#unread(sessionId))
       if (item.job?.eventSequence && item.job.eventSequence <= throughSequence)
         this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
   }
 
+  /**
+   * An app was closed or lost its connection. It may have been the last that could still report
+   * anything as seen.
+   */
+  appLeft(): void {
+    this.#leftAt = Date.now();
+    this.#wake();
+  }
+
+  #wake() {
+    for (const wake of this.#seenWaiters) wake();
+  }
+
   close(): void {
     this.#closed = true;
     clearTimeout(this.#start);
-    for (const wake of this.#seenWaiters) wake();
+    this.#wake();
   }
 
   /** One check at a time for each job, and one more if something changed meanwhile. */
@@ -175,6 +198,8 @@ export class JobAlerts {
     const stopped = terminal?.type === "TaskCancelled" && terminal.payload.reason;
     if (!terminal || (terminal.type === "TaskCancelled" && !stopped)) return settle();
 
+    const hasFailed = !!stopped || terminal.type === "TaskFailed";
+
     const workers = this.options.workers(sessionId, taskId);
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running) return;
@@ -189,17 +214,22 @@ export class JobAlerts {
     const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
-    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
     const cleared = readCleared(this.#database, sessionId);
+    const said = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared);
+    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared);
+    // Whether something was said about the outcome, or whether it asks the owner something, only a
+    // model can tell. Without words on a call, a failure leaves nothing to decide.
+    const isOpen = said.length > 0 || asked.length > 0 || later.length > 0 || !hasFailed;
+    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
     const verdict =
-      cleared.at >= since
+      cleared.at >= since || !isOpen
         ? undefined
         : await this.options.judge?.(
             {
               request: this.#request(row),
               result,
-              said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared),
-              asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
+              said,
+              asked,
               callPlaced: ledger.phoneErrands
                 .listErrands({ sessionId })
                 .some(({ createdAt }) => createdAt >= since),
@@ -213,11 +243,7 @@ export class JobAlerts {
     // They may have read it meanwhile.
     if (!later.length && this.#seenThrough(taskId) >= terminalSequence) return settle();
     const status =
-      verdict?.stands === "needs_decision"
-        ? "needs_decision"
-        : stopped || terminal.type === "TaskFailed"
-          ? "failed"
-          : "finished";
+      verdict?.stands === "needs_decision" ? "needs_decision" : hasFailed ? "failed" : "finished";
     settle(() =>
       this.#save(
         this.#subject(row),
@@ -238,14 +264,16 @@ export class JobAlerts {
     text: string,
     eventSequence?: number,
   ) {
+    const dedupeKey = `job:${key}:${eventSequence ?? "workers"}`;
     saveJobItem(this.options.ledger.phoneErrands, {
       sessionId,
-      dedupeKey: `job:${key}:${eventSequence ?? "workers"}`,
+      dedupeKey,
       title,
       text,
       status,
       ...(eventSequence && { eventSequence }),
     });
+    this.options.onSaved?.(sessionId, dedupeKey);
   }
 
   #unread(sessionId: string) {
@@ -306,15 +334,18 @@ export class JobAlerts {
   async #wasSeen({ task_id, session_id }: JobRow, sequence: number): Promise<boolean> {
     const seen = () => this.#seenThrough(task_id) >= sequence;
     const deadline = Date.now() + (this.options.seenWaitMs ?? SEEN_WAIT_MS);
-    while (!seen() && !this.#closed && this.options.appConnected(session_id)) {
-      const left = deadline - Date.now();
+    while (!seen() && !this.#closed) {
+      const until = this.options.mayBeSeen(session_id)
+        ? deadline
+        : Math.min(deadline, this.#leftAt + (this.options.reconnectWaitMs ?? RECONNECT_WAIT_MS));
+      const left = until - Date.now();
       if (left <= 0) break;
       await this.#pause(left);
     }
     return seen();
   }
 
-  /** Ends early when the owner sees something or this closes. */
+  /** Ends early when the owner sees something, an app is closed or this closes. */
   async #pause(ms: number): Promise<void> {
     const { promise, resolve } = Promise.withResolvers<void>();
     const timer = setTimeout(resolve, ms);

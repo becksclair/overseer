@@ -155,12 +155,25 @@ says can only end up in her answer.
 
 ## After the call
 
-`JobAlerts` watches each job that the owner delegated on an app voice call, once no call is up. It
-waits until the job and its background workers are done, and adds a worker's result only if the job
-ended before receiving it. If the owner has not had the outcome on a screen, a judge compares the
-result with what was said on the call. A question is settled once they answer it on the call. If they only heard it, it still alerts them.
-Whatever they were not told becomes one `job_result` item in
-the phone inbox, which alerts the companion phone, the iPad and the Mac. "Delivered" is recorded for
+`JobAlerts` watches each job that the owner delegated on an app voice call or typed on any device,
+once no call is up. It waits until the job and its background workers are done, and adds a worker's
+result only if the job ended before receiving it. An open app that shows the conversation gets half
+a minute to report that the owner had the outcome in front of them. Without one nothing is waited for,
+and one that is closed or loses its connection meanwhile has three seconds to come back. The end of the chat has to be in view, or they have just moved the
+chat by hand. The desktop app reports that only
+if its window has the focus, nothing covers the chat, the screen is not locked, and there was input in
+the last minute, or on a call input or a word from the owner in the last five. When the app starts or
+its window gets the focus, it asks the computer for both, because neither needs anybody to be there.
+Input from before the app started does not count, because the app cannot know whether the screen was
+locked since. If no app reports it, a judge compares the result with what was said
+on the call. A question is settled once they answer it on the call. If they only heard it, it still
+alerts them. The judge also says whether the result asks the owner something. It is not asked about a
+job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
+the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
+or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
+they are at no other device. If no device has confirmed the notification by then, the next one that
+they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it. After a restart of the daemon what is unread goes to the phone at once, and a device that already
+shows it keeps it. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call

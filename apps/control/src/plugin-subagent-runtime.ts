@@ -800,6 +800,7 @@ export async function createPluginSubagentRuntime(
 
             called.add(pkg.name);
             const noteUse = options.noteUse?.();
+            const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             let cameTo: Promise<void> | undefined;
@@ -905,6 +906,7 @@ export async function createPluginSubagentRuntime(
                 plugin: pkg.name,
                 server: bindingForNs.serverName,
                 tool: matched.name,
+                ...mayChange,
                 isError: true,
                 authRequired,
                 error: message,
@@ -923,6 +925,7 @@ export async function createPluginSubagentRuntime(
               plugin: pkg.name,
               server: bindingForNs.serverName,
               tool: matched.name,
+              ...mayChange,
               argKeys:
                 args && typeof args === "object" && !Array.isArray(args)
                   ? Object.keys(args as Record<string, unknown>)

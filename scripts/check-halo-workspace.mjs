@@ -16,6 +16,7 @@ import {
   proveJobOpensInChat,
   proveLegs,
   provePatience,
+  proveSeen,
   proveTakeover,
   proveUnsent,
 } from "./halo-desktop-conversation.mjs";
@@ -270,6 +271,7 @@ try {
     proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveFollowing, "desktop", { width: 1194, height: 760 }),
     proveOnDesktop(provePatience, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveSeen, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsAnywhere, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardAlert, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsInView, "desktop", { width: 1194, height: 834 }),

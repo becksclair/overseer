@@ -47,6 +47,10 @@ export function installDesktop(data) {
       window.dispatchEvent(new Event("focus"));
     },
     openAlert: (target) => listeners["alerts.onOpen"](target),
+    /** The owner locks the computer, or unlocks it. The window keeps the focus. */
+    lock: (isLocked) => listeners["screen.onLockChange"](isLocked),
+    /** What the computer says of its owner from now on, also after a reload. */
+    setPresence: (presence) => localStorage.setItem("qa-presence", JSON.stringify(presence)),
     /** The computer sleeps, and wakes up again. */
     background: () => qa.drop(),
     foreground: () => qa.restore(),
@@ -99,6 +103,12 @@ export function installDesktop(data) {
     "app.version": () => "1.2.3",
     "service.health": () => ({ online: !qa.offline }),
     "service.address": () => localStorage.getItem("qa-overseer") ?? "home",
+    "screen.presence": () =>
+      JSON.parse(localStorage.getItem("qa-presence")) ?? {
+        idleSeconds: 0,
+        isLocked: false,
+        uptimeSeconds: 3_600,
+      },
     "attachments.remove": () => ({ available: true }),
     async "attachments.upload"(filename) {
       qa.uploads.push(filename);
@@ -944,4 +954,116 @@ export async function provePatience(page) {
   for (let second = 0; second < 11; second++) await page.clock.runFor(1_000);
   await aside.getByText("Overseer is out of reach right now.").waitFor();
   assert.equal(await page.locator("#task-form textarea").inputValue(), "/btw Is it far?");
+}
+
+/**
+ * The app says that the owner saw a result only if it was in front of them. Otherwise their other
+ * devices would stay silent about it. What came meanwhile counts once they are back.
+ */
+export async function proveSeen(page, { closeSettings }) {
+  await page.clock.install();
+  await page.reload();
+  await connectsIn(page, 1);
+  const passes = (ms = 200) => page.clock.runFor(ms);
+  const isSeen = async (sequence) => {
+    await passes();
+    return page.evaluate(
+      (wanted) =>
+        window.qaCall.sent.some(
+          ({ type, payload }) =>
+            type === "ClientAck" && payload.seen && payload.throughSequence >= wanted,
+        ),
+      sequence,
+    );
+  };
+  const arrives = async (text) => {
+    const sequence = await page.evaluate(async (said) => {
+      let arrived;
+      const { receive } = window.qaCall;
+      window.qaCall.receive = (message) => {
+        arrived = message.event?.sequence ?? arrived;
+        receive(message);
+      };
+      await window.qaCall.event("AssistantTurnFinal", { turnId: said, text: said });
+      window.qaCall.receive = receive;
+      return arrived;
+    }, text);
+    const row = page.locator(".chat-timeline").getByText(text).first();
+    await row.waitFor({ state: "attached" });
+    return sequence;
+  };
+  await page.mouse.move(300, 300);
+  assert(await isSeen(await arrives("In front of the owner")), "What is in view is seen");
+
+  const tell = (type) => page.evaluate((name) => window.dispatchEvent(new Event(name)), type);
+  const away = {
+    "another app is in front": [() => tell("blur"), () => tell("focus")],
+    "Settings covers the chat": [
+      () => page.getByRole("button", { name: "Settings", exact: true }).click(),
+      closeSettings,
+    ],
+    "nobody touches the computer": [() => passes(61_000), () => page.mouse.move(310, 310)],
+    "the screen is locked": [
+      () => page.evaluate(() => window.qaCall.lock(true)),
+      () => page.evaluate(() => window.qaCall.lock(false)),
+    ],
+  };
+  for (const [what, [leave, comeBack]] of Object.entries(away)) {
+    await leave();
+    await passes();
+    const sequence = await arrives(`Came while ${what}`);
+    assert.equal(await isSeen(sequence), false, `Not seen while ${what}`);
+    await comeBack();
+    assert(await isSeen(sequence), `Seen after ${what}`);
+  }
+
+  // Somebody who has just moved the chat reads it, also away from its end.
+  const wheel = async (by) => {
+    const arrived = page.evaluate(
+      () =>
+        new Promise((resolve) => window.addEventListener("wheel", () => resolve(), { once: true })),
+    );
+    await page.mouse.wheel(0, by);
+    await arrived;
+  };
+  await page.locator(".chat-timeline").first().hover();
+  await wheel(-900);
+  await page.locator("#jump-latest").waitFor();
+  assert(await isSeen(await arrives("Came while they read")), "Seen by somebody who reads");
+  await passes(11_000);
+  const below = await arrives("Came below what they last read");
+  assert.equal(await isSeen(below), false, "Not seen further down than they are");
+  await wheel(-100);
+  assert(await isSeen(below), "Seen once they go on reading");
+
+  // The app also starts again by itself, as after an update, and its window gets the focus.
+  for (const presence of [
+    { idleSeconds: 0, isLocked: true, uptimeSeconds: 3_600 },
+    { idleSeconds: 600, isLocked: false, uptimeSeconds: 3_600 },
+    // Locked just before the app started, which it cannot know.
+    { idleSeconds: 30, isLocked: false, uptimeSeconds: 2 },
+  ]) {
+    const what = JSON.stringify(presence);
+    await page.evaluate((now) => window.qaCall.setPresence(now), presence);
+    await page.reload();
+    await connectsIn(page, 1);
+    const sequence = await arrives(`Came with ${what}`);
+    await tell("focus");
+    assert.equal(await isSeen(sequence), false, `Not seen after a restart with ${what}`);
+    await page.mouse.move(320, 320 + presence.idleSeconds / 100);
+    assert(await isSeen(sequence), `Seen after input that follows ${what}`);
+  }
+
+  // A call needs no hands, but somebody who left the room says nothing for long.
+  await page.getByRole("button", { name: "Start voice", exact: true }).click();
+  await page.waitForFunction(() => window.qaCall.provider);
+  await passes(2 * 60_000);
+  assert(await isSeen(await arrives("Came during the call")), "Seen on a call without input");
+  await passes(4 * 60_000);
+  const later = await arrives("Came to an empty room");
+  assert.equal(await isSeen(later), false, "Not seen once nobody has said anything for long");
+  await page.evaluate(() =>
+    window.qaCall.event("UserTurnFinal", { turnId: "back", text: "I'm back" }),
+  );
+  assert(await isSeen(later), "Seen once they speak");
 }
