@@ -101,6 +101,17 @@ test("the card call keeps quiet until she has told which paper", () => {
   expect(scene.calls[0]!.steps).toContainEqual({ do: "quiet", seconds: 90, awaits: paper });
 });
 
+test("the card call is not hung up while a step of it can still be waiting", () => {
+  const plan = cardRetry((english) => english).calls[0]!;
+  // A cue waits for a pause before it, and each of three steps can wait 45 s for a card.
+  const longest = plan.steps.reduce(
+    (sum, step) => sum + ("seconds" in step ? step.seconds : 0) + (step.do === "cue" ? 1.5 : 0),
+    3 * 45,
+  );
+
+  expect(plan.endsNoSoonerThan).toBeGreaterThan(longest);
+});
+
 test("nothing is waited for or done past the end of a call", async () => {
   const done: string[] = [];
   const lab = {
