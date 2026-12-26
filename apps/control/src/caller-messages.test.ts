@@ -166,6 +166,29 @@ test("a call of the owner does not count as told of what came while it was set u
   expect(next!.text).toContain(MESSAGE);
 });
 
+test("many or long messages of callers take little room, and the owner hears that there are more", async () => {
+  const { owner, leaveMessage, hangUp, notices, requests } = await call();
+  for (let n = 1; n <= 12; n += 1)
+    await leaveMessage(`Request ${n}. ${"All about lemons. ".repeat(50)}`);
+  await leaveMessage(`The last one. ${"lemon ".repeat(15_000)}`);
+  // The chat has all of it.
+  expect(notices()).toHaveLength(13);
+  expect(notices().at(-1)!.length).toBeGreaterThan(90_000);
+
+  await hangUp();
+  const before = requests[0]!.text.length;
+  const mac = await owner("study");
+  const [next] = await mac.say("next", "Anything new?", [], []);
+  expect(next!.text.length - before).toBeLessThan(15_000);
+  expect(next!.text).toContain("The last one.");
+  expect(next!.text).toMatch(/\d+ more characters, in the chat/);
+  expect(next!.text).toContain("Request 12.");
+  expect(next!.text).not.toContain("Request 1.");
+  expect(next!.text).toMatch(/The chat has \d+ older messages of this kind/);
+  const [later] = await mac.say("later", "And the weather?", [], []);
+  expect(callsThem(later!.text)).toBe(1);
+});
+
 test("what a caller wanted is in the conversation that the owner goes on with elsewhere", async () => {
   const { owner, leaveMessage, notices } = await call();
   const phone = await owner("kitchen");
