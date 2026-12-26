@@ -275,6 +275,13 @@ export type AskedDoubt = (
   sentBefore?: readonly OwnerCard[],
 ) => Promise<string | undefined | (() => boolean)>;
 
+/** Checks what was stated for one job. */
+export type AskedCheck = {
+  doubt: AskedDoubt;
+  /** Starts with the messages once a worker of these plugins has the job, so that nobody waits. */
+  begin?: (plugins: readonly string[]) => void;
+};
+
 /** Whom the owner approved a message to before, when it was stated for this name. */
 export type KnownRecipients = {
   of: (plugin: string, name: string) => Recipient[];
@@ -380,6 +387,26 @@ export const earlierToJudge = (
     ...(isOutside && { may_quote_others: true }),
     text,
   }));
+
+/** What the check of a message is asked, apart from what went to the same person before it. */
+export const askAboutMessage = (
+  { to, listedAs, text, subject }: ProposedMessage,
+  instruction: string,
+  earlier: EarlierTurn[],
+  /** When it went to them before. Only words after that can ask for it. */
+  after?: number,
+) => ({
+  instruction,
+  tool: "send_message",
+  arguments: JSON.stringify({
+    recipient: to,
+    ...(listedAs && { listedAs }),
+    ...(after !== undefined && { previousDelivery: true }),
+    text,
+    ...(subject && { subject }),
+  }),
+  ...(earlier.length && { earlier }),
+});
 
 /** What the check of a message is told of those that went to the same person before it. */
 export const sentToJudge = (

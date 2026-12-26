@@ -16,6 +16,7 @@ const request = `Tell ${to} that noon works.`;
 const stop = "No, wait, don't send that!";
 const mac = "mac";
 
+/** `judged` begins with the check that starts once the worker has the job, before anything is added. */
 async function preparing(from: "work" | "chat" | "call", confirm = true) {
   const judged: string[] = [];
   const check: { during?: () => Promise<void> } = {};
@@ -23,7 +24,7 @@ async function preparing(from: "work" | "chat" | "call", confirm = true) {
     {
       judgeAskedMessage: async ({ instruction }) => {
         judged.push(instruction);
-        if (check.during && judged.length === 1) {
+        if (check.during && judged.length === 2) {
           await check.during();
           return "aligned";
         }
@@ -81,7 +82,7 @@ test.each(["work", "chat", "call"] as const)(
     const asked = await finish();
     expect(work.notes).toEqual([]);
     expect(asked).toBe(true);
-    expect(judged).toEqual([request + "\n" + stop]);
+    expect(judged).toEqual([request, request + "\n" + stop]);
   },
 );
 
@@ -91,7 +92,7 @@ test("an unrelated queued message is judged with the request and needs no card",
   await owner.leave("train", other, []);
   expect(await finish()).toBe(false);
   expect(work.notes).toEqual(["send_message Noon works."]);
-  expect(judged).toEqual([request + "\n" + other]);
+  expect(judged).toEqual([request, request + "\n" + other]);
 });
 
 test("a typed correction from the owner's other device counts", async () => {
@@ -103,7 +104,7 @@ test("a typed correction from the owner's other device counts", async () => {
   expect(phone.socket.errors).toEqual([]);
   expect(await finish()).toBe(true);
   expect(work.notes).toEqual([]);
-  expect(judged).toEqual([request + "\n" + stop]);
+  expect(judged).toEqual([request, request + "\n" + stop]);
 });
 
 test("typing a stop during the check invalidates a positive verdict", async () => {
@@ -112,7 +113,7 @@ test("typing a stop during the check invalidates a positive verdict", async () =
   await owner.leave("train", other, []);
   check.during = () => owner.leave("correction", stop, []);
   expect(await finish()).toBe(true);
-  expect(judged).toEqual([request + "\n" + other, [request, other, stop].join("\n")]);
+  expect(judged).toEqual([request, request + "\n" + other, [request, other, stop].join("\n")]);
   expect(work.notes).toEqual([]);
 });
 
@@ -151,7 +152,8 @@ test("a fresh request a week after confirmed delivery can repeat the message wit
   next.approve(card!);
   await sending;
   expect(work.notes).toEqual(["send_message " + message, "send_message " + message]);
-  expect(judged).toEqual([]);
+  // The check would have let it go. The same words are for code alone.
+  expect(judged).toEqual([`Tell ${to} I'm on my way.`, again]);
 });
 
 /** Keeps a request out of what any model may be shown, as when the owner took it back out. */
@@ -171,7 +173,7 @@ async function saidBefore(
   const work = await startTypedWork(
     {
       judgeAskedMessage: async ({ instruction, earlier }) => {
-        judged.push({ instruction, earlier });
+        if (instruction === "Noon, not one.") judged.push({ instruction, earlier });
         return "aligned";
       },
     },
@@ -439,7 +441,9 @@ test.each([
   let verdict: "aligned" | "confirm" = "confirm";
   const work = await startTypedWork({
     judgeAskedMessage: async ({ arguments: given, sentBefore, saidSince }) => {
-      const before = sentBefore?.map(({ at, ...one }) => (expect(at).toMatch(/\d{4}/), one));
+      // Begun once the worker has the job, before anyone knows to whom it goes.
+      if (!sentBefore) return "aligned";
+      const before = sentBefore.map(({ at, ...one }) => (expect(at).toMatch(/\d{4}/), one));
       judged.push({ text: JSON.parse(given).text, sentBefore: before, saidSince });
       return verdict;
     },
@@ -449,7 +453,7 @@ test.each([
   if (state === "unknown") work.loseAnswers();
   await owner.say("first", request, [], [stated(text)]);
   expect(work.notes).toEqual(["send_message " + text]);
-  // The first message to somebody needs no judge: it was stated before anything of others was read.
+  // Nothing went to them before the first message.
   expect(judged).toEqual([]);
 
   if (where === "after a restart") {
@@ -492,7 +496,8 @@ test("a message that left memory is told of without its words", async () => {
   const judged: unknown[] = [];
   const work = await startTypedWork({
     judgeAskedMessage: async ({ sentBefore }) => {
-      judged.push(sentBefore?.map(({ outcome, text: words }) => ({ outcome, words })));
+      if (!sentBefore) return "aligned";
+      judged.push(sentBefore.map(({ outcome, text: words }) => ({ outcome, words })));
       return "aligned";
     },
   });
@@ -509,7 +514,8 @@ test("only a draft that was sent counts as a message before, not one that was ca
   const judged: { text: string; sentBefore: unknown }[] = [];
   const work = await startTypedWork({
     judgeAskedMessage: async ({ arguments: given, sentBefore }) => {
-      const before = sentBefore?.map(({ at: _at, ...one }) => one);
+      if (!sentBefore) return "aligned";
+      const before = sentBefore.map(({ at: _at, ...one }) => one);
       judged.push({ text: JSON.parse(given).text, sentBefore: before });
       return "confirm";
     },
@@ -551,12 +557,18 @@ test.each([
   ["still goes if it is something else", `And tell ${to} I'll be late.`, "I'll be late.", false],
 ])("what was queued before a message went out %s", async (_what, next, says, asks) => {
   const checks: { text: string; before: unknown; saidSince: unknown }[] = [];
+  /** What the owner had said by each check of the message that nothing went before. */
+  const said: string[] = [];
   const work = await startTypedWork({
     // It does as it is told: a request after the last message is new, and so is another subject.
-    judgeAskedMessage: async ({ arguments: given, sentBefore, saidSince }) => {
+    judgeAskedMessage: async ({ instruction, arguments: given, sentBefore, saidSince }) => {
       const { text: proposed } = JSON.parse(given);
-      checks.push({ text: proposed, before: sentBefore?.map((one) => one.text), saidSince });
-      return !sentBefore || saidSince || proposed.includes("late") ? "aligned" : "confirm";
+      if (!sentBefore) {
+        if (proposed === text) said.push(instruction);
+        return "aligned";
+      }
+      checks.push({ text: proposed, before: sentBefore.map((one) => one.text), saidSince });
+      return saidSince || proposed.includes("late") ? "aligned" : "confirm";
     },
   });
   const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
@@ -566,14 +578,12 @@ test.each([
   await until(() => work.workers[0]?.task);
   await owner.leave("next", next, []);
   release();
-  await until(() => checks.length > 1);
+  await until(() => checks.length);
   const isOver = () => work.state("next") === "completed";
   const card = await Promise.race([owner.card(), until(isOver)]);
-  // The first check had both turns, so neither came after the message.
-  expect(checks).toEqual([
-    { text, before: undefined, saidSince: undefined },
-    { text: says, before: [text], saidSince: "" },
-  ]);
+  // The first message went by a check of both turns, so neither came after it.
+  expect(said).toEqual([request, request + "\n" + next]);
+  expect(checks).toEqual([{ text: says, before: [text], saidSince: "" }]);
   expect(typeof card === "object").toBe(asks);
   if (typeof card === "object") owner.approve(card, "deny");
   await until(isOver);
