@@ -4807,7 +4807,11 @@ export class OpenAiLiveGateway {
   }
 
   /** Those from before `ms` of which the judge can still read whether they were told. */
-  private openAnswers(call: ActiveCall, ms: number, at: "turn" | "silence"): UnheardAnswer[] {
+  private openAnswers(
+    call: ActiveCall,
+    ms: number,
+    at: "turn" | "silence" | "wait",
+  ): UnheardAnswer[] {
     return call.unheard.before(ms, judgedTurns(call).length, at);
   }
 
@@ -8896,7 +8900,8 @@ export class OpenAiLiveGateway {
   /**
    * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
    * counted from the last word either of them said, so talk during a lookup postpones the sound
-   * without starting the whole wait again.
+   * without starting the whole wait again. An answer that they have not heard goes before it: they
+   * wait for both, and a sound followed by quiet would only hide it.
    */
   private scheduleNudge(
     call: ActiveCall,
@@ -8912,32 +8917,64 @@ export class OpenAiLiveGateway {
     work.timer = setTimeout(() => {
       if (call.work !== work || call.closed || call.standby) return;
       if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
-      if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false) {
-        const { busySound, stillWorking } = openAiPrompts(call.locale);
-        const active = work.nudges ? this.opts.activeWork?.(call.voiceSessionId) : undefined;
-        const { step, waitsFor } = active ?? {};
-        const { cued } = work;
-        const isSame =
-          cued?.said && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
-        const cue = work.nudges
-          ? stillWorking({
-              seconds: secondsSince(work.startedAt),
-              ...(waitsFor && { waitsFor }),
-              ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
-              ...(isSame && { sameSince: secondsSince(cued.at) }),
-            })
-          : busySound;
-        const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
-        if (isSent && work.nudges)
-          work.cued = {
-            append: call.lastAppend!,
-            at: Date.now(),
-            about: { waitsFor, stepAt: step?.at },
-          };
-        work.nudges += 1;
+      const open = this.isSilent(call) ? this.openAnswers(call, Infinity, "wait") : [];
+      if (isOnlyDone({ answers: open })) {
+        if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false)
+          this.cueWait(call, work, kind);
+        return this.scheduleNudge(call, work);
       }
-      this.scheduleNudge(call, work);
+      const { lastTranscriptAt } = call;
+      void this.judgeUnheard(call, open, "silence").then((judged) => {
+        if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
+          return this.scheduleNudge(call, work, from);
+        const awaited = judged.unheard.filter(
+          ({ answer, verdict }) => judged.mayBegin && verdict === "awaited" && !answer.isDone,
+        );
+        if (awaited.some(({ answer }) => !answer.isRaised)) {
+          const unheard = judged.unheard.filter(({ answer }) => !answer.isRaised);
+          this.tellUnheard(call, { ...judged, unheard }, "commentary");
+          work.nudges += 1;
+        } else {
+          // Brought up once, and passed over. She reads of it again, and what she says is up to her.
+          const passedOver = awaited.map(({ answer }) => answer).filter((one) => !isDoubted(one));
+          this.cueWait(call, work, kind, passedOver);
+        }
+        this.scheduleNudge(call, work);
+      });
     }, quietLeft());
+  }
+
+  /** A sound at first, and then how the work stands. That comes after what is open besides it. */
+  private cueWait(
+    call: ActiveCall,
+    work: NonNullable<ActiveCall["work"]>,
+    kind: "thinking" | "commentary",
+    alsoOpen: readonly UnheardAnswer[] = [],
+  ): void {
+    const { busySound, stillWorking } = openAiPrompts(call.locale);
+    const isSound = !work.nudges && !alsoOpen.length;
+    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId);
+    const { step, waitsFor } = active ?? {};
+    const { cued } = work;
+    const isSame = cued?.said && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
+    const cue = isSound
+      ? busySound
+      : stillWorking({
+          seconds: secondsSince(work.startedAt),
+          ...(waitsFor && { waitsFor }),
+          ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
+          ...(isSame && { sameSince: secondsSince(cued.at) }),
+        });
+    const groups = apart(alsoOpen).map((answers) => ({ answers }));
+    this.noteGroups(call, groups, "thinking", noop);
+    const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
+    if (isSent && !isSound)
+      work.cued = {
+        append: call.lastAppend!,
+        at: Date.now(),
+        about: { waitsFor, stepAt: step?.at },
+      };
+    work.nudges += 1;
   }
 
   /** Live took a cue or an update. One that it refused never reached her. */

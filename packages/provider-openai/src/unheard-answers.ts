@@ -697,16 +697,17 @@ export class UnheardAnswers {
    * Those that reached her before `ms`, that somebody may be waiting for, and for which every turn
    * was read or is among the `visible` last ones. A silence is broken once for each, and never for
    * one that is kept out: nobody should hear a password read out into a quiet room. What was left
-   * for her to deal with is not theirs to hear either.
+   * for her to deal with is not theirs to hear either. While they `wait` for something else the
+   * silence is broken anyway, so there it is no matter if one was brought up before.
    */
-  before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
+  before(ms: number, visible: number, at: "turn" | "silence" | "wait"): UnheardAnswer[] {
     return [...this.#answers].filter(
       (answer) =>
         answer.atMs !== undefined &&
         answer.atMs < ms &&
         (answer.turns ?? 0) <= visible &&
         (at === "turn" ||
-          (!answer.isRaised &&
+          ((at === "wait" || !answer.isRaised) &&
             !answer.isLeftToHer &&
             !answer.isLikelyTold &&
             !answer.isForHer &&
