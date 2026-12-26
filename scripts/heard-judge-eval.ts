@@ -1,0 +1,109 @@
+/**
+ * Asks the real judge of what the owner has heard on a call about invented moments, and counts its
+ * errors by what they lead to. A result that is wrongly told is lost on the call, and one that is
+ * wrongly open can be repeated. Losing is worse, and an unsure judge leaves a result open.
+ *
+ * Try a change on `--group tuning` alone, and ask `--group held` once it is final.
+ *
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held] [--limit 0.01] [--price]
+ *
+ * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
+ * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
+ */
+import { parseArgs } from "node:util";
+import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
+import { createHeardJudge } from "../packages/provider-openai/src/intent.ts";
+import { HEARD_CASES } from "./heard-judge-set.ts";
+import { projectOpenAiKey } from "./project-env.ts";
+import { meterCalls } from "./voice-spend.ts";
+
+/** What one judgement can come to, rounded up. */
+const TOKENS = { inputTokens: 2_000, outputTokens: 50 };
+
+type Answer = { choice?: string; confidence?: number };
+
+if (import.meta.main) {
+  const { values } = parseArgs({
+    options: {
+      runs: { type: "string", default: "1" },
+      group: { type: "string" },
+      limit: { type: "string", default: "0.01" },
+      price: { type: "boolean" },
+    },
+  });
+  const asks = Array.from({ length: Number(values.runs) }, () => HEARD_CASES)
+    .flat()
+    .filter(({ group }) => !values.group || group === values.group);
+  const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
+  console.log(`${asks.length} moments, at most about $${(asks.length * costUsd).toFixed(4)}`);
+
+  if (!values.price) {
+    const apiKey = projectOpenAiKey();
+    if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
+    const meter = meterCalls({ limitUsd: Number(values.limit) });
+    let failed = 0;
+    let given: Answer[] = [];
+    const judge = createHeardJudge({
+      apiKey,
+      onUsage: meter.observe,
+      onError: (error) => {
+        failed++;
+        console.error(String(error));
+      },
+      // The judge only tells a verdict it is sure of. This shows what it leaned to.
+      fetch: (async (url: string, init: RequestInit) => {
+        const response = await fetch(url, init);
+        ({ answers: given = [] } = (await response.clone().json()) as { answers?: Answer[] });
+        return response;
+      }) as typeof fetch,
+    });
+    const judged: Array<{ group: string; stands: string; effect: string }> = [];
+    const took: number[] = [];
+    // One after the other, as on a call, or the times would say nothing.
+    for (const { group, language, name, dialogue, results } of asks) {
+      const release = await meter.hold(costUsd);
+      if (!release) throw new Error(meter.refusal());
+      given = [];
+      const started = performance.now();
+      const verdicts = await judge({ dialogue, results: results.map(({ text }) => text) });
+      took.push(performance.now() - started);
+      release();
+      results.forEach(({ stands }, index) => {
+        const verdict = verdicts[index];
+        const effect =
+          verdict === undefined
+            ? "unsure"
+            : verdict === stands
+              ? "right"
+              : verdict === "told"
+                ? "LOST"
+                : stands === "told"
+                  ? "REPEATED"
+                  : "open, but as the other kind";
+        judged.push({ group, stands, effect });
+        const { choice, confidence } = given[index] ?? {};
+        console.log(
+          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, judged ${choice} ${confidence?.toFixed(2)}`,
+        );
+      });
+    }
+    const effects = ["right", "unsure", "LOST", "REPEATED", "open, but as the other kind"];
+    console.table(
+      Object.fromEntries(
+        Object.entries(Object.groupBy(judged, ({ group, stands }) => `${group} ${stands}`)).map(
+          ([which, all = []]) => [
+            which,
+            Object.fromEntries(
+              effects.map((effect) => [effect, all.filter((one) => one.effect === effect).length]),
+            ),
+          ],
+        ),
+      ),
+    );
+    const sorted = took.toSorted((a, b) => a - b);
+    const at = (share: number) => Math.round(sorted[Math.floor((sorted.length - 1) * share)]!);
+    console.log(`Took ${at(0.5)} ms in the middle, ${at(0.95)} ms at 95%, ${at(1)} ms at most`);
+    console.log(`Spent $${meter.usd.toFixed(5)}`);
+    if (failed) throw new Error(`${failed} requests failed, so these counts are not complete`);
+  }
+}
