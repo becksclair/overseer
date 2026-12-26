@@ -98,21 +98,34 @@ export async function openSocket(
   };
 }
 
-type Gateway = NonNullable<Parameters<typeof createOperatorRuntime>[0]["openAiRealtime"]>;
+type Options = Parameters<typeof createOperatorRuntime>[0];
+type Gateway = NonNullable<Options["openAiRealtime"]>;
 export type LiveCallOptions = Partial<Pick<Gateway, "createCall" | "addBackground">> & {
+  /** What a search of long-term memory gives. */
+  recallBackground?: NonNullable<Options["hindsight"]>["recallBackground"];
   onError?: (error: unknown) => void;
 };
 /** A daemon over the ledger with a desktop in the session, and a voice that is made up. */
 export async function liveCalls(
   ledger: Ledger,
   sessionId: string,
-  { onError, ...gateway }: LiveCallOptions = {},
+  { onError, recallBackground, ...gateway }: LiveCallOptions = {},
 ) {
   const runtime = await createOperatorRuntime({
     ledger,
     port: 0,
     operators: new IdleOperatorManager(),
     onError,
+    ...(recallBackground && {
+      hindsight: {
+        bind: () => ({
+          tools: [],
+          invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+        }),
+        spoke() {},
+        recallBackground,
+      },
+    }),
     openAiRealtime: {
       createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId: "live-leg" }),
       async waitUntilConnected() {},

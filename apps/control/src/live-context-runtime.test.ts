@@ -1049,7 +1049,7 @@ test("a memory that takes seconds to find still reaches the call", async () => {
       recallBackground: async (_query, { signal } = {}) => {
         if (++recalls === 1) return [];
         // The slowest answer that was measured took 5.9 seconds.
-        const limit = limits.get(signal!)!;
+        const limit = [...limits.values()].at(-1)!;
         if (limit.ms <= 6_000) limit.abort();
         if (signal!.aborted) told.resolve("The search was given up");
         signal!.throwIfAborted();

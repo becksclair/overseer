@@ -1564,6 +1564,7 @@ type PendingQuietContext = {
   callId?: string;
   current: () => boolean;
 };
+type MemoryRequest = { call: FunctionCall; lines: readonly string[]; current: () => boolean };
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
   briefs: LabelledText[];
@@ -1575,6 +1576,9 @@ type QuietTalk = {
   completedCallIds: Set<string>;
   /** Latest distinct caller context request waiting while another context check runs. */
   pendingContext?: PendingQuietContext;
+  /** The memory lookup that runs, and what was said since it began, which the next one is for. */
+  recall?: { current: () => boolean; abort: AbortController };
+  nextRecall?: MemoryRequest;
   /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
   lastMemoryRecallKey?: string;
 };
@@ -4207,6 +4211,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What waits in WhatsApp, and a send that failed, are no part of the conversation.
     const lane = quietLanes.get(sessionId);
     if (lane) {
+      lane.talk.recall?.abort.abort();
       lane.talk = newTalk();
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
@@ -11016,10 +11021,42 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .filter((line) => /^(?:Her|Caller|Bex):/iu.test(line))
       .map((line) => line.replace(/^(?:Her|Caller|Bex):\s*/iu, "").trim())
       .filter(Boolean);
-    const query = (callerLines.slice(-1).join(" ") || conversation).trim().slice(0, 600);
-    if (!query || !current()) return;
+    const line = (callerLines.slice(-1).join(" ") || conversation).trim().slice(0, 600);
+    if (!line || !current()) return;
+    const { talk } = lane;
+    // Lookups at the same time slow each other down. What is said during one is looked up together,
+    // so a short remark does not displace the question before it.
+    const waiting = talk.nextRecall?.current() ? talk.nextRecall.lines : [];
+    talk.nextRecall = { call, current, lines: [...new Set([...waiting, line])] };
+    if (talk.recall) {
+      if (!talk.recall.current()) talk.recall.abort.abort();
+      return;
+    }
+    try {
+      while (talk.nextRecall) {
+        const request: MemoryRequest = talk.nextRecall;
+        delete talk.nextRecall;
+        if (!request.current()) continue;
+        const abort = new AbortController();
+        talk.recall = { current: request.current, abort };
+        await lookUpMemory(request, lane, abort.signal).catch((error: unknown) =>
+          options.onError?.(error),
+        );
+      }
+    } finally {
+      delete talk.recall;
+    }
+  };
+
+  const lookUpMemory = async (
+    { call, lines: said, current }: MemoryRequest,
+    lane: QuietLane,
+    ended: AbortSignal,
+  ): Promise<void> => {
+    const query = said.join("\n").slice(-2_000);
     // She talks on meanwhile, so a slow answer is still worth having.
-    const signal = AbortSignal.timeout(READ_TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(READ_TIMEOUT_MS);
+    const signal = AbortSignal.any([timeout, ended]);
     const grant = recallGrant();
     const recalled: HindsightBackgroundItem[] = [];
     let failed = false;
@@ -11039,7 +11076,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isAllowed()) return;
     if (!recalled.length) {
       contextLedger?.lookup(call.voiceSessionId, "hindsight", {
-        status: !failed ? "empty" : signal.aborted ? "timeout" : "failed",
+        status: !failed ? "empty" : timeout.aborted ? "timeout" : "failed",
       });
       return;
     }
@@ -11069,15 +11106,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const lead =
       locale === "es-ES"
-        ? "Recuerdos relevantes sobre lo que acaba de mencionar Bex:"
-        : "Recalled memories relevant to what Bex just mentioned:";
+        ? "Recuerdos relevantes sobre algo que Bex ha dicho antes en esta llamada:"
+        : "Recalled memories relevant to something Bex said earlier in this call:";
     const brief = `${lead}\n${lines}`;
     const sources = joinSources(formatted.map((item) => item.sources ?? []));
     // What someone else claimed is no memory of the owner's.
     const isClaimed = !areNamed(sources) || sources.length > 0;
     lane.talk.memoryBriefs.push({ brief, sources, isAllowed });
     console.log(`Mid-call memory recall injected ${formatted.length} item(s)`);
-    options.openAiRealtime.addBackground({
+    options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief,
@@ -12266,7 +12303,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const lane = quietLanes.get(sessionId);
     quietLanes.delete(sessionId);
     if (!quietLanes.size) whatsappSends.clear();
-    if (lane) delete lane.talk.pendingContext;
+    if (lane) {
+      delete lane.talk.pendingContext;
+      lane.talk.recall?.abort.abort();
+    }
     lane?.abort?.abort();
   };
 
