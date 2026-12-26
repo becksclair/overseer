@@ -39,8 +39,8 @@ export type EndedWork = {
   sources?: Sources;
   /** Whether the owner still has to be told exactly this. Asked again right before it is recorded. */
   isUntold: () => boolean;
-  /** She has the outcome in her thread now. */
-  given?: () => void;
+  /** The report as this thread needs it now, and what it knows once it takes the turn. */
+  forThread?: () => { outcome: string; given: () => void };
   /**
    * The owner was told, or it is theirs to read as it is: in their inbox, with an alert or without.
    * Part of the transaction that posts, if there is one.
@@ -97,7 +97,7 @@ type Turn = {
   /** What she was given and has not decided on yet. */
   works?: EndedWork[];
   /** Only the reports actually included this time count as newly given. */
-  given?: EndedWork[];
+  given?: (() => void)[];
   operator?: OperatorContract;
   /** Something the owner did ended it. What it has not posted stays untold. */
   isStopped: boolean;
@@ -110,13 +110,6 @@ type Turn = {
   ending: ReturnType<typeof Promise.withResolvers<string | undefined>>;
   done: Promise<void>;
 };
-
-// An interruption can leave the report in the thread while the owner still needs the message.
-// The Brain returns these marks only as long as it holds the corresponding background.
-const givenWork = z.object({
-  endedWork: z.array(z.object({ id: z.string(), version: z.string() })),
-});
-const outcomeVersion = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
 const WRITE = "write_to_owner";
 /** A finished job is no secret because she is busy. */
@@ -356,12 +349,12 @@ export class OwnPosts {
       {
         ...this.options.context(sessionId),
         // Read when the turn begins, so it covers everything that has ended by then.
-        background: (told) => this.#facts(turn, told),
+        background: () => this.#facts(turn),
         tools: this.#tools(turn, isCurrent),
       },
     );
     if (result.kind === "accepted") {
-      for (const work of turn.given ?? []) work.given?.();
+      for (const given of turn.given ?? []) given();
       return turn.ending.promise;
     }
     // Whether it runs is not known, so it is ended before anyone else has the thread.
@@ -372,40 +365,28 @@ export class OwnPosts {
     return result.reason;
   }
 
-  #facts(turn: Turn, told: readonly unknown[]): LateBackground | undefined {
+  #facts(turn: Turn): LateBackground | undefined {
     const works = this.#readyIn(turn.sessionId).filter(
       ({ sources, isUntold }) => sources && isUntold(),
     );
     turn.works = works;
     turn.given = [];
     if (!works.length) return;
-    const previous = new Map(
-      told
-        .flatMap((mark) => givenWork.safeParse(mark).data?.endedWork ?? [])
-        .map(({ id, version }) => [id, version]),
-    );
-    const endedWork: { id: string; version: string }[] = [];
     const given = turn.given;
     // Each line is JSON, so no text in it can end the block.
-    const lines = works.map((work) => {
-      const { id, about, status, outcome, stillOpen, heardBefore } = work;
-      const version = outcomeVersion(outcome);
-      const known = previous.get(id) === version;
-      if (!known) {
-        endedWork.push({ id, version });
-        given.push(work);
-      }
+    const lines = works.map(({ id, about, status, outcome, stillOpen, heardBefore, forThread }) => {
+      const report = forThread?.();
+      if (report) given.push(report.given);
       return JSON.stringify({
         id,
         about,
         status,
-        outcome: known ? "Unchanged from the earlier ENDED WORK entry with this ID." : outcome,
+        outcome: report?.outcome ?? outcome,
         stillOpen,
         heardBefore: this.#given.get(id) === outcome ? GIVEN_ON_CALL : heardBefore,
       });
     });
     return {
-      ...(endedWork.length && { told: { endedWork } }),
       text: `--- BEGIN ENDED WORK ---\n${lines.join("\n")}\n--- END ENDED WORK ---`,
       sources: joinSources(works.map(({ sources = "unknown" }) => sources)),
     };

@@ -6100,9 +6100,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return sessionId ? codingResultSources(ledger.database, sessionId, dedupeKey) : undefined;
     },
     isToldByWatch: (dedupeKey) => isEndToldByWatch(ledger.database, dedupeKey),
+    // A turn without a request belongs to the work lane. The chat has its own record of
+    // what it knows, even when it started the worker whose report she was just given.
+    knownReports: (sessionId) => {
+      const results = options.brainSubagents?.results;
+      const work = ledger.operatorGeneration(sessionId)?.threadGeneration;
+      if (!results || !work) return new Map();
+      const other = ledger.otherGeneration(sessionId, work);
+      return new Map(
+        [
+          ...results.told(brainThreadId(sessionId, work)),
+          ...(other ? results.forOtherThread.told(brainThreadId(sessionId, other)) : []),
+        ].map((report) => [report.key, report]),
+      );
+    },
     given: (report, at) => {
-      // A turn without a request belongs to the work lane. The chat has its own record of
-      // what it knows, even when it started the worker whose report she was just given.
       const worker = ledger.subagents.get(report.key);
       const results = options.brainSubagents?.results;
       if (!worker || !results) return;

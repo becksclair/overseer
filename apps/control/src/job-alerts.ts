@@ -109,6 +109,8 @@ type JobAlertsOptions = {
   itemSources?: (item: PhoneInboxItem) => Sources | undefined;
   /** Whether a watch has told the owner that the work of an inbox item ended. */
   isToldByWatch?: (dedupeKey: string) => boolean;
+  /** The writing thread may have received these on an earlier turn, including one interrupted. */
+  knownReports?: (sessionId: string) => ReadonlyMap<string, ResultItem>;
   /** The thread received this exact report, as it was when the offer was made. */
   given?: (report: ResultItem, at: string) => void;
   /** Decides which devices the saved outcome alerts, before any of them is woken. */
@@ -423,8 +425,26 @@ export class JobAlerts {
           this.#isOpen(row)
         );
       },
-      given: () => {
-        for (const { report } of later) if (report) this.options.given?.(report, checkedAt);
+      forThread: () => {
+        const known = this.options.knownReports?.(sessionId);
+        const given: ResultItem[] = [];
+        const reports = later.map(({ report, text }) => {
+          if (!report) return text;
+          const previous = known?.get(report.key);
+          const reference = `[${report.key}] The earlier report still stands.`;
+          if (previous?.text === report.text) return reference;
+          given.push(report);
+          // A regular turn gets only the status of an unfiled worker. Its last words are new.
+          if (previous && report.text === previous.text + "\n" + text)
+            return reference + "\n" + text;
+          return report.text;
+        });
+        return {
+          outcome: outcome(reports),
+          given: () => {
+            for (const report of given) this.options.given?.(report, checkedAt);
+          },
+        };
       },
       settle: (as) =>
         settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined)),

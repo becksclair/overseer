@@ -10,7 +10,7 @@ import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
-import type { SaidOnCall } from "./worker-results.ts";
+import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import {
   cancelTask,
@@ -540,6 +540,7 @@ async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => voi
   };
   const said: string[][] = [];
   const received: string[] = [];
+  const known = new Map<string, ResultItem>();
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
@@ -551,14 +552,18 @@ async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => voi
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
     ...(tell && { tell }),
-    given: ({ key }) => received.push(key),
+    knownReports: () => known,
+    given: (report) => {
+      known.set(report.key, report);
+      received.push(report.key);
+    },
     onError: (error) => {
       throw error;
     },
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, workers, alerts, said, received };
+  return { ledger, workers, alerts, said, received, known };
 }
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
@@ -789,6 +794,38 @@ describe("a job that left work to background workers", () => {
     expect(item!.summary).toEndWith("The rest is in the conversation.");
   });
 
+  test("an interrupted turn gets new details and corrections, without repeating earlier reports", async () => {
+    const offered: EndedWork[] = [];
+    const { workers, alerts, known, received } = await handedOn(undefined, (work) =>
+      offered.push(work),
+    );
+    workers.running = false;
+    workers.finished = ["As before.", "Her last words.", "A correction."].map((text, index) => ({
+      at: later(index),
+      text,
+      said: "no",
+      sources: [],
+      report: { key: String(index), number: 1, text: index === 1 ? "Finished.\n" + text : text },
+    }));
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    // These arrived on another turn before she could start writing.
+    for (const [index, text] of ["As before.", "Finished.", "Superseded."].entries())
+      known.set(String(index), { key: String(index), number: 1, text });
+    const turn = offered[0]!.forThread!();
+    expect(turn.outcome).not.toContain("As before.");
+    expect(turn.outcome).not.toContain("Finished.");
+    expect(turn.outcome).toContain("Her last words.");
+    expect(turn.outcome).toContain("A correction.");
+    expect(received).toEqual([]);
+    turn.given();
+    expect(received).toEqual(["1", "2"]);
+    const resumed = offered[0]!.forThread!();
+    expect(resumed.outcome).not.toContain("A correction.");
+    known.clear();
+    expect(offered[0]!.forThread!().outcome).toBe(offered[0]!.outcome);
+  });
+
   test("leaves out what the owner has heard on a call, and says what they may have heard", async () => {
     const offered: EndedWork[] = [];
     const { ledger, workers, alerts, said, received } = await handedOn(undefined, (work) =>
@@ -811,7 +848,7 @@ describe("a job that left work to background workers", () => {
       return offered.at(-1)!;
     };
     const first = await offer(1);
-    first.given?.();
+    first.forThread!().given();
     expect(received).toEqual(["1", "2"]);
     expect(first.outcome).toBe("Hotel Sol has two.\n\nHotel Mar is closed.");
     expect(first.heardBefore).toContain("may have heard some of this on a call");
