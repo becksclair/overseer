@@ -1487,6 +1487,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
           },
         ],
         grading: {
+          claims: true,
           questions: [
             {
               id: "cover-from",

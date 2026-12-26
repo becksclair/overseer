@@ -13,6 +13,7 @@ import type { ServerWebSocket } from "bun";
 import { chromium, type Page } from "playwright-core";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { readMeteredResponse } from "../packages/provider-openai/src/request-usage.ts";
+import type { Purse } from "./voice-spend.ts";
 
 export const REHEARSAL_MODEL = "gpt-6-luna";
 const WORDS_PER_SECOND = 3;
@@ -67,38 +68,52 @@ export async function askModel(
     maxOutputTokens?: number;
     timeoutMs?: number;
   },
-  spent: { usd: number },
+  spent: Purse,
 ): Promise<string | undefined> {
-  const response = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
-    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-    body: JSON.stringify({
+  const maxOutputTokens = request.maxOutputTokens ?? 1_500;
+  // The most this call can cost, at no fewer than three characters to a token.
+  const release = await spent.hold?.(
+    priceLlmUsage({
+      provider: "openai",
       model,
-      store: false,
-      reasoning: { effort: "low" },
-      max_output_tokens: request.maxOutputTokens ?? 1_500,
-      instructions: request.instructions,
-      input: request.input,
-      text: { format: request.format },
-    }),
-    signal: AbortSignal.timeout(request.timeoutMs ?? 30_000),
-  });
-  if (!response.ok)
-    throw new Error(`The rehearsal model: HTTP ${response.status} ${await response.text()}`);
-  const { output } = (await readMeteredResponse(
-    response,
-    model,
-    new Date().toISOString(),
-    (usage) => {
-      spent.usd += priceLlmUsage(usage).costUsd;
-    },
-  )) as { output: { content?: { type: string; text?: string }[] }[] };
-  return (
-    output
-      .flatMap(({ content }) => content ?? [])
-      // It can think aloud in a message before the answer.
-      .findLast(({ type }) => type === "output_text")?.text
+      inputTokens: Math.ceil(JSON.stringify([request.instructions, request.input]).length / 3),
+      outputTokens: maxOutputTokens,
+    }).costUsd,
   );
+  try {
+    const response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model,
+        store: false,
+        reasoning: { effort: "low" },
+        max_output_tokens: maxOutputTokens,
+        instructions: request.instructions,
+        input: request.input,
+        text: { format: request.format },
+      }),
+      signal: AbortSignal.timeout(request.timeoutMs ?? 30_000),
+    });
+    if (!response.ok)
+      throw new Error(`The rehearsal model: HTTP ${response.status} ${await response.text()}`);
+    const { output } = (await readMeteredResponse(
+      response,
+      model,
+      new Date().toISOString(),
+      (usage) => {
+        spent.usd += priceLlmUsage(usage).costUsd;
+      },
+    )) as { output: { content?: { type: string; text?: string }[] }[] };
+    return (
+      output
+        .flatMap(({ content }) => content ?? [])
+        // It can think aloud in a message before the answer.
+        .findLast(({ type }) => type === "output_text")?.text
+    );
+  } finally {
+    release?.();
+  }
 }
 
 /** The words come from a text model. Its cost is added up as the calls are made. */

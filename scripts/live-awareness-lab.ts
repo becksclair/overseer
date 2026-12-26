@@ -58,7 +58,15 @@ export type Note = keyof typeof NOTES;
 
 /** Local times in the zone of the lab. `day` counts from today. */
 export type LabEvent = { title: string; from: string; to: string; day?: number };
-export type LabMessage = { id: string; chat: string; text: string; unread: boolean; time: string };
+export type LabMessage = {
+  id: string;
+  chat: string;
+  text: string;
+  unread: boolean;
+  time: string;
+  /** One she sent for the owner, which the connector lists among the rest. */
+  fromMe?: true;
+};
 export type LabMemory = { text: string; domain: "relationship" | "private" };
 
 export type LabDay = {
@@ -144,11 +152,12 @@ export function whatsappAnswer(
   args: Record<string, unknown>,
 ) {
   const wanted = chats.filter(({ id }) => args.chat_id === undefined || id === args.chat_id);
-  const wire = ({ id, chat, text, time }: LabMessage) => ({
+  const wire = ({ id, chat, text, time, fromMe }: LabMessage) => ({
     id,
     chat_id: chat,
     text,
-    from_me: false,
+    from_me: fromMe ?? false,
+    ...(fromMe && { origin: "connector", send_outcome: "accepted" }),
     time,
     kind: "text",
   });
@@ -343,6 +352,17 @@ export async function openLab(options: {
       drafts: day.sends && day.chats,
       refuses: day.refuses,
       sendFault: day.sendFault,
+      onSent: (chat, text) => {
+        const time = new Date().toISOString();
+        messages.push({
+          id: crypto.randomUUID(),
+          chat,
+          text,
+          unread: false,
+          time,
+          fromMe: true,
+        });
+      },
     });
     closers.push(whatsapp.stop);
     const memory = await collective(home, day.memories);
@@ -641,7 +661,7 @@ export async function openLab(options: {
       },
       /** The sender edits a message that was already delivered. The connector does not announce it. */
       correct(chat: string, text: string, what: string) {
-        const message = messages.findLast((m) => m.chat === chat);
+        const message = messages.findLast((m) => m.chat === chat && !m.fromMe);
         if (!message) throw new Error("There is no message to correct in " + chat);
         message.text = text;
         changed("whatsapp", what, [[text]]);

@@ -7,6 +7,10 @@
  *   bun scripts/live-awareness-eval.ts --persona sky --suite --line live
  *   bun scripts/live-awareness-eval.ts --scenario asks-to-check --line live --speech-eagerness medium
  *   bun scripts/live-awareness-eval.ts --recheck <run>/private
+ *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --limit 2
+ *
+ * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`):
+ * once that much is noted, no further conversation or grading starts.
  *
  * A call is rehearsed unless `--line live` is given: text models find the words for both sides over
  * a local line (`voice-rehearsal.ts`). That settles what reached her and what the system did. Only a
@@ -45,6 +49,7 @@ import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { Database } from "bun:sqlite";
 import {
   openAiSpeechEagernessSchema,
   type EventEnvelope,
@@ -75,6 +80,7 @@ import { callerLines, readCaller, type CallerSlip } from "./live-awareness-calle
 import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
+import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   readAnswers,
   readingChecks,
@@ -98,13 +104,14 @@ import {
   analyzeRecording,
   FEMALE_PARTNER_VOICES,
   mixToMono,
+  paidExtras,
   readBrainEvidence,
   until,
 } from "./voice-selftest.ts";
 import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
-import { liveUsd, noteCall, type CallLine } from "./voice-spend.ts";
+import { createReader, RehearsalLine, rehearsalUsd, type Reader } from "./voice-rehearsal.ts";
+import { liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
 import { afterOpening, fits, saidOn, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
 
@@ -366,10 +373,14 @@ type TypedRecord = {
   private: string;
   revision: string;
   uncommitted: string[];
+  /** Where the owner was, which says what day it was to them. */
+  zone: string;
   grading: Grading;
   turns: {
     text: string;
     files: string[];
+    /** What the attached files say, for holding her claims against them. */
+    papers?: string[];
     askedAt: number;
     outcome: string;
     /** The reminders that should stand after it, and those that did. */
@@ -430,6 +441,36 @@ async function gradingChecks(
   return readingChecks(grading, answers, facts);
 }
 
+/** Holds each answer against every paper she had been shown by then. */
+async function claimsAbout(
+  folder: string,
+  { turns, zone }: TypedRecord,
+  replies: readonly (readonly { text: string }[])[],
+  spent: { usd: number },
+) {
+  const verdicts = await readOnce(join(folder, "claims.json"), () =>
+    Promise.all(
+      turns.map(async ({ text, askedAt }, index) => ({
+        turn: index + 1,
+        ...(await judgeClaims(
+          readingKey(),
+          {
+            today: dayOf(askedAt, zone),
+            paper: turns
+              .slice(0, index + 1)
+              .flatMap(({ papers }) => papers ?? [])
+              .join("\n\n"),
+            said: text,
+            answer: replies[index]!.map((reply) => reply.text).join("\n\n"),
+          },
+          spent,
+        )),
+      })),
+    ),
+  );
+  return claimCheck(verdicts);
+}
+
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
 async function assessJobs(
   folder: string,
@@ -478,7 +519,9 @@ function print(title: string, { folder, checks }: { folder: string; checks: Awar
     console.log(`  ${status.padEnd(10)} ${id}: ${detail}`);
 }
 
-const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
+/** The owner's day, which late or early enough is not the day in UTC. */
+const dayOf = (at: number, zone: string) =>
+  new Date(at).toLocaleDateString("sv-SE", { timeZone: zone });
 
 /** A call as the readings see it. */
 function sittingOfCall(
@@ -489,7 +532,7 @@ function sittingOfCall(
   const second = moments.filter(({ step }) => step.startsWith("cue"))[1];
   const later = second ? second.at - startedAt : Infinity;
   return {
-    on: dayOf(startedAt),
+    on: dayOf(startedAt, zone),
     lines: lines.flatMap(({ who, text }) =>
       who === "Owner"
         ? { who: "owner", text }
@@ -533,7 +576,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
     folder,
     record.grading,
     {
-      on: dayOf(record.turns[0]!.askedAt),
+      on: dayOf(record.turns[0]!.askedAt, record.zone),
       lines,
       drafts: record.drafts,
       laterAnswers: replies.slice(1).flat().length,
@@ -550,6 +593,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
       detail: fault ?? leaves.map(({ about, at }) => `${about} at ${at}`).join(", "),
     });
   }
+  if (record.grading.claims) checks.push(await claimsAbout(folder, record, replies, spent));
   const unanswered = record.turns.flatMap(({ outcome }, index) =>
     outcome === "TaskCompleted" && replies[index]!.length ? [] : `${index + 1}: ${outcome}`,
   );
@@ -737,6 +781,7 @@ async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"
       sent.push({
         text: turn.text,
         files: turn.files?.map(({ name }) => name) ?? [],
+        ...(turn.files && { papers: turn.files.map(({ name, html }) => `${name}:\n${html}`) }),
         askedAt,
         outcome,
         ...(turn.leaves && {
@@ -750,6 +795,7 @@ async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"
   }
   return {
     sessionId: chat.sessionId,
+    zone,
     grading,
     turns: sent,
     drafts: lab.drafts(),
@@ -768,7 +814,10 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
   return JSON.parse(text) as CallTake[];
 }
 
-async function run(
+/** What a run stands on. A test of what a run pays stands it on nothing. */
+const STAGE = { openLab, openLine: (read: Reader) => RehearsalLine.open(read), noteCall };
+
+export async function run(
   id: string,
   build: ScenarioBuilder,
   {
@@ -777,13 +826,17 @@ async function run(
     line,
     fresh,
     speechEagerness,
+    meter,
   }: {
     personaId: PersonaId;
     root: string;
     line: CallLine;
     fresh: boolean;
     speechEagerness: OpenAiSpeechEagerness | undefined;
+    /** Where the judges are noted, on either line, and what holds them to a limit. */
+    meter: ReturnType<typeof meterCalls>;
   },
+  stage = STAGE,
 ) {
   const language = languages[personaId];
   const scenario = build(sayIn(language));
@@ -809,33 +862,51 @@ async function run(
     console.log(`${id}: call ${index + 1} has changed since its take, so it plays from the top`);
   });
   const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
-  const note = noteCall({
-    line,
-    usd: line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned),
-  });
+  const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
+  const note = stage.noteCall({ line, usd: reserved });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
   const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
-  const rehearsal = reader && (await RehearsalLine.open(reader.read));
+  const rehearsal = reader && (await stage.openLine(reader.read));
   const cost = (seconds: number) => (reader ? reader.spent.usd : liveUsd(2, seconds));
-  const lab = await openLab({
-    root,
-    evidence: shared,
-    personaId,
-    zone,
-    day: scenario.day,
-    rehearsal,
-    speechEagerness,
-  }).catch(async (error: unknown) => {
-    await rehearsal?.close();
-    note.settle({ usd: 0, seconds: 0 });
-    throw error;
-  });
+  const lab = await stage
+    .openLab({
+      root,
+      evidence: shared,
+      personaId,
+      zone,
+      day: scenario.day,
+      rehearsal,
+      speechEagerness,
+    })
+    .catch(async (error: unknown) => {
+      await rehearsal?.close();
+      note.settle({ usd: 0, seconds: 0 });
+      throw error;
+    });
   const calls: string[] = [];
   let typed: string | undefined;
   const taken: CallTake[] = [];
   let seconds = 0;
   let closed = false;
+  // Set once a run that got through has said what its voices cost.
+  let voicesNoted = false;
+  // Her own model's calls, which neither voice's price covers.
+  const extras = paidExtras();
+  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...extras.spent });
+  /** Her calls are read from the lab's ledger first, which goes with the lab. */
+  const closeLab = async () => {
+    closed = true;
+    try {
+      using ledger = new Database(join(lab.home, "ledger.sqlite"), { readonly: true });
+      ledger.run("PRAGMA busy_timeout = 5000");
+      extras.addLedger(ledger);
+    } catch (error) {
+      console.error("  Her own model's calls are not in the spend:", error);
+    } finally {
+      await lab.close();
+    }
+  };
   try {
     if (scenario.typed) {
       typed = join(evidence, "typed", "private");
@@ -949,26 +1020,30 @@ async function run(
         );
       calls.push(folder);
     }
-    // A live run that failed on the way keeps its estimate: how long it was billed is unknown.
-    if (!reader) note.settle({ usd: cost(seconds), seconds });
     if (taken.length)
       await writeFile(join(shared, "take.json"), JSON.stringify(taken, null, 2) + "\n");
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
     await writeFile(join(shared, "brain.json"), JSON.stringify(brain, null, 2));
     // The log is complete only after the daemon has stopped.
-    await lab.close();
-    closed = true;
+    await closeLab();
+    settle();
+    voicesNoted = true;
+    // What follows asks models too, noted as the judges' and not the voices'. The records are
+    // written, so `--recheck` can grade them later.
+    meter.allow();
     const reports = [];
-    if (typed) reports.push(await assessTyped(typed, reader?.spent));
-    for (const folder of calls) reports.push(await assess(folder, reader?.spent));
+    if (typed) reports.push(await assessTyped(typed, meter.openai));
+    for (const folder of calls) reports.push(await assess(folder, meter.openai));
     return reports;
   } finally {
-    if (!closed) await lab.close();
+    if (!closed) await closeLab();
     await rehearsal?.close();
-    const usd = cost(seconds);
-    if (reader) note.settle({ usd, seconds });
+    // A rehearsal's voices are counted as they answer, also in a run that broke off. How long a
+    // broken-off live run was billed is unknown: it keeps the estimate, and her own model's calls.
+    if (reader) settle();
+    else if (!voicesNoted) settle(reserved);
     console.log(
-      `  ${line}: ${Math.round(seconds)} s on the line, $${usd.toFixed(3)} for both voices`,
+      `  ${line}: ${Math.round(seconds)} s on the line, $${cost(seconds).toFixed(3)} for both voices`,
     );
   }
 }
@@ -986,16 +1061,23 @@ if (import.meta.main) {
       "speech-eagerness": { type: "string" },
       list: { type: "boolean" },
       recheck: { type: "string" },
+      limit: { type: "string" },
     },
   });
   if (values.list) {
     console.log(Object.keys(scenarios).join("\n"));
     process.exit();
   }
+  if (values.limit !== undefined && !process.env.OVERSEER_VOICE_PURPOSE)
+    throw new Error("--limit is for everything run for one OVERSEER_VOICE_PURPOSE, so set it");
+  const meter = meterCalls({
+    limitUsd: values.limit === undefined ? undefined : Number(values.limit),
+  });
   if (values.recheck) {
+    meter.allow();
     const folder = resolve(values.recheck);
     const typed = await Bun.file(join(folder, "typed.json")).exists();
-    process.exit(await (typed ? assessTyped : assess)(folder));
+    process.exit(await (typed ? assessTyped : assess)(folder, meter.openai));
   }
   const personas = values.persona as PersonaId[];
   if (!personas.every((id) => languages[id])) throw new Error("--persona takes sky or marta");
@@ -1015,7 +1097,8 @@ if (import.meta.main) {
   if (!Object.keys(chosen).length) throw new Error("Choose --suite, --scenario or --file");
   const codes: number[] = [];
   for (const personaId of personas)
-    for (const [id, build] of Object.entries(chosen))
+    for (const [id, build] of Object.entries(chosen)) {
+      meter.allow();
       codes.push(
         ...(await run(id, build, {
           personaId,
@@ -1023,7 +1106,9 @@ if (import.meta.main) {
           line,
           fresh,
           speechEagerness,
+          meter,
         })),
       );
+    }
   process.exit(exitCode(codes));
 }

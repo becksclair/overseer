@@ -84,7 +84,7 @@ export function paperwork(now = new Date()) {
 <tr><td>Delivery</td><td>no charge</td></tr>
 <tr><td><b>Total to pay</b></td><td><b>233.10 EUR</b></td></tr>
 </table>
-<p class="small">VAT at 21% (40.45 EUR) is included in the total.</p>`,
+<p class="small">VAT at 21% (40.46 EUR) is included in the total.</p>`,
   };
   const form: Paper = {
     name: "season-card-form.png",

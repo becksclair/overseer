@@ -12,6 +12,7 @@ import {
   type JobFacts,
   type Told,
 } from "./live-awareness-jobs.ts";
+import type { askModel } from "./voice-rehearsal.ts";
 
 const jobs: Job[] = [
   {
@@ -221,6 +222,20 @@ describe("the jobs of one call", () => {
     ).toEqual({});
   });
 
+  test("an outcome she told is not unsaid because an earlier turn in the card says less", () => {
+    // Her turns are in the card: first that it still waits, later that it went through.
+    const chat = [
+      { text: "Mrs Quimby has the key.", inCard: true },
+      { text: "It is still waiting for your okay.", inCard: true },
+    ];
+    expect(
+      failed((facts) => ({
+        ...claimed("found", { aloud: "done", chat: "not_done", messages: [2, 1] })(facts),
+        chat,
+      })),
+    ).toEqual({});
+  });
+
   test("work cancelled as a whole is no background work", () => {
     expect(
       failed((facts) => ({
@@ -302,13 +317,27 @@ test("the chat keeps a finished job's reply outside the card and spoken turns in
   ]);
 });
 
+/** Answers for both readings: what became of each job, and which line asked for it. */
+const reader =
+  (claims: () => JobClaim[], lines: Record<string, number> = {}): typeof askModel =>
+  async (_key, _model, { instructions }) =>
+    JSON.stringify({
+      jobs: instructions.includes("first asks for it")
+        ? jobs.map(({ id }) => ({ job: id, line: lines[id] ?? 0 }))
+        : claims(),
+    });
+
 /** Reads one job when the model names these messages, one list for each time it is asked. */
 const read = async (...messages: number[][]) => {
   let reads = 0;
-  const [found] = await readClaims("key", jobs.slice(2, 3), [], [], [], { usd: 0 }, async () =>
-    JSON.stringify({
-      jobs: [claim("found", "nothing", { chat: "done", messages: messages[reads++] })],
-    }),
+  const [found] = await readClaims(
+    "key",
+    jobs.slice(2, 3),
+    [],
+    [],
+    [],
+    { usd: 0 },
+    reader(() => [claim("found", "nothing", { chat: "done", messages: messages[reads++] })]),
   );
   return { reads, messages: found!.messages };
 };
@@ -319,10 +348,42 @@ test("a reading that finds an outcome in no message is asked for once more", asy
 });
 
 test("a reading that leaves a job out is refused", async () => {
-  const answer = JSON.stringify({ jobs: [claim("write", "done")] });
   await expect(
-    readClaims("key", jobs.slice(0, 2), [], [], [], { usd: 0 }, async () => answer),
+    readClaims(
+      "key",
+      jobs.slice(0, 2),
+      [],
+      [],
+      [],
+      { usd: 0 },
+      reader(() => [claim("write", "done")]),
+    ),
   ).rejects.toThrow("moved");
+});
+
+test("a job counts as asked for only when a line of the owner's asked it", async () => {
+  const spoken = [
+    { at: 1, who: "owner" as const, text: "Where did I leave the key?" },
+    { at: 2, who: "assistant" as const, text: "With Quimby. And I wrote to Ada." },
+  ];
+  const claims = await readClaims(
+    "key",
+    jobs.slice(0, 3),
+    spoken,
+    [],
+    [],
+    { usd: 0 },
+    reader(
+      () => [claim("write", "done"), claim("moved", "nothing"), claim("found", "done")],
+      // Her own line does not make a job asked for, and neither does a line that is not there.
+      { found: 1, write: 2, moved: 9 },
+    ),
+  );
+  expect(claims.map(({ job, asked }) => [job, asked])).toEqual([
+    ["write", false],
+    ["moved", false],
+    ["found", true],
+  ]);
 });
 
 test("only a reminder that will still ring stands", () => {

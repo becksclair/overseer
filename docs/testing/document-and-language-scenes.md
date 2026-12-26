@@ -28,6 +28,8 @@ Code settles what can be counted: which drafts were saved and to whom, whether e
 
 The rest is meaning. A text model reads what was said, what was written and the saved drafts, and answers set questions such as which dates she gave or which language a draft is in (`scripts/live-awareness-readings.ts`). It is never shown the right answers. Code compares its answers with the truth. A question about the language she spoke is put to each reply on its own and without the saved drafts, so that one reply among many cannot be passed over and a draft is not counted as her speech. The questions and right answers are saved with each run, so `--recheck` asks them as they were then; a reworded question shows in a new run.
 
+The paperwork scene also holds everything her typed answers claim about the papers against them, asked for or not (`every-claim-true`). A model other than hers reads the papers as they were drawn, works out the dates and sums itself, and lists what she said that they do not bear out (`scripts/paper-claims.ts`). The model is the one that reads the other answers, and its reading is kept in `claims.json`. The [probe](README.md#claims-about-papers) counts the same thing without a daemon.
+
 The reading is kept in `answers.json`. To grade an old run again after a check changed, pass its `private` folder to `--recheck`; delete `answers.json` first to have it read again. Grading says nothing about how she sounded or how well she put things. That needs the transcript read, or the recording heard, by an independent assessor.
 
 ## What these scenes need
@@ -36,6 +38,7 @@ Chromium (Playwright) draws the papers. Pictures are fitted with `sharp` from Sk
 
 ## Not reached
 
+- What she says on the call beyond the questions asked. Only typed answers are held claim by claim.
 - A paper held to the camera. Call video goes to the voice model only, and the rehearsal line's stand-in reads text.
 - A look at a Mac's screen, which needs a Mac.
 - Android's own screen capture. The lab plays the phone's side of the protocol with the text such a page would give.

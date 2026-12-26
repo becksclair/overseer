@@ -84,11 +84,14 @@ export function syntheticWhatsApp(
     drafts: chats,
     refuses = {},
     sendFault,
+    onSent,
   }: {
     drafts?: readonly SyntheticChat[];
     /** Chats that cannot be written to, each with the reason the connector gives. */
     refuses?: Readonly<Record<string, string>>;
     sendFault?: SendFault | undefined;
+    /** A message went out, so whatever answers the read tools should list it from now on. */
+    onSent?: (chatId: string, text: string) => void;
   } = {},
 ) {
   const drafts = new Map<string, Draft>();
@@ -125,6 +128,7 @@ export function syntheticWhatsApp(
         return undefined;
       }
       draft.status = args.decision === "send" ? "sent" : "cancelled";
+      if (draft.status === "sent") onSent?.(draft.chat.id, draft.text);
       return { data: { status: draft.status } };
     }
     const review = {

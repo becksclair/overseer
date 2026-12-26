@@ -5,11 +5,13 @@ import { join } from "node:path";
 import { syntheticWhatsApp, whatsappPlugin, type SendFault } from "./synthetic-whatsapp.ts";
 
 /** A connector with a chat to write to, called the way the daemon does. */
-async function connector(sendFault: SendFault) {
+async function connector(sendFault?: SendFault) {
   const home = await mkdtemp(join(tmpdir(), "synthetic-whatsapp-"));
+  const sent: string[] = [];
   const whatsapp = syntheticWhatsApp(() => ({}), {
     drafts: [{ id: "open", kind: "direct", name: "Ada" }],
     sendFault,
+    onSent: (chat, text) => sent.push(`${chat}: ${text}`),
   });
   await whatsapp.plugin.setup(home, "http://127.0.0.1:1");
   const config = join(home, ".overseer", "plugins", whatsappPlugin, ".mcp.json");
@@ -21,6 +23,7 @@ async function connector(sendFault: SendFault) {
   const { proposal_id, proof } = prepared.result.structuredContent;
   return {
     whatsapp,
+    sent,
     post,
     show: async () => (await tool("show_draft", { proposal_id, proof })).text(),
     send: () => tool("confirm_draft", { proposal_id, proof, decision: "send" }),
@@ -30,6 +33,16 @@ async function connector(sendFault: SendFault) {
     },
   };
 }
+
+test("only a send that goes out is handed on to be listed", async () => {
+  await using fake = await connector();
+  expect(fake.sent).toEqual([]);
+  await fake.send();
+  expect(fake.sent).toEqual(["open: Monday?"]);
+  await using silent = await connector("no_answer");
+  await silent.send();
+  expect(silent.sent).toEqual([]);
+});
 
 test("a connector that never answers a send leaves open whether it went out, and counts a second", async () => {
   await using fake = await connector("no_answer");

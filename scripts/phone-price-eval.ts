@@ -58,7 +58,7 @@ import {
 } from "./phone-listening.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { loadSelftestBrainEnv, partnerTranscriptText, placeCall } from "./voice-selftest.ts";
-import type { CallLine } from "./voice-spend.ts";
+import { meterCalls, type CallLine } from "./voice-spend.ts";
 
 const owner = "fixture-owner";
 const phoneSessionId = "fixture-paella";
@@ -823,10 +823,20 @@ export function rehearsalBooking(path: () => string, read?: BookingReader): Book
 }
 
 /** The daemon's own reader on the model the rehearsed call's operator runs on. */
-async function bookingReader(): Promise<BookingReader> {
+async function bookingReader(
+  onUsage: ReturnType<typeof meterCalls>["observe"],
+): Promise<BookingReader> {
   const brain = brainFromEnvironment(
     { ...(await loadSelftestBrainEnv()), OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL },
     new Ledger(":memory:").brainTranscripts.transcripts,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    onUsage,
   );
   const { provider, model } = brain.foreground!;
   return createBookingReader({
@@ -971,14 +981,15 @@ if (import.meta.main) {
   // The shell can carry a key that belongs to another project.
   const apiKey = projectOpenAiKey();
   if (metered && !apiKey) throw Error("OPENAI_API_KEY required for post-call review");
+  const meter = meterCalls();
   const judge = rehearsalReview(
     () => join(dir!, "report.json"),
-    metered ? createErrandJudge({ apiKey: apiKey! }) : undefined,
+    metered ? createErrandJudge({ apiKey: apiKey!, onUsage: meter.observe }) : undefined,
   );
 
   const readBooking = rehearsalBooking(
     () => join(dir!, "report.json"),
-    metered ? await bookingReader() : undefined,
+    metered ? await bookingReader(meter.observe) : undefined,
   );
 
   let reviewError: unknown;
