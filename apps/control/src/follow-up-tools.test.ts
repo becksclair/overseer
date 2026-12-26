@@ -340,4 +340,38 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     const requests = await at.over();
     expect(requests.at(-1)!.text).not.toContain("Water the tulips");
   });
+
+  const NONE =
+    "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
+  const OUT_OF_REACH = "It cannot reach the owner's calendar, mail, or notes.";
+  test.each([
+    ["nothing happened", "typed", [], [NONE, OUT_OF_REACH]],
+    ["the Mac reconnected", "typed", [], [NONE, OUT_OF_REACH]],
+    [
+      "another computer took over",
+      "typed",
+      ["Another app has this conversation now", OUT_OF_REACH],
+      [NONE],
+    ],
+    ["the phone was removed", "phone", [NONE, OUT_OF_REACH], []],
+  ] as const)("knows what it can use after %s", async (happens, from, told, untold) => {
+    const at = await conversation();
+    const release = at.keepBusy();
+    await at.ask(ending, [], [], from);
+    await until(() => at.state("ask") === "active");
+    if (happens.startsWith("another") || happens.startsWith("the Mac")) {
+      const init = { type: "resume", owner: "desktop", ...CARDS };
+      const client = happens.startsWith("another") ? "other-computer" : "client-mac";
+      const other = await connect(at.runtime.port!, "mac", init, client);
+      onCleanup(() => other.close());
+    } else if (from === "phone") at.ledger.revokeAndroidDevice("phone");
+    release();
+    const [first, followUp] = await at.over();
+    // Only what the follow-up itself was told.
+    const news = followUp!.text.slice(followUp!.text.lastIndexOf('"role":"user"'));
+    expect(first!.text).not.toContain(NONE);
+    expect(followUp!.tools.length > 0).toBe(!told.includes(NONE as never));
+    for (const fact of told) expect(news).toContain(fact);
+    for (const fact of untold) expect(news).not.toContain(fact);
+  });
 });

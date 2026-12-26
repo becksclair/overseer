@@ -1511,6 +1511,12 @@ const clientAnalysisSwapCancelledMessageSchema = z.strictObject({
   swapGeneration: z.number().int().min(0).optional(),
 });
 
+/**
+ * What is left of the rights of a request. Suspended: another app took the conversation over, so
+ * the request can follow what it already started, and read or begin nothing new.
+ */
+export type RequestRights = "held" | "suspended" | "over";
+
 export function createControlService(options: ControlServiceOptions = {}) {
   const ownerClock = options.ownerClock ?? new OwnerClock();
   const traceControl = process.env.OVERSEER_ACCEPTANCE_TRACE_CONTROL === "1";
@@ -7064,8 +7070,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         skipDeferredWrap?: boolean;
-        /** Told every tool the request got, also those that wait behind the tool search. */
-        onBound?: (tools: ReadonlySet<string>) => void;
+        /**
+         * Told every tool the request got, also those that wait behind the tool search, and how to
+         * ask later which of its rights are left. That does not depend on whether a run is under way.
+         */
+        onBound?: (tools: ReadonlySet<string>, rights: () => RequestRights) => void;
         voiceSteer?: () => number;
         /**
          * Whether Overseer itself asks for the rest of the request, and the owner has added nothing
@@ -8088,7 +8097,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         },
       };
-      bindOptions?.onBound?.(new Set(registry.tools.map(({ name }) => name)));
+      bindOptions?.onBound?.(new Set(registry.tools.map(({ name }) => name)), () => {
+        if (heldByAsker(expected) || bindOptions.afterCall?.ownerHolds()) return "held";
+        return sameOwner() ? "suspended" : "over";
+      });
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
       const finalBinding =
         procedures && !lookup

@@ -285,7 +285,14 @@ import {
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
-import { missingSources, OWNER_SOURCES, sourceFacts, type OwnerSource } from "./source-facts.ts";
+import {
+  missingSources,
+  NO_TOOLS,
+  OWNER_SOURCES,
+  sourceFacts,
+  type OwnerSource,
+  withoutSources,
+} from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -352,6 +359,7 @@ import {
   type DesktopLookup,
   type OpenAiCallRequest,
   type PreparedSession,
+  type RequestRights,
   type SessionBootstrap,
 } from "./service.ts";
 import type { CallMotion } from "./device-tools.ts";
@@ -447,7 +455,13 @@ type ActiveTask = TaskDispatch & {
    * What the request itself was given, for the follow-up that finishes it. A restart of the daemon
    * leaves none.
    */
-  requestTools?: { binding: OperatorToolBinding; trustTier: TrustTier };
+  requestTools?: {
+    binding: OperatorToolBinding;
+    trustTier: TrustTier;
+    /** All of them, also those that wait behind the tool search. */
+    names: ReadonlySet<string>;
+    rights: () => RequestRights;
+  };
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** The run is a follow-up of Overseer's own, and the owner has added nothing to it. */
@@ -3604,12 +3618,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** By session, what the last turn of its Brain thread had no tool for. Lost with the daemon. */
-  const lackedSources = new Map<string, { generation: number; sources: readonly OwnerSource[] }>();
-  /** What a turn of the owner's own conversation can look at with the tools it was given. */
+  const lackedSources = new Map<
+    string,
+    { generation: number; sources: readonly OwnerSource[]; hadNoTools: boolean }
+  >();
+  /** What a turn of the owner's own conversation can look at with the tools it can use. */
   const turnSourceFacts = (
     sessionId: string,
-    tools: ReadonlySet<string>,
+    bound: ReadonlySet<string>,
     trigger: DaemonToolTrigger | undefined,
+    isSuspended = false,
   ) => {
     if (!isPrivateConversation(sessionId)) return;
     const slots = currentVoice(sessionId)?.ambient?.slots;
@@ -3617,18 +3635,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isDesktopChat =
       trigger !== "read-only" && latestSessionOwner(ledger.database, sessionId) === "desktop";
     const isAway = !service.currentDaemonToolContext(sessionId);
+    // They answer only while the desktop app is connected, which can have left since its request.
+    const tools = isAway ? withoutSources(bound) : bound;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
-    const last = lackedSources.get(sessionId);
+    const known = lackedSources.get(sessionId);
+    const last = known?.generation === generation ? known : undefined;
     const scope = { voiceSessionId: sessionId, threadGeneration: generation };
+    // After a restart nobody knows what the turns before it had.
+    const isUnknown = !last && ledger.brainTranscripts.hasTurns(scope);
     const text = sourceFacts({
       tools,
-      lackedBefore:
-        last?.generation === generation
-          ? last.sources
-          : ledger.brainTranscripts.hasTurns(scope)
-            ? OWNER_SOURCES
-            : [],
+      isSuspended,
+      lackedBefore: last?.sources ?? (isUnknown ? OWNER_SOURCES : []),
+      hadNoToolsBefore: last?.hadNoTools ?? isUnknown,
       connected: {
         calendar: !!options.googleCalendarRead,
         mail: !!options.fastmailRead,
@@ -3648,7 +3668,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return {
       text,
       accepted: () =>
-        void lackedSources.set(sessionId, { generation, sources: missingSources(tools) }),
+        void lackedSources.set(sessionId, {
+          generation,
+          sources: missingSources(tools),
+          hadNoTools: !tools.size,
+        }),
     };
   };
 
@@ -5175,6 +5199,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
             let bound: ReadonlySet<string> = new Set();
+            let rights: (() => RequestRights) | undefined;
             const tools =
               inline && driverOf(operator.target) === "brain"
                 ? undefined
@@ -5192,7 +5217,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     allowVoicePlugins,
                     currentPhoneTrust,
                     {
-                      onBound: (names) => (bound = names),
+                      onBound: (names, left) => {
+                        bound = names;
+                        rights = left;
+                      },
                       voiceSteer: () => claimed.additions?.length ?? 0,
                       isFollowUp: () => claimed.isSentBack === true,
                       ...(allowVoicePlugins &&
@@ -5251,7 +5279,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               )
                 claimed.voiceTools = binding;
               if (driverOf(operator.target) === "brain" && binding && canPromptAgain(claimed))
-                claimed.requestTools = { binding, trustTier: currentTrustTier };
+                claimed.requestTools = {
+                  binding,
+                  trustTier: currentTrustTier,
+                  names: bound,
+                  // The tools of a phone call or of a selected lookup see to their own.
+                  rights: rights ?? (() => "held"),
+                };
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
               const facts =
                 driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
@@ -5715,12 +5749,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isSteer = action.delivery === "steer";
     const followupTrustTier = sessionTrustTier(task.sessionId);
     // They stay the request's own, so they end where its rights end, and know what it already did.
+    const rights =
+      task.requestTools?.trustTier === followupTrustTier ? task.requestTools.rights() : "over";
     const tools = isSteer
       ? task.voiceTools
-      : task.requestTools?.trustTier === followupTrustTier
-        ? task.requestTools.binding
-        : undefined;
+      : rights === "over"
+        ? undefined
+        : task.requestTools?.binding;
     let news: ReturnType<typeof newsForOperator>;
+    let facts: ReturnType<typeof turnSourceFacts>;
     if (!isSteer || !tools) task.foregroundToolsClosed = true;
     try {
       let result: OperatorResult;
@@ -5732,10 +5769,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             reason: "external_phone dispatches cannot run on non-Brain operators",
           };
         } else {
-          const safeAction: Extract<OperatorAction, { kind: "prompt" }> =
-            followupTrustTier === "external_phone"
-              ? { ...action, deviceContext: undefined, background: undefined }
-              : action;
+          // It hears again what its request heard of the sources, or that it has no tools now. An
+          // addition to a run that keeps its tools changes nothing.
+          if (
+            driverOf(operator.target) === "brain" &&
+            followupTrustTier === "owner" &&
+            (!tools || (!isSteer && !task.requiredLookup))
+          )
+            facts = turnSourceFacts(
+              task.sessionId,
+              (rights === "held" && tools && task.requestTools?.names) || new Set(),
+              ledger.delegationForTask(task.sessionId, task.taskId) ? "read-only" : undefined,
+              !!tools && rights === "suspended",
+            );
+          const safeAction: Extract<OperatorAction, { kind: "prompt" }> = {
+            ...action,
+            ...(followupTrustTier === "external_phone"
+              ? { deviceContext: undefined, background: undefined }
+              : facts?.text && {
+                  deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+                }),
+            // Where nothing is said of the owner's sources, because others may be listening.
+            ...(!tools &&
+              !facts?.text &&
+              driverOf(operator.target) === "brain" && { hostNote: NO_TOOLS }),
+          };
           if (safeAction.deviceContext)
             recordTold(task, driverOf(operator.target), [deviceSources(task.sessionId)]);
           result = await operator.dispatch(safeAction, {
@@ -5782,6 +5840,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
           news?.accepted(action.commandId);
+          facts?.accepted();
           (task.acceptedFollowups ??= []).push(action.commandId);
           task.isSentBack = !isSteer;
           if (tools) task.foregroundToolsClosed = false;

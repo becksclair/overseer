@@ -19,10 +19,24 @@ export const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
 /** The sources that none of these tools looks through. */
 export const missingSources = (tools: ReadonlySet<string>) =>
   OWNER_SOURCES.filter((source) => !tools.has(READERS[source]));
+/** The tools without those that look through a source. */
+export function withoutSources(tools: ReadonlySet<string>): ReadonlySet<string> {
+  const left = new Set(tools);
+  for (const reader of Object.values(READERS)) left.delete(reader);
+  return left;
+}
+
+/** What a turn without tools cannot do, for whoever asks. */
+export const NO_TOOLS =
+  "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
+const ONLY_FOLLOWS =
+  "Another app has this conversation now, so the tools of this turn can follow what was already started, but look up or begin nothing new.";
 
 export type TurnSources = {
-  /** Every tool bound to the turn, also those that wait behind a search. */
+  /** Every tool the turn can use, also those that wait behind a search. */
   tools: ReadonlySet<string>;
+  /** It has no use of its tools, except to follow what its request already started. */
+  isSuspended?: boolean;
   /** What the daemon has such a tool for, whether or not this turn got it. */
   connected: Readonly<Record<OwnerSource, boolean>>;
   /** Whether a general worker that the turn starts can read the owner's notes. */
@@ -32,6 +46,8 @@ export type TurnSources = {
    * them if nobody knows.
    */
   lackedBefore: readonly OwnerSource[];
+  /** The last turn of this thread had no use of any tool, or nobody knows. */
+  hadNoToolsBefore: boolean;
   /** Whether Overseer reads the owner's errand lists from the notes. */
   listsInNotes: boolean;
   /** The plugins that a worker can use now, as far as that is known. */
@@ -67,18 +83,25 @@ export function sourceFacts(turn: TurnSources): string | undefined {
   const back = turn.lackedBefore.filter((source) => !missing.includes(source));
   const facts: string[] = [];
 
-  if (unseen.length)
-    facts.push(
-      tools.size
-        ? `This turn has no tool, loaded or deferred, that searches the owner's ${or.format(unseen)}.`
-        : `This turn has no tools, so it cannot look at the owner's ${or.format(unseen)}.`,
-      "What is there is unknown here, not empty.",
-    );
-
-  if (back.length)
-    facts.push(
-      `This turn has tools, loaded or deferred, that search the owner's ${and.format(back)}.`,
-    );
+  if (!tools.size) {
+    facts.push(turn.isSuspended ? ONLY_FOLLOWS : NO_TOOLS);
+    // An earlier turn, or the run that this one finishes, may have read some of it.
+    if (unseen.length)
+      facts.push(
+        `It cannot reach the owner's ${or.format(unseen)}. What this conversation does not already hold of them is unknown here, not empty.`,
+      );
+  } else {
+    if (back.length)
+      facts.push(
+        `This turn has tools, loaded or deferred, that search the owner's ${and.format(back)}.`,
+      );
+    else if (turn.hadNoToolsBefore) facts.push("This turn has tools.");
+    if (unseen.length)
+      facts.push(
+        `This turn has no tool, loaded or deferred, that searches the owner's ${or.format(unseen)}.`,
+        "What is there is unknown here, not empty.",
+      );
+  }
 
   const told = new Set(turn.voiceHas.flatMap(ambientKinds));
   const heard = unseen.filter((source) => told.has(source));

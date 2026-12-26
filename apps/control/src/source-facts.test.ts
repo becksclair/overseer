@@ -9,6 +9,7 @@ import {
   onCleanup,
   outcomes,
   RecordingT3,
+  SETTINGS,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -78,8 +79,21 @@ async function daemon(asker: "phone" | "desktop", setup: { without?: readonly Pa
     ...(brainSubagents && { brainSubagents }),
   } satisfies Partial<OperatorRuntimeOptions>;
   const open = () => start(ledger, new RecordingT3(), true, undefined, undefined, options);
+  /** Starts a daemon on the ledger as it is now, as if this one had ended without a word. */
+  async function openAfterCrash() {
+    const path = join(directory, "crashed.sqlite");
+    ledger.database.run("VACUUM INTO ?", [path]);
+    const left = openLedger("brain", path);
+    onCleanup(() => left.close());
+    const restarted = await start(left, new RecordingT3(), true, undefined, undefined, {
+      ...options,
+      brainSubagents: brainSubagents && workers(left, directory, notes && vault),
+    });
+    onCleanup(() => restarted.runtime.close());
+    return { ledger: left, runtime: restarted.runtime };
+  }
 
-  return { directory, fixture, ledger, open, brainSubagents };
+  return { directory, fixture, ledger, open, openAfterCrash, brainSubagents };
 }
 
 function workers(ledger: Ledger, directory: string, notesFolder?: string) {
@@ -155,6 +169,10 @@ async function installPlugin(
 
 const BACK =
   "This turn has tools, loaded or deferred, that search the owner's calendar, mail, and notes.";
+const NO_TOOLS =
+  "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
+const OUT_OF_REACH =
+  "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
 const factsOf = (deviceContext: string) => deviceContext.split("\n\n").slice(1).join("\n\n");
 
 /** Types one request and returns what the Brain was told about the turn it runs in. */
@@ -306,7 +324,8 @@ describe("what a turn knows about the sources it has", () => {
       expect(tools).toEqual([]);
       expect(deviceContext).toEndWith(
         [
-          `This turn has no tools, so it cannot look at the owner's calendar, mail, or notes. ${NOT_EMPTY}`,
+          NO_TOOLS,
+          OUT_OF_REACH,
           "The Overseer desktop app, where this chat gets tools for the calendar, mail, and notes, is not connected now.",
         ].join(" "),
       );
@@ -352,5 +371,135 @@ describe("what a turn knows about the sources it has", () => {
       await runtime.close();
       ledger.close();
     }
+  });
+});
+
+/** Asks for something that fails at once, so that Overseer asks for it again on the same thread. */
+const FAILS = "(no reply)";
+/** What the Brain keeps of each prompt it took, to trace afterwards what a turn was told. */
+const recorded = (ledger: Ledger, commandId: string) =>
+  ledger.database
+    .query<{ payload: string }, [string]>(
+      `SELECT payload FROM brain_transcript_entries
+       WHERE kind = 'admission' AND payload ->> '$.commandId' = ?`,
+    )
+    .get(commandId)?.payload;
+
+describe("what a follow-up knows about the sources", () => {
+  test.each(["phone", "desktop"] as const)(
+    "with the tools of its request, the same as the request (%s)",
+    async (asker) => {
+      const { fixture, ledger, open } = await daemon(asker, { without: ["mail"] });
+      const { runtime } = await open();
+      const source = asker === "phone" ? "android" : "desktop";
+      const control = await connect(runtime.port!, "chat", { type: "start", owner: source });
+      try {
+        control.send({ ...task("chat", control.epoch, "c1", FAILS), source });
+        await until(() => outcomes(ledger, "chat").length === 1);
+        const [first, retry] = fixture.requests;
+        expect(retry!.tools).toEqual(first!.tools);
+        expect(factsOf(first!.deviceContext)).toContain("no tool, loaded or deferred");
+        expect(factsOf(retry!.deviceContext)).toBe(factsOf(first!.deviceContext));
+      } finally {
+        control.close();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test("the desktop app left meanwhile, so what only it can read is out of reach", async () => {
+    const { fixture, ledger, open } = await daemon("desktop");
+    const { runtime } = await open();
+    const app = { type: "start", owner: "desktop" };
+    const control = await connect(runtime.port!, "chat", app, "computer");
+    try {
+      fixture.pause({ after: 0 });
+      control.send(task("chat", control.epoch, "c1", FAILS));
+      await fixture.paused();
+      control.close();
+      await until(() => !runtime.appConnected("chat"));
+      fixture.resume();
+      await until(() => outcomes(ledger, "chat").length === 1);
+      const [first, retry] = fixture.requests;
+      expect(factsOf(first!.deviceContext)).toBe("");
+      expect(retry!.tools).toEqual(first!.tools);
+      expect(factsOf(retry!.deviceContext)).toContain(
+        "The Overseer desktop app, where this chat gets tools for the calendar and mail, is not connected now.",
+      );
+      const again = await connect(runtime.port!, "chat", { ...app, type: "resume" }, "computer");
+      onCleanup(() => again.close());
+      again.send(task("chat", again.epoch, "c2", "And tomorrow?"));
+      await until(() => outcomes(ledger, "chat").length === 2);
+      expect(factsOf(fixture.requests.at(-1)!.deviceContext)).toBe(BACK);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test.each([
+    ["phone", "This turn has tools. This turn has no tool, loaded or deferred, that searches"],
+    ["desktop", BACK],
+  ] as const)(
+    "after a crash it has no tools, says so, and the next turn has them again (%s)",
+    async (asker, again) => {
+      const { fixture, ledger: before, open, openAfterCrash } = await daemon(asker);
+      const { runtime: crashes } = await open();
+      const source = asker === "phone" ? "android" : "desktop";
+      const gone = await connect(crashes.port!, "chat", { type: "start", owner: source });
+      fixture.pause({ after: 0 });
+      gone.send({ ...task("chat", gone.epoch, "c1", "Am I free this afternoon?"), source });
+      await fixture.paused();
+      const asked = fixture.requests.length;
+      const { ledger, runtime } = await openAfterCrash();
+      gone.close();
+      await crashes.close();
+      before.close();
+      fixture.resume();
+
+      await until(() => outcomes(ledger, "chat").length === 1);
+      const retry = fixture.requests[asked]!;
+      expect(retry.lastUserText).toContain("Your last attempt at this ended");
+      expect(retry.tools).toEqual([]);
+      expect(factsOf(retry.deviceContext)).toStartWith(`${NO_TOOLS} ${OUT_OF_REACH}`);
+      expect(factsOf(retry.deviceContext)).not.toContain("spawn_agent");
+      expect(recorded(ledger, "c1:retry")).toContain(NO_TOOLS);
+
+      const control = await connect(runtime.port!, "chat", { type: "resume", owner: source });
+      onCleanup(() => control.close());
+      const ask = async (id: string) => {
+        const count = outcomes(ledger, "chat").length;
+        control.send({ ...task("chat", control.epoch, id, `Question ${id}`), source });
+        await until(() => outcomes(ledger, "chat").length === count + 1);
+        return fixture.requests.at(-1)!;
+      };
+      const next = await ask("next");
+      expect(next.tools).toContain("tool_search");
+      expect(factsOf(next.deviceContext)).toStartWith(again);
+      expect(recorded(ledger, "next")).not.toContain(NO_TOOLS);
+      // Once is enough.
+      expect(factsOf((await ask("later")).deviceContext)).not.toContain("This turn has tools");
+    },
+  );
+
+  test("a public persona hears that it has no tools, and nothing of the owner's things", async () => {
+    const { fixture, ledger: before, open, openAfterCrash } = await daemon("desktop");
+    const settings = { ...SETTINGS, persona_id: "kate-public" };
+    before.startSessionConnection("chat", "openai", "desktop", settings);
+    const { runtime: crashes } = await open();
+    const gone = await connect(crashes.port!, "chat", { type: "resume", owner: "desktop" });
+    fixture.pause({ after: 0 });
+    gone.send(task("chat", gone.epoch, "c1", "Is anything on this afternoon?"));
+    await fixture.paused();
+    const { ledger } = await openAfterCrash();
+    gone.close();
+    await crashes.close();
+    before.close();
+    fixture.resume();
+
+    await until(() => outcomes(ledger, "chat").length === 1);
+    expect(recorded(ledger, "c1:retry")).toContain(NO_TOOLS);
+    expect(recorded(ledger, "c1:retry")).not.toContain("the owner's calendar");
   });
 });
