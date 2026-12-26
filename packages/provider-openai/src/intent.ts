@@ -1452,13 +1452,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         return [];
       }
     };
+    let hasVerdict = false;
+    const giveVerdict = (verdict: JobsVerdict | undefined) => {
+      hasVerdict = true;
+      stoppable?.onVerdict(verdict);
+    };
     const tellVerdict = (
       answers: Awaited<ReturnType<typeof judgeJobs>>,
       changed?: (verdict: JobsVerdict) => Partial<JobsVerdict>,
     ) => {
       if (!stoppable) return;
       const verdict = jobsVerdict(stoppable.jobs, answers);
-      stoppable.onVerdict(verdict && { ...verdict, ...changed?.(verdict) });
+      giveVerdict(verdict && { ...verdict, ...changed?.(verdict) });
     };
     const judgedJobs = listed ? judgeJobs() : undefined;
     try {
@@ -1729,7 +1734,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         // As with any stop that cannot be judged, she asks. There can be one beside a correction
         // whatever that is taken for.
         if (!aboutJobs?.[0])
-          stoppable?.onVerdict({
+          giveVerdict({
             chance: 1,
             which: "unclear",
             asksMore: false,
@@ -1870,8 +1875,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         instant.confidence >= DESKTOP_PHRASE_MIN_CONFIDENCE
       )
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
-      // What sounds like a stop may only be for her to be quiet, or be said to somebody else.
-      if (choice === "cancel" && stoppable && !listed) tellVerdict(await judgeJobs());
+      // What sounds like a stop may only be for her to be quiet, or be said to somebody else. A
+      // verdict that was given came from somebody who knows what is saved, even if it is open.
+      if (choice === "cancel" && stoppable && !hasVerdict) tellVerdict(await judgeJobs());
       return choice as TurnIntent;
     } catch (error) {
       // After a Reset nothing is left to tell anybody.
