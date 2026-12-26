@@ -51,14 +51,15 @@ const recalled = z.object({
   omitted: z.array(z.object({ count: z.number().int().nonnegative() })).optional(),
   items: z.array(
     z.object({
-      text: z.string(),
       domain: z.string(),
       owner: z.string().nullable(),
-      claim_id: z.string().nullish(),
-      derivation: z.string().nullish(),
+      // Whose it is decides about the whole answer. The rest concerns one memory alone.
+      text: z.string().optional().catch(undefined),
+      claim_id: z.string().optional().catch(undefined),
+      derivation: z.string().optional().catch(undefined),
       /** When the newest of its sources was said. */
-      mentioned_at: z.string().nullish(),
-      source_fact_ids: z.array(z.string()).nullish(),
+      mentioned_at: z.string().optional().catch(undefined),
+      source_fact_ids: z.array(z.string()).catch([]),
     }),
   ),
 });
@@ -138,6 +139,7 @@ const recallBytes = 2 * 1024 * 1024;
 // JSON can expand a byte to a six-byte escape before evidence is added.
 const reducedRecallLimit = Math.floor(recallBytes / (6 * captureBytes));
 
+type Found = z.infer<typeof recalled>["items"][number];
 type Shown = {
   claim: Claim;
   /** The request that saved it, if this daemon did, and when it was said. */
@@ -145,9 +147,12 @@ type Shown = {
 };
 
 // Verbatim claims can include Collective's store._envelope. Its byline and
-// record are untrusted presentation data, never evidence of authority.
-function displayClaim(found: z.infer<typeof recalled>["items"][number], peer: string): Shown {
-  const item = { text: found.text, domain: found.domain, owner: found.owner };
+// record are untrusted presentation data, never evidence of authority. A memory that cannot be read
+// is left out.
+function displayClaim(found: Found, peer: string): Shown | undefined {
+  const { text: whole, domain, owner } = found;
+  if (whole === undefined) return;
+  const item = { text: whole, domain, owner };
   if (!item.text.startsWith("SOURCE PROVENANCE\n"))
     return {
       claim: {
@@ -157,14 +162,14 @@ function displayClaim(found: z.infer<typeof recalled>["items"][number], peer: st
       },
     };
   const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
-  if (!header) throw unavailable();
+  if (!header) return;
   let record: Record<string, unknown>;
   try {
     record = JSON.parse(header[1]!);
   } catch {
-    throw unavailable();
+    return;
   }
-  if (!record || typeof record !== "object" || Array.isArray(record)) throw unavailable();
+  if (!record || typeof record !== "object" || Array.isArray(record)) return;
   const text = item.text.slice(header[0].length);
   // Others write to these banks too. Only what this daemon saved has a line that names its sources.
   const isOwn = record.system === "overseer" && (record.author === "bex" || record.author === peer);
@@ -439,29 +444,34 @@ export class CollectiveMemory {
     )
       throw unavailable();
 
-    const shown = result.items.map((item) => displayClaim(item, peer));
+    const shown = result.items.flatMap((found) => {
+      const readable = displayClaim(found, peer);
+      return readable ? { ...readable, found } : [];
+    });
     const spoken = this.receipts?.spoken(shown.flatMap(({ saved }) => saved ?? []));
     for (const { claim, saved } of shown) if (saved && spoken?.has(saved.id)) claim.heard = true;
-    const claims = shown.map(({ claim }) => claim);
-    const byId = new Map(result.items.map(({ claim_id }, index) => [claim_id, claims[index]!]));
+    const byId = new Map(shown.map(({ claim, found }) => [found.claim_id, claim]));
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
-      results: claims,
+      results: shown.map(({ claim }) => claim),
       /**
        * The same for a call, with each summary of a single result replaced by that result. A long
        * one can be cut there before it comes to what the summary says, so then both stay.
        */
       distinct: [
         ...new Set(
-          result.items.map(({ source_fact_ids: from }, index) => {
-            const only = from?.length === 1 ? byId.get(from[0]!) : undefined;
-            return only && only.text.length <= WHOLE_MEMORY_CHARS ? only : claims[index]!;
+          shown.map(({ claim, found: { source_fact_ids: from } }) => {
+            const only = from.length === 1 ? byId.get(from[0]!) : undefined;
+            return only && only.text.length <= WHOLE_MEMORY_CHARS ? only : claim;
           }),
         ),
       ],
       truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
-      omitted: result.omitted?.reduce((total, entry) => total + entry.count, 0) ?? 0,
+      omitted: (result.omitted ?? []).reduce(
+        (total, entry) => total + entry.count,
+        result.items.length - shown.length,
+      ),
       privateOnly: !result.domains.includes("shared"),
     };
   }

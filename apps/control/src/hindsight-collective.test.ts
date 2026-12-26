@@ -1132,6 +1132,30 @@ test("a summary stays beside a source that is too long to be told whole", async 
   await memory.close();
 });
 
+test("a memory that cannot be read is left out and counted, and the others come", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, [
+    "The first",
+    "SOURCE PROVENANCE\nno header",
+    "SOURCE PROVENANCE\n{\nSynthetic byline.\nORIGINAL CONTENT\nThe third",
+    "SOURCE PROVENANCE\n[]\nSynthetic byline.\nORIGINAL CONTENT\nThe fourth",
+    "The last",
+  ]);
+  response.items.splice(1, 0, { ...own, text: 7 } as never);
+  Object.assign(response.items.at(-1)!, { claim_id: 7, mentioned_at: 7, source_fact_ids: "f1" });
+  const bound = memory.bind(binding);
+  const reply = await bound.invoke("memory_recall", { query });
+  if (reply.kind !== "recall") throw new Error(reply.kind);
+  expect(reply.value.results.map(({ text }) => text)).toEqual(["The first", "The last"]);
+  expect(reply.value.page).toMatchObject({ partial: true, more: false, omitted: 4 });
+  expect(await memory.recallBackground(query)).toHaveLength(2);
+
+  // Whose it is still decides about everything, also for one that cannot be read.
+  response.items[1]!.owner = "kate";
+  expect(await bound.invoke("memory_recall", { query })).toMatchObject({ kind: "unavailable" });
+  await memory.close();
+});
+
 test("verbatim provenance neither grants access nor consumes an embedded user marker", async () => {
   using source = setup();
   const body = "Synthetic note\nORIGINAL CONTENT\ncorrected";
