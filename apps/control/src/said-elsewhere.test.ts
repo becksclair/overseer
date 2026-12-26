@@ -603,7 +603,7 @@ describe("size", () => {
     // It can hold outside words that its labels do not name.
     {
       sources: [],
-      origin: "may repeat something from outside whose source was not recorded",
+      origin: "may repeat something from outside that is not named here",
     },
   ])(
     "a recap of a call that heard outside text is told as that: $origin",

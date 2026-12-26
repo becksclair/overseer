@@ -1371,15 +1371,25 @@ export const isNamedRecap = ({ kind, trust, sources }: Origin): boolean =>
   isRecap(kind) && trust !== "fenced_phone_caller" && sources !== undefined && areNamed(sources);
 
 const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
-  en: "may repeat something from outside whose source was not recorded",
-  "es-ES": "puede repetir algo de fuera cuya fuente no quedó registrada",
+  en: "may repeat something from outside that is not named here",
+  "es-ES": "puede repetir algo de fuera que no se nombra aquí",
 };
+/** Of a recap the sources that were read on its call, without those that the call only held. */
+const readOnCall = ({ kind, trust, sources }: Origin): Origin => ({
+  kind,
+  trust,
+  sources:
+    isRecap(kind) && sources && areNamed(sources)
+      ? sources.filter(({ isCarried }) => !isCarried)
+      : sources,
+});
 /**
- * What a recap draws on, as far as it can say. One can be outside text without naming anything
- * outside, because its call was told more than its labels hold, and then it says that instead.
+ * What a recap draws on, as far as it can say. Nearly every call is given a calendar and what the
+ * last calls drew on, so naming all that would say the same of each recap. One that is outside text
+ * only through what its call was given says no more than that.
  */
 const originsOf = (pointer: Origin, locale: VoiceLocale): string[] => {
-  const sources = pointerSources(pointer);
+  const sources = pointerSources(readOnCall(pointer));
   if (!areNamed(sources))
     return isUntrustedPointerTrust(pointer.trust) ? [UNNAMED_OUTSIDE[locale]] : [];
   const kinds = new Set(sources.map(({ kind }) => kind));

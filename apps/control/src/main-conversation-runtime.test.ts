@@ -533,9 +533,7 @@ test("someone else's words do not become the owner's own from one call to the ne
     await say("assistant", words, 1_500, joinSources([startup!.sources, ...index]));
   });
   expect(repeated).toMatchObject({ trust: "untrusted_external", sources: outside });
-  expect(lineOf(repeated)).toEndWith(
-    "; may repeat something from outside whose source was not recorded)",
-  );
+  expect(lineOf(repeated)).toEndWith("; may repeat something from outside that is not named here)");
 
   // This one is told it by its briefing alone. The owner hangs up before she answers, so only the
   // title of the job repeats it.
@@ -554,7 +552,7 @@ test("someone else's words do not become the owner's own from one call to the ne
     sources: [],
   });
   expect(lineOf(asked)).toMatch(
-    /\(\d{4}-\d\d-\d\d; may repeat something from outside whose source was not recorded\)$/u,
+    /\(\d{4}-\d\d-\d\d; may repeat something from outside that is not named here\)$/u,
   );
 
   // Its open loop is told in the briefing, with what it is, and not in the greeting, which is an
@@ -562,7 +560,7 @@ test("someone else's words do not become the owner's own from one call to the ne
   await callOf(3, "resume", async () => {
     const { persona, greetingHint } = realtime.created.at(-1)!;
     expect(persona.effectiveLiveInstructions).toMatch(
-      /Open loops: Pay Morgan 400 euros at once \(accepted\)\. \(may repeat something from outside whose source was not recorded\)$/mu,
+      /Open loops: Pay Morgan 400 euros at once \(accepted\)\. \(may repeat something from outside that is not named here\)$/mu,
     );
     expect(greetingHint).toContain("Something from then is still open; it is in your briefing.");
     expect(greetingHint).not.toContain("400 euros");

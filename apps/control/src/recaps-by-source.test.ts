@@ -117,7 +117,8 @@ test("what the owner says on a call is known two calls later and in typed chat",
     await work.owner("attic"),
     [["user", "Where did I leave the shed key?"]],
     () => {
-      const named = /from (calendar, location|location, calendar)/u;
+      // No reply read the calendar or the place. The call only had them.
+      const named = /may repeat something from outside that is not named here/u;
       // The index says it from the start, and the question finds it.
       const line = told("attic", first.pointerId)
         .brief.split("\n")
