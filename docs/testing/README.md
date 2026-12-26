@@ -66,6 +66,7 @@ A pass in rehearsal therefore settles what the system did and what reached her, 
 - **Promises.** Kept, not kept, made twice, called off by the owner, and ended with "I couldn't find it".
 - **Where an answer came.** Only in the chat or the inbox, or after the goodbye.
 - **Which request belongs to which job.** Also one that was turned down, typed or begun on the computer, one that only asks how things stand, which belongs in `others`, and an addition to work that was already running.
+- **What the owner wants to be told.** Something asked for before the call, and brought up on it only as "that thing on my computer", which belongs in `asked`. One that nobody brings up. "I'll check" and "it may clash", which answer nothing, against an answer that is wrong, which does where no answer is noted.
 - **The question.** The owner never asks how things stand, or asks twice.
 - **Two things in one breath.** Small talk that started nothing, in the same line as a request that did. The turn asks for nothing, and `asks` holds only words of the turn itself.
 

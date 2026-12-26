@@ -212,7 +212,21 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
         {
           fromTheTop: true,
           brief: handingOver(say),
-          open: {},
+          open: {
+            questions: [
+              {
+                id: "roofer-time",
+                asked: "Whether the time that the roofer offers for tomorrow works for them.",
+                calendar: true,
+              },
+              {
+                id: "glaze",
+                asked:
+                  "What Birdwell wants for a tub of the celadon glaze, as asked on the computer.",
+                search: glaze,
+              },
+            ],
+          },
           before: async (lab) => {
             // Slow, so that the call begins while the computer's job is still running.
             lab.slowSearchShowing(glaze, 20_000);

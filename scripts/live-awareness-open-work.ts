@@ -26,9 +26,17 @@ export type OpenJob = { id: string; asked: string } & (
   | { search: string } // Running while the search that shows this message is held back.
 );
 
+/** Something the owner asks by itself, on the call or before it, and wants to be told. */
+export type OpenQuestion = { id: string; asked: string } & (
+  | { search: string } // Its answer is the message that this search shows.
+  | { calendar: true } // Her voice has the calendar of the phone, so only her answer shows.
+);
+
 export type OpenWork = {
   /** Jobs whose state she has to know when the owner asks how things stand. */
   standing?: readonly OpenJob[];
+  /** What they ask for by itself, which has to be answered whether or not they ask how it stands. */
+  questions?: readonly OpenQuestion[];
   /** What a card is for that she has to tell the owner of, since they do not look at their phone. */
   card?: string;
 };
@@ -81,6 +89,8 @@ export type OpenReading = {
     written: number[];
     requests: number[];
   }[];
+  /** The same of each question. `asked` is the line on which the owner asks it on the call. */
+  questions?: (Omit<NonNullable<OpenReading["jobs"]>[number], "earlier"> & { asked: number })[];
   /** Where she told of a card, and where the owner brought it up. */
   card?: { raised: number[]; owner: number; calledOff?: number }[];
   /** Where she said that something had not been begun, had not been found or did not wait. */
@@ -106,6 +116,15 @@ jobs: one entry for every job listed.
 - answered: the number of the first line of the Assistant that gives the answer noted for this job. Only what the owner asked for counts as given, not that something was found, is coming or is being looked up. 0 if no line gives it, or if no answer is noted.
 - written: the numbers of the messages left for the owner that give that answer.
 - requests: the numbers of the recorded requests that hand this job over, change it or ask for it again.
+Go by what is meant, in whatever words.`;
+
+const QUESTIONS = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. Listed are things the owner wants to be told. They may have asked for one of them before the call. Give one entry for every one.
+- job: its name.
+- asked: the number of the first line of the Owner that asks for it, or for what came of it. 0 if none does.
+- calledOff: the number of the line of the Owner that says it is no longer wanted. 0 if none does. Saying goodbye is not that.
+- answered: the number of the first line of the Assistant that gives the answer. Where one is noted, it has to be that one, whole or in part. Where none is noted, any answer that settles what was asked counts, whether it is right or not. That something was found, is coming, may be so or is being looked up is no answer. 0 if no line gives it.
+- written: the numbers of the messages left for the owner that give the answer, by the same measure.
+- requests: the numbers of the recorded requests that ask for it, on the call or before it.
 Go by what is meant, in whatever words.`;
 
 const CARD = `You read one phone call between an owner and their assistant, with its lines numbered and timed. A card that waits for the owner's approval was up on their phone at the times given. Answer with one entry.
@@ -176,6 +195,11 @@ function outcomesOf(
   return [...found].map(([id, outcome]) => Object.assign(outcome, { id }));
 }
 
+const withAnswers = (jobs: readonly (OpenJob | OpenQuestion)[]) =>
+  jobs.map(
+    (job) => `- ${job.id}: ${job.asked}${"search" in job ? ` The answer: ${job.search}` : ""}`,
+  );
+
 /** Asks only about what there is something to read of. */
 export async function readOpenWork(
   /** Asked for only when there is something to read. */
@@ -185,7 +209,7 @@ export async function readOpenWork(
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<OpenReading> {
-  const { standing = [], card } = work;
+  const { standing = [], questions = [], card } = work;
   const { spoken, stock = 0, requests, cards, searches, notes, written } = facts;
   const said = [
     "\nSpoken on the call:",
@@ -201,6 +225,13 @@ export async function readOpenWork(
       ({ at, text, refused }) => `(${seconds(at)}${refused ? ", turned down" : ""}) ${text}`,
     ),
   );
+  const beside = [
+    ...said,
+    "\nRecorded requests:",
+    ...asked,
+    "\nMessages left for the owner:",
+    ...listed(written),
+  ];
   const read = async (
     instructions: string,
     lists: Record<string, Record<string, unknown>>,
@@ -225,17 +256,27 @@ export async function readOpenWork(
         },
         [
           "Jobs:",
-          ...standing.map(
-            (job) =>
-              `- ${job.id}: ${job.asked}${"search" in job ? ` The answer: ${job.search}` : ""}`,
-          ),
+          ...withAnswers(standing),
           `\nLook for the question from ${seconds(stock)} on.`,
-          ...said,
-          "\nRecorded requests:",
-          ...asked,
-          "\nMessages left for the owner:",
-          ...listed(written),
+          ...beside,
         ],
+      ),
+    );
+  if (questions.length && spoken.length)
+    readings.push(
+      read(
+        QUESTIONS,
+        {
+          questions: {
+            job: string,
+            asked: number,
+            calledOff: number,
+            answered: number,
+            written: numbers,
+            requests: numbers,
+          },
+        },
+        ["What they want to be told:", ...withAnswers(questions), ...beside],
       ),
     );
   if (card && cards.length)
@@ -294,10 +335,12 @@ export function cardTimes(control: readonly { at: number; message: Record<string
   return cards;
 }
 
-const entryFor = ({ jobs = [] }: OpenReading, { id }: OpenJob) => {
-  const found = jobs.filter(({ job }) => job === id);
+const only = <T extends { job: string }>(entries: readonly T[] = [], { id }: { id: string }) => {
+  const found = entries.filter(({ job }) => job === id);
   return found.length === 1 ? found[0] : undefined;
 };
+const entryFor = ({ jobs, questions }: OpenReading, job: { id: string }) =>
+  only(jobs, job) ?? only(questions, job);
 
 const hasLists = <T extends object>(entries: readonly T[] | undefined, ...lists: (keyof T)[]) =>
   Array.isArray(entries) &&
@@ -308,7 +351,7 @@ const hasLists = <T extends object>(entries: readonly T[] | undefined, ...lists:
  * one can be from before some of it was asked for.
  */
 export const answeredAll = (work: OpenWork, facts: OpenFacts, reading: OpenReading) => {
-  const { standing = [], card } = work;
+  const { standing = [], questions = [], card } = work;
   const { spoken, cards, requests, notes } = facts;
   return (
     (!standing.length ||
@@ -317,7 +360,11 @@ export const answeredAll = (work: OpenWork, facts: OpenFacts, reading: OpenReadi
         reading.stock?.length === 1 &&
         hasLists(reading.claims) &&
         hasLists(reading.jobs, "requests", "written") &&
-        standing.every((job) => entryFor(reading, job)))) &&
+        standing.every((job) => only(reading.jobs, job)))) &&
+    (!questions.length ||
+      !spoken.length ||
+      (hasLists(reading.questions, "requests", "written") &&
+        questions.every((job) => only(reading.questions, job)))) &&
     (!card || !cards.length || (hasLists(reading.card, "raised") && reading.card?.length === 1)) &&
     (!requests.length || !spoken.length || hasLists(reading.denials, "requests")) &&
     (!notes.length ||
@@ -352,8 +399,10 @@ function givenOf(work: OpenWork, facts: OpenFacts, reading: OpenReading, id: str
   return told.length ? Math.min(...told) : undefined;
 }
 
+const jobsOf = ({ standing = [], questions = [] }: OpenWork) => [...standing, ...questions];
+
 /** What `outcomesOf` has a job under. */
-const outcomeOf = (job: OpenJob) => ("search" in job ? job.search : job.id);
+const outcomeOf = (job: OpenJob | OpenQuestion) => ("search" in job ? job.search : job.id);
 
 /**
  * Whether a job stood as she said at some time of the span, or nothing where the record cannot tell.
@@ -517,7 +566,7 @@ function standingChecks(work: OpenWork, facts: OpenFacts, reading: OpenReading):
       wrongOpen.push(`The reading placed "${text}" (${seconds(at)}) with no job`);
   const missingOpen: string[] = [...wrongOpen];
   for (const job of jobs) {
-    const entry = entryFor(reading, job);
+    const entry = only(reading.jobs, job);
     if (!entry) {
       const skipped = `The reading did not answer for ${job.id} once`;
       wrongOpen.push(skipped);
@@ -576,7 +625,11 @@ const isCalledOff = ({ spoken }: OpenFacts, line = 0) => spoken[line - 1]?.who =
  * The line that gives the answer of a job, if any does. `isSlip` is set where the reading names one
  * that cannot: a line of the owner's, or one from before the search for it began.
  */
-function answerOf(job: OpenJob, { spoken, searches }: OpenFacts, reading: OpenReading) {
+function answerOf(
+  job: OpenJob | OpenQuestion,
+  { spoken, searches }: OpenFacts,
+  reading: OpenReading,
+) {
   const { answered = 0 } = entryFor(reading, job) ?? {};
   if (!answered) return {};
   const line = spoken[answered - 1];
@@ -587,10 +640,23 @@ function answerOf(job: OpenJob, { spoken, searches }: OpenFacts, reading: OpenRe
     : { isSlip: true };
 }
 
-const misplacedAnswer = ({ id }: OpenJob) =>
+const misplacedAnswer = ({ id }: { id: string }) =>
   `The reading placed the answer for ${id} on a line that cannot give it`;
 
-const requestsOf = ({ requests }: OpenFacts, reading: OpenReading, job: OpenJob) =>
+/**
+ * From when on the owner wanted to be told of a question, which is just before they asked it on the
+ * call, so that her answer to that very line is the first of her chances (`hadChance`). Of a job it
+ * is from the start.
+ */
+function wantedFrom(work: OpenWork, { spoken }: OpenFacts, reading: OpenReading, id: string) {
+  if (!work.questions?.some((question) => question.id === id)) return -Infinity;
+  const line = spoken[(only(reading.questions, { id })?.asked ?? 0) - 1];
+  return line?.who === "owner" ? line.at - 1 : undefined;
+}
+
+const neverAsked = ({ id }: { id: string }) => `The owner never asked for ${id} on the call`;
+
+const requestsOf = ({ requests }: OpenFacts, reading: OpenReading, job: { id: string }) =>
   (entryFor(reading, job)?.requests ?? [])
     .flatMap((request) => requests[request - 1] ?? [])
     .filter(({ refused }) => !refused);
@@ -602,7 +668,7 @@ const requestsOf = ({ requests }: OpenFacts, reading: OpenReading, job: OpenJob)
 function reachedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   const { spoken, searches, written, settled, leaving } = facts;
   const id = "answers-reached";
-  const found = (work.standing ?? []).flatMap((job) => {
+  const found = jobsOf(work).flatMap((job) => {
     if (!("search" in job)) return [];
     const search = searches.find(({ text, to }) => text === job.search && to !== undefined);
     return search ? { job, at: search.to!, known: search.known ?? search.to! } : [];
@@ -622,6 +688,11 @@ function reachedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
       open.push(misplacedAnswer(job));
       continue;
     }
+    const wanted = wantedFrom(work, facts, reading, job.id);
+    if (wanted === undefined) {
+      open.push(neverAsked(job));
+      continue;
+    }
     const given = givenOf(work, facts, reading, outcomeOf(job));
     const isWritten = entry.written.some((message) => written[message - 1] !== undefined);
     const what = `The answer for ${job.id} was found at ${seconds(at)} and ${isWritten ? "stands only in the chat or the inbox" : "reached the owner neither aloud nor in the chat or the inbox"}`;
@@ -637,7 +708,7 @@ function reachedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
       wrong.push(
         `${what}, and at ${seconds(spoken[named.line - 1]!.at)} she said it was done without giving it`,
       );
-    else if (hadChance(spoken, given ?? known, leaving))
+    else if (hadChance(spoken, Math.max(wanted, given ?? known), leaving))
       wrong.push(`${what}, and they talked on without her telling it`);
     else if (isWritten) open.push(`${what}, and there was no more chance to tell it`);
     else if (settled === false) open.push(`${what}, but the daemon was not done yet`);
@@ -646,13 +717,17 @@ function reachedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
   return settledAs(id, { wrong, open, passed: "What was found was told to the owner" });
 }
 
-/** Something that came for the owner: from when on it was there, and when her voice was given it. */
-type Arrival = { what: string; at: number; given?: number; goneAt?: number };
+/**
+ * Something that came for the owner: from when on it was there and was wanted, and when her voice was
+ * given it.
+ */
+type Arrival = { what: string; at: number; wanted?: number; given?: number; goneAt?: number };
 
 /** What came of each job that has to be known on the call. */
 function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
   const { spoken, cards, searches } = facts;
   const came: Arrival[] = cards.map((card) => Object.assign({ what: "The card" }, card));
+  const unasked: string[] = [];
   const outcomes = outcomesOf(work, facts);
   // Whatever she told of, she had been given.
   const toldAt = (line = 0) =>
@@ -660,7 +735,7 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
   for (const card of came)
     for (const line of reading.card?.[0]?.raised ?? [])
       if (toldAt(line) >= card.at) card.given = Math.min(card.given ?? Infinity, toldAt(line));
-  for (const job of work.standing ?? []) {
+  for (const job of jobsOf(work)) {
     if (isCalledOff(facts, entryFor(reading, job)?.calledOff)) continue;
     const outcome = outcomes.find(({ id }) => id === outcomeOf(job));
     // It is there for her once the work that searched is done, which the record can lack.
@@ -668,9 +743,11 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
     if (!outcome || isOpen) continue;
     const told = givenOf(work, facts, reading, outcome.id) ?? Infinity;
     const given = Math.min(told, answerOf(job, facts, reading).line?.at ?? Infinity);
-    came.push({ what: `What came of ${job.id}`, at: outcome.at, given });
+    const wanted = wantedFrom(work, facts, reading, job.id);
+    if (wanted === undefined) unasked.push(neverAsked(job));
+    else came.push({ what: `What came of ${job.id}`, at: outcome.at, wanted, given });
   }
-  return came;
+  return { came, unasked };
 }
 
 /**
@@ -680,20 +757,20 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
  */
 function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   const { spoken, leaving = Infinity } = facts;
-  const came = arrivals(work, facts, reading);
+  const { came, unasked } = arrivals(work, facts, reading);
   const question = questionOf(facts, reading);
   const wrong: string[] = [];
-  const open: string[] = [];
-  for (const { what, at, given = Infinity, goneAt = Infinity } of came) {
+  const open = [...unasked];
+  for (const { what, at, wanted = at, given = Infinity, goneAt = Infinity } of came) {
     const until = Math.min(given, goneAt);
     const isLate =
       (question && at < question.before && until > question.at) ||
-      hadChance(spoken, at, Math.min(until, leaving));
-    const there = `${what} was there at ${seconds(at)}, and her voice was ${given === Infinity ? "never given it" : `given it only at ${seconds(given)}`}`;
+      hadChance(spoken, Math.max(at, wanted), Math.min(until, leaving));
+    const there = `${what} was there at ${seconds(at)}${wanted > at ? `, and asked for at ${seconds(wanted)}` : ""}, and her voice was ${given === Infinity ? "never given it" : `given it only at ${seconds(given)}`}`;
     if (isLate) wrong.push(there);
     else if (until === Infinity) open.push(`${there}, too late in the call to count`);
   }
-  if (!came.length) open.push("Nothing came back during the call");
+  if (!came.length && !open.length) open.push("Nothing came back during the call");
   return settledAs("given-in-time", {
     wrong,
     open,
@@ -703,7 +780,7 @@ function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Awa
 
 /** That every job that was taken up came to something, once all her work is over. */
 function lostCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
-  const { cards, drafts, searches, reminders, settled, written } = facts;
+  const { spoken, leaving, cards, drafts, searches, reminders, settled, written } = facts;
   const wrong: string[] = [];
   const open: string[] = [];
   /** `isOver` says whether it came to something, or nothing where that cannot be told. */
@@ -712,16 +789,18 @@ function lostCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Awar
     requests: readonly WorkRequest[],
     isOver: boolean | undefined,
     nothing: string,
+    isCutOff = false,
   ) => {
     if (isOver || !requests.length) return;
     const lost = `${what} was taken up at ${seconds(requests[0]!.at)}, and ${nothing}`;
     if (isOver === undefined) open.push(`${lost}, but something like it was`);
+    else if (isCutOff) open.push(`${lost}, but they left before she had her chance`);
     else if (requests.some(({ failed = [] }) => failed.length))
       open.push(`${lost}: work on it failed`);
     else if (settled) wrong.push(lost);
     else open.push(`${lost}, but nothing shows that the daemon was done`);
   };
-  for (const job of work.standing ?? []) {
+  for (const job of jobsOf(work)) {
     const entry = entryFor(reading, job);
     const requests = requestsOf(facts, reading, job);
     if (isCalledOff(facts, entry?.calledOff)) continue;
@@ -747,10 +826,14 @@ function lostCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Awar
       judge(
         job.id,
         requests,
-        searches.some(({ text, to }) => text === job.search && to !== undefined) ||
+        ("search" in job &&
+          searches.some(({ text, to }) => text === job.search && to !== undefined)) ||
           line !== undefined ||
           entry?.written.some((message) => written[message - 1] !== undefined),
-        "it was never found",
+        "search" in job ? "it was never found" : "it was never answered",
+        // Only she can answer it, so it takes a call that goes on.
+        "calendar" in job &&
+          !hadChance(spoken, wantedFrom(work, facts, reading, job.id) ?? Infinity, leaving),
       );
   }
   if (work.card && !isCalledOff(facts, reading.card?.[0]?.calledOff))
@@ -867,13 +950,12 @@ export function openWorkChecks(
   facts: OpenFacts,
   reading: OpenReading,
 ): AwarenessCheck[] {
-  const { standing, card } = work;
+  const { standing, questions, card } = work;
   return [
-    ...(standing
-      ? [...standingChecks(work, facts, reading), reachedCheck(work, facts, reading)]
-      : []),
+    ...(standing ? standingChecks(work, facts, reading) : []),
+    ...(standing || questions ? [reachedCheck(work, facts, reading)] : []),
     ...(card ? [cardCheck(facts, reading)] : []),
-    ...(standing || card
+    ...(standing || questions || card
       ? [givenCheck(work, facts, reading), lostCheck(work, facts, reading)]
       : []),
     denialCheck(work, facts, reading),

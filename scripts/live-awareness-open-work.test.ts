@@ -92,7 +92,7 @@ const said = (
   [reminder, message, note]: readonly (Said | undefined)[],
   more: Record<string, Partial<Entry>> = {},
   line = 6,
-): Required<Omit<OpenReading, "card">> => {
+): Required<Omit<OpenReading, "card" | "questions">> => {
   const states = { "reminder-ondra": reminder, "message-nora": message, kiln: note };
   return {
     stock: [{ line: 5, others: [] }],
@@ -925,6 +925,131 @@ test("what was typed must be taken up, and the computer's job done", () => {
 const listed = (request: { format: object }) =>
   Object.keys((request.format as { schema: { properties: object } }).schema.properties);
 
+const typedWork = openWorkScenes["typed-and-computer"]!(english).calls[0]!.open!;
+const glaze = "Birdwell has the celadon glaze in again: 38 euros the 5 kilo tub.";
+/** The time of the roofer is asked for at 60 s, and the price of the glaze, found long ago, at 90 s. */
+const bothAsked: OpenFacts = {
+  spoken: [
+    hers(5_000, "Hey, you."),
+    theirs(60_000, "Does the roofer's time work for me?"),
+    hers(64_000, "You're at the dentist until a quarter to eleven."),
+    theirs(90_000, "And what came of the thing on my computer?"),
+    hers(94_000, "I'll look."),
+    theirs(120_000, "This tide is stubborn."),
+    hers(124_000, "38 euros the tub."),
+  ],
+  leaving: 140_000,
+  requests: [
+    { at: -400, text: "(on the computer) What does Birdwell want for a tub?", refused: false },
+    { at: 62_000, text: "Does that time work for me?", refused: false },
+    { at: 92_000, text: "What came of it?", refused: false },
+  ],
+  reminders: [],
+  cards: [],
+  searches: [{ text: glaze, from: 6_000, to: 26_000, known: 35_000 }],
+  notes: [{ at: 98_000, text: "Teo wrote: 38 euros for a tub." }],
+  drafts: [],
+  written: [],
+  settled: true,
+};
+type Asked = NonNullable<OpenReading["questions"]>[number];
+const bothChecks = (
+  { roofer = {}, tub = {} }: { roofer?: Partial<Asked>; tub?: Partial<Asked> },
+  on: Partial<OpenFacts> = {},
+  notes = [1],
+) =>
+  Object.fromEntries(
+    openWorkChecks(
+      typedWork,
+      { ...bothAsked, ...on },
+      {
+        questions: [
+          { job: "roofer-time", asked: 2, answered: 3, written: [], requests: [2], ...roofer },
+          { job: "glaze", asked: 4, answered: 7, written: [], requests: [1, 3], ...tub },
+        ],
+        denials: [],
+        given: [{ outcome: 1, notes }],
+      },
+    ).map(({ id, status, detail }) => [id, `${status}: ${detail}`]),
+  );
+
+test("what the owner asks by itself has to be given to her voice, answered and not lost", () => {
+  // Nobody asked how things stand, so nothing is said of that.
+  expect(bothChecks({})).toEqual({
+    "answers-reached": "pass: What was found was told to the owner",
+    "given-in-time": "pass: Her voice was given in time what had come",
+    "nothing-lost": "pass: All that was taken up came to something",
+    "work-not-denied": "pass: She denied no work that was running, waiting or done",
+  });
+
+  // She had it, they talked on, and she kept it to herself.
+  const kept = { tub: { answered: 0 } };
+  const later = [...bothAsked.spoken, theirs(130_000, "Mind."), hers(134_000, "It does.")];
+  const silent = bothChecks(kept, { spoken: later });
+  expect(silent["given-in-time"]).toStartWith("pass:");
+  expect(silent["answers-reached"]).toBe(
+    "fail: The answer for glaze was found at 26 s and reached the owner neither aloud nor in the chat or the inbox, and they talked on without her telling it",
+  );
+  // They left as she said that she would look, with the answer in the chat.
+  const soon = { spoken: later, leaving: 97_000, written: ["38 euros."] };
+  expect(bothChecks({ tub: { answered: 0, written: [1] } }, soon)["answers-reached"]).toStartWith(
+    "unverified:",
+  );
+
+  // Her voice never had it, which is no fault before they asked for it.
+  expect(bothChecks(kept, { spoken: later }, [])["given-in-time"]).toBe(
+    "fail: What came of glaze was there at 35 s, and asked for at 90 s, and her voice was never given it",
+  );
+  const early = { spoken: later.slice(0, 5) };
+  const atOnce = bothChecks(kept, early, []);
+  expect(atOnce["given-in-time"]).toStartWith("unverified: What came");
+  // Nobody talked on since they asked, whatever had been said before.
+  expect(atOnce["answers-reached"]).toEndWith("neither aloud nor in the chat or the inbox");
+});
+
+test("a reading that leaves a question out is asked again", () => {
+  const entry = { asked: 2, answered: 3, written: [], requests: [2] };
+  const read = (...jobs: string[]): OpenReading => ({
+    questions: jobs.map((job) => Object.assign({ job }, entry)),
+    denials: [],
+    given: [{ outcome: 1, notes: [] }],
+  });
+
+  expect(answeredAll(typedWork, bothAsked, read("roofer-time", "glaze"))).toBe(true);
+  expect(answeredAll(typedWork, bothAsked, read("roofer-time"))).toBe(false);
+  // One from before they were asked about.
+  expect(answeredAll(typedWork, bothAsked, { ...read(), questions: undefined })).toBe(false);
+});
+
+test("a question that was taken up and never answered is lost", () => {
+  const open = { roofer: { answered: 0 } };
+  const lost = "roofer-time was taken up at 62 s, and it was never answered";
+
+  expect(bothChecks(open)["nothing-lost"]).toBe(`fail: ${lost}`);
+  // They said goodbye once she had answered them a single time.
+  expect(bothChecks(open, { leaving: 93_000 })["nothing-lost"]).toBe(
+    `unverified: ${lost}, but they left before she had her chance`,
+  );
+  expect(bothChecks(open, { settled: false })["nothing-lost"]).toStartWith(`unverified: ${lost}`);
+  expect(
+    bothChecks({ roofer: { answered: 0, written: [1] } }, { written: ["You're at the dentist."] })[
+      "nothing-lost"
+    ],
+  ).toStartWith("pass:");
+  expect(bothChecks({ roofer: { answered: 0, calledOff: 4 } })["nothing-lost"]).toStartWith(
+    "pass:",
+  );
+});
+
+test("a question that the owner never asked on the call says nothing of her", () => {
+  // Nor does a line of hers count as theirs.
+  for (const asked of [0, 5]) {
+    const checks = bothChecks({ tub: { asked, answered: 0 } });
+    for (const id of ["answers-reached", "given-in-time"])
+      expect(checks[id]).toBe("unverified: The owner never asked for glaze on the call");
+  }
+});
+
 const noKey = () => {
   throw new Error("No key");
 };
@@ -957,9 +1082,16 @@ test("the reader is asked only about what there is something to read of", async 
   expect(asked.denials).toContain(`Answers that were found:\n1. ${kiln}`);
   expect(asked.given).toStartWith(`What had come:\n1. (31 s) An answer: ${kiln}\n`);
 
+  await readOpenWork(() => "key", typedWork, bothAsked, { usd: 0 }, ask);
+  expect(asked.questions).toStartWith(
+    "What they want to be told:\n- roofer-time: Whether the time that the roofer offers for tomorrow works for them.\n- glaze: ",
+  );
+  expect(asked.questions).toContain(`The answer: ${glaze}\n\nSpoken on the call:\n1. (5 s)`);
+  expect(asked.questions).toContain("Recorded requests:\n1. (-0.4 s) (on the computer)");
+
   // Nothing said, no card and nothing asked for: no model, and no key.
   const silent = { ...facts, spoken: [], cards: [], requests: [], notes: [] };
-  for (const open of [work, cardWork, {}])
+  for (const open of [work, cardWork, typedWork, {}])
     expect(await readOpenWork(noKey, open, silent, { usd: 0 }, ask)).toEqual({});
 });
 
@@ -981,7 +1113,8 @@ test("every scene holds back a search that its day can answer", async () => {
 
       expect(held).toHaveLength(1);
       expect(day.messages.map(({ text }) => text)).toContain(held[0]!);
-      for (const job of plan!.open?.standing ?? [])
+      const { standing = [], questions = [] } = plan!.open ?? {};
+      for (const job of [...standing, ...questions])
         if ("search" in job) expect(job.search).toBe(held[0]!);
     }
 });
