@@ -5046,7 +5046,7 @@ function restore(
     const removed = payload.removed as Removed | undefined;
     if (removed) {
       if (removed.personal) drawnOn.add("kept-out");
-      drawnOn.add(removed.labels ?? []);
+      drawnOn.add(fromStored(removed.labels ?? []));
       removedSources.push(...(removed.sources ?? []));
       for (const call of removed.calls ?? []) trace.calls.push({ ...call, outcome: "unknown" });
       const { result } = removed;
