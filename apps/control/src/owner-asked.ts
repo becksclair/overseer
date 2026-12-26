@@ -6,9 +6,11 @@
  * is the call that she stated, and neither she nor the plugin says that it needs the owner's look.
  */
 import type { OutgoingMessage } from "@overseer/protocol";
+import { type EarlierTurn, type SentBefore, TOOL_INTENT_LIMITS } from "@overseer/provider-openai";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { LINE_BREAK_CHARS } from "./approval-display.ts";
+import type { OwnerCard } from "./plugin-approvals.ts";
 import { canonicalJson } from "./portable-mcp-target.ts";
 import { quotedLabel } from "./prompts/en.ts";
 
@@ -26,7 +28,9 @@ const askedMessageSchema = z.strictObject({
     .trim()
     .min(1)
     .max(20_000)
-    .describe("What goes out, word for word. Nothing is added to it, not even a greeting."),
+    .describe(
+      "What goes out, word for word. Nothing is added to it, not even a greeting. It is only what the owner wants this person to be told. What they say to you in the same breath, about their day, what they are doing, the person or you, stays between the two of you. If you cannot tell whether a part was meant for the person, omit this message, and the owner sees it on a card first.",
+    ),
   subject: z
     .string()
     .trim()
@@ -267,6 +271,8 @@ export type AskedDoubt = (
   signal: AbortSignal,
   /** A confirmed earlier delivery requires a fresh request after that delivery. */
   after?: number,
+  /** What went out to the same person before, or may have, for a message that was stated. */
+  sentBefore?: readonly OwnerCard[],
 ) => Promise<string | undefined | (() => boolean)>;
 
 /** Whom the owner approved a message to before, when it was stated for this name. */
@@ -352,6 +358,55 @@ function differsFrom(stated: StatedAction, args: Record<string, unknown>): strin
 const ISO_TIME =
   /^\d{4}-\d{2}-\d{2}(?<clock>[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(?<zone>Z|[+-]\d{2}:?\d{2})?)?$/;
 
+/** What was said in a chat before a request, as it was recorded. */
+export type EarlierSaid = {
+  by: "owner" | "assistant";
+  text: string;
+  at: string;
+  /** The reply can hold what somebody else wrote. */
+  isOutside?: true;
+};
+const momentInWords = (at: number, timeZone: string | undefined) =>
+  new Date(at).toLocaleString("en-US", { dateStyle: "full", timeStyle: "short", timeZone });
+
+/** The same as the check of a request is shown it. Its "tomorrow" is that of the day it was said. */
+export const earlierToJudge = (
+  said: readonly EarlierSaid[],
+  timeZone: string | undefined,
+): EarlierTurn[] =>
+  said.map(({ by, at, isOutside, text }) => ({
+    said_by: by,
+    at: momentInWords(Date.parse(at), timeZone),
+    ...(isOutside && { may_quote_others: true }),
+    text,
+  }));
+
+/** What the check of a message is told of those that went to the same person before it. */
+export const sentToJudge = (
+  before: readonly OwnerCard[],
+  timeZone: string | undefined,
+  /** Whether a model may still be shown what was said in the request that it came from. */
+  mayShow: (card: OwnerCard) => boolean,
+): SentBefore[] => {
+  const { earlierItems, earlierTurnBytes, earlierBytes } = TOOL_INTENT_LIMITS;
+  const told: SentBefore[] = [];
+  let room = earlierBytes;
+  // The last ones first, so that what does not fit is the oldest.
+  for (const card of before.slice(-earlierItems).toReversed()) {
+    const one: SentBefore = {
+      at: momentInWords(card.at, timeZone),
+      outcome: card.state === "done" ? "went_out" : "unclear",
+    };
+    const bytes = Buffer.byteLength(card.said ?? "");
+    if (card.said !== undefined && bytes <= Math.min(room, earlierTurnBytes) && mayShow(card)) {
+      one.text = card.said;
+      room -= bytes;
+    }
+    told.unshift(one);
+  }
+  return told;
+};
+
 /** A date of a call as one would say it. Without a zone of its own it is the owner's local time. */
 function timeInWords(text: string, timeZone: string | undefined): string | undefined {
   const { clock, zone } = ISO_TIME.exec(text)?.groups ?? {};
@@ -386,7 +441,7 @@ export const actionToJudge = (
   args: Record<string, unknown>,
   { now, timeZone }: { now: number; timeZone?: string | undefined },
 ) => ({
-  now: new Date(now).toLocaleString("en-US", { dateStyle: "full", timeStyle: "short", timeZone }),
+  now: momentInWords(now, timeZone),
   plugin: stated.plugin,
   ...(stated.server && { server: stated.server }),
   tool: stated.tool,

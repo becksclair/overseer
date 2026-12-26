@@ -168,6 +168,8 @@ export {
   type RegisterJudge,
   type ReplyJudge,
   type TandemPicker,
+  type EarlierTurn,
+  type SentBefore,
   type ToolIntentJudge,
   type TurnClassifier,
   type TurnIntent,

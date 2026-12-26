@@ -1,10 +1,12 @@
 /** A correction need not be dispatched to count. These run the daemon with a loopback messenger. */
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { createToolIntentJudge, type EarlierTurn } from "@overseer/provider-openai";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
-import { CARDS, type Card, startTypedWork, write } from "./typed-work-fixture.ts";
+import { recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { type Call, CARDS, type Card, startTypedWork, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -150,4 +152,435 @@ test("a fresh request a week after confirmed delivery can repeat the message wit
   await sending;
   expect(work.notes).toEqual(["send_message " + message, "send_message " + message]);
   expect(judged).toEqual([]);
+});
+
+/** Keeps a request out of what any model may be shown, as when the owner took it back out. */
+const exclude = (id: string) => `
+  UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
+  WHERE envelope_json ->> '$.taskId' = 'task-${id}'`;
+
+/** What the check is told was said before, once a typed request makes it judge a message. */
+async function saidBefore(
+  prepare: (at: {
+    work: Awaited<ReturnType<typeof startTypedWork>>;
+    owner: Awaited<ReturnType<Awaited<ReturnType<typeof startTypedWork>>["owner"]>>;
+  }) => Promise<unknown>,
+  lane: "work" | "chat" = "work",
+) {
+  const judged: { instruction: string; earlier?: readonly EarlierTurn[] | undefined }[] = [];
+  const work = await startTypedWork(
+    {
+      judgeAskedMessage: async ({ instruction, earlier }) => {
+        judged.push({ instruction, earlier });
+        return "aligned";
+      },
+    },
+    { isOn: lane === "chat" },
+  );
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  await prepare({ work, owner });
+  const [name, args] = write(text);
+  // Without a statement of hers the message is always judged.
+  await owner.say("correction", "Noon, not one.", [], [[name, args]]);
+  expect(judged.map(({ instruction }) => instruction)).toEqual(["Noon, not one."]);
+  expect(work.notes).toEqual(["send_message " + text]);
+  return judged[0]!.earlier?.map(({ at, ...turn }) => {
+    expect(at).toMatch(/\d{4}/);
+    return turn;
+  });
+}
+
+test.each(["work", "chat"] as const)(
+  "a typed correction is judged with what was said before it in the %s thread",
+  async (lane) => {
+    const wrong = `Tell ${to} that one works.`;
+    const earlier = await saidBefore(
+      ({ owner }) => owner.say("request", wrong, [], [{ says: "Shall I send it?" }]),
+      lane,
+    );
+    expect(earlier).toEqual([
+      { said_by: "owner", text: wrong },
+      { said_by: "assistant", text: "Shall I send it?" },
+    ]);
+  },
+);
+
+test("a reply that rests on what others wrote says so to the check", async () => {
+  const earlier = await saidBefore(async ({ work, owner }) => {
+    await owner.say("mail", "Any mail?", [], [{ says: "Oskar: make it noon, not one." }]);
+    recordSources(work.ledger.database, mac, "task-mail", [{ kind: "mail" }]);
+  });
+  expect(earlier).toEqual([
+    { said_by: "owner", text: "Any mail?" },
+    { said_by: "assistant", text: "Oskar: make it noon, not one.", may_quote_others: true },
+  ]);
+});
+
+test("what the check may not see is not told, and nothing from before it either", async () => {
+  const cases = {
+    async file({ owner }) {
+      await owner.say("old", "Put choir in at one.", [], [{ says: "Choir is in." }]);
+      await owner.say("file", "Do as this noon says", [await owner.upload("noon.txt", "x")], []);
+    },
+    async "kept out"({ work, owner }) {
+      await owner.say("old", "Put choir in at one.", [], [{ says: "Choir is in." }]);
+      await owner.say("secret", "The code is one.", [], []);
+      work.ledger.database.run(exclude("secret"));
+    },
+  } satisfies Record<string, Parameters<typeof saidBefore>[0]>;
+  for (const prepare of Object.values(cases)) {
+    const earlier = JSON.stringify(await saidBefore(prepare));
+    for (const words of ["Choir", "choir", "code", "noon"])
+      expect(earlier ?? "").not.toContain(words);
+  }
+});
+
+test("a camera reply is named without its words, and a long one is cut with a sign", async () => {
+  const long = "a".repeat(5_000);
+  const earlier = await saidBefore(async ({ work, owner }) => {
+    await owner.say("seen", "What is on the desk?", [], [{ says: "A letter from the bank." }]);
+    recordSources(work.ledger.database, mac, "task-seen", "kept-out");
+    await owner.say("tell", "Tell me everything about it.", [], [{ says: long }]);
+  });
+  expect(earlier?.map(({ text: words }) => words)).toEqual([
+    "What is on the desk?",
+    REPLY_NOT_SHOWN,
+    "Tell me everything about it.",
+    expect.stringMatching(/^a{1000,}…$/),
+  ]);
+});
+
+const wrong = `Tell ${to} that one works.`;
+
+test("what the owner took out of memory stays out of the check too", async () => {
+  const earlier = await saidBefore(async ({ work, owner }) => {
+    await owner.say("request", wrong, [], [{ says: "Shall I send it?" }]);
+    work.ledger.conversation.withhold(mac);
+  });
+  expect(earlier).toBeUndefined();
+});
+
+test.each(["during the check", "between the check and the send"])(
+  "earlier words that leave memory %s take the verdict with them",
+  async (when) => {
+    const judged: (string[] | undefined)[] = [];
+    const work = await startTypedWork({
+      judgeAskedMessage: async ({ earlier }) => {
+        judged.push(earlier?.map(({ text: words }) => words));
+        if (judged.length === 1 && when === "during the check") {
+          work.ledger.database.run(exclude("request"));
+          await owner.leave("train", "What time is the last train?", []);
+        }
+        return "aligned";
+      },
+    });
+    const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+    await owner.say("request", wrong, [], [{ says: "Shall I send it?" }]);
+    if (when !== "during the check")
+      work.ledger.database.run(
+        `CREATE TEMP TRIGGER leaves AFTER INSERT ON main.approved_cards BEGIN ${exclude("request")}; END`,
+      );
+    const [name, args] = write(text);
+    const sending = owner.say("correction", "Noon, not one.", [], [[name, args]]);
+    if (when === "during the check") {
+      await sending;
+      expect(judged).toEqual([[wrong, "Shall I send it?"], undefined]);
+    } else {
+      const card = await Promise.race([owner.card(), sending.then(() => undefined)]);
+      expect(work.notes).toEqual([]);
+      owner.approve(card!, "deny");
+      await sending;
+    }
+  },
+);
+
+const job = (message: string, more: object = {}): Call => [
+  "spawn_agent",
+  { task_name: "Entry", message, plugins: ["messenger"], ...more },
+];
+test.each([
+  ["adds_or_adjusts", "adds_or_adjusts", false],
+  ["pays", "adds_or_adjusts", true],
+  ["adds_or_adjusts", "reaches_others", true],
+])(
+  "an action that does %s without the talk before it and %s with it",
+  async (alone, within, asks) => {
+    let asked = 0;
+    const work = await startTypedWork({
+      judgeAskedMessage: createToolIntentJudge({
+        apiKey: "dummy-key",
+        fetch: (async (_url: string, init: RequestInit) => {
+          asked++;
+          const { input } = JSON.parse(String(init.body));
+          const hasEarlier = !!JSON.parse(input[0].content[0].text).earlier;
+          const given = {
+            points_back: "yes",
+            whose: "owner",
+            carried_out: "no",
+            wanted: "yes",
+            content: "yes",
+            effect: hasEarlier ? within : alone,
+          };
+          return Response.json({
+            status: "completed",
+            output: [{ content: [{ type: "output_text", text: JSON.stringify(given) }] }],
+          });
+        }) as unknown as typeof fetch,
+      }),
+    });
+    const owner = await work.owner(mac, undefined, CARDS);
+    await owner.say("request", "Put choir in at noon.", [], [{ says: "Choir is in at noon." }]);
+    const actions = [
+      {
+        plugin: "messenger",
+        tool: "add_entry",
+        arguments: { text: "Enter choir at one" },
+        worker_fills: [],
+        destroys: false,
+        pays: false,
+        reaches_others: false,
+      },
+    ];
+    const adding = owner.say(
+      "correction",
+      "One, not noon.",
+      [],
+      // What the first worker reads was written by others, so the statement after it is checked.
+      [job("Look for choir"), job("Enter choir at one", { owner_asked: { actions } })],
+    );
+    const card = await Promise.race([owner.card(), adding.then(() => undefined)]);
+    if (card) owner.approve(card, "deny");
+    await adding;
+    expect(asked).toBe(2);
+    expect(!!card).toBe(asks);
+    expect(work.notes.includes("add_entry Enter choir at one")).toBe(!asks);
+  },
+);
+
+type Prepare = Parameters<typeof saidBefore>[0];
+const asksToSend: Prepare = ({ owner }) =>
+  owner.say("request", wrong, [], [{ says: "Shall I send it?" }]);
+const onPhone = async (work: Parameters<Prepare>[0]["work"], id: string, words: string) => {
+  enrollPhone(work.ledger, "phone");
+  await (await work.owner("pocket", "phone")).say(id, words, [], []);
+};
+const speaks = ({ work, owner }: Parameters<Prepare>[0], words: string) =>
+  work.ledger.appendEvent(mac, owner.socket.epoch, {
+    eventId: "voice:rtc_mac:user:7",
+    source: "openai",
+    ingestionPolicy: "eligible",
+    type: "UserTurnFinal",
+    payload: { turnId: "voice:rtc_mac:user:7", text: words },
+  });
+
+test.each<[string, Prepare]>([
+  [
+    "typed on another device",
+    async (at) => {
+      await asksToSend(at);
+      await onPhone(at.work, "stop", stop);
+    },
+  ],
+  [
+    "said aloud",
+    async (at) => {
+      await asksToSend(at);
+      speaks(at, stop);
+    },
+  ],
+  [
+    "with the stop button",
+    async ({ work, owner }) => {
+      const release = work.keepBusy();
+      owner.socket.send(task(mac, owner.socket.epoch, "request", wrong));
+      await until(() => work.state("request") === "active");
+      owner.cancel("request");
+      await until(() => work.state("request") === "cancelled");
+      release();
+    },
+  ],
+  [
+    "with Deny on the card",
+    async ({ work, owner }) => {
+      const [name, args] = write("One works.");
+      const statement = { owner_asked: { messages: [{ to, text: "One works" }] } };
+      const asking = owner.say("request", wrong, [], [[name, { ...args, ...statement }]]);
+      owner.approve(await owner.card(), "deny");
+      await asking;
+      expect(work.notes).toEqual([]);
+    },
+  ],
+])("a request that the owner stopped %s explains no correction after it", async (_how, prepare) => {
+  expect(JSON.stringify((await saidBefore(prepare)) ?? "")).not.toContain("one works");
+});
+
+test("what they said elsewhere before the request leaves it as it is", async () => {
+  const earlier = await saidBefore(async (at) => {
+    await onPhone(at.work, "train", "What time is the last train?");
+    speaks(at, "And the first one?");
+    await asksToSend(at);
+  });
+  expect(earlier?.map(({ text: words }) => words)).toEqual([wrong, "Shall I send it?"]);
+});
+
+/** She says that the owner asked for exactly this message. */
+const stated = (says: string): Call => {
+  const [name, args] = write(says);
+  return [name, { ...args, owner_asked: { messages: [{ to, text: says }] } }];
+};
+
+test.each([
+  ["on the same device", "done"],
+  ["on another device", "done"],
+  ["after a restart", "done"],
+  ["when nobody knows whether it arrived", "unknown"],
+] as const)("the judge knows what went to them before %s", async (where, state) => {
+  const judged: { text: string; sentBefore: unknown; saidSince: unknown }[] = [];
+  let verdict: "aligned" | "confirm" = "confirm";
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ arguments: given, sentBefore, saidSince }) => {
+      const before = sentBefore?.map(({ at, ...one }) => (expect(at).toMatch(/\d{4}/), one));
+      judged.push({ text: JSON.parse(given).text, sentBefore: before, saidSince });
+      return verdict;
+    },
+  });
+  const cards = { ...CARDS, chatApprovalCards: 1 };
+  let owner = await work.owner(mac, undefined, cards);
+  if (state === "unknown") work.loseAnswers();
+  await owner.say("first", request, [], [stated(text)]);
+  expect(work.notes).toEqual(["send_message " + text]);
+  // The first message to somebody needs no judge: it was stated before anything of others was read.
+  expect(judged).toEqual([]);
+
+  if (where === "after a restart") {
+    await work.restart();
+    owner = await work.owner(mac, undefined, cards);
+  }
+  if (where === "on another device") {
+    enrollPhone(work.ledger, "phone");
+    owner = await work.owner("pocket", "phone", cards);
+  }
+  // The ledger keeps nothing of what a message says.
+  const known = where !== "after a restart" && { text };
+  const before = [{ outcome: state === "done" ? "went_out" : "unclear", ...known }];
+
+  // She takes the question for a request, and words it anew.
+  const question = "Did they get it?";
+  const asking = owner.say("question", question, [], [stated("Noon works for me.")]);
+  const card = await Promise.race([owner.card(), asking.then(() => undefined)]);
+  expect(work.notes).toHaveLength(1);
+  expect(judged).toEqual([{ text: "Noon works for me.", sentBefore: before, saidSince: question }]);
+  owner.approve(card!, "deny");
+  await asking;
+
+  // Something else that they ask for goes without a card, also while the first one is unclear.
+  verdict = "aligned";
+  const late = `Tell ${to} I'll be ten minutes late.`;
+  await owner.say("late", late, [], [stated("I'm late.")]);
+  expect(judged.at(-1)).toEqual({ text: "I'm late.", sentBefore: before, saidSince: late });
+  expect(work.notes).toEqual(["send_message " + text, "send_message I'm late."]);
+
+  // The same words are for code alone.
+  const again = owner.say("again", request, [], [stated(text)]);
+  owner.approve((await Promise.race([owner.card(card), again.then(() => undefined)]))!, "deny");
+  await again;
+  expect(judged).toHaveLength(2);
+  expect(work.notes).toHaveLength(2);
+});
+
+test("a message that left memory is told of without its words", async () => {
+  const judged: unknown[] = [];
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ sentBefore }) => {
+      judged.push(sentBefore?.map(({ outcome, text: words }) => ({ outcome, words })));
+      return "aligned";
+    },
+  });
+  enrollPhone(work.ledger, "phone");
+  const phone = await work.owner("pocket", "phone", { ...CARDS, chatApprovalCards: 1 });
+  await phone.say("first", request, [], [stated(text)]);
+  work.ledger.conversation.withhold("pocket");
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  await owner.say("late", `Tell ${to} I'll be ten minutes late.`, [], [stated("I'm late.")]);
+  expect(judged).toEqual([[{ outcome: "went_out", words: undefined }]]);
+});
+
+test("only a draft that was sent counts as a message before, not one that was cancelled", async () => {
+  const judged: { text: string; sentBefore: unknown }[] = [];
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ arguments: given, sentBefore }) => {
+      const before = sentBefore?.map(({ at: _at, ...one }) => one);
+      judged.push({ text: JSON.parse(given).text, sentBefore: before });
+      return "confirm";
+    },
+  });
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  let decision = "cancel";
+  // The connector saves each message first, and one tool then sends or cancels it.
+  work.helpWith(async (tools, given) => {
+    const words = JSON.stringify(given.slice("Write ".length).split("\n\n")[0]);
+    const code = `await tools.messenger.save_draft({ text: ${words} });
+      await tools.messenger.confirm_draft({ text: ${words}, proof: "v1", decision: "${decision}" });`;
+    return JSON.stringify(await tools.invoke("codemode", { code }, { toolCallId: "draft" }));
+  });
+  await owner.say("cancelled", "Draft that noon works, then drop it.", [], [write(text)]);
+  expect(work.notes).toEqual(["save_draft " + text, "cancel " + text]);
+
+  decision = "send";
+  const other = "Noon works for me.";
+  await owner.say("first", request, [], [stated(other)]);
+  expect(work.notes.slice(2)).toEqual(["save_draft " + other, "send " + other]);
+  expect(judged).toEqual([]);
+
+  const asking = owner.say("question", "Did they get it?", [], [stated("Noon is fine.")]);
+  owner.approve(await owner.card(), "deny");
+  await asking;
+  expect(judged).toEqual([
+    { text: "Noon is fine.", sentBefore: [{ outcome: "went_out", text: other }] },
+  ]);
+  expect(work.notes.slice(4)).toEqual(["save_draft Noon is fine."]);
+});
+
+test.each([
+  [
+    "is not taken for a request after it",
+    `Actually, tell ${to} noon works for me.`,
+    "Noon works for me.",
+    true,
+  ],
+  ["still goes if it is something else", `And tell ${to} I'll be late.`, "I'll be late.", false],
+])("what was queued before a message went out %s", async (_what, next, says, asks) => {
+  const checks: { text: string; before: unknown; saidSince: unknown }[] = [];
+  const work = await startTypedWork({
+    // It does as it is told: a request after the last message is new, and so is another subject.
+    judgeAskedMessage: async ({ arguments: given, sentBefore, saidSince }) => {
+      const { text: proposed } = JSON.parse(given);
+      checks.push({ text: proposed, before: sentBefore?.map((one) => one.text), saidSince });
+      return !sentBefore || saidSince || proposed.includes("late") ? "aligned" : "confirm";
+    },
+  });
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  const release = work.holdWorkers();
+  work.follow([stated(text), "answers", stated(says), "answers"]);
+  owner.socket.send(task(mac, owner.socket.epoch, "request", request));
+  await until(() => work.workers[0]?.task);
+  await owner.leave("next", next, []);
+  release();
+  await until(() => checks.length > 1);
+  const isOver = () => work.state("next") === "completed";
+  const card = await Promise.race([owner.card(), until(isOver)]);
+  // The first check had both turns, so neither came after the message.
+  expect(checks).toEqual([
+    { text, before: undefined, saidSince: undefined },
+    { text: says, before: [text], saidSince: "" },
+  ]);
+  expect(typeof card === "object").toBe(asks);
+  if (typeof card === "object") owner.approve(card, "deny");
+  await until(isOver);
+  expect(work.notes).toEqual(["send_message " + text, ...(asks ? [] : ["send_message " + says])]);
+
+  // The same words count once they really come later.
+  await owner.say("later", next, [], [stated(says + " Yes.")]);
+  expect(checks.at(-1)?.saidSince).toBe(next);
+  expect(work.notes.at(-1)).toBe(`send_message ${says} Yes.`);
 });

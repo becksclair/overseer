@@ -1464,6 +1464,18 @@ without a card, even if the next draft uses different words. A card for a differ
 warns you about an uncertain earlier send to the same person. Approving it and having it go
 through clears that general warning. The original words keep their own delivery history.
 
+"Has he got it?" is not a request to send it again. So once something went to a person, or may have,
+the next message to them is checked against it, even if Kate states that you asked for it. The check
+gets what went to them, when, whether it arrived, and what you have said since. A new subject needs
+no card, and neither does "send it again" in slightly other words. Overseer keeps the words of a sent
+message only until it restarts. After that the check gets just the time and the outcome.
+
+What you say to Kate in the same breath is not part of the message: "Tell Ilse the prints are ready.
+The coastline is coming together now, too." Kate is told to pass on only what is meant for Ilse, and
+to leave the statement out if she cannot tell. Whenever a message goes through the check, the check
+asks this too, and a card appears if it finds talk with Kate in the text or is unsure. A first message
+that Kate states before she has read anything from others does not go through it.
+
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
 
@@ -1486,6 +1498,11 @@ receives the full name from the listing to catch a different surname. When an ea
 limits the words it can use, it learns that a message already went to that person. It omits the
 kinds of sources Kate read and their contents, except for what is included in those fields.
 
+For a typed request, the check also gets what you and Kate said just before it in the same thread,
+with who said it and when. So "nine, not eight" is enough to put a request right. Only your words
+count. Kate's replies help to explain them and can repeat part of a mail or page that she told you
+about. They never give permission.
+
 If the check says no, is unsure, fails or takes longer than four seconds, the card appears. Some
 requests skip the check and show the card: a typed one or a message of more than about 1,000
 characters, one with a file, or one about what your screen or camera shows. Set `OVERSEER_MESSAGE_CHECK=0` to turn the check off. The card then appears in all these cases. The rules are in
@@ -1504,7 +1521,7 @@ every time** always shows the card, also for messages, and **Allow full access**
 
 If something by someone else was there before Kate stated the call, or if a worker looked up more for
 it than a single value, OpenAI checks it as it does a message: that you asked for this yourself, that it still stands, and that the call does this and
-nothing else. For that it gets your request or your latest turns, the time where you are, and the
+nothing else. For that it gets your request or your latest turns, what was said before a typed request, the time where you are, and the
 plugin's name, the tool and what the call is given. That can include what a worker looked up, such as a
 date from a mail. A change that would replace a whole text or list, or cancel something, shows the
 card, because the check cannot see what would be lost.
