@@ -60,6 +60,13 @@ export function callerRequest(database: Database, commandId: string): CallerRequ
   return { number, isOutbound: outbound === 1 };
 }
 
+/** Each line is marked, so that no words of a caller can pass for the assistant's own. */
+const quoted = (words: string) =>
+  words
+    .split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/u)
+    .map((line) => `> ${line}`)
+    .join("\n");
+
 /** What the chat says about a request. `number` is what the line showed. */
 export function callerMessage(
   { commandId, instruction }: { commandId: string; instruction: string },
@@ -76,7 +83,7 @@ export function callerMessage(
     type: "AssistantTurnFinal",
     payload: {
       turnId,
-      text: `Somebody called. ${who}\nWhat they wanted, as noted on the call: “${instruction}”`,
+      text: `Somebody called. ${who} What they wanted, as noted on the call:\n\n${quoted(instruction)}`,
       displayed: true,
     },
   };
