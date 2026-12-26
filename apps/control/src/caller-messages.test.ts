@@ -122,18 +122,22 @@ test("the owner's next call brings up what a caller wanted, and what they write 
     const end = async () => expect((await openAiCall(runtime, "DELETE", attempt)).ok).toBe(true);
     return { started, end };
   };
-  // Nobody said anything on this one, so it told the owner nothing.
-  await (await begin()).end();
+  const say = (role: "assistant" | "user", text: string) =>
+    runtime.recordVoiceTurn({
+      voiceSessionId: "study",
+      providerSessionId: "rtc_study",
+      role,
+      text,
+      startMs: 1_000,
+    });
+  // She said nothing on this one, so it told the owner nothing.
+  const cutShort = await begin();
+  say("user", "Hello?");
+  await cutShort.end();
   const { started, end } = await begin();
   expect(started).toContain("somebody else called");
   expect(started).toContain(MESSAGE);
-  runtime.recordVoiceTurn({
-    voiceSessionId: "study",
-    providerSessionId: "rtc_study",
-    role: "assistant",
-    text: "Somebody asked for a call back.",
-    startMs: 1_000,
-  });
+  say("assistant", "Somebody asked for a call back.");
   await end();
   const [next] = await mac.say("next", "Anything new?", [], []);
   expect(callsThem(next!.text)).toBe(0);

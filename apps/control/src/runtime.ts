@@ -2074,7 +2074,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     readonly isPhoneCall: boolean;
     /** The number that a phone call from outside came from, if the line showed one. */
     readonly callerNumber?: string | null;
-    /** What callers wanted, as this call was given it. It counts as told once something was said. */
+    /** What callers wanted, as this call was given it. It counts as told once she spoke. */
     callers?: CallerNews | undefined;
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
@@ -8874,7 +8874,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   fading: new Map(),
                   waiting: new Set(),
                 };
-                if (callers) nextConnection.callers = callers;
+                nextConnection.callers = callers;
                 delete nextConnection.pointerSnapshot;
                 delete nextConnection.deliveredPeeks;
                 if (call.replacedProviderSessionId) {
@@ -13398,9 +13398,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     service.publish(event);
     options.hindsight?.spoke(turn.voiceSessionId);
-    // Words show that this connection was up. Late ones of an earlier one say nothing about it.
+    // Her words show that this connection was up. Late ones of an earlier one say nothing about it.
     const { callers } = connection;
-    if (callers && turn.providerSessionId === connection.providerSessionId) {
+    if (
+      callers &&
+      turn.role === "assistant" &&
+      turn.providerSessionId === connection.providerSessionId
+    ) {
       const by = callIdForUsage(connection);
       if (succeeds(() => recordCallersTold(ledger.database, callers.ids, by)))
         connection.callers = undefined;
