@@ -1,14 +1,16 @@
 import type { BRAIN_FAILURES } from "@overseer/brain-operator";
-import { APPEND_TOKENS } from "@overseer/provider-openai";
+import { APPEND_TOKENS, type AskedOn } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
+import type { DoneThing } from "../done-so-far.ts";
 import type { CardPart, MessageOnCard } from "../message-on-card.ts";
 import type {
   ApprovedSender,
   MessageApprovalScreen,
   PluginApprovalChange,
 } from "../plugin-approvals.ts";
+import { spokenTime } from "../voice-reminders.ts";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
@@ -66,7 +68,9 @@ export interface ControlPrompts {
     toSay?: "no card" | "new card",
   ) => string;
   /** What came of a request from the chat. Without `request` its words are private. */
-  readonly typedEndingBrief: (ending: {
+  readonly endingBrief: (ending: {
+    /** Set if it was asked for on another device. */
+    askedOn?: AskedOn & { isSpoken: boolean };
     request?: string;
     status: "completed" | "failed" | "cancelled";
     summary?: string;
@@ -75,6 +79,8 @@ export interface ControlPrompts {
     /** What in the summary was left for her to deal with, and answers nothing for them. */
     leftToHer?: readonly string[];
   }) => string;
+  /** What a request has verifiably done, although it goes on. She is not to speak because of it. */
+  readonly workDoneBrief: (done: DoneThing) => string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
   readonly approvalCardText: (change: PluginApprovalChange, message: MessageOnCard) => string;
   /** That she may not be told what it says, or with `isBegun` no more of it. */
@@ -240,6 +246,38 @@ export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "stat
 export const namedOn = ({ sendsMessage, to, tool }: PluginApprovalChange) =>
   sendsMessage ? (to ?? "") : tool;
 
+/** What names a thing that was done: its own words, or for a thread without a title its ID. */
+export const nameOfDone = (done: DoneThing) => {
+  switch (done.kind) {
+    case "reminder":
+      return done.reminder.title;
+    case "rule":
+      return done.text;
+    case "thread":
+      return done.title ?? done.id;
+  }
+};
+
+function doneInWords(done: DoneThing, name: string) {
+  switch (done.kind) {
+    case "reminder": {
+      const { did, reminder } = done;
+      if (did === "deleted") return `the reminder ${name} was deleted`;
+      const { dueAt, cron, timezone } = reminder;
+      const when = [
+        cron && `it repeats on the cron schedule ${cron}`,
+        dueAt && `it is ${cron ? "next " : ""}due ${spokenTime(Date.parse(dueAt), timezone)}`,
+        "pausedAt" in reminder && "it is paused",
+      ].filter(Boolean);
+      return `the reminder ${name} was ${did}, and now ${when.join(" and ")} (${timezone})`;
+    }
+    case "rule":
+      return `the standing rule ${name} was ${done.did}`;
+    case "thread":
+      return `the coding thread ${name} is ${done.did === "watched" ? "now" : "no longer"} watched for them`;
+  }
+}
+
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
   noDeviceOther:
@@ -365,10 +403,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         }[earlier];
       // The one place that says what the cards before this one came to, whatever became of this one.
       const before = became
-        ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? ", so this one can be a repeat" : ""}.`
+        ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? `, so this one can be a repeat${state === "waiting" ? ", worth hearing first" : ""}` : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
+        ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless you told them, it helps them now, with what could be done and its risk, in your own words.`
         : "";
       // What she is to say comes after the same note without it, which has all of this.
       const rest = (more: string) => say || `${unseen} ${more}`;
@@ -378,7 +416,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, because of a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before} You hear at once of an answer to this one${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${sendsMessage ? "sent" : "done"}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${before} You hear of an answer at once${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${sendsMessage ? "sent" : "done"}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -398,24 +436,47 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}. ${none}${before}`;
       }
     }),
-  typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {
-    const what =
-      request === undefined
-        ? "A request that the owner typed in this chat, about something private,"
-        : withQuotedNames(
-            ["", request],
-            (_, quoted) => `The request ${quoted}, typed by the owner in this chat,`,
-          );
+  endingBrief: ({
+    askedOn,
+    request,
+    status,
+    summary,
+    message,
+    reason = message,
+    leftToHer = [],
+  }) => {
+    const { isSpoken = false, name, kind } = askedOn ?? {};
+    const devices = { desktop: "computer", phone: "phone", watch: "watch", ipad: "iPad" };
+    const asked = isSpoken ? "said by the owner on a call" : "typed by the owner";
+    const what = withQuotedNames([name ?? "", request ?? ""], (device, quoted) => {
+      const where = !askedOn
+        ? "in this chat"
+        : `on ${name ? device : kind ? `their ${devices[kind]}` : "another device"}`;
+      return request === undefined
+        ? `A request, ${asked} ${where}, about something private,`
+        : `The request ${quoted}, ${asked} ${where},`;
+    });
+    // What was said on another call has no answer in its chat that they surely saw.
+    const isRead = isSpoken
+      ? "Nobody knows whether they have heard that."
+      : "The chat shows them that.";
     const became = {
-      completed: `has been answered there, where they can read it.${summary ? ` The answer: ${summary}` : ""}`,
-      failed: `has failed. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
-      cancelled: `was cancelled. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
+      completed: `has been answered${isSpoken ? `. ${isRead}` : " there, where they can read it."}${summary ? ` The answer: ${summary}` : ""}`,
+      failed: `has failed. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
+      cancelled: `was cancelled. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
     }[status];
+    const forHer = askedOn ? "This is only for you to know, for when they come to it. " : "";
     const left = leftToHer.length
       ? ` Of that, this was written for you to deal with, and does not answer them: “${leftToHer.join("\n\n")}”`
       : "";
-    return `${what} ${became}${left}`;
+    return `${forHer}${what} ${became}${left}`;
   },
+  workDoneBrief: (done) =>
+    withQuotedNames(
+      ["", nameOfDone(done)],
+      (_, name) =>
+        `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
+    ),
   approvalCardText: ({ plugin, to }, message) =>
     [
       withQuotedNames(

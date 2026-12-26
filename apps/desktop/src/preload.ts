@@ -187,8 +187,6 @@ if (regionOverlay) {
       },
     },
     settings: {
-      operatorModel: (sessionId: string, choice?: unknown) =>
-        ipcRenderer.invoke("session-operator-model", sessionId, choice),
       capabilities: (search?: string, includeFavorites?: boolean, includeBrain?: boolean) =>
         ipcRenderer.invoke("settings-capabilities", search, includeFavorites, includeBrain),
       defaults: () => ipcRenderer.invoke("settings-defaults-get"),

@@ -22,12 +22,24 @@ export function installDesktop(data) {
   let connected;
   const [{ persona }] = data.getSessionCatalogPage.sessions;
   const away = { available: false, reason: "Overseer is unreachable." };
-  // The files of the app are served to the page, but not to an audio worklet.
+  // Chromium does not serve the files of the app to an audio worklet. WebKit does, but there a page
+  // without its CSP cannot load one from a data URL.
   const { addModule } = AudioWorklet.prototype;
   AudioWorklet.prototype.addModule = async function (url) {
-    const code = await (await fetch(url)).text();
-    return addModule.call(this, `data:text/javascript,${encodeURIComponent(code)}`);
+    return addModule.call(this, url).catch(async () => {
+      const code = await (await fetch(url)).text();
+      return addModule.call(this, `data:text/javascript,${encodeURIComponent(code)}`);
+    });
   };
+  // WebKit reports a pointer that rests when something changes beneath it. The app runs on Chromium,
+  // which reports only what a hand moved, and takes it as a sign that the owner is there.
+  let pointer;
+  const onlyMoved = (event) => {
+    const at = `${event.clientX} ${event.clientY}`;
+    if (at === pointer) event.stopImmediatePropagation();
+    pointer = at;
+  };
+  window.addEventListener("pointermove", onlyMoved, { capture: true });
   const qa = (window.qaCall = {
     sent: [],
     connects: [],
@@ -1020,14 +1032,23 @@ export async function proveSeen(page, { closeSettings }) {
 
   // Away from the end of the chat a result is seen once some of it is in view.
   const wheel = async (by) => {
-    const scrolled = page.evaluate(
-      () =>
-        new Promise((resolve) =>
-          window.addEventListener("scroll", () => resolve(), { once: true, capture: true }),
-        ),
-    );
+    // Loading older messages scrolls as well, but leaves the distance to the end as it is.
+    const scroll = await page.evaluateHandle((distance) => {
+      const chat = document.querySelector("#timeline");
+      const highest = chat.scrollHeight - chat.clientHeight;
+      const toEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop;
+      const goal = Math.min(Math.max(toEnd() - distance, 0), highest);
+      const arrived = new Promise((resolve) => {
+        chat.addEventListener("scroll", function arrive() {
+          if (Math.abs(toEnd() - goal) > 1) return;
+          chat.removeEventListener("scroll", arrive);
+          resolve();
+        });
+      });
+      return { arrived };
+    }, by);
     await page.mouse.wheel(0, by);
-    await scrolled;
+    await scroll.evaluate(({ arrived }) => arrived);
   };
   await page.locator(".chat-timeline").first().hover();
   await wheel(-900);

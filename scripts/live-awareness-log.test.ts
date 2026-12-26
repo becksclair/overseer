@@ -109,6 +109,85 @@ test("work that failed is a failure of what asked for it alone", () => {
   ).toEqual([[], [], at]);
 });
 
+test("what work answered in the end belongs to every request that it was for", () => {
+  const accepted = [
+    { type: "TaskAccepted", at: START + 1_050, taskId: "first" },
+    { type: "TaskAccepted", at: START + 10_050, taskId: "second" },
+  ];
+  const payload = { summary: "I couldn't.", forVoice: "Tell them." };
+  const done = { type: "TaskCompleted", at: START + 8_000, taskId: "first", payload };
+  const ended = { at: START + 8_000, text: "I couldn't.\n\nTell them." };
+  const endedWith = (...ledger: (typeof done)[]) =>
+    onThisCall(twoJobs, [...accepted, ...ledger]).map((each) => each.ended);
+
+  expect(endedWith(done)).toEqual([ended, ended, undefined]);
+  // It had answered before the addition, and nothing after it.
+  expect(endedWith({ ...done, at: START + 2_000 })).toEqual([
+    { ...ended, at: START + 2_000 },
+    undefined,
+    undefined,
+  ]);
+  expect(endedWith({ ...done, type: "TaskProgress" })).toEqual([undefined, undefined, undefined]);
+
+  // What came of the next request is not the end of one that was turned down.
+  const log = [request(500, "no"), failedRequest(600, "no", "Not now"), ...twoJobs];
+  expect(onThisCall(log, [...accepted, done]).map((each) => each.ended)).toEqual([
+    undefined,
+    ended,
+    ended,
+    undefined,
+  ]);
+});
+
+test("the task of the next request is not that of one that began none", () => {
+  const ledger = [
+    { type: "TaskAccepted", at: START + 3_100, taskId: "second" },
+    { type: "TaskFailed", at: START + 4_000, taskId: "second" },
+    { type: "TaskCompleted", at: START + 5_000, taskId: "second", payload: { summary: "Did b." } },
+  ];
+  const second = {
+    ended: { at: START + 5_000, text: "Did b." },
+    failed: [START + 4_000],
+    isBackground: false,
+  };
+  const before = (...first: LogEntry[]) =>
+    onThisCall([...first, request(3_000, "b")], ledger).map(({ ended, failed, isBackground }) => ({
+      ended,
+      failed,
+      isBackground,
+    }));
+
+  const nothing = { ended: undefined, failed: [], isBackground: false };
+  expect(before(request(1_000, "a"))).toEqual([nothing, second]);
+  expect(
+    before(request(1_000, "a"), failedRequest(1_100, "a", lostReceipt("start_unconfirmed"))),
+  ).toEqual([{ ...nothing, failed: [START + 1_000] }, second]);
+  // Background that was silently asked for begins no work.
+  expect(before(request(1_000, "a", { name: "prepare_context" }))).toEqual([
+    { ...nothing, isBackground: true },
+    second,
+  ]);
+  // An addition, or a request that was turned down, does not come between a request and its task.
+  for (const between of [
+    [request(3_050, "more", { name: "steer_operator" })],
+    [request(3_050, "no"), failedRequest(3_060, "no", "Not now")],
+  ])
+    expect(onThisCall([request(3_000, "b"), ...between], ledger)[0]).toMatchObject(second);
+
+  expect(
+    resultGiven(
+      [
+        request(1_000, "a"),
+        request(3_000, "b"),
+        entry(6_000, "told", { kind: "commentary", delegationId: "b", sent: true }),
+      ],
+      ledger,
+      "this-call",
+      { taskId: "second", at: START + 5_000 },
+    ),
+  ).toBe(START + 6_000);
+});
+
 test("a result was given to her voice when it went out for the request that began its task", () => {
   const ledger = [{ type: "TaskAccepted", at: START + 1_050, taskId: "first" }];
   const given = (taskId: string, at: number) =>

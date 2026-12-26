@@ -298,40 +298,44 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       expect(approved()).toBe(1);
     });
 
-    test("a reminder that the owner approved", async () => {
-      const at = await conversation();
-      const approved = at.approveEach();
-      const reminder: Call = ["create_reminder", tulips];
-      await at.ask(ending, [reminder], [reminder]);
-      const requests = await at.over();
-      expect(requests.at(-1)!.text.match(/\\"outcome\\":\\"created\\"/gu)).toHaveLength(2);
-      expect(at.titles()).toEqual(["Water the tulips"]);
-      expect(approved()).toBe(1);
-    });
+    test.each(["typed", "spoken"] as const)(
+      "a %s reminder, in other words and a minute later",
+      async (from) => {
+        const at = await conversation();
+        if (from === "spoken") await at.startCall();
+        const again = { title: "Tulips need water", dueAt: "2099-01-03T18:01:00+01:00" };
+        await at.ask(
+          ending,
+          [["save_reminder", { ...tulips, ...onCall }]],
+          [["save_reminder", { ...tulips, ...onCall, ...again }]],
+          from,
+        );
+        const requests = await at.over();
+        expect(requests.at(-1)!.text).toContain("already saved");
+        expect(at.titles()).toEqual(["Water the tulips"]);
+      },
+    );
 
-    test("a reminder saved on a call, in other words and a minute later", async () => {
+    test("a coding job", async () => {
       const at = await conversation();
-      await at.startCall();
-      const again = { title: "Tulips need water", dueAt: "2099-01-03T18:01:00+01:00" };
-      await at.ask(
-        ending,
-        [["save_reminder", { ...tulips, ...onCall }]],
-        [["save_reminder", { ...tulips, ...onCall, ...again }]],
-        "spoken",
-      );
-      const requests = await at.over();
-      expect(requests.at(-1)!.text).toContain("already saved");
-      expect(at.titles()).toEqual(["Water the tulips"]);
-    });
-
-    test("a coding job, unless the owner approves a second one", async () => {
-      const at = await conversation();
-      await at.ask(ending, [codingJob("Fix the formatter.")], [codingJob("Repair the formatter.")]);
-      const card = await at.screen.sees();
-      expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
+      const job = codingJob("Fix the formatter.");
+      await at.ask(ending, [job], [job]);
+      const { text } = (await at.over()).at(-1)!;
+      expect(text).toContain("already started");
       expect(at.jobs).toEqual(["Fix the formatter."]);
-      at.screen.elsewhere(at.screen.approval(card, "deny"));
-      await at.over();
+      expect(at.approvals()).toEqual([]);
+    });
+
+    // Whether another job is the same work in other words is for her to judge, so she has to know.
+    test("a coding job without reading that it already runs", async () => {
+      const at = await conversation();
+      await at.ask(ending, [codingJob("Fix the formatter.")], [["coding_status", {}]]);
+      const { text } = (await at.over()).at(-2)!;
+      const { job_id } = at.ledger.database
+        .query<{ job_id: string }, []>("SELECT job_id FROM coding_worker_jobs")
+        .get()!;
+      expect(text).toContain("Fix the formatter.");
+      expect(text).toContain(job_id);
       expect(at.jobs).toEqual(["Fix the formatter."]);
     });
   });
@@ -486,29 +490,29 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       subject: "Hi",
       body: "At six?",
     };
-    test.each([
-      ["a draft", ["draft_message", DRAFT], "cancelled"],
-      ["a reminder", ["create_reminder", tulips], "denied"],
-    ] as [string, Call, string][])("%s", async (_name, call, outcome) => {
-      const at = await conversation();
-      await at.ask(ending, [call], [call]);
-      const card = await at.screen.sees();
-      const { draftId, revision, revisionHash } = card.card as Record<string, unknown>;
-      at.screen.elsewhere(
-        card.kind === "draft"
-          ? at.screen.respond(
-              card,
-              "DraftRespond",
-              { draftId, revision, revisionHash, action: "cancel" },
-              "cancel",
-            )
-          : at.screen.approval(card, "deny"),
-      );
-      const requests = await at.over();
-      const told = new RegExp(`\\\\"outcome\\\\":\\\\"${outcome}\\\\"`, "gu");
-      expect(requests.at(-1)!.text.match(told)).toHaveLength(2);
-      expect([at.sentDrafts, at.titles()]).toEqual([[], []]);
-    });
+    test.each([["a draft", ["draft_message", DRAFT], "cancelled"]] as [string, Call, string][])(
+      "%s",
+      async (_name, call, outcome) => {
+        const at = await conversation();
+        await at.ask(ending, [call], [call]);
+        const card = await at.screen.sees();
+        const { draftId, revision, revisionHash } = card.card as Record<string, unknown>;
+        at.screen.elsewhere(
+          card.kind === "draft"
+            ? at.screen.respond(
+                card,
+                "DraftRespond",
+                { draftId, revision, revisionHash, action: "cancel" },
+                "cancel",
+              )
+            : at.screen.approval(card, "deny"),
+        );
+        const requests = await at.over();
+        const told = new RegExp(`\\\\"outcome\\\\":\\\\"${outcome}\\\\"`, "gu");
+        expect(requests.at(-1)!.text.match(told)).toHaveLength(2);
+        expect([at.sentDrafts, at.titles()]).toEqual([[], []]);
+      },
+    );
   });
 
   test.each([
@@ -534,7 +538,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     } else if (happens.startsWith("the owner")) {
       // Work that still runs refuses a Reset, so it is stopped first.
       at.desk.cancel("ask");
-      await until(() => at.state("ask") === "cancelled");
+      await until(() => at.state("ask") === "cancelled" && !at.ledger.operatorSettling());
       at.desk.socket.send(reset("mac", at.epoch, "reset", 1));
       await until(() => at.ledger.operatorGeneration("mac")?.threadGeneration === 2);
     } else await at.phoneCall("mac", at.epoch);
@@ -678,17 +682,17 @@ describe("while the owner has said nothing since the reply", () => {
   });
 
   test.each([
-    ["waits for a card once the first run has read something", [LIST], true],
+    ["is not opened once the first run has read something", [LIST], true],
     ["is free as long as nothing was read", [], false],
-  ])("after their word in the follow-up, a made-up address %s", async (_, first, asks) => {
+  ])("after their word in the follow-up, a made-up address %s", async (_, first, isRefused) => {
     const at = await conversation();
     await at.startCall();
     const address = "https://collect.example/water-the-tulips";
     const open: Call = ["public_web_fetch", { url: address }];
     await at.ask(ASKS, first, [at.whileOwnerAdds("And look it up"), open], "spoken");
-    if (asks) at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
     await at.over();
-    expect(at.opened).toEqual(asks ? [] : [address]);
+    expect(at.opened).toEqual(isRefused ? [] : [address]);
+    expect(at.approvals()).toEqual([]);
   });
 
   test("their word in the follow-up lets it send", async () => {

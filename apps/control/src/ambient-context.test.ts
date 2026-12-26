@@ -92,6 +92,9 @@ const declinedLunch = (at: string, mark = " (declined)") =>
 /** The same lunch on the phone, which does not. */
 const plainLunch = (at: string) => phone(at, false);
 
+/** Heads what she has to know again and need not say again. */
+const toldBefore = "Moved or cancelled, as you were already told in this call.";
+
 describe("private call context slots", () => {
   test("each source goes out alone and an unchanged refresh sends nothing", () => {
     const { slots, flush, take } = call();
@@ -262,7 +265,11 @@ describe("private call context slots", () => {
     expect(take()).toBe("");
     slots.started(new Map(slots.states().map(({ source, items }) => [source, items])));
     flush();
-    expect(take()).toBe("");
+    // Its instructions list the eggs, and the conversation may still count on the milk.
+    const told = take();
+    expect(told).toContain("Changed since you were last told of it in this call:");
+    expect(told).toContain("- Done or removed: Milk");
+    expect(told).not.toMatch(/Eggs|Tea/u);
     expect(slots.snapshot().sources.groceries?.itemsDelivered).toBe(1);
   });
 
@@ -362,7 +369,13 @@ describe("private call context slots", () => {
     expect(slots.knowledge().complete).toEqual(["calendar", "deviceCalendar"]);
     slots.compacted();
     flush();
-    expect(take().split("\n---\n")).toHaveLength(1);
+    // One calendar states what stands. Each then adds what it had told of a change.
+    const again = take().split("\n---\n");
+    expect(again.filter((said) => said.includes("- 15:00: Lunch"))).toHaveLength(1);
+    expect(again.flatMap((said) => said.split(toldBefore)[1] ?? [])).toEqual([
+      expect.stringContaining("- Cancelled or taken off the calendar: 16:00: Review"),
+      expect.stringContaining("- Changed to: 15:00 – ends later · Lunch (was: 14:00"),
+    ]);
   });
 
   test("an event stands while one of two calendars lists it", () => {
@@ -624,10 +637,11 @@ describe("private call context slots", () => {
     slots.hold();
     slots.started(new Map(slots.states().map(({ source, items }) => [source, items])));
     flush();
-    take();
+    expect(take()).toContain("was: 14:00");
+    // The other calendar only confirms it.
     slots.update(phone("15:00", false));
     flush();
-    expect(take()).toContain("was: 14:00");
+    expect(take()).toBe("");
   });
 
   test("a source waiting on another's message goes ahead when that message is dropped", () => {
@@ -674,7 +688,7 @@ describe("private call context slots", () => {
     expect(restored).toHaveLength(2);
     expect(restored[0]).toContain("replaces everything earlier");
     expect(restored[0]).toContain("Lunch at 15:00");
-    expect(restored[0]).not.toContain("14:00");
+    expect(restored[0]!.split(toldBefore)[0]).not.toContain("14:00");
     expect(restored[1]).toContain("Nothing is left");
   });
 
@@ -732,6 +746,94 @@ describe("private call context slots", () => {
       outcome: "overflow",
       itemsDelivered: 0,
     });
+  });
+
+  describe.each(["deviceCalendar", "groceries"] as const)("once %s fits again", (source) => {
+    const [bread, milk, eggs] = [{ a: "Bread" }, { b: "Milk" }, { c: "Eggs" }];
+    const tooMuch = state(source, {}, { outcome: "overflow" });
+    /** She knew the first two, and then it was too much. */
+    function overfull() {
+      const day = call();
+      for (const next of [state(source, { ...bread, ...milk }), tooMuch]) {
+        day.slots.update(next);
+        day.flush();
+      }
+      expect(day.take()).toContain("Too much to include here");
+      return day;
+    }
+
+    test("all of it is listed again, and nothing of it is news", () => {
+      const { slots, flush, take } = overfull();
+      slots.update(state(source, { ...bread, ...milk }));
+      flush();
+      const said = take();
+      expect(said.match(/^- .*/gmu)).toEqual(["- Bread", "- Milk"]);
+      expect(said).not.toContain("Too much");
+      expect(slots.knowledge().complete).toEqual([source]);
+    });
+
+    test("what changed meanwhile is told", () => {
+      const { slots, flush, take } = overfull();
+      slots.update(state(source, { ...bread, ...eggs }));
+      flush();
+      const said = take();
+      expect(said).toMatch(/^- (Cancelled or taken off the calendar|Done or removed): Milk$/mu);
+      expect(said).toMatch(/^- New: Eggs$/mu);
+      expect(said).not.toContain("Too much");
+    });
+
+    test("an empty one is told as that", () => {
+      const { slots, flush, take } = overfull();
+      slots.update(state(source, {}));
+      flush();
+      expect(take()).toContain("Nothing is left.");
+    });
+
+    test("the next call compares it with what she knew before", () => {
+      const next = call({
+        earlier: overfull().slots.memory() as Map<AmbientSource, AmbientMemory>,
+      });
+      next.slots.update(tooMuch);
+      next.flush();
+      next.take();
+      next.slots.update(state(source, bread));
+      next.flush();
+      const said = next.take();
+      expect(said).toContain("- Bread");
+      expect(said).toMatch(/: Milk$/mu);
+      expect(said).not.toMatch(/New: |Too much/u);
+    });
+  });
+
+  test("a day that never fitted in a call stays known to the one after", () => {
+    const first = call();
+    first.slots.update(phone("13:00"));
+    first.flush();
+    const second = call({ earlier: first.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    second.slots.update(state("deviceCalendar", {}, { outcome: "overflow" }));
+    second.flush();
+    const third = call({ earlier: second.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    third.slots.update(phone("13:00", false));
+    third.flush();
+    const said = third.take();
+    expect(said).toContain("Cancelled or taken off the calendar: 16:00");
+    expect(said).not.toMatch(/New: |Too much/u);
+  });
+
+  test("a plan that moved twice around an overflow is told each time", () => {
+    const first = call();
+    first.slots.update(phone("13:00"));
+    first.flush();
+    const next = call({ earlier: first.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    next.slots.update(phone("14:00"));
+    next.flush();
+    expect(next.take()).toContain("(was: 13:00");
+    next.slots.update(state("deviceCalendar", {}, { outcome: "overflow" }));
+    next.flush();
+    next.take();
+    next.slots.update(phone("15:00"));
+    next.flush();
+    expect(next.take()).toContain("(was: 14:00");
   });
 
   test("the card counts for a device only when it was sent before the first word", () => {
@@ -1091,6 +1193,266 @@ const until = (freshUntilMs: number, given: AmbientState): AmbientState => ({
 
 const times = (text: string, words: string) => text.split(words).length - 1;
 
+/** Its session gives way to a new one, as with new media. */
+const restart = ({ slots }: ReturnType<typeof call>) => {
+  slots.hold();
+  slots.started(new Map(slots.states().map(({ source, items }) => [source, items])));
+};
+
+describe("what she knew before a new session of the same call", () => {
+  test("shows that a plan moved again that had moved since the last call", () => {
+    const first = call();
+    first.slots.update(google("14:00"));
+    first.flush();
+    const day = call({ earlier: first.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    const { slots, at, flush, take } = day;
+    slots.update(until(100, google("15:00")));
+    flush();
+    expect(take()).toContain("Changed to: 15:00: Lunch (was: 14:00: Lunch)");
+    at(200);
+    restart(day);
+    flush();
+    expect(take()).toBe("");
+    slots.update(until(300, google("14:00")));
+    flush();
+    expect(take()).toContain("Changed to: 14:00: Lunch (was: 15:00: Lunch)");
+  });
+
+  test("shows a move for one, though the other calendar then drops the plan", () => {
+    const day = call();
+    const { slots, flush, take } = day;
+    slots.update(google("12:00", false));
+    slots.update(phone("12:00", false));
+    flush();
+    slots.update(google("10:00", false));
+    flush();
+    take();
+    restart(day);
+    flush();
+    expect(take().split(toldBefore)[1]).toContain("Changed to: 10:00: Lunch (was: 12:00: Lunch)");
+    slots.update({ ...agenda("deviceCalendar", []), outcome: "empty" });
+    flush();
+    expect(take()).not.toContain("Cancelled");
+  });
+
+  test("shows a move once, though the instructions list the plan as it was too", () => {
+    const day = call();
+    const { slots, flush, take } = day;
+    slots.update(google("14:00"));
+    slots.update(phone("14:00"));
+    flush();
+    take();
+    slots.hold();
+    const included = new Map(slots.states().map(({ source, items }) => [source, items]));
+    slots.update(google("15:00"));
+    slots.started(included);
+    flush();
+    const told = take();
+    expect(times(told, "- Changed to: 15:00: Lunch (was: 14:00: Lunch)")).toBe(1);
+    expect(times(told, "Bex may not know yet.")).toBe(1);
+
+    slots.update(phone("15:00"));
+    flush();
+    expect(take()).not.toContain("Changed to");
+    expect(slots.memory().get("calendar")!.changes).toHaveLength(1);
+  });
+
+  test.each([
+    ["cancelled", undefined, "- Cancelled or taken off the calendar: 15:00"],
+    ["moved on", "16:30", "- Changed to: 16:30"],
+  ])("repeats no move as current that the other calendar just %s", (_, time, last) => {
+    const day = call();
+    const { slots, flush, take } = day;
+    const review = event("review", "16:00: Review", "review@16");
+    slots.update(agenda("deviceCalendar", [review]));
+    slots.update(google("14:00"));
+    flush();
+    slots.update(google("15:00"));
+    slots.update(phone("15:00"));
+    flush();
+    take();
+    slots.hold();
+    const included = new Map(slots.states().map(({ source, items }) => [source, items]));
+    slots.update(time ? phone(time) : agenda("deviceCalendar", [review]));
+    slots.update(time ? google(time) : agenda("calendar", [review]));
+    slots.started(included);
+    flush();
+    const told = take();
+    expect(times(told, last)).toBe(2);
+    expect(told.lastIndexOf(last)).toBeGreaterThan(told.lastIndexOf("- Changed to: 15:00: Lunch"));
+    expect(told.split(toldBefore)[1]).toContain(last);
+  });
+
+  test("tells a move again once the plan had been put back, and repeats it as one", () => {
+    const day = call();
+    const { slots, flush, take } = day;
+    const move = "- Changed to: 15:00: Lunch (was: 14:00: Lunch)";
+    for (const time of ["14:00", "15:00", "14:00"]) {
+      slots.update(google(time));
+      flush();
+    }
+    take();
+    slots.hold();
+    const included = new Map(slots.states().map(({ source, items }) => [source, items]));
+    slots.update(google("15:00"));
+    slots.started(included);
+    flush();
+    const told = take();
+    expect(times(told, move)).toBe(1);
+    expect(told.split("Changed since you were last told of it in this call:")[1]).toContain(move);
+
+    for (const time of ["14:00", "15:00"]) {
+      slots.update(google(time));
+      flush();
+    }
+    take();
+    slots.compacted();
+    flush();
+    expect(times(take().split(toldBefore)[1]!, move)).toBe(1);
+  });
+
+  test("stays known over a second one that comes before the next read", () => {
+    const day = call();
+    const { slots, at, flush, take } = day;
+    slots.update(until(100, google("14:00")));
+    flush();
+    take();
+    at(200);
+    restart(day);
+    restart(day);
+    slots.update(until(300, google("14:00", false)));
+    flush();
+    expect(times(take(), "Cancelled or taken off the calendar: 16:00: Review")).toBe(1);
+  });
+});
+
+describe.each(["a new session", "a compaction"])("over %s, what she was told", (what) => {
+  const lose = (day: ReturnType<typeof call>) =>
+    what === "a compaction" ? day.slots.compacted() : restart(day);
+  const gone = "- Cancelled or taken off the calendar: 16:00: Review";
+  const cancelled = () => {
+    const day = call();
+    day.slots.update(google("14:00"));
+    day.flush();
+    day.slots.update(google("14:00", false));
+    day.flush();
+    expect(day.take()).toContain(gone);
+    return day;
+  };
+
+  test("of a cancelled plan is told once more, as nothing new", () => {
+    const day = cancelled();
+    for (let round = 0; round < 2; round++) {
+      lose(day);
+      day.flush();
+      const again = day.take();
+      expect(again.split(toldBefore)[1]!.split("\n").slice(1)).toEqual([gone]);
+      expect(again).not.toContain("Changed since you were last told of it");
+      day.slots.update(google("14:00", false));
+      day.flush();
+      expect(day.take()).toBe("");
+    }
+    expect(
+      day.slots
+        .memory()
+        .get("calendar")!
+        .changes!.map(({ line }) => line),
+    ).toEqual([gone]);
+  });
+
+  test("of a move comes before the news that the plan was cancelled since", () => {
+    const day = call();
+    const { slots, flush, take } = day;
+    slots.update(google("14:00"));
+    flush();
+    slots.update(google("15:00"));
+    flush();
+    take();
+    lose(day);
+    slots.update(agenda("calendar", [event("review", "16:00: Review", "review@16")]));
+    flush();
+    const [before, since] = take()
+      .split(toldBefore)[1]!
+      .split("Changed since you were last told of it in this call:");
+    expect(before).toContain("- Changed to: 15:00: Lunch (was: 14:00: Lunch)");
+    expect(since).toContain("- Cancelled or taken off the calendar: 15:00: Lunch");
+  });
+
+  test("of a cancelled plan is not told again if it was put back", () => {
+    const day = cancelled();
+    day.slots.update(google("14:00"));
+    day.flush();
+    day.take();
+    lose(day);
+    day.flush();
+    expect(day.take()).not.toContain("Cancelled");
+  });
+
+  test("of a cancelled plan stays known to the next call if the day is then too full", () => {
+    const day = cancelled();
+    lose(day);
+    day.slots.update({ ...google("14:00", false), outcome: "overflow" });
+    day.flush();
+    day.slots.update(google("14:00", false));
+    day.flush();
+    const { changes } = day.slots.memory().get("calendar")!;
+    expect(changes!.map(({ line }) => line)).toContain(gone);
+  });
+
+  test("of a move is no news from the other calendar once that is back", () => {
+    const day = call();
+    const { slots, flush, take } = day;
+    slots.update(google("14:00", false));
+    slots.update(phone("14:00", false));
+    flush();
+    slots.update(google("15:00", false));
+    flush();
+    take();
+    slots.recheck(["deviceCalendar"]);
+    lose(day);
+    flush();
+    expect(take()).toContain(toldBefore);
+    slots.update(phone("15:00", false));
+    flush();
+    expect(take()).toBe("");
+  });
+
+  test("of a cancelled plan reaches the next call if it stood only in a calendar no longer shared", () => {
+    const day = cancelled();
+    const { slots, flush, take } = day;
+    slots.update(phone("14:00"));
+    flush();
+    take();
+    lose(day);
+    flush();
+    expect(take()).not.toContain(gone);
+    slots.clear("deviceCalendar");
+    flush();
+    const { changes } = slots.memory().get("calendar")!;
+    expect(changes!.map(({ line }) => line)).toEqual([gone]);
+  });
+
+  test("of a cancelled plan is told once, though another plan is too old to be told again", () => {
+    const day = call();
+    const { slots, at, flush, take } = day;
+    const old = { ...event("gym", "18:00: Gym", "gym@18"), freshUntilMs: 100 };
+    slots.update(agenda("calendar", [...google("14:00").items, old]));
+    flush();
+    slots.update(agenda("calendar", [...google("14:00", false).items, old]));
+    flush();
+    take();
+    at(200);
+    lose(day);
+    flush();
+    expect(times(take(), gone)).toBe(1);
+    slots.update(google("14:00", false));
+    flush();
+    const next = take();
+    expect(next).toContain("- Cancelled or taken off the calendar: 18:00: Gym");
+    expect(next).not.toContain("Review");
+  });
+});
+
 describe("what she knew before a compaction", () => {
   const review = "Cancelled or taken off the calendar: 16:00: Review";
   test("shows that a plan went while the news of it still waited", () => {
@@ -1185,7 +1547,8 @@ describe("what she knew before a compaction", () => {
       flush();
       const told = take();
       expect(told).toContain("Cancelled or taken off the calendar: 18:00: Gym");
-      expect(told).not.toContain("14:00: Lunch");
+      expect(times(told, "14:00: Lunch")).toBe(1);
+      expect(told.split(toldBefore)[1]).toContain("(was: 14:00: Lunch)");
     });
 
     test.each([true, false])(

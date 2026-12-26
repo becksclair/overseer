@@ -36,13 +36,14 @@ import {
   type OwnCallOutcome,
   type PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
-import { startBoundSession, t3Ledger } from "./test-support.ts";
+import { refuseCancels, startBoundSession, t3Ledger } from "./test-support.ts";
 import {
   AcknowledgementFailed,
   type FunctionCall,
   HIDDEN_QUESTION,
 } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
+import { codingLane } from "./typed-work-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { REPLY_NOT_SHOWN } from "./source-labels.ts";
@@ -764,10 +765,16 @@ describe("sending work back to the operator", () => {
       brainSubagents.bind = (params) => bind((bound = params));
       const { runtime, voiceCall, close, inbox, openAiRealtime, session, types } = await voiceTask(
         operator,
-        { ledger, brainSubagents, isPhoneCallSession: () => phoneCall },
+        {
+          ledger,
+          brainSubagents,
+          codingWorkers: codingLane(ledger, []),
+          isPhoneCallSession: () => phoneCall,
+        },
         undefined,
         {
           actionApprovalCards: 1,
+          codingApprovalCards: 1,
           pluginApprovalCards: 1,
           ...(canShow && { messageApprovalCards: 1 }),
         },
@@ -1038,21 +1045,20 @@ describe("sending work back to the operator", () => {
           );
           expect(await asking).toBe(approves);
           if (!approves) {
-            const rule = runtime.watchRules.addRule({ name: "Synthetic watch", action: "badge" });
             const before = foreground;
             inbox.socket.send(
-              JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "Remove it")),
+              JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "Fix it")),
             );
             await until(() => foreground !== before);
-            const removing = foreground!.invoke(
-              "remove_watch_rule",
-              { ruleId: rule.id },
-              { toolCallId: "remove" },
+            const coding = foreground!.invoke(
+              "delegate_coding",
+              { task: "Fix the formatter" },
+              { toolCallId: "job", untrustedSources: ["gmail"] },
             );
-            expect((await card()).tool).toBe("remove_watch_rule");
+            expect((await card()).tool).toBe("delegate_coding");
             expect(await authorizePluginCall!(email)).toBeFalse();
             expect(refusal).toContain("already waiting");
-            void removing;
+            void coding;
             return;
           }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");
@@ -7659,6 +7665,30 @@ describe("queueing work while T3 is down", () => {
 
       voice.operator.available = true;
       await Bun.sleep(100);
+      expect(voice.operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request whose Cancel could not be saved is dropped when its turn comes", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const held = () => voice.dispatches().at(-1)!;
+      expect(held().state).toBe("queued");
+      const saveAgain = refuseCancels(voice.runtime.ledger);
+      voice.inbox.socket.send(
+        JSON.stringify({
+          ...cancelTask(voice.session.connectionEpoch),
+          taskId: held().task_id,
+        }),
+      );
+      expect((await voice.inbox.type("error")).error.code).toBe("cancel_not_saved");
+      saveAgain();
+      voice.operator.available = true;
+      await until(() => held().state === "cancelled");
       expect(voice.operator.actions).toEqual([]);
     } finally {
       await voice.close();

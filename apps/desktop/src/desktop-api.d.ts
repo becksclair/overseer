@@ -167,10 +167,6 @@ interface Window {
       onEndRequest(listener: () => void): () => void;
     };
     settings: {
-      operatorModel(
-        sessionId: string,
-        choice?: import("@overseer/protocol").SessionModelUpdate,
-      ): Promise<SettingsResponse>;
       capabilities(
         search?: string,
         includeFavorites?: boolean,

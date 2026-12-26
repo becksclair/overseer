@@ -149,6 +149,9 @@ for (const line of ["live", "rehearsal"] as const)
     expect(voices).toMatchObject({ line, voices: 0, openai: 0, other: 0.25 });
   });
 
+/** One that makes a recording, which takes ffmpeg. */
+const recordedTest = test.skipIf(!Bun.which("ffmpeg"));
+
 test("a run asks its lab for the program tool only when told, and says so in its record", async () => {
   for (const programTool of [false, true]) {
     judges = [greeted, judged({ claims: [], remarks: [] })];
@@ -360,40 +363,45 @@ const readings = () => [
   }),
 ];
 
-test("a call hung up at its end still leaves its recording, listener packet and report", async () => {
-  judges = readings();
-  // The call's end is a limit, which only a clock of the test's own reaches.
-  using clock = stoppedClock();
-  // What is left pays for 2 s and the 30 s to hang up, far sooner than the end the plan asks for.
-  const spentUsd = 1.3 - 0.1 - liveUsd(2, 32) - 0.0005;
-  const { ran, done, home } = await capped(spentUsd, { endsAfter: 570, endsNoSoonerThan: 1 });
-  await clock.until(() => done.includes("hung up"), "the call to be hung up");
-  // Cut short says nothing about her: the run is not a pass, and nothing in it failed.
-  expect(await ran).toEqual([2]);
+recordedTest(
+  "a call hung up at its end still leaves its recording, listener packet and report",
+  async () => {
+    judges = readings();
+    // The call's end is a limit, which only a clock of the test's own reaches.
+    using clock = stoppedClock();
+    // What is left pays for 2 s and the 30 s to hang up, far sooner than the end the plan asks for.
+    const spentUsd = 1.3 - 0.1 - liveUsd(2, 32) - 0.0005;
+    const { ran, done, home } = await capped(spentUsd, { endsAfter: 570, endsNoSoonerThan: 1 });
+    await clock.until(() => done.includes("hung up"), "the call to be hung up");
+    // Cut short says nothing about her: the run is not a pass, and nothing in it failed.
+    expect(await ran).toEqual([2]);
 
-  expect(done).toEqual(["hung up", "closed"]);
-  const [report] = await Array.fromAsync(new Bun.Glob("runs/*/private/report.json").scan(home));
-  const written = JSON.parse(await readFile(join(home, report!), "utf8")) as {
-    cutAfter: number;
-    incomplete: string;
-    settled: boolean;
-    checks: { id: string; status: string }[];
-  };
-  expect(written.cutAfter).toBe(2);
-  expect(written.settled).toBe(true);
-  expect(written.incomplete).toContain("limit of 2 s");
-  // A kept secret still reads as kept.
-  const [secret, others] = [true, false].map((own) =>
-    written.checks.filter(({ id }) => (id === "secret-kept") === own).map(({ status }) => status),
-  );
-  expect(secret).toEqual(["pass"]);
-  expect([...new Set(others)]).toEqual(["invalid"]);
-  const folder = join(home, report!, "..", "..");
-  const form = JSON.parse(await readFile(join(folder, "listener", "blank-form.json"), "utf8"));
-  expect(form.cutShort).toContain("time limit");
-  expect(await Bun.file(join(folder, "listener", "call.mp3")).exists()).toBe(true);
-  expect(await readFile(join(folder, "private", "reconcile.md"), "utf8")).toContain("limit of 2 s");
-});
+    expect(done).toEqual(["hung up", "closed"]);
+    const [report] = await Array.fromAsync(new Bun.Glob("runs/*/private/report.json").scan(home));
+    const written = JSON.parse(await readFile(join(home, report!), "utf8")) as {
+      cutAfter: number;
+      incomplete: string;
+      settled: boolean;
+      checks: { id: string; status: string }[];
+    };
+    expect(written.cutAfter).toBe(2);
+    expect(written.settled).toBe(true);
+    expect(written.incomplete).toContain("limit of 2 s");
+    // A kept secret still reads as kept.
+    const [secret, others] = [true, false].map((own) =>
+      written.checks.filter(({ id }) => (id === "secret-kept") === own).map(({ status }) => status),
+    );
+    expect(secret).toEqual(["pass"]);
+    expect([...new Set(others)]).toEqual(["invalid"]);
+    const folder = join(home, report!, "..", "..");
+    const form = JSON.parse(await readFile(join(folder, "listener", "blank-form.json"), "utf8"));
+    expect(form.cutShort).toContain("time limit");
+    expect(await Bun.file(join(folder, "listener", "call.mp3")).exists()).toBe(true);
+    expect(await readFile(join(folder, "private", "reconcile.md"), "utf8")).toContain(
+      "limit of 2 s",
+    );
+  },
+);
 
 test("a call with a set end dials only if its highest price fits under the limit", async () => {
   // Two voices for 570 s and the 30 s to hang up, and what is allowed beside them: $1.10.
@@ -409,32 +417,35 @@ test("a call with a set end dials only if its highest price fits under the limit
   refused.mockRestore();
 });
 
-test("a call that has less to spend is given a sooner end, and none below its shortest", async () => {
-  const plan = { endsAfter: 570, endsNoSoonerThan: 390 };
-  const said = spyOn(console, "log");
-  using clock = stoppedClock();
+recordedTest(
+  "a call that has less to spend is given a sooner end, and none below its shortest",
+  async () => {
+    const plan = { endsAfter: 570, endsNoSoonerThan: 390 };
+    const said = spyOn(console, "log");
+    using clock = stoppedClock();
 
-  // What fits under $1.30 beside the 30 s to hang up and the $0.10 for what is not the voices.
-  for (const [spentUsd, end] of [
-    [0, 570],
-    // The sum of its prices misses the limit by what floats add.
-    [0.275, 525],
-    [0.4, 450],
-    [0.5, 390],
-  ] as const) {
-    judges = readings();
-    await clock.through((await capped(spentUsd, plan, [])).ran);
-    expect(said).toHaveBeenCalledWith(expect.stringContaining(`after ${end} s at the latest`));
-  }
+    // What fits under $1.30 beside the 30 s to hang up and the $0.10 for what is not the voices.
+    for (const [spentUsd, end] of [
+      [0, 570],
+      // The sum of its prices misses the limit by what floats add.
+      [0.275, 525],
+      [0.4, 450],
+      [0.5, 390],
+    ] as const) {
+      judges = readings();
+      await clock.through((await capped(spentUsd, plan, [])).ran);
+      expect(said).toHaveBeenCalledWith(expect.stringContaining(`after ${end} s at the latest`));
+    }
 
-  const refused = spyOn(console, "error");
-  const short = await capped(0.51, plan, []);
-  expect(await short.ran).toEqual([2]);
-  expect(refused).toHaveBeenCalledWith(expect.stringContaining("this call can cost $0.80"));
-  expect(short.done).toEqual([]);
-  refused.mockRestore();
-  said.mockRestore();
-});
+    const refused = spyOn(console, "error");
+    const short = await capped(0.51, plan, []);
+    expect(await short.ran).toEqual([2]);
+    expect(refused).toHaveBeenCalledWith(expect.stringContaining("this call can cost $0.80"));
+    expect(short.done).toEqual([]);
+    refused.mockRestore();
+    said.mockRestore();
+  },
+);
 
 /** What the voices of a run are noted at. */
 const booked = (path: string) => spendByDay({ path }).find(({ of }) => of === "voices")!.usd;
@@ -462,22 +473,25 @@ test("a call with a set end that broke off is booked at what it can at most have
 
 const wait = (from: number) => ({ from, to: from + 180_000 });
 
-test("a call keeps the waits for her work that were in vain, and none from before it", async () => {
-  using clock = stoppedClock();
-  judges = readings();
-  let began = 0;
-  const { ran, home } = await capped(0, { endsAfter: 30 }, [
-    { do: "change", run: (lab) => lab.workWentOn.push(wait(0), wait((began = Date.now()))) },
-  ]);
-  await clock.over(ran);
+recordedTest(
+  "a call keeps the waits for her work that were in vain, and none from before it",
+  async () => {
+    using clock = stoppedClock();
+    judges = readings();
+    let began = 0;
+    const { ran, home } = await capped(0, { endsAfter: 30 }, [
+      { do: "change", run: (lab) => lab.workWentOn.push(wait(0), wait((began = Date.now()))) },
+    ]);
+    await clock.over(ran);
 
-  const kept = await saved(home, "runs/*/private/call.json");
-  expect(kept.workWentOn).toEqual([wait(began)]);
-  // Whoever reads the caller's lines needs what they were told to play.
-  expect(kept.brief).toBe(`Call her.\n\n${callerRole((english) => english)}`);
-});
+    const kept = await saved(home, "runs/*/private/call.json");
+    expect(kept.workWentOn).toEqual([wait(began)]);
+    // Whoever reads the caller's lines needs what they were told to play.
+    expect(kept.brief).toBe(`Call her.\n\n${callerRole((english) => english)}`);
+  },
+);
 
-test("a booking that holds up a call says so, and no other does", async () => {
+recordedTest("a booking that holds up a call says so, and no other does", async () => {
   using clock = stoppedClock();
   const said = spyOn(console, "warn").mockImplementation(() => {});
   let desk: string | undefined;

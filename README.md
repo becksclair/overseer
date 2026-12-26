@@ -72,7 +72,7 @@ Clients send audio directly to the realtime provider. A provider plugs into the 
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd` |
 
-Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, making a purchase) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -308,9 +308,7 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 ### Brain driver
 
-**Change reasoning effort.** On desktop or Android, open a chat and select the effort badge beside the message box. It shows the current level or **Auto** for adaptive effort. Open it to see the model and its available levels. When the chat is idle, choose a level for subsequent tasks. The conversation and model stay in place across restarts. Reset clears that choice and returns to the session’s original settings. For new chats, set **Operator effort** in Settings and save the defaults.
-
-The first Brain generation after a T3 migration starts at **High**, including sessions migrated by earlier versions. A level you choose afterward takes precedence. Other Brain chats keep their existing settings.
+**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies from your next request, in the conversation you already have. A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
 
 On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Their saved messages stay in the conversation, and the apps go on in another session. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
@@ -482,9 +480,9 @@ The phone that carries the public line stays silent, and so does the watch.
 
 ### Manage reminders
 
-On your own voice call in the desktop or Android app, ask for a reminder, such as
+On your own call or in a typed message, on any device, ask for a reminder, such as
 "remind me at six to call the vet". A one-off reminder is saved at once, without a
-card, and you hear what was saved (`save_reminder`). Phone-line calls can't create one.
+card, and you are told what was saved (`save_reminder`). Phone-line calls can't create one.
 When it is due, [your devices alert you](#get-alerts-on-every-device), whichever one you set it on.
 
 Ask on your own call or in a typed message to move, reword, pause, resume or delete a
@@ -493,10 +491,6 @@ changed (`change_reminder`, `delete_reminder`). If something is wrong, say so or
 yourself. Only your own request counts, not one in a mail, page or file that is read for
 you. Phone-line calls, public personas and routines can't change reminders, and routines
 that run an action, including scheduled learning, can't be changed this way.
-
-On a typed task in the desktop app, the brain can propose a new one-off reminder
-(`create_reminder`). Check the title, time and time zone on the card in the chat drawer,
-then choose **Allow once** to schedule it.
 
 On desktop or a paired Android phone, open **Paused reminders** to review schedules
 and time zones. For duplicate titles, check the creation time and ID. **Resume** applies
@@ -546,7 +540,7 @@ picker = "decisions"
 candidates = ["quick", "careful"]
 ```
 
-**When it applies.** The session must already use the named default tandem. A fixed effort chosen in the chat or set by T3 migration takes precedence over automatic selection.
+**When it applies.** The session must already use the named default tandem. Your own conversation follows the effort in Settings, so another level there turns automatic selection off.
 This example matches a new Brain session with the stock settings,
 `gpt-6.1-terra` at `low`. If your session uses another model or effort, the
 picker stays off. To match an existing session, set the default tandem in the
@@ -569,7 +563,17 @@ decision without another pick. The next task starts from the session setting.
 
 ### Public web search in owner conversations
 
-On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. Once a request has read any text that is not the owner's, such as a note, an event, an attached file, a web page, what the camera saw or a worker's result that came with the prompt, an address that Kate put together herself waits for approval on a card, because it could carry the owner's words away. This holds for pages she reads and for links she opens on the owner's device. What a search found or an opened page names stays free for as long as the conversation has the same thread and the daemon runs, and so does an address the owner typed in it. An address in the owner's notes, calendar or Fastmail that Kate read herself is free exactly as it stands there. One request opens three of these without a card and asks for each further one, because which ones she picks could spell out what she read. An address that starts like one she put together earlier counts as hers, because a reader or a plugin can cut hers short. Once a coding job or a plugin tool that does not call itself read-only has run in a thread, notes, calendar and mail give that thread no further free addresses, also after a restart. What a worker reports is the worker's own text, so an address in it still needs a card. For a link, what stands behind the `#` has to come from the same places, because the page's scripts can read it. Of one text, the first 5,000 addresses count, and one after that needs a card. An address they declined is refused without another card until they add to the request or make a new one. One limit is known: a hostile page, mail or invitation can offer many links, and which of them Kate follows tells its sender a few words, one link at a time. Asking about every link would make menus and overviews unusable. Another limit follows from asking per request: what one request read is still in the conversation during the next one, which can open an address that Kate put together without a card until it reads such text itself. Counting for the whole conversation would ask about ordinary requests such as opening a well-known site. A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
+On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. The owner is never asked about an address, neither for a page that Kate reads nor for a link that she opens on their device (decided on 26 December 2026). Public pages, searches, places and the weather restrict nothing.
+
+Once a request has read something private of the owner's, an address that Kate put together or added to could carry some of it away, so it is not opened, and she is told to use one that somebody gave. Mail, messages, notes, the calendar, contacts, files, reminders, memories, other sessions, phone calls, coding threads and other plugins count as private once Kate reads them, and so do an attached file, what the camera saw and a worker's result, unless its [source labels](docs/source-labels.md) say that it rests on public pages alone. Given is what a search found or an opened page names, for as long as the conversation has the same thread and the daemon runs, and what the owner typed in it. An address in the owner's notes, calendar or Fastmail that Kate read herself is given too, exactly as it stands there, however many there are. One that starts like an address she put together earlier counts as hers, because a reader or a plugin can cut hers short. Once a coding job or a plugin tool that does not call itself read-only has run in a thread, notes, calendar and mail give that thread no further addresses, also after a restart. What a worker reports is the worker's own text, so an address in it is not given. For a link, what stands behind the `#` has to come from the same places, because the page's scripts can read it. Of one text, the first 5,000 addresses count.
+
+"When am I free? Open the booking page for that evening" should arrive with the date filled in. So a request that has read nothing private but the owner's calendar, notes, reminders, memories and other sessions may also add to the end of an address: to a page that a search found, to one that such a page links to, and to a page or site that the owner named. A site that Kate named in a search herself does not count as found, because she can have its name from the note or invitation. It opens, but nothing may be added to it or to what it links to. Another page, another form on the same host and another host are not covered. A worker's result counts as what its source labels say. After mail, messages, files, the camera or anything else that strangers write, addresses open only as they were given.
+
+In a check that Overseer starts itself while the owner has said nothing since the last reply, only a page that a search led to or that the owner named is opened. A link in a mail or a note can confirm or cancel something, so Kate tells the owner about it and opens it when they ask.
+
+Three limits are accepted. A hostile page, mail or invitation can offer many links, even one for every word, and which of them Kate follows can spell out to its sender something that she read. Refusing links after some number would make menus and overviews unusable. And what one request read is still in the conversation during the next one, which can open an address that Kate put together until it reads something private itself. The same holds for memories and earlier words that a call is given without Kate looking them up. Counting either would refuse ordinary requests such as opening a well-known site. And someone else can have written an invitation in the calendar or a text pasted into a note. If it asks for it, and a search leads to its sender's site, Kate could add what she read of the calendar or the notes to an address there. A hostile page that a search found can ask for the same.
+
+A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
 
 Run `bun run eval:voice-web --scene es-menu` or `--scene en-price` with the voice self-test and Fireworks credentials. Each places a metered GPT Live partner call in an isolated profile. The partner names the restaurant earlier and asks about its menu later. Check the dialogue and recording alongside the score. Add `--report <path-to-report.json>` to rescore offline.
 
@@ -720,7 +724,7 @@ For the Android emulator, `bun run android:voice:selftest` places a GPT-Live cal
 
 ### Maps and links for the interactive operator
 
-The primary operator can open HTTPS links, find nearby businesses and open walking directions on the device hosting the conversation. The voice model and the foreground operator receive the current device type from the authenticated session. On macOS, directions open in Google Maps in the default browser. Ask for Apple Maps to use the native app. A “near me” search requests the Mac’s location on demand. An explicitly specified search area can be used without location access. Directions by car, public transport or bike, and a place on the map, open in Google Maps. The operator gives only the place and the way of travelling, and Overseer writes the address, so these need no approval after reading someone else's text. A destination given in words goes only to Google Maps. On enrolled Android devices, Overseer opens the target app directly while visible. When a live call continues in the background, the phone can present a notification to tap.
+The primary operator can open HTTPS links, find nearby businesses and open walking directions on the device hosting the conversation. The voice model and the foreground operator receive the current device type from the authenticated session. On macOS, directions open in Google Maps in the default browser. Ask for Apple Maps to use the native app. A “near me” search requests the Mac’s location on demand. An explicitly specified search area can be used without location access. Directions by car, public transport or bike, and a place on the map, open in Google Maps. The operator gives only the place and the way of travelling, and Overseer writes the address, so these also work once a request has read something private. A destination given in words goes only to Google Maps. On enrolled Android devices, Overseer opens the target app directly while visible. When a live call continues in the background, the phone can present a notification to tap.
 
 On Android, Kate can also search a named installed app for actions and run a result from the current conversation. For example, ask “Play Levitating by Dua Lipa on TIDAL” or name a playlist. The operator loads the project’s `music-playback` skill on demand. During a voice call, the phone holds the selection until the call ends with a goodbye, the End voice button, or the Android call notification’s End call action. You can replace or cancel the selection before then. From text, the phone sends the request immediately. The music app chooses the match, and opening a library page may still require tapping Play.
 
@@ -1361,16 +1365,17 @@ lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hinds
 them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
 
 After a tool returns outside content, including a worker's reply, Kate may ask before
-starting, steering or stopping a job. The desktop card shows the project, model, job ID
-when applicable and full instruction. **Allow once** applies only to that action. The card
-expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
+starting or steering a job in the same request. Your next request starts clean. Stopping a job never
+needs a card, and neither does a second job of the same request. The desktop card shows the project,
+model, job ID when applicable and full instruction. **Allow once** applies only to that action. The
+card expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
 Job status stays read-only.
 
 Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check on the
 first coding action of each typed request after outside content. An earlier clean action
 uses up that opportunity. If the proposed text differs or the request omits a required job ID,
-the daemon goes straight to the card without calling OpenAI. Parallel proposals get separate
-decisions, one at a time. This check is off by default. It uses the configured
+the daemon goes straight to the card without calling OpenAI. Parallel proposals after outside
+content get separate decisions, one at a time. This check is off by default. It uses the configured
 OpenAI connection. The request includes the original eligible owner instruction (up to 1,000
 characters), tool name, fixed source labels and argument checks such as whether the text
 matches. It omits generated instructions, project and job fields, raw results, files and
@@ -1380,7 +1385,7 @@ requests with attachments, transcript context or required lookups skip the check
 Only a confident match (at least 0.75) can proceed silently. The text must also match the
 owner's instruction and the owner must have named any existing job by ID. Otherwise the
 desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination or skip a mandatory reminder, watch or draft card.
+its destination or skip a mandatory draft card.
 
 If the request ends while a new job is being sent, Overseer requests a stop. If a restart
 lost the job ID, ask for outstanding coding jobs in the same conversation. Calling

@@ -1,12 +1,36 @@
+import type { DoneThing } from "../done-so-far.ts";
+import { spokenTime } from "../voice-reminders.ts";
 import {
   canBeRepeat,
   messageLines,
   namedOn,
+  nameOfDone,
   quotedNames,
   spelledDuration,
   withQuotedNames,
   type ControlPrompts,
 } from "./en.ts";
+
+function doneInWords(done: DoneThing, name: string) {
+  switch (done.kind) {
+    case "reminder": {
+      const { did, reminder } = done;
+      if (did === "deleted") return `el recordatorio ${name} se ha borrado`;
+      const { dueAt, cron, timezone } = reminder;
+      const when = [
+        cron && `se repite según el horario cron ${cron}`,
+        dueAt &&
+          `${cron ? "la próxima vez es" : "avisa"} el ${spokenTime(Date.parse(dueAt), timezone, "es-ES")}`,
+        "pausedAt" in reminder && "está en pausa",
+      ].filter(Boolean);
+      return `el recordatorio ${name} se ha ${did === "saved" ? "guardado" : "cambiado"}, y ahora ${when.join(" y ")} (${timezone})`;
+    }
+    case "rule":
+      return `la instrucción permanente ${name} se ha ${{ saved: "guardado", changed: "cambiado", deleted: "borrado" }[done.did]}`;
+    case "thread":
+      return `el hilo de código ${name} ${done.did === "watched" ? "queda en seguimiento" : "ya no está en seguimiento"}`;
+  }
+}
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -132,17 +156,17 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           done_and_unknown: "el plugin respondió sin error, y de otra no se sabe",
         }[earlier];
       const before = became
-        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? ", así que esta puede ser una repetición" : ""}.`
+        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? `, así que esta puede ser una repetición${state === "waiting" ? ": avísale" : ""}` : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " Ahora hay otra tarjeta, sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
+        ? `${toSay === "new card" ? " Ahora hay otra tarjeta, sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, le sirve saberlo ya, con lo que se podría hacer y su riesgo, en tus palabras.`
         : "";
       const rest = (more: string) => say || `${unseen} ${more}`;
       const repeats = ` Solo otra tarjeta podría ${sendsMessage ? "enviarlo" : "hacerlo"} ${canBeRepeat(change) ? "otra vez" : "dos veces"}, no otro toque en esta.`;
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? ", así que si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${sendsMessage ? "enviado" : "hecho"} nada, ${saysTapped}`}.`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? "; si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${sendsMessage ? "enviado" : "hecho"} nada, ${saysTapped}`}.`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":
@@ -162,23 +186,41 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}. ${none}${before}`;
       }
     }),
-  typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {
-    const what =
-      request === undefined
-        ? "Lo que ha pedido por escrito en este chat, sobre algo privado,"
-        : withQuotedNames(
-            ["", request],
-            (_, quoted) => `Lo que ha pedido por escrito en este chat, ${quoted},`,
-          );
+  workDoneBrief: (done) =>
+    withQuotedNames(
+      ["", nameOfDone(done)],
+      (_, name) =>
+        `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
+    ),
+  endingBrief: ({
+    askedOn,
+    request,
+    status,
+    summary,
+    message,
+    reason = message,
+    leftToHer = [],
+  }) => {
+    const { isSpoken = false, name, kind } = askedOn ?? {};
+    const devices = { desktop: "ordenador", phone: "teléfono", watch: "reloj", ipad: "iPad" };
+    const asked = isSpoken ? "de viva voz en una llamada" : "por escrito";
+    const what = withQuotedNames([name ?? "", request ?? ""], (device, quoted) => {
+      const where = !askedOn
+        ? "en este chat"
+        : `en ${name ? device : kind ? `su ${devices[kind]}` : "otro dispositivo"}`;
+      return `Lo que ha pedido ${asked} ${where}, ${request === undefined ? "sobre algo privado" : quoted},`;
+    });
+    const isRead = isSpoken ? "No se sabe si lo ha oído." : "El chat se lo muestra.";
     const became = {
-      completed: `ya tiene respuesta allí, donde puede leerla.${summary ? ` La respuesta: ${summary}` : ""}`,
-      failed: `ha fallado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
-      cancelled: `se ha cancelado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
+      completed: `ya tiene respuesta${isSpoken ? `. ${isRead}` : " allí, donde puede leerla."}${summary ? ` La respuesta: ${summary}` : ""}`,
+      failed: `ha fallado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
+      cancelled: `se ha cancelado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
     }[status];
+    const forHer = askedOn ? "Esto es solo para que lo sepas, por si sale el tema. " : "";
     const left = leftToHer.length
       ? ` De eso, esto se escribió para que te ocupes tú, y no le responde: «${leftToHer.join("\n\n")}»`
       : "";
-    return `${what} ${became}${left}`;
+    return `${forHer}${what} ${became}${left}`;
   },
   approvalCardText: ({ plugin, to }, message) =>
     [

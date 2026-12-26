@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { controlPrompts } from "./prompts/index.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -68,6 +68,18 @@ async function task(options: Partial<Parameters<typeof createOperatorRuntime>[0]
           type === "AssistantTurnFinal" || type === "TaskCompleted" ? [{ type, payload }] : [],
         ),
     given: () => JSON.stringify(voice.openAiRealtime.outputs.map(({ output }) => output)),
+    /** The owner cancels it in the app. */
+    cancel() {
+      const { events } = ledger.replay("voice-1", 0);
+      voice.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", voice.session.connectionEpoch, "cancel"),
+          type: "TaskCancel",
+          taskId: events.find(({ type }) => type === "TaskAccepted")!.taskId,
+          payload: {},
+        }),
+      );
+    },
   };
 }
 
@@ -337,6 +349,50 @@ describe("what the operator leaves for the voice", () => {
       first.ledger.close();
     }
   });
+});
+
+test("a note that nobody was given is saved together with the owner's cancel", async () => {
+  const run = await task();
+  const append = run.ledger.appendTaskEvent.bind(run.ledger);
+  /** What the chat would show if the daemon stopped right after the cancel was saved. */
+  let atCancel: string[] | undefined;
+  spyOn(run.ledger, "appendTaskEvent").mockImplementation((...given) => {
+    const saved = append(...given);
+    if (saved.type === "TaskCancelled") atCancel = run.chat();
+    return saved;
+  });
+  try {
+    operatorReply(run.operator, "first", mixed);
+    await until(() => run.recorded().length === 1);
+    run.cancel();
+    await until(() => run.types().includes("TaskCancelled"));
+    expect(atCancel).toEqual(["Nora wrote about lunch.", open]);
+    // It is shown once, and the open chat gets it without a reload.
+    expect(run.chat()).toEqual(atCancel!);
+    while (!JSON.stringify(await run.inbox.next()).includes(JSON.stringify(open))) continue;
+    expect(run.given()).not.toContain(note);
+  } finally {
+    await run.close();
+  }
+});
+
+test("a note that cannot be saved does not keep cancelled work from ending", async () => {
+  const run = await task();
+  try {
+    operatorReply(run.operator, "first", mixed);
+    await until(() => run.recorded().length === 1);
+    run.ledger.database.run(`
+      CREATE TRIGGER refuse_note BEFORE INSERT ON session_events
+      WHEN NEW.event_id LIKE 'voice-note:%'
+      BEGIN SELECT RAISE(ABORT, 'No note'); END
+    `);
+    run.cancel();
+    await until(() => run.types().includes("TaskCancelled"));
+    expect(run.chat()).toEqual(["Nora wrote about lunch."]);
+    expect(run.errors.map(String)).toEqual([expect.stringContaining("No note")]);
+  } finally {
+    await run.close();
+  }
 });
 
 test("a note in the answer to what the owner typed is not taken for a question of a call", async () => {

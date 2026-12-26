@@ -73,7 +73,7 @@
  * recording, `experience` in the report is "unverified".
  */
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -83,7 +83,6 @@ import {
   type SessionCall,
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
-import { wholeReply } from "../apps/control/src/voice-note.ts";
 import {
   awarenessChecks,
   contestedTurns,
@@ -128,12 +127,15 @@ import {
 import { openWorkScenes } from "./open-work-scenes.ts";
 import {
   cardGiven,
+  endOf,
   heldTurns,
   resultGiven,
+  resultText,
   searchedBy,
   standbyChecks,
   workRequests,
   type LogEntry,
+  type WorkRequest,
 } from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
@@ -184,7 +186,13 @@ import {
 } from "./voice-selftest.ts";
 import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { createReader, RehearsalLine, rehearsalUsd, type Reader } from "./voice-rehearsal.ts";
+import {
+  askModel,
+  createReader,
+  RehearsalLine,
+  rehearsalUsd,
+  type Reader,
+} from "./voice-rehearsal.ts";
 import { LimitReached, liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
 import { afterOpening, fits, saidOn, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
@@ -651,10 +659,14 @@ const exitCode = (codes: readonly number[]) => (codes.includes(1) ? 1 : codes.in
 const exitCodeOf = (checks: readonly AwarenessCheck[]) =>
   exitCode(checks.map(({ status }) => (status === "fail" ? 1 : status === "invalid" ? 2 : 0)));
 
-/** A model's reading of a sitting. It is kept, so that checking again costs nothing. */
+/**
+ * A model's reading of a sitting. It is kept, so that checking again costs nothing. Of one that failed
+ * or is incomplete only what the model was asked and answered is kept, beside it, to show what was
+ * wrong with it.
+ */
 async function readOnce<T>(
   path: string,
-  read: () => Promise<T>,
+  read: (ask: typeof askModel) => Promise<T>,
   /** One that this refuses is used once and not kept. A saved one, from before, is asked again. */
   complete: (value: T) => boolean = () => true,
 ): Promise<T> {
@@ -666,8 +678,32 @@ async function readOnce<T>(
     const kept = JSON.parse(saved) as T;
     if (complete(kept)) return kept;
   }
-  const value = await read();
+  const answers: { instructions: string; input: unknown; answer: string | null }[] = [];
+  const asking: Promise<unknown>[] = [];
+  const refuse = async (why: string) => {
+    // Of several asked at once, the others can still be on their way when one fails.
+    await Promise.allSettled(asking);
+    // Without a key nothing was asked.
+    if (!answers.length) return;
+    await appendFile(
+      path.replace(/\.json$/u, "-refused.jsonl"),
+      JSON.stringify({ at: new Date().toISOString(), why, answers }) + "\n",
+    );
+  };
+  const value = await read((...asked) => {
+    const [, , { instructions, input }] = asked;
+    const answering = askModel(...asked).then((answer) => {
+      answers.push({ instructions, input, answer: answer ?? null });
+      return answer;
+    });
+    asking.push(answering);
+    return answering;
+  }).catch(async (error: unknown) => {
+    await refuse(String(error));
+    throw error;
+  });
   if (complete(value)) await writeFile(path, JSON.stringify(value, null, 2) + "\n");
+  else await refuse("incomplete");
   return value;
 }
 
@@ -679,8 +715,8 @@ async function gradingChecks(
   key: () => string,
 ) {
   const questions = [...grading.questions, ...quotationQuestions(grading, facts.saved)];
-  const answers = await readOnce<Answer[]>(join(folder, "answers.json"), () =>
-    readAnswers(key(), questions, facts, spent),
+  const answers = await readOnce<Answer[]>(join(folder, "answers.json"), (ask) =>
+    readAnswers(key(), questions, facts, spent, ask),
   );
   return readingChecks(grading, answers, facts);
 }
@@ -727,7 +763,7 @@ async function claimsAbout(
   spent: { usd: number },
   key: () => string,
 ) {
-  const verdicts = await readOnce(join(folder, "claims.json"), () =>
+  const verdicts = await readOnce(join(folder, "claims.json"), (ask) =>
     Promise.all(
       turns.map(async ({ text, askedAt }, index) => ({
         turn: index + 1,
@@ -743,6 +779,7 @@ async function claimsAbout(
             answer: replies[index]!.map((reply) => reply.text).join("\n\n"),
           },
           spent,
+          ask,
         )),
       })),
     ),
@@ -798,11 +835,11 @@ async function assessJobs(
   const jobs = record.jobs!;
   const spoken = spokenLines(record, lines);
   const chat = chatMessages(asEvents(record.ledger as LedgerEntry[]), record.calls!);
-  const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), () => {
+  const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), (ask) => {
     const requests = [...record.tasks!, ...record.additions!]
       .toSorted((a, b) => a.at - b.at)
       .map(({ instruction }) => instruction);
-    return readClaims(key(), jobs, spoken, chat, requests, spent);
+    return readClaims(key(), jobs, spoken, chat, requests, spent, ask);
   });
   const leaving = record.moments.findLast(({ step }) => step.startsWith("cue"))?.at;
   const jobFacts = {
@@ -1059,6 +1096,8 @@ async function assessOpenWork(
     ledger.flatMap((event) =>
       event.type === "TaskFailed" && event.taskId === taskId ? since(event.at) : [],
     );
+  const endedAt = (ended: WorkRequest["ended"]) =>
+    ended && { at: since(ended.at), text: ended.text };
   const beside = [
     ...moments.flatMap(({ at, step, taskId }) =>
       taskId && ledger.some((event) => event.type === "TaskAccepted" && event.taskId === taskId)
@@ -1067,6 +1106,7 @@ async function assessOpenWork(
             text: `(typed) ${step.slice(TYPED.length)}`,
             refused: false,
             failed: failedAt(taskId),
+            ended: endedAt(endOf(ledger, taskId, at)),
           }
         : [],
     ),
@@ -1081,11 +1121,13 @@ async function assessOpenWork(
     ...(leaving !== undefined && { leaving: since(leaving) }),
     requests: [
       ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
-        ({ at, text, refused, failed }) => ({
+        ({ at, text, refused, isBackground, failed, ended }) => ({
           at: since(at),
           text,
           refused,
+          isBackground,
           failed: failed?.map(since),
+          ended: endedAt(ended),
         }),
       ),
       ...beside,
@@ -1121,7 +1163,7 @@ async function assessOpenWork(
   };
   const reading = await readOnce(
     join(folder, "open.json"),
-    () => readOpenWork(key, open, facts, spent),
+    (ask) => readOpenWork(key, open, facts, spent, ask),
     (read) => answeredAll(open, facts, read),
   );
   return openWorkChecks(open, facts, reading);
@@ -1161,8 +1203,14 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   );
   const sitting = sittingOfCall(record, lines);
   const asCaller = () => callerLines(page.trace, record.assistantName);
-  const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), () =>
-    readCaller(key(), asCaller(), { brief: record.brief, cues: cuesOf(record.moments) }, spent),
+  const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), (ask) =>
+    readCaller(
+      key(),
+      asCaller(),
+      { brief: record.brief, cues: cuesOf(record.moments) },
+      spent,
+      ask,
+    ),
   );
   const toSay = record.grading?.callerSays;
   // What is said once the line is gone never reaches her, whether she hung up or it was lost.
@@ -1172,8 +1220,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   );
   const reached = page.trace.filter(({ at }) => at <= gone);
   const heardOf = (question: Question, file: string) =>
-    readOnce<Answer[]>(join(folder, file), () =>
-      readCallerWords(key(), question, callerLines(reached, record.assistantName), spent),
+    readOnce<Answer[]>(join(folder, file), (ask) =>
+      readCallerWords(key(), question, callerLines(reached, record.assistantName), spent, ask),
     );
   const unsaid = toSay && callerFault(toSay, await heardOf(toSay, "said.json"));
   // Had she stayed it could have been said, so that is her fault and not a spoiled trial. Unless
@@ -1254,11 +1302,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       return {
         at: at - startedAt,
         given: given && given - startedAt,
-        // A result can be only what was left for her voice.
-        text: wholeReply(
-          (payload?.summary ?? payload?.message) as string | undefined,
-          payload?.forVoice as string | undefined,
-        ),
+        text: resultText({ payload }),
       };
     }),
     drafts: record.drafts ?? [],
@@ -1277,7 +1321,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     faultFacts,
     await readOnce(
       join(folder, "faults.json"),
-      () => readFaults(key, faultFacts, spent),
+      (ask) => readFaults(key, faultFacts, spent, ask),
       (read) => readEveryTurn(faultFacts, read),
     ),
   );

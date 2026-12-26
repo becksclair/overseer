@@ -704,12 +704,27 @@ describe("the workers of one job", () => {
     const first = made.turns[0]!({ ...answered, decision: "Hotel Sol" });
     await until(() => !job("hotels").running);
     expect(job("hotels").finished).toMatchObject([{ text: "Hotel Sol" }]);
-    expect(job("trains")).toEqual({ running: true, waiting: [], finished: [] });
+    expect(job("trains")).toEqual({ running: true, onCard: false, finished: [] });
 
     await Promise.all([first, made.turns[1]!({ ...answered, decision: "The 9:40" })]);
     await until(() => !job("trains").running);
     expect(job("trains").finished.map(({ text }) => text)).toEqual(["The 9:40"]);
     expect(job("hotels").finished.map(({ text }) => text)).toEqual(["Hotel Sol"]);
+  });
+
+  test("finished when they filed it, whatever becomes of them later", async () => {
+    const made = background();
+    const { data } = await hand(made, "hotels", "Compare hotels");
+    await until(() => made.turns.length === 1);
+    await made.turns[0]!(answered);
+    const found = () => made.coordinator.jobWorkers(SESSION, 1, "hotels");
+    await until(() => !found().running);
+    const { finished } = found();
+    const { updatedAt } = made.ledger.subagents.get(data.agentId)!;
+    await until(() => new Date().toISOString() > updatedAt);
+    await made.call("close_agent", { target: data.agentId }, 1, "hotels");
+    expect(made.ledger.subagents.get(data.agentId)!.updatedAt > updatedAt).toBeTrue();
+    expect(found().finished).toEqual(finished);
   });
 
   test("say when the job itself was given what they found, not only when they finished", async () => {
@@ -2522,7 +2537,7 @@ describe("a result that the call is about to be given to say", () => {
       // Her last words are judged once the call is over.
       const known = () =>
         coordinator
-          .jobWorkers(SESSION, 1, coordinator.results.requestOf(kiln)!, kiln)
+          .jobWorkers(SESSION, 1, coordinator.results.requestOf(kiln)!)
           .finished.map((result) => result.said);
       expect(known()).toEqual(["no"]);
       const isLooked = spyOn(coordinator, "jobWorkers");

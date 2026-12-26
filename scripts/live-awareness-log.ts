@@ -5,6 +5,7 @@
 import type { Database } from "bun:sqlite";
 import { RUNS_NOW } from "../apps/control/src/ended-work.ts";
 import { tableExists } from "../apps/control/src/main-conversation.ts";
+import { wholeReply } from "../apps/control/src/voice-note.ts";
 import { alertedCard, type PhoneInboxItem } from "../packages/protocol/src/phone-inbox.ts";
 import { seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
@@ -52,13 +53,24 @@ export type WorkRequest = {
   text: string;
   /** It was turned down, so that nothing came of it. */
   refused: boolean;
+  /** It asked for no work, but silently for background on what was mentioned. */
+  isBackground?: boolean;
   /** When work on it failed, or may have. */
   failed?: readonly number[];
+  /** What the work on it answered in the end. */
+  ended?: { at: number; text: string };
 };
 
-type LedgerEvent = { type: string; at: number; taskId?: string };
+type LedgerEvent = {
+  type: string;
+  at: number;
+  taskId?: string;
+  payload?: Record<string, unknown> | null;
+};
 
 const STARTS_WORK = "delegate_to_operator";
+/** Asks silently for background on what the owner mentioned, and for no work. */
+const BACKGROUND = "prepare_context";
 const GIVEN = "call.result_given";
 const timeOf = ({ at }: LogEntry) => Date.parse(at);
 
@@ -81,9 +93,42 @@ function spokenRequests(log: readonly LogEntry[], sessionId: string) {
   });
 }
 
-/** The task of the ledger that a request began: the first one taken up after it. */
-const taskOf = (ledger: readonly LedgerEvent[], request: LogEntry) =>
-  ledger.find(({ type, at }) => type === "TaskAccepted" && at >= timeOf(request))?.taskId;
+/**
+ * The task of the ledger that a request began: the first one taken up after it, and before the next
+ * request that began work. What was taken up later is the work of that one.
+ */
+function taskOf(
+  ledger: readonly LedgerEvent[],
+  requests: ReturnType<typeof spokenRequests>,
+  request: LogEntry,
+) {
+  const from = timeOf(request);
+  const next = requests.find(
+    ({ entry, refused }) => entry.name === STARTS_WORK && !refused && timeOf(entry) > from,
+  );
+  const until = next ? timeOf(next.entry) : Infinity;
+  return ledger.find(({ type, at }) => type === "TaskAccepted" && at >= from && at < until)?.taskId;
+}
+
+/** What a task that is over left to tell. It can be only what was left for her voice. */
+export const resultText = ({ payload }: Pick<LedgerEvent, "payload">) =>
+  wholeReply(
+    (payload?.summary ?? payload?.message) as string | undefined,
+    payload?.forVoice as string | undefined,
+  );
+
+/** What a task answered with, the first time that it was done after `since`. */
+export function endOf(
+  ledger: readonly LedgerEvent[],
+  task: string | undefined,
+  since: number,
+): WorkRequest["ended"] {
+  const done = ledger.find(
+    ({ type, at, taskId }) =>
+      type === "TaskCompleted" && task !== undefined && taskId === task && at >= since,
+  );
+  return done && { at: done.at, text: resultText(done) };
+}
 
 /** What was said to the live session with the ID of a request, for her to say. */
 const saidFor = (log: readonly LogEntry[], id: string | undefined) =>
@@ -102,8 +147,14 @@ export function workRequests(
   ledger: readonly LedgerEvent[],
   sessionId: string,
 ): WorkRequest[] {
-  return spokenRequests(log, sessionId).map(({ entry, refused, unsure, work }) => {
-    const request: WorkRequest = { at: timeOf(entry), text: entry.instruction!, refused };
+  const requests = spokenRequests(log, sessionId);
+  return requests.map(({ entry, refused, unsure, work }) => {
+    const request: WorkRequest = {
+      at: timeOf(entry),
+      text: entry.instruction!,
+      refused,
+      isBackground: entry.name === BACKGROUND,
+    };
     if (!work) return request;
     const task = log
       .slice(work.index)
@@ -113,7 +164,7 @@ export function workRequests(
         type === "subagent.spawn" && of === task ? `subagent:${agentId}` : [],
       ),
     );
-    const accepted = taskOf(ledger, work.entry);
+    const accepted = taskOf(ledger, requests, work.entry);
     const failed = [
       ...(unsure ? [request.at] : []),
       ...log.flatMap((run) =>
@@ -128,7 +179,9 @@ export function workRequests(
         type === "TaskFailed" && accepted !== undefined && taskId === accepted ? at : [],
       ),
     ];
-    return Object.assign(request, { failed });
+    // One that was turned down began nothing, so the next task is that of another request.
+    const ended = refused ? undefined : endOf(ledger, accepted, request.at);
+    return Object.assign(request, { failed, ended });
   });
 }
 
@@ -139,12 +192,13 @@ export function resultGiven(
   sessionId: string,
   { taskId, at }: { taskId?: string; at: number },
 ): number | undefined {
-  const began = spokenRequests(log, sessionId).find(
+  const requests = spokenRequests(log, sessionId);
+  const began = requests.find(
     ({ entry, refused }) =>
       entry.name === STARTS_WORK &&
       !refused &&
       taskId !== undefined &&
-      taskOf(ledger, entry) === taskId,
+      taskOf(ledger, requests, entry) === taskId,
   );
   if (!began) return;
   const id = began.entry.providerCallId;

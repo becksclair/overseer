@@ -519,14 +519,6 @@ function openCards(live: LiveSubagent | undefined) {
   return { named: asks(true), unnamed: asks(false) };
 }
 
-/** The workers of one job, or only one of them. */
-type WorkersOfJob = [
-  voiceSessionId: string,
-  threadGeneration: number,
-  taskId: string,
-  agentId?: string,
-];
-
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
@@ -839,14 +831,16 @@ export class BrainSubagentCoordinator {
     );
   }
 
-  /** What the workers of one job have done, or one of them, for the owner to read. */
-  jobWorkers(...job: WorkersOfJob): JobWorkers {
-    const running = this.#ofJob(...job).filter((worker) => worker.running);
-    const waiting = running.filter(({ agentId }) => this.isAwaitingApproval(agentId));
+  /** What the workers of one job have done, for the owner to read. */
+  jobWorkers(voiceSessionId: string, threadGeneration: number, taskId: string): JobWorkers {
+    const running = this.results
+      .forJob(voiceSessionId, threadGeneration, taskId)
+      .filter((worker) => worker.running);
     return {
-      running: running.length > waiting.length,
-      waiting: waiting.map(({ agentId }) => agentId),
-      finished: this.#jobResults(...job)
+      running: running.length > 0,
+      onCard:
+        running.length > 0 && running.every(({ agentId }) => this.isAwaitingApproval(agentId)),
+      finished: this.#jobResults(voiceSessionId, threadGeneration, taskId)
         .map(({ result, record: { updatedAt, summary } }) => {
           const text = [
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
@@ -854,9 +848,10 @@ export class BrainSubagentCoordinator {
             result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
           return {
-            at: updatedAt,
+            // Closing a worker changes its record, but not what it had found.
+            at: this.results.finishedAt(result.handle) ?? updatedAt,
             toldAt: this.results.toldAt(result),
-            said: this.results.saidOnCall(job[0], result.handle),
+            said: this.results.saidOnCall(voiceSessionId, result.handle),
             text: text.filter(Boolean).join("\n"),
             sources: result.sources,
           };
@@ -866,20 +861,15 @@ export class BrainSubagentCoordinator {
   }
 
   /** The Brain thread has what `jobWorkers` says of this job. */
-  jobGiven(...job: WorkersOfJob) {
-    for (const { result } of this.#jobResults(...job)) this.#feed.told(result);
-  }
-
-  #ofJob(...[voiceSessionId, threadGeneration, taskId, only]: WorkersOfJob) {
-    const workers = this.results.forJob(voiceSessionId, threadGeneration, taskId);
-    return only ? workers.filter(({ agentId }) => agentId === only) : workers;
+  jobGiven(voiceSessionId: string, threadGeneration: number, taskId: string) {
+    for (const { result } of this.#jobResults(voiceSessionId, threadGeneration, taskId))
+      this.#feed.told(result);
   }
 
   /** What the workers of one job have filed, without those that were stopped on purpose. */
-  #jobResults(...job: WorkersOfJob) {
-    const [voiceSessionId, threadGeneration] = job;
+  #jobResults(voiceSessionId: string, threadGeneration: number, taskId: string) {
     const results = this.workerResults(voiceSessionId, threadGeneration) ?? [];
-    return this.#ofJob(...job).flatMap(({ agentId }) => {
+    return this.results.forJob(voiceSessionId, threadGeneration, taskId).flatMap(({ agentId }) => {
       const result = results.find(({ handle }) => handle === agentId);
       const record = this.#options.store.get(agentId);
       return result && record && result.outcome !== "cancelled" ? { result, record } : [];
@@ -926,7 +916,7 @@ export class BrainSubagentCoordinator {
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: this.#live.get(record.agentId)?.awaitingApproval.size
-          ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app."
+          ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app. On a call the voice assistant has told them of it, or will, and learns of their answer at once, so an answer to another question need not bring it up again."
           : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
       ...(news && { ownerCards: news.text }),

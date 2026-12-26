@@ -146,7 +146,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "connectControl", "sendControl", "disconnectControl", "saveChatAsset",
     "getConversationPage", "getConversationUpdates",
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
-    "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
+    "previewHistoryDeletion", "retryHistoryDeletion",
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "previewVoice",
     "getOwnWriting", "putOwnWriting", "getStandingInstructions", "changeStandingInstruction",
@@ -350,8 +350,6 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func getSessionCatalogItem(_ call: CAPPluginCall) { execute(call) }
   @objc func previewHistoryDeletion(_ call: CAPPluginCall) { execute(call) }
   @objc func retryHistoryDeletion(_ call: CAPPluginCall) { execute(call) }
-  @objc func getOperatorModel(_ call: CAPPluginCall) { execute(call) }
-  @objc func setOperatorModel(_ call: CAPPluginCall) { execute(call) }
   @objc func getSessionPlan(_ call: CAPPluginCall) { execute(call) }
   @objc func replaceSessionPlan(_ call: CAPPluginCall) { execute(call) }
   @objc func patchSessionPlanItem(_ call: CAPPluginCall) { execute(call) }

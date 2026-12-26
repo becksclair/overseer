@@ -21,9 +21,6 @@
 :root[data-settings-page] .topbar {
   app-region: drag;
 }
-:root[data-settings-page] .panel-scrollbar {
-  z-index: 74;
-}
 :root[data-settings-page] .panel-backdrop {
   background: var(--halo-bg);
   top: var(--settings-top);
@@ -79,8 +76,6 @@
   background: var(--halo-panel);
   border-right: 1px solid var(--halo-line);
   overflow: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--halo-line) transparent;
   overscroll-behavior: contain;
 }
 .settings-rail-title {

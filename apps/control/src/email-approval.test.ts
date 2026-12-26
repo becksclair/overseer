@@ -27,7 +27,7 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
-import { quotedLabel, withQuotedNames } from "./prompts/en.ts";
+import { canBeRepeat, quotedLabel, withQuotedNames } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { workerResultText } from "./worker-results.ts";
 
@@ -768,7 +768,9 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
     const waiting = await timers.through(spawning);
     expect(waiting).toMatchObject({
       status: "running",
-      approvalCard: expect.stringContaining("waiting for the owner's answer"),
+      approvalCard: expect.stringMatching(
+        /waiting for the owner's answer.*need not bring it up again/u,
+      ),
     });
     // Something said between two waits is still unheard when the second one starts.
     await timers.through(call("wait_agent", { targets: [waiting.agentId] }));
@@ -794,6 +796,36 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
     expect(agent!.status).not.toBe("running");
     expect(agent!.approvalCard).toStartWith("This worker has no card");
     expect(mail.state.sent).toEqual(["v1"]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a job only waits for the owner once none of its workers can go on without them", async () => {
+  await using mail = await mailbox();
+  const { promise: found, resolve: finds } = Promise.withResolvers<void>();
+  const coordinator = mail.coordinator(async (_id, prompt, _turn, tools) => {
+    if (prompt.includes("Look")) await found;
+    else await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
+    return "done";
+  });
+  const binding = coordinator.bind({ ...mail.binding, taskId: "job" });
+  const job = () => coordinator.jobWorkers(mail.binding.sessionId, 1, "job");
+  try {
+    for (const message of ["Look it up", "Send it"])
+      await binding.invoke(
+        "spawn_agent",
+        { agent_type: "plugin", task_name: "Mail", message, plugins: ["mail"], wait: false },
+        { toolCallId: message },
+      );
+    const card = await mail.card();
+    expect(job()).toMatchObject({ running: true, onCard: false });
+    finds();
+    await until(() => job().onCard);
+    expect(job().running).toBe(true);
+    mail.answer(card.approvalId, "approve");
+    await until(() => !job().running);
+    expect(job().onCard).toBe(false);
   } finally {
     await coordinator.close();
   }
@@ -1599,6 +1631,9 @@ const REPEATS = {
   "es-ES": /Solo otra tarjeta podría enviarlo (?:dos veces|otra vez), no otro toque en esta\./u,
 };
 const EARLIER = { en: "approved an earlier card", "es-ES": "aprobó antes otra tarjeta" };
+/** On a card that waits, a repeat is news before the tap. */
+const FIRST = { en: "can be a repeat, worth hearing first", "es-ES": "una repetición: avísale" };
+const RISK = { en: "and its risk", "es-ES": "y su riesgo" };
 
 for (const locale of ["en", "es-ES"] as const) {
   const told = controlPrompts(locale).approvalCardBrief;
@@ -1637,7 +1672,7 @@ for (const locale of ["en", "es-ES"] as const) {
     const [open, over] =
       locale === "en"
         ? [
-            "You hear at once of an answer to this one. Until then nothing is known to be sent, even if they say that they tapped Send.",
+            "You hear of an answer at once. Until then nothing is known to be sent, even if they say that they tapped Send.",
             "An approval would have reached you as a note like this one, and none has, even if they say that they tapped Send.",
           ]
         : [
@@ -1690,6 +1725,11 @@ for (const locale of ["en", "es-ES"] as const) {
             expect(REPEATS[locale].test(long)).toBe(isUnsure);
             // Whatever became of this one, it says what the owner had approved before.
             expect(long.includes(EARLIER[locale])).toBe(earlier !== undefined);
+            const waitsAsRepeat = state === "waiting" && canBeRepeat(about);
+            expect(long.includes(FIRST[locale])).toBe(waitsAsRepeat);
+            const saysAll =
+              toSay && ["not_run", "refused", "unknown", "unreadable"].includes(state);
+            expect(long.includes(RISK[locale])).toBe(Boolean(saysAll));
             // A plugin's name is what gives way before a shorter name of the owner's people.
             const connector = told(
               { ...about, plugin: "whatsapp-connector", to: "Nora Lind" },

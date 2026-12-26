@@ -324,7 +324,7 @@ describe("a worker that finishes while the owner is away", () => {
       "Ana has the menu.",
     ]);
     const last = turns().at(-1)!.text;
-    expect(given(last)).toContainEqual(expect.stringMatching(/^worker:.*:task-both$/u));
+    expect(given(last)).toContainEqual(expect.stringMatching(/^task-both:/u));
     expect(lastBlock(last)).not.toContain("remember");
   });
 

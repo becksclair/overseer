@@ -157,10 +157,12 @@ describe("PhoneInboxDrawer rendering", () => {
       expect(closed).not.toContain(privateText);
     }
     expect(render({ chatOpen: false, snapshot: makeSnapshot() })).toBe("");
-    const preview = render({ open: false });
-    expect(preview).toContain("WhatsApp · Alex");
-    expect(preview).toContain("Meet at &lt;six&gt;?");
-    expect(preview).toContain("Draft a reply in chat");
+    // A message shows only in the inbox, never over the conversation.
+    const folded = render({ open: false });
+    expect(folded).toContain('aria-expanded="false"');
+    expect(folded).not.toContain("Alex");
+    expect(folded).not.toContain("Meet at");
+    expect(folded).not.toContain("Draft a reply in chat");
 
     const panel = render({ historyOpen: true });
     expect(panel).toContain("Unread WhatsApp updates");
@@ -279,13 +281,10 @@ describe("mountPhoneInbox controller", () => {
     expect(lastDrawerProps().snapshot?.items).toEqual([item]);
     expect(lastDrawerProps().chatOpen).toBe(false);
     expect(lastDrawerProps().onDraftReply!(item)).toBeTruthy();
+    // The news above a closed chat leads to the message itself.
     lastDrawerProps().onOpenChat!();
-    await controller.refresh();
-    lastDrawerProps().onToggle(item.itemId);
     await settle();
-    expect(lastDrawerProps().focusedItemId).toBe(item.itemId);
-    expect(lastDrawerProps().focusedCardId).toBeNull();
-    expect(lastDrawerProps().historyOpen).toBe(false);
+    expect(lastDrawerProps()).toMatchObject({ chatOpen: true, open: true, historyOpen: false });
     const draft = lastDrawerProps().onDraftReply!;
     attached = true;
     expect(draft(item)).toContain("current draft");
