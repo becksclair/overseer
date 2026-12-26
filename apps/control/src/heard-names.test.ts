@@ -137,7 +137,7 @@ test("the operator is shown where the voice said something private, however long
   talk.turn("assistant", "I do. Shall I delete the old shopping list?", 400);
   talk.turn("user", "Yes, please.", 500, {
     afterHiddenQuestion: true,
-    hiddenBefore: { role: "user", startMs: 300 },
+    hiddenBefore: { providerSessionId: `rtc_${SESSION}`, role: "user", startMs: 300 },
   });
   // Known by now to be to what the voice asked last.
   expect(await talk.says("Yes, please.")).not.toContain(AFTER_HIDDEN_QUESTION);

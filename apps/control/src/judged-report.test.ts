@@ -286,6 +286,25 @@ test.each([
   expect(c.spoken()).toHaveLength(1);
 });
 
+for (const event of ["error", "session.closed"]) {
+  test(`an answer held in standby survives an exhausted account (${event})`, async () => {
+    await using c = await call();
+    operatorReply(c.operator, "reply", RESULT);
+    await c.isJudged();
+    operatorFinish(c.operator, "done");
+    c.push("session.paused");
+    c.decide();
+    await until(() => c.callback() === "eligible");
+    c.push(event, { error: { code: "credit_balance_exhausted" } });
+    expect(c.isUp()).toBeFalse();
+    await until(
+      () => c.ledger.database.query("SELECT 1 FROM late_outcome_candidates").get(),
+      "answer kept for later",
+    );
+    expect(c.spoken()).toEqual([]);
+  });
+}
+
 test("a failure that standby kept back is told once it is over", async () => {
   await using c = await call();
   operatorReply(c.operator, "reply", RESULT);
