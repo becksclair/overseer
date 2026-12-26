@@ -68,6 +68,8 @@ export interface ControlPrompts {
     summary?: string;
     message?: string;
     reason?: string;
+    /** What in the summary was left for her to deal with, and answers nothing for them. */
+    leftToHer?: readonly string[];
   }) => string;
   /** Goes ahead of a result whose author did not know yet what came of a card. */
   readonly olderThanCardBrief: string;
@@ -329,7 +331,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}.${before}`;
       }
     }),
-  typedEndingBrief: ({ request, status, summary, message, reason = message }) => {
+  typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {
     const what =
       request === undefined
         ? "A request that the owner typed in this chat, about something private,"
@@ -342,7 +344,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       failed: `has failed. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
       cancelled: `was cancelled. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
     }[status];
-    return `${what} ${became}`;
+    const left = leftToHer.length
+      ? ` Of that, this was written for you to deal with, and does not answer them: “${leftToHer.join("\n\n")}”`
+      : "";
+    return `${what} ${became}${left}`;
   },
   olderThanCardBrief:
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",

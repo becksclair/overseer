@@ -561,6 +561,8 @@ type ActiveTask = TaskDispatch & {
   failedReplies?: Reply[];
   /** Everything left for the voice, also by replies that are no part of the result. */
   voiceNotes?: Set<string>;
+  /** What was left for the voice while no call waited for this, so that the owner reads it. */
+  notesInChat?: Set<string>;
   /** Speaks the latest replies as a partial result if the work is still going on. */
   partialTimer?: ReturnType<typeof setTimeout>;
   /** Replies still being judged, in order, and narration set aside in case nothing else comes. */
@@ -4460,12 +4462,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       task.ingestionPolicy === "exclude" ||
       service.isWithheldTask(sessionId, task.taskId);
     const outcome = normalizedTerminalOutput(ledger, event);
+    const leftToHer = [...(task.notesInChat ?? [])]
+      .map((left) => voiceSummary(ledger, sessionId, left))
+      .filter((left) => outcome.status === "completed" && outcome.summary?.includes(left));
     options.openAiRealtime?.noteWatch?.({
       voiceSessionId: sessionId,
       providerSessionId: connection.providerSessionId,
       key: `typed:${task.commandId}`,
       brief: controlPrompts(sessionLocale(sessionId)).typedEndingBrief(
-        isPrivate ? { status: outcome.status } : { ...outcome, request: task.instruction },
+        isPrivate
+          ? { status: outcome.status }
+          : { ...outcome, request: task.instruction, leftToHer },
       ),
       sources: isPrivate ? [] : sources,
       restsOn: isPrivate ? NOTHING : { tasks: [task.taskId] },
@@ -10573,10 +10580,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * A reply as the record holds it. A note for the voice is set apart only while the call that asked
    * can still be told. Without one, the owner gets every word.
    */
-  const forOwner = (task: ActiveTask, reply: string): Reply =>
-    listeningCall(task)
-      ? splitVoiceNote(reply, task.sessionId)
-      : { text: withoutVoiceTags(reply, task.sessionId) };
+  const forOwner = (task: ActiveTask, reply: string): Reply => {
+    const split = splitVoiceNote(reply, task.sessionId);
+    if (listeningCall(task)) return split;
+    if (split.forVoice) (task.notesInChat ??= new Set()).add(split.forVoice);
+    return { text: withoutVoiceTags(reply, task.sessionId) };
+  };
 
   /**
    * Tell the voice model about work that is still running. Best effort. A question is held back while

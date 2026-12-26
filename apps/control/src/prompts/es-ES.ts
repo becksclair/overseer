@@ -150,7 +150,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}.${before}`;
       }
     }),
-  typedEndingBrief: ({ request, status, summary, message, reason = message }) => {
+  typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {
     const what =
       request === undefined
         ? "Lo que ha pedido por escrito en este chat, sobre algo privado,"
@@ -163,7 +163,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       failed: `ha fallado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
       cancelled: `se ha cancelado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
     }[status];
-    return `${what} ${became}`;
+    const left = leftToHer.length
+      ? ` De eso, esto se escribió para que te ocupes tú, y no le responde: «${leftToHer.join("\n\n")}»`
+      : "";
+    return `${what} ${became}${left}`;
   },
   olderThanCardBrief:
     "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",

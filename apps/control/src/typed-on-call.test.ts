@@ -12,6 +12,7 @@ import {
   voiceTask,
 } from "./runtime-fixture.ts";
 import { recordSources } from "./source-labels.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 
 afterEach(cleanUpRuntimeDatabases);
 
@@ -65,7 +66,7 @@ describe("a request that is typed during a call", () => {
       await c.ended();
       const [note, ...others] = c.given();
       expect(note!.brief).toContain("Find the ferry");
-      expect(note!.brief).toContain("The answer: The ferry leaves at nine.");
+      expect(note!.brief).toEndWith("The answer: The ferry leaves at nine.");
       expect(note).toMatchObject({ sources: MAIL, bare: true });
       expect(others).toEqual([]);
       // Nothing is said of it, and the request made by voice needs no such note.
@@ -73,6 +74,30 @@ describe("a request that is typed during a call", () => {
       expect(c.openAiRealtime.watched.filter(({ key }) => key.startsWith("typed:"))).toHaveLength(
         1,
       );
+    } finally {
+      await c.close();
+    }
+  });
+
+  test.each([
+    ["with an answer", "The ferry leaves at nine.\n"],
+    ["without one", ""],
+  ])("tells her what in the answer was left for her to deal with, %s", async (_, answer) => {
+    const c = await typing();
+    const tag = voiceNoteTag("voice-1");
+    const left = "The assistant has the shared calendar and can say when the tuner comes.";
+    try {
+      operatorReply(c.operator, "reply", `${answer}<${tag}>${left}</${tag}>`);
+      operatorFinish(c.operator, "end");
+      await c.ended();
+      const { brief } = c.given()[0]!;
+      const [read, hers] = brief.split("this was written for you to deal with");
+      expect(read).toContain(`The answer: ${answer}${left}`);
+      expect(hers).toContain(`“${left}”`);
+      expect(hers).not.toContain("ferry");
+      // The chat holds every word of it, because no call waited for this answer.
+      const { messages } = c.runtime.ledger.sessionChatMessages("voice-1");
+      expect(messages.at(-1)!.text).toBe(`${answer}${left}`);
     } finally {
       await c.close();
     }
@@ -100,7 +125,8 @@ describe("a request that is typed during a call", () => {
   ] as const)("gives her no words of one that %s", async (_why, sources, more) => {
     const c = await typing(sources as Sources, more);
     try {
-      operatorReply(c.operator, "reply", "The ferry leaves at nine.");
+      const tag = voiceNoteTag("voice-1");
+      operatorReply(c.operator, "reply", `The ferry leaves.\n<${tag}>Ferry at nine.</${tag}>`);
       operatorFinish(c.operator, "end");
       await c.ended();
       expect(c.given()).toMatchObject([{ sources: [] }]);
