@@ -504,7 +504,7 @@ function Feed({
     if (!list.current) return;
     // Image decode, late diagram layout and reopening the drawer can all change the bottom edge.
     const viewport = list.current.parentElement!;
-    const layout = viewport.parentElement!;
+    const layout = viewport.closest<HTMLElement>(".chat-drawer") ?? viewport.parentElement!;
     const composer = options.composer;
     const observer = new ResizeObserver((entries) => {
       const composerBox = entries.find((entry) => entry.target === composer)?.borderBoxSize[0];

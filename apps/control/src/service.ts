@@ -286,7 +286,6 @@ import {
   settingsCapabilitiesSchema,
   voicePreviewRequestSchema,
   operatorModelChoiceSchema,
-  sessionModelUpdateSchema,
   cameraSettingsUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
@@ -339,7 +338,6 @@ import {
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
   type SessionModel,
-  type SessionModelUpdate,
   type PhoneCallDirection,
   type PhoneAuthState,
   type SessionPlanControlMessage,
@@ -841,7 +839,7 @@ export type ControlServiceOptions = {
   /** Passive tool reads must never trigger the background refresh used by /health. */
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
-  threadModel?: (sessionId: string, choice?: SessionModelUpdate) => Promise<SessionModel>;
+  threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
@@ -5346,7 +5344,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ledger.assertSessionNotQuarantined(sessionId);
           const choice =
             request.method === "PATCH"
-              ? sessionModelUpdateSchema.parse(
+              ? operatorModelChoiceSchema.parse(
                   JSON.parse(await readBoundedRequestBody(request, 8192)),
                 )
               : undefined;

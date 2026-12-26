@@ -2408,18 +2408,6 @@ ipcMain.handle("bookmarks-clear", (event) => {
   );
 });
 
-ipcMain.handle("session-operator-model", (_event, sessionId: string, choice?: unknown) =>
-  controlHttpRequest(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/operator-model`,
-    choice === undefined
-      ? undefined
-      : {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(choice),
-        },
-  ),
-);
 ipcMain.handle(
   "settings-capabilities",
   (_event, search?: string, includeFavorites?: boolean, includeBrain?: boolean) => {

@@ -315,7 +315,6 @@ const brains = [
   { provider: ANTHROPIC_PROVIDER, model: "claude-sonnet-5-6" },
 ].map(brainChoice);
 const brain = brains[0]!;
-ledger.prepareBrainEfforts();
 const workerModels = [...brains];
 const profiles = new WorkerProfileSettingsStore(
   ledger.database,
@@ -395,22 +394,13 @@ const service = createControlService({
   hostname: "127.0.0.1",
   port: Number(process.env.OVERSEER_QA_PORT ?? 0),
   ledger,
-  threadModel: async (id, change) => {
-    const efforts = brain.effort!.values.map(String);
-    if (change) {
-      if (!change.effort || !efforts.includes(change.effort) || !change.expectedThreadGeneration)
-        throw new Error("Invalid effort choice");
-      ledger.setBrainEffort(id, change.expectedThreadGeneration, change.effort);
-    }
-    return {
-      instanceId: brain.provider,
-      model: brain.model,
-      modelLabel: brain.model_label,
-      threadGeneration: ledger.operatorGeneration(id)?.threadGeneration,
-      efforts,
-      effort: ledger.brainEffort(id) ?? "high",
-    };
-  },
+  threadModel: async (id) => ({
+    instanceId: brain.provider,
+    model: brain.model,
+    modelLabel: brain.model_label,
+    threadGeneration: ledger.operatorGeneration(id)?.threadGeneration,
+    effort: "high",
+  }),
   brainChoices: () => brains,
   brainSubagents: process.argv.includes("--workers")
     ? ({ profiles } as BrainSubagentCoordinator)

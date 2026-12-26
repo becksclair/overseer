@@ -105,12 +105,6 @@ enum DeviceAPI {
       path = try "/v1/history/deletion-operations/" + key("deletionOperationId") + "/retry"
       method = "POST"
       body = [:]
-    case "getOperatorModel", "setOperatorModel":
-      path = try thread() + "/operator-model"
-      if call.methodName == "setOperatorModel" {
-        method = "PATCH"
-        body.removeValue(forKey: "sessionId")
-      }
     case "getSessionPlan":
       path = try thread() + "/plan"
     case "replaceSessionPlan":
