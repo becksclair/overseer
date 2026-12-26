@@ -31,6 +31,7 @@ import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
 import { desktopCallDevice, watchTimeZone } from "./call-device.ts";
 import { getMacLocation } from "./mac-location.ts";
+import { isMacLocked, lockBeforeStart } from "./mac-lock.ts";
 import {
   captureDesktopRegionSnapshot,
   captureDesktopWindowSnapshot,
@@ -703,9 +704,10 @@ function windowControls() {
   };
 }
 
+const lockAtStart = lockBeforeStart(async () => process.platform === "darwin" && isMacLocked());
 const computerPresence = (): ComputerPresence => ({
   idleSeconds: powerMonitor.getSystemIdleTime(),
-  isLocked: powerMonitor.getSystemIdleState(60) === "locked",
+  isLocked: lockAtStart.isLocked() || powerMonitor.getSystemIdleState(60) === "locked",
   uptimeSeconds: process.uptime(),
 });
 
@@ -715,8 +717,11 @@ function installAlerts(window: BrowserWindow) {
   const mac = process.platform === "darwin";
   let stop: (() => void) | undefined;
   window.once("closed", () => stop?.());
-  void alertInstallationId(path.join(app.getPath("userData"), "alerts-installation-id"))
-    .then((installationId) => {
+  const installation = alertInstallationId(
+    path.join(app.getPath("userData"), "alerts-installation-id"),
+  );
+  void Promise.all([installation, lockAtStart.known])
+    .then(([installationId]) => {
       if (window.isDestroyed()) return;
       stop = startDesktopAlerts({
         installationId,
@@ -1635,14 +1640,20 @@ function createWindow() {
       displayMediaCoordinator.clearActiveSource();
     }
   });
-  window.webContents.ipc.handle("screen-presence", computerPresence);
+  window.webContents.ipc.handle("screen-presence", async () => {
+    await lockAtStart.known;
+    return computerPresence();
+  });
   const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
     tellLock(true);
     void cameraHost.stop("system");
     stopScreenShareForWindow("system");
   };
-  const unlocked = () => tellLock(false);
+  const unlocked = () => {
+    lockAtStart.unlocked();
+    tellLock(false);
+  };
   powerMonitor.on("suspend", stopMediaForSleep);
   powerMonitor.on("lock-screen", stopMediaForSleep);
   powerMonitor.on("unlock-screen", unlocked);
