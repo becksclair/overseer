@@ -33,6 +33,7 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   PortableMcpPool,
   type AllowedCallOutcome,
+  type OwnCallOutcome,
   type PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
 import { startBoundSession, t3Ledger } from "./test-support.ts";
@@ -731,6 +732,7 @@ describe("sending work back to the operator", () => {
     "approved in vain while the answer was written",
     "approved in vain while the call waited for new media",
     "approved for a call of the operator's own",
+    "approved for a call of the operator's own that fails after a Cancel",
     "answered after its task",
     "answered before a Reset",
     "lost to a phone call after its task",
@@ -742,7 +744,8 @@ describe("sending work back to the operator", () => {
     async (ending) => {
       const chat = ending === "a chat message for an app that shows only emails";
       const canShow = ending !== "not shown";
-      const ownCall = ending === "approved for a call of the operator's own";
+      const ownCall = ending.startsWith("approved for a call of the operator's own");
+      const isStopped = ending.endsWith("after a Cancel");
       let phoneCall = false;
       let foreground: OperatorToolBinding | undefined;
       const dir = mkdtempSync(join(tmpdir(), "overseer-voice-email-"));
@@ -771,6 +774,7 @@ describe("sending work back to the operator", () => {
       );
       let refusal: string | undefined;
       const cameTo = Promise.withResolvers<AllowedCallOutcome>();
+      const ownEnding = Promise.withResolvers<OwnCallOutcome>();
       const abort = new AbortController();
       try {
         const { authorizePluginCall } = bound!;
@@ -795,6 +799,7 @@ describe("sending work back to the operator", () => {
           },
           refuse: (reason) => (refusal = reason),
           ...(!ownCall && { outcome: cameTo.promise }),
+          ...(isStopped && { ownOutcome: ownEnding.promise }),
           signal: abort.signal,
         };
         if (chat)
@@ -863,6 +868,46 @@ describe("sending work back to the operator", () => {
             });
             await until(() => JSON.stringify(openAiRealtime.outputs).includes(text));
           };
+          if (isStopped) {
+            // The voice had word of the tap, and nobody tells it what came of that.
+            openAiRealtime.reached.set(openAiRealtime.watched.at(-1)!.key, {
+              state: "given",
+              at: 0,
+            });
+            await runtime.handleOpenAiFunctionCall({
+              ...voiceCall,
+              providerCallId: "cancel",
+              name: "cancel_operator_task",
+            });
+            operator.emit({
+              kind: "cancelled",
+              eventId: "stopped",
+              threadId: operator.target.threadId,
+            });
+            ownEnding.resolve("refused");
+            const { length } = operator.actions;
+            let asked = 0;
+            // It is refused until the stopped run has settled.
+            await until(() =>
+              runtime
+                .handleOpenAiFunctionCall({
+                  ...voiceCall,
+                  providerCallId: `next-${(asked += 1)}`,
+                  name: "delegate_to_operator",
+                  instruction: "What came of that?",
+                })
+                .then(
+                  () => true,
+                  () => false,
+                ),
+            );
+            const prompt = () =>
+              operator.actions.slice(length).find((action) => action.kind === "prompt");
+            expect(JSON.stringify(await until(prompt))).toMatch(
+              /ended with an error.*has not been given this\. It only knows how the card stood before/u,
+            );
+            return;
+          }
           if (ownCall) {
             // It got the owner's answer with its call, so its own answer is not older than that.
             await finish("I watch that inbox for you now");

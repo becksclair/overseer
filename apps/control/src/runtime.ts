@@ -1,4 +1,4 @@
-import { cameToNothing } from "./plugin-approvals.ts";
+import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
 import {
   deviceCalendarItems,
   eventVersion,
@@ -2172,6 +2172,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  /** By card, how it stood when a call was last given word of it. */
+  const cardsNoted = new Map<string, PluginApprovalChange["state"]>();
   /** The last change on a connection that is not among them, as while it is being made. */
   const earlyStandby = new Map<string, LiveStandbyChange>();
   /** News of what she watches reaches a call that is up, or that waits for new media. */
@@ -7551,10 +7553,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             lastTurnAtMs: openAiConnections.get(sessionId)?.lastTurnAtMs,
           })),
       cardAlertTiming: options.jobAlertTiming,
-      cardOnCall: (sessionId, approvalId) =>
-        takesNews(openAiConnections.get(sessionId))
-          ? options.openAiRealtime?.reachOf?.(sessionId, approvalCardKey(approvalId))
-          : undefined,
+      cardOnCall: ({ sessionId, approvalId, state }) => {
+        if (!takesNews(openAiConnections.get(sessionId)) || !isOwnersSession(sessionId)) return;
+        const reach = options.openAiRealtime?.reachOf?.(sessionId, approvalCardKey(approvalId));
+        return reach && cardsNoted.get(approvalId) !== state ? { state: "behind" } : reach;
+      },
       onPluginApproval: (change) => {
         const connection = openAiConnections.get(change.sessionId);
         if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
@@ -7562,7 +7565,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (change.threadGeneration !== threadGeneration) return;
         const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
         const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
-        options.openAiRealtime?.noteWatch?.({
+        const isNoted = options.openAiRealtime?.noteWatch?.({
           voiceSessionId: change.sessionId,
           providerSessionId: connection.providerSessionId,
           // A card each, so that what became of one outlasts the next.
@@ -7582,6 +7585,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             },
           }),
         });
+        if (isNoted) cardsNoted.set(change.approvalId, change.state);
       },
       onApprovalScreen: (sessionId) => {
         const connection = openAiConnections.get(sessionId);

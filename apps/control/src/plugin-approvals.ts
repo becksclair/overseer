@@ -158,26 +158,40 @@ const OWN_BECAME: Partial<typeof BECAME> = {
   unknown: "How it ended is not known, so it may or may not have been done.",
 };
 
-/** How far word of a card has got on the call that is up, if there is one that was to have it. */
-export type CardOnCall = (sessionId: string, approvalId: string) => FactReach | undefined;
+/**
+ * How far word of a card has got on the call that is up, if there is one that was to have it.
+ * "behind" means that the call only knows how the card stood before.
+ */
+export type CardOnCall = (
+  card: Pick<OwnerCard, "sessionId" | "approvalId" | "state">,
+) => FactReach | { state: "behind" } | undefined;
 
 /** What the voice assistant knows of a card, for the operator, which does not hear the call. */
-function onCallBrief(reach: FactReach | undefined, isOpen: boolean): string {
-  switch (reach?.state) {
-    case undefined:
-      return "";
+function onCallBrief(
+  reach: ReturnType<CardOnCall>,
+  { state, isOwnTool }: Pick<OwnerCard, "state" | "isOwnTool">,
+): string {
+  if (!reach) return "";
+  const she = " The voice assistant on the call";
+  if (reach.state === "behind")
+    return `${she} has not been given this. It only knows how the card stood before.`;
+  const line = " The line of the call is down at the moment.";
+  switch (reach.state) {
     case "waiting":
-      return " The voice assistant on the call has not been given this yet. It is given it at the next chance.";
+      return `${she} has not been given this yet.${reach.isDown ? line : " It is given it at the next chance."}`;
     case "sent":
-      return " This was sent to the voice assistant on the call. Nothing shows yet that it arrived.";
+      return ` This was sent to the voice assistant on the call. Nothing shows yet that it arrived.${reach.isDown ? line : ""}`;
     case "given": {
       const said = {
         not_yet: "It is to tell the owner and has not done so yet.",
         unsure: "It was to tell the owner. Nothing shows for sure that they have heard it.",
-        heard: "The owner has heard it there.",
-        unknown: "Whether it has told the owner is not recorded.",
-      }[reach.said ?? "unknown"];
-      return ` The voice assistant on the call was given this at ${new Date(reach.at).toISOString()}${isOpen ? ", and is given at once what comes of it" : ""}. ${said}`;
+        heard: "As far as the call shows, the owner has heard it or no longer needs it.",
+        silently: "It was not asked to tell the owner.",
+      }[reach.said ?? "silently"];
+      // How a tool of Overseer's own ends is not told to the call.
+      const isOpen = state === "waiting" || (state === "approved" && !isOwnTool);
+      const next = isOpen ? " It is given at once what comes of the card." : "";
+      return `${she} was given this${reach.said ? "" : " silently"} at ${new Date(reach.at).toISOString()}. ${said}${reach.isDown ? line : next}`;
     }
   }
 }
@@ -403,11 +417,10 @@ export class PluginApprovals {
     const states = cards.map(({ state }) => state);
     return {
       text: cards
-        .map((card) => {
-          const { approvalId, state } = card;
-          const isOpen = state === "waiting" || state === "approved";
-          return `${ownerCardBrief(card, this.#isCutOff(card))}${onCallBrief(this.onCall?.(sessionId, approvalId), isOpen)}`;
-        })
+        .map(
+          (card) =>
+            `${ownerCardBrief(card, this.#isCutOff(card))}${onCallBrief(this.onCall?.(card), card)}`,
+        )
         .join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {

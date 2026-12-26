@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import type { FactReach } from "@overseer/provider-openai";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
@@ -18,6 +17,7 @@ import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import {
   PluginApprovals,
+  type CardOnCall,
   type PluginApprovalChange,
   type PluginApprovalScreen,
 } from "./plugin-approvals.ts";
@@ -93,7 +93,7 @@ async function mailbox(
     current: true,
     ownerStays: true,
     /** How far word of a card has got on a call. */
-    onCall: undefined as undefined | ((approvalId: string) => FactReach | undefined),
+    onCall: undefined as CardOnCall | undefined,
   };
   const review = { tool: "show_draft", arguments: ["draftId"], digest: "expectedDraftDigest" };
   const build = () => {
@@ -281,7 +281,7 @@ async function mailbox(
   const approvals = new PluginApprovals(
     ledger,
     (change) => changes.push(change),
-    (_sessionId, approvalId) => state.onCall?.(approvalId),
+    (card) => state.onCall?.(card),
   );
   const authorizePluginCall = approvals.bind(
     scope,
@@ -1131,21 +1131,29 @@ test.each([
 const givenAt = Date.parse("2026-12-26T10:00:00Z");
 test.each([
   [undefined, "", ""],
-  [{ state: "waiting" }, "has not been given this yet", "given this at"],
+  [{ state: "behind" }, "has not been given this. It only knows how the card stood before", "yet"],
+  [{ state: "waiting" }, "has not been given this yet. It is given it", "given this at"],
   [{ state: "sent" }, "Nothing shows yet that it arrived", "given this at"],
+  [{ state: "waiting", isDown: true }, "yet. The line of the call is down", "It is given"],
+  [{ state: "sent", isDown: true }, "arrived. The line of the call is down", "It is given"],
+  [{ state: "given", at: givenAt, isDown: true }, "The line of the call is down", "at once"],
   [
     { state: "given", at: givenAt },
-    "was given this at 2026-12-26T10:00:00.000Z, and is given at once what comes of it. Whether it has told the owner is not recorded.",
+    "was given this silently at 2026-12-26T10:00:00.000Z. It was not asked to tell the owner. It is given at once what comes of the card.",
     "heard",
   ],
-  [{ state: "given", at: givenAt, said: "not_yet" }, "has not done so yet", "heard it there"],
-  [{ state: "given", at: givenAt, said: "unsure" }, "Nothing shows for sure", "heard it there"],
-  [{ state: "given", at: givenAt, said: "heard" }, "The owner has heard it there", "not"],
-] as [FactReach | undefined, string, string][])(
+  [{ state: "given", at: givenAt, said: "not_yet" }, "has not done so yet", "has heard it"],
+  [{ state: "given", at: givenAt, said: "unsure" }, "Nothing shows for sure", "As far as"],
+  [
+    { state: "given", at: givenAt, said: "heard" },
+    "As far as the call shows, the owner has heard it or no longer needs it.",
+    "not",
+  ],
+] as [ReturnType<CardOnCall>, string, string][])(
   "the operator learns how far word of a card has got on the call: %j",
   async (reach, says, isNotSaid) => {
     await using mail = await mailbox();
-    mail.state.onCall = (approvalId) =>
+    mail.state.onCall = ({ approvalId }) =>
       approvalId === mail.cards(1)[0]?.approvalId ? reach : undefined;
     const sending = mail.run(send);
     const card = await mail.card();
@@ -1165,7 +1173,7 @@ test.each([
     mail.state.draft = { ...syntheticDraft(), text: "Something else" };
     mail.answer(card.approvalId, "approve");
     await sending;
-    expect(mail.news()?.text).toContain("given this at 2026-12-26T10:00:00.000Z. The owner has");
+    expect(mail.news()?.text).toEndWith("the owner has heard it or no longer needs it.");
   },
 );
 

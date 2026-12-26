@@ -954,11 +954,20 @@ type Spoken = Pick<OpenTurn, "startMs" | "endMs">;
 const areOver = (one: Spoken, other: Spoken) =>
   one.startMs < other.endMs && other.startMs < one.endMs;
 /** How far something she watches has got on a call. */
-export type FactReach =
-  /** It waits for its moment, or it was sent and nothing shows that it arrived. */
-  | { state: "waiting" | "sent" }
-  /** `said` is about one that she is to say. Of any other nobody knows whether she spoke of it. */
-  | { state: "given"; at: number; said?: "not_yet" | "unsure" | "heard" };
+export type FactReach = {
+  /** Nothing reaches the call now, as between two connections. */
+  isDown?: true;
+} & (
+  | {
+      /** It waits for its moment, or it was sent and nothing shows that it arrived. */
+      state: "waiting" | "sent";
+    }
+  /**
+   * `said` is about one that she is to say. Of any other nobody knows whether she spoke of it.
+   * "heard" also stands for one that they no longer need, since they found it out or called it off.
+   */
+  | { state: "given"; at: number; said?: "not_yet" | "unsure" | "heard" }
+);
 /** The operator's own work for a call. */
 export type ActiveWork = {
   /** What it last said it was doing, and since when. */
@@ -8468,12 +8477,13 @@ export class OpenAiLiveGateway {
 
   /** What is known of it on this call, or on the connection that is being replaced. */
   reachOf(voiceSessionId: string, key: string): FactReach | undefined {
-    const call = this.calls.get(voiceSessionId) ?? this.leftOver.get(voiceSessionId);
-    const fact = call?.watchFacts.get(key);
+    const live = this.calls.get(voiceSessionId);
+    const fact = (live ?? this.leftOver.get(voiceSessionId))?.watchFacts.get(key);
     if (!fact) return;
-    if (fact.givenAt === undefined) return { state: fact.append ? "sent" : "waiting" };
+    const line = live?.connected ? {} : { isDown: true as const };
+    if (fact.givenAt === undefined) return { ...line, state: fact.append ? "sent" : "waiting" };
     const said = fact.toSay ? "not_yet" : fact.said;
-    return { state: "given", at: fact.givenAt, ...(said && { said }) };
+    return { ...line, state: "given", at: fact.givenAt, ...(said && { said }) };
   }
 
   /**

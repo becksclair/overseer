@@ -211,8 +211,9 @@ test("word of a card counts as given once Live took it, and as heard once she wa
   await c.talks("input", 1_000);
   await Bun.sleep(1_000);
   expect(c.reach()).toMatchObject({ state: "given", said: "heard" });
+  expect(c.reach()).not.toHaveProperty("isDown");
   await c.drops();
-  expect(c.reach()).toMatchObject({ state: "given", said: "heard" });
+  expect(c.reach()).toMatchObject({ state: "given", said: "heard", isDown: true });
   // They have heard it, so the next connection gets it as something she had.
   await c.reconnects();
   expect(c.given("thinking").at(-1)).toMatch(
