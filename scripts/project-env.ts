@@ -6,6 +6,7 @@
  * So the files come first here, with the installed daemon's as the fallback.
  *
  * A test opens neither: its key is one it invented, so that nothing it runs can reach a paid service.
+ * A shell that only sets `NODE_ENV=test` gets no key at all, its own could be another project's.
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -42,13 +43,14 @@ export function projectEnv(checkout = underTest() ? undefined : projectRoot): No
 export function projectOpenAiKey({
   project = projectEnv(),
   daemon = underTest() ? undefined : join(homedir(), ".overseer", "daemon.env"),
-  shell = process.env.OPENAI_API_KEY,
+  // The test preload marks its runs, having dropped the shell's keys from them.
+  shell = underTest() && !process.env.OVERSEER_TEST_RUN ? undefined : process.env.OPENAI_API_KEY,
 } = {}): string | undefined {
   const key = project.OPENAI_API_KEY || (daemon && read(daemon).OPENAI_API_KEY) || shell;
   // Loud, because a run that quietly had no key can look like one that needed none.
   if (!key && underTest())
     throw new Error(
-      "A test opens no key file of this machine. Give it an invented key: set process.env.OPENAI_API_KEY in the test, or hand one to the code it runs.",
+      "NODE_ENV=test, so no key file of this machine is opened. In a test, give it an invented key: set process.env.OPENAI_API_KEY, or hand one to the code it runs. For a real run, unset NODE_ENV.",
     );
   return key || undefined;
 }

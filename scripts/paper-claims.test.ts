@@ -180,8 +180,9 @@ globalThis.fetch = (async (input, init) => {
       env: {
         PATH: process.env.PATH!,
         HOME: home,
-        // Without it the script would open this machine's key files for a key.
+        // Without these the script would open this machine's key files for a key.
         NODE_ENV: "test",
+        OVERSEER_TEST_RUN: "1",
         OPENAI_API_KEY: "test",
         OVERSEER_FIREWORKS_KEY_FILE: keyFile,
       },

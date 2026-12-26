@@ -34,11 +34,17 @@ test("a test opens no key file of this machine", async () => {
 
     const refused = await ask({ NODE_ENV: "test" });
     expect(refused.code).toBe(1);
-    expect(refused.errors).toContain("Give it an invented key");
+    expect(refused.errors).toContain("give it an invented key");
     expect(refused.out + refused.errors).not.toContain("invented-of-");
 
-    const given = await ask({ NODE_ENV: "test", OPENAI_API_KEY: "invented-by-the-test" });
+    const underRunner = { NODE_ENV: "test", OVERSEER_TEST_RUN: "1" };
+    const given = await ask({ ...underRunner, OPENAI_API_KEY: "invented-by-the-test" });
     expect(given.out).toBe("invented-by-the-test");
+
+    // A real shell that says `test` for reasons of its own. Its key can be another project's.
+    const stray = await ask({ NODE_ENV: "test", OPENAI_API_KEY: "invented-of-another-project" });
+    expect(stray.code).toBe(1);
+    expect(stray.out + stray.errors).not.toContain("invented-of-");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

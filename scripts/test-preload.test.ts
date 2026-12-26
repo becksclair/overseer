@@ -101,6 +101,6 @@ test("tests see no ambient credentials or settings, only what controls the run",
     Object.fromEntries(
       Object.entries(seen).filter(([name]) => /^(?:OPENAI|OVERSEER)_/u.test(name)),
     ),
-  ).toEqual(controls);
+  ).toEqual({ ...controls, OVERSEER_TEST_RUN: "1" });
   expect(seen.NODE_ENV).toBe("test");
 });
