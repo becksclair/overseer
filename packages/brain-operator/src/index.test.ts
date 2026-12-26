@@ -6703,6 +6703,10 @@ describe("Fireworks foreground Brain", () => {
           expect(
             JSON.parse(actual).filter((m: { role: string }) => m.role === "tool"),
           ).toHaveLength(0);
+        // Only work on the screen leaves it out. The next conversation has what was asked for.
+        await runOnce(restored, `${commandId}-conversation`);
+        expect(wire.at(-1)).toContain(`${commandId}-conversation`);
+        expect(wire.at(-1)).toContain(old.text);
         expect(JSON.stringify(records)).toContain(old.text);
         await again.close();
       }

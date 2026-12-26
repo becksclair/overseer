@@ -34,7 +34,8 @@ function startMessenger() {
           },
           annotations: { readOnlyHint: false, destructiveHint: true },
         },
-        async ({ media, caption }) => {
+        async ({ media, caption, to }) => {
+          if (to === "Nobody") throw new Error("No such contact");
           received.push(media.data_base64);
           await mayAnswer;
           // Like a draft tool that answers with the draft it saved.

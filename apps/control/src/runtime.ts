@@ -26,7 +26,7 @@ import {
 } from "./whatsapp-awareness.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
-import { describeWait } from "./waited-message.ts";
+import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
 import { mediaMime } from "./display-assets.ts";
 import {
   notShown,
@@ -173,6 +173,7 @@ import {
   joinLate,
   readSaidElsewhere,
   readTypedElsewhere,
+  signedOnly,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import { callerMessage, describeCallerMessages, newestOwnerSession } from "./caller-messages.ts";
@@ -180,6 +181,7 @@ import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
+import { readFailedRequests } from "./failed-requests.ts";
 import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
@@ -440,6 +442,7 @@ import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts"
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
+import { workOnRecord } from "./work-on-record.ts";
 import {
   addsNothing,
   NOTHING_TO_ADD,
@@ -1082,7 +1085,12 @@ export type OperatorRuntimeOptions = Omit<
   /** Timing of job alerts, shortened in tests. */
   /** How long work that she asked for as she hung up waits for earlier work to finish. */
   lastWordsWaitMs?: number;
-  jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number; firstWaitMs?: number };
+  jobAlertTiming?: {
+    seenWaitMs?: number;
+    reconnectWaitMs?: number;
+    startDelayMs?: number;
+    firstWaitMs?: number;
+  };
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
   /**
@@ -2201,11 +2209,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     !task.transcriptTail &&
     !ledger.delegationForTask(task.sessionId, task.taskId);
   /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
-  const saidElsewhere = ({ sessionId, taskId: asked }: TaskDispatch) => {
+  const saidElsewhere = (
+    { sessionId, taskId: asked }: TaskDispatch,
+    signed: readonly number[] = [],
+  ) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-    if (!generation || ledger.delegationForTask(sessionId, asked) || !canPeekContext(sessionId))
-      return;
-    return (told: readonly unknown[]) => {
+    if (!generation || ledger.delegationForTask(sessionId, asked)) return;
+    const mayTell = canPeekContext(sessionId);
+    return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
+      const allSigned = [...signed, ...(failed?.signed ?? [])];
+      if (!mayTell) return allSigned.length > 0 ? signedOnly(sessionId, allSigned) : undefined;
       try {
         return readSaidElsewhere(
           ledger.database,
@@ -2214,12 +2227,36 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             threadId: `${sessionId}/${generation}`,
             // The request brings what is said on a call that is up here.
             withoutOwnCalls: liveCallId(sessionId) !== undefined,
+            signed: allSigned,
+            // More can have been said since the sign was written.
+            unsigned: hiddenAfterRequest(ledger.database, { sessionId, taskId: asked }).filter(
+              (sequence) => !signed.includes(sequence),
+            ),
+            toldBeside: failed?.requests,
             timeZone: options.ownerClock?.timeZone,
+            // To compare them with those of the failures.
+            withSeconds: failed !== undefined,
           },
           told,
         );
       } catch (error) {
         // It is not noted as told, so the next request tells it.
+        options.onError?.(error);
+      }
+    };
+  };
+  /** For a request that the owner typed: which ones before it failed here, and why. */
+  const failedRequests = ({ sessionId, taskId: asked }: TaskDispatch) => {
+    if (ledger.delegationForTask(sessionId, asked)) return;
+    return (told: readonly unknown[], workersToldOf?: ReadonlySet<string>) => {
+      try {
+        return readFailedRequests(
+          ledger.database,
+          { sessionId, timeZone: options.ownerClock?.timeZone },
+          told,
+          workersToldOf,
+        );
+      } catch (error) {
         options.onError?.(error);
       }
     };
@@ -4313,7 +4350,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const cancelActive = (task: ActiveTask, commandId: string, settle = false) => {
     effortChoicesInFlight.get(task.commandId)?.abort();
-    noteCancelled(task);
+    noteCutOff(task, 0);
     void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
     append(
       task,
@@ -4994,13 +5031,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       : undefined,
     callActive: isCallUp,
-    appConnected: (sessionId) => service.appConnected(sessionId),
+    mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
     workers: (sessionId, jobId) => {
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
       return generation !== undefined && options.brainSubagents
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
+    onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,
     ...options.jobAlertTiming,
   });
@@ -5250,7 +5288,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * Work that was cut off, for the threads on other devices, which know nothing of it: Overseer's own
-   * checks that made way, and what was cancelled after the owner had approved something in it.
+   * checks that made way, and what was cancelled or stopped after the owner had approved something
+   * in it.
    */
   let stoppedWork: {
     sessionId: string;
@@ -5301,7 +5340,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       calls.size > 0 &&
         `Tool calls of ${fresh.length > 1 ? "those checks" : "that check"}, whose results are not shown here: ${[...calls].map(([call, times]) => (times > 1 ? `${call} ${times} times` : call)).join(", ")}.`,
       wasCancelled &&
-        "Work of yours on another device was cancelled after the owner had approved something in it.",
+        "Work of yours on another device ended early, after the owner had approved something in it.",
       ...works.flatMap(({ news }) => news),
     ];
     return {
@@ -5313,15 +5352,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   };
 
+  const resultsForOperator = (sessionId: string) => {
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    return generation ? options.brainSubagents?.nextResults(sessionId, generation) : undefined;
+  };
+
   /**
    * What the operator has not heard yet: what its workers have finished and, for the owner, how it
    * stands with the cards on their screen, which it cannot see, and who called.
    */
-  const newsForOperator = (sessionId: string, forOwner: boolean) => {
+  const newsForOperator = (
+    sessionId: string,
+    forOwner: boolean,
+    results = resultsForOperator(sessionId),
+    toldOf?: ReadonlySet<string>,
+  ) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
-    const results = options.brainSubagents?.nextResults(sessionId, generation);
-    const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
+    const cards = forOwner ? service.ownerCardNews(sessionId, generation, toldOf) : undefined;
     const checks = forOwner ? newsOfStoppedWork(sessionId) : undefined;
     const callers = forOwner ? newsOfCallers(sessionId) : undefined;
     if (!results && !cards && !checks && !callers) return;
@@ -5563,16 +5611,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : undefined;
           const isTold =
             driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
-          const hostNote = [pluginDeltaCue, isTold && waitOf(claimed)].filter(Boolean).join("\n\n");
+          const wait = isTold ? waitOf(claimed) : undefined;
+          const hostNote = [pluginDeltaCue, wait?.text].filter(Boolean).join("\n\n");
           const cued =
             hostNote && baseAction.kind === "prompt" ? { ...baseAction, hostNote } : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
           let news: ReturnType<typeof newsForOperator>;
           const readNews =
             driverOf(operator.target) === "brain" && foregroundTools && !lookup
-              ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
+              ? (...beside: [ReturnType<typeof resultsForOperator>, ReadonlySet<string>?]) =>
+                  (news = newsForOperator(
+                    claimed.sessionId,
+                    currentTrustTier === "owner",
+                    ...beside,
+                  ))
               : undefined;
-          const readSaid = isTold ? saidElsewhere(claimed) : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
+          const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? inline
@@ -5728,8 +5783,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ]);
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...((readSaid || readNews) && {
-                  background: (told) => joinLate(readSaid?.(told), readNews?.()),
+                ...((readSaid || readFailed || readNews) && {
+                  background: (told) => {
+                    const results = readNews && resultsForOperator(claimed.sessionId);
+                    const failed = readFailed?.(told, results?.agentIds);
+                    return joinLate(
+                      readSaid?.(told, failed),
+                      failed,
+                      readNews?.(results, failed?.tasksWithCards),
+                    );
+                  },
                 }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
@@ -7329,6 +7392,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.cardsSeen(sessionId, throughSequence);
         for (const tell of seenListeners) tell(sessionId, throughSequence);
       },
+      onAppLeft: () => jobAlerts.appLeft(),
       showFiles,
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
@@ -9325,7 +9389,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
           // The owner can leave the app at any time, and the work goes on without them.
-          if (command.source === "android" && isPrivateConversation(command.sessionId))
+          if (isPrivateConversation(command.sessionId))
             jobAlerts.track(command.sessionId, pending.taskId);
           if (pending.state === "queued") {
             await makeWay();
@@ -9890,17 +9954,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   }
 
-  /** Returns by card what the owner had approved in it since then. Only a check has `checkCalls`. */
+  /**
+   * Returns by card what the owner had approved in it since then. Only a check has `checkCalls`. With
+   * `ownOnly` it leaves out the cards of workers.
+   */
   function noteCutOff(
     task: ActiveTask,
     since: number,
     checkCalls?: (typeof stoppedWork)[number]["checkCalls"],
+    ownOnly = false,
   ): ReadonlyMap<string, string> {
     const { sessionId } = task;
     service.cutOff(sessionId, task.taskId, since);
     const threadGeneration = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!threadGeneration) return new Map();
-    const approved = () => service.approvedSince(sessionId, threadGeneration, task.taskId, since);
+    const approved = () =>
+      service.approvedSince(sessionId, threadGeneration, task.taskId, since, ownOnly);
     const soFar = approved();
     // A Reset leaves nothing of what was before it.
     stoppedWork = stoppedWork.filter(isOfThisThread);
@@ -9915,10 +9984,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         told: new Map(),
       });
     return soFar;
-  }
-
-  function noteCancelled(task: ActiveTask) {
-    noteCutOff(task, 0);
   }
 
   /** The same for a request on a call, which cannot wait in the queue. */
@@ -10609,15 +10674,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         break;
       }
-      case "cancelled":
-        noteCancelled(task);
+      case "cancelled": {
+        const isOwners = ledger.taskCancelRequested(task.sessionId, task.taskId);
+        // A typed request that Overseer stopped is told with the workers' cards on record. The record
+        // of a worker goes when something that it had read is withdrawn.
+        const isToldWithRequest =
+          !isOwners &&
+          !ledger.delegationForTask(task.sessionId, task.taskId) &&
+          workOnRecord(ledger.database, task.sessionId, task.taskId).hasCards;
+        noteCutOff(task, 0, undefined, isToldWithRequest);
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(
           task,
           {
             ...base,
             type: "TaskCancelled",
-            payload: ledger.taskCancelRequested(task.sessionId, task.taskId)
+            payload: isOwners
               ? {}
               : {
                   reason: withNotices(
@@ -10634,6 +10706,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         deferredCoordinatorCompletion = undefined;
         slot.settled();
         break;
+      }
     }
   }
 

@@ -26,6 +26,7 @@ import {
   readSaidElsewhere,
   readTypedElsewhere,
   SAID_BYTES,
+  type SaidReader,
 } from "./said-elsewhere.ts";
 import { clearTurn, recordSources } from "./source-labels.ts";
 
@@ -92,10 +93,41 @@ const connect = (sessionId: string, leg: string) =>
     seconds: 1,
   });
 
+/** Records that the thread of a session was sent this request, and how it got there, if it did. */
+const send = (
+  sessionId: string,
+  taskId: string,
+  text: string,
+  arrived: "in a run" | "by a recovery" | false = "in a run",
+) => {
+  // The receipt of its command does not matter here.
+  ledger.database.run("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+       state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, ?3, 'completed', ?4, ?4)`,
+    [taskId, sessionId, text, new Date().toISOString()],
+  );
+  ledger.database.run("PRAGMA foreign_keys = ON");
+  const prompt = {
+    commandId: taskId,
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+  record(sessionId, "admission", prompt);
+  if (arrived === "in a run") record(sessionId, "message", prompt);
+  if (arrived === "by a recovery") record(sessionId, "interrupted", { messages: [prompt] });
+};
+const record = (sessionId: string, kind: string, payload: object) =>
+  ledger.database.run(
+    `INSERT INTO brain_transcript_entries
+       SELECT ?1, 1, coalesce(max(sequence), 0) + 1, ?2, ?3, NULL, NULL, ?4
+       FROM brain_transcript_entries WHERE voice_session_id = ?1`,
+    [sessionId, kind, JSON.stringify(payload), new Date().toISOString()],
+  );
+
 const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
 
 /** The thread of a session, which keeps what is recorded with each of its prompts. */
-const threadOf = (sessionId: string, options: { withoutOwnCalls?: boolean } = {}) => {
+const threadOf = (sessionId: string, options: Partial<SaidReader> = {}) => {
   const marks: unknown[] = [];
   const read = () =>
     readSaidElsewhere(
@@ -206,12 +238,18 @@ test("a request without an answer says so, and how it ended follows", () => {
   ]);
   expect(mac.ask()).toBeUndefined();
 
+  recordTaskSources(ledger.database, PHONE, book, [{ kind: "web", name: "ferry.example" }]);
   append(ledger, PHONE, {
     type: "TaskFailed",
     payload: { code: "gone", message: "No ferry", retryable: false },
     taskId: book,
   });
-  expect(mac.lines().slice(1)).toEqual(["15:00 Owner: Book the ferry (This request failed.)"]);
+  const failed = mac.ask()!;
+  expect(failed.text).toContain(
+    '15:00 Owner: Book the ferry (This request failed. The work ended before you had finished it. What was done by then stays done. The chat gave the owner this reason: "No ferry")',
+  );
+  expect(failed.sources).toContainEqual({ kind: "web", isCarried: true });
+  expect(failed.untrusted).toEqual(["background"]);
   append(ledger, PHONE, {
     type: "AssistantTurnFinal",
     payload: { turnId: "printed", text: "The map is printed." },
@@ -222,6 +260,39 @@ test("a request without an answer says so, and how it ended follows", () => {
   expect(mac.lines().slice(1)).toEqual(["15:00 You: The map is printed."]);
   expect(mac.ask()?.text ?? "").toBe("");
   expect(mac.ask()).toBeUndefined();
+});
+
+test("a request that never arrived, or that Overseer stopped, says so elsewhere too", () => {
+  const mac = threadOf(MAC);
+  for (const [text, end] of [
+    [
+      "Book the ferry",
+      {
+        type: "TaskFailed",
+        payload: { code: "operator_unavailable", message: "Not sent", retryable: true },
+      },
+    ],
+    ["Print the map", { type: "TaskCancelled", payload: { reason: "Overseer restarted" } }],
+  ] as const) {
+    const taskId = `task-${text}`;
+    append(ledger, PHONE, {
+      type: "TaskAccepted",
+      payload: { title: text, submission: { text, attachments: [] } },
+      taskId,
+      source: "system",
+    });
+    recordTaskSources(ledger.database, PHONE, taskId, []);
+    append(ledger, PHONE, { ...end, taskId });
+  }
+  expect(mac.lines().slice(1)).toEqual([
+    '15:00 Owner: Book the ferry (This request failed and never reached you. The chat gave the owner this reason: "Not sent")',
+    '15:00 Owner: Print the map (Overseer stopped the work before you had finished it, not the owner. What was done by then stays done. The chat gave the owner this reason: "Overseer restarted")',
+  ]);
+});
+
+test("the times are given to the second beside something else that happened", () => {
+  exchange(PHONE, "Water the ferns", "Done.");
+  expect(threadOf(MAC, { withSeconds: true }).lines()).toContain("15:00:00 Owner: Water the ferns");
 });
 
 describe("words of the owner that are not shown leave a sign", () => {
@@ -261,6 +332,31 @@ describe("words of the owner that are not shown leave a sign", () => {
     ).toContain(`The paint is in locker lilac. ${SIGN}`);
   });
 
+  test("also behind a request that failed, with the reason only on another device", () => {
+    connect(PHONE, "first");
+    const taskId = "task-ferry";
+    append(ledger, PHONE, {
+      type: "TaskAccepted",
+      payload: { title: "Ferry", submission: { text: "Book the ferry", attachments: [] } },
+      taskId,
+      source: "system",
+    });
+    recordTaskSources(ledger.database, PHONE, taskId, []);
+    append(ledger, PHONE, {
+      type: "TaskFailed",
+      payload: { code: "operator_error", message: "No answer", retryable: true },
+      taskId,
+    });
+    sayHidden(PHONE, "first", "For Sunday, I mean.");
+    expect(threadOf(MAC).lines()).toContain(
+      `15:00 Owner: Book the ferry (This request failed. The work ended before you had finished it. What was done by then stays done. The chat gave the owner this reason: "No answer") ${SIGN}`,
+    );
+    // The other text tells its own thread why.
+    expect(threadOf(PHONE).lines()).toContain(
+      `15:00 Owner: Book the ferry (This request failed.) ${SIGN}`,
+    );
+  });
+
   test("once, behind words that an earlier request already brought", () => {
     connect(PHONE, "first");
     connect(MAC, "own");
@@ -297,14 +393,106 @@ describe("words of the owner that are not shown leave a sign", () => {
     ]);
     expect(mac.ask()).toBeUndefined();
 
-    // A long one is in the thread, so its beginning is enough.
-    exchange(MAC, long("The ladder is in the shed.", 3_000), "Noted.");
+    // A long one that is in the thread is named by its beginning, and any other one is whole.
+    const text = long("The ladder is in the shed.", 3_000).trimEnd();
+    const ladder = exchange(MAC, text, "Noted.");
     sayHidden(MAC, "own", "In the garage, I mean.");
-    const [, line] = mac.lines();
+    expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
+    send(MAC, ladder, text);
+    const [, line] = mac.read()!.text.split("\n").slice(2);
     expect(line).toMatch(/^15:01 Owner: The ladder is in the shed\. .{100,400}…/u);
-    expect(line).toEndWith(SIGN);
+    expect(line).toMatch(/which you have\. said_\w+ opens them too\) \(Something was said after/u);
     expect(line!.length).toBeLessThan(600);
+    record(MAC, "compaction", {});
+    expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
   });
+
+  test.each([{}, { withoutOwnCalls: true }])(
+    "and not again with a request that said so itself: %p",
+    (reader) => {
+      connect(MAC, "own");
+      const mac = threadOf(MAC);
+      exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+      const turnId = sayHidden(MAC, "own", "No, it is in locker nine.");
+      limitCall(ledger.database, MAC, "own", { turnId });
+      const { sequence } = ledger.database
+        .query<{ sequence: number }, [string]>(
+          "SELECT sequence FROM session_events WHERE event_id = ?",
+        )
+        .get(turnId)!;
+      mac.marks.push(threadOf(MAC, { ...reader, signed: [sequence] }).read()!.told);
+      expect(mac.lines()).toEqual([]);
+
+      // Once they may be told, they are.
+      clearTurn(ledger.database, MAC, "own", turnId);
+      ledger.setEventIngestionPolicy(turnId, "eligible");
+      recordSources(ledger.database, MAC, turnId, []);
+      expect(mac.lines()).toEqual([
+        "[Call on the computer, Fri, 20 Nov 2026]",
+        "15:00 Owner: No, it is in locker nine.",
+      ]);
+    },
+  );
+});
+
+test.each(["in a run", "by a recovery", false] as const)(
+  "a request is only named by its beginning if the thread got it: %p",
+  (arrived) => {
+    connect(MAC, "own");
+    const mac = threadOf(MAC);
+    const text = long("The ladder is in the shed.", 3_000).trimEnd();
+    const taskId = exchange(MAC, text, "Noted.");
+    // Admitted while another run went on, and cleared by the abort of that run if it is not there.
+    send(MAC, taskId, text, arrived);
+    sayHidden(MAC, "own", "In the garage, I mean.");
+    const told = mac.read()!.text;
+    expect(told.includes("which you have")).toBe(arrived !== false);
+    expect(told.includes(text)).toBe(arrived === false);
+  },
+);
+
+test.each([
+  ["that the thread got", 3_000, true],
+  ["that never reached it", 14_000, false],
+])("the handle of a long request %s opens the whole of it", async (_, size, isSent) => {
+  connect(MAC, "own");
+  const mac = threadOf(MAC);
+  exchange(MAC, "And something else.", "Yes.");
+  const text = `${long("The ladder is in the shed.", size)} Bring gloves.`;
+  send(MAC, exchange(MAC, text, "Noted."), text, isSent && "in a run");
+  sayHidden(MAC, "own", "In the garage, I mean.");
+  const { text: told } = mac.ask()!;
+  expect(told).not.toContain("Bring gloves.");
+  const [handle] = told.match(/said_\w+/u)!;
+  const opened = await openAll(handle);
+  expect(opened).toContain("Bring gloves.");
+  // No other request of the thread was told again, so none is opened.
+  expect(opened).not.toContain("And something else.");
+
+  // A compaction right after that leaves one handle for all of it.
+  record(MAC, "compaction", {});
+  const [all] = describeSaid(mac.marks, "Europe/Madrid")!.match(/said_\w+/u)!;
+  expect(await openAll(all)).toContain("Bring gloves.");
+});
+
+test("hidden words that a prompt left out are told once if they may be told later", () => {
+  connect(MAC, "own");
+  const mac = threadOf(MAC);
+  exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+  mac.ask();
+  const turnId = sayHidden(MAC, "own", "No, it is in locker nine.");
+  limitCall(ledger.database, MAC, "own", { turnId });
+  const { sequence } = ledger.replay(MAC, 0).events.at(-1)!;
+  say(MAC, "own", "user", "Thank you.");
+  mac.marks.push(threadOf(MAC, { unsigned: [sequence] }).read()!.told);
+
+  clearTurn(ledger.database, MAC, "own", turnId);
+  ledger.setEventIngestionPolicy(turnId, "eligible");
+  recordSources(ledger.database, MAC, turnId, []);
+  expect(mac.lines().filter((line) => line.includes("Owner"))).toEqual([
+    "15:00 Owner: No, it is in locker nine.",
+  ]);
+  expect(mac.ask()).toBeUndefined();
 });
 
 describe("what is not shared is not told", () => {
@@ -837,7 +1025,7 @@ describe("size", () => {
     expect(mac.ask()!.text).not.toContain("Book the ferry");
     append(ledger, PHONE, {
       type: "TaskCancelled",
-      payload: { reason: "owner" },
+      payload: {},
       taskId,
     } as Parameters<typeof append>[2]);
     const text = mac.lines().join("\n");
@@ -890,6 +1078,41 @@ const readTyped = (allowOutside = true, locale: "en" | "es-ES" = "en", sessionId
     allowOutside,
   });
 
+/** It failed on the Mac, after the owner had approved messages to these people. */
+function failedAfter(names: string[], code = "operator_failed", sources: Sources = []) {
+  const taskId = `task-${crypto.randomUUID()}`;
+  append(ledger, MAC, {
+    type: "TaskAccepted",
+    payload: { title: "Menu", submission: { text: "Send the menu", attachments: [] } },
+    taskId,
+    source: "system",
+  });
+  recordTaskSources(ledger.database, MAC, taskId, sources);
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch,
+       instruction, state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, '', 'failed', '', '')`,
+    [taskId, MAC],
+  );
+  for (const [index, name] of names.entries())
+    ledger.database.run(
+      `INSERT INTO daemon_drafts (draft_id, revision, revision_hash, dispatch_id, session_id,
+         owner_id, scope_key, channel, recipient_name, recipient_address, body, expires_at, status)
+       VALUES (?, 1, '', ?, ?, '', '', 'Post', ?, '', '', 0, 'sent')`,
+      [`draft-${index}`, taskId, MAC, name],
+    );
+  append(ledger, MAC, {
+    type: "TaskFailed",
+    payload: { code, message: "No answer", retryable: false },
+    taskId,
+  });
+}
+/** The line of that request in what a call is told. */
+const toldOnCall = (...of: Parameters<typeof readTyped>) =>
+  readTyped(...of)!
+    .text.split("\n")
+    .find((line) => line.includes("Send the menu"));
+
 describe("a call that starts", () => {
   test("knows what was typed elsewhere, without other calls and its own session", () => {
     exchange(PHONE, "Buy candles", "Added.");
@@ -917,6 +1140,47 @@ describe("a call that starts", () => {
     expect(readTyped(false)).toMatchObject({
       sources: [],
       text: expect.not.stringContaining("Ada"),
+    });
+  });
+
+  describe("hears of a request that has no answer", () => {
+    test("with what it had done and where more is, in the language of the call", async () => {
+      failedAfter(["Ada"]);
+      expect(toldOnCall()).toMatch(
+        /^15:00 Owner: Send the menu \(This request ended before it was finished\. What was done by then stays done\. The owner approved the message to "Ada" on a card\. It was sent\. More on that is in said_\w+\.\)$/u,
+      );
+      expect(toldOnCall(true, "es-ES")).toMatch(
+        /\(Esta petición acabó antes de completarse\. Lo que ya se había hecho, hecho está\. .*"Ada".* Hay más sobre eso en said_\w+\.\)$/u,
+      );
+      const [handle] = /said_\w+/u.exec(toldOnCall()!)!;
+      expect(await pointerTools(ledger, PHONE).peek(handle!)).toMatchObject({
+        excerpt: expect.stringMatching(/This request failed\. .*Ada.* on a card\. It was sent\./u),
+      });
+    });
+
+    test("and that it never arrived, which leaves nothing done", () => {
+      failedAfter([], "operator_unavailable");
+      expect(toldOnCall()).toEndWith("(This request failed and never reached you.)");
+    });
+
+    test("without a name from outside unless it may", () => {
+      failedAfter(["Ada"], undefined, [{ kind: "mail", name: "Ada" }]);
+      expect(readTyped()).toMatchObject({
+        text: expect.stringContaining("Ada"),
+        sources: [{ kind: "mail", isCarried: true }],
+      });
+      expect(readTyped(false)).toMatchObject({
+        text: expect.not.stringContaining("Ada"),
+        sources: [],
+      });
+      expect(toldOnCall(false)).toContain("The owner approved a message on a card. It was sent.");
+    });
+
+    test("in few words, however much it had done", () => {
+      failedAfter(Array.from({ length: 100 }, (_, index) => `Guest ${index}`));
+      const line = toldOnCall()!;
+      expect(Buffer.byteLength(line)).toBeLessThan(1_200);
+      expect(line).toMatch(/Guest 0.*… \([\d,]+ more characters, in said_\w+\)\)$/u);
     });
   });
 
@@ -959,6 +1223,11 @@ test("news for the same prompt stays beside what was said elsewhere, in one that
   expect(both.text).toContain("picnic");
   expect(both.text).toContain(card.text);
   expect(both.kept).toBe(card.text);
+  const [said, failed] = [{ said: { phone: 1 } }, { failed: [2] }];
+  expect(joinLate({ ...card, told: said }, { ...card, told: failed })!.told).toEqual({
+    said: { phone: 1 },
+    failed: [2],
+  });
 });
 
 describe("a call that repeats what it was given", () => {

@@ -10,6 +10,7 @@ import {
 import type { MemoryObserver } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
+import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords, purgeCallRecords } from "./call-records.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
@@ -1197,8 +1198,17 @@ describe("call cards", () => {
 });
 
 const RECOVERY_MS = 60_000;
+const TAPPED = "You asked about the ferry.";
 /** Stops the daemon at some point of a call and starts another one on the same ledger. */
-async function stopped(when: "judging" | "writing" | "waiting for last words" | "still up") {
+async function stopped(
+  when:
+    | "judging"
+    | "writing"
+    | "waiting for last words"
+    | "still up"
+    | "tapped"
+    | "tapped later on",
+) {
   const ledger = new Ledger(":memory:");
   const attempt = { desktopAttemptId: crypto.randomUUID() };
   const host = await daemon(ledger);
@@ -1211,7 +1221,28 @@ async function stopped(when: "judging" | "writing" | "waiting for last words" | 
   if (when === "judging") host.opensAfter(gate.promise);
   if (when === "writing") host.replyWith(async () => (await gate.promise, written()));
   if (when === "waiting for last words") host.lastWordsAfter(gate.promise);
-  if (when !== "still up") await owner.call("DELETE", attempt);
+  if (when === "tapped later on") {
+    // It ended, got its recap, and went on after all.
+    await owner.call("DELETE", attempt);
+    await until(() => owner.card()!.brief.state === "ready");
+    await owner.call("POST", attempt);
+    host.say("user", "And the hotel?");
+    host.say("assistant", "Still open.");
+  }
+  if (when.startsWith("tapped")) {
+    using timers = stoppedClock();
+    await timers.through(owner.call("DELETE", { ...attempt, reason: "media-recovery" }));
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => owner.card()!.endedAt !== null);
+    host.replyWith(async () => ({ summary: "Not hers yet.", ownerBrief: TAPPED }));
+    owner.send({
+      type: "session.call.brief",
+      sessionId: SESSION,
+      callId: attempt.desktopAttemptId,
+    });
+    await timers.until(() => owner.card()!.brief.state === "ready");
+    expect(owner.card()!.brief).toEqual({ state: "ready", text: TAPPED });
+  } else if (when !== "still up") await owner.call("DELETE", attempt);
   if (when === "writing") await until(() => host.requests.length === 1);
   {
     using timers = stoppedClock();
@@ -1253,6 +1284,47 @@ describe("a daemon that stopped before a brief was written", () => {
       expect(recaps()).toEqual([RECAP]);
     },
   );
+
+  // The brief that the owner asks for while the call may still come back is only for the card.
+  test.each(["tapped", "tapped later on"] as const)(
+    "has her own recap written by the next one, although the card has a brief (%s)",
+    async (when) => {
+      const { ledger, recaps, start } = await stopped(when);
+      const earlier = when === "tapped" ? [] : [RECAP];
+      expect(recaps()).toEqual(earlier);
+      using timers = stoppedClock();
+      const next = await start();
+      const late = "They left the hotel open for now.";
+      next.replyWith(async () => ({ summary: late, ownerBrief: BRIEF }));
+      const owner = await next.connect("resume");
+      // Nothing is missing on the card, so it does not say that anything is written.
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: TAPPED });
+      jest.advanceTimersByTime(RECOVERY_MS);
+      await timers.until(() => recaps().includes(late));
+      expect(recaps()).toEqual([...earlier, late]);
+      expect(next.requests).toHaveLength(1);
+      // So the call was finished, and a Reset of another session leaves its recap alone.
+      await timers.until(() => new CallRecords(ledger.database).briefsDue().length === 0);
+    },
+  );
+
+  test("has a recap that was tried once written by the start after it, also with a brief", async () => {
+    const { ledger, recaps, start } = await stopped("tapped");
+    for (const isLast of [false, true]) {
+      using timers = stoppedClock();
+      const next = await start();
+      const gate = Promise.withResolvers<void>();
+      if (!isLast) next.replyWith(async () => (await gate.promise, written()));
+      jest.advanceTimersByTime(RECOVERY_MS);
+      await timers.until(() => next.requests.length === 1);
+      if (isLast) await timers.until(() => recaps().includes(RECAP));
+      const closed = next.runtime.close();
+      gate.resolve();
+      await closed;
+      expect(recaps().includes(RECAP)).toBe(isLast);
+    }
+    expect(new CallRecords(ledger.database).briefsDue()).toEqual([]);
+  });
 
   test("tells the next call what was said, without waiting", async () => {
     const { recaps, start } = await stopped("still up");
@@ -1515,6 +1587,20 @@ describe("a ledger of another release", () => {
       end.run(startedAt, 0, SESSION, id);
       saveBrief.run(BRIEF, "{}", SESSION, id);
     }
+    // It saves her own recap before the brief.
+    const recap = new CallEpisodeStore(database).save({
+      episodeId: "recap",
+      voiceSessionId: SESSION,
+      providerSessionId: "live_1",
+      startedAt,
+      endedAt: startedAt,
+      registerArc: "friendly",
+      summary: RECAP,
+      openLoops: [],
+      topics: [],
+      turnCount: 3,
+      source: "synthesized",
+    });
     adopt.run(SESSION, "an old call", startedAt, startedAt);
 
     // And after the next update, nothing of that release is written again.
@@ -1525,6 +1611,8 @@ describe("a ledger of another release", () => {
     await timers.pass(5);
     expect(next.requests).toEqual([]);
     expect(device.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+    expect(new CallEpisodeStore(database).ofLeg("live_1")).toEqual(recap);
+    expect(new CallRecords(database).briefsDue()).toEqual([]);
   });
 });
 
@@ -2012,38 +2100,44 @@ describe("after a Reset of another session", () => {
     return { ledger, attempt, recaps, start };
   };
 
-  test.each(["first", "second", "first, with only the card left to write"])(
-    "a call that a stop of the daemon cut short keeps its recap (%s start)",
-    async (which) => {
-      const { ledger, recaps, start } = await cutOff();
-      if (which.endsWith("write"))
-        ledger.database
-          .query(
-            `UPDATE call_episode_summaries SET source = 'synthesized', summary = ?
+  test.each([
+    "first",
+    "second",
+    "first, with only the card left to write",
+    "first, with only the card written",
+  ])("a call that a stop of the daemon cut short keeps its recap (%s start)", async (which) => {
+    const { ledger, recaps, start } = await cutOff();
+    if (which.endsWith("to write"))
+      ledger.database
+        .query(
+          `UPDATE call_episode_summaries SET source = 'synthesized', summary = ?
              WHERE voice_session_id = ?`,
-          )
-          .run("They chose gravel.", OTHER);
-      using timers = stoppedClock();
-      if (which === "second") {
-        const first = await start();
-        const gate = Promise.withResolvers<void>();
-        first.replyWith(async () => (await gate.promise, written()));
-        jest.advanceTimersByTime(RECOVERY_MS);
-        await timers.until(() => first.requests.length === 1);
-        const closed = first.runtime.close();
-        gate.resolve();
-        await closed;
-      }
-      const next = await start();
-      const other = await next.connect("resume", OTHER);
+        )
+        .run("They chose gravel.", OTHER);
+    if (which.endsWith("card written"))
+      ledger.database
+        .query("UPDATE call_records SET brief = 'Gravel.' WHERE voice_session_id = ?")
+        .run(OTHER);
+    using timers = stoppedClock();
+    if (which === "second") {
+      const first = await start();
+      const gate = Promise.withResolvers<void>();
+      first.replyWith(async () => (await gate.promise, written()));
       jest.advanceTimersByTime(RECOVERY_MS);
-      await timers.until(() => other.card()!.brief.state === "ready");
-      expect(recaps()).toContain("They chose gravel.");
-      jest.advanceTimersByTime(1);
-      reset(ledger, SESSION);
-      expect(recaps()).toContain("They chose gravel.");
-    },
-  );
+      await timers.until(() => first.requests.length === 1);
+      const closed = first.runtime.close();
+      gate.resolve();
+      await closed;
+    }
+    const next = await start();
+    const other = await next.connect("resume", OTHER);
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => recaps().includes("They chose gravel."));
+    await timers.until(() => other.card()!.brief.state === "ready");
+    jest.advanceTimersByTime(1);
+    reset(ledger, SESSION);
+    expect(recaps()).toContain("They chose gravel.");
+  });
 
   test("a call that was cut short and is coming back is still reached by it", async () => {
     const { ledger, attempt, start } = await cutOff();

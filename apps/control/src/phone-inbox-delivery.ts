@@ -89,7 +89,9 @@ export class PhoneInboxDelivery {
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&
-        this.options.isFor?.(item, deviceId) !== false &&
+        (this.options.isFor?.(item, deviceId) !== false ||
+          // A result stays where it is until it was read, also through a restart of the daemon.
+          (alertedCard(item) === undefined && posted.has(itemKey(item)))) &&
         (item.priority === "high" || item.priority === "critical"),
     );
     return {
@@ -135,6 +137,16 @@ export class PhoneInboxDelivery {
         .run(deviceId, key);
     }
     return pending;
+  }
+
+  /** The devices that have reported that they posted the notification of this item. */
+  postedBy(item: PhoneInboxItem): string[] {
+    return this.options.database
+      .query<{ id: string }, [string]>(
+        "SELECT device_id AS id FROM phone_inbox_notifications WHERE entry_key = ?",
+      )
+      .all(itemKey(item))
+      .map(({ id }) => id);
   }
 
   /** Records the notifications this device reports as posted. Returns how many were new. */
