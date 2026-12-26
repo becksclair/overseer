@@ -794,11 +794,11 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         "wait_agent",
         { targets: [waiting.agentId] },
         { toolCallId: "wait" },
-      )) as { data: { agents: { status: string; approvalCard: string }[] } })();
+      )) as { data: { agents: { status: string; approvalCard: string | null }[] } })();
     mail.answer(card.approvalId, "approve");
     const [agent] = (await timers.through(settled)).data.agents;
     expect(agent!.status).not.toBe("running");
-    expect(agent!.approvalCard).toStartWith("This worker has no card");
+    expect(agent!.approvalCard).toBeNull();
     expect(mail.state.sent).toEqual(["v1"]);
   } finally {
     await coordinator.close();

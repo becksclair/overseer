@@ -1356,6 +1356,52 @@ export function requestsInThread(
   return found;
 }
 
+/** Visible written replies since a time across the owner's conversation. Only in the
+ * originating session does the sequence of the job's own answer also apply. */
+export function readRepliesSince(
+  database: Database,
+  readerId: string,
+  since: string,
+  after: number,
+) {
+  const conversationId = conversationOf(database, readerId);
+  const legs = database
+    .query<{ sessionId: string; sequences: string }, [string, string, string | null, number]>(`
+      SELECT e.session_id AS sessionId, json_group_array(e.sequence) AS sequences
+      FROM session_events e INDEXED BY session_events_history
+      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at > ?1
+        AND e.event_type IN ('AssistantTurnFinal', 'TaskCompleted')
+        AND ${EVENT_TASK("e")} IS NOT NULL AND e.event_id NOT GLOB 'voice:*'
+        AND (e.session_id = ?2 OR (leg.conversation_id = ?3 AND leg.kind <> 'objective'))
+        AND (e.session_id <> ?2 OR e.sequence > ?4)
+        AND ${isShared(database)}
+      GROUP BY e.session_id
+    `)
+    .all(since, readerId, conversationId ?? null, after);
+  return legs
+    .flatMap(({ sessionId, sequences }) =>
+      readSharedTurns(database, sessionId, {
+        sequences: JSON.parse(sequences),
+        spoken: false,
+      }).turns.flatMap(({ event, message }) =>
+        message.isHidden || !event.taskId
+          ? []
+          : [
+              {
+                sessionId,
+                sequence: event.sequence,
+                eventId: event.eventId,
+                taskId: event.taskId,
+                at: message.createdAt,
+                text: message.text,
+              },
+            ],
+      ),
+    )
+    .toSorted(byTime);
+}
+
 /**
  * What the owner typed after a time, in any session that this one may know, oldest first, without
  * what the thread for the work of this one has already. `given` has what came from another one, for
@@ -1464,15 +1510,27 @@ export function describePromise(
  * what they hide from every model, but it is told where the owner said something that is not shown.
  * What the owner did to their standing rules in Settings is in its place too, as it can outdate what
  * they said before.
+ *
+ * `shows` tells whether the owner's words for a request are among the lines, all of them. They are in
+ * its own event, or in the turns `said` on a call that it hands over.
  */
 export function readConversation(
   database: Database,
   readerId: string,
   byHand: StandingInstructionStore["byHand"] = [],
-): RuleChangeLine[] {
+): {
+  lines: RuleChangeLine[];
+  shows: (request: { taskId: string; said?: readonly string[] | undefined }) => boolean;
+} {
+  const nothing = { lines: [], shows: () => false };
   const conversationId = conversationOf(database, readerId);
-  if (conversationId === undefined) return [];
-  let newest: { role: "user" | "assistant"; text: string; at: string }[] = [];
+  if (conversationId === undefined) return nothing;
+  let newest: {
+    event: SharedTurn["event"];
+    role: "user" | "assistant";
+    text: string;
+    at: string;
+  }[] = [];
   const shown = new Set<string>();
   let isFull = false;
   const reader = new Newest(database, SAID_BYTES);
@@ -1482,7 +1540,8 @@ export function readConversation(
     for (const { event } of turns) shown.add(`${leg.sessionId}:${event.sequence}`);
     const all = [
       ...newest,
-      ...turns.map(({ message: { role, text, isHidden, createdAt: at } }) => ({
+      ...turns.map(({ event, message: { role, text, isHidden, createdAt: at } }) => ({
+        event,
         role,
         text: isHidden ? REPLY_NOT_SHOWN : withoutCredentials(text),
         at,
@@ -1496,7 +1555,7 @@ export function readConversation(
     newest = all.slice(Math.min(first, all.length - 1));
   }
   const since = newest[0]?.at;
-  if (since === undefined) return [];
+  if (since === undefined) return nothing;
   const notShown = ownersWordsSince(database, conversationId, since).filter(
     ({ sessionId, sequence }) => !shown.has(`${sessionId}:${sequence}`),
   );
@@ -1507,26 +1566,18 @@ export function readConversation(
       .filter(({ at }) => at >= since)
       .map(({ at, action }) => ({ at, line: { role: "settings" as const, action } })),
   ];
-  return lines
-    .toSorted((a, b) => compare(a.at, b.at))
-    .map(({ line }) => line)
-    .filter(({ role }, index, all) => role !== "not_shown" || all[index - 1]?.role !== role);
+  const byOwner = newest.flatMap(({ role, event }) => (role === "user" ? [event] : []));
+  return {
+    lines: lines
+      .toSorted((a, b) => compare(a.at, b.at))
+      .map(({ line }) => line)
+      .filter(({ role }, index, all) => role !== "not_shown" || all[index - 1]?.role !== role),
+    shows: ({ taskId, said }) =>
+      said
+        ? said.length > 0 && said.every((id) => byOwner.some(({ eventId }) => eventId === id))
+        : byOwner.some((event) => event.taskId === taskId),
+  };
 }
-
-/**
- * Whether the request behind a task is one that `readConversation` can show. A call shows the words
- * that it hands over. What the owner wrote or said elsewhere since makes no difference.
- */
-export const showsRequest = (database: Database, sessionId: string, taskId: string) =>
-  database
-    .query<{ shown: number }, [string, string]>(`
-      SELECT 1 AS shown
-      FROM session_events e INDEXED BY session_events_type
-      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
-      WHERE e.session_id = ? AND e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?
-        AND ${isShared(database)}
-    `)
-    .get(sessionId, taskId) !== null;
 
 /** What a thread was told by the history of another one that it began with. */
 const historySchema = z.object({ history: z.number() });

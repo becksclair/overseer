@@ -113,6 +113,35 @@ test("a quiet that waits for an answer ends once she has said it, or at its limi
   expect(await quietFor(["Still looking."])).toBeGreaterThanOrEqual(90);
 });
 
+test("a caller is not silenced before what she says has crossed the line", async () => {
+  const began = Date.now();
+  let mutedAt = 0;
+  const call = {
+    muteCaller: async (muted: boolean) => void (muted && (mutedAt = Date.now())),
+    evidence: async () => {
+      const passed = Date.now() - began;
+      // She pauses between sentences, and the words of one can come well before its sound.
+      const sounds = [
+        [0, 2_000],
+        [2_900, 5_000],
+        [7_000, 8_000],
+      ];
+      return {
+        events: [],
+        assistantSpeech: [],
+        callerSpeech: sounds
+          .filter(([from]) => from! <= passed)
+          .map(([from, to]) => ({ startAt: began + from!, endAt: began + Math.min(passed, to!) })),
+        trace: [0, 2_600, 6_000]
+          .filter((at) => at <= passed)
+          .map((at) => ({ at: began + at, type: "partner.session.output_transcript.delta" })),
+      };
+    },
+  };
+  await converse({} as never, call as never, [{ do: "quiet", seconds: 5 }], []);
+  expect(mutedAt - began).toBeGreaterThanOrEqual(9_500);
+});
+
 test("the card call keeps quiet until she has told which paper", () => {
   const scene = cardRetry((english) => english);
   const paper = scene.jobs!.find(({ id }) => id === "paper")!.result!;
@@ -176,7 +205,7 @@ test("nothing is waited for or done past the end of a call", async () => {
   const call = {
     tellCaller: async (_: string, text: string) => void done.push(text),
     muteCaller: async (muted: boolean) => void done.push(muted ? "muted" : "unmuted"),
-    evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+    evidence: async () => ({ events: [], trace: [], assistantSpeech: [], callerSpeech: [] }),
   };
   const began = Date.now();
   const ran = await converse(

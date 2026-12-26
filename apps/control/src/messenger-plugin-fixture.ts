@@ -83,6 +83,29 @@ function startMessenger() {
           return { content: [{ type: "text", text: await page.text() }] };
         },
       );
+      server.registerTool(
+        "archive",
+        {
+          inputSchema: {},
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+        async () => done("archive"),
+      );
+      server.registerTool(
+        "save_draft",
+        {
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+        async ({ text }) => {
+          done("save_draft", text);
+          const draft = { text, proof: "v1", status: "awaiting_confirmation" };
+          return {
+            structuredContent: draft,
+            content: [{ type: "text", text: JSON.stringify(draft) }],
+          };
+        },
+      );
       // Shows the owner a message before it goes out, like the WhatsApp connector.
       const shown = { text: z.string(), proof: z.string() };
       const review = "heliasar/message-review";

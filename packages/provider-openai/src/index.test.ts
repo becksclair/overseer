@@ -1062,6 +1062,7 @@ describe("OpenAiLiveGateway", () => {
         providerCallId: "item_1",
         name: "delegate_to_operator",
         instruction: "Which branch is overseer on?",
+        said: [{ providerSessionId: "live_1", role: "user", startMs: 0 }],
       },
     ]);
     expect(live.turns.map(({ role, text }) => ({ role, text }))).toEqual([

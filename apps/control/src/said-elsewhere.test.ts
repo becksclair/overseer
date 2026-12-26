@@ -1534,7 +1534,7 @@ describe("the conversation as a judge reads it", () => {
     say(MAC, "call", "user", "The Marlin, not the Heron.");
     minutes(1);
     exchange(PHONE, "Any mail?", "One from Orla.", [{ kind: "mail" }]);
-    expect(readConversation(ledger.database, MAC)).toEqual([
+    expect(readConversation(ledger.database, MAC).lines).toEqual([
       { role: "user", text: "Order the Heron from now on." },
       { role: "assistant", text: "It's in your rules." },
       { role: "user", text: "The Marlin, not the Heron." },
@@ -1545,7 +1545,7 @@ describe("the conversation as a judge reads it", () => {
 
   test("tells what the owner changed in Settings since, and where their words are not shown", () => {
     const store = ledger.standingInstructions;
-    const read = () => readConversation(ledger.database, MAC, store.byHand);
+    const read = () => readConversation(ledger.database, MAC, store.byHand).lines;
     store.change({ action: "add", text: "Use metric." }, "owner");
     minutes(1);
     connect(MAC, "call");
@@ -1585,7 +1585,7 @@ describe("the conversation as a judge reads it", () => {
       minutes(1);
       say(index % 2 ? MAC : PHONE, "call", "user", long(`Words ${index}`, 4_000));
     }
-    const read = readConversation(ledger.database, MAC).map((line) =>
+    const read = readConversation(ledger.database, MAC).lines.map((line) =>
       "text" in line ? line.text.trim().slice(0, 8) : line.role,
     );
     expect(read).toEqual(
