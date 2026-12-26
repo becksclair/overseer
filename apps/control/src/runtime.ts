@@ -9720,8 +9720,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     schedulePartial(task);
   }
 
-  /** The call that handed this task over, while it still waits for the result. */
-  function listeningCall(task: ActiveTask) {
+  /**
+   * The call that handed this task over, while it still waits for the result. A question can also be
+   * asked on a later connection of the owner's, as after Analysis Mode: `isAnyConnection`.
+   */
+  function listeningCall(task: ActiveTask, isAnyConnection = false) {
     let delegation;
     try {
       delegation = ledger.delegationForTask(task.sessionId, task.taskId);
@@ -9734,7 +9737,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(task.sessionId);
     return delegation?.callbackState === "waiting_terminal" &&
       connection?.state === "ready" &&
-      connection.providerSessionId === delegation.providerSessionId
+      (isAnyConnection || connection.providerSessionId === delegation.providerSessionId)
       ? { delegation, connection }
       : undefined;
   }
@@ -9748,23 +9751,37 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? splitVoiceNote(reply, task.sessionId)
       : { text: withoutVoiceTags(reply, task.sessionId) };
 
-  /** Tell the voice model about work that is still running. Best effort. */
+  /**
+   * Tell the voice model about work that is still running. Best effort. With `isPending` it is a
+   * question, which is held back while she may not speak of it and can wait for a later connection.
+   */
   async function tellVoice(
     task: ActiveTask,
     output: Record<string, unknown>,
     isPending?: () => boolean,
   ): Promise<"told" | "held_back" | "dropped" | "failed"> {
     if (!options.openAiRealtime) return "failed";
-    const listening = listeningCall(task);
+    const listening = listeningCall(task, isPending !== undefined);
     if (!listening || (output.status === "partial" && listening.connection.standby))
       return "failed";
     const { delegation, connection } = listening;
+    const recipient = {
+      voiceSessionId: delegation.sessionId,
+      providerSessionId: connection.providerSessionId,
+    };
+    const mayAsk = () => !connection.standby && !privateVoiceSession(task.sessionId);
     const { summary } = output;
     const hasWords = summary !== undefined || output.prompt !== undefined;
     try {
+      if (isPending) {
+        if (!mayAsk()) return "held_back";
+        // One that has just taken over may still be connecting.
+        await options.openAiRealtime.waitUntilConnected(recipient);
+        if (!isPending()) return "dropped";
+        if (!mayAsk()) return "held_back";
+      }
       const kept = await options.openAiRealtime.sendFunctionOutput({
-        voiceSessionId: delegation.sessionId,
-        providerSessionId: delegation.providerSessionId,
+        ...recipient,
         providerCallId: delegation.providerCallId,
         output:
           typeof summary === "string"
@@ -10204,6 +10221,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         options.workGraph?.markDirty(task.sessionId);
         const ask = async () => {
           delete question.askAgain;
+          const connection = () => openAiConnections.get(task.sessionId)?.providerSessionId;
+          const asked = connection();
           const outcome = await tellVoice(
             task,
             {
@@ -10213,7 +10232,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             },
             () => openQuestion(task)?.requestId === event.requestId,
           );
-          if (outcome === "held_back") question.askAgain = () => void ask();
+          if (outcome === "told" || outcome === "dropped") return;
+          question.askAgain = () => void ask();
+          // The connection it waited on was replaced meanwhile.
+          if (connection() !== asked) question.askAgain();
         };
         void ask();
         break;
