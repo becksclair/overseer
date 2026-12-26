@@ -5,7 +5,7 @@ import { until } from "@overseer/test-support";
 import { command } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { Ledger } from "./ledger.ts";
-import { PluginApprovals } from "./plugin-approvals.ts";
+import { MAX_CARD_BYTES, PluginApprovals } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome, OwnCallOutcome } from "./portable-mcp-pool.ts";
 
 const SESSION = "mac";
@@ -59,9 +59,8 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
         () => "ready",
         () => void seen.push(approvals.currentCard(scope)),
       );
-      /** Puts a card up, which the owner approves once `tap` is called. */
-      const ask = async (how: Partial<Parameters<typeof authorize>[0]>) => {
-        const decided = authorize({
+      const request = (how: Partial<Parameters<typeof authorize>[0]>) =>
+        authorize({
           plugin: "messenger",
           server: "messenger",
           tool: { name: "send", inputSchema: {} },
@@ -70,6 +69,9 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
           decision: "require_approval",
           ...how,
         });
+      /** Puts a card up, which the owner approves once `tap` is called. */
+      const ask = async (how: Parameters<typeof request>[0]) => {
+        const decided = request(how);
         const card = await until(() => approvals.currentCard(scope));
         const { approvalId } = card;
         const payload = { approvalId, decision: "approve" as const };
@@ -96,6 +98,7 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
       return {
         approvals,
         seen,
+        request,
         ask,
         approve,
         message,
@@ -114,6 +117,7 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
 }
 
 const never = new Promise<never>(() => {});
+const size = (card: PluginMcpApproval) => Buffer.byteLength(JSON.stringify(card));
 
 test("a message under way when the daemon ends has an unknown outcome", async () => {
   const at = conversation();
@@ -325,6 +329,33 @@ describe("a card for what the owner approved before", () => {
     await approve({ isOwnTool: true, arguments: { id: "timer" }, ownOutcome: never });
     const again = await approve({ isOwnTool: true, arguments: { id: "timer" } });
     expect(isRepeat(again)).toEqual([false, true]);
+  });
+
+  test("is refused if it fits only without the warning, which can become due later", async () => {
+    const { approvals, seen, request, send } = conversation().start();
+    const first = await send(never);
+    const again = await send(never);
+    expect(isRepeat(again)).toEqual([true, true]);
+    const warning = size(again) - size(first);
+    // Of this length, a card with the warning is as large as one may be.
+    const longest = TEXT.length + MAX_CARD_BYTES - size(again);
+    expect(size(await send(never, "x".repeat(longest)))).toBe(MAX_CARD_BYTES - warning);
+
+    const shown = seen.length;
+    const said: string[] = [];
+    const asked = request({
+      ...message(never, "y".repeat(longest + 1)),
+      refuse: (why) => said.push(why),
+      answered: ({ outcome, says }) => said.push(outcome, says),
+    });
+    expect(seen).toHaveLength(shown);
+    expect(await asked).toBe(false);
+    expect(approvals.cards(SESSION, 1)).toHaveLength(3);
+    // The operator hears that nobody was asked, why, and what it can do.
+    const [why, ...answer] = said;
+    expect(answer).toEqual(["unshowable", why!]);
+    expect(why).toContain("The owner was not asked: this is too long");
+    expect(why).toContain("in a shorter form or in parts");
   });
 
   test("goes by what a draft said, not by what it was changed to", async () => {

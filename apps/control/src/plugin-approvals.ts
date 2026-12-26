@@ -37,7 +37,7 @@ const APPROVAL_TTL_MS = 2 * 60_000;
 /** A message, or a long action, takes longer to read. */
 const LONG_APPROVAL_TTL_MS = 10 * 60_000;
 /** A phone closes its connection on a frame over 256 KiB, and a card is most of one. */
-const MAX_CARD_BYTES = 200_000;
+export const MAX_CARD_BYTES = 200_000;
 
 /** What became of a request for approval. The model is told which, so it never has to guess. */
 export type PluginApprovalOutcome =
