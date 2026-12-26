@@ -1735,6 +1735,16 @@ test("an address that a search gave does not make a shorter one hers", () => {
   expect(addresses.isRead(home)).toBe(true);
 });
 
+test.each([
+  ["https://böse.example/#boiler-leaks", "https://böse.example/#boiler-leaks"],
+  ["shop.example/#boiler-leaks", "https://en.shop.example/#boiler-leaks"],
+])("a search for %s does not give the words behind the #", (query, url) => {
+  const addresses = new WebAddresses();
+  addresses.searched(query);
+  addresses.found([{ title: "Shop", url, snippet: "" }]);
+  expect(addresses.isGivenLink(url, "")).toBe(false);
+});
+
 test("a section that has only the words of a search opens like the page", () => {
   const addresses = new WebAddresses();
   addresses.searched("restaurant sol menu");

@@ -8,6 +8,7 @@ import { lookup as nodeDnsLookup } from "node:dns/promises";
 import { request as nodeHttpRequest } from "node:http";
 import { request as nodeHttpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { domainToUnicode } from "node:url";
 import { z } from "zod";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
@@ -1449,7 +1450,14 @@ function isRepeated(address: string, foldedQueries: string[]): boolean {
 /** Behind the `#` stands what a page's own scripts can read, though the request leaves it out. */
 const hashOf = (address: string) => URL.parse(address)?.hash ?? "";
 const pageOf = (address: string) => pageAddress(address) ?? address;
-const hostOf = (address: string) => URL.parse(pageOf(address))?.hostname ?? "";
+/** How a query may name the host: also with accents, or without what stands before its domain. */
+function hostNamesOf(address: string): string[] {
+  const { hostname = "" } = URL.parse(address) ?? {};
+  return [hostname, domainToUnicode(hostname)].flatMap((host) => {
+    const labels = host.split(".");
+    return labels.slice(0, -1).map((_, n) => labels.slice(n).join("."));
+  });
+}
 /** The words alone, because a page writes its own sections with hyphens or without. */
 const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu, "");
 
@@ -1489,8 +1497,10 @@ export class WebAddresses {
       if (isRepeated(url, this.#queries)) continue;
       this.#offered.add(pageOf(url));
       // A provider can only repeat words behind the `#` if the query names the page as well.
-      const [section, host] = [hashOf(url), hostOf(url)].map(lettersOf) as [string, string];
-      const isHers = (query: string) => query.includes(section) && query.includes(host);
+      const section = lettersOf(hashOf(url));
+      const hosts = hostNamesOf(url).map(lettersOf);
+      const isHers = (query: string) =>
+        query.includes(section) && hosts.some((host) => query.includes(host));
       if (section && !this.#queries.map(lettersOf).some(isHers)) this.#give(url);
     }
   }
