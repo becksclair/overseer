@@ -632,3 +632,11 @@ test("a desktop share gets one attempt, and another after a steer", async () => 
   expect(await present(desktop)).toBeTrue();
   expect(await present(desktop)).toBeFalse();
 });
+
+test("a desktop share has the same one attempt for its worker", async () => {
+  const approve = Object.assign(() => true, { forThisRun: () => () => true });
+  const desktop = authorizeSceneTools(approve);
+  expect(await present(desktop.forThisRun!())).toBeTrue();
+  expect(await present(desktop.forThisRun!())).toBeFalse();
+  expect(await present(desktop)).toBeFalse();
+});

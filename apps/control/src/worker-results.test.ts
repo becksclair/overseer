@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { until } from "@overseer/test-support";
@@ -16,15 +16,18 @@ import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import {
   FakeOpenAiRealtime,
   FakeOperator,
   openAiCall,
   cleanUpRuntimeDatabases,
+  operatorFail,
   operatorFinish,
   operatorReply,
   voiceTask,
 } from "./runtime-fixture.ts";
+import { toolDefinition } from "./phone-runtime-fixture.ts";
 import { ambientSources, recordSources } from "./source-labels.ts";
 import {
   REPORT_RESULT_TOOL_NAME,
@@ -68,6 +71,56 @@ function ledgerPath() {
   return join(dir, "ledger.sqlite");
 }
 
+const chatTool = (name: string, annotations: Record<string, boolean>) => ({
+  name,
+  annotations,
+  inputSchema: { type: "object" },
+});
+/** A chat plugin's server: one tool answers once `ready` is, one fails, and one sends. */
+function chatServer(ready?: Promise<void>) {
+  const calls: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const { id, method, params } = (await request.json()) as {
+        id: number;
+        method: string;
+        params?: { name: string };
+      };
+      if (method === "tools/call") {
+        calls.push(params!.name);
+        await ready;
+      }
+      const answers: Record<string, unknown> = {
+        initialize: {
+          protocolVersion: "2025-11-25",
+          capabilities: { tools: {} },
+          serverInfo: { name: "fixture", version: "1" },
+        },
+        "tools/list": {
+          tools: [
+            chatTool("search", { readOnlyHint: true }),
+            chatTool("broken", { readOnlyHint: true }),
+            chatTool("send", { destructiveHint: true }),
+          ],
+        },
+        "tools/call": {
+          content: [{ type: "text", text: "No match" }],
+          isError: params?.name === "broken",
+        },
+      };
+      return method in answers
+        ? Response.json({ jsonrpc: "2.0", id, result: answers[method] })
+        : new Response(null, { status: 202 });
+    },
+  });
+  const stop = () => void server.stop(true);
+  cleanups.push(stop);
+  return { url: server.url.href, calls, stop };
+}
+
 /** One daemon's worth of workers. Pass `path` to open the same ledger again, as a restart does. */
 function workers(
   handler: Handler,
@@ -76,6 +129,7 @@ function workers(
     isCurrent?: () => boolean;
     path?: string;
     onChanged?: () => void;
+    notesFolder?: string;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "overseer-worker-results-"));
@@ -119,6 +173,7 @@ function workers(
     resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     allowResults: options.allow ?? (() => true),
     onChanged: options.onChanged,
+    notesFolder: options.notesFolder,
   });
   cleanups.push(async () => {
     await coordinator.close();
@@ -142,7 +197,32 @@ function workers(
     call("spawn_agent", { task_name: "Oak hire", message, ...args });
   const results = () => coordinator.workerResults(SESSION, 1);
   const disable = () => manager.setEnabled({ plugin: "notes", enabled: false });
-  return { ledger, coordinator, brain, call, spawn, results, disable };
+  /** Installs the plugin whatsapp-mcp, whose server is at this address. */
+  async function installChats(url: string) {
+    const schemas = "https://agent-plugins.org/schemas/1.0.0";
+    const id = { plugin: "whatsapp-mcp", server: "whatsapp" };
+    const root = join(pluginsRoot, id.plugin);
+    mkdirSync(root);
+    writeFileSync(
+      join(root, "plugin.json"),
+      JSON.stringify({ $schema: `${schemas}/plugin.schema.json`, name: id.plugin }),
+    );
+    writeFileSync(
+      join(root, "mcp.json"),
+      JSON.stringify({
+        $schema: `${schemas}/mcp.schema.json`,
+        mcpServers: { [id.server]: { type: "streamable-http", url } },
+      }),
+    );
+    const { revision } = await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot]);
+    new PortableMcpGrants(ledger.database).enable(id, revision);
+    ledger.plugins.upsertInstallation({
+      plugin: id.plugin,
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+  }
+  return { ledger, coordinator, brain, call, spawn, results, disable, installChats };
 }
 
 /** Like `workers`, with the session the runtime would have started. */
@@ -201,6 +281,45 @@ function slot() {
   slots.started(new Map());
   return { sent, slots };
 }
+
+const EMPTY = { outcome: "empty", decision: "Looked everywhere" } as const;
+const FILES = "files on Overseer's computer";
+/** A folder with the owner's notes in it, and a file beside them. */
+function ownerFiles() {
+  const folder = mkdtempSync(join(tmpdir(), "overseer-worker-files-"));
+  cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+  const notes = join(folder, "Notes");
+  mkdirSync(notes);
+  writeFileSync(join(notes, "Keys.md"), "Nothing on a spare one.\n");
+  writeFileSync(join(folder, "bill.txt"), "Paid.\n");
+  symlinkSync(notes, join(folder, "Vault"));
+  return { folder, notes };
+}
+/** Looks where each instruction says, by one call a line, and files that nothing was there. */
+const looks: Handler = async (_id, prompt, _turn, tools) => {
+  for (const line of prompt.split("\n")) {
+    const [, name, args] = /^(\w+) (\{.*\})$/u.exec(line) ?? [];
+    if (name) await tools!.invoke(name, JSON.parse(args!), { toolCallId: line });
+  }
+  if (prompt.endsWith("stop")) return "Stopped";
+  // What it drew on has to name a source also when nothing came of the call.
+  const drawnOn = [{ kind: "whatsapp", ref: "whatsapp-mcp" }] as const;
+  await report(tools, prompt.endsWith("answer") ? answered : EMPTY, drawnOn);
+  return "done";
+};
+/** What the line of a new worker says after its own account. */
+const saidBy =
+  ({ call, spawn }: Pick<ReturnType<typeof session>, "call" | "spawn">, given = {}) =>
+  async (...lines: string[]) => {
+    const { data } = await spawn(lines.join("\n"), given);
+    await call("close_agent", { target: data.agentId });
+    return data.result!.split("Looked everywhere. ")[1];
+  };
+const readFile = (path: string) => `read_file ${JSON.stringify({ path })}`;
+const findIn = (folder: string) => `find_files ${JSON.stringify({ folder })}`;
+
+const searchChats = (tool: string) =>
+  `codemode ${JSON.stringify({ code: `return(await(tools.whatsapp.${tool}({})))` })}`;
 
 describe("what a worker delivers", () => {
   test("Kate gets the decision, its reference, what is open, the revision and the handle", async () => {
@@ -272,6 +391,158 @@ describe("what a worker delivers", () => {
     const { data } = await call("list_agents", { include_closed: true });
     const stopped = data.agents.find(({ agentId }) => agentId === running.data.agentId);
     expect(stopped?.result).toContain("Stopped before it had an answer.");
+  });
+
+  describe("one that found nothing", () => {
+    test("says what its tools reached, the owner's notes by their name", async () => {
+      const { folder, notes } = ownerFiles();
+      const made = session(looks, { notesFolder: notes });
+      const said = saidBy(made);
+      expect(await said("nowhere")).toBe("Sources it used: none.");
+      expect(await said(readFile(join(notes, "Keys.md")))).toBe("Sources it used: notes.");
+      expect(await said(findIn(notes))).toBe("Sources it used: notes.");
+      expect(await said(readFile(join(folder, "Vault/Keys.md")))).toBe("Sources it used: notes.");
+      expect(await said(readFile(join(folder, "bill.txt")))).toBe(`Sources it used: ${FILES}.`);
+      expect(await said(readFile(join(folder, "gone.txt")))).toBe(
+        `Sources it used: none. Tried without success: ${FILES}.`,
+      );
+      expect(await said(readFile(join(notes, "Gone.md")), findIn(notes), findIn(folder))).toBe(
+        `Sources it used: notes (some calls failed), ${FILES}.`,
+      );
+      expect((await made.spawn(`${findIn(notes)}\nanswer`)).data.result).not.toContain(
+        "Sources it used",
+      );
+    });
+
+    test("says that a place it asked for is closed", async () => {
+      const { folder, notes } = ownerFiles();
+      const path = ledgerPath();
+      const token = join(path, "../my-account.token");
+      writeFileSync(token, "invented-token");
+      const made = session(looks, { notesFolder: notes, path });
+      const said = saidBy(made);
+      const CLOSED = "a place there is closed to workers";
+      expect(await said(readFile(token))).toBe(
+        `Sources it used: none. Tried without success: ${FILES} (${CLOSED}).`,
+      );
+      // Whichever way the calls came out before and after it.
+      const [bill, gone] = ["bill.txt", "gone.txt"].map((name) => readFile(join(folder, name)));
+      for (const looked of [
+        [bill!, readFile(token)],
+        [bill!, gone!, readFile(token)],
+        [readFile(token), gone!, bill!],
+      ])
+        expect(await said(...looked)).toBe(
+          `Sources it used: ${FILES} (some calls failed, ${CLOSED}).`,
+        );
+
+      const { data } = await made.spawn(gone!);
+      for (const message of [readFile(token), findIn(notes)]) {
+        await made.call("send_input", { target: data.agentId, message });
+        await made.call("wait_agent", { targets: [data.agentId] });
+      }
+      const last = made.results()!.find(({ handle }) => handle === data.agentId)!;
+      expect(workerResultText(last)).toEndWith(
+        `Sources it used: notes. Tried without success: ${FILES} (${CLOSED}).`,
+      );
+      expect(workerResultText(last, "es-ES")).toContain(
+        "(ahí hay un sitio cerrado para los trabajos)",
+      );
+    });
+
+    test("tells apart what it used before its last instruction", async () => {
+      const { folder, notes } = ownerFiles();
+      const path = ledgerPath();
+      const first = session(looks, { notesFolder: notes, path });
+      const { data } = await first.spawn(`${findIn(notes)}\n${readFile(join(folder, "gone.txt"))}`);
+      const ask = async ({ call }: Pick<typeof first, "call">, message: string) => {
+        await call("send_input", { target: data.agentId, message });
+        await call("wait_agent", { targets: [data.agentId] });
+      };
+      const said = ({ results }: Pick<typeof first, "results">) =>
+        workerResultText(results()![0]!).split("Looked everywhere. ")[1];
+      await ask(first, "Is that all?");
+      expect(said(first)).toBe(
+        `Sources it used: none. Tried without success: ${FILES}. Before its last instruction: notes.`,
+      );
+      // An instruction can come in the middle of a job, before anything was filed.
+      await ask(first, `${findIn(folder)}\nstop`);
+      await ask(first, findIn(notes));
+      expect(said(first)).toBe(
+        `Sources it used: notes. Before its last instruction: ${FILES} (some calls failed).`,
+      );
+      first.ledger.database.run("UPDATE brain_worker_runs SET used = NULL");
+      expect(first.results()![0]!.used).toBeUndefined();
+      // The first form of this column, which counted calls that failed, says nothing either.
+      first.ledger.database.run(`UPDATE brain_worker_runs SET used = '[{"kind":"files"}]'`);
+      expect(first.results()![0]!.used).toBeUndefined();
+    });
+
+    test("counts a plugin only if a call to it brought an answer", async () => {
+      const server = chatServer();
+      const { spawn, call, installChats } = session(looks);
+      await installChats(server.url);
+      const plugin = { plugins: ["whatsapp-mcp"] };
+      const said = saidBy({ call, spawn }, plugin);
+      const NOT = "Sources it used: none. Tried without success: whatsapp-mcp.";
+
+      expect(await said(searchChats("search"))).toBe("Sources it used: whatsapp-mcp.");
+      expect(await said("nothing")).toBe("Sources it used: none.");
+      expect(await said(searchChats("broken"))).toBe(NOT);
+      // It needs an approval card, and nobody is there to answer one.
+      expect(await said(searchChats("send"))).toBe(NOT);
+      expect(server.calls).toEqual(["search", "broken"]);
+      expect(await said(searchChats("search"), searchChats("broken"))).toBe(
+        "Sources it used: whatsapp-mcp (some calls failed).",
+      );
+
+      const { data } = await spawn(searchChats("search"), plugin);
+      server.stop();
+      await call("send_input", { target: data.agentId, message: searchChats("search") });
+      const waited = await call("wait_agent", { targets: [data.agentId] });
+      expect(JSON.stringify(waited)).toContain(
+        "Sources it used: none. Tried without success: whatsapp-mcp. Before its last instruction: whatsapp-mcp.",
+      );
+      // Nor does it answer a worker that never reached it.
+      expect(await said(searchChats("search"))).toBe(NOT);
+    });
+
+    test("does not count a plugin whose server was never there", async () => {
+      const server = chatServer();
+      const { spawn, installChats } = session(looks);
+      await installChats(server.url);
+      server.stop();
+      const code = 'return(await(api("whatsapp")))';
+      const { data } = await spawn(`codemode ${JSON.stringify({ code })}`, {
+        plugins: ["whatsapp-mcp"],
+      });
+      expect(data.result).toEndWith("Sources it used: none. Tried without success: whatsapp-mcp.");
+    });
+
+    test("counts a call for the instruction it was made for, however late it ends", async () => {
+      const ready = Promise.withResolvers<void>();
+      const server = chatServer(ready.promise);
+      let search: Promise<unknown> | undefined;
+      const { spawn, call, results, installChats } = session(async (_id, _prompt, turn, tools) => {
+        if (turn === 1) {
+          const code = "return(await(tools.whatsapp.search({})))";
+          search = tools!.invoke("codemode", { code }, { toolCallId: "late" });
+          await until(() => server.calls.length === 1);
+          return "Still looking";
+        }
+        ready.resolve();
+        await search;
+        await report(tools, EMPTY);
+        return "done";
+      });
+      await installChats(server.url);
+      const { data } = await spawn("Find it", { plugins: ["whatsapp-mcp"] });
+      await call("send_input", { target: data.agentId, message: "Hurry" });
+      await call("wait_agent", { targets: [data.agentId] });
+      expect(workerResultText(results()![0]!)).toContain(
+        "Sources it used: none. Before its last instruction: whatsapp-mcp.",
+      );
+    });
   });
 
   test("a report without its evidence or about another project is refused with the reason", async () => {
@@ -1318,5 +1589,328 @@ describe("through the runtime", () => {
     );
     cleanups.push(call.close);
     await until(() => heard.some((brief) => brief.includes("Answered: Pay €342.60")));
+  });
+});
+
+const SEARCH = "public_web_search";
+const NEVER_SLOW_MS = 1_000_000_000;
+
+/** A call whose request has its real tools, and what reaches the voice, in order. */
+async function delegated(
+  options: {
+    send?: () => void;
+    losesSendBack?: boolean;
+    isSentBack?: boolean;
+    slowToolCallMs?: number;
+  } = {},
+) {
+  let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+  const files: ((decision: string) => void)[] = [];
+  const { ledger, coordinator } = workers(
+    async (_id, _prompt, _turn, tools) => {
+      const { promise, resolve } = Promise.withResolvers<string>();
+      files.push(resolve);
+      await report(tools, {
+        outcome: "answered",
+        decision: await promise,
+        reference: "Notes, under Waiting",
+      });
+      return "Filed.";
+    },
+    {
+      allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+      onChanged: () => voice?.workerResultsChanged(SESSION),
+    },
+  );
+  let isJudged = false;
+  const searches: (() => void)[] = [];
+  let tools: OperatorToolBinding | undefined;
+  const operator = new (class extends FakeOperator {
+    override async dispatch(
+      ...[action, context]: Parameters<FakeOperator["dispatch"]>
+    ): ReturnType<FakeOperator["dispatch"]> {
+      tools ??= context?.tools;
+      if (options.losesSendBack && this.actions.length === 1) throw new Error("The line dropped");
+      return super.dispatch(action, context);
+    }
+  })();
+  operator.target.projectId = BRAIN_PROJECT_ID;
+  const { heard, realtime } = listening();
+  const give = realtime.sendFunctionOutput.bind(realtime);
+  realtime.sendFunctionOutput = async (input) => {
+    options.send?.();
+    heard.push(`SAY ${JSON.stringify(input.output)}`);
+    return give(input);
+  };
+  const call = await voiceTask(operator, {
+    ledger,
+    brainSubagents: coordinator,
+    openAiRealtime: realtime,
+    onError: () => {},
+    ...(options.losesSendBack && { judgeReply: async () => "partial" as const }),
+    ...(options.isSentBack && {
+      judgeReply: async () => (isJudged ? "complete" : ((isJudged = true), "partial")),
+    }),
+    // Only a test that asks for it waits until a call counts as slow.
+    slowToolCallMs: options.slowToolCallMs ?? NEVER_SLOW_MS,
+    ownerWeb: () => ({
+      tools: [toolDefinition(SEARCH)],
+      invoke: () => new Promise((resolve) => searches.push(() => resolve({ kind: "result" }))),
+    }),
+  });
+  cleanups.push(call.close);
+  voice = call.runtime;
+  let calls = 0;
+  return {
+    call,
+    heard,
+    realtime,
+    operator,
+    files,
+    /** Each search that is under way, to be answered by the test. */
+    searches,
+    /** Runs one of the request's own tools, as its model would. */
+    use: (name: string, args: Record<string, unknown>) =>
+      tools!.invoke(name, args, { toolCallId: `use-${++calls}`, sources: [] }) as Promise<Reply>,
+    /** Ends the request with these words. */
+    answer(text: string) {
+      const run = operator.actions.length;
+      operatorReply(operator, `reply-${run}`, text);
+      operatorFinish(operator, `done-${run}`);
+    },
+    /** Where each message that holds these words came. */
+    places: (words: string) => heard.flatMap((text, at) => (text.includes(words) ? [at] : [])),
+    /** How each message that holds these words came. */
+    ways: (words: string) =>
+      heard.flatMap((text) =>
+        text.includes(words) ? [text.startsWith("SAY ") ? "to say" : "to know"] : [],
+      ),
+    line: () => heard.findIndex((text) => text.startsWith("SAY ")),
+    finished: (count: number) =>
+      until(
+        () =>
+          coordinator.workerResults(SESSION, 1)?.filter(({ outcome }) => outcome === "answered")
+            .length === count,
+      ),
+  };
+}
+
+describe("a result that the call is about to be given to say", () => {
+  const FRAMER = "The framer still has to name a pickup day";
+
+  const spawn = { task_name: "Notes", message: "What am I still waiting for?" };
+
+  /** Its worker is done while a search that it called at once is under way. */
+  async function besideSearch(slowToolCallMs?: number) {
+    const at = await delegated({ slowToolCallMs });
+    const searched = at.use(SEARCH, {});
+    const waited = at.use("spawn_agent", spawn);
+    await until(() => at.files.length === 1 && at.searches.length === 1);
+    at.files[0]!(FRAMER);
+    await waited;
+    return { ...at, searched };
+  }
+
+  /** It answered with what its worker found, and was sent back for the rest. */
+  async function sentBack(slowToolCallMs?: number) {
+    const at = await delegated({ isSentBack: true, slowToolCallMs });
+    const waited = at.use("spawn_agent", spawn);
+    await until(() => at.files.length === 1);
+    at.files[0]!(FRAMER);
+    await waited;
+    at.answer(`${FRAMER}.`);
+    await until(() => at.operator.actions.length === 2);
+    return at;
+  }
+
+  test("reaches her with the line first, and only then among what she knows", async () => {
+    const { heard, files, use, answer, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    // The request has its worker's answer and writes its own.
+    expect((await waited).data.result).toContain(FRAMER);
+    expect(places(FRAMER)).toEqual([]);
+
+    answer(`One thing is still open. ${FRAMER}.`);
+    await until(() => places(FRAMER).length === 2);
+    expect(line()).toBe(places(FRAMER)[0]!);
+    expect(heard[places(FRAMER)[1]!]).toContain(`Answered: ${FRAMER}`);
+  });
+
+  test("is known at once when the request goes on working with it", async () => {
+    const { files, use, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    expect(places(FRAMER)).toEqual([]);
+
+    await use("list_agents", {});
+    expect(places(FRAMER)).toHaveLength(1);
+    expect(line()).toBe(-1);
+  });
+
+  test("is known at once while the request still waits for another worker", async () => {
+    const { files, use, answer, places, line, finished } = await delegated();
+    const mail = use("spawn_agent", { ...spawn, task_name: "Mail" });
+    await until(() => files.length === 1);
+    const waited = Promise.all([mail, use("spawn_agent", spawn)]);
+    await until(() => files.length === 2);
+    files[1]!(FRAMER);
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBe(-1);
+
+    files[0]!("Teo offered Friday");
+    await waited;
+    await finished(2);
+    expect(places("Teo offered Friday")).toEqual([]);
+    answer("Teo offered Friday.");
+    await until(() => places("Teo offered Friday").length === 2);
+    expect(line()).toBe(places("Teo offered Friday")[0]!);
+    // The other one was neither taken back nor told again.
+    expect(places(FRAMER)).toHaveLength(1);
+  });
+
+  test.each(["spawn_agent", "wait_agent", "send_input"])(
+    "is known at once if the request had stopped waiting for its worker (%s)",
+    async (name) => {
+      const { files, use, ways } = await delegated();
+      const limit = { timeout_ms: 1_000 };
+      if (name === "spawn_agent") await use(name, { ...spawn, ...limit });
+      else {
+        const { agentId } = (await use("spawn_agent", { ...spawn, wait: false })).data;
+        await until(() => files.length === 1);
+        if (name === "wait_agent") await use(name, { targets: [agentId], ...limit });
+        else {
+          files[0]!("Nothing is open");
+          await until(() => ways("Nothing is open").length === 1);
+          await use(name, { target: agentId, message: "Look again", ...limit });
+        }
+      }
+      files.at(-1)!(FRAMER);
+      await until(() => ways(FRAMER).length > 0);
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    },
+  );
+
+  describe("while something else that it called at once is under way", () => {
+    test("still comes with the line first if that is quick", async () => {
+      const { searches, searched, answer, ways } = await besideSearch();
+      expect(ways(FRAMER)).toEqual([]);
+      searches[0]!();
+      await searched;
+      answer(`${FRAMER}.`);
+      await until(() => ways(FRAMER).length === 2);
+      expect(ways(FRAMER)).toEqual(["to say", "to know"]);
+    });
+
+    test("is known without the line if that takes long", async () => {
+      const { ways } = await besideSearch(1);
+      await until(() => ways(FRAMER).length > 0);
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    });
+  });
+
+  describe("once the request was sent back for the rest", () => {
+    test("comes with the line first although it looks something up before", async () => {
+      const { use, answer, ways } = await sentBack();
+      await use("list_agents", {});
+      expect(ways(FRAMER)).toEqual([]);
+      answer("And nothing in the mail.");
+      await until(() => ways(FRAMER).length === 2);
+      expect(ways(FRAMER)).toEqual(["to say", "to know"]);
+    });
+
+    test("is known without the line when it goes on after that", async () => {
+      const { use, ways } = await sentBack();
+      await use("list_agents", {});
+      await use("list_agents", {});
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    });
+
+    test("is known without the line when what it looks up takes long", async () => {
+      const { use, ways } = await sentBack(1);
+      void use(SEARCH, {});
+      await until(() => ways(FRAMER).length > 0);
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    });
+  });
+
+  test("does not take back what the same worker had found before", async () => {
+    const { heard, files, use, answer, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    const { agentId } = (await waited).data;
+    const corrected = use("send_input", { target: agentId, message: "Look again" });
+    await until(() => files.length === 2);
+    const before = heard.length;
+    expect(places(FRAMER)).toHaveLength(1);
+    files[1]!("Nothing is open any more");
+    await corrected;
+    expect(heard).toHaveLength(before);
+
+    answer("Nothing is open any more.");
+    await until(() => places("Nothing is open any more").length === 2);
+    expect(line()).toBe(places("Nothing is open any more")[0]!);
+  });
+
+  test("is still known when the line cannot be handed over", async () => {
+    const { call, files, use, answer, places, line } = await delegated({
+      send() {
+        throw new Error("The line dropped");
+      },
+    });
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    answer("One thing is still open.");
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBe(-1);
+    expect(call.types()).toContain("TaskCompleted");
+  });
+
+  test("is still known when the request fails", async () => {
+    const { operator, files, use, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    operatorFail(operator, "failed");
+    // It is tried once more.
+    await until(() => operator.actions.length === 2);
+    operatorFail(operator, "failed-again");
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBeLessThan(places(FRAMER)[0]!);
+  });
+
+  test("is still known when nobody can tell whether an answer comes", async () => {
+    const { files, use, answer, places, line } = await delegated({ losesSendBack: true });
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    // The request is sent back for the rest, and that send is lost.
+    answer("I looked at half of it.");
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBe(-1);
+  });
+
+  test("is known to the next call when the owner hangs up before the line", async () => {
+    const { call, heard, realtime, files, use, places } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    const { connectionEpoch } = call.session;
+    await openAiCall(call.runtime, "DELETE", { connectionEpoch });
+    expect(places(FRAMER)).toEqual([]);
+
+    realtime.providerSessionId = "rtc_new";
+    await openAiCall(call.runtime, "POST", { connectionEpoch });
+    const next = [realtime.created.at(-1)!.persona.effectiveLiveInstructions, ...heard].join("\n");
+    expect(next).toContain(`Answered: ${FRAMER}`);
   });
 });

@@ -13,7 +13,13 @@ import {
   voiceTask,
 } from "./runtime-fixture.ts";
 import { t3Ledger } from "./test-support.ts";
-import { splitVoiceNote, voiceNoteTag, withoutVoiceTags } from "./voice-note.ts";
+import {
+  addsNothing,
+  splitVoiceNote,
+  voiceNoteTag,
+  withoutMark,
+  withoutVoiceTags,
+} from "./voice-note.ts";
 
 afterEach(cleanUpRuntimeDatabases);
 
@@ -304,4 +310,31 @@ describe("the tags", () => {
     expect(split(other)).toEqual({ text: other });
     expect(withoutVoiceTags(other, "voice-1")).toBe(other);
   });
+});
+
+const MARK = "<nothing-to-add/>";
+test.each([
+  MARK,
+  `**${MARK}**`,
+  `\`${MARK}\`.`,
+  `"${MARK}"`,
+  `“${MARK}”`,
+  `**"\`${MARK}\`"**`,
+  `\`\`\`\n${MARK}\n\`\`\``,
+  "<nothing-to-add>",
+  "**<nothing-to-add></nothing-to-add>**",
+  "</nothing-to-add>",
+])("nothing of the mark reaches the owner (%j)", (mark) => {
+  expect(addsNothing(mark)).toBe(true);
+  expect(withoutMark(mark)).toBe("");
+  const words = 'Her number is in the draft, under "**Nora**"';
+  expect(addsNothing(`${words}\n\n${mark}`)).toBe(false);
+  expect(withoutMark(`${words}\n\n${mark}`).replace(/\.$/u, "").trim()).toBe(words);
+});
+
+test("a reply without the mark stays as it is", () => {
+  for (const reply of ["", "****", " Done. ", "…"]) {
+    expect(withoutMark(reply)).toBe(reply);
+    expect(addsNothing(reply)).toBe(false);
+  }
 });

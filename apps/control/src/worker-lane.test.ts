@@ -384,6 +384,47 @@ test("a failed launch sends nothing, and a refused task stops the new worker", a
   expect(local.outstanding()).toBe(false);
 });
 
+test("coding work that the owner declined gets no other card until they say something", async () => {
+  using local = fixture();
+  const progress = { run: 0, additions: 0 };
+  const shown: boolean[] = [];
+  let answer: "declined" | "approved" | undefined = "declined";
+  const tools = (await local.lane()).bind(
+    local.scope(),
+    () => true,
+    async (_action, _target, { wasDeclined }) => {
+      shown.push(wasDeclined === true);
+      return answer;
+    },
+    undefined,
+    () => ({ ...progress }),
+  )!;
+  const ask = (toolCallId: string, untrustedSources: string[] = []) =>
+    tools.invoke("delegate_coding", { task: "Fix it" }, { ...call(toolCallId), untrustedSources });
+  expect(await ask("call-1", ["gmail"])).toMatchObject({ kind: "denied" });
+  progress.run += 1;
+  // Not even if the follow-up itself has read nothing.
+  expect(await ask("call-2")).toMatchObject({
+    reason: expect.stringContaining("they declined it"),
+  });
+  expect(shown).toEqual([false]);
+
+  progress.additions += 1;
+  answer = "approved";
+  expect(await ask("call-3")).toMatchObject({ kind: "result" });
+  expect(shown).toEqual([false, true]);
+  expect(local.names()).toContain("launch");
+
+  // No card could be shown for a second job, so nothing says that they refused it.
+  progress.run += 1;
+  answer = undefined;
+  expect(await ask("call-4")).toMatchObject({
+    reason: expect.stringMatching(
+      /second one needs the owner's approval, and they were not asked/u,
+    ),
+  });
+});
+
 test("only the stock job replays its unconfirmed send after a restart with the same binding", async () => {
   using local = fixture();
   local.fail.send = "ambiguous";

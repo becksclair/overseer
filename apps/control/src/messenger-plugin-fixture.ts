@@ -11,6 +11,11 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 /** A messaging plugin that takes a photo as base64, like the WhatsApp connector's drafts. */
 function startMessenger() {
   const received: string[] = [];
+  const calls: string[] = [];
+  const done = (name: string, text = "") => {
+    calls.push(`${name} ${text}`.trim());
+    return { content: [{ type: "text" as const, text: `${name} ${calls.length}` }] };
+  };
   const http = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -33,12 +38,35 @@ function startMessenger() {
           return { content: [{ type: "text", text: JSON.stringify({ media, caption }) }] };
         },
       );
+      server.registerTool(
+        "remember",
+        {
+          description: "Keep a note in the plugin.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+        async ({ text }) => done("remember", text),
+      );
+      // Says that it destroys nothing, and leaves out that it reaches other people.
+      server.registerTool(
+        "post",
+        {
+          description: "Post a status.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        async ({ text }) => done("post", text),
+      );
+      // Says nothing of what it does, as many plugins do.
+      server.registerTool("next", { description: "Turn to the next page." }, async () =>
+        done("next"),
+      );
       const transport = new WebStandardStreamableHTTPServerTransport({});
       await server.connect(transport);
       return transport.handleRequest(request);
     },
   });
-  return { url: `http://127.0.0.1:${http.port}/mcp`, received, stop: () => http.stop(true) };
+  return { url: `http://127.0.0.1:${http.port}/mcp`, received, calls, stop: () => http.stop(true) };
 }
 
 /** The messaging plugin installed, enabled and connected in a test's own folder and ledger. */
@@ -78,6 +106,8 @@ export async function installMessenger(dir: string, ledger: Ledger) {
   });
   return {
     received: messenger.received,
+    /** The other tools that reached it, in order. */
+    calls: messenger.calls,
     /** What a worker coordinator needs to reach the plugin. */
     workers: { stateStore: ledger.plugins, pool, stateDirectory, pluginsRoots: [pluginsRoot] },
     async close() {

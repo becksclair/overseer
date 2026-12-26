@@ -457,6 +457,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     let capturedFirstDelta: ((atPerfMs: number) => void) | undefined;
     let listPluginsCalls = 0;
     const fakeSubagents = {
+      async lookAtPlugins() {},
       async listPlugins() {
         listPluginsCalls += 1;
         if (listPluginsCalls === 1) await Bun.sleep(35);

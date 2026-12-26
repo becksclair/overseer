@@ -195,8 +195,16 @@ export class DaemonDrafts {
     return this.transport !== undefined;
   }
 
-  /** Records revision 1 of a new draft, replacing any open draft from the same dispatch. */
-  propose(scope: DaemonToolScope, message: DraftMessage): DraftRevision | "uncertain" {
+  /**
+   * Records revision 1 of a new draft, replacing any open draft from the same dispatch. If the
+   * owner already sent or cancelled the same one among `standing`, also after changing it, their
+   * answer stands and that draft is returned.
+   */
+  propose(
+    scope: DaemonToolScope,
+    message: DraftMessage,
+    standing: readonly string[] = [],
+  ): DraftRevision | "uncertain" {
     const transport = this.transport;
     if (!transport) throw new Error("No draft transport is configured");
     message = draftMessageSchema.parse(message);
@@ -212,6 +220,16 @@ export class DaemonDrafts {
           )
           .get(scope.dispatchId);
         if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
+        const answered = this.database
+          .query<DraftRow, [string, string]>(
+            `SELECT answered.* FROM daemon_drafts answered
+             JOIN daemon_drafts asked ON asked.draft_id = answered.draft_id
+             WHERE asked.draft_id IN (SELECT value FROM json_each(?)) AND asked.revision_hash = ?
+               AND answered.status IN ('sent', 'cancelled')
+             ORDER BY answered.seq DESC LIMIT 1`,
+          )
+          .get(JSON.stringify(standing), hash);
+        if (answered) return revisionOf(answered);
         const now = this.now();
         if (last?.status === "pending") {
           if (last.scope_key === key && last.revision_hash === hash && last.expires_at > now)

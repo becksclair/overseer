@@ -1,0 +1,246 @@
+import { areNamed, type SourceKind } from "@overseer/protocol";
+import type { AmbientSource } from "./ambient-context.ts";
+import { SPAWN_AGENT_TOOL_NAME } from "./brain-subagents.ts";
+import { fastmailReadToolName } from "./fastmail-read.ts";
+import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { errandNotes } from "./live-context-briefing.ts";
+import { obsidianFindNotesToolName } from "./obsidian-read.ts";
+import { ambientKinds, pluginSources } from "./source-labels.ts";
+
+/** The tool that looks through each source. One that only counts or opens a known path does not. */
+const READERS = {
+  calendar: googleCalendarReadToolName,
+  mail: fastmailReadToolName,
+  notes: obsidianFindNotesToolName,
+} as const satisfies Partial<Record<SourceKind, string>>;
+export type OwnerSource = keyof typeof READERS;
+const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
+
+/**
+ * What else holds something of the owner's that a tool of Overseer's own can search. A tool in
+ * neither list is named as it is, so that a new one cannot be left out unnoticed.
+ */
+const OTHER_READERS: Readonly<Record<string, string>> = {
+  contacts_find_name: "contacts",
+  list_reminders: "reminders",
+  memory_recall: "long-term memory",
+  search_pointers: "past conversations",
+};
+const PLACES = new Map([
+  ...Object.entries(READERS).map(([source, reader]) => [reader as string, source] as const),
+  ...Object.entries(OTHER_READERS),
+]);
+/** They act, look at the world outside, or open, count or manage what is known already. */
+const NO_PLACES: ReadonlySet<string> = new Set([
+  // The world outside, which holds nothing of the owner's.
+  "find_nearby_place",
+  "get_call_weather",
+  "nearby_places",
+  "public_web_fetch",
+  "public_web_search",
+  // They open one thing by its name or path, or only count.
+  "drive_doc_modified_time",
+  "gmail_label_count",
+  "obsidian_read_note",
+  "peek_context",
+  // A password store is no place to look things up.
+  "op_list_items",
+  "op_resolve_secret",
+  // Overseer itself, its rules and how it does things.
+  "find_procedures",
+  "get_current_model",
+  "get_daemon_health",
+  "get_session_voice",
+  "list_connector_event_subscriptions",
+  "list_connector_events",
+  "list_routines",
+  "list_standing_instructions",
+  "list_watch_rules",
+  "read_procedure",
+  "session_plan_read",
+  // The work of this conversation. Workers count by the places that they can reach.
+  "coding_cancel",
+  "coding_status",
+  "coding_steer",
+  "delegate_coding",
+  "close_agent",
+  "list_agents",
+  "list_plugins",
+  "read_agent",
+  "send_input",
+  "spawn_agent",
+  "wait_agent",
+  // They act.
+  "add_standing_instruction",
+  "apparition_host",
+  "cancel_after_call_playback",
+  "change_reminder",
+  "create_reminder",
+  "delete_reminder",
+  "delete_standing_instruction",
+  "draft_message",
+  "end_phone_call",
+  "end_voice_call",
+  "find_android_intents",
+  "js",
+  "js_add_node_module_dir",
+  "js_reset",
+  "learn_from_previous_task",
+  "mark_owner_correction",
+  "memory_retain",
+  "open_link",
+  "place_outbound_phone_errand",
+  "remove_watch_rule",
+  "run_android_intent",
+  "save_reminder",
+  "send_dtmf",
+  "send_walking_directions_to_phone",
+  "session_plan_update",
+  "show_in_conversation",
+  "subscribe_connector_event",
+  "unsubscribe_connector_event",
+  "update_connector_event_subscription",
+  "update_standing_instruction",
+  "walk_to_place",
+]);
+
+/** The place that a tool of Overseer's own searches, if any. */
+export function placeOf(tool: string): string | undefined {
+  // The configured status reads each give one short word.
+  if (NO_PLACES.has(tool) || tool.startsWith("portable_status")) return;
+  return PLACES.get(tool) ?? tool;
+}
+
+/** The tools without those that look through a source. */
+export function withoutSources(tools: ReadonlySet<string>): ReadonlySet<string> {
+  const left = new Set(tools);
+  for (const reader of Object.values(READERS)) left.delete(reader);
+  return left;
+}
+
+/** What a turn without tools cannot do. It names no source, so any persona may hear it. */
+export const NO_TOOLS =
+  "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
+const ONLY_FOLLOWS =
+  "Another app has this conversation now, so the tools of this turn can follow what was already started, but look up or begin nothing new.";
+
+export type TurnSources = {
+  /** Every tool the turn can use, also those that wait behind a search. */
+  tools: ReadonlySet<string>;
+  /** It has no use of its tools, except to follow what its request already started. */
+  isSuspended?: boolean;
+  /** The last turn of this thread had no use of any tool, or nobody knows. */
+  hadNoToolsBefore: boolean;
+  /** What the daemon has such a tool for, whether or not this turn got it. */
+  connected: Readonly<Record<OwnerSource, boolean>>;
+  /** What a general worker that the turn starts can read. */
+  workerReads: { files: boolean; notes: boolean };
+  /** Whether Overseer reads the owner's errand lists from the notes. */
+  listsInNotes: boolean;
+  /** The plugins that a worker can use now, as far as that is known. */
+  usablePlugins: readonly string[];
+  /** What the voice assistant of the call that is under way was given. */
+  voiceHas: readonly AmbientSource[];
+  /** The call shares the device's calendar, which the device context already explains. */
+  voiceAnswersCalendar: boolean;
+  /**
+   * Where the tools it lacks are bound: to a request typed in the desktop app, or to this chat once
+   * its own desktop app is back. Undefined if this already is such a request.
+   */
+  desktopApp?: "elsewhere" | "away";
+};
+
+/** What a turn has to know of its tools as a whole, if anything. Any persona may hear it. */
+export function toolFacts({
+  tools,
+  isSuspended,
+  hadNoToolsBefore,
+}: Pick<TurnSources, "tools" | "isSuspended" | "hadNoToolsBefore">): string | undefined {
+  if (!tools.size) return isSuspended ? ONLY_FOLLOWS : NO_TOOLS;
+  return hadNoToolsBefore ? "This turn has tools." : undefined;
+}
+
+/** The places that the turn can look in, by the ways that lead there. */
+function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSources) {
+  const own = [...new Set([...tools].flatMap((tool) => placeOf(tool) ?? []))].toSorted();
+  const seen = new Set(own);
+  const files: string[] = [];
+  const plugins: string[] = [];
+  let hasUnknown = false;
+  if (tools.has(SPAWN_AGENT_TOOL_NAME)) {
+    if (workerReads.files) files.push("files on Overseer's computer");
+    if (workerReads.notes) {
+      // A turn with a tool of its own finds the lists by a search.
+      const lists = listsInNotes && !seen.has("notes");
+      files.push(
+        lists
+          ? `notes with the lists ${errandNotes.groceries} and ${errandNotes.shopping}`
+          : "notes",
+      );
+      seen.add("notes");
+    }
+    for (const plugin of usablePlugins) {
+      const sources = pluginSources(plugin);
+      // A camera, a screen or a password store is no place to look things up.
+      if (!areNamed(sources)) continue;
+      const source = OWNER_SOURCES.find((owned) => sources.some(({ kind }) => kind === owned));
+      if (source) seen.add(source);
+      hasUnknown ||= sources.some(({ kind }) => kind === "connector");
+      plugins.push(source ? `${plugin} for ${source}` : plugin);
+    }
+  }
+  const ways = Object.entries({
+    "own tools": own,
+    "general worker": files,
+    "plugin worker": plugins,
+  }).flatMap(([way, places]) => (places.length ? `${way} (${places.join(", ")})` : []));
+  return { ways, seen, hasUnknown };
+}
+
+const and = new Intl.ListFormat("en", { type: "conjunction" });
+const or = new Intl.ListFormat("en", { type: "disjunction" });
+
+/**
+ * Where a turn can and cannot look. What it can is named with the same weight as what it cannot, or
+ * the few places it hears of would pass for all there are. Facts only, and none on which place to
+ * try.
+ */
+export function sourceFacts(turn: TurnSources): string | undefined {
+  const { tools, connected } = turn;
+  const { ways, seen, hasUnknown } = withinReach(turn);
+  const unseen = OWNER_SOURCES.filter(
+    (source) => !seen.has(source) && !(source === "calendar" && turn.voiceAnswersCalendar),
+  );
+  const facts: string[] = [];
+
+  if (ways.length) facts.push(`Owner data in reach (no order): ${ways.join(", ")}.`);
+  else {
+    const inGeneral = toolFacts(turn);
+    if (inGeneral) facts.push(inGeneral);
+  }
+  if (unseen.length)
+    facts.push(
+      tools.size
+        ? // Nobody here knows what a plugin without a known kind can read.
+          `${hasUnknown ? "Not known to be in reach" : "Out of reach"}: ${and.format(unseen)}, so what is there is unknown here, not empty.`
+        : // An earlier turn, or the run that this one finishes, may have read some of it.
+          `It cannot reach the owner's ${or.format(unseen)}. What this conversation does not already hold of them is unknown here, not empty.`,
+    );
+
+  const told = new Set(turn.voiceHas.flatMap(ambientKinds));
+  const heard = unseen.filter((source) => told.has(source));
+  if (heard.length)
+    facts.push(
+      `The voice assistant on this call was given some of the owner's ${and.format(heard)}.`,
+    );
+
+  const onDesktop = unseen.filter((source) => connected[source]);
+  if (onDesktop.length && turn.desktopApp)
+    facts.push(
+      turn.desktopApp === "away"
+        ? `The Overseer desktop app, where this chat gets tools for the ${and.format(onDesktop)}, is not connected now.`
+        : `A request typed in the Overseer desktop app gets tools for the ${and.format(onDesktop)}.`,
+    );
+
+  return facts.length ? facts.join(" ") : undefined;
+}

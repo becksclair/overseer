@@ -31,6 +31,17 @@ A result filed before a turn breaks off stands. A report may have any length, an
 One that lacks its evidence, or that names another project, is refused with the reason, so the worker
 can correct it.
 
+When a worker found nothing, or could not settle it, the line also says which sources answered its
+tools, such as `Sources it used: whatsapp-mcp.` That comes from its tool calls and not from its own
+account, so Kate can tell a place that was searched from one that was not. A source whose calls were all
+refused or failed follows as `Tried without success`, and one where only some did is marked. If one of
+them asked for a place that is closed to workers, the line says so. What the
+worker used only before its last instruction is named apart: that can be an earlier job, or the same one
+if the instruction came in the middle of it. A source that answered then and only failed since is named
+as both. The owner's notes are named as notes if the file or folder
+it asked for is in the notes folder. A search that starts above that folder counts as files. An answer
+names its records instead.
+
 A worker cannot see the owner's screen. If one of its calls needed an approval card, the line opens
 with Overseer's own record of it, ahead of what the worker says:
 
@@ -60,6 +71,17 @@ the next Brain turn carries it in `background`, which is untrusted. Memory captu
 It is read when the turn is admitted, after the sign-in check, so a result withdrawn during that wait
 stays out. It counts as told only after the Brain accepts the turn, and that survives a restart.
 
+- **On a call, the line comes first.** When the request that the call waits for has just been given a
+  result, its answer is about to say it. The call then gets that result among what it knows only after
+  the answer, or Kate would tell it twice. It gets it at once if the request goes on working, still
+  waits for another worker, never waited for this one, or stopped waiting before it was done. If the
+  answer fails, is stopped or cannot be handed over, the result follows right away. After a hang-up
+  the next call has it.
+- **Sent back for the rest.** Such a request already has an answer that says the result. The first
+  thing it looks up holds the result back as before, and whatever it does after that does not.
+- **Not behind a slow call.** An approval card or a phone errand can take minutes. Once any other
+  tool call of the request has taken three seconds, the call gets the result without its line. Kate
+  may then hear of it twice, which is better than saying "not yet" about something that is done.
 - **Correction.** Only the change is sent. The old result is named by handle and number and its text
   is not repeated.
 - **Newer revision.** `source` binds a job to an exact project and revision. A later job on that

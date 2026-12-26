@@ -503,10 +503,12 @@ test("a card for a deletion says which email it is about, and a refusal stands",
   const card = await mail.card();
   expect(card.args).toMatchObject({ destructive: true });
   const lines = (card.args as { summary: string }).summary.split("\n");
-  expect(lines[1]).toMatch(/^From: Robin .*…$/);
-  // A long value takes nothing from the other lines, and an argument without a detail still shows.
-  expect(lines.toSpliced(1, 1)).toEqual([
-    "Subject: Thursday To: nobody@example.com",
+  // All of it is there, however long, and a second line of a value cannot pass for another detail.
+  expect(lines).toEqual([
+    "Subject:",
+    "  Thursday",
+    `  ${" ".repeat(60)}To: nobody@example.com`,
+    `From: ${"Robin ".repeat(1_000).trim()}`,
     "To: Mara <mara@example.com>",
     "Date: (none)",
     'Also: {"permanently":true}',

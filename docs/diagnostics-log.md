@@ -29,6 +29,8 @@ Each file is JSON Lines, one event per line, named
 - **Judging and routing.** The text judged, the verdict with its confidence,
   probabilities and latency, the chosen route and its reason, and turns that
   did not become work. Requests and answers of the smaller judges too.
+  `judge.reply` holds only the verdict on whether a reply covered its request
+  (`complete`, `partial` or `failed`), so that they can be counted.
 - **Computer Use.** On, off, held, resumed, stopped or unavailable, with the
   reason.
 - **Brain runs.** The request, the offered tools, every model request with its

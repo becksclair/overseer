@@ -111,6 +111,14 @@ export function evaluatePluginToolPermission(
 }
 
 /**
+ * Whether a tool says that it only reads, or that it neither destroys anything nor reaches beyond
+ * its plugin. A hint that is missing says the opposite, as in the MCP specification.
+ */
+const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
+  hints?.readOnlyHint === true ||
+  (hints?.destructiveHint === false && hints.openWorldHint === false);
+
+/**
  * Filter out MCP Apps UI-only tools (`_meta.ui.visibility` contains `"app"` without `"model"`),
  * such as widget internal helpers that the model must not invoke directly.
  */
@@ -355,13 +363,15 @@ export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unreadable" |
 /** What the owner answered, or why not. `says` tells it to the model whose call it was. */
 export type OwnerAnswer = { outcome: PluginApprovalOutcome; to?: string; says: string };
 
-export type PortableMcpCallAuthorization = (invocation: {
+export type PortableMcpCallAuthorization = ((invocation: {
   plugin: string;
   server: string;
   tool: CachedMcpTool;
   arguments: Record<string, unknown>;
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
+  /** Only a follow-up needs approval for it. The owner's settings alone would not ask. */
+  isCardForFollowUp?: boolean;
   tainted?: boolean;
   /** The exact message this call would send, for the owner to read before approving. */
   message?: OutgoingMessage;
@@ -369,6 +379,8 @@ export type PortableMcpCallAuthorization = (invocation: {
   files?: ReviewedFiles;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
+  /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
+  isOwnTool?: boolean;
   /**
    * What the plugin's review reads for the card: the saved draft, or whatever else the action is
    * about, without the version of it. For the host to know a later try by, never for a model.
@@ -381,7 +393,28 @@ export type PortableMcpCallAuthorization = (invocation: {
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   signal?: AbortSignal;
-}) => Promise<boolean> | boolean;
+}) => Promise<boolean> | boolean) & {
+  /**
+   * For a follow-up in which Overseer asks for the rest of a request. `harmless`: the owner has
+   * said nothing since the last reply, so only a tool that says it is harmless goes without a card,
+   * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
+   * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
+   * the owner has said something since, so only they know whether they want it again.
+   */
+  followUpLimit?:
+    | ((call: {
+        plugin: string;
+        server: string;
+        tool: CachedMcpTool;
+        arguments: Record<string, unknown>;
+      }) => "ask" | "harmless" | "low_risk" | undefined)
+    | undefined;
+  /**
+   * The same for a worker that starts now. It works for this run also once Overseer asks for the
+   * rest of the request, so that alone never makes a call of it a repeat.
+   */
+  forThisRun?: (() => PortableMcpCallAuthorization) | undefined;
+};
 
 export type PortableMcpCallOutcome = {
   trust: "untrusted";
@@ -1217,8 +1250,18 @@ export class PortableMcpPool {
       tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints
         ? "require_approval"
         : evaluatePluginToolPermission(tier, tool.annotations);
-    const decision = permission(installation.permissionTier);
+    const limit = options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
+    const decision =
+      limit === "ask" || (limit === "harmless" && !isHarmless(tool.annotations))
+        ? "require_approval"
+        : permission(
+            limit && installation.permissionTier === "full_access"
+              ? "allow_low_risk"
+              : installation.permissionTier,
+          );
     const needsApproval = decision === "require_approval";
+    const isCardForFollowUp =
+      needsApproval && permission(installation.permissionTier) !== "require_approval";
     /** What the plugin has for the owner to read before this call. */
     const readCard = async (over: PooledConnection) => {
       if (!needsApproval) return {};
@@ -1249,6 +1292,7 @@ export class PortableMcpPool {
             arguments: structuredClone(args.shown),
             permissionTier: installation.permissionTier,
             decision,
+            ...(isCardForFollowUp && { isCardForFollowUp }),
             ...card.reviewed,
             ...(card.details && { details: card.details }),
             ...(card.subject && { subject: card.subject }),

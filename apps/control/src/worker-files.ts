@@ -5,9 +5,9 @@
  */
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { Dirent } from "node:fs";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, isAbsolute, join } from "node:path";
+import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   Closed,
@@ -19,6 +19,7 @@ import {
 import { note } from "./diagnostic-note.ts";
 import { photoCopy, type PhotoCopy } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
+import type { UseOutcome } from "./worker-results.ts";
 
 export const FIND_FILES_TOOL_NAME = "find_files";
 export const READ_FILE_TOOL_NAME = "read_file";
@@ -532,10 +533,21 @@ export function withoutHandedBytes<T>(value: T, files: readonly HandedFile[]): T
   );
 }
 
-/** The two tools for one turn. `allowed` is asked before each call and again before it answers. */
+const isWithin = (folder: string, full: string) => {
+  const below = relative(folder, full);
+  return below !== ".." && !below.startsWith(`..${sep}`) && !isAbsolute(below);
+};
+
+/**
+ * The two tools for one turn. `allowed` is asked before each call and again before it answers.
+ * `noteUse` hears whether a call brought an answer, or asked for a closed place, and whether it was
+ * to the owner's notes. A search that starts above the notes folder counts as one of the files.
+ */
 export function workerFiles(
   allowed: () => boolean,
   closed: ClosedPlacesOptions,
+  notes?: string,
+  noteUse?: (place: "files" | "notes", came: UseOutcome) => void,
 ): OperatorToolBinding {
   return {
     tools: [
@@ -557,19 +569,35 @@ export function workerFiles(
       if (!allowed()) return over;
       const parsed = (name === FIND_FILES_TOOL_NAME ? findSchema : readSchema).safeParse(args);
       if (!parsed.success) return { kind: "denied", reason: z.prettifyError(parsed.error) };
+      const { data: asked } = parsed;
+      const named = "folder" in asked ? asked.folder : asked.path;
+      let place: "files" | "notes" = "files";
       try {
         const data = await withinLimit(
           name === FIND_FILES_TOOL_NAME ? FIND_MS : READ_MS,
           signal,
           async (stop): Promise<unknown> => {
             const shut = await ClosedPlaces.now(closed);
-            return "folder" in parsed.data
-              ? find(parsed.data, stop, shut)
-              : read(parsed.data, stop, shut);
+            const full = expand(named);
+            if (notes && isWithin(notes, full)) place = "notes";
+            const found =
+              "folder" in asked ? await find(asked, stop, shut) : await read(asked, stop, shut);
+            if (notes) {
+              // Either path can lead there through a link.
+              const [folder, real] = await Promise.all([
+                realpath(notes).catch(() => notes),
+                realpath(full),
+              ]);
+              if (isWithin(folder, real)) place = "notes";
+            }
+            return found;
           },
         );
-        return allowed() ? { kind: "untrusted", source: "local-files", data } : over;
+        if (!allowed()) return over;
+        noteUse?.(place, "worked");
+        return { kind: "untrusted", source: "local-files", data };
       } catch (error) {
+        noteUse?.(place, error instanceof Closed ? "closed" : "failed");
         return { kind: "unavailable", reason: explain(error) };
       }
     },

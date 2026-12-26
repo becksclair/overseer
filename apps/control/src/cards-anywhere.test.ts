@@ -20,12 +20,10 @@ import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import type { Ledger } from "./ledger.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, type Card, send, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, type Card, codingLane, send, startTypedWork } from "./typed-work-fixture.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
-import { createCodingWorkerLane } from "./worker-lane.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -58,31 +56,6 @@ async function device(work: Work, sessionId: string, deviceId?: string, cards: o
 }
 type Device = Awaited<ReturnType<typeof device>>;
 
-function codingLane(ledger: Ledger, jobs: string[]) {
-  const lane = createCodingWorkerLane({
-    ledger,
-    host: {
-      binding: async () => ({
-        instanceId: "claudeAgent",
-        projectId: "fixture-project",
-        model: "claude-haiku-5-5",
-        namespace: "fixture",
-        canSend: true,
-      }),
-      launch: async () => "thread",
-      async send(_thread, text, _id, commit) {
-        commit?.();
-        jobs.push(text);
-      },
-      interrupt: async () => {},
-      read: async () => ({ status: "idle", running: false }),
-    },
-  });
-  onCleanup(() => lane[Symbol.dispose]());
-  void lane.start();
-  return lane;
-}
-
 async function devices(options: Partial<OperatorRuntimeOptions> = {}) {
   const sentDrafts: DraftMessage[] = [];
   /** The coding jobs that were started. */
@@ -109,7 +82,7 @@ async function devices(options: Partial<OperatorRuntimeOptions> = {}) {
     sentDrafts,
     jobs,
     watchRules: new WatchRulesBroker({ store: new WatchRuleStore(work.ledger.database) }),
-    mac: () => device(work, "mac"),
+    mac: (cards?: object) => device(work, "mac", undefined, cards),
     phone: (cards?: object) => device(work, "pocket", "phone", cards),
     tablet: (cards?: object) => device(work, "table", "tablet", cards),
   };
@@ -1003,6 +976,60 @@ describe("the owner's phones", () => {
     await (await phone()).sees(approvalId);
     work.ledger.revokeAndroidDevice("phone");
     expect(await alerts("phone")).toBe(403);
+  });
+});
+
+describe("a card that is longer than an older app shows", () => {
+  const NEWER = { ...ALL_CARDS, longApprovalCards: 1 };
+  const note = `Note ${"every word of it. ".repeat(300)}end`;
+  async function start(macShows: object, phoneShows: object) {
+    const at = await devices();
+    at.work.ledger.plugins.upsertInstallation({
+      plugin: "messenger",
+      enabled: true,
+      permissionTier: "ask",
+    });
+    const [desk, pocket] = [await at.mac(macShows), await at.phone(phoneShows)];
+    const id = await desk.upload("menu.txt", "Menu");
+    at.work.follow([send(note, `overseer-file:${id}`)]);
+    const input = task("mac", desk.socket.epoch, "send", "Keep this");
+    input.payload.attachmentIds.push(id);
+    desk.socket.send(input);
+    return { ...at, desk, pocket };
+  }
+
+  test("is whole on a newer one, and says elsewhere where to answer it", async () => {
+    const { work, desk, pocket } = await start(NEWER, ALL_CARDS);
+    const card = await desk.card();
+    expect(JSON.stringify(card)).toContain(note);
+    await until(() => pocket.shown().withheld.length > 0);
+    expect(pocket.shown()).toMatchObject({ open: [], withheld: [{ cardId: card.approvalId }] });
+    expect(JSON.stringify(pocket.received("conversation.cards"))).not.toContain("every word");
+    desk.approve(card);
+    await isDone(work);
+    expect(work.notes).toEqual([`remember ${note}`]);
+  });
+
+  test("is answered on the newer one when the older one asked", async () => {
+    const { work, desk, pocket } = await start(ALL_CARDS, NEWER);
+    await until(() => pocket.shown().open.length > 0);
+    const card = pocket.shown().open[0]!;
+    expect(JSON.stringify(card)).toContain(note);
+    expect(JSON.stringify(desk.received("action.approval"))).not.toContain("every word");
+    pocket.elsewhere(pocket.approval(card));
+    await isDone(work);
+    expect(work.notes).toEqual([`remember ${note}`]);
+  });
+
+  test("is not asked with older ones alone", async () => {
+    const { work, desk, pocket } = await start(ALL_CARDS, ALL_CARDS);
+    await isDone(work);
+    expect(work.notes).toEqual([]);
+    expect(work.stored()).toContain("cannot show all of what they would approve");
+    for (const { received } of [desk, pocket])
+      expect(
+        JSON.stringify([received("action.approval"), received("conversation.cards")]),
+      ).not.toContain("every word");
   });
 });
 

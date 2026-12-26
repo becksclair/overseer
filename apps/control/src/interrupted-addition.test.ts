@@ -2,6 +2,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-reads";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { developmentCollective, task } from "./brain-driver-fixture.ts";
@@ -708,6 +709,26 @@ test("an addition that fails after a voice Cancel is not announced", async () =>
   }
 });
 
+test("an addition joins a retry, which has the tools of the request, and gets its answer there", async () => {
+  const running = await runningTask({ first: "(no reply)" });
+  const { ledger, fixture } = running;
+  try {
+    await running.add();
+    await running.add(SECOND);
+    fixture.resume();
+    await until(() => endings(ledger).length > 0);
+    const [retry, joined] = fixture.requests.slice(1);
+    expect(JSON.stringify(retry)).not.toContain(ADDITION);
+    expect(JSON.stringify(joined)).toContain(ADDITION);
+    expect(joined!.lastUserText).toBe(SECOND);
+    const { summary } = endings(ledger)[0]!.payload as { summary: string };
+    expect(summary).toEndWith(`Echo: ${SECOND}`);
+    expect(ledger.delegationSteers().map(({ state }) => state)).toEqual(["completed", "completed"]);
+  } finally {
+    await running.close();
+  }
+});
+
 describe("an addition that the Brain cannot save", () => {
   test("leaves the finished task to end, although its reply was not judged yet", async () => {
     const asked: string[][] = [];
@@ -747,7 +768,7 @@ describe("an addition that the Brain cannot save", () => {
   test.each([false, true])(
     "after it was accepted is reported with the answer to the next one (after a restart: %p)",
     async (isRestarted) => {
-      const running = await runningTask({ first: "(no reply)" });
+      const running = await runningTask({ first: "(no reply)", losesTools: true });
       const { ledger, directory, fixture, owner } = running;
       let path: string;
       try {
@@ -863,6 +884,56 @@ test("she hears once of a refused addition, wherever the daemon stops", async ()
     }
   }
   expect(stopped).toBeGreaterThan(0);
+});
+
+test("a refused addition does not hide from a follow-up that the owner added something after it", async () => {
+  let tools: OperatorToolBinding | undefined;
+  let saves = 0;
+  const reminder = {
+    title: "Water the tulips",
+    dueAt: "2099-01-03T18:00:00+01:00",
+    timezone: "Europe/Madrid",
+    settledBy: "at six in the evening",
+    asksFor: "new",
+  };
+  const save = (title: string) =>
+    tools!.invoke(
+      "save_reminder",
+      { ...reminder, title },
+      { toolCallId: `save-${++saves}`, sources: [] },
+    );
+  const judged = Promise.withResolvers<void>();
+  let isSentBack = false;
+  const running: Running = await runningTask({
+    options: {
+      async judgeReply() {
+        if (isSentBack) return "complete";
+        isSentBack = true;
+        // Keeps the follow-up under way.
+        running.fixture.pause();
+        judged.resolve();
+        return "partial";
+      },
+    },
+    refuses: (text) => text === ADDITION,
+    async sendAddition(text, context) {
+      tools ??= context?.voiceSteerTools;
+      // It is saved while the addition that is then refused is on its way.
+      if (text === ADDITION) expect(await save(reminder.title)).toMatchObject({ saved: true });
+    },
+  });
+  const { ledger, fixture } = running;
+  try {
+    await running.add();
+    await running.add(SECOND);
+    fixture.resume();
+    await judged.promise;
+    await fixture.paused();
+    expect(await save("Water the roses")).toMatchObject({ saved: true });
+    expect(ledger.reminders.scheduled()).toHaveLength(2);
+  } finally {
+    await running.close();
+  }
 });
 
 test("the Brain's answer to a prompt changes nothing once the daemon has closed", async () => {

@@ -6,6 +6,7 @@ import type {
   ConversationDevice,
   WithheldCard,
 } from "@overseer/protocol";
+import { SHORT_APPROVAL_SUMMARY } from "@overseer/protocol";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -15,6 +16,8 @@ export type CardListener = Reader & {
   sessionId: string;
   /** Tells one connection from the next. */
   connection: object;
+  /** It shows an action of any length. */
+  showsLongCards: boolean;
   send: (message: string) => void;
 };
 
@@ -29,6 +32,11 @@ type Receipt = {
   /** Null for a question, which has no buttons to choose from. */
   answer: "approve" | "deny" | "send" | "cancel" | null;
 };
+
+const isLong = ({ kind, card }: ConversationCard) =>
+  kind === "action" &&
+  card.tool === "plugin_mcp_call" &&
+  card.args.summary.length > SHORT_APPROVAL_SUMMARY;
 
 /** The card, draft or question that a command answers. */
 export function answeredCard({ type, payload }: CommandEnvelope): string | undefined {
@@ -169,11 +177,15 @@ export class OwnerCards {
     };
   }
 
-  /** Nothing of a card with a secret goes to the others, because a part could pass for all of it. */
+  /**
+   * Nothing of a card with a secret, or of one too long for that app, goes to the others, because a
+   * part could pass for all of it.
+   */
   #seenBy(reader: CardListener, card: ConversationCard): Seen | undefined {
     const { sessionId, cardId, taskId } = card;
-    const isWhole = this.options.conversation.showsTask(reader, sessionId, taskId);
-    if (isWhole === undefined) return;
+    const isPublic = this.options.conversation.showsTask(reader, sessionId, taskId);
+    if (isPublic === undefined) return;
+    const isWhole = isPublic && (reader.showsLongCards || !isLong(card));
     const device = this.#device(sessionId);
     if (isWhole)
       return { state: "open", card: { ...card, ...(device && { device }) } as ConversationCard };

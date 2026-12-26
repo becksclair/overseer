@@ -6,6 +6,8 @@ export const FIELD_CHARS = 256 * 1024;
 const EVENT_CHARS = 2 * 1024 * 1024;
 const EVENT_VALUES = 50_000;
 const MAX_DEPTH = 24;
+/** Stands for what is nested deeper than this. */
+export const TOO_DEEP = "[omitted: nested too deeply]";
 
 const sensitiveKey =
   /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|dtmf[-_]?digits|digits|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|passphrase|secret|credentials?|capability|sdp|token))$/iu;
@@ -128,7 +130,16 @@ export function errorDetail(error: unknown, depth = 0): unknown {
  * A copy of `fields` that is safe to keep: no credentials, image or sound bytes, and bounded.
  * Anything cut is listed by path with its full length, so a reader can tell it is incomplete.
  */
-export function sanitize(fields: Record<string, unknown>, secrets: Iterable<string> = []) {
+export function sanitize(
+  fields: Record<string, unknown>,
+  secrets: Iterable<string> = [],
+  options: {
+    /** Leaves out credentials alone, for a reader who must see the rest. */
+    keepsData?: boolean;
+    /** Told each value that a credential was taken out of, or that was one by its name. */
+    onHidden?: (path: string, isWhole: boolean) => void;
+  } = {},
+) {
   const truncated: Record<string, { length: number; kept: number }> = {};
   const open = new Set<object>();
   let chars = EVENT_CHARS;
@@ -139,11 +150,16 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
     for (const secret of secrets) safe = safe.replaceAll(secret, "[redacted]");
     for (const secret of runtimeSecrets) safe = safe.replaceAll(secret, "[redacted]");
     for (const pattern of runtimePassphrases.values()) safe = safe.replace(pattern, "[redacted]");
-    safe = safe
-      .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
-      .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)
-      .replace(cameraSceneLog(), "[omitted camera log]");
+    let hides = safe !== value;
+    if (!options.keepsData)
+      safe = safe
+        .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
+        .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)
+        .replace(cameraSceneLog(), "[omitted camera log]");
+    const uncut = safe;
     for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
+    hides ||= safe !== uncut;
+    if (hides) options.onHidden?.(path, false);
     const kept = Math.min(safe.length, FIELD_CHARS, chars);
     chars -= kept;
     if (kept === safe.length) return safe;
@@ -161,7 +177,7 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer)
       return `[omitted ${value.byteLength} bytes]`;
     if (open.has(value)) return "[circular]";
-    if (depth >= MAX_DEPTH) return "[omitted: nested too deeply]";
+    if (depth >= MAX_DEPTH) return TOO_DEEP;
     open.add(value);
     try {
       if (Array.isArray(value)) {
@@ -191,9 +207,10 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
         count++;
         const hidden =
           sensitiveKey.test(key) && item !== null && /^(?:string|object)$/u.test(typeof item);
-        kept[text(key, `${path} name`)] = hidden
-          ? "[redacted]"
-          : copy(item, path ? `${path}.${key}` : key, depth + 1);
+        const name = text(key, `${path} name`);
+        const at = path ? `${path}.${name}` : name;
+        if (hidden) options.onHidden?.(at, true);
+        kept[name] = hidden ? "[redacted]" : copy(item, at, depth + 1);
       }
       return kept;
     } catch {
