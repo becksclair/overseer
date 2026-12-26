@@ -346,8 +346,10 @@ export class PluginApprovals {
    * its outcome. The operator may not have read any of it.
    */
   cutOff(sessionId: string, taskId: string, since: number) {
-    this.#cutOff.set(taskId, since);
-    for (const card of this.#cards.get(sessionId) ?? []) if (this.#isCutOff(card)) delete card.told;
+    const cards = (this.#cards.get(sessionId) ?? []).filter((card) => card.taskId === taskId);
+    // Without a card there is nothing to tell later either.
+    if (cards.length) this.#cutOff.set(taskId, since);
+    for (const card of cards) if (this.#isCutOff(card)) delete card.told;
   }
 
   readonly #isCutOff = ({ taskId, at }: OwnerCard) => at >= (this.#cutOff.get(taskId) ?? Infinity);
@@ -375,12 +377,18 @@ export class PluginApprovals {
     };
   }
 
-  /** What the owner approved for a task since then, and what has become of it. */
-  approvedSince(sessionId: string, threadGeneration: number, taskId: string, since: number) {
-    return this.cards(sessionId, threadGeneration)
-      .filter((card) => card.taskId === taskId && card.at >= since && card.state !== "waiting")
-      .map((card) => ownerCardBrief(card, this.#isCutOff(card)))
-      .join("\n");
+  /** By card, what the owner approved for a task since then and what has become of it. */
+  approvedSince(
+    sessionId: string,
+    threadGeneration: number,
+    taskId: string,
+    since: number,
+  ): ReadonlyMap<string, string> {
+    return new Map(
+      this.cards(sessionId, threadGeneration)
+        .filter((card) => card.taskId === taskId && card.at >= since && card.state !== "waiting")
+        .map((card) => [card.approvalId, ownerCardBrief(card, this.#isCutOff(card))]),
+    );
   }
 
   /**

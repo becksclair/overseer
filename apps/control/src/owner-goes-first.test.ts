@@ -17,6 +17,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { PluginApprovals } from "./plugin-approvals.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -395,18 +396,51 @@ describe("what the owner had approved in the check", () => {
     expect(at.latest()).not.toContain("The plugin");
   });
 
-  test("is told as well when the owner cancels it", async () => {
+  test.each(["mac", "pocket"] as const)("is told when they cancel it (%s)", async (from) => {
     const at = await conversation();
     at.letSend();
     const release = await busyAfter(at, [at.sends]);
     at.desk.cancel("ask");
     expect(await at.ends("ask")).toBe("cancelled");
     release();
-    at.write("next", "Send it to Ana");
+    at.write("next", "Send it to Ana", from);
     expect(await at.ends("next")).toBe("completed");
     expect(approvals(at.latest())).toHaveLength(1);
     expect(at.latest()).toContain(DONE);
+    expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
     expect(at.requests.at(-1)!.text).not.toContain("you read it in full");
+
+    at.write("later", "What is the weather like?", from);
+    expect(await at.ends("later")).toBe("completed");
+    expect(approvals(at.latest())).toEqual([]);
+  });
+
+  test("is told again to another device only where something has changed", async () => {
+    const at = await conversation();
+    at.letSend();
+    const cutOff = spyOn(PluginApprovals.prototype, "cutOff");
+    onCleanup(() => cutOff.mockRestore());
+    const [name, args] = at.sends;
+    at.ask([at.sends, [name, { ...args, message: "Ben" }]]);
+    const first = await at.onPhone.sees();
+    at.onPhone.elsewhere(at.onPhone.approval(first));
+    // The second card is up only once the first message has its answer.
+    const second = () => at.onPhone.shown().open.find(({ cardId }) => cardId !== first.cardId);
+    await until(() => second() !== undefined);
+    const answer = at.holdAnswers();
+    at.onPhone.elsewhere(at.onPhone.approval(second()!));
+    await until(() => at.received.length === 2);
+    at.write("next", "Did they go out?", "pocket");
+    expect(await at.ends("next")).toBe("completed");
+    expect(approvals(at.latest())).toHaveLength(2);
+
+    answer();
+    const approvalCards = cutOff.mock.contexts[0] as PluginApprovals;
+    await until(() => approvalCards.cards("mac", 1).every(({ state }) => state === "done"));
+    at.write("later", "And now?", "pocket");
+    expect(await at.ends("later")).toBe("completed");
+    expect(approvals(at.latest())).toHaveLength(1);
+    expect(at.latest()).toContain(DONE);
   });
 
   test("is told after a restart", async () => {
