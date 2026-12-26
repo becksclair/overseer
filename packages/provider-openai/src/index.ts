@@ -873,6 +873,11 @@ type DialogueTurn = {
   about?: { isShown: boolean; isSure: boolean };
   /** The judge heard that these words do not ask how things stand with what was asked for. */
   asksNoState?: true;
+  /**
+   * The judge took these words to need no work, but was not sure, and they are not known to be about
+   * anything she can answer herself. If she hands them over, they are work.
+   */
+  mayBeWork?: boolean;
   /** The judge heard a request for a message to go out, asked only while something stops that. */
   sendsMessage?: true;
   /** The judge heard only a listening sound or brief acknowledgement. */
@@ -914,6 +919,9 @@ type Exchange = {
 /** Something has placed these words on the screen. That is final. */
 const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
   unsettled === "screen" || unsettled === "desktop";
+/** She heard the words herself, so her handing them over outweighs a judge that is not sure. */
+const asHandedOver = ({ mayBeWork }: DialogueTurn, intent: TurnIntent): TurnIntent =>
+  mayBeWork ? "unsure" : intent;
 const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
   !visual && !withheld;
 type WatchFact = {
@@ -1455,6 +1463,8 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 
 /** A verdict below this confidence switches the register only when the one before agreed. */
 const REGISTER_CONFIDENCE = 0.75;
+/** So sure the judge has to be that words need no work, to outweigh that she handed them over. */
+const NO_WORK_CONFIDENCE = 0.75;
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
 const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeHoldUntil ?? 0));
@@ -5501,7 +5511,7 @@ export class OpenAiLiveGateway {
   ): Promise<TurnIntent> {
     if (this.isForgotten(call, turn)) return "none";
     let phrase: DesktopPhrase | undefined;
-    let choice: string | undefined;
+    let answer: TurnAnswer | undefined;
     turn.knownPlans = false;
     turn.offeredScreen = undefined;
     turn.about = undefined;
@@ -5520,9 +5530,9 @@ export class OpenAiLiveGateway {
       onOfferedScreen: (about) => {
         turn.offeredScreen = about;
       },
-      onAnswer: (answer) => {
-        choice = answer?.choice;
-        request.onAnswer?.(answer);
+      onAnswer: (given) => {
+        answer = given;
+        request.onAnswer?.(given);
       },
       ...(this.blockedSend(call) && {
         onSendsMessage: () => {
@@ -5541,6 +5551,7 @@ export class OpenAiLiveGateway {
         verdict = await this.judgeOnce(call, turn, input);
       } finally {
         await earlier;
+        const choice = answer?.choice;
         // The classifier reports its own failure as unsure, without an answer. With Computer Use
         // only able to look, it reports its own "unsure" as a possible screen request.
         if (isPlaced(turn)) verdict &&= this.placedIntent(call, turn, verdict);
@@ -5554,7 +5565,17 @@ export class OpenAiLiveGateway {
       return verdict;
     });
     if (this.isForgotten(call, turn)) return "none";
-    if (intent === "desktop_comment" && choice === "acknowledge") turn.acknowledgement = true;
+    turn.mayBeWork =
+      intent === "none" &&
+      answer?.choice === "none" &&
+      answer.confidence < NO_WORK_CONFIDENCE &&
+      // These have an answer of their own, or a question to ask first.
+      !turn.desktopSpeech &&
+      !turn.knownPlans &&
+      !turn.offeredScreen &&
+      (!input.onAsksNoState || !!turn.asksNoState);
+    if (intent === "desktop_comment" && answer?.choice === "acknowledge")
+      turn.acknowledgement = true;
     // Claiming the turn as a simple command retires every other handoff for these words.
     if (intent === "desktop" && phrase) {
       const accepted = this.acceptPhrase(call, turn, phrase);
@@ -6318,9 +6339,9 @@ export class OpenAiLiveGateway {
           delegationId,
           folded,
         );
-        const { intent } = judged;
         request.activeHandoff = undefined;
         delegationId = judged.delegationId ?? folded.shift();
+        const intent = delegationId ? asHandedOver(request.turn, judged.intent) : judged.intent;
         if (superseded()) return;
         if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
         // A foreground completion cannot give a Mac turn a second authorization vote.
@@ -6330,7 +6351,8 @@ export class OpenAiLiveGateway {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
           if (intent === "none") {
             const note = this.answerYourself(call, request.turn);
-            call.heldBack.set(request.turn, note);
+            // Should she still hand these words over, they are judged again with that known.
+            if (!request.turn.mayBeWork) call.heldBack.set(request.turn, note);
             if (!delegationId) {
               this.recordRoute(request.turn, "no_handoff", "conversation");
               return;
@@ -6381,7 +6403,7 @@ export class OpenAiLiveGateway {
         // yet. Hold it back only on a confident verdict: when unsure, the work goes ahead.
         // Her answer is judged against this offer, and applies to it alone.
         const waiting = this.waiting(call);
-        const { intent } = await this.judgeTurn(
+        const judged = await this.judgeTurn(
           call,
           request.turn,
           { ...waiting, ...inspection },
@@ -6389,6 +6411,11 @@ export class OpenAiLiveGateway {
           folded,
         );
         if (call.closed) return;
+        // With an offer open, being unsure is about the answer to it.
+        const intent =
+          waiting.waitingTask?.state === "offered"
+            ? judged.intent
+            : asHandedOver(request.turn, judged.intent);
         this.passOffer(call, intent, waiting);
         if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
