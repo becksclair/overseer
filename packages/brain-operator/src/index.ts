@@ -649,6 +649,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return foreground ? () => foreground(threadId) : () => this.#options.systemPrompt;
   }
 
+  /**
+   * What the thread `threadId` begins with to go on from the one that these records are of. See
+   * `continuedRecords`.
+   */
+  continuedRecords(records: readonly BrainTranscriptRecord[], threadId: string) {
+    return continuedRecords(records, this.#sessionPrompt(threadId)());
+  }
+
   /** The live operator for `threadId`, or a new one resumed from its committed transcript. */
   async #open(
     threadId: string,
@@ -4727,9 +4735,23 @@ type Removed = {
   personal?: true;
   labels?: Sources;
   sources?: string[];
-  calls?: { id: string; name: string }[];
+  /** Of a trace that stands here itself, also how they ended. */
+  calls?: { id: string; name: string; outcome?: ToolOutcome }[];
+  /** The summary says what came of these calls, so only their names are on record. */
+  areSummarized?: true;
+  isStopped?: true;
   result?: { id: string; outcome: ToolOutcome };
 };
+
+/** What the first record of a thread has if it goes on from another one. */
+type Begun = {
+  removed?: Removed;
+  /** What the host recorded with the prompts that the summary covers, by command. */
+  toldBefore?: Record<string, unknown>;
+};
+
+/** What the records of a thread have about a message. */
+type Origin = { record: number; commandId?: string | undefined; neverRan?: boolean };
 
 /** A refused call never ran. One that only broke off may have taken effect. */
 function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>, neverRan: boolean) {
@@ -4850,11 +4872,12 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
     break;
   }
   const before = restore(records.slice(0, from));
-  const nonce = recordedNonce(before.allMessages[0]);
-  const { runOpen } = restore(records);
+  const { runOpen, allMessages } = restore(records);
+  const nonce = recordedNonce(allMessages[0]);
 
   const cut = (kind: string, record: Record<string, unknown>): unknown => {
-    if (record.removed) return record;
+    // Without the summary, nothing is left of what came with the prompts that it covered.
+    if (record.removed) return record.toldBefore ? { ...record, toldBefore: undefined } : record;
     switch (kind as RecordKind) {
       case "message": {
         const message = record.message as AgentMessage;
@@ -4921,6 +4944,133 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
 }
 
 /**
+ * What a new thread begins with that goes on from this one, for instance with another model. It has
+ * the last summary and the prompts and finished answers since. Another provider can read neither
+ * tool calls nor reasoning, so of those it has only which calls were made and how they ended. What
+ * limits the old thread limits the new one. Memory has these messages from the old one.
+ *
+ * `placeOf` says how many of the new records there are before what the old thread read after its
+ * first `count` records: none if the summary can hold it.
+ */
+export function continuedRecords(
+  records: readonly BrainTranscriptRecord[],
+  systemPrompt: string,
+): { records: BrainTranscriptRecord[]; placeOf: (count: number) => number } {
+  const restored = restore(records);
+  const { allMessages, origins, told, compaction, cutOff } = restored;
+  const next: BrainTranscriptRecord[] = [];
+  /** The old record that each new one is from. */
+  const from: number[] = [];
+  const write = (kind: RecordKind, payload: object, origin = from.at(-1) ?? 0) => {
+    next.push({ kind, payload: JSON.stringify(payload) });
+    from.push(origin);
+  };
+  const [lead] = allMessages;
+  if (!lead) return { records: next, placeOf: () => 0 };
+  const known = recordedNonce(lead);
+  if (recordedTrustTier(lead, known) === "external_phone")
+    throw new Error("The thread of a phone call with somebody else cannot go on in another one");
+
+  const first = compaction ? firstKept(compaction, allMessages) : 1;
+  const covered = allMessages.slice(1, first);
+  const abandoned = new Set(restored.abandonedDesktop);
+  const sources = new Set<string>();
+  for (const source of [...restored.untrusted, ...restored.removedSources])
+    addSource(sources, source);
+  for (const message of allMessages) rememberSource(sources, message, known);
+  // Its first record has the same of the thread that it went on from itself.
+  const begun = JSON.parse(records[0]!.payload) as Begun;
+  const summarized = new Set([
+    ...(begun.removed?.areSummarized ? (begun.removed.calls ?? []) : []).map(({ name }) => name),
+    ...covered.flatMap(startedCalls).map(({ name }) => name),
+  ]);
+  const toldBefore = { ...begun.toldBefore };
+  for (const message of covered) {
+    const commandId = origins.get(message)?.commandId;
+    if (commandId !== undefined && told.has(commandId)) toldBefore[commandId] = told.get(commandId);
+  }
+  write("message", {
+    message: {
+      role: "system",
+      content: fencedPrompt(systemPrompt, known ?? generateFenceNonce()),
+      timestamp: lead.timestamp,
+    },
+    providerSessionId: crypto.randomUUID(),
+    removed: {
+      labels: restored.drawnOn.current,
+      sources: [...sources],
+      calls: [...summarized].map((name) => ({ id: "", name })),
+      areSummarized: true,
+    } satisfies Removed,
+    ...(Object.keys(toldBefore).length && { toldBefore }),
+  });
+
+  const writeTrace = ({ calls, isStopped }: Trace) =>
+    write("message", {
+      removed: { calls, ...(isStopped && { isStopped }) } satisfies Removed,
+      isTrace: true,
+    });
+  if (compaction) {
+    const [trace] = coveredTrace(covered, 0);
+    if (trace) writeTrace(traces.get(trace)!);
+    write("compaction", { ...compaction, firstKeptSequence: next.length + 1 });
+  }
+  for (const message of allMessages.slice(first)) {
+    const trace = traces.get(message);
+    if (trace) writeTrace(trace);
+    const origin = origins.get(message);
+    if (!origin || message.role === "system") continue;
+    const { record, commandId, neverRan } = origin;
+    if (message.role === "user") {
+      write(
+        "message",
+        {
+          message,
+          isCarried: true,
+          commandId,
+          told: commandId === undefined ? undefined : told.get(commandId),
+          ...(abandoned.has(message) && { isAbandoned: true }),
+        },
+        record,
+      );
+      continue;
+    }
+    const said = spoken(message);
+    const calls = neverRan ? [] : startedCalls(message);
+    const removed: Removed = {
+      ...(calls.length && { calls }),
+      ...(message.role === "toolResult" && { result: resultOf(message, neverRan === true) }),
+    };
+    if (said || Object.keys(removed).length)
+      write(
+        "message",
+        {
+          ...(said && { message: said }),
+          ...(said && abandoned.has(message) && { isAbandoned: true }),
+          ...(Object.keys(removed).length && { removed }),
+        },
+        record,
+      );
+  }
+  if (cutOff)
+    write("abort", {
+      commandId: restored.admitted.at(-1),
+      ...(cutOff === "byOwner" ? { byOwner: true } : { madeWay: true }),
+      approved: restored.approved,
+    });
+
+  // In a thread that has gone on once before, the summary is from no record of its own.
+  const lastCovered = compaction
+    ? Math.max(1, ...covered.map((message) => origins.get(message)?.record ?? 0))
+    : 0;
+  return {
+    records: next,
+    placeOf: (count) =>
+      count < lastCovered ? 0 : from.findLastIndex((record) => record <= count) + 1,
+  };
+}
+
+/**
  * Whether a thread still has what came with a prompt, by its command, or a tool result, by its
  * call. Undefined while the thread has neither on record, as for a prompt that still waits.
  */
@@ -4944,6 +5094,10 @@ export function keepsDelivery(
   return undefined;
 }
 
+/** Where the messages begin that a summary does not cover. */
+const firstKept = (compaction: CompactionRecordPayload, messages: readonly AgentMessage[]) =>
+  Math.min(messages.length, Math.max(1, compaction.firstKeptSequence - 1));
+
 /** Rebuilds a thread's state from its records. */
 function restore(
   records: readonly Pick<BrainTranscriptRecord, "kind" | "payload">[],
@@ -4955,6 +5109,7 @@ function restore(
   onRecord?: (sources: Sources) => void,
 ) {
   const allMessages: AgentMessage[] = [];
+  const origins = new Map<AgentMessage, Origin>();
   /**
    * Admitted prompts by command, with their record number. One whose text memory may still keep has
    * the request it is part of.
@@ -5024,14 +5179,18 @@ function restore(
     for (const message of allMessages.slice(runStart))
       if (message.role !== "system") abandonedDesktop.push(message);
   };
-  const deliver = (message: AgentMessage, commandId: unknown, isUntold = false) => {
+  const deliver = (
+    message: AgentMessage,
+    commandId: unknown,
+    { isUntold = false, isCarried = false } = {},
+  ) => {
     if (!allMessages.length) nonce = recordedNonce(message);
     allMessages.push(message);
     drawnOn.add(messageSources(message));
     inFull.add(message, nonce);
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
-      if (message.role === "user" && !onRecord) drawnOn.add("kept-out");
+      if (message.role === "user" && !onRecord && !isCarried) drawnOn.add("kept-out");
       return;
     }
     consumed.add(commandId);
@@ -5041,8 +5200,9 @@ function restore(
       tellings.set(message, [toldWith.get(commandId)]);
     }
     lastPromptId = commandId;
-    // Once in the context, a prompt and what came with it shape every later answer.
-    drawnOn.add(sourcesOf(commandId));
+    // Once in the context, a prompt and what came with it shape every later answer. For one from the
+    // thread before, the first record says so.
+    if (!isCarried) drawnOn.add(sourcesOf(commandId));
   };
   const startRun = (at: number, number: number, commandIds: string[], reading: Reading) => {
     runs = number;
@@ -5064,14 +5224,19 @@ function restore(
       if (removed.personal) drawnOn.add("kept-out");
       drawnOn.add(fromStored(removed.labels ?? []));
       removedSources.push(...(removed.sources ?? []));
-      for (const call of removed.calls ?? []) trace.calls.push({ ...call, outcome: "unknown" });
+      for (const call of (!removed.areSummarized && removed.calls) || [])
+        trace.calls.push({ outcome: "unknown", ...call });
+      if (removed.isStopped) trace.isStopped = true;
       const { result } = removed;
       const call = result && trace.calls.findLast(({ id }) => id === result.id);
       if (call) call.outcome = result.outcome;
+      if (payload.isTrace) settleTrace();
       if (!payload.message) return;
     }
     switch (record.kind as RecordKind) {
-      case "message":
+      case "message": {
+        const message = payload.message as AgentMessage;
+        const { commandId, isCarried } = payload as { commandId?: string; isCarried?: boolean };
         if (
           providerSessionId === undefined &&
           typeof payload.providerSessionId === "string" &&
@@ -5080,9 +5245,21 @@ function restore(
           providerSessionId = payload.providerSessionId;
         }
         // A turn that went on to other tools has one trace for all of them.
-        if (!removed && (payload.message as AgentMessage).role !== "system") settleTrace();
-        deliver(payload.message as AgentMessage, payload.commandId, payload.untold === true);
+        if (!removed && message.role !== "system") settleTrace();
+        if (payload.isAbandoned) abandonedDesktop.push(message);
+        if (isCarried && payload.told !== undefined) toldWith.set(commandId!, payload.told);
+        const toldBefore = Object.entries(payload.toldBefore ?? {});
+        for (const [id, what] of toldBefore) told.set(id, what);
+        origins.set(message, { record: index + 1, commandId, neverRan: payload.neverRan === true });
+        deliver(message, commandId, { isUntold: payload.untold === true, isCarried });
+        // The summary that follows it stands for the prompts that came with these.
+        if (toldBefore.length)
+          tellings.set(
+            message,
+            toldBefore.map(([, what]) => what),
+          );
         return;
+      }
       case "compaction":
         if (
           typeof payload.summary === "string" &&
@@ -5194,7 +5371,8 @@ function restore(
             isStopped = false;
           }
           settleTrace();
-          deliver(item.message, item.commandId, item.untold);
+          origins.set(item.message, { record: index + 1, commandId: item.commandId });
+          deliver(item.message, item.commandId, { isUntold: item.untold });
         }
         for (const id of waiting) consumed.add(id);
         if (!payload.runOpen) run = [];
@@ -5214,10 +5392,7 @@ function restore(
   let messages: AgentMessage[] = allMessages;
   let lastCompactedMs = 0;
   if (latestCompaction && allMessages.length > 0) {
-    const firstKeptIndex = Math.min(
-      allMessages.length,
-      Math.max(1, latestCompaction.firstKeptSequence - 1),
-    );
+    const firstKeptIndex = firstKept(latestCompaction, allMessages);
     const covered = allMessages.slice(0, firstKeptIndex);
     const prefixSystem = getCurrentSystemMessage(covered);
     const parsedTs = Date.parse(latestCompaction.compactedAt);
@@ -5240,6 +5415,8 @@ function restore(
   return {
     messages: stubs.size ? withStubs(messages, stubs) : messages,
     allMessages,
+    origins,
+    compaction: latestCompaction,
     stubs,
     inFull,
     /** How many messages there are without the trace of a turn that has not ended yet. */
