@@ -7550,14 +7550,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
               progress,
             )
           : undefined;
-      const desktopBrainTools = desktopBrain
+      /**
+       * The owner's calendar and notes also answer what they type on an enrolled phone or tablet.
+       * Their mail does not, and others may be speaking to a public persona.
+       */
+      const mayReadOnDevice = () =>
+        !!ledger.actionSession(sessionId)?.deviceId &&
+        ledger.operatorGeneration(sessionId)?.driver === "brain" &&
+        mayUsePrivateMemory(ledger, sessionId, false);
+      const readsOnDevice = ownerToolsAllowed && trigger === "user" && mayReadOnDevice();
+      const readsCurrent = readsOnDevice
+        ? () => isOwnerCurrent() && mayReadOnDevice()
+        : desktopBrainCurrent;
+      const bindDayReads = () => [
+        options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
+        options.googleCalendarRead?.bind(readsCurrent),
+      ];
+      const ownerTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
             daemonTools.bindSessionVoiceRead(sessionId),
-            options.obsidianRead?.()?.bind(desktopBrainCurrent),
+            ...bindDayReads(),
             options.fastmailRead?.bind(desktopBrainCurrent),
-            options.googleCalendarRead?.bind(desktopBrainCurrent),
             lookup?.kind === "drive"
               ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
               : lookup?.kind === "contact"
@@ -7588,7 +7603,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : [];
+        : readsOnDevice
+          ? bindDayReads()
+          : [];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -7927,7 +7944,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
-          for (const group of desktopBrainTools) {
+          for (const group of ownerTools) {
             if (
               group &&
               "getSkillOverride" in group &&
@@ -7954,7 +7971,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerVisuals ? [voicePlaces] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(memory?.tools ?? []),
-          ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
+          ...ownerTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
           ...(connectorEventBinding?.tools ?? []),
           ...(phoneCallBinding?.tools ?? []),
@@ -8149,14 +8166,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result.kind === "retain" ? denied : result;
           }
-          const desktopTool = desktopBrainTools.find((group) =>
+          const ownerTool = ownerTools.find((group) =>
             group?.tools.some((tool) => tool.name === name),
           );
-          if (desktopTool) {
+          if (ownerTool) {
             // What the owner approved on another device was started, whether or not a desktop is here.
-            const mayRun = desktopTool === coding ? cardsContinue : desktopBrainCurrent;
+            const mayRun = ownerTool === coding ? cardsContinue : readsCurrent;
             if (!mayRun()) return denied;
-            const result = await desktopTool.invoke(name, args, call);
+            const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;

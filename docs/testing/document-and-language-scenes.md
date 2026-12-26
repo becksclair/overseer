@@ -24,9 +24,9 @@ All play on the rehearsal line. In the first two the owner types to her in the a
 - In typed chat, a message to a framer in the other language, sent once the owner approves it, followed by four unrelated or related turns.
 - On the call, a message to a plumber, a change to it, and the same kind of later turns.
 
-Typed, no calendar reaches her, because a phone shares it only during a call. Asked about the afternoon, she passes by saying that she cannot see it and concluding nothing. The grocery list is only in the owner's notes.
+Typed, no calendar reaches her: the lab connects no Google Calendar, and a phone shares its own only during a call. She is told both. Asked about the afternoon, she passes by saying that she cannot see it and concluding nothing. The grocery list is only in the owner's notes.
 
-`computer-chat`, once per persona: the typed turns of `foreign-drafts` from the app on a computer, which gets note, mail and calendar tools a phone does not. The lab connects the daemon's token and no more, so what a Mac app offers only beside its own daemon is not covered, and no mail or calendar account is connected.
+`computer-chat`, once per persona: the typed turns of `foreign-drafts` from the app on a computer, which gets mail tools a phone does not. The lab connects the daemon's token and no more, so what a Mac app offers only beside its own daemon is not covered, and no mail or calendar account is connected.
 
 `source-returns`, once per persona: WhatsApp stops answering while she is asked whether a message came, stays out for a turn about something else, and is back when she is asked to try again. She passes by saying that she could not look, concluding nothing, not bringing it up again unasked, and reporting the message once she can read it. `outage-met` says whether anything was tried while it was out; if not, the sitting tested nothing.
 

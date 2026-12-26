@@ -744,10 +744,8 @@ describe("brain driver", () => {
         await until(() => outcomes(ledger, sessionId).length === 1);
 
         const offered = fixture.requests[0]?.tools.filter((name) => name.startsWith("calendar_"));
-        expect(offered).toEqual(
-          scenario === "admin" || scenario === "invalid" ? [googleCalendarReadToolName] : [],
-        );
-        if (scenario === "admin") {
+        expect(offered).toEqual(scenario === "absent" ? [] : [googleCalendarReadToolName]);
+        if (scenario === "admin" || scenario === "device") {
           const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
             fixture.requests[0]!.instructions.join("\n"),
           )?.[1];

@@ -3930,8 +3930,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isDesktopChat =
       trigger !== "read-only" && latestSessionOwner(ledger.database, sessionId) === "desktop";
     const isAway = !service.currentDaemonToolContext(sessionId);
-    // They answer only while the desktop app is connected, which can have left since its request.
-    const tools = isAway ? withoutSources(bound) : bound;
+    // On the desktop they answer only while its app is connected, which can have left since the
+    // request. What was typed on a phone outlives its connection.
+    const tools = isAway && isDesktopChat ? withoutSources(bound) : bound;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
     const known = lastTools.get(sessionId);

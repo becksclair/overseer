@@ -13,6 +13,7 @@ import { Ledger } from "./ledger.ts";
 import { LiveContextBriefingBuilder } from "./live-context-briefing.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { calendarCoverage } from "./personal-read-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
 type Frame = { type: string; content?: string };
@@ -212,6 +213,7 @@ async function startDay(
               observedAt: new Date().toISOString(),
               timeZone: zone,
               coverage: "unknown",
+              ...calendarCoverage,
               hasMore: world.hasMore,
               truncated: false,
               events: events.map(({ title, start, endExclusive }) => ({
@@ -858,9 +860,7 @@ test("work she hands over knows what it cannot look at and what the voice was gi
   expect(told).toContain(
     "The voice assistant on this call was given some of the owner's calendar and notes.",
   );
-  expect(told).toContain(
-    "A request typed in the Overseer desktop app gets tools for the calendar.",
-  );
+  expect(told).toContain("A request typed in an Overseer app gets tools for the calendar.");
   expect(told).not.toContain("Lunch with Nora");
 });
 
