@@ -286,6 +286,7 @@ export function bindConnectorEventTools(
           annotations,
         },
         arguments: params.safeSummaryArgs,
+        isOwnTool: true,
         permissionTier,
         decision: "require_approval",
         tainted,

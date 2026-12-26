@@ -13,8 +13,7 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { keepsDelivery } from "@overseer/brain-operator";
 import { isDeepStrictEqual } from "node:util";
-import { environmentSecrets, sanitize, TOO_DEEP } from "./diagnostic-sanitize.ts";
-import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
+import { forCard, HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
 import type { Ledger } from "./ledger.ts";
@@ -211,9 +210,6 @@ type Pending = {
   finish(outcome: PluginApprovalOutcome): void;
 };
 
-/** The secrets of the daemon's own environment, which no card shows. */
-const secrets = () => environmentSecrets(process.env);
-
 /** Writes out what a reader cannot see, so that nothing of it goes unnoticed. */
 const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
   text.replace(unseen, (hidden) =>
@@ -223,13 +219,17 @@ const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
 const shownLine = (text: string, fallback: string) =>
   visible(text).replace(LINE_BREAK_CHARS, " ").replace(/\s+/g, " ").trim() || fallback;
 
-/** The arguments as JSON, or nothing if a part of them would be missing from it. */
-function shownArguments(args: Record<string, unknown>): string | undefined {
+/**
+ * The arguments as JSON and a line for each that is hidden, or nothing if a part of them would be
+ * missing from it.
+ */
+function shownArguments(args: Record<string, unknown>, isOwnTool?: boolean): string | undefined {
   if (Object.keys(args).length === 0) return "(no arguments)";
-  const scrubbed = sanitize(args, secrets());
-  const text = JSON.stringify(scrubbed);
-  if (text.includes(TOO_DEEP) || ("truncated" in scrubbed && !("truncated" in args))) return;
-  return visible(visible(text), /[\p{Zl}\p{Zp}]/gu);
+  const card = forCard(args, isOwnTool);
+  if (!card) return;
+  const text = visible(visible(JSON.stringify(card.shown)), /[\p{Zl}\p{Zp}]/gu);
+  const hidden = card.hidden.map(({ label, value }) => `${shownLine(label, "A name")}: ${value}`);
+  return [text, ...hidden].join("\n");
 }
 
 /**
@@ -239,9 +239,10 @@ function shownArguments(args: Record<string, unknown>): string | undefined {
 function describeAction(
   { details, covers }: ActionDetails,
   args: Record<string, unknown>,
+  isOwnTool?: boolean,
 ): string | undefined {
   const others = Object.entries(args).filter(([name]) => !covers.includes(name));
-  const rest = others.length ? shownArguments(Object.fromEntries(others)) : "";
+  const rest = others.length ? shownArguments(Object.fromEntries(others), isOwnTool) : "";
   if (rest === undefined) return;
   const shown = details.map(({ label, value }) => {
     const lines = visible(value.trim() || "(none)").split(/\r\n|[\r\n\p{Zl}\p{Zp}]/u);
@@ -427,6 +428,7 @@ export class PluginApprovals {
       message,
       files,
       details,
+      isOwnTool,
       subject,
       refuse,
       answered,
@@ -496,8 +498,8 @@ export class PluginApprovals {
       const summary = message
         ? "(shown as a message)"
         : details
-          ? describeAction(details, toolArgs)
-          : shownArguments(toolArgs);
+          ? describeAction(details, toolArgs, isOwnTool)
+          : shownArguments(toolArgs, isOwnTool);
       const display: ShownCall = { summary: summary ?? "", ...(message && { message }) };
       const look = (): PluginApprovalScreen => {
         const now = screen(display);

@@ -379,6 +379,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   files?: ReviewedFiles;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
+  /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
+  isOwnTool?: boolean;
   /**
    * What the plugin's review reads for the card: the saved draft, or whatever else the action is
    * about, without the version of it. For the host to know a later try by, never for a model.

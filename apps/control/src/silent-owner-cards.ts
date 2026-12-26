@@ -8,7 +8,7 @@
  */
 import { currentModelToolName } from "@overseer/operator-contract";
 import type { ActionDetails } from "./action-review.ts";
-import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { forCard } from "./approval-display.ts";
 import {
   CLOSE_AGENT_TOOL_NAME,
   LIST_AGENTS_TOOL_NAME,
@@ -77,6 +77,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [deleteReminderTool.name, "destroys"],
   // A link, an app or a script can carry anything out, and nothing here can tell what it does.
   ["open_link", "card"],
+  // Asking a page for its text can also press a button, such as the one of a mail that cancels a
+  // booking. What the public web itself offered in this request needs no card (see service.ts).
+  [PUBLIC_WEB_FETCH_TOOL_NAME, "card"],
   ["run_android_intent", "card"],
   [NODE_REPL_JS_TOOL_NAME, "destroys"],
   [sendDtmfToolName, "card"],
@@ -119,7 +122,6 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [OP_LIST_ITEMS_TOOL_NAME, "free"],
   [OP_RESOLVE_SECRET_TOOL_NAME, "free"],
   [PUBLIC_WEB_SEARCH_TOOL_NAME, "free"],
-  [PUBLIC_WEB_FETCH_TOOL_NAME, "free"],
   ["memory_recall", "free"],
   ["list_standing_instructions", "free"],
   ["list_watch_rules", "free"],
@@ -173,10 +175,14 @@ export function aboutCall(
   covers: string[],
   lines: Record<string, unknown>,
 ): ActionDetails | undefined {
-  const known = Object.entries(lines).filter(([, value]) => typeof value === "string");
-  const { shown } = sanitize({ shown: known }, environmentSecrets(process.env));
-  const details = (shown as [string, string][]).map(([label, value]) => ({ label, value }));
-  return details.length === Object.keys(lines).length ? { details, covers } : undefined;
+  if (Object.values(lines).some((value) => typeof value !== "string")) return;
+  const card = forCard(lines, true);
+  if (!card) return;
+  const details = Object.entries(card.shown).map(([label, value]) => ({
+    label,
+    value: `${value}`,
+  }));
+  return { details: [...details, ...card.hidden], covers };
 }
 
 /** Shows the owner a card for a tool of Overseer's own. Returns why it must not run, if so. */
@@ -203,6 +209,7 @@ export async function refusedOnCard(
       },
     },
     arguments: { ...(call.args as Record<string, unknown>) },
+    isOwnTool: true,
     permissionTier: "ask",
     decision: "require_approval",
     ...(call.details && { details: call.details }),

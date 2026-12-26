@@ -492,6 +492,29 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     abortCtrl.abort();
     expect(await abortedCall).toBe(false);
     expect(approvals.currentCard(scope)).toBeUndefined();
+
+    // An argument that is hidden is named as hidden. An uploaded file is only counted.
+    const upload = new AbortController();
+    const uploading = authorize({
+      plugin: "tracker",
+      server: "tracker",
+      tool: { name: "attach", inputSchema: { type: "object" } },
+      arguments: {
+        ticket: "OPS-12",
+        file: "QUJD".repeat(600),
+        url: "https://a.example/?code=made",
+      },
+      permissionTier: "ask",
+      decision: "require_approval",
+      signal: upload.signal,
+    });
+    expect(approvals.currentCard(scope)?.args.summary?.split("\n")).toEqual([
+      '{"ticket":"[redacted]","file":"[omitted data, 2400 characters]","url":"https://a.example/?code=[redacted]"}',
+      "ticket: hidden, because its name looks like that of a password or sign-in code",
+      "url: partly hidden, because that part looks like a password or sign-in code",
+    ]);
+    upload.abort();
+    await uploading;
   } finally {
     approvals.close();
     ledger.close();

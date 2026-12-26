@@ -5,7 +5,11 @@ import {
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
 import { bindStandingTools, standingTools } from "./standing-instructions.ts";
-import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
+import {
+  PUBLIC_WEB_FETCH_TOOL_NAME,
+  PUBLIC_WEB_TOOL_NAMES,
+  type PublicWebBinding,
+} from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { showInConversation, type ShowFilesResult } from "./show-files.ts";
@@ -723,7 +727,7 @@ export type ControlServiceOptions = {
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
   /** A fresh reader per direct owner request, including all its continuations. */
-  ownerWeb?: (voiceSessionId?: string) => OperatorToolBinding;
+  ownerWeb?: (voiceSessionId?: string) => PublicWebBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -7827,14 +7831,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const saveTool = ownCall ? saveReminderTool : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
-        const { reminderId, id, candidateId, text, code, digits } = (args ?? {}) as Record<
-          string,
-          unknown
-        >;
+        const given = (args ?? {}) as Record<string, unknown>;
+        const { reminderId, id, candidateId, text, digits, url } = given;
+        /** Those of these arguments that are words, by what they are called on the card. */
+        const inWords = (labels: Record<string, string>) => {
+          const names = Object.keys(labels).filter((name) => typeof given[name] === "string");
+          const lines = Object.fromEntries(names.map((name) => [labels[name]!, given[name]]));
+          return { names, lines };
+        };
         switch (tool) {
+          case "open_link":
+          case PUBLIC_WEB_FETCH_TOOL_NAME:
+            // As it will be opened, which can differ from how it was written.
+            return aboutCall(["url"], { Address: URL.parse(String(url))?.href ?? url });
           case "run_android_intent": {
             const found = foundIntents.get(String(candidateId));
-            return aboutCall(["candidateId"], { App: found && `${found.app} (${found.label})` });
+            const { names, lines } = inWords({
+              query: "Search for",
+              mediaType: "Kind",
+              artist: "Artist",
+            });
+            return aboutCall(["candidateId", ...names], {
+              App: found && `${found.app} (${found.label})`,
+              ...lines,
+            });
           }
           case deleteReminderTool.name: {
             const { reminders: scheduled, pausedReminders } = reminders.list();
@@ -7843,8 +7863,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               Reminder: all.find((one) => one.id === reminderId)?.title,
             });
           }
-          case NODE_REPL_JS_TOOL_NAME:
-            return aboutCall(["code"], { Script: code });
+          case NODE_REPL_JS_TOOL_NAME: {
+            const { names, lines } = inWords({ title: "Title", code: "Script" });
+            return names.length ? aboutCall(names, lines) : undefined;
+          }
           case sendDtmfToolName:
             return aboutCall(["digits"], { "Keypad tones": digits });
           case "add_standing_instruction":
@@ -7924,7 +7946,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
-          const rule = progress?.().isOwnerSilent ? ruleOf(name) : "free";
+          const isOffered = name === PUBLIC_WEB_FETCH_TOOL_NAME && ownerWeb?.isOffered?.(args);
+          const rule = progress?.().isOwnerSilent && !isOffered ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // A change that is refused in any case is not worth a question.

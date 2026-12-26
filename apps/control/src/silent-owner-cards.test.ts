@@ -9,10 +9,13 @@ import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
+import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
+import type { ControlServiceOptions } from "./service.ts";
 
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, longApprovalCards: 1 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
+type Card = { approvalId: string; taskId: string; args: { summary: string } };
 const errand = [
   { label: "Calls", value: "Bakery, +34910000000" },
   { label: "Goal", value: "Order a cake" },
@@ -27,7 +30,11 @@ function tools(names: string[], reached: string[]): OperatorToolBinding {
   };
 }
 
-async function owner(from: "desktop" | "android", isPhoneCall = false) {
+async function owner(
+  from: "desktop" | "android",
+  isPhoneCall = false,
+  options: Pick<ControlServiceOptions, "ownerWeb"> = {},
+) {
   const reached: string[] = [];
   let askOnCard: Parameters<OutboundErrandToolBindingFactory>[0]["refusedOnCard"];
   const fixture = toolService(
@@ -39,6 +46,7 @@ async function owner(from: "desktop" | "android", isPhoneCall = false) {
         askOnCard = input.refusedOnCard;
         return tools([], reached);
       },
+      ...options,
     },
     "Do both things",
   );
@@ -74,7 +82,11 @@ async function owner(from: "desktop" | "android", isPhoneCall = false) {
     /** The card on the screen, once it is there. */
     async card() {
       await until(() => pending() !== undefined, "a card");
-      return pending()!.approval as { approvalId: string; taskId: string };
+      return pending()!.approval as Card;
+    },
+    /** What that card says, line by line. */
+    async summary() {
+      return (await this.card()).args.summary.split("\n");
     },
     answer({ approvalId, taskId }: { approvalId: string; taskId: string }, decision: string) {
       decided.add(approvalId);
@@ -125,12 +137,11 @@ test("a card shows every line of a long script, and what a reader cannot see", a
   await using at = await owner("desktop");
   const lines = Array.from({ length: 400 }, (_, line) => `await step(${line});`);
   const call = at.invoke("js", { code: ["// First\u202e", ...lines].join("\n"), title: "Steps" });
-  const { args } = (await at.card()) as unknown as { args: { summary: string } };
-  expect(args.summary.split("\n")).toEqual([
+  expect(await at.summary()).toEqual([
+    "Title: Steps",
     "Script:",
     "  // First\\u202e",
     ...lines.map((line) => `  ${line}`),
-    'Also: {"title":"Steps"}',
   ]);
   at.answer((await at.card()) as never, "deny");
   expect(await call).toMatchObject(DENIED);
@@ -205,7 +216,7 @@ test("a link or an app on the phone needs a card, and looking for apps does not"
   await using at = await owner("android");
   const link = at.invoke("open_link", { url: "https://example.test/confirm" });
   const first = await at.card();
-  expect(JSON.stringify(first)).toContain("https://example.test/confirm");
+  expect(await at.summary()).toEqual(["Address: https://example.test/confirm"]);
   at.answer(first, "deny");
   expect(await link).toMatchObject(DENIED);
   expect(at.asked()).toBe(0);
@@ -225,7 +236,7 @@ test("a link or an app on the phone needs a card, and looking for apps does not"
   const run = at.invoke("run_android_intent", { candidateId: id, query: "My Mix" });
   const second = await at.card();
   // The owner reads what the ID stands for.
-  expect(JSON.stringify(second)).toContain("App: Music (Play)");
+  expect(await at.summary()).toEqual(["App: Music (Play)", "Search for: My Mix"]);
   at.answer(second, "approve");
   expect(await at.phoneDoes({ status: "requested" })).toMatchObject({ kind: "run_intent" });
   expect(await run).toMatchObject({ data: { status: "requested" } });
@@ -245,10 +256,8 @@ test("keypad tones on a phone call need a card too", async () => {
 test("a phone errand asks on a card with all that the call may do", async () => {
   await using at = await owner("desktop");
   const refused = at.askOnCard();
-  const card = (await at.card()) as Awaited<ReturnType<typeof at.card>> & {
-    args: { summary: string };
-  };
-  expect(card.args.summary.split("\n")).toEqual([
+  const card = await at.card();
+  expect(await at.summary()).toEqual([
     "Calls: Bakery, +34910000000",
     "Goal: Order a cake",
     "Order and notes:",
@@ -257,4 +266,108 @@ test("a phone errand asks on a card with all that the call may do", async () => 
   ]);
   at.answer(card, "approve");
   expect(await refused).toBeUndefined();
+});
+
+const PAGES: Record<string, string> = {
+  "https://bakery.example/": '<a href="/menu">Menu</a>',
+  "https://bakery.example/menu": "Bread and cakes",
+  "https://mail.example/booking": '<a href="/cancel?booking=48213">Cancel</a>',
+};
+async function reader() {
+  const opened: string[] = [];
+  const web = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    searchBackend: async () => ({
+      backend: "made up",
+      results: [{ title: "Bakery", url: "https://bakery.example/", snippet: "" }],
+    }),
+    fetch: (async (input) => {
+      const url = String(input);
+      opened.push(url);
+      return new Response(PAGES[url] ?? "Cancelled", { headers: { "content-type": "text/html" } });
+    }) as typeof fetch,
+  });
+  const at = await owner("desktop", false, { ownerWeb: () => web });
+  return Object.assign(at, {
+    opened,
+    read: (url: string, offset?: number) =>
+      at.invoke("public_web_fetch", { url, ...(offset && { offset }) }),
+  });
+}
+
+test("a page that a public search led to is read without a card", async () => {
+  await using at = await reader();
+  await at.invoke("public_web_search", { query: "bakery menu" });
+  await at.read("https://bakery.example/");
+  await at.read("https://bakery.example/menu");
+  expect(at.opened).toEqual(["https://bakery.example/", "https://bakery.example/menu"]);
+});
+
+test.each([
+  "https://mail.example/cancel/8F3K2Q?confirm=yes",
+  "https://bakery.example/reservation/48213/cancel",
+  "https://mail.example/unsubscribe?u=48213&l=77",
+])("any other address needs a card before it is asked for (%s)", async (address) => {
+  await using at = await reader();
+  await at.invoke("public_web_search", { query: "bakery menu" });
+  const page = at.read(address);
+  const card = await at.card();
+  expect(await at.summary()).toEqual([`Address: ${address}`]);
+  expect(at.opened).toEqual([]);
+  at.answer(card, "deny");
+  expect(await page).toMatchObject(DENIED);
+  expect(at.opened).toEqual([]);
+});
+
+test("a link on a page that no search led to needs a card, and with their word none does", async () => {
+  await using at = await reader();
+  at.progress.isOwnerSilent = false;
+  await at.read("https://mail.example/booking");
+  expect(at.opened).toHaveLength(1);
+
+  at.progress.isOwnerSilent = true;
+  const cancel = "https://mail.example/cancel?booking=48213";
+  const refused = at.read(cancel);
+  at.answer(await at.card(), "deny");
+  expect(await refused).toMatchObject(DENIED);
+  expect(at.opened).toHaveLength(1);
+
+  at.progress.isOwnerSilent = false;
+  await at.read(cancel);
+  expect(at.opened).toHaveLength(2);
+});
+
+test("the next part of a page that is already here needs no card", async () => {
+  const address = "https://long.example/";
+  PAGES[address] = "Bread and cakes. ".repeat(3_000);
+  await using at = await reader();
+  at.progress.isOwnerSilent = false;
+  const { data } = (await at.read(address)) as { data: { nextOffset: number } };
+  at.progress.isOwnerSilent = true;
+  expect(await at.read(address, data.nextOffset)).toMatchObject({ kind: "untrusted" });
+  expect(at.opened).toEqual([address]);
+});
+
+test("a card for a tool of Overseer's own shows long data, and says what it hides", async () => {
+  await using at = await owner("android");
+  const host = `https://${"a".repeat(60)}.example/${"b".repeat(3_000)}`;
+  const link = at.invoke("open_link", { url: `${host}?token=made-up-value` });
+  expect(await at.summary()).toEqual([
+    `Address: ${host}?token=[redacted]`,
+    "Address: partly hidden, because that part looks like a password or sign-in code",
+  ]);
+  at.answer(await at.card(), "deny");
+  await link;
+
+  await using desk = await owner("desktop");
+  const code = `send(decode("${"QUJD".repeat(600)}"))`;
+  const script = desk.invoke("js", { code, options: { ticket: "OPS-12" } });
+  expect(await desk.summary()).toEqual([
+    `Script: ${code}`,
+    'Also: {"options":{"ticket":"[redacted]"}}',
+    "options.ticket: hidden, because its name looks like that of a password or sign-in code",
+  ]);
+  desk.answer(await desk.card(), "deny");
+  await script;
 });
