@@ -252,7 +252,10 @@ async function everything(from: From) {
       false,
       isSpoken,
       from === "phone call" ? { trustTier: "owner" } : undefined,
-      { progress: () => progress, learnFromPrevious: noted("learn") },
+      {
+        progress: () => progress,
+        previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
+      },
     )!;
   return { ...service, client, progress, bind, reached };
 }

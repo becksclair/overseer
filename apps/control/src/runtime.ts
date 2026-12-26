@@ -421,8 +421,10 @@ import {
   type CoordinatorWorkerReportAuthentication,
 } from "./coordinator-worker-report.ts";
 
+import type { PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
   type BrainReviewResult,
+  canCorrect,
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
@@ -6078,9 +6080,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                             jobRuns: () => runs() && foregroundTools.ownerHolds!(),
                           },
                         }),
-                      ...(claimed.learningOwner && {
-                        learnFromPrevious: () => learnFromPrevious(claimed),
-                      }),
+                      previousTask: previousTaskOf(claimed),
                     },
                   );
             // A correction of a completed file change has only file tools.
@@ -10242,6 +10242,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       current,
     );
     return current() ? status : "invalidated";
+  }
+
+  function previousTaskOf(task: ActiveTask): PreviousTask | undefined {
+    const { nativeLearning } = options;
+    const { learningOwner } = task;
+    if (!nativeLearning || !learningOwner) return;
+    return {
+      learn: () => learnFromPrevious(task),
+      isCorrectable: (read) => canCorrect(nativeLearning.paths, learningOwner, read),
+    };
   }
 
   function reviewRecovery(task: ActiveTask) {

@@ -245,8 +245,7 @@ import {
 } from "./daemon-tool-policy.ts";
 import type { callWeatherData } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
-import { bindBrainLearningTools } from "./learning/brain-learning-tools.ts";
-import type { BrainReviewResult } from "./learning/native-review.ts";
+import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
   findProceduresToolName,
   readProcedureToolName,
@@ -7168,7 +7167,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         /** How far the request has come, for what must not be done for it a second time. */
         progress?: () => RequestProgress;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
-        learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
+        previousTask?: PreviousTask | undefined;
         /**
          * Present for a job the owner delegated on their own voice call. Hanging up ends the call,
          * not the job, so what needs neither the call nor a screen stays usable for it.
@@ -7589,8 +7588,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
-            procedures && !lookup && !ephemeralReplay && bindOptions?.learnFromPrevious
-              ? bindBrainLearningTools(localBrainCurrent, bindOptions.learnFromPrevious)
+            procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
+              ? bindBrainLearningTools(localBrainCurrent, bindOptions.previousTask)
               : undefined,
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [

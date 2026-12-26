@@ -21,7 +21,10 @@ import {
   PROCEDURE_DISCOVERY_PROMPT,
   readProcedureToolName as read,
 } from "./discovery.ts";
-import { learnFromPreviousToolName as learn } from "./brain-learning-tools.ts";
+import {
+  learnFromPreviousToolName as learn,
+  markCorrectionToolName as mark,
+} from "./brain-learning-tools.ts";
 import { listSkillRevisions } from "./maintenance.ts";
 import type { NativeReviewPaths } from "./native-review.ts";
 import { listSkills, readSkill, withWriteLock } from "./skill.ts";
@@ -36,7 +39,9 @@ const recheck = "at most once";
 const voice = "get_session_voice";
 const model = "get_current_model";
 const health = "get_daemon_health";
-const tools = new Set([find, read, voice, model, health, learn]);
+const tools = new Set([find, read, voice, model, health, learn, mark]);
+const voiceQuestion = "What are you running on today?";
+const correction = `No, that is the voice. ${"I meant what does the thinking behind it, and how hard it thinks. ".repeat(5)}`;
 const learnRequest = "Kate, learn that";
 const nothingNew = "status:unchanged";
 const reply = "An operator is available.";
@@ -74,13 +79,16 @@ function offlineModel(mode: "discover" | "direct") {
       // A stand-in for the Brain reading the owner's request; the runtime itself parses nothing.
       if (request === learnRequest) return call(learn);
       if (request === healthQuestion) return call(health);
+      if (request === voiceQuestion) return call(voice);
+      if (request === correction) return call(mark, { previousRead: voice });
       if (request !== question) return;
       return mode === "discover" ? call(find, { task: "operator availability" }) : call(health);
     }
     const { output } = result;
-    const match = /^<(untrusted_data_[0-9a-f]{32}) source="([^"]+)">(.+)<\/\1>$/s.exec(
-      Array.isArray(output) ? output.map((part) => part.text).join("") : String(output),
-    );
+    const text = Array.isArray(output) ? output.map((part) => part.text).join("") : String(output);
+    if (request === correction && text.includes("correction-recorded")) return call(model);
+    if (request === correction || request === voiceQuestion) return { text: "Noted." };
+    const match = /^<(untrusted_data_[0-9a-f]{32}) source="([^"]+)">(.+)<\/\1>$/s.exec(text);
     if (!match) return;
     const [, , source, json] = match;
     const data = JSON.parse(json!);
@@ -398,6 +406,21 @@ test("words from a call that come along keep a typed request out of learning, an
   expect(refused.summary).toBe("Not saved.");
   expect(JSON.stringify(local.requests.at(-1))).toContain("Nothing was learned or recorded");
   expect(await listSkills(paths.workspace)).toEqual([]);
+});
+
+test("a correction is learned from however long it is", async () => {
+  expect(correction.length).toBeGreaterThan(300);
+  const paths = library();
+  await using local = await session(paths, "correction", "direct");
+  await local.ask(voiceQuestion);
+  const corrected = await local.ask(correction);
+  expect(corrected.actions).toEqual([mark, model]);
+  // This waits for the review of the correction, which must have left nothing to save.
+  expect((await local.ask(learnRequest)).summary).toBe(nothingNew);
+  const [skill] = await listSkills(paths.workspace);
+  const { content } = await readSkill(paths.workspace, skill!.name);
+  expect(content).toContain("saved session voice cannot establish");
+  expect(content).not.toContain("thinking behind it");
 });
 
 const version = (db: Database) =>

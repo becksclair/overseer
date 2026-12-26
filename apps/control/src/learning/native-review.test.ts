@@ -22,7 +22,9 @@ import { procedureDiscovery } from "./discovery.ts";
 import { acknowledge } from "./history.ts";
 import { archiveSkill, listSkillRevisions, rollbackSkill } from "./maintenance.ts";
 import {
+  type BrainReviewResult,
   type BrainReviewTrigger,
+  canCorrect,
   type EvidenceTriage,
   reviewBrainTask,
   runTriage,
@@ -50,16 +52,21 @@ metadata:
 Retain this unrelated step.
 `;
 
+const reviewed = (status: BrainReviewResult["status"]) => ({
+  learn: async () => status,
+  isCorrectable: async () => false,
+});
+
 test("the learning tools act once per dispatch, only for the owner's own request", async () => {
   let live = true;
   const reviews: string[] = [];
-  const tools = bindBrainLearningTools(
-    () => live,
-    async () => {
+  const tools = bindBrainLearningTools(() => live, {
+    learn: async () => {
       reviews.push("review");
       return "saved";
     },
-  );
+    isCorrectable: async (read) => read === voice,
+  });
   const owner = { toolCallId: "call" };
   expect(tools.tools.map((tool) => tool.name)).toEqual([learnTool, markTool]);
   for (const more of [
@@ -88,17 +95,16 @@ test("the learning tools act once per dispatch, only for the owner's own request
   expect(await tools.invoke(markTool, { previousRead: model }, owner)).toMatchObject({
     kind: "denied",
   });
+  const others = bindBrainLearningTools(() => live, reviewed("saved"));
+  expect(await others.invoke(markTool, { previousRead: model }, owner)).toEqual({
+    kind: "denied",
+    reason: expect.stringContaining("Nothing was learned or recorded"),
+  });
   live = false;
-  const stale = bindBrainLearningTools(
-    () => live,
-    async () => "saved",
-  );
+  const stale = bindBrainLearningTools(() => live, reviewed("saved"));
   expect(await stale.invoke(learnTool, {}, owner)).toMatchObject({ kind: "denied" });
   live = true;
-  const failed = bindBrainLearningTools(
-    () => live,
-    async () => "invalidated",
-  );
+  const failed = bindBrainLearningTools(() => live, reviewed("invalidated"));
   expect(await failed.invoke(learnTool, {}, owner)).toMatchObject({ kind: "unavailable" });
 });
 
@@ -445,6 +451,27 @@ test("a grounded owner correction teaches which read answers the question", asyn
   expect(await reviewBrainTask(paths, proactive(unmarked), current)).toEqual({
     status: "no-eligible",
   });
+});
+
+test("a correction is recorded only of what the record shows", async () => {
+  const { paths, run } = setup();
+  const correcting = async (options = {}) => ({
+    ...scope,
+    dispatchId: await run("No, the other one. ".repeat(40), [], options),
+    taskId: "any",
+    connectionEpoch: 1,
+    contextEpoch: 1,
+  });
+  await run("Check the session voice", [voice]);
+  const by = await correcting();
+  expect(await canCorrect(paths, by, voice)).toBe(true);
+  expect(await canCorrect(paths, by, model)).toBe(false);
+  expect(await canCorrect(paths, { ...by, ownerId: "somebody" }, voice)).toBe(false);
+
+  await run("Check the voice and the model", [voice, model]);
+  expect(await canCorrect(paths, await correcting(), voice)).toBe(false);
+  await run("Check the session voice", [voice]);
+  expect(await canCorrect(paths, await correcting({ excluded: true }), voice)).toBe(false);
 });
 
 test("optional scheduled triage skips only explicit routine verdicts and is called once", async () => {
