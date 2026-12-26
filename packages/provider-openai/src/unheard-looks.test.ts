@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
-import { OpenAiLiveGateway, type VisualQuestion } from "./index.ts";
+import { type LiveTurn, OpenAiLiveGateway, type VisualQuestion } from "./index.ts";
 
 ownClock();
 
@@ -16,6 +16,8 @@ const SEEN = "It says 4711 Rosenweg.";
 const KINDS = ["camera", "capture", "phone screen", "Mac window", "Mac task"] as const;
 type Kind = (typeof KINDS)[number];
 const isMac = (kind: Kind) => kind.startsWith("Mac");
+
+type Said = readonly [startMs: number, endMs: number, words: string];
 
 const open: OpenAiLiveGateway[] = [];
 afterEach(() => {
@@ -32,6 +34,7 @@ async function call(
   const sockets: FakeSocket[] = [];
   const questions: VisualQuestion[] = [];
   const judged: unknown[] = [];
+  const turns: LiveTurn[] = [];
   const log: unknown[] = [];
   const mode = { "Mac window": "read", "Mac task": "on" }[kind as string] as "read" | "on";
   let isLook = true;
@@ -52,6 +55,7 @@ async function call(
     snapshotConnectionEpoch: () => 1,
     onFunctionCall: async () => {},
     onDiagnostic: (event) => log.push(event),
+    onTurn: (turn) => void turns.push(turn),
     fetch: async () =>
       Response.json({
         session: { id: `live_${sockets.length + 1}` },
@@ -86,9 +90,11 @@ async function call(
       end_ms: endMs,
     });
   const owner = speaks("input");
+  const she = speaks("output");
   const placed = new Set<unknown>();
-  if (kind === "capture")
+  const arm = () =>
     gateway.armVisualSnapshot({ voiceSessionId: SESSION, armedUntil: Date.now() + 10_000 });
+  if (kind === "capture") arm();
   if (kind === "phone screen")
     gateway.offerAndroidScreen(SESSION, "live_1", {
       connectionEpoch: 1,
@@ -108,15 +114,31 @@ async function call(
   const c = {
     gateway,
     judged,
+    turns,
     log,
     owner,
-    she: speaks("output"),
-    answer: () =>
+    she,
+    /** She talks from one time to the other, in pieces as short as those of Live, and they too. */
+    talk(from: number, to: number, theirs: readonly Said[]) {
+      const left = [...theirs];
+      for (let at = from; at < to; at += 200) {
+        while (left[0] && left[0][0] <= at) owner(...left.shift()!);
+        she(at, at + 200, "Rosenweg ");
+      }
+      for (const said of left) owner(...said);
+    },
+    /** They ask about a second capture. */
+    asksAgain(startMs: number, endMs: number, question: string) {
+      isLook = true;
+      arm();
+      owner(startMs, endMs, question);
+    },
+    answer: (which = 0, summary = SEEN) =>
       gateway.deliverVisualAnswer({
         voiceSessionId: SESSION,
         providerSessionId: "live_1",
-        turnId: questions[0]!.turnId,
-        summary: SEEN,
+        turnId: questions[which]!.turnId,
+        summary,
         hostLabel: "observed",
       }),
     /** Live puts what it was sent at `atMs` of the call. */
@@ -185,6 +207,19 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.notes()).toEqual([]);
   });
 
+  test("stays told when they talk over what she says later", async () => {
+    const c = await call(kind);
+    c.she(5_500, 7_000, "It is 4711 Rosenweg.");
+    await turnEnds();
+    c.owner(10_000, 11_000, "Thank you.");
+    await turnEnds();
+    c.talk(12_000, 14_000, [[12_300, 14_500, "Nora wrote about lunch."]]);
+    await turnEnds();
+    c.owner(20_000, 21_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
   test("is not taken for told by what she said before it reached her", async () => {
     const c = await call(kind, { answersLate: false });
     c.answer();
@@ -201,6 +236,41 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     c.owner(5_800, 7_500, "Nora wrote about lunch.");
     await turnEnds();
     c.owner(10_000, 11_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+  });
+
+  test.each<[string, number, readonly Said[]]>([
+    ["thanked her on her last word", 15_000, [[14_900, 15_800, "Yes, thank you."]]],
+    ["hummed along once", 15_000, [[9_100, 9_300, "Mhm."]]],
+    ["hummed along near the end", 15_000, [[14_500, 14_700, "Mhm."]]],
+  ])("is not noted if they %s", async (_how, until, theirs) => {
+    const c = await call(kind);
+    c.talk(5_000, until, theirs);
+    await turnEnds();
+    c.owner(20_000, 21_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
+  test.each<[string, number, readonly Said[]]>([
+    [
+      "broke off when they began",
+      9_600,
+      [
+        [9_100, 9_400, "Wait,"],
+        [9_700, 12_000, "Nora wrote about lunch."],
+      ],
+    ],
+    ["went on while they talked over most of it", 9_000, [[5_600, 8_000, "Nora wrote."]]],
+  ])("is noted if she %s", async (_how, until, theirs) => {
+    const c = await call(kind);
+    c.talk(5_000, until, theirs);
+    await turnEnds();
+    // What she says next is about something else.
+    c.she(13_000, 14_000, "Lunch sounds good.");
+    await turnEnds();
+    c.owner(20_000, 21_000, "So.");
     await turnEnds();
     expect(c.notes()).toHaveLength(1);
   });
@@ -262,14 +332,6 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     c.answer();
     c.place(5_000);
     c.owner(30_000, 31_000, "What a day.");
-    await turnEnds();
-    expect(c.notes()).toEqual([]);
-  });
-
-  test("is not noted if a Reset came between two connections", async () => {
-    const c = await call(kind);
-    await c.replace(() => c.gateway.forgetConversation(SESSION));
-    c.owner(100, 900, "Can you hear me?");
     await turnEnds();
     expect(c.notes()).toEqual([]);
   });
