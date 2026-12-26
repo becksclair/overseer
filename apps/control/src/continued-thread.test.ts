@@ -1,5 +1,5 @@
 /** A chat that goes on with another model, in a new thread with the history of the one before. */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import {
@@ -20,6 +20,7 @@ import { withdrawPointer } from "./leg-reads.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { saveCall, startSession } from "./main-conversation-fixture.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
+import { OperatorDrivers } from "./operator-drivers.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -218,6 +219,34 @@ test("the result of a helper arrives once, before the change or after it", async
   await use(at, "send_input", { target: ferns!.agentId, message: "And moss?", wait: false });
   await finish();
   expect(await heard("And the moss?", 2)).toBe(1);
+});
+
+test("the usual model of a chat is the one that it has now, with the effort in Settings", async () => {
+  const { answerForClaude } = OperatorDrivers.prototype;
+  let usual: Parameters<typeof answerForClaude>[0] | undefined;
+  const spied = spyOn(OperatorDrivers.prototype, "answerForClaude").mockImplementation(
+    (given) => void (usual = given),
+  );
+  onCleanup(() => spied.mockRestore());
+  const at = await chat();
+  const has = (model: string, value: string) =>
+    expect(usual!(`${CHAT}/9`)).toEqual({
+      instanceId: "openai-codex",
+      model,
+      options: [{ id: "reasoningEffort", value }],
+    });
+  const { revision, settings } = at.ledger.defaultSettings();
+  at.ledger.updateDefaultSettings(revision, {
+    ...settings,
+    operator: { ...settings.operator, options: [{ id: "reasoningEffort", value: "low" }] },
+  });
+  // Before the work has a thread, and with one.
+  has(OLD, "low");
+  await at.ask("Ottilie is my aunt");
+  has(OLD, "low");
+  // Settings still names the model from before.
+  expect((await at.change()).status).toBe(200);
+  has(NEW, "medium");
 });
 
 test("the model stays while something still needs the thread", async () => {

@@ -314,7 +314,7 @@ import {
 } from "./operator-drivers.ts";
 import type { ContinueRecords } from "./continued-thread.ts";
 import { goesOnStill, LANES, threadKey, type ThreadOf } from "./operator-lanes.ts";
-import { brainThreadId } from "./brain-transcript-store.ts";
+import { brainThreadId, parseThreadId } from "./brain-transcript-store.ts";
 import { BRAIN_FAILURES, isForegroundSelection, LATER_WORDS_MARK } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -964,6 +964,8 @@ export type OperatorRuntimeOptions = Omit<
     brainSelection?(model: OperatorModelSelection, lane?: OperatorLane): OperatorModelSelection;
     /** Whether what is typed outside a call has a thread and a model of its own. */
     readonly isChatLaneOn?: boolean;
+    /** Has the model that `usual` names for a thread answer what Claude cannot. */
+    answerForClaude?(usual: (threadId: string) => OperatorModelSelection): void;
     /** The models new chats can run, with the daemon's configured one first. */
     brainChoices?(): import("@overseer/protocol").BrainChoice[];
     /** What a Brain thread begins with to go on from another one. Without it, no model can change. */
@@ -5756,6 +5758,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (chosen.instanceId !== model.instanceId || chosen.model !== model.model) return undefined;
     return brainEffortFor(model, chosen.effort);
   };
+
+  // The session's own work runs on its usual model, with the effort that Settings has now.
+  options.operators.answerForClaude?.((threadId) => {
+    const sessionId = parseThreadId(threadId).voiceSessionId;
+    const binding = ledger.operatorBinding(sessionId);
+    const asked = operatorModel(ledger.sessionSettings(sessionId).desired);
+    const model = binding
+      ? targetFromBinding(binding).model
+      : (options.operators.brainSelection?.(asked) ?? asked);
+    const effort = settingsEffort(sessionId, model);
+    return effort ? { ...model, options: [{ id: "reasoningEffort", value: effort }] } : model;
+  });
 
   /** The effort for a prompt to `operator`: the one picked for the task, or that of Settings. */
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
@@ -11548,6 +11562,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return { kind: "untrusted", source: "local-files", data: { shown, onScreen } };
   }
 
+  /** How many of the owner's requests another model answered in Claude's place since start. */
+  let stoodIn = 0;
+  /** Logs what is wrong each time, and tells the chat when it is news to the owner. */
+  function tellTrouble(task: ActiveTask, reason: string, isNews: boolean, eventId: string) {
+    stoodIn += 1;
+    console.warn(`${reason}. The usual model answered instead (${stoodIn} since start)`);
+    const connection = isNews && ledger.currentSessionConnection(task.sessionId);
+    if (!connection) return;
+    ledger.appendEvent(
+      task.sessionId,
+      connection.connectionEpoch,
+      {
+        eventId,
+        source: "system",
+        ingestionPolicy: "exclude",
+        type: "SessionError",
+        payload: {
+          code: "claude_refused",
+          message: `${reason}. While this lasts, the usual model answers what you type.`,
+          retryable: true,
+        },
+      },
+      service.publish,
+    );
+  }
+
   async function publishDisplay(
     task: ActiveTask,
     event: Extract<OperatorEvent, { kind: "display" }>,
@@ -11741,6 +11781,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       case "display":
         return publishDisplay(task, event, eventId);
       case "progress":
+        if (event.trouble) return tellTrouble(task, event.text, event.trouble.news, eventId);
         if (event.approval)
           turnLedger?.record("tool", {
             session: task.sessionId,
