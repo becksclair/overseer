@@ -913,24 +913,32 @@ export async function startPortableMcpOAuthConnect(options: {
   if (!options.readOnly && stored?.additionalScopes) {
     const additional = stored.additionalScopes;
     const wider = combineScopes(scope, additional.join(" "));
-    const current = new Set((stored.tokens?.scope ?? previous ?? configured ?? "").split(" "));
-    const granted = (scope ?? "")
-      .split(" ")
-      .filter((name) => current.has(name) && !additional.includes(name))
-      .join(" ");
+    const current = new Set((stored.tokens?.scope ?? stored.scope ?? "").split(" "));
+    const retained = scope
+      ?.split(" ")
+      .filter((name) => current.has(name) && !additional.includes(name));
+    const withoutExtras = retained?.length
+      ? retained.join(" ")
+      : combineScopes(configured, approvedExtras)
+          ?.split(" ")
+          .filter((name) => !additional.includes(name))
+          .join(" ");
     const approval = fingerprint([
       options.id,
       options.serverUrl,
       options.oauth,
       signInOf(stored),
       wider,
-      granted,
+      withoutExtras,
       additional,
       readOnly,
     ]);
     if (options.scopeDecline === approval) {
-      scope = granted;
-      const kept = new Set(granted.split(" "));
+      // An empty scope makes the SDK request the server's entire advertised list.
+      if (!withoutExtras)
+        throw new PortableMcpError("No permissions remain after declining this request.");
+      scope = withoutExtras;
+      const kept = new Set(scope.split(" "));
       approvedExtras =
         approvedExtras
           ?.split(" ")
