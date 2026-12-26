@@ -351,14 +351,16 @@ export function chatModelFromEnvironment(environment: NodeJS.ProcessEnv): Operat
 }
 
 /**
- * The chat lane, decided at startup: the model it runs if it is on, and if it was switched on and
- * cannot be, why. `OVERSEER_CHAT_LANE=1` switches it on. Nothing else is off with it, so this never
- * stops the daemon.
+ * The chat lane, decided at startup: the model it runs if it is on, and if it cannot be, why. It is
+ * on unless `OVERSEER_CHAT_LANE=0` switches it off. Nothing else is off with it, so this never stops
+ * the daemon.
  */
 export async function chatLaneFromEnvironment(
   environment: NodeJS.ProcessEnv,
 ): Promise<{ model?: OperatorModelSelection; problem?: string }> {
-  if (environment.OVERSEER_CHAT_LANE !== "1") return {};
+  const { OVERSEER_CHAT_LANE: lane } = environment;
+  if (lane === "0") return {};
+  if (lane && lane !== "1") return { problem: "OVERSEER_CHAT_LANE must be 0 or 1" };
   try {
     const model = chatModelFromEnvironment(environment);
     const ambient = anthropicAmbientSettings(environment);

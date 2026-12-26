@@ -249,18 +249,20 @@ describe("operator drivers", () => {
       }),
     ).toEqual(claudeChat("claude-opus-5-6", "high"));
   });
-  test("the chat lane is off until switched on, and what keeps it off stops nothing", async () => {
+  test("the chat lane is on unless switched off, and what keeps it off stops nothing", async () => {
     const file = await fixtureAnthropicCredentials();
     const none = join(dirname(file), "none.json");
-    const on = { OVERSEER_CHAT_LANE: "1", OVERSEER_ANTHROPIC_CREDENTIALS: file };
+    const on = { OVERSEER_ANTHROPIC_CREDENTIALS: file };
     try {
-      expect(await chatLaneFromEnvironment(on)).toEqual({
-        model: claudeChat("claude-sonnet-5-6", "medium"),
-      });
-      // Not switched on, so there is nothing to say about it, whatever else is set.
-      for (const off of [{}, { ...on, OVERSEER_CHAT_LANE: "" }, { OVERSEER_CHAT_MODEL: "x" }])
-        expect(await chatLaneFromEnvironment(off)).toEqual({});
+      for (const said of [undefined, "", "1"])
+        expect(await chatLaneFromEnvironment({ ...on, OVERSEER_CHAT_LANE: said })).toEqual({
+          model: claudeChat("claude-sonnet-5-6", "medium"),
+        });
+      // Switched off, so there is nothing to say about it, whatever else is set.
+      for (const off of [{}, on, { OVERSEER_CHAT_MODEL: "x" }])
+        expect(await chatLaneFromEnvironment({ ...off, OVERSEER_CHAT_LANE: "0" })).toEqual({});
       for (const [broken, problem] of [
+        [{ OVERSEER_CHAT_LANE: "off" }, "OVERSEER_CHAT_LANE"],
         [{ OVERSEER_CHAT_MODEL: "gpt-6.1-terra" }, "OVERSEER_CHAT_MODEL"],
         [{ OVERSEER_CHAT_EFFORT: "minimal" }, "OVERSEER_CHAT_EFFORT"],
         [{ OVERSEER_ANTHROPIC_CREDENTIALS: undefined }, "credential-missing"],
