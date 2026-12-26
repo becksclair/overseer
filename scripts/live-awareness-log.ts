@@ -311,6 +311,10 @@ const isQueued = (ledger: Database) =>
   tableExists(ledger, "task_dispatches") &&
   ledger.query("SELECT 1 FROM task_dispatches WHERE state = 'queued' LIMIT 1").get() !== null;
 
+/** Whether anything of hers runs, or is still to begin. */
+export const isAtWork = (ledger: Database, log: readonly LogEntry[]) =>
+  isThinking(log) || workingFor(ledger).length > 0 || isQueued(ledger);
+
 const handoffOf = ({ event }: DeviceCallEvidence["events"][number]) =>
   event.type === "session.delegation.created" ? (event.delegation as { id: string }).id : undefined;
 
@@ -370,7 +374,7 @@ export function mayBringCard(
     since: number;
   },
 ): boolean {
-  if (isThinking(log) || workingFor(ledger).length || isQueued(ledger)) return true;
+  if (isAtWork(ledger, log)) return true;
   // What was taken for talk she can still hand over herself. That is decided on once work is asked
   // for with it, it is answered or the daemon has routed something since. It can stay open after.
   const isUndecided = events.some((seen) => {

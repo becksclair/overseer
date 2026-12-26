@@ -247,9 +247,9 @@ const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
 export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "state" | "earlier">) =>
   MAYBE_DONE.has(earlier) && (state === "waiting" || state === "approved" || MAYBE_DONE.has(state));
 
-/** What names a card next to its plugin: who the message is for, or else the action. */
-export const namedOn = ({ sendsMessage, to, tool }: PluginApprovalChange) =>
-  sendsMessage ? (to ?? "") : tool;
+/** What names a card: who the message is for, the shop and total of a purchase, or the action. */
+export const namedOn = ({ sendsMessage, isPurchase, to, tool }: PluginApprovalChange) =>
+  sendsMessage || isPurchase ? (to ?? "") : tool;
 
 /** What names a thing that was done: its own words, or for a thread without a title its ID. */
 export const nameOfDone = (done: DoneThing) => {
@@ -383,11 +383,14 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, to, state, earlier, keptTo } = change;
-      const subject = sendsMessage
-        ? `the message ${to ? `to ${name} ` : ""}through ${plugin}`
-        : `the ${plugin} action ${name}`;
-      const nothing = `Nothing was ${sendsMessage ? "sent" : "done"} through this card`;
+      const { sendsMessage, isPurchase, to, state, earlier, keptTo } = change;
+      const subject = isPurchase
+        ? `the last click of a purchase${to ? `, ${name}` : ""}`
+        : sendsMessage
+          ? `the message ${to ? `to ${name} ` : ""}through ${plugin}`
+          : `the ${plugin} action ${name}`;
+      const did = isPurchase ? "ordered" : sendsMessage ? "sent" : "done";
+      const nothing = `Nothing was ${did} through this card`;
       const tapped = `if they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap`;
       const unseen = ` This card showed them nothing of this: ${tapped}.`;
       const once = `A card takes one tap and then closes, so another tap on this card does nothing: ${tapped}.`;
@@ -421,7 +424,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${before} You hear of an answer at once${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${sendsMessage ? "sent" : "done"}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${before} You hear of an answer at once${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":

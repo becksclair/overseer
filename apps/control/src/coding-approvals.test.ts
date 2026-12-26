@@ -8,6 +8,7 @@ import { Ledger } from "./ledger.ts";
 import type { RequestProgress } from "./request-progress.ts";
 import { createControlService } from "./service.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
+import { codingTask } from "./purchase.ts";
 
 const instruction = "Delegate a coding job to fix the synthetic formatter.";
 const tainted = { toolCallId: "call", untrustedSources: ["gmail", "private label"] };
@@ -49,7 +50,7 @@ async function fixture(
       },
       send: async (_, text, __, commit) => {
         commit?.();
-        effects.push(text);
+        effects.push(text.replace(codingTask(""), ""));
         if (options.losesReceipts) throw new T3McpError("No receipt", "ambiguous");
       },
       interrupt: async () => {

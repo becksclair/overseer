@@ -7,7 +7,12 @@ import type {
   TrustTier,
 } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
-import { joinSources, type BrainChoice, type Sources } from "@overseer/protocol";
+import {
+  joinSources,
+  PURCHASE_CARD_TOOL,
+  type BrainChoice,
+  type Sources,
+} from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -44,6 +49,8 @@ import {
   portablePluginAvailableInSession,
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
+import { CLICK_HANDED } from "./purchase.ts";
+import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
@@ -152,6 +159,15 @@ const listPluginsArgsSchema = z.strictObject({
 const HEARD_DETAILS =
   "An address or name heard on a call can be misspelled, so say where it came from. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
 
+const handOverSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .optional()
+  .describe(
+    `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. The click is the worker's then and no longer yours. Never if you have made it, or cannot tell.`,
+  );
+
 const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
   message: z
@@ -188,6 +204,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .describe(
       "The material this job is about. It binds the result to that project, and a later revision marks earlier results out of date.",
     ),
+  [HAND_OVER_FIELD]: handOverSchema,
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -199,6 +216,7 @@ const sendInputArgsSchema = z.strictObject({
   source_revision: workerSourceSchema.shape.revision.describe(
     "Set this when the material changed since the worker last read it.",
   ),
+  [HAND_OVER_FIELD]: handOverSchema,
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -516,6 +534,16 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
 /** What a worker may do is settled by the run that starts or prompts it. */
 const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
   authorize?.forThisRun?.() ?? authorize;
+
+const withClick = (input: { message: string; [HAND_OVER_FIELD]?: string | undefined }) =>
+  input[HAND_OVER_FIELD] ? `${input.message}\n\n${CLICK_HANDED}` : input.message;
+
+/** Gives a worker the click of an approved purchase, or says why not. */
+function handClick(live: LiveSubagent, approvalId: string): string | undefined {
+  const handOver = live.pluginRuntime && live.currentAuthorize?.handOver;
+  if (!handOver) return "Only a plugin worker of a request with approval cards can buy something.";
+  return handOver({ approvalId, to: live.agentId });
+}
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
 function openCards(live: LiveSubagent | undefined) {
@@ -2012,7 +2040,10 @@ export class BrainSubagentCoordinator {
         model: `${model.instanceId}/${model.model}`,
       });
 
-      const runPromise = this.#startTurn(live, input.message, {
+      const approvalId = input[HAND_OVER_FIELD];
+      const kept = approvalId && handClick(live, approvalId);
+      if (kept) throw new Error(kept);
+      const runPromise = this.#startTurn(live, withClick(input), {
         source: input.source,
         profile: chosen?.profile,
         requestedTier: chosen?.requestedTier,
@@ -2144,6 +2175,10 @@ export class BrainSubagentCoordinator {
 
     let runPromise: Promise<void>;
     let open: ReturnType<typeof openCards>;
+    const gone = () =>
+      open
+        ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
+        : "";
     // It goes on after this call, and may put up a card like the one taken away.
     const withdrawn = () =>
       open && {
@@ -2186,20 +2221,20 @@ export class BrainSubagentCoordinator {
         live.activeRun ||
         this.#live.get(live.agentId) !== live
       ) {
-        const gone = open
-          ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
-          : "";
         return {
           kind: "denied" as const,
-          reason: `Subagent "${input.target}" is no longer active.${gone}`,
+          reason: `Subagent "${input.target}" is no longer active.${gone()}`,
         };
       }
 
       live.currentAuthorize = authorizePluginCall;
+      const approvalId = input[HAND_OVER_FIELD];
+      const kept = approvalId && handClick(live, approvalId);
+      if (kept) return { kind: "denied" as const, reason: `Not delivered. ${kept}${gone()}` };
       const project = this.results.project(live.agentId);
       runPromise = this.#startTurn(
         live,
-        input.message,
+        withClick(input),
         {
           ...(project &&
             input.source_revision && { source: { project, revision: input.source_revision } }),
@@ -2571,12 +2606,15 @@ export class BrainSubagentCoordinator {
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding
-        : withReportTool(this.#reads(live), (report, read) =>
-            live.activeAbort === abort && !live.closing
-              ? // The instruction may repeat what its task had read.
-                this.results.file(runId, report, joinSources([read, ...this.#instructed(live)]))
-              : "This turn is over.",
-          );
+        : withReportTool(this.#reads(live), (report, read) => {
+            if (live.activeAbort !== abort || live.closing) return "This turn is over.";
+            const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
+            const kept =
+              approvalId && live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId });
+            if (kept) return kept;
+            // The instruction may repeat what its task had read.
+            return this.results.file(runId, result, joinSources([read, ...this.#instructed(live)]));
+          });
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
     this.#notifyChanged(live.voiceSessionId);
 

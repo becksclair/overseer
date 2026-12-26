@@ -134,11 +134,14 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, to, state, earlier, keptTo } = change;
-      const subject = sendsMessage
-        ? `el mensaje ${to ? `para ${name} ` : ""}por ${plugin}`
-        : `la acción ${name} de ${plugin}`;
-      const nothing = `Con esta tarjeta no se ha ${sendsMessage ? "enviado" : "hecho"} nada`;
+      const { sendsMessage, isPurchase, to, state, earlier, keptTo } = change;
+      const subject = isPurchase
+        ? `el último clic de una compra${to ? `, ${name}` : ""}`
+        : sendsMessage
+          ? `el mensaje ${to ? `para ${name} ` : ""}por ${plugin}`
+          : `la acción ${name} de ${plugin}`;
+      const did = isPurchase ? "pedido" : sendsMessage ? "enviado" : "hecho";
+      const nothing = `Con esta tarjeta no se ha ${did} nada`;
       const tapped = `si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez`;
       const unseen = ` Esta tarjeta no le mostró nada de esto: ${tapped}.`;
       const once = `Una tarjeta admite un solo toque y se cierra, así que otro toque en esta no hace nada: ${tapped}.`;
@@ -166,7 +169,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? "; si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${sendsMessage ? "enviado" : "hecho"} nada, ${saysTapped}`}.`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? "; si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${did} nada, ${saysTapped}`}.`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":

@@ -137,6 +137,24 @@ const outgoingChatSchema = z.strictObject({
 /** The exact message an approved send delivers. Nothing in it may be shortened: a longer one is refused. */
 export const outgoingMessageSchema = z.union([outgoingEmailSchema, outgoingChatSchema]);
 
+/** Overseer's own tools ask under this name. A plugin cannot have it, because those are lower case. */
+const OWN_TOOLS = "Overseer";
+/** Asks before the last click of a purchase on the owner's computer. */
+export const PURCHASE_CARD_TOOL = "ask_to_buy";
+
+const OWN_CARD_TITLES = new Map([
+  [PURCHASE_CARD_TOOL, "Buy this?"],
+  ["place_outbound_phone_errand", "Make this phone call?"],
+  ["js", "Run this script?"],
+  ["delete_reminder", "Delete this reminder?"],
+  ["update_standing_instruction", "Change this standing instruction?"],
+  ["delete_standing_instruction", "Delete this standing instruction?"],
+]);
+
+/** What the card of one of Overseer's own tools asks, or nothing if a plugin asks. */
+export const ownCardTitle = ({ plugin, mcpTool }: { plugin: string; mcpTool: string }) =>
+  plugin === OWN_TOOLS ? (OWN_CARD_TITLES.get(mcpTool) ?? "Allow this?") : undefined;
+
 /** The longest summary that every app shows. A longer one needs `longApprovalCards`. */
 export const SHORT_APPROVAL_SUMMARY = 2_000;
 

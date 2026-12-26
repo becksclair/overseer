@@ -39,6 +39,7 @@ import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
 import { MESSAGE_ANSWERED } from "./worker-results.ts";
+import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -49,6 +50,11 @@ const MAX_AUTO_INLINE_CATALOG_TOOLS = 25;
 const CODEMODE_SECTION_TOKEN_BUDGET = 4_000;
 /** Cap on skill-referenced tool declarations inlined on turn 0. */
 const MAX_SKILL_INLINED_TOOLS = 20;
+const NOT_ACTIVE = {
+  kind: "denied",
+  reason: "Plugin subagent runtime is closed or aborted.",
+} as const;
+
 /** Foreground-only secret retrieval tools that must NEVER be exposed to plugin subagents. */
 const FORBIDDEN_SUBAGENT_TOOLS = new Set<string>(onePasswordToolNames);
 
@@ -335,6 +341,9 @@ export async function createPluginSubagentRuntime(
   /** Scripts whose approved message is on its way. */
   const sending = new Set<Promise<unknown>>();
   let asking = new AbortController();
+  /** Ends a question with its call, or with the worker's turn. */
+  const whileAsking = (signal: AbortSignal | undefined) =>
+    signal ? AbortSignal.any([asking.signal, signal]) : asking.signal;
   let closed = false;
   let turnEpoch = 0;
   let pendingInitSkillOverride: SkillModelEffortOverride | undefined;
@@ -592,6 +601,7 @@ export async function createPluginSubagentRuntime(
     "4. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs to be connected again in Settings → Plugins.",
     "5. Some calls wait for the owner to answer an approval card, so they can take minutes. A card is on their screen only while such a call waits, so never report one that is up at any other time. If one did not run, its error says why: report that reason as it is, and neither work around it nor ask again by yourself. A card stops the owner and holds up every card after it, so ask only for what this job calls for. Leave anything else you come across, such as an old draft, as it is and mention it in your result. Something was sent or changed only if the call's result confirms it.",
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
+    `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -625,8 +635,22 @@ export async function createPluginSubagentRuntime(
         inputSchema: readReferenceInputSchema,
         validateRawArguments: true as const,
       },
+      ...(options.authorize ? [askToBuyTool] : []),
     ],
     async invoke(name, rawArgs, call) {
+      if (name === askToBuyTool.name) {
+        if (closed || !options.authorize) return NOT_ACTIVE;
+        const signal = whileAsking(call.signal);
+        const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
+        const approval = sanitizeEventPayload({
+          tool: name,
+          approved: answer.kind === "approved",
+          ...(answer.kind === "denied" && { refusal: answer.reason }),
+        });
+        store.appendEvent(agentId, voiceSessionId, "approval", approval);
+        note("plugin.approval", { session: voiceSessionId, agentId, ...approval });
+        return answer;
+      }
       if (FORBIDDEN_SUBAGENT_TOOLS.has(name)) {
         return {
           kind: "denied",
@@ -634,7 +658,7 @@ export async function createPluginSubagentRuntime(
         };
       }
       if (closed || call.signal?.aborted) {
-        return { kind: "denied", reason: "Plugin subagent runtime is closed or aborted." };
+        return NOT_ACTIVE;
       }
 
       if (name === LOAD_SKILL_TOOL_NAME) {
@@ -820,10 +844,7 @@ export async function createPluginSubagentRuntime(
                     ...invocation,
                     ...(asks && {
                       ...(invocation.message && { author: { agentId, sources: drawnOn() } }),
-                      signal: AbortSignal.any([
-                        asking.signal,
-                        ...(invocation.signal ? [invocation.signal] : []),
-                      ]),
+                      signal: whileAsking(invocation.signal),
                     }),
                     refuse(reason) {
                       refusal = reason;

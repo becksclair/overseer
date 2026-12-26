@@ -57,6 +57,14 @@ export class RequestRecord<T> {
     });
   }
 
+  /**
+   * All that this request did, oldest first, also in this run, for what the owner allows only once.
+   */
+  all() {
+    const { additions } = this.now();
+    return this.done.map(({ what, at }) => ({ what, hasOwnerAdded: at.additions < additions }));
+  }
+
   /** What an earlier run did that nobody has asked for again. */
   unasked(): T[] {
     return this.earlier().flatMap(({ what, repeat }) => (repeat === "unasked" ? [what] : []));

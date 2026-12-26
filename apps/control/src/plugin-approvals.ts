@@ -18,6 +18,7 @@ import type { ActionDetails } from "./action-review.ts";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
+import { untilAborted } from "./live-context-briefing.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { type MessageOnCard, messageOnCard } from "./message-on-card.ts";
@@ -31,6 +32,7 @@ import type {
   PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
+import { mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
@@ -97,7 +99,9 @@ export type PluginApprovalChange = {
   plugin: string;
   tool: string;
   sendsMessage: boolean;
-  /** Whom the message is for, in the plugin's words. */
+  /** It asks before the last click of a purchase, which the operator makes itself. */
+  isPurchase?: true;
+  /** Whom the message is for, in the plugin's words, or the shop and the total of a purchase. */
   to?: string;
   /** Only while the card waits. It is not kept with what became of the card. */
   message?: MessageOnCard;
@@ -184,6 +188,8 @@ const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
 /** After the run was cut off, nobody reports what the plugin answered. */
 const ANSWERED = "The plugin answered it without an error.";
 const UNTRACKED = "Overseer has no record of how it ended.";
+const CLICKED =
+  "That approval was for one click and is used up. Overseer cannot see whether the click was made or the order went through, so look for the order before anything else, and never click again for it.";
 
 /** The same for a tool of Overseer's own, which no plugin or worker answers for. */
 const OWN_BECAME: Partial<typeof BECAME> = {
@@ -192,6 +198,18 @@ const OWN_BECAME: Partial<typeof BECAME> = {
   refused: "It ended with an error. Whether it had done part of it is not known.",
   unknown: "How it ended is not known, so it may or may not have been done.",
 };
+
+/** Why the same purchase is not asked about twice. */
+export const ONE_CLICK =
+  "The owner already approved this order in this request, for one click, and has added nothing since, so they were not asked again. If you have not made that click yet, that approval still stands for it. If you have, or cannot tell, the order may have gone through.";
+
+/** The same for whoever has not got the approval: a helper, or the operator while a helper has it. */
+export const NOT_YOUR_CLICK =
+  "The owner already approved this order in this request, but for another job, and has added nothing since, so they were not asked again. That approval is for one click of that job and not for you. The order may have gone through, so find out what came of it. If that job has not made the click, it can hand the approval over.";
+
+/** For whoever asks for it in other words. Only a reader can tell whether it is the same order. */
+const inOtherWords = (shown: string) =>
+  ` That question was:\n\n${shown}\n\nIf yours is the same order in other words, do not ask again. If it is another one, for example with another item or delivery, ask again and say in \`changed\` what is different.`;
 
 /**
  * How far word of a card has got on the call that is up, if there is one that was to have it.
@@ -235,22 +253,28 @@ const askedOn = ({
   plugin,
   tool,
   sendsMessage,
+  isPurchase,
   to,
-}: Pick<OwnerCard, "plugin" | "tool" | "sendsMessage" | "to">) =>
-  sendsMessage
-    ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
-    : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+}: Pick<OwnerCard, "plugin" | "tool" | "sendsMessage" | "isPurchase" | "to">) =>
+  isPurchase
+    ? `one click for a purchase${to ? `, ${quotedLabel(to)}` : ""}`
+    : sendsMessage
+      ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
+      : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+
+const purchaseName = ({ shop, price }: { shop: string; price: string }) => `${price} at ${shop}`;
 
 /** What the card for a call asks, in the words the operator hears it in. */
 export const callAsks = (
-  { plugin, tool, message }: Parameters<PortableMcpCallAuthorization>[0],
+  { plugin, tool, message, purchase }: Parameters<PortableMcpCallAuthorization>[0],
   isNamed: boolean,
 ) =>
   askedOn({
     plugin,
     tool: tool.name,
     sendsMessage: Boolean(message),
-    to: isNamed && message ? recipients(message) : undefined,
+    ...(purchase && { isPurchase: true }),
+    to: isNamed ? (message ? recipients(message) : purchase && purchaseName(purchase)) : undefined,
   });
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
@@ -265,7 +289,9 @@ export function ownerCardBrief(card: OwnerCard): string {
     : "";
   const became =
     card.isUntracked && state === "approved"
-      ? UNTRACKED
+      ? card.isPurchase
+        ? CLICKED
+        : UNTRACKED
       : ((card.isOwnTool && OWN_BECAME[state]) ??
         (state === "done" && card.cutOff ? ANSWERED : BECAME[state]));
   return `At ${time} the owner approved ${what}. ${became}${unseen}`;
@@ -332,6 +358,19 @@ type Acted = {
   server: string;
   tool: string;
   matches: readonly string[];
+  /** Only for the last click of a purchase. */
+  purchase?: {
+    order: PurchaseOrder;
+    /** The order as the card showed it. */
+    shown: string;
+    approvalId: string | undefined;
+    /** The helper whose click it is, or else it is the operator's. */
+    worker: string | undefined;
+    /** It was handed over, and who has it now has not asked for it yet. */
+    isHanded?: boolean;
+    /** Who knows what the owner was asked, and so can say that another question is not the same. */
+    knownTo: Set<string | undefined>;
+  };
   state: "approved" | "declined" | AllowedCallOutcome;
 };
 
@@ -424,6 +463,12 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
+  /** The purchases that the owner is being asked about, each until its answer is on record. */
+  readonly #openOrders = new Set<{
+    scope: DaemonToolScope;
+    order: PurchaseOrder;
+    answered: Promise<PluginApprovalOutcome>;
+  }>();
   /** The time of the last approval. No two have the same, so it is known which came first. */
   #approvedAt = 0;
   readonly #store: ApprovedCardStore;
@@ -776,6 +821,7 @@ export class PluginApprovals {
       files,
       details,
       isOwnTool,
+      purchase,
       subject,
       refuse,
       answered,
@@ -795,18 +841,33 @@ export class PluginApprovals {
         withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
-      const to = message && recipients(message);
+      const to = message ? recipients(message) : purchase && purchaseName(purchase);
       const matches = matchesOf(subject, message, toolArgs);
       const own = [...matches, fingerprint({ args: toolArgs })];
-      const record = (state: "approved" | "declined") => {
+      const record = (state: "approved" | "declined", approvalId: string | undefined) => {
         if (tool.annotations?.readOnlyHint === true) return;
-        const call: Acted = { plugin, server, tool: tool.name, matches: own, state };
+        const call: Acted = {
+          plugin,
+          server,
+          tool: tool.name,
+          matches: own,
+          ...(purchase && {
+            purchase: {
+              order: purchase,
+              shown: purchase.shown,
+              approvalId,
+              worker: purchase.worker,
+              knownTo: new Set([purchase.worker]),
+            },
+          }),
+          state,
+        };
         acted.add(call);
         if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
       const settle = (outcome: PluginApprovalOutcome, approvalId?: string) => {
         const approved = outcome === "approved";
-        if (outcome === "approved" || outcome === "declined") record(outcome);
+        if (outcome === "approved" || outcome === "declined") record(outcome, approvalId);
         if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
@@ -831,9 +892,52 @@ export class PluginApprovals {
         });
         return approved;
       };
-      const same = madeEarlier({ plugin, server, tool }).findLast(({ what }) =>
-        shareOne(what.matches, own),
-      );
+      // Two jobs of one request can come to the same order at once. One card answers both.
+      for (const open of purchase ? this.#openOrders : []) {
+        if (open.scope !== scope || !mayBeSameOrder(open.order, purchase!)) continue;
+        const came = await untilAborted(open.answered, signal).catch(() => undefined);
+        if (!valid()) return settle("over");
+        if (came && came !== "approved" && came !== "declined" && came !== "withdrawn")
+          return settle(came);
+      }
+      const purchases = purchase ? acted.all().filter(({ what }) => what.purchase) : [];
+      const alike = purchases.filter(({ what }) => mayBeSameOrder(what.purchase!.order, purchase!));
+      // Two orders can cost the same. The click that waits for who asks comes before any other.
+      const last =
+        alike.findLast(({ what: { purchase: click } }) => {
+          return click!.isHanded && click!.worker === purchase!.worker;
+        }) ??
+        alike.findLast(({ what }) => shareOne(what.matches, own)) ??
+        alike.at(-1);
+      if (last && !last.hasOwnerAdded && valid()) {
+        const { state, matches: asked } = last.what;
+        const click = last.what.purchase!;
+        const isTheirs = click.worker === purchase!.worker;
+        if (state === "approved" && isTheirs && click.isHanded) {
+          click.isHanded = false;
+          // In its own words too, it is the same question from now on.
+          last.what.matches = [...asked, ...own];
+          click.knownTo.add(click.worker);
+          answered?.({
+            outcome: "approved",
+            ...(click.approvalId && { approvalId: click.approvalId }),
+            says: "The owner approved this order on a card before.",
+            handedOver: click.shown,
+          });
+          return true;
+        }
+        const isReworded = !shareOne(asked, own);
+        if (!isReworded || !purchase!.isChanged || !click.knownTo.has(purchase!.worker)) {
+          const approved = isTheirs ? ONE_CLICK : NOT_YOUR_CLICK;
+          const why = state === "declined" ? refusals.declined : approved;
+          refuse?.(isReworded ? why + inOtherWords(click.shown) : why);
+          click.knownTo.add(purchase!.worker);
+          return false;
+        }
+      }
+      const same = purchase
+        ? undefined
+        : madeEarlier({ plugin, server, tool }).findLast(({ what }) => shareOne(what.matches, own));
       if (same?.repeat === "unasked" && valid()) {
         const { state } = same.what;
         refuse?.(
@@ -882,15 +986,22 @@ export class PluginApprovals {
           destructive,
           ...display,
         },
-        reason: destructive
-          ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
-          : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
+        reason: purchase
+          ? `An order is about to be placed: ${shownLine(purchaseName(purchase), "a purchase")}. If you approve, the last button is clicked once. If you do not, nothing is bought.`
+          : isOwnTool
+            ? `This needs your approval.${destructive ? " It can change or remove something for good." : ""}`
+            : destructive
+              ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
+              : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
       if (same)
         candidate.reason +=
           same.what.state === "declined"
             ? " You declined exactly this before, in the same request."
             : " The same request already did exactly this once.";
+      const bought = purchases.filter(({ what }) => what.state === "approved");
+      if (bought.length)
+        candidate.reason += ` You already approved ${bought.map(({ what }) => shownLine(purchaseName(what.purchase!.order), "a purchase")).join(" and ")} in the same request. If that went through, this is another order.`;
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
@@ -924,6 +1035,7 @@ export class PluginApprovals {
         plugin: safePlugin,
         tool: safeTool,
         sendsMessage: withMessage,
+        ...(purchase && { isPurchase: true as const }),
         ...(to && { to }),
       };
       const others = this.cards(session, threadGeneration);
@@ -961,6 +1073,9 @@ export class PluginApprovals {
         if (now === "outdated_app" && options.ownerReturns?.()) return now;
         return now === "busy" ? "withdrawn" : "screen_lost";
       };
+      const answer = Promise.withResolvers<PluginApprovalOutcome>();
+      const openOrder = purchase && { scope, order: purchase, answered: answer.promise };
+      if (openOrder) this.#openOrders.add(openOrder);
       const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
         const finish = (result: PluginApprovalOutcome) => {
@@ -1033,10 +1148,29 @@ export class PluginApprovals {
         refresh();
         report("waiting");
       });
-      return settle(outcome, candidate.approvalId);
+      const isApproved = settle(outcome, candidate.approvalId);
+      if (openOrder) this.#openOrders.delete(openOrder);
+      answer.resolve(outcome);
+      return isApproved;
     };
     return Object.assign(authorize, {
       forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),
+      handOver({ approvalId, from, to }: { approvalId: string; from?: string; to?: string }) {
+        const held = acted
+          .all()
+          .find(
+            ({ what }) => what.state === "approved" && what.purchase?.approvalId === approvalId,
+          );
+        if (!held) return "This request has no approval of a purchase with that ID.";
+        if (held.hasOwnerAdded)
+          return "The owner has said something since that approval, so it cannot be handed over. Ask them again.";
+        const click = held.what.purchase!;
+        if (click.worker === to) return;
+        if (click.worker !== from)
+          return "That approval is another job's by now. Only that job can hand it over.";
+        click.worker = to;
+        click.isHanded = true;
+      },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown> }) {
         const calls = madeEarlier(call);
         const args = fingerprint({ args: call.arguments });
