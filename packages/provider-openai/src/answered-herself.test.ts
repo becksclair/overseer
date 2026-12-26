@@ -87,7 +87,7 @@ async function asked(
     /** All that she is given, in order. */
     reports: () =>
       socket.sent.flatMap(({ type, content }) =>
-        /^session\.\w+\.append$/.test(type) && content ? [String(content)] : [],
+        /^session\.\w+\.append$/.test(String(type)) && content ? [String(content)] : [],
       ),
     answer: (
       output: Record<string, unknown>,
