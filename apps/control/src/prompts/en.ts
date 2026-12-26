@@ -465,12 +465,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         const unshown = "They have not been shown this.";
         switch (state) {
           case "not_run":
-            return `Not sent: ${subject}. The owner had asked for exactly it, but it never reached the plugin. ${unshown} If they want another try, you can have a card put up for it.${say}`;
+            return `${sendsMessage ? "Not sent" : "Not done"}: ${subject}. The owner had asked for exactly it, but it never reached the plugin. ${unshown}${sendsMessage ? " If they want another try, you can have a card put up for it." : ""}${say}`;
           case "refused":
             return `The plugin answered with an error: ${subject}. ${why} ${unshown} What the plugin said is in the task's result.${say}`;
           case "unreadable":
           case "unknown":
-            return `Nobody knows whether it was sent: ${subject}. ${why} ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."} ${unshown} It is not tried again by itself, it could happen twice.${say}`;
+            return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}: ${subject}. ${why} ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."} ${unshown} It is not tried again by itself, it could happen twice.${say}`;
           default:
             return `The plugin has answered: ${subject}. ${why} What it said is in the task's result.`;
         }

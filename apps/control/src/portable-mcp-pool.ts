@@ -27,7 +27,7 @@ import {
   sendReviewOf,
   type ReviewedFiles,
 } from "./message-review.ts";
-import type { AskedMessages, OwnerAsked } from "./owner-asked.ts";
+import type { AskedByOwner, OwnerAsked } from "./owner-asked.ts";
 import {
   containsOnePasswordReference,
   OnePasswordError,
@@ -93,6 +93,10 @@ const validator = new CfWorkerJsonSchemaValidator();
 
 export type PluginToolPermissionDecision = "allow" | "require_approval";
 
+/** A tool that also says it can destroy something is not taken to only read. */
+const onlyReads = (hints: CachedMcpToolAnnotations | undefined): boolean =>
+  hints?.readOnlyHint === true && hints.destructiveHint !== true;
+
 /**
  * Evaluate whether a plugin MCP tool call can run immediately or must bubble up an approval card.
  * Tool annotations are hints only; daemon enablement, OAuth scopes, and this tier gate authority.
@@ -102,7 +106,7 @@ export function evaluatePluginToolPermission(
   annotations?: CachedMcpToolAnnotations,
 ): PluginToolPermissionDecision {
   if (tier === "full_access") return "allow";
-  if (annotations?.readOnlyHint === true) return "allow";
+  if (onlyReads(annotations)) return "allow";
   if (tier === "allow_low_risk") {
     // A send destroys nothing but cannot be taken back, so acting on the outside world always asks.
     if (annotations?.openWorldHint === true) return "require_approval";
@@ -117,8 +121,7 @@ export function evaluatePluginToolPermission(
  * its plugin. A hint that is missing says the opposite, as in the MCP specification.
  */
 const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
-  hints?.readOnlyHint === true ||
-  (hints?.destructiveHint === false && hints.openWorldHint === false);
+  onlyReads(hints) || (hints?.destructiveHint === false && hints.openWorldHint === false);
 
 /**
  * Filter out MCP Apps UI-only tools (`_meta.ui.visibility` contains `"app"` without `"model"`),
@@ -146,7 +149,7 @@ function toCachedTool(tool: Tool, note?: string): CachedMcpTool {
   const annotations: CachedMcpToolAnnotations | undefined = tool.annotations
     ? {
         ...(tool.annotations.readOnlyHint !== undefined && {
-          readOnlyHint: tool.annotations.readOnlyHint,
+          readOnlyHint: onlyReads(tool.annotations),
         }),
         ...(tool.annotations.destructiveHint !== undefined && {
           destructiveHint: tool.annotations.destructiveHint,
@@ -382,9 +385,9 @@ export type OwnerAnswer = {
   says: string;
   /** No card was shown. An approval of this order was handed over, and this is what it was for. */
   handedOver?: string;
-  /** They were not asked: it is exactly the message that they had asked for. */
+  /** They were not asked: it is exactly what they had asked for. */
   isAsked?: true;
-  /** Why they had to be asked although the job said that they had asked for the message. */
+  /** Why they had to be asked although the job said that they had asked for it. */
   doubt?: string;
 };
 
@@ -408,6 +411,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   author?: MessageAuthor;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
+  /** The plugin has other servers, which can offer a tool of the same name. */
+  isOneOfSeveral?: boolean;
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
   isOwnTool?: boolean;
   /**
@@ -461,8 +466,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   forThisRun?: ((asked?: OwnerAsked) => PortableMcpCallAuthorization) | undefined;
   /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */
   takesAsked?: boolean | undefined;
-  /** The messages that the owner asked for in the job that this is for. */
-  askedMessages?: (() => AskedMessages | undefined) | undefined;
+  /** What the owner asked for in the job that this is for. */
+  askedByOwner?: (() => AskedByOwner | undefined) | undefined;
   /**
    * Gives the one click of an approved purchase to another job of the same request, once. Only the
    * job that the owner answered can, because nobody else knows that the click was not made. Without
@@ -1206,7 +1211,7 @@ export class PortableMcpPool {
     signal: AbortSignal | undefined,
     meta?: Record<string, unknown>,
   ) {
-    if (conn.rawTools.get(review.tool)?.annotations?.readOnlyHint !== true)
+    if (!onlyReads(conn.rawTools.get(review.tool)?.annotations))
       throw new MessageReviewError("The plugin has no way to show this to the owner.");
     let shown;
     try {
@@ -1240,7 +1245,8 @@ export class PortableMcpPool {
     input: unknown,
     options: NonNullable<Parameters<PortableMcpPool["callTool"]>[3]>,
     again = false,
-    requestChanged = false,
+    /** What the owner's request had allowed before they changed it, and a card now has to. */
+    requestChanged?: "message" | "action",
   ): Promise<PortableMcpCallOutcome> {
     const parsedArgs = argsSchema.safeParse(input ?? {});
     if (!parsedArgs.success) throw new PortableMcpError("MCP arguments must be a JSON object.");
@@ -1354,7 +1360,7 @@ export class PortableMcpPool {
             permissionTier: installation.permissionTier,
             decision,
             ...(isCardForFollowUp && { isCardForFollowUp }),
-            ...(requestChanged && { requestChanged }),
+            ...(requestChanged && { requestChanged: true }),
             ...card.reviewed,
             ...(card.details && { details: card.details }),
             ...(card.subject && { subject: card.subject }),
@@ -1398,7 +1404,7 @@ export class PortableMcpPool {
 
     /** For a call that was held back. An approval is good for one try. */
     const notRun = (reason: string) =>
-      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? ` Nothing was sent or done. ${isAsked ? "The owner had asked for it and does not know yet that it came to nothing. Another try needs their answer on a card." : "The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card."}` : ""}`;
+      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? ` Nothing was sent or done. ${isAsked ? `The owner had asked for it and does not know yet that it came to nothing.${card.reviewed ? " Another try needs their answer on a card." : ""}` : "The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card."}` : ""}`;
     /** Throws unless the owner still allows this plugin, over the connection the call would use. */
     const stillEnabled = async () => {
       const latestGrant = this.#grants.get(id);
@@ -1478,12 +1484,18 @@ export class PortableMcpPool {
     }
 
     // A reconnect or a slow check of the connection can outlast the owner's instruction.
-    if (requestChanged && (isAsked || !card.reviewed))
+    if (requestChanged && (isAsked || (requestChanged === "message" && !card.reviewed)))
       throw new PortableMcpError(notRun("The owner's request changed before sending."));
+    // The owner's choice to be asked every time holds for what has not been sent yet.
+    if (isAsked && latestInstallation.permissionTier === "ask") {
+      ended.resolve("not_run");
+      return this.#callTool(id, toolName, input, options, true);
+    }
     if (stillAsked && !stillAsked()) {
       // The old permission cannot be used. Read the draft again and ask on a card, once.
       ended.resolve("not_run");
-      return this.#callTool(id, toolName, input, options, true, true);
+      const changed = card.reviewed ? "message" : "action";
+      return this.#callTool(id, toolName, input, options, true, changed);
     }
 
     // Once the owner has approved a message, stopping halfway would only hide whether it went out.

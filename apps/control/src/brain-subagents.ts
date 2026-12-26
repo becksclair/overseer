@@ -40,6 +40,7 @@ import {
 import { readPortableMcpSignIn, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
 import {
   awaitWithAbort,
+  evaluatePluginToolPermission,
   type PortableMcpCallAuthorization,
   type PortableMcpPool,
 } from "./portable-mcp-pool.ts";
@@ -70,7 +71,7 @@ import {
   type ModelAvailability,
   type ResolvedProfile,
 } from "./worker-profiles.ts";
-import { askedMessagesRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
+import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   forLaterReader,
   WORKER_REPORT_RULE,
@@ -161,6 +162,14 @@ const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
 
 const listPluginsArgsSchema = z.strictObject({
   include_disabled: z.boolean().optional(),
+});
+const listActionsArgsSchema = listPluginsArgsSchema.extend({
+  actions_of: z
+    .array(z.string().trim().min(1))
+    .optional()
+    .describe(
+      "Plugins of which you want the tools that ask the owner on a card, each with its arguments. Ask for them when the owner wants something done with one, and state the call in owner_asked.actions.",
+    ),
 });
 
 const HEARD_DETAILS =
@@ -581,7 +590,7 @@ function asWorkerInput<T extends { message: string; owner_asked?: OwnerAsked | u
   { owner_asked: asked, ...input }: T,
   authorize: PortableMcpCallAuthorization | undefined,
 ) {
-  const message = asked ? `${input.message}\n\n${askedMessagesRule(asked)}` : input.message;
+  const message = asked ? `${input.message}\n\n${askedRule(asked)}` : input.message;
   return { input: { ...input, message }, authorize: forWorker(authorize, asked) };
 }
 
@@ -612,7 +621,7 @@ function authorizeWorker(
   return Object.assign(authorize, {
     followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
       (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
-    askedMessages: () => (live()?.currentAuthorize ?? spawnedWith)?.askedMessages?.(),
+    askedByOwner: () => (live()?.currentAuthorize ?? spawnedWith)?.askedByOwner?.(),
   });
 }
 
@@ -1360,6 +1369,37 @@ export class BrainSubagentCoordinator {
     return results;
   }
 
+  /** The tools that show the owner a card each time, unless what they asked for is stated. */
+  async #actionsThatAsk(plugins: readonly PluginCatalogSummary[], signal?: AbortSignal) {
+    const { pool } = this.#options;
+    return Promise.all(
+      plugins.flatMap(({ name: plugin, enabled, permissionTier, mcpServers }) =>
+        mcpServers.map(async ({ name: server }) => {
+          const from = { plugin, ...(mcpServers.length > 1 && { server }) };
+          if (!enabled) return { ...from, error: "It is not enabled." };
+          if (permissionTier === "ask")
+            return { ...from, note: "The owner has set that this plugin asks every time." };
+          try {
+            const tools = await pool.listTools({ plugin, server }, signal && { signal });
+            return {
+              ...from,
+              tools: tools
+                .filter(
+                  ({ sendsMessage, annotations }) =>
+                    !sendsMessage &&
+                    annotations?.destructiveHint !== true &&
+                    evaluatePluginToolPermission(permissionTier, annotations) !== "allow",
+                )
+                .map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+            };
+          } catch (error) {
+            return { ...from, error: error instanceof Error ? error.message : String(error) };
+          }
+        }),
+      ),
+    );
+  }
+
   /** Structured introspection shared by Main Brain (`read_agent`) and Analysis Mode (`inspect_subagents`). */
   inspectSubagent(
     voiceSessionId: string,
@@ -1565,7 +1605,7 @@ export class BrainSubagentCoordinator {
     const sessionContext = sessionContextOf(params);
     const takesAsked = params.authorizePluginCall?.takesAsked === true;
     const sending = takesAsked
-      ? " For each message to send, put the recipient and the owner's exact text in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. Ask the worker to send. Overseer decides whether to show a card."
+      ? " For each message to send, put the recipient and the owner's exact text in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. Ask the worker to send. Overseer decides whether to show a card. The same field takes what they asked a plugin to do for themselves alone, such as an entry in their calendar."
       : " Ask the worker to send the message. A send tool that requires approval opens a card with the exact message and waits for the owner's answer.";
     const profiles = this.#filesResults(sessionId, sessionContext)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
@@ -1575,7 +1615,7 @@ export class BrainSubagentCoordinator {
         name: LIST_PLUGINS_TOOL_NAME,
         description:
           "List installed plugins/connectors on this daemon with live enablement, OAuth status, permission tier, skills, MCP servers, and any warm active subagents for this session. Always check this before assuming an external capability is unavailable.",
-        inputSchema: listPluginsArgsSchema,
+        inputSchema: takesAsked ? listActionsArgsSchema : listPluginsArgsSchema,
         validateRawArguments: true as const,
       },
       {
@@ -1658,18 +1698,28 @@ export class BrainSubagentCoordinator {
         }
 
         if (name === LIST_PLUGINS_TOOL_NAME) {
-          const parsed = listPluginsArgsSchema.safeParse(rawArgs ?? {});
+          const parsed = (takesAsked ? listActionsArgsSchema : listPluginsArgsSchema).safeParse(
+            rawArgs ?? {},
+          );
           if (!parsed.success) return { kind: "denied", reason: "Invalid list_plugins arguments." };
           const plugins = await this.listPlugins(sessionId, threadGeneration, {
             includeDisabled: parsed.data.include_disabled ?? true,
             ...sessionContext,
           });
+          const { actions_of: actionsOf } = parsed.data as z.infer<typeof listActionsArgsSchema>;
+          const actions =
+            actionsOf &&
+            (await this.#actionsThatAsk(
+              plugins.filter((plugin) => actionsOf.includes(plugin.name)),
+              call.signal,
+            ));
           return {
             kind: "untrusted",
             source: "portable-mcp",
             sourceLabels: [],
             data: {
               plugins,
+              ...(actions && { actions }),
               // Read right before a worker is briefed, and "let me see it first" is easily taken
               // for "only draft it", which shows the owner nothing.
               showingAMessageToTheOwner: `Saving a draft shows the owner nothing.${sending} Without a tool that supports approval, or with full_access, it can go out at once, so if they asked to check it, have the worker return the text and read it to them.`,
