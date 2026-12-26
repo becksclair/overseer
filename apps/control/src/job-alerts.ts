@@ -9,11 +9,11 @@ import {
 import type { JobJudge } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
 import { saveJobItem } from "./job-items.ts";
-import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { isHiddenReply, isHiddenTask, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
 import { wholeReply } from "./voice-note.ts";
-import type { SaidOnCall } from "./worker-results.ts";
+import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 
 /**
  * How long an open app gets to report that the owner has the result in front of them. Somebody who
@@ -65,6 +65,8 @@ export type JobWorkers = {
     /** Whether the owner has heard it on a call. */
     said: SaidOnCall;
     text: string;
+    /** The complete report for the Brain, including references and later corrections. */
+    report?: ResultItem;
     sources: Sources;
   }>;
 };
@@ -82,9 +84,12 @@ const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
       ? "failed"
       : "finished";
 
-/** Her last words on a call are judged after it, so what they heard can still change. */
+/** The words, their sources and what the owner heard can change before delivery.
+ * Accepting the report changes toldAt without changing any of those facts. */
 const stateOf = (finished: JobWorkers["finished"]) =>
-  JSON.stringify(finished.map(({ text, said }) => [text, said]));
+  JSON.stringify(
+    finished.map(({ at, text, said, report, sources }) => [at, text, said, report, sources]),
+  );
 
 type JobAlertsOptions = {
   ledger: Ledger;
@@ -104,8 +109,8 @@ type JobAlertsOptions = {
   itemSources?: (item: PhoneInboxItem) => Sources | undefined;
   /** Whether a watch has told the owner that the work of an inbox item ended. */
   isToldByWatch?: (dedupeKey: string) => boolean;
-  /** The thread of the job has what its workers found now. */
-  given?: (sessionId: string, taskId: string) => void;
+  /** The thread received this exact report, as it was when the offer was made. */
+  given?: (report: ResultItem, at: string) => void;
   /** Decides which devices the saved outcome alerts, before any of them is woken. */
   onSaved?: (sessionId: string, dedupeKey: string) => void;
   onError?: (error: unknown) => void;
@@ -155,7 +160,8 @@ export class JobAlerts {
   /** She is to tell the owner of this inbox item, which alerts nobody until then. */
   tellItem(sessionId: string, dedupeKey: string): void {
     this.track(sessionId, itemAlert(dedupeKey));
-    this.changed(sessionId, itemAlert(dedupeKey));
+    // Begin delivery only after the inbox transaction commits.
+    queueMicrotask(() => this.changed(sessionId, itemAlert(dedupeKey)));
   }
 
   /**
@@ -338,8 +344,11 @@ export class JobAlerts {
     // model can tell. Without words on a call, a failure leaves nothing to decide.
     const isOpen = said.length > 0 || asked.length > 0 || later.length > 0 || !hasFailed;
     // After a Reset no model reads the job or the words around it. The owner is rather told twice.
+    const workerSources = joinSources(later.map(({ sources }) => sources));
+    const isReadable = () =>
+      !isHiddenTask(this.#database, sessionId, key) && workerSources !== "kept-out";
     const verdict =
-      cleared.at >= since || !isOpen
+      cleared.at >= since || !isOpen || !isReadable()
         ? undefined
         : await this.options.judge?.(
             {
@@ -372,18 +381,19 @@ export class JobAlerts {
         later.length ? undefined : terminalSequence,
         priority,
         toldThrough,
+        later.length ? workerSources : undefined,
       );
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     if (!later.length || !this.options.tell || this.#isCleared(row)) return settle(save);
-    const isReadable = later.every(({ sources }) => sources !== "kept-out");
     const about = this.#request(row);
     // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
-    const outcome = [hasFailed && wholeReply(answer, forVoice), ...later.map(({ text }) => text)]
-      .filter(Boolean)
-      .join("\n\n");
+    const outcome = (reports: string[]) =>
+      [hasFailed && wholeReply(answer, forVoice), ...reports].filter(Boolean).join("\n\n");
     const stillOpen = workers.running
       ? "Another part of it waits for the owner to answer a card."
       : undefined;
+    const readable = isReadable();
+    const offered = stateOf(workers.finished);
     this.options.tell({
       // What follows once the card is answered is told as work of its own.
       id: toldThrough ? `${key}:${toldThrough}` : key,
@@ -391,26 +401,31 @@ export class JobAlerts {
       taskId: key,
       about,
       status,
-      outcome,
-      forCall: [`${about}: ${outcome}`, stillOpen].filter(Boolean).join("\n\n"),
+      outcome: outcome(later.map(({ text, report }) => report?.text ?? text)),
+      forCall: [`${about}: ${outcome(later.map(({ text }) => text))}`, stillOpen]
+        .filter(Boolean)
+        .join("\n\n"),
       ...(stillOpen && { stillOpen }),
       ...(later.some((result) => result.said === "partly") && {
         heardBefore: "They may have heard some of this on a call already, but perhaps not all.",
       }),
-      ...(isReadable && { sources: joinSources(later.map(({ sources }) => sources)) }),
+      ...(readable && { sources: workerSources }),
       isUntold: () => {
         const now = readWorkers();
         return (
+          readable === isReadable() &&
           now.running === workers.running &&
           now.onCard === workers.onCard &&
           !callActive(sessionId) &&
-          stateOf(now.finished) === stateOf(workers.finished) &&
+          stateOf(now.finished) === offered &&
           // What was said on a call since then may have told it, which the next check finds out.
           this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared).length === said.length &&
           this.#isOpen(row)
         );
       },
-      given: () => this.options.given?.(sessionId, key),
+      given: () => {
+        for (const { report } of later) if (report) this.options.given?.(report, checkedAt);
+      },
       settle: (as) =>
         settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined)),
     });
@@ -463,8 +478,17 @@ export class JobAlerts {
       // Nobody recorded what the goal of an errand was written from.
       forCall: errand ? outcome : `${title}: ${outcome}`,
       ...(sources && sources !== "kept-out" && { sources }),
-      isUntold: () =>
-        this.#isOpen(row) && store.unreadInboxItem(dedupeKey)?.summary === summary && !isTold(),
+      isUntold: () => {
+        const current = store.unreadInboxItem(dedupeKey);
+        return (
+          this.#isOpen(row) &&
+          !!current &&
+          current.summary === summary &&
+          current.title === title &&
+          !isTold() &&
+          JSON.stringify(this.options.itemSources?.(current)) === JSON.stringify(sources)
+        );
+      },
       settle,
     };
     if (this.options.isOutOfReach?.(work)) return settle("alert");
@@ -509,8 +533,10 @@ export class JobAlerts {
     eventSequence?: number,
     priority?: "normal",
     after?: string | null,
+    sources?: Sources,
   ) {
     const dedupeKey = `job:${key}:${eventSequence ?? (after ? `workers:${after}` : "workers")}`;
+    if (sources) recordSources(this.#database, sessionId, dedupeKey, sources);
     saveJobItem(this.options.ledger.phoneErrands, {
       sessionId,
       dedupeKey,

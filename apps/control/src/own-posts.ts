@@ -486,7 +486,12 @@ export class OwnPosts {
       this.#forget(work);
       note("own_post.failed", { session: work.sessionId, work: work.id, reason });
       try {
-        this.options.transaction(() => work.isUntold() && work.settle("alert"));
+        let stale = false;
+        this.options.transaction(() => {
+          if (work.isUntold()) work.settle("alert");
+          else stale = true;
+        });
+        if (stale) this.options.recheck(work.sessionId);
       } catch (error) {
         this.options.onError?.(error);
       }

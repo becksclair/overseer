@@ -170,37 +170,51 @@ describe("a delegated job", () => {
     expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: RESULT }]);
   });
 
-  test("the judge of a later job gets no words of a call that had a Reset", async () => {
-    using timers = stoppedClock();
-    const job = await delegated();
-    await job.finish();
-    await until(() => job.openAiRealtime.outputs.length > 0);
-    await timers.pass(1);
-    job.inbox.socket.send(JSON.stringify(resetCommand("voice-1", job.session.connectionEpoch)));
-    await until(() => job.runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
-    await timers.pass(1);
-    await job.runtime.handleOpenAiFunctionCall({
-      voiceSessionId: "voice-1",
-      providerSessionId: "rtc_voice_1",
-      providerCallId: "after-the-reset",
-      name: "delegate_to_operator",
-      instruction: "Order tulips",
-    });
-    // A Reset gives the session a new thread.
-    const thread = () => [...job.operators.operators.values()].at(-1)!;
-    await until(() => thread() !== job.operator && thread().actions.length === 1);
-    // The call still knows what was cleared, and repeats it.
-    job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
-    // A look in that call leaves no placeholder either: all of the call is left out first.
-    job.says("On your screen it says 90.", 2_000, "assistant", { sources: "kept-out" });
-    job.says("Hotel Sol it is.", 3_000, "user");
-    operatorReply(thread(), "tulips", "The tulips are ordered.");
-    operatorFinish(thread(), "tulips-done");
-    await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
-    await job.hangUp();
-    await timers.until(() => open(job.runtime.ledger) === 0);
-    expect(job.judged).toMatchObject([{ request: "Order tulips", said: [], asked: [] }]);
-  });
+  test.each(["typed", "delegated"])(
+    "the judge of a later %s job gets no words of a call that had a Reset",
+    async (kind) => {
+      using timers = stoppedClock();
+      const job = await delegated();
+      await job.finish();
+      await until(() => job.openAiRealtime.outputs.length > 0);
+      await timers.pass(1);
+      job.inbox.socket.send(JSON.stringify(resetCommand("voice-1", job.session.connectionEpoch)));
+      await until(() => job.runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      await timers.pass(1);
+      if (kind === "typed")
+        job.inbox.socket.send(
+          JSON.stringify({
+            ...taskCommand("voice-1", job.session.connectionEpoch, "flowers"),
+            taskId: "task-flowers",
+            payload: { instruction: "Order tulips" },
+          }),
+        );
+      else
+        await job.runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: "after-the-reset",
+          name: "delegate_to_operator",
+          instruction: "Order tulips",
+        });
+      // A Reset gives the session a new thread.
+      const thread = () => [...job.operators.operators.values()].at(-1)!;
+      await until(() => thread() !== job.operator && thread().actions.length === 1);
+      // The call still knows what was cleared, and repeats it.
+      job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
+      // A look in that call leaves no placeholder either: all of the call is left out first.
+      job.says("On your screen it says 90.", 2_000, "assistant", { sources: "kept-out" });
+      job.says("Hotel Sol it is.", 3_000, "user");
+      operatorReply(thread(), "tulips", "The tulips are ordered.");
+      operatorFinish(thread(), "tulips-done");
+      await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
+      await job.hangUp();
+      await timers.until(() => open(job.runtime.ledger) === 0);
+      // The ongoing call can also repeat the cleared words in the request it delegates.
+      if (kind === "delegated") expect(job.judged).toEqual([]);
+      else expect(job.judged).toMatchObject([{ request: "Order tulips", said: [], asked: [] }]);
+    },
+  );
 
   test("alerts if the call ended before she got to the result", async () => {
     const job = await delegated();
@@ -525,6 +539,7 @@ async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => voi
     finished: [],
   };
   const said: string[][] = [];
+  const received: string[] = [];
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
@@ -536,13 +551,14 @@ async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => voi
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
     ...(tell && { tell }),
+    given: ({ key }) => received.push(key),
     onError: (error) => {
       throw error;
     },
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, workers, alerts, said };
+  return { ledger, workers, alerts, said, received };
 }
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
@@ -775,15 +791,17 @@ describe("a job that left work to background workers", () => {
 
   test("leaves out what the owner has heard on a call, and says what they may have heard", async () => {
     const offered: EndedWork[] = [];
-    const { ledger, workers, alerts, said } = await handedOn(undefined, (work) =>
+    const { ledger, workers, alerts, said, received } = await handedOn(undefined, (work) =>
       offered.push(work),
     );
     workers.running = false;
+    const replies = ["Hotel Luna has no rooms.", "Hotel Sol has two.", "Hotel Mar is closed."];
     const hear = (...heard: SaidOnCall[]) =>
       (workers.finished = heard.map((of, index) => ({
         at: later(index),
-        text: ["Hotel Luna has no rooms.", "Hotel Sol has two.", "Hotel Mar is closed."][index]!,
+        text: replies[index]!,
         said: of,
+        report: { key: String(index), text: replies[index]!, number: 1 },
         sources: [],
       })));
     hear("yes", "partly", "no");
@@ -793,6 +811,8 @@ describe("a job that left work to background workers", () => {
       return offered.at(-1)!;
     };
     const first = await offer(1);
+    first.given?.();
+    expect(received).toEqual(["1", "2"]);
     expect(first.outcome).toBe("Hotel Sol has two.\n\nHotel Mar is closed.");
     expect(first.heardBefore).toContain("may have heard some of this on a call");
     expect(said.flat().join()).not.toContain("Luna");

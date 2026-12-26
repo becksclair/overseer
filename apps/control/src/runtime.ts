@@ -348,7 +348,6 @@ import {
   ambientSources,
   lentSources,
   clearTurn,
-  codingWorkSources,
   recordedSources,
   recordSources,
   snapshotSources,
@@ -376,7 +375,7 @@ import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
-import { codingEnd, codingThreadOf, isEndToldByWatch } from "./worker-jobs.ts";
+import { codingEnd, codingResultSources, isEndToldByWatch } from "./worker-jobs.ts";
 import {
   type ResultItem,
   answerId,
@@ -5954,16 +5953,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     isOutOfReach: (work) => isOwnerOnCall() && callsFor(work).length === 0,
     itemSources: ({ errandId, dedupeKey, sessionId }) => {
       if (errandId) return from("phone");
-      const threadId = codingThreadOf(ledger.database, dedupeKey);
-      return threadId && sessionId
-        ? codingWorkSources(ledger.database, sessionId, threadId)
-        : undefined;
+      return sessionId ? codingResultSources(ledger.database, sessionId, dedupeKey) : undefined;
     },
     isToldByWatch: (dedupeKey) => isEndToldByWatch(ledger.database, dedupeKey),
-    given: (sessionId, jobId) => {
-      const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-      if (generation) options.brainSubagents?.jobGiven(sessionId, generation, jobId);
-    },
+    given: (report, at) => options.brainSubagents?.results.tell(report, at),
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),

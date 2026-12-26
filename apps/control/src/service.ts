@@ -4768,7 +4768,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "Owner access required", 403);
         const store = ledger.phoneErrands;
         if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
-          return privateJson(store.getInboxSnapshot());
+          return privateJson(
+            withoutItems(store.getInboxSnapshot(), (item) => !cardAlerts.mayShow(item)),
+          );
         }
         if (request.method !== "POST")
           return errorResponse("method_not_allowed", "Unexpected method", 405);
@@ -6697,12 +6699,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                const isAlertElsewhere = (item: PhoneInboxItem) =>
-                  item.state === "unread" &&
-                  alertedCard(item) !== undefined &&
-                  !cardAlerts.isFor(item, deviceId);
+                const leaveOut = (item: PhoneInboxItem) =>
+                  !cardAlerts.mayShow(item, deviceId) ||
+                  (item.state === "unread" &&
+                    alertedCard(item) !== undefined &&
+                    !cardAlerts.isFor(item, deviceId));
                 for (const part of splitInboxSnapshot(
-                  withoutItems(store.getInboxSnapshot(), isAlertElsewhere),
+                  withoutItems(store.getInboxSnapshot(), leaveOut),
                 ))
                   send({
                     ...envelope,

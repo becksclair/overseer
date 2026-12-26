@@ -22,6 +22,7 @@ import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import { type MayWrite, OwnPosts } from "./own-posts.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { everyCommit } from "./test-support.ts";
+import { WorkerResultStore } from "./worker-results.ts";
 import { helperSource, recordedSources, recordSources } from "./source-labels.ts";
 import {
   type Call,
@@ -115,6 +116,21 @@ const ended = ({ ledger }: Awaited<ReturnType<typeof startTypedWork>>) =>
   ledger.database.query("SELECT 1 FROM brain_worker_runs WHERE finished_at IS NOT NULL").all()
     .length;
 
+function fileReport(ledger: Ledger) {
+  const store = new WorkerResultStore(ledger.database);
+  const { seq } = ledger.database
+    .query<{ seq: number }, []>("SELECT seq FROM brain_worker_runs")
+    .get()!;
+  expect(
+    store.file(
+      seq,
+      { outcome: "answered", decision: "The bakery opens at nine.", reference: "Menu Q77K23" },
+      [],
+    ),
+  ).toBeUndefined();
+  return store;
+}
+
 describe("a worker that finishes while the owner is away", () => {
   test("reaches the chat once in her own words, with an alert", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
@@ -164,6 +180,54 @@ describe("a worker that finishes while the owner is away", () => {
     const desk = await work.owner("mac");
     await desk.say("thanks", "Thanks", [], []);
     expect(areNamed(recordedSources(work.ledger.database, "mac", "task-thanks"))).toBeTrue();
+  });
+
+  test("the Brain gets the full report that counts as told", async () => {
+    const { work, leaves, finish, turns, open } = await asked();
+    await leaves();
+    const store = fileReport(work.ledger);
+    work.follow([writes("The bakery opens at nine.")]);
+    finish();
+    await until(() => open().length === 0);
+    expect(lastBlock(turns()[0]!.text)).toContain("Q77K23");
+    expect(store.told("mac/1")[0]?.text).toContain("Q77K23");
+  });
+
+  test("a withheld message and its request stay off another device's inbox", async () => {
+    const { work, desk, finish, leaves, posts, open } = await asked();
+    const secret = task("mac", desk.socket.epoch, "secret", "Remember my marzipan submarine");
+    desk.socket.send({ ...secret, ingestionPolicy: "exclude" });
+    await until(() => work.state("secret") === "completed");
+    work.ledger.conversation.withhold("mac");
+    await leaves();
+    work.follow([writes("The bakery opens at nine, marzipan submarine.")]);
+    finish();
+    await until(() => posts().length === 1 && open().length === 0);
+    const root = "http://127.0.0.1:" + work.runtime.port;
+    const path = root + "/v1/settings/phone-line";
+    const {
+      revision,
+      hasOwnerPassphrase: _,
+      updatedAt: __,
+      ...rest
+    } = await (await fetch(path)).json();
+    const update = await fetch(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...rest,
+        outboundCompanionDeviceId: "phone",
+        expectedRevision: revision,
+      }),
+    });
+    expect(update.status).toBe(200);
+    expect(await (await fetch(root + "/v1/phone-inbox")).text()).toContain("marzipan submarine");
+    const pocket = await work.owner("pocket", "phone");
+    pocket.socket.send({ type: "phone_inbox.request", requestId: "probe", action: "get" });
+    const found = () => pocket.socket.messages.find((m) => m.requestId === "probe");
+    await until(() => !!found());
+    expect(found()!.ok).toBe(true);
+    expect(JSON.stringify(found())).not.toContain("marzipan submarine");
   });
 
   test("stays out of what others are told if her thread holds something private", async () => {
@@ -364,12 +428,19 @@ describe("a worker that finishes while the owner is away", () => {
   });
 
   test("is left to the inbox if it may repeat what stays out of memory", async () => {
-    const { work, finish, leaves, posts, items, open, turns } = await asked();
+    const judged: string[] = [];
+    const { work, finish, leaves, posts, items, open, turns } = await asked({
+      judgeJob: async (input) => {
+        judged.push(input.result);
+        return { told: false, stands: "done" };
+      },
+    });
     await leaves();
     const [worker] = work.ledger.subagents.listForSession("mac");
     recordSources(work.ledger.database, "mac", helperSource(worker!.agentId), "kept-out");
     finish();
     await until(() => open().length === 0);
+    expect(judged).toEqual([]);
     expect([posts(), turns()]).toEqual([[], []]);
     expect(items()).toMatchObject([{ priority: "high", state: "unread" }]);
   });
@@ -816,6 +887,32 @@ async function calling(patience = 60_000) {
 }
 
 describe("during a call on another device", () => {
+  test.each(["filed", "unfiled"])(
+    "checks the %s worker's sources again at the pause",
+    async (kind) => {
+      const { work, line, ends, isGiven } = await calling();
+      if (kind === "filed") fileReport(work.ledger);
+      ends();
+      await isGiven();
+      const [worker] = work.ledger.subagents.listForSession("mac");
+      recordSources(work.ledger.database, "mac", helperSource(worker!.agentId), "kept-out");
+      work.ledger.conversation.withhold("mac");
+      expect(line.pause()).toBe("");
+    },
+  );
+
+  test("checks the coding thread's sources again at the pause", async () => {
+    const line = new Speaking();
+    const { work, ends } = await codingJob({ openAiRealtime: line });
+    const pocket = await work.owner("pocket", "phone");
+    await openCall(work.runtime, "pocket", pocket.socket.epoch);
+    await ends();
+    await until(() => line.nudges.length > 0);
+    recordSources(work.ledger.database, "mac", "task-code", "kept-out");
+    work.ledger.conversation.withhold("mac");
+    expect(line.pause()).toBe("");
+  });
+
   test("she tells them there, and nothing more comes once they have heard it", async () => {
     const { line, ends, isGiven, hangUp, posts, items, open, turns } = await calling();
     ends();
