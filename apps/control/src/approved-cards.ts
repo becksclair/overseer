@@ -15,6 +15,7 @@ type CardRow = {
   state: OwnerCard["state"];
   since: number;
   matches: string;
+  addresses: string | null;
   is_own_tool: number;
   is_untracked: number;
   is_asked: number;
@@ -68,6 +69,7 @@ export class ApprovedCardStore {
         state TEXT NOT NULL,
         since INTEGER NOT NULL,
         matches TEXT NOT NULL,
+        addresses TEXT,
         is_own_tool INTEGER NOT NULL,
         is_untracked INTEGER NOT NULL,
         is_asked INTEGER NOT NULL DEFAULT 0,
@@ -78,6 +80,7 @@ export class ApprovedCardStore {
       CREATE INDEX IF NOT EXISTS approved_cards_session ON approved_cards (voice_session_id);
     `);
     const has = database.query("SELECT 1 FROM pragma_table_info('approved_cards') WHERE name = ?");
+    if (!has.get("addresses")) database.run("ALTER TABLE approved_cards ADD COLUMN addresses TEXT");
     if (!has.get("is_asked"))
       database.run("ALTER TABLE approved_cards ADD COLUMN is_asked INTEGER NOT NULL DEFAULT 0");
   }
@@ -115,9 +118,9 @@ export class ApprovedCardStore {
       .query(`
         INSERT INTO approved_cards (
           approval_id, voice_session_id, thread_generation, task_id, plugin, tool, sends_message,
-          recipient, approved_at, state, since, matches, is_own_tool, is_untracked, is_asked,
+          recipient, approved_at, state, since, matches, addresses, is_own_tool, is_untracked, is_asked,
           cut_off, told, told_on_call
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         card.approvalId,
@@ -132,6 +135,7 @@ export class ApprovedCardStore {
         card.state,
         card.since,
         JSON.stringify(card.matches),
+        card.addresses ? JSON.stringify(card.addresses) : null,
         Number(card.isOwnTool ?? false),
         Number(card.isUntracked ?? false),
         Number(card.isAsked ?? false),
@@ -178,6 +182,7 @@ const toCard = (row: CardRow): OwnerCard => ({
   state: row.state,
   since: row.since,
   matches: JSON.parse(row.matches) as string[],
+  ...(row.addresses && { addresses: JSON.parse(row.addresses) as string[] }),
   ...(row.is_own_tool === 1 && { isOwnTool: true }),
   ...(row.is_untracked === 1 && { isUntracked: true }),
   ...(row.is_asked === 1 && { isAsked: true }),

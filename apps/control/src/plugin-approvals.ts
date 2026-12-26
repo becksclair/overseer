@@ -137,6 +137,8 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier" | "messag
    * it says or does, and one before it is of the draft, which can say something else by then.
    */
   matches: readonly string[];
+  /** Address fingerprints, separate because two messages to the same person can be different. */
+  addresses?: readonly string[];
   /**
    * The state in which the operator last heard of it, and when. `by` is the prompt's command or the
    * tool call that carried it there, and `isInDoubt` says that the thread may not have it: it is
@@ -889,16 +891,41 @@ export class PluginApprovals {
       // A new task, a renamed contact or another send tool does not undo a delivery.
       // A saved draft ID alone is insufficient: the owner may have changed the text.
       const deliveries = message ? matches.slice(subject ? 1 : 0) : [];
-      const earlierDelivery = (cards: readonly OwnerCard[]) => {
+      const addresses = message ? recipientKeys(message).map(fingerprint) : [];
+      type Delivery = OwnerCard | "possible" | undefined;
+      const earlierDelivery = (cards: readonly OwnerCard[]): Delivery => {
         let sent: OwnerCard | undefined;
+        const possible = new Set<string>();
+        // Approval order matters. Only a later retry that the owner approved and that
+        // succeeded settles an error or unknown outcome for the same address and text.
         for (const card of cards) {
           if (!card.sendsMessage || !shareOne(card.matches, deliveries)) continue;
-          // Even an error response can follow delivery. No later request can resolve that doubt.
-          if (isUnclear(card) || card.state === "approved" || card.state === "refused")
-            return "possible";
-          if (card.state === "done" && (!sent || card.since >= sent.since)) sent = card;
+          if (card.state === "approved") return "possible";
+          if (isUnclear(card) || card.state === "refused") {
+            // The final fingerprint includes the display name. Rely on it only on an
+            // older ledger without the address-and-text fingerprints.
+            const shared = deliveries.slice(0, -1).filter((key) => card.matches.includes(key));
+            for (const key of shared.length ? shared : deliveries.slice(-1)) possible.add(key);
+          } else if (card.state === "done") {
+            if (!card.isAsked) {
+              for (const key of card.matches) possible.delete(key);
+            }
+            if (!sent || card.since >= sent.since) sent = card;
+          }
         }
-        return sent;
+        return possible.size ? "possible" : sent;
+      };
+      // Without a statement, another wording could be another try at the same request.
+      // Never show the judge words that have already led to a delivery to this address.
+      const beforeRequest = (cards: readonly OwnerCard[]): Delivery => {
+        let latest: Delivery = earlierDelivery(cards);
+        if (!asked?.fromDraft || latest === "possible") return latest;
+        for (const card of cards) {
+          if (!card.addresses || !shareOne(card.addresses, addresses)) continue;
+          if (card.state === "approved") return "possible";
+          if (card.state === "done" && (!latest || card.since >= latest.since)) latest = card;
+        }
+        return latest;
       };
       const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined") => {
@@ -984,7 +1011,7 @@ export class PluginApprovals {
       else if (message && asked && stated && !same && !acted.isOwnerSilent) {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated.differs;
-        const previous = earlierDelivery(this.#everywhere(session));
+        const previous = beforeRequest(this.#everywhere(session));
         const confirmed = previous && previous !== "possible" ? previous : undefined;
         if (asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
@@ -1002,7 +1029,7 @@ export class PluginApprovals {
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
         if (!doubt) {
           const tries = this.#everywhere(session);
-          const earlier = earlierDelivery(tries);
+          const earlier = beforeRequest(tries);
           // Only a fresh request, judged solely on words after a confirmed delivery, can
           // send the same text again. A delivery during the check invalidates that decision.
           if (
@@ -1014,13 +1041,14 @@ export class PluginApprovals {
               ? "Comprueba si quieres volver a enviarlo."
               : "Check whether you want to send this again.";
         }
-        if (!doubt) doubt = this.#claim(scope, message, stated.asked, true, callOutcome);
+        if (!doubt)
+          doubt = this.#claim(scope, message, stated.asked, true, callOutcome, asked.fromDraft);
         if (!doubt) {
           const now = Date.now();
           this.#approvedAt = Math.max(now, this.#approvedAt + 1);
           const change = { ...about, isAsked: true } as const;
           const times = { at: this.#approvedAt, since: now };
-          const sent: OwnerCard = { ...change, matches, ...times, state: "approved" };
+          const sent: OwnerCard = { ...change, matches, addresses, ...times, state: "approved" };
           this.#addCard(sent);
           this.#save(sent, "add");
           this.#reviewWaiting();
@@ -1116,7 +1144,14 @@ export class PluginApprovals {
       if (!first || !repeat || !done) return settle("unshowable");
 
       const since = Date.now();
-      const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
+      const shown: OwnerCard = {
+        ...about,
+        matches,
+        ...(message && { addresses }),
+        at: since,
+        since,
+        state: "waiting",
+      };
       // What was done before the card went up, the owner knew when they asked for it again.
       const wasDone = new Set(this.#before(shown).filter(({ state }) => state === "done"));
       const says = { ...shown, matches: matches.slice(-1) };
@@ -1167,7 +1202,8 @@ export class PluginApprovals {
           if (result === "approved") {
             const now = Date.now();
             this.#approvedAt = Math.max(now, this.#approvedAt + 1);
-            if (message) this.#claim(scope, message, stated?.asked, false, callOutcome);
+            if (message)
+              this.#claim(scope, message, stated?.asked, false, callOutcome, asked?.fromDraft);
             if (stated && settlesRecipient && showsMessageReasons) asked?.approved(stated, plugin);
             // Without an outcome to wait for, the operator makes the call itself and sees it.
             const isOwn = !callOutcome;
@@ -1180,7 +1216,14 @@ export class PluginApprovals {
           } else {
             // Record a refusal before handing control back to any other worker.
             if (result === "declined" && message)
-              this.#claim(scope, message, stated?.asked, false, Promise.resolve("not_run"));
+              this.#claim(
+                scope,
+                message,
+                stated?.asked,
+                false,
+                Promise.resolve("not_run"),
+                asked?.fromDraft,
+              );
             this.#cards.set(
               session,
               (this.#cards.get(session) ?? []).filter((card) => card !== shown),
@@ -1276,12 +1319,17 @@ export class PluginApprovals {
     asked: StatedMessage | undefined,
     isOnlyIfNew: boolean,
     outcome: Promise<AllowedCallOutcome> | undefined,
+    fromDraft = false,
   ): string | undefined {
     const session = this.ledger.actionSession(sessionId);
     if (!session) return "That conversation is gone.";
     const ofRequest = `request-message:${sessionId}:${taskId}:`;
     const sentTo = recipientKeys(message).map((key) => `${ofRequest}to:${fingerprint(key)}:`);
+    // A worker cannot mint another permission by paraphrasing the draft. The marker
+    // also blocks a later handoff that supplies a statement for the same recipient.
+    const single = sentTo.map((prefix) => prefix + "single");
     const ids = [
+      ...(fromDraft ? single : []),
       ...sentTo.map((prefix) => prefix + fingerprint(contentKey(message))),
       ...(asked ? [`${ofRequest}asked:${fingerprint(statementKey(asked))}`] : []),
     ];
@@ -1305,21 +1353,23 @@ export class PluginApprovals {
     const isTaken = (id: string) =>
       database.query("SELECT 1 FROM command_receipts WHERE command_id = ?").get(id) !== null;
     // An ID sorts between its prefix and that with the character after the colon.
-    const isOpen = (prefix: string) =>
+    const blocksRecipient = (prefix: string) =>
       database
         .query(
-          "SELECT 1 FROM command_receipts WHERE command_id > ? AND command_id < ? AND state = 'indeterminate'",
+          "SELECT 1 FROM command_receipts WHERE command_id > ? AND command_id < ? AND (? OR state = 'indeterminate')",
         )
-        .get(prefix, `${prefix.slice(0, -1)};`) !== null;
+        .get(prefix, `${prefix.slice(0, -1)};`, Number(fromDraft)) !== null;
     let claimed: DaemonApprovalCommand[] = [];
     let refusal: string | undefined;
     try {
       database
         .transaction(() => {
-          if (isOnlyIfNew && ids.some(isTaken))
+          if (isOnlyIfNew && (ids.some(isTaken) || (!fromDraft && single.some(isTaken))))
             refusal = "This request has already sent it, tried to, or had your no.";
-          else if (isOnlyIfNew && sentTo.some(isOpen))
-            refusal = "It is not certain that an earlier message to them came through.";
+          else if (isOnlyIfNew && sentTo.some(blocksRecipient))
+            refusal = fromDraft
+              ? "This request already tried to send them a message."
+              : "It is not certain that an earlier message to them came through.";
           else {
             claimed = ids.filter((id) => !isTaken(id)).map(commandOf);
             for (const command of claimed) this.ledger.reserveDaemonApprovalReceipt(command);

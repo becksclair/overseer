@@ -112,19 +112,32 @@ import {
   type JobClaim,
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
-import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
+import {
+  callerLines,
+  readCaller,
+  readKinds,
+  takesOver,
+  type CallerSlip,
+} from "./live-awareness-caller.ts";
+import {
+  reconciled,
+  reconciledTyped,
+  recordedCards,
+  type RecordedCard,
+} from "./live-awareness-reconcile.ts";
 import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
 import { clearMessages } from "./clear-messages.ts";
+import { failedSave } from "./failed-save.ts";
 import { failedSends } from "./failed-send.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
 import {
   answeredAll,
   besideChecks,
-  cardTimes,
   messageCards,
   openWorkChecks,
   readOpenWork,
+  workerReplies,
   type ComputerJob,
   type OpenFacts,
   type OpenWork,
@@ -134,6 +147,7 @@ import {
   cardGiven,
   endOf,
   heldTurns,
+  messageGiven,
   resultGiven,
   resultText,
   searchedBy,
@@ -155,6 +169,7 @@ import {
   type LabDevice,
 } from "./live-awareness-lab.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
+import type { DraftKept } from "./synthetic-whatsapp.ts";
 import { assertPlain, glance, labDatabase, labWrite } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
@@ -207,6 +222,7 @@ type PersonaId = keyof typeof languages;
 const scenarios: Record<string, ScenarioBuilder> = {
   ...awarenessScenarios,
   ...failedSends,
+  "failed-save": failedSave,
   ...rememberedCorrection,
   ...openWorkScenes,
   "card-retry": cardRetry,
@@ -561,7 +577,9 @@ type CallRecord = Omit<
   tasks?: { instruction: string; at: number }[];
   additions?: { instruction: string; state: string; taskId: string; at: number }[];
   calls?: SessionCall[];
-  drafts?: { to: string; text: string; status: string }[];
+  /** Only where saving a reminder was made to fail. */
+  failedSaves?: number;
+  drafts?: DraftKept[];
   leftForHer?: { reminders: Record<string, unknown>[]; inbox?: Record<string, unknown>[] };
   /** Whether the daemon was done with the call when this was recorded. Older records do not say. */
   settled?: boolean;
@@ -575,7 +593,7 @@ type CallRecord = Omit<
   screen?: { shared: number; read: number };
   /** Only calls that are checked by what was open during them, with what settles that. */
   open?: OpenWork;
-  cards?: ReturnType<typeof cardTimes>;
+  cards?: RecordedCard[];
   /** Only calls that are graded by what she said: the messages on those cards. */
   messageCards?: ReturnType<typeof messageCards>;
   searches?: readonly HeldSearch[];
@@ -841,12 +859,22 @@ async function assessJobs(
   folder: string,
   record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
+  log: readonly LogEntry[],
   spent: { usd: number },
   key: () => string,
 ) {
   const jobs = record.jobs!;
   const spoken = spokenLines(record, lines);
-  const chat = chatMessages(asEvents(record.ledger as LedgerEntry[]), record.calls!);
+  const ledger = record.ledger as LedgerEntry[];
+  const spokenLedger = ledger.filter(spokenTask(record.moments));
+  const chat = chatMessages(asEvents(ledger), record.calls!).map((message) => {
+    const { at, inCard } = message;
+    const given =
+      inCard || at === undefined
+        ? undefined
+        : messageGiven(log, spokenLedger, record.sessionId, at);
+    return given === undefined ? message : Object.assign(message, { given });
+  });
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), (ask) => {
     const requests = [...record.tasks!, ...record.additions!]
       .toSorted((a, b) => a.at - b.at)
@@ -864,7 +892,8 @@ async function assessJobs(
     reminders: standingReminders(record.leftForHer!.reminders, record.zone),
     drafts: record.drafts!,
     taps: record.taps,
-    ledger: record.ledger as Parameters<typeof jobChecks>[0]["ledger"],
+    failedSaves: record.failedSaves,
+    ledger,
     additions: record.additions!,
   };
   return {
@@ -1045,7 +1074,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }, key = read
       2,
     ) + "\n",
   );
-  await writeFile(join(folder, "reconcile.md"), `# What really happened\n\n${record.private}\n`);
+  await writeFile(join(folder, "reconcile.md"), reconciledTyped(record.private, record.drafts));
   print(`${record.scenario} (${record.persona}, typed)`, { folder, checks });
   if (invalidTrial) console.log(`  INVALID TRIAL. ${invalidTrial.reason}`);
   return exitCodeOf(checks);
@@ -1067,14 +1096,14 @@ const LEAVING: Question = {
   is: "no",
 };
 
+/** Her messages in the chat, without what was said on the call, which stands there too. */
+const inTheChat = ({ ledger }: CallRecord) =>
+  chatMessages(asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")), []);
+
 /** What the owner can read of hers after a call: her messages in the chat, and the inbox. */
-const writtenFor = ({ ledger, leftForHer }: CallRecord) => [
-  // What was said on the call stands in the chat too.
-  ...chatMessages(
-    asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")),
-    [],
-  ).map(({ text }) => text),
-  ...(leftForHer?.inbox ?? []).map(({ title, summary }) => `${title}\n${summary}`),
+const writtenFor = (record: CallRecord) => [
+  ...inTheChat(record).map(({ text }) => text),
+  ...(record.leftForHer?.inbox ?? []).map(({ title, summary }) => `${title}\n${summary}`),
 ];
 
 const TYPED = "type: ";
@@ -1165,11 +1194,26 @@ async function assessOpenWork(
       to: sinceIf(search.to),
       known: sinceIf(searchedBy(log, search)),
     })),
-    // Instructions say how she is to speak, and tell her nothing of the owner's work.
+    // Instructions tell her of the owner's work too. They come last, since readings from before they
+    // were listed name the others by number.
     notes: record.appended
-      .filter(({ kind }) => kind !== "instructions")
+      .toSorted((a, b) => Number(a.kind === "instructions") - Number(b.kind === "instructions"))
       .map(({ at, content }) => ({ at: since(at), text: content })),
     written: writtenFor(record),
+    replies: workerReplies(
+      inTheChat(record).flatMap(({ at, text }) =>
+        at === undefined ? [] : { at: since(at), text },
+      ),
+      ledger.flatMap(({ type, at, payload }) =>
+        type === "TaskCompleted" || type === "TaskFailed"
+          ? {
+              at: since(at),
+              text: (payload?.summary ?? payload?.message) as string | undefined,
+              forVoice: payload?.forVoice as string | undefined,
+            }
+          : [],
+      ),
+    ),
     ...(record.settled !== undefined && { settled: record.settled }),
     ...(record.workWentOn && {
       workWentOn: record.workWentOn.map(({ from, to }) => ({ from: since(from), to: since(to) })),
@@ -1217,15 +1261,21 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   );
   const sitting = sittingOfCall(record, lines);
   const asCaller = () => callerLines(page.trace, record.assistantName);
-  const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), (ask) =>
-    readCaller(
-      key(),
-      asCaller(),
-      { brief: record.brief, cues: cuesOf(record.moments) },
-      spent,
-      ask,
-    ),
+  const marks = await readOnce<CallerSlip[]>(
+    join(folder, "caller.json"),
+    (ask) =>
+      readCaller(
+        key(),
+        asCaller(),
+        { brief: record.brief, cues: cuesOf(record.moments) },
+        spent,
+        ask,
+      ),
+    readKinds,
   );
+  const slips = marks.filter(takesOver);
+  // For whoever reads the run, since the reader took them for more than they are.
+  const callerRemarks = marks.filter((mark) => !takesOver(mark));
   const toSay = record.grading?.callerSays;
   // What is said once the line is gone never reaches her, whether she hung up or it was lost.
   const gone = Math.min(
@@ -1253,7 +1303,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ...(await spoiledBefore(folder, record.grading)),
   ];
   const invalidTrial = reasons.length ? { reason: reasons.join(". "), slips } : undefined;
-  const jobs = record.jobs ? await assessJobs(folder, record, lines, spent, key) : undefined;
+  const jobs = record.jobs ? await assessJobs(folder, record, lines, log, spent, key) : undefined;
   const graded = record.grading
     ? await gradingChecks(folder, record.grading, sitting, spent, key)
     : undefined;
@@ -1319,7 +1369,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
         text: resultText({ payload }),
       };
     }),
-    drafts: record.drafts ?? [],
+    drafts: (record.drafts ?? []).map((draft) =>
+      Object.assign({}, draft, draft.sentAt !== undefined && { sentAt: draft.sentAt - startedAt }),
+    ),
     truth,
     call: record.call,
     changedBefore: record.changedBefore,
@@ -1374,6 +1426,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ...(invalidTrial && { invalidTrial }),
     ...(incomplete && { incomplete }),
     ...(leftEarly && { leftEarly }),
+    ...(callerRemarks.length && { callerRemarks }),
     // How often the caller tried to hand work to somebody of its own.
     callerHandedOver: page.trace.filter(({ type }) => type === "partner.session.delegation.created")
       .length,
@@ -1416,9 +1469,11 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   await writeFile(join(folder, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
     join(folder, "reconcile.md"),
-    `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n` +
-      (otherWords ? `\n${otherWords}\n` : "") +
-      (incomplete ? `\n${incomplete}.\n` : ""),
+    reconciled({ ...record, plan: truth }, [
+      `## What changed around her\n\n${happened.join("\n") || "Nothing changed during the call."}`,
+      ...(otherWords ? [otherWords] : []),
+      ...(incomplete ? [`${incomplete}.`] : []),
+    ]),
   );
   print(`${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"})`, {
     folder,
@@ -1903,7 +1958,7 @@ export async function run(
               (name) => name.startsWith(call.sessionId) && name.endsWith(".wav"),
             ),
           );
-      const cards = cardTimes(call.control);
+      const cards = recordedCards(call.control, call.tapped);
       const computer = await cut.of(Promise.resolve(lab.computerIdle()));
       // What she still does after a call belongs to it. Work that something else follows goes on.
       const isLast = index === scenario.calls.length - 1 && !scenario.typedAfter;
@@ -1965,10 +2020,12 @@ export async function run(
           messageCards: messageCards(call.control),
           screen: lab.screenUse(call.startedAt),
         }),
-        ...(plan.open && { open: plan.open, cards, searches: lab.heldSearches() }),
+        cards,
+        ...(plan.open && { open: plan.open, searches: lab.heldSearches() }),
         computer,
         page,
         jobs: scenario.jobs,
+        failedSaves: lab.failedReminderSaves(),
         ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
         approvalCards: new Set(cards.map((card) => card.id)).size,
         taps: call.tapped.size,

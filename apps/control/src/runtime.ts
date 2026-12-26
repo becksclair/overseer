@@ -1677,10 +1677,19 @@ const isBrainFailure = (message: string) =>
  * Why the work failed, in words that can be said aloud: the provider's own reason when the
  * operator reported one ("Claude API is overloaded"), otherwise a plain description.
  */
-function spokenFailureReason(message: string, locale?: VoiceLocale): string {
+function spokenFailureReason(
+  message: string,
+  locale?: VoiceLocale,
+  tryAgainInSeconds?: number,
+): string {
   const prompts = controlPrompts(locale);
-  for (const [cause, text] of Object.entries(BRAIN_FAILURES))
-    if (message === text) return prompts.brainFailures[cause as keyof typeof BRAIN_FAILURES];
+  for (const [cause, text] of Object.entries(BRAIN_FAILURES)) {
+    if (message !== text) continue;
+    const passing = (prompts.passingFailures as Partial<Record<string, string>>)[cause];
+    return passing && tryAgainInSeconds !== undefined
+      ? `${passing}. ${prompts.tryAgainIn(tryAgainInSeconds)}`
+      : prompts.brainFailures[cause as keyof typeof BRAIN_FAILURES];
+  }
   if (message === "The operator finished without a reply") return prompts.brainFailures.noReply;
   if (/^T3 run \w+$/u.test(message) || !message.trim()) return prompts.failureWithoutReason;
   return message.trim().slice(0, 300);
@@ -12109,7 +12118,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           failuresDuringAbort.set(task.taskId, { event, operatorSessionId });
           return;
         }
-        const reason = spokenFailureReason(event.message, sessionLocale(task.sessionId));
+        const locale = sessionLocale(task.sessionId);
+        const reason = spokenFailureReason(event.message, locale, event.tryAgainInSeconds);
         const isFinal = task.retried || !canPromptAgain(task);
         // What had come in by then is told with it, once every reply has been judged.
         if (isFinal && task.pendingReplyChecks) {

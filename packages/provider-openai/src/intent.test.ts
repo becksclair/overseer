@@ -438,6 +438,16 @@ describe("createToolIntentJudge for a message", () => {
     expect(JSON.stringify(body)).not.toContain("whatsapp");
   });
 
+  test("explains the full listing and a delivery before these words", async () => {
+    const proposal = { ...message, listedAs: "Ilse Brandt", previousDelivery: true };
+    const { sent } = await judgedMessage(messageAnswer(clear), proposal);
+    const body = sent[0]!.body;
+    expect(body.instructions).toContain("listedAs");
+    expect(body.instructions).toContain("a different surname");
+    expect(body.instructions).toContain("previousDelivery");
+    expect(JSON.parse(body.input[0].content[0].text).message).toEqual(proposal);
+  });
+
   test.each([
     { ...clear, whose: "somebody_else" },
     { ...clear, whose: "nobody" },

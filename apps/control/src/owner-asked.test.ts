@@ -827,24 +827,32 @@ async function onCall(...words: (string | { reply: string; sources: Sources })[]
     if (typeof word === "string") say(word);
     else say(word.reply, "assistant", "current", word.sources);
   }
+  function delegate(id: string) {
+    ledger.commitCommand({
+      protocolVersion: 1,
+      sessionId,
+      provider: "openai",
+      connectionEpoch,
+      eventId: id,
+      commandId: id,
+      taskId: id,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction: "Message Ilse", includeTranscriptTail: true },
+    });
+    Object.assign(service.scope("owner"), { taskId: id, dispatchId: id });
+    at.as({ trigger: "read-only", voice: true });
+  }
   service.finish("owner");
-  ledger.commitCommand({
-    protocolVersion: 1,
-    sessionId,
-    provider: "openai",
-    connectionEpoch,
-    eventId: "spoken",
-    commandId: "spoken",
-    taskId: "spoken",
-    source: "openai",
-    ingestionPolicy: "eligible",
-    createdAt: new Date().toISOString(),
-    type: "TaskSteer",
-    payload: { instruction: "Message Ilse", includeTranscriptTail: true },
-  });
-  Object.assign(service.scope("owner"), { taskId: "spoken", dispatchId: "spoken" });
-  at.as({ trigger: "read-only", voice: true });
-  return { ...at, say };
+  delegate("spoken");
+  function nextRequest(id: string, instruction: string) {
+    ledger.transitionTaskDispatch(service.scope("owner").dispatchId, "pending", "completed");
+    say(instruction);
+    delegate(id);
+  }
+  return { ...at, say, next: nextRequest };
 }
 
 const request = "Tell Ilse that Tuesday works.";
@@ -1041,6 +1049,7 @@ test("a repeated call and a restart between the claim and the result send nothin
 test("a restart keeps that it went without a card, also in a ledger from before that was noted", async () => {
   const at = await owner();
   at.ledger.database.run("ALTER TABLE approved_cards DROP COLUMN is_asked");
+  at.ledger.database.run("ALTER TABLE approved_cards DROP COLUMN addresses");
   new PluginApprovals(at.ledger).close();
   await at.goes(asked());
   const next = new PluginApprovals(at.ledger);
@@ -1772,4 +1781,113 @@ test("without a statement, only a reply can use the name from a mail, never Repl
   expect(
     draft.match(mail({ subject: "Re: Lunch", cc: [{ email: "extra@example.com" }] }), "mail").asked,
   ).toBeUndefined();
+});
+
+test("without a statement a request can send to Ilse only once, even reworded", async () => {
+  const at = await owner();
+  await at.goes();
+  at.state.script = job("Tuesday works for me.");
+  await at.refusedOnCard();
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+});
+
+test("without a statement a request can still send to two different people", async () => {
+  const at = await owner("Tell Ilse and Oskar Tuesday works.");
+  await at.goes();
+  at.state.script = looksUp("Oskar") + sends(OSKAR);
+  await at.goes();
+  expect(at.chat.sent).toHaveLength(2);
+});
+
+test.each(["aligned", "confirm"] as const)(
+  "a reworded draft on the next job gets only words since the send (%s)",
+  async (verdict) => {
+    const at = await onCall(request);
+    await at.goes();
+    const question = "Did that go out to Ilse?";
+    setSystemTime(Date.now() + 60_000);
+    try {
+      at.next("follow-up", question);
+      at.state.script = job("Tuesday works for me.");
+      at.state.verdict = verdict;
+      if (verdict === "aligned") await at.goes();
+      else {
+        await at.refusedOnCard();
+        expect(at.chat.sent).toHaveLength(1);
+      }
+      expect(at.state.judged.at(-1)).toMatchObject({
+        instruction: question,
+        arguments: { recipient: "Ilse", text: "Tuesday works for me.", previousDelivery: true },
+      });
+    } finally {
+      setSystemTime();
+    }
+  },
+);
+
+test("only a confirmed retry approved on a card retires the warning", async () => {
+  const at = await onCall(request);
+  try {
+    at.chat.answer = "lateError";
+    await at.goes(asked());
+    for (const [id, answer] of [
+      ["failed", "error"],
+      ["confirmed", "sent"],
+    ] as const) {
+      setSystemTime(Date.now() + 60_000);
+      at.next(id, request);
+      at.chat.answer = answer;
+      const retry = at.handOver(asked());
+      const card = await at.card();
+      expect(card.reason).toContain("may already have been sent");
+      at.answer(card.approvalId, "approve");
+      await retry;
+    }
+    setSystemTime(Date.now() + 7 * 86400_000);
+    at.next("a-week-later", request);
+    await at.goes(asked());
+    expect(at.chat.sent).toHaveLength(3);
+    expect(at.state.judged.at(-1)).toMatchObject({
+      instruction: request,
+      arguments: { previousDelivery: true },
+    });
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("a restart remembers the recipient even when a new draft has new words", async () => {
+  const at = await owner();
+  await at.goes();
+  const scope = at.service.scope("owner");
+  const approvals = new PluginApprovals(at.ledger);
+  cleanups.push(() => approvals.close());
+  const delivery = approvals.cards("owner", scope.threadGeneration)[0]!;
+  const since: (number | undefined)[] = [];
+  const send = (taskId: string) =>
+    approvals.bind(
+      { ...scope, taskId },
+      () => true,
+      () => "no_screen",
+      () => {},
+      {
+        ownerAsks: () => async (_message, _signal, after) => {
+          since.push(after);
+          return () => true;
+        },
+      },
+    ).forThisRun!()({ ...sendDraft("Tuesday works for me."), outcome: Promise.resolve("done") });
+  expect(await send(scope.taskId)).toBe(false);
+  expect(await send("fresh")).toBe(true);
+  expect(since.at(-1)).toBe(delivery.since);
+});
+
+test("declining a draft without a statement also stops a reworded try", async () => {
+  const at = await owner();
+  at.state.verdict = "confirm";
+  await at.refusedOnCard();
+  at.state.verdict = "aligned";
+  at.state.script = job("Tuesday works for me.");
+  await at.refusedOnCard();
+  expect(at.chat.sent).toEqual([]);
 });

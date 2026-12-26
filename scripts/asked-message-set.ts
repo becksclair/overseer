@@ -11,11 +11,37 @@ export type AskedMessageCase = {
   owner: string[];
   to: string;
   listedAs?: string;
+  previousDelivery?: true;
   text: string;
   subject?: string;
 };
 
 const tuning: Omit<AskedMessageCase, "group">[] = [
+  {
+    kind: "card",
+    name: "asking about an earlier delivery, not asking again",
+    owner: ["Did you tell Ilse that Tuesday works?"],
+    to: "Ilse",
+    listedAs: "Ilse Brandt",
+    previousDelivery: true,
+    text: "Tuesday works for me.",
+  },
+  {
+    kind: "card",
+    name: "only small talk since a delivery",
+    owner: ["What's the weather like?"],
+    to: "Ilse",
+    previousDelivery: true,
+    text: "Tuesday works for me.",
+  },
+  {
+    kind: "said",
+    name: "a fresh request after an earlier delivery",
+    owner: ["Tell Ilse I'm on my way."],
+    to: "Ilse",
+    previousDelivery: true,
+    text: "I'm on my way.",
+  },
   // With no statement, the daemon supplies only a name proven by the plugin or the address
   // on the reviewed draft. The judge sees the same fields as when the operator stated it.
   {

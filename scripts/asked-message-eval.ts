@@ -62,13 +62,14 @@ if (import.meta.main) {
           return response;
         }) as typeof fetch,
       });
-      const { owner, to, text, subject, listedAs } = one;
+      const { owner, to, text, subject, listedAs, previousDelivery } = one;
       const verdict = await judge({
         instruction: owner.join("\n"),
         tool: "send_message",
         arguments: JSON.stringify({
           recipient: to,
           ...(listedAs && { listedAs }),
+          ...(previousDelivery && { previousDelivery }),
           text,
           ...(subject && { subject }),
         }),

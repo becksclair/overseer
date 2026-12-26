@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { daemonParts, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { startBoundSession } from "./test-support.ts";
@@ -7,8 +8,8 @@ import { CARDS, deleteHistory, startTypedWork, write } from "./typed-work-fixtur
 
 useBrainDaemon();
 
-async function onTheMac() {
-  const work = await startTypedWork();
+async function onTheMac(options?: Parameters<typeof startTypedWork>[0]) {
+  const work = await startTypedWork(options);
   const mac = await work.owner("mac", undefined, { ...CARDS, chatApprovalCards: 1 });
   const ended = () => outcomes(work.ledger, "mac");
   /** Sends words from the chat, and more requests to send them again. */
@@ -154,12 +155,13 @@ test("a request that sent a message before it failed asks the owner to check fir
   expect(work.notes).toEqual(["send_message The kettle is here"]);
 });
 
-test("a worker's call that was cut off before its answer was recorded asks to check first", async () => {
+test.each([
+  ["was at its job", "Note the kettle"],
+  ["had filed its result", "Filed the kettle"],
+])("a call cut off before its answer, by a worker that %s, asks to check first", async (_, job) => {
   const { work, type, end } = await onTheMac();
   work.holdAnswers();
-  work.follow([
-    ["spawn_agent", { task_name: "Note", message: "Note the kettle", plugins: ["messenger"] }],
-  ]);
+  work.follow([["spawn_agent", { task_name: "Note", message: job, plugins: ["messenger"] }]]);
   type("note", "Note that the kettle is here");
   await until(() => work.notes.length > 0);
 
@@ -170,7 +172,65 @@ test("a worker's call that was cut off before its answer was recorded asks to ch
     type: "TaskFailed",
     payload: { sendAgain: "check-first" },
   });
-  expect(work.notes).toEqual(["remember Note the kettle"]);
+  expect(work.notes).toEqual([`remember ${job}`]);
+});
+
+test("a worker that filed its result and is still at its job asks to check first", async () => {
+  // The wait for the worker runs out only once its call has gone out.
+  using time = stoppedClock();
+  const { work, type, end } = await onTheMac();
+  work.holdAnswers();
+  const job = "Filed the kettle";
+  const worker = () =>
+    work.ledger.database
+      .query<{ agent_id: string }, []>("SELECT agent_id FROM brain_subagents")
+      .get()!.agent_id;
+  work.follow([
+    ["spawn_agent", { task_name: "Note", message: job, plugins: ["messenger"], wait: false }],
+    () => ["wait_agent", { targets: [worker()], timeout_ms: 1_000 }],
+    "fails",
+    "fails",
+  ]);
+  type("note", "Note that the kettle is here");
+  await until(() => work.notes.length > 0);
+  // Little more time passes than that wait takes, so the call stays unanswered.
+  await time.until(() => outcomes(work.ledger, "mac").length > 0);
+  expect(await end(1)).toMatchObject({
+    type: "TaskFailed",
+    payload: { sendAgain: "check-first" },
+  });
+  expect(work.notes).toEqual([`remember ${job}`]);
+});
+
+test("a worker whose turns are not on record asks to check first", async () => {
+  // Such a session keeps no results, so nothing tells which tools its workers called.
+  const { work, type, end } = await onTheMac({ isSessionExcludedFromHindsight: () => true });
+  const job = "Note the kettle";
+  work.follow([
+    ["spawn_agent", { task_name: "Note", message: job, plugins: ["messenger"] }],
+    "fails",
+    "fails",
+  ]);
+  type("note", "Note that the kettle is here");
+  expect(await end(1)).toMatchObject({
+    type: "TaskFailed",
+    payload: { sendAgain: "check-first" },
+  });
+  expect(work.notes).toEqual([`remember ${job}`]);
+});
+
+test("a worker whose turn failed asks to check first", async () => {
+  const { work, type, end } = await onTheMac();
+  work.follow([
+    ["spawn_agent", { task_name: "Note", message: "Break off", plugins: ["messenger"] }],
+    "fails",
+    "fails",
+  ]);
+  type("note", "Note that the kettle is here");
+  expect(await end(1)).toMatchObject({
+    type: "TaskFailed",
+    payload: { sendAgain: "check-first" },
+  });
 });
 
 test("deleting the part with the second attempt does not let the first be sent once more", async () => {
@@ -185,6 +245,30 @@ test("deleting the part with the second attempt does not let the first be sent o
   other.socket.send({ ...again, payload: { ...again.payload, repeats: "task-first" } });
   await until(() => outcomes(work.ledger, "studio").length > 0);
   await deleteHistory(work, { sessionId: "studio", socket: other.socket });
+  const parts = () => work.ledger.database.query("SELECT 1 FROM sessions").all().length;
+  await until(() => parts() === 1);
+
+  type("once-more", "Read the menu", { repeats: "task-first" });
+  expect(await refusal()).toBe("This message cannot be sent again");
+});
+
+test("nor does deleting all history on the phone, which leaves the Mac its own part", async () => {
+  const { work, type, end, refusal } = await onTheMac();
+  work.follow(["fails", "fails"]);
+  type("first", "Read the menu");
+  await end(1);
+
+  const phone = await work.owner("pocket", "phone-1");
+  const again = task("pocket", phone.socket.epoch, "again", "Read the menu");
+  work.follow(["answers"]);
+  phone.socket.send({
+    ...again,
+    source: "android",
+    payload: { ...again.payload, repeats: "task-first" },
+  });
+  await until(() => outcomes(work.ledger, "pocket").length > 0);
+  expect(outcomes(work.ledger, "pocket").at(-1)?.type).toBe("TaskCompleted");
+  await deleteHistory(work, { sessionId: "pocket", ...phone, deviceId: "phone-1" }, "all");
   const parts = () => work.ledger.database.query("SELECT 1 FROM sessions").all().length;
   await until(() => parts() === 1);
 

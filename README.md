@@ -1458,7 +1458,9 @@ that plugin. Older apps that cannot show the notice approve only the one send.
 If a message might already have gone out, even when the plugin returned an error, you get a
 card before it goes again. This holds across calls, typed requests and restarts. After confirmed
 delivery, you can ask for the same message again in a new request. Overseer checks that you
-asked for it again using only your words since delivery.
+asked for it again using only your words since delivery. If Kate omitted the statement of who
+and what, only one message per person in that request can go out without a card, even if the
+next draft uses different words. A retry you approve that succeeds clears the earlier warning.
 
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
@@ -1476,8 +1478,10 @@ you get a card. On speakerphone, Overseer cannot tell who spoke into the microph
 This check is on by default and uses OpenAI's metered Responses API with `gpt-6-luna` and
 `store: false`. It sends your typed request or the latest whole turns you spoke on this call,
 including later words from the same conversation (up to 1,000 characters in total), plus the
-proposed recipient, text and subject. It omits the kinds of
-sources Kate read and their contents, except for anything included in those words or the message.
+proposed recipient, text and subject. When a draft supplies a unique short name, the check also
+receives the full name from the listing to catch a different surname. When an earlier delivery
+limits the words it can use, it learns that a message already went to that person. It omits the
+kinds of sources Kate read and their contents, except for what is included in those fields.
 
 If the check says no, is unsure, fails or takes longer than four seconds, the card appears. Some
 requests skip the check and show the card: a typed one or a message of more than about 1,000

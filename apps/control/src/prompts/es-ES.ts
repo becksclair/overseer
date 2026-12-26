@@ -364,6 +364,12 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       "Anthropic ha rechazado la petición. Puede deberse a un límite de gasto o a falta de saldo",
     claudeDeclined: "Claude no ha querido responder",
   },
+  passingFailures: {
+    claudeRateLimit: "Se ha alcanzado el límite de peticiones de Claude",
+    claudeBusy: "Claude está sobrecargado",
+  },
+  tryAgainIn: (seconds) =>
+    `Conviene volver a pedirlo dentro de ${seconds < 120 ? `${seconds} s` : `unos ${Math.ceil(seconds / 60)} minutos`}`,
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
   visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",
   visualDesktopRequired:

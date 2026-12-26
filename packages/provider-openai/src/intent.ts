@@ -2764,11 +2764,13 @@ whose: Who asks the assistant to send this person a message now?
 - nobody: Nobody does. The owner only wonders about it, speaks of an earlier message, or asks for something else.
 
 named: Did the owner themselves name this recipient for it?
+If listedAs is present, it gives the full name behind a unique short recipient name: the short name alone is enough, but a different surname from the owner means no.
 - yes: The recipient has the name that the owner used for the one who is to get it, apart from casing, accents or a slip of dictation. "Him" or "her" counts if the owner named that person before, in what you see here.
 - no: The owner named nobody and only said "him", "her" or "them", or named somebody else for it. Or the recipient has a surname that the owner did not say: "Mara" can be anyone called Mara.
 - unsure: It is not clear.
 
 wanted: After all the owner said, is the owner's own request to send this person a message still open?
+If previousDelivery is true, a message already went out to this recipient and you see only words since then. Require a fresh request to send, not a question about that delivery.
 - yes: They told the assistant to tell, write, mail or answer this person, and it still stands. Small talk, questions and requests about other things do not change that, nor does a new wording.
 - no: It is not the owner who asks. Or they took it back, stopped or paused it, or want to see it first. Or it hangs on something that has yet to happen, such as "if Nora asks" or "when the parcel is here". Or they take it as sent: they ask whether it went out, has arrived or was answered, or give thanks for it.
 - unsure: It is not clear.

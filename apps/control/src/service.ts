@@ -7955,6 +7955,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               arguments: JSON.stringify({
                 recipient: to,
                 ...(listedAs && { listedAs }),
+                ...(after !== undefined && { previousDelivery: true }),
                 text,
                 ...(subject && { subject }),
               }),
