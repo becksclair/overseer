@@ -196,16 +196,16 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       const repeats = ` Solo otra tarjeta podría ${sendsMessage ? "enviarlo" : "hacerlo"} ${canBeRepeat(change) ? "otra vez" : "dos veces"}, no otro toque en esta.`;
       // What came of it goes first, so that a shortened restatement still says it.
       if (isAsked) {
-        const why = "Salió sin tarjeta, porque había pedido exactamente ese mensaje.";
+        const why = "Salió sin tarjeta, porque era exactamente lo que había pedido.";
         const unshown = "Esto no se le ha mostrado.";
         switch (state) {
           case "not_run":
-            return `No se ha enviado: ${subject}. Lo había pedido tal cual, pero no llegó al plugin. ${unshown} Si quiere otro intento, puedes hacer que le salga una tarjeta.${say}`;
+            return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}: ${subject}. Lo había pedido tal cual, pero no llegó al plugin. ${unshown}${sendsMessage ? " Si quiere otro intento, puedes hacer que le salga una tarjeta." : ""}${say}`;
           case "refused":
             return `El plugin ha respondido con un error: ${subject}. ${why} ${unshown} Lo que dijo el plugin está en el resultado de la tarea.${say}`;
           case "unreadable":
           case "unknown":
-            return `No se sabe si se ha enviado: ${subject}. ${why} ${state === "unknown" ? "No llegó respuesta del plugin." : "El plugin respondió, pero Overseer no pudo leer la respuesta."} ${unshown} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
+            return `No se sabe si se ha ${sendsMessage ? "enviado" : "hecho"}: ${subject}. ${why} ${state === "unknown" ? "No llegó respuesta del plugin." : "El plugin respondió, pero Overseer no pudo leer la respuesta."} ${unshown} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
           default:
             return `El plugin ha respondido: ${subject}. ${why} Lo que dijo está en el resultado de la tarea.`;
         }

@@ -846,6 +846,7 @@ export async function createPluginSubagentRuntime(
                   let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
+                    isOneOfSeveral: pkg.components.mcpServers.length > 1,
                     ...(asks && {
                       ...(invocation.message && { author: { agentId, sources: drawnOn() } }),
                       signal: whileAsking(invocation.signal),
@@ -922,7 +923,7 @@ export async function createPluginSubagentRuntime(
                   return approved;
                 }
               : undefined;
-            const asked = options.authorize?.askedMessages?.();
+            const asked = options.authorize?.askedByOwner?.();
             const wrappedAuthorize =
               authorize &&
               Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
