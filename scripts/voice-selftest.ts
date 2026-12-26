@@ -3582,53 +3582,61 @@ export async function placeCall(
     seconds: Math.round(seconds),
     usd,
   };
-  if (selected.record && page) {
-    // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
-    // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
-    // multiple segments, so wait for all expected segments, order them chronologically, and stitch
-    // them into one continuous recording.
-    const expectedSegments = countExpectedRecordingSegments(report.voiceEvents);
-    const listWavs = () => sortRecordingSegmentPaths([...new Bun.Glob("*.wav").scanSync(evidence)]);
-    const wavs =
-      (await until("the call recording", 90_000, async () => {
-        const found = listWavs();
-        return found.length >= expectedSegments ? found : undefined;
-      }).catch(() => listWavs())) ?? [];
-    if (wavs.length > 0) {
-      const segmentPaths = wavs.map((file) => join(evidence, file));
-      const stereoSegments = await Promise.all(wavs.map((file) => labRead(evidence, file)));
-      const stereo = concatStereoWavs(stereoSegments);
-      const reportPersona = report.persona as { outputGainDb?: number } | undefined;
-      const rightGainDb =
-        typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
-      const mono = join(aside, "recording-mono.wav");
-      const phone = !!selected.partner && selected.partner.audio.profile !== "clean";
-      const mixed = mixToMono(stereo, { rightGainDb, phone });
-      await writeFile(mono, mixed);
-      /** Converts the mix where the daemon cannot write, and puts the result with the evidence. */
-      const keepAsM4a = async (name: string) => {
-        if (!convertWavToM4a(mono, join(aside, name))) return;
-        await labWrite(evidence, name, await readFile(join(aside, name)));
-        return join(evidence, name);
-      };
-      const converted = await keepAsM4a("recording.m4a");
-      if (converted) {
-        report.recording = converted;
-      } else if (segmentPaths.length > 1) {
-        await labWrite(evidence, "recording.wav", stereo);
-        report.recording = join(evidence, "recording.wav");
-      } else {
-        report.recording = segmentPaths[0];
-      }
-      if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
-      if (selected.conversePort !== undefined) {
-        await writeFile(mono, trimPauses(mixed, 700));
-        const tight = await keepAsM4a("recording-tight.m4a");
-        if (tight) report.recordingTight = tight;
-      }
-      report.recordingAnalysis = analyzeRecording(stereo);
-    } else report.recordingError = "No recording arrived within 90 seconds";
-  }
+  // A recording that is refused or cannot be read still fails the run, but only once everything the
+  // run started has been stopped.
+  let unrecorded: { error: unknown } | undefined;
+  if (selected.record && page)
+    try {
+      // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
+      // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
+      // multiple segments, so wait for all expected segments, order them chronologically, and stitch
+      // them into one continuous recording.
+      const expectedSegments = countExpectedRecordingSegments(report.voiceEvents);
+      const listWavs = () =>
+        sortRecordingSegmentPaths([...new Bun.Glob("*.wav").scanSync(evidence)]);
+      const wavs =
+        (await until("the call recording", 90_000, async () => {
+          const found = listWavs();
+          return found.length >= expectedSegments ? found : undefined;
+        }).catch(() => listWavs())) ?? [];
+      if (wavs.length > 0) {
+        const segmentPaths = wavs.map((file) => join(evidence, file));
+        const stereoSegments = await Promise.all(wavs.map((file) => labRead(evidence, file)));
+        const stereo = concatStereoWavs(stereoSegments);
+        const reportPersona = report.persona as { outputGainDb?: number } | undefined;
+        const rightGainDb =
+          typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
+        const mono = join(aside, "recording-mono.wav");
+        const phone = !!selected.partner && selected.partner.audio.profile !== "clean";
+        const mixed = mixToMono(stereo, { rightGainDb, phone });
+        await writeFile(mono, mixed);
+        /** Converts the mix where the daemon cannot write, and puts the result with the evidence. */
+        const keepAsM4a = async (name: string) => {
+          if (!convertWavToM4a(mono, join(aside, name))) return;
+          await labWrite(evidence, name, await readFile(join(aside, name)));
+          return join(evidence, name);
+        };
+        const converted = await keepAsM4a("recording.m4a");
+        if (converted) {
+          report.recording = converted;
+        } else if (segmentPaths.length > 1) {
+          await labWrite(evidence, "recording.wav", stereo);
+          report.recording = join(evidence, "recording.wav");
+        } else {
+          report.recording = segmentPaths[0];
+        }
+        if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
+        if (selected.conversePort !== undefined) {
+          await writeFile(mono, trimPauses(mixed, 700));
+          const tight = await keepAsM4a("recording-tight.m4a");
+          if (tight) report.recordingTight = tight;
+        }
+        report.recordingAnalysis = analyzeRecording(stereo);
+      } else report.recordingError = "No recording arrived within 90 seconds";
+    } catch (error) {
+      unrecorded = { error };
+      report.recordingError = error instanceof Error ? error.message : String(error);
+    }
   try {
     const ledger = labDatabase(database);
     extras.addLedger(ledger);
@@ -3865,6 +3873,7 @@ export async function placeCall(
     Object.assign(report, safeReport);
     await writeFile(join(evidence, "report.json"), `${JSON.stringify(safeReport, null, 2)}\n`);
   }
+  if (unrecorded) throw unrecorded.error;
 
   for (const turn of report.turns as Array<{
     said: string;
