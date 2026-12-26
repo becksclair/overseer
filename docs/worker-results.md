@@ -156,6 +156,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     that they still have to hear, it closes it. Otherwise the part stays open, and she reads what has
     changed right ahead of its note. A card that closed without an approval is known only until a
     restart. Other news that overtakes a result has only the age of the result to show for it.
+  - What they ask her and she takes on herself has no result that could be brought back. If the judge
+    of their words hears a request in them and no work is started on it, what they asked is followed
+    in the same way, in their own words (`UnheardAnswers.asked`). She reads once silently, at their
+    next words, that they have had no answer, and gets it once to say, in a silence or as they leave.
+    Whether and how she comes back to it is hers. If the judge finds an answer or half finds one, that
+    they let it go, or that it asked for nothing, such as a sentence that broke off, it does not come
+    back. It is not followed after a reply that is kept back, about the camera or the Mac's screen, in
+    Analysis Mode, for a caller who is not the owner, or over a restart of the daemon.
   - A result that says what she had already told them by herself is given to her silently. If she had
     finished and they had not talked over her, it is closed with that, and no later reading opens it
     again. One in several parts stays open until each part is found told, and one text that answers

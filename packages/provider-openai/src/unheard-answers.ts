@@ -106,6 +106,11 @@ export type UnheardAnswer = {
    * them. It names an answer whose own words no judge may read.
    */
   request?: string | undefined;
+  /**
+   * It is no answer, but what they asked her in these words. No work was started on it, so nothing
+   * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
+   */
+  isAsked?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
   notesToHer?: readonly string[] | undefined;
   /** It is such a note. */
@@ -402,6 +407,7 @@ export function forJudge({
   isFresh,
   toldInPart = [],
   changedSince,
+  isAsked,
 }: Pick<
   UnheardAnswer,
   | "about"
@@ -413,6 +419,7 @@ export function forJudge({
   | "isFresh"
   | "toldInPart"
   | "changedSince"
+  | "isAsked"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
@@ -420,6 +427,7 @@ export function forJudge({
   const known = { ...isAfterHer, ...(inPart.length && { toldInPart: inPart }) };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
+  if (isAsked) return { text: shortened(about), askedByUser: true, ...isAfterHer };
   const change = changedSince?.();
   return {
     text: shortened(about),
@@ -555,6 +563,11 @@ export class UnheardAnswers {
     report(answer, isPassing ? ["settled"] : undefined);
   }
 
+  /** They asked her this, up to `atMs`. It is hers to answer as long as `isPending`. */
+  asked(about: string, atMs: number, isPending: () => boolean): void {
+    this.#answers.add({ about, sources: [], isAsked: true, atMs, turns: 0, isPending });
+  }
+
   /** Tells whoever keeps it what a judge or a note has changed. */
   report(): void {
     for (const answer of this.#answers) if (!answer.isPassing) report(answer);
@@ -598,7 +611,7 @@ export class UnheardAnswers {
       }
       if (isNote) {
         forgetNote(answer);
-        if (isRead(answer)) continue;
+        if (isRead(answer) || answer.isAsked) continue;
       }
       if (answer.isPassing || isAnswered(answer)) this.letGo(answer);
       // A note has given it to her all the same.
@@ -665,7 +678,7 @@ export class UnheardAnswers {
       if (answer.isRefused) continue;
       answer.turns = (answer.turns ?? 0) + count;
       if (answer.turns <= visible) continue;
-      if (answer.isPassing || isAnswered(answer)) this.letGo(answer);
+      if (answer.isPassing || answer.isAsked || isAnswered(answer)) this.letGo(answer);
       else if (isReminded(answer)) {
         answer.isUnclear = true;
         answer.turns = 0;
@@ -685,10 +698,11 @@ export class UnheardAnswers {
     );
   }
 
-  /** What, as far as is known, somebody still waits to hear, oldest first. */
+  /** What she was given and, as far as is known, somebody still waits to hear, oldest first. */
   awaited(): UnheardAnswer[] {
     return [...this.#answers].filter(
-      (answer) => !answer.isPassing && !answer.isLikelyTold && !isAnswered(answer),
+      (answer) =>
+        !answer.isPassing && !answer.isAsked && !answer.isLikelyTold && !isAnswered(answer),
     );
   }
 
@@ -736,6 +750,7 @@ export class UnheardAnswers {
         answer.atMs !== undefined &&
         answer.atMs < ms &&
         (answer.turns ?? 0) <= visible &&
+        !(answer.isAsked && (answer.isRaised || (at === "turn" && answer.notes))) &&
         (at === "turn" ||
           ((at === "wait" || !answer.isRaised) &&
             !answer.isLeftToHer &&

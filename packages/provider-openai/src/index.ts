@@ -927,6 +927,10 @@ type DialogueTurn = {
    * to be about anything she can answer from what she has. If she hands them over, they are work.
    */
   mayBeWork?: boolean;
+  /** They ask for something, and the judge found no work in it, so she has to answer it herself. */
+  isHersToAnswer?: boolean;
+  /** Whether they have had her answer is looked for. */
+  isFollowed?: true;
   /** She was told that these words were held, and handed them over once more. */
   handedOverAgain?: true;
   /** The look that was started for these words. */
@@ -1784,6 +1788,7 @@ const NOTHING_JUDGED: Judged = { unheard: [], mayBegin: false };
 /** Which one it is, for the log. */
 const nameOf = (answer: UnheardAnswer) => ({
   append: answer.sentAs ?? answer.id,
+  isAsked: answer.isAsked,
   part: answer.whole && answer.whole.parts.indexOf(answer) + 1,
   parts: answer.whole?.parts.length,
 });
@@ -1812,6 +1817,7 @@ type OpenAnswer = Pick<
   | "wanted"
   | "request"
   | "sentAt"
+  | "isAsked"
 >;
 
 /** She has probably told it, or may have. */
@@ -4906,6 +4912,23 @@ export class OpenAiLiveGateway {
     if (answers.length) void this.judgeUnheard(call, answers, "last");
   }
 
+  /**
+   * She took these words for herself, or the judge found no work in them. If she then loses her
+   * answer, as when they talk over her, nothing brings it back. So it is looked for like word of a
+   * result. A judge that is not sure that they still want an answer lets it go.
+   */
+  private followQuestion(call: ActiveCall, turn: DialogueTurn): void {
+    const { text, endMs } = turn;
+    const isOpen = () => turn.isHersToAnswer === true && isKept(turn) && !turn.camera;
+    if (turn.isFollowed || turn.isHersToAnswer !== true || endMs === undefined) return;
+    // What they say after a reply that is kept back can be about that.
+    if (turn.analysis || turn.hiddenReplies || this.isForgotten(call, turn)) return;
+    if (!this.opts.judgeHeard || !this.isOwnersCall(call) || !text.trim()) return;
+    turn.isFollowed = true;
+    call.unheard.asked(text, endMs, isOpen);
+    this.awaitSilence(call);
+  }
+
   /** Those from before `ms` of which the judge can still read whether they were told. */
   private openAnswers(
     call: ActiveCall,
@@ -4962,6 +4985,7 @@ export class OpenAiLiveGateway {
     const { isForHer, isFresh, wanted, request } = answer;
     const isUnclear = answer.isLikelyTold || isHedged(answer);
     const { functionOutput: prompts } = openAiPrompts(call.locale);
+    if (answer.isAsked) return prompts.unanswered;
     if (isForHer) return isUnclear ? prompts.maybeLeftToHer : prompts.leftToHer;
     const sure = isFresh ? prompts.cameAfterYou : prompts.notHeardYet;
     const wording = isUnclear && !isFresh ? prompts.maybeNotHeard : sure;
@@ -5190,17 +5214,24 @@ export class OpenAiLiveGateway {
     const started = Date.now();
     const readToMs = recent.findLast(({ role }) => role === "assistant")?.endMs;
     const read = recent.filter(isKept);
+    // Where what they asked ends. Nothing from before it can answer it.
+    const askedAt = (answer: UnheardAnswer) =>
+      answer.isAsked
+        ? read.findLastIndex(({ role, text }) => role === "user" && text === answer.about)
+        : -1;
     // Each turn is read once for an answer, unless the judge was unsure of it. So what they go on to
     // speak of settles nothing that nobody has told. The words that they are finishing count only
     // if they settle it, and are read again as a turn.
     const unread = asked.map(({ answer }) => [
-      ...read.flatMap((turn, index) => (answer.read?.has(turn) ? [] : [index])),
+      ...read.flatMap((turn, index) =>
+        answer.read?.has(turn) || index <= askedAt(answer) ? [] : [index],
+      ),
       ...(words ? [read.length] : []),
     ]);
     // Each turn of hers is compared once as well. What was left for her says what to do, and nothing
     // that she can have told them wrongly.
     const compare = asked.map(({ answer }) =>
-      answer.sources === "kept-out" || answer.isForHer
+      answer.sources === "kept-out" || answer.isForHer || answer.isAsked
         ? []
         : read.flatMap((turn, index) =>
             turn.role === "user" || answer.compared?.has(turn) ? [] : [index],
@@ -5263,6 +5294,16 @@ export class OpenAiLiveGateway {
         const said = verdicts[index];
         // Without one the same turns are read for it again.
         if (!said || !call.unheard.has(answer)) return [];
+        if (answer.isAsked) {
+          const isOpenEnded = judged.doubtful?.[index]?.includes(read.length) === true;
+          if (said !== "awaited" && !isOpenEnded) {
+            this.settleTold(call, answer);
+            return [];
+          }
+          return answer.judgedIn === judgement
+            ? [{ answer, verdict: said, due: noteDue(answer), isOpenEnded }]
+            : [];
+        }
         const settled = read[settledIn?.[index] ?? -1];
         const isMissed = judged.isMissed?.[index] === true;
         const isFromBefore = said === "likely_told" && cameAfter(answer, settled);
@@ -6317,15 +6358,17 @@ export class OpenAiLiveGateway {
     // Whether it takes her computer is not for the judge to overrule: she says so by handing it over.
     // Held back is what asked for nothing, and what she can answer from what she has. With the Mac's
     // screen or the camera, and for a caller, it was not asked.
-    turn.mayBeWork =
+    turn.isHersToAnswer =
       (intent === "none" || intent === "offer") &&
       answer?.choice === intent &&
       answer.asked?.choice === "yes" &&
       // What calls something off is not taken for a request on that answer alone.
-      answer.calledOff?.choice !== "other" &&
+      answer.calledOff?.choice !== "other";
+    turn.mayBeWork =
+      turn.isHersToAnswer &&
       !turn.knownPlans &&
       !turn.offeredScreen &&
-      (!input.onAsksNoState || answer.asksState?.choice === "no");
+      (!input.onAsksNoState || answer?.asksState?.choice === "no");
     if (intent === "desktop_comment" && answer?.choice === "acknowledge")
       turn.acknowledgement = true;
     // Claiming the turn as a simple command retires every other handoff for these words.
@@ -7317,6 +7360,7 @@ export class OpenAiLiveGateway {
         if (late) late.settle = settle;
         else settle();
       }
+      this.followQuestion(call, turn);
       this.noteSettled(call);
       const ordinaryOnly = turn.desktopSpeech?.ordinaryOnly;
       if (trace && trace.attempt === attempt)
@@ -8989,6 +9033,7 @@ export class OpenAiLiveGateway {
       return;
     }
     const providerCallId = delegationId ?? newProviderCallId();
+    if (source) source.isHersToAnswer = false;
     if (name === "delegate_to_operator") {
       if (call.work?.timer) clearTimeout(call.work.timer);
       call.work = {
