@@ -9212,7 +9212,11 @@ export class OpenAiLiveGateway {
     return call;
   }
 
-  /** Report an operator outcome into the call. The name is the control runtime's contract. */
+  /**
+   * Report an operator outcome into the call. The name is the control runtime's contract. It can
+   * wait for a part before it to be judged. `held_back` says that the call then could not be told,
+   * but may be later, and `dropped` that nobody is to be told any more.
+   */
   async sendFunctionOutput(input: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -9226,8 +9230,9 @@ export class OpenAiLiveGateway {
     request?: string;
     /** For a question: whether it still waits for its answer. */
     isPending?: () => boolean;
-  }): Promise<void> {
+  }): Promise<"held_back" | "dropped" | void> {
     const call = this.reportedCall(input);
+    const resets = this.resets.get(call.voiceSessionId);
     const output = (
       typeof input.output === "object" && input.output !== null ? input.output : {}
     ) as Record<string, unknown>;
@@ -9292,6 +9297,11 @@ export class OpenAiLiveGateway {
       call.results.push(kept);
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
     };
+    const isEnd =
+      output.status === "completed" ||
+      output.status === "failed" ||
+      output.status === "cancelled" ||
+      output.status === "unavailable";
     const work = call.work?.callId === id ? call.work : undefined;
     const summary = trimmed(output.summary);
     const asked =
@@ -9304,8 +9314,20 @@ export class OpenAiLiveGateway {
       work.judging = Promise.all([work.judging, verdict]);
       await work.judging;
       isAnswered = await verdict;
-      // The call can have ended or reconnected meanwhile.
+      // Much can have changed meanwhile that would have kept the report from being handed over.
       if (this.reportedCall(input) !== call) throw new Error("voice session fencing failure");
+      if (this.resets.get(call.voiceSessionId) !== resets) {
+        if (isEnd) this.endWork(call, id);
+        return "dropped";
+      }
+      if (output.status === "question" && input.isPending?.() === false) return "dropped";
+      if (
+        call.standby ||
+        call.analysis ||
+        call.privateExit ||
+        this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true
+      )
+        return "held_back";
     }
     if (asked && isAnswered) {
       if (output.status === "completed") this.endWork(call, id);
@@ -9370,13 +9392,7 @@ export class OpenAiLiveGateway {
         : [];
       deliverResult(outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }));
     }
-    if (
-      call.pendingEnd?.waitingForResult &&
-      (output.status === "completed" ||
-        output.status === "failed" ||
-        output.status === "cancelled" ||
-        output.status === "unavailable")
-    ) {
+    if (call.pendingEnd?.waitingForResult && isEnd) {
       call.pendingEnd.waitingForResult = false;
       call.pendingEnd.readyAt = Date.now();
       call.pendingEnd.spokeAfterReady = false;

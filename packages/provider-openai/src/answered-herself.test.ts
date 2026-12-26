@@ -91,7 +91,7 @@ async function asked(
       ),
     answer: (
       output: Record<string, unknown>,
-      input: { sources?: "kept-out"; providerCallId?: string } = {},
+      input: { sources?: "kept-out"; providerCallId?: string; isPending?: () => boolean } = {},
     ) =>
       gateway.sendFunctionOutput({
         voiceSessionId: "session",
@@ -343,6 +343,110 @@ for (const [what, output] of [
     expect(first).toContain("Two couriers come.");
     expect(later).toHaveLength(1);
   });
+
+/** What keeps a report from being handed over, and how that ends if it does so on the same leg. */
+const KEPT: Record<string, { begins: (c: Judging) => unknown; ends?: (c: Judging) => unknown }> = {
+  standby: {
+    begins: ({ socket }) => socket.emit({ type: "session.paused", event_id: "p" }),
+    ends: ({ socket }) => socket.emit({ type: "session.resumed", event_id: "r" }),
+  },
+  "Analysis Mode": {
+    begins: ({ gateway }) => gateway.setAnalysisMode("session", true, { source: "ui" }),
+  },
+  "the way out of Analysis Mode": {
+    begins: ({ gateway }) => {
+      for (const isOn of [true, false]) gateway.setAnalysisMode("session", isOn, { source: "ui" });
+    },
+  },
+  "a phone lock": {
+    begins: ({ lock }) => (lock.isOn = true),
+    ends: ({ lock }) => (lock.isOn = false),
+  },
+};
+const REPORTS = {
+  "a result": { summary: "The second comes at noon." },
+  "a question": { status: "question", prompt: "Which courier do you mean?" },
+  "a failure": { status: "failed", message: "The calendar is offline." },
+} as const;
+
+type Judging = Awaited<ReturnType<typeof judging>>;
+/** A part is with the judge, and another report on the same work waits behind it. */
+async function judging(output: Record<string, unknown>, isPending?: () => boolean) {
+  const verdict = Promise.withResolvers<HeardVerdict>();
+  const lock = { isOn: false };
+  const c = await asked({ heard: () => verdict.promise }, HERS, {
+    isPhoneAuthLocked: () => lock.isOn,
+  });
+  await handedOver();
+  const before = c.reports().length;
+  const part = c.answer({ status: "partial", summary: RESULT });
+  const next = c.answer(output, { ...(isPending && { isPending }) });
+  return {
+    ...c,
+    lock,
+    /** What became of both. */
+    async judged() {
+      verdict.resolve("awaited");
+      return Promise.all([part, next]);
+    },
+    given: () => c.reports().slice(before),
+  };
+}
+
+for (const [report, output] of Object.entries(REPORTS)) {
+  for (const [what, { begins, ends }] of Object.entries(KEPT))
+    test(`${report} is kept for later if ${what} begins while it waits`, async () => {
+      const c = await judging(output);
+      begins(c);
+      const given = c.given().length;
+      expect(await c.judged()).toEqual(["held_back", "held_back"]);
+      expect(c.given()).toHaveLength(given);
+      if (!ends) return;
+      ends(c);
+      const { length } = c.spoken();
+      expect(await c.answer(output)).toBeUndefined();
+      expect(c.spoken().slice(length)).toEqual([
+        expect.stringContaining(Object.values(output).at(-1)!),
+      ]);
+    });
+
+  test(`${report} is told no more if they Reset the conversation while it waits`, async () => {
+    const c = await judging(output);
+    c.gateway.forgetConversation("session");
+    expect(await c.judged()).toEqual(["dropped", "dropped"]);
+    expect(c.given()).toEqual([]);
+    for (const usage_ratio of [0.95, 0.3])
+      c.socket.emit({
+        type: "session.usage.updated",
+        event_id: crypto.randomUUID(),
+        context_window: { usage_ratio },
+      });
+    const restated = c.reports().join();
+    expect(restated).toContain("No work is in progress");
+    expect(restated).not.toContain("Result 1");
+  });
+}
+
+test("work whose result is told no more is over all the same", async () => {
+  const verdict = Promise.withResolvers<HeardVerdict>();
+  const c = await asked({ heard: () => verdict.promise }, HERS, { workingNudges: "commentary" });
+  await handedOver();
+  const result = c.answer({ summary: RESULT });
+  c.gateway.forgetConversation("session");
+  verdict.resolve("awaited");
+  expect(await result).toBe("dropped");
+  const { length } = c.spoken();
+  await Bun.sleep(60_000);
+  expect(c.spoken()).toHaveLength(length);
+});
+
+test("a question that was answered on its card while it waited is not asked", async () => {
+  let isPending = true;
+  const c = await judging(REPORTS["a question"], () => isPending);
+  isPending = false;
+  expect(await c.judged()).toEqual([undefined, "dropped"]);
+  expect(c.given()).toEqual([expect.stringContaining(RESULT)]);
+});
 
 for (const which of ["first", "last"] as const)
   test(`a long result that she reads silently is with her whole once if Live refuses its ${which} part`, async () => {
