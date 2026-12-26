@@ -23,6 +23,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
+import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
 import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
@@ -267,6 +268,8 @@ async function collective(home: string, memories: readonly LabMemory[]) {
 /** What the owner types outside a call, with what they attach. */
 export type TypedTurn = {
   text: string;
+  /** Something that happens outside the chat before this message is sent. */
+  before?: (lab: Lab) => unknown;
   files?: readonly Paper[];
   /** They approve the card that this brings up, if one does. */
   approve?: true;
@@ -283,6 +286,8 @@ export type LabCaller = {
   /** The app that calls shows approval cards. Without it no screen is connected. */
   screen?: true;
 };
+/** What the owner has in their hand. A computer's app gets tools that a phone's does not. */
+export type LabDevice = "phone" | "computer";
 export type LabCall = Awaited<ReturnType<Lab["call"]>>;
 export type Lab = Awaited<ReturnType<typeof openLab>>;
 
@@ -551,10 +556,25 @@ export async function openLab(options: {
       return shown;
     };
 
-    /** The app's control socket, opened by the lab's phone with its first message. */
-    async function connectPhone(sessionId: string, hello: Record<string, unknown>) {
+    /**
+     * What an app authenticates with: the phone its own credential, the computer's app the daemon's
+     * token and a name. On a Mac the app also proves it runs beside the daemon, which the lab does
+     * not, so what needs that proof is not offered.
+     */
+    const headersOf = (device: LabDevice): Record<string, string> =>
+      device === "phone"
+        ? { authorization: `Bearer ${credential}` }
+        : { authorization: `Bearer ${token}`, "x-client-id": "lab-computer" };
+
+    /** The app's control socket, opened with its first message. */
+    async function connectApp(
+      sessionId: string,
+      hello: Record<string, unknown>,
+      device: LabDevice = "phone",
+    ) {
+      const envelope = device === "phone" ? createAndroidCommand : createDesktopCommand;
       const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/control`, {
-        headers: { authorization: `Bearer ${credential}` },
+        headers: headersOf(device),
       } as never);
       const control: { at: number; message: Record<string, unknown> }[] = [];
       socket.addEventListener("message", ({ data }) =>
@@ -567,7 +587,7 @@ export async function openLab(options: {
       socket.send(
         JSON.stringify({
           type: "start",
-          owner: "android",
+          owner: device === "phone" ? "android" : "desktop",
           provider: "openai",
           sessionId,
           ...hello,
@@ -599,16 +619,14 @@ export async function openLab(options: {
         } | null;
         if (!approval) return undefined;
         const { approvalId, taskId } = approval;
-        const decision = { approvalId, decision: "approve" };
+        const decision = { approvalId, decision: "approve" as const };
         return {
           approvalId,
           approve: () =>
-            socket.send(
-              JSON.stringify(createAndroidCommand(identity, "ApprovalRespond", decision, taskId)),
-            ),
+            socket.send(JSON.stringify(envelope(identity, "ApprovalRespond", decision, taskId))),
         };
       };
-      return { socket, control, awaited, identity, session, newestCard };
+      return { socket, control, awaited, identity, session, newestCard, envelope };
     }
 
     const cards = {
@@ -624,6 +642,9 @@ export async function openLab(options: {
       recallQueries: memory.queries,
       close,
       drafts: whatsapp.drafts,
+      /** WhatsApp stops answering, or answers again. */
+      reachWhatsApp: whatsapp.reach,
+      refusedWhatsApp: whatsapp.refused,
 
       /** Waits until a card is on the owner's screen. */
       card,
@@ -849,10 +870,10 @@ export async function openLab(options: {
           });
       },
 
-      /** The owner types to her on the phone, with no call up. */
-      async chat() {
+      /** The owner types to her, with no call up. */
+      async chat(device: LabDevice = "phone") {
         const sessionId: string = crypto.randomUUID();
-        const phone = await connectPhone(sessionId, cards);
+        const app = await connectApp(sessionId, cards, device);
         const page = await browser.newPage();
         const attach = async (paper: Paper) => {
           // A run without it would blame her for a fault of this machine.
@@ -863,8 +884,8 @@ export async function openLab(options: {
           const response = await fetch(`${origin}/v1/sessions/${sessionId}/attachments`, {
             method: "POST",
             headers: {
-              authorization: `Bearer ${credential}`,
-              "x-connection-epoch": String(phone.identity.connectionEpoch),
+              ...headersOf(device),
+              "x-connection-epoch": String(app.identity.connectionEpoch),
               "x-filename": paper.name,
             },
             body: new Uint8Array(await drawPaper(page, paper)),
@@ -881,12 +902,12 @@ export async function openLab(options: {
             const attachmentIds: string[] = [];
             for (const paper of files) attachmentIds.push(await attach(paper));
             const taskId: string = crypto.randomUUID();
-            const before = phone.newestCard()?.approvalId;
+            const before = app.newestCard()?.approvalId;
             const askedAt = Date.now();
-            phone.socket.send(
+            app.socket.send(
               JSON.stringify(
-                createAndroidCommand(
-                  phone.identity,
+                app.envelope(
+                  app.identity,
                   "TaskSteer",
                   { instruction: text, attachmentIds },
                   taskId,
@@ -900,22 +921,22 @@ export async function openLab(options: {
                 ? (message.event.type as string)
                 : undefined;
             const newCard = () => {
-              const newest = phone.newestCard();
+              const newest = app.newestCard();
               return newest && newest.approvalId !== before ? newest : undefined;
             };
             if (approve) {
               // She may answer without ever bringing up a card, which the checks then report.
-              const shown = await phone.awaited(
+              const shown = await app.awaited(
                 "a card or her answer",
                 (message) => newCard() ?? (ended(message) ? null : undefined),
               );
               shown?.approve();
             }
-            const outcome = await phone.awaited("her answer", ended);
+            const outcome = await app.awaited("her answer", ended);
             return { taskId, askedAt, outcome };
           },
           async close() {
-            phone.socket.close();
+            app.socket.close();
             await page.close();
           },
         };
@@ -932,7 +953,7 @@ export async function openLab(options: {
         await page.goto(pages.url.href);
         await page.addScriptTag({ content: script });
 
-        const phone = await connectPhone(sessionId, {
+        const phone = await connectApp(sessionId, {
           voiceCallId,
           callCalendar: 1,
           ...(caller.screen && cards),
