@@ -152,10 +152,18 @@ export type FastPeekResult = {
   durationMs: number;
 };
 
+type PeekTurn = {
+  role: "user" | "assistant";
+  text: string;
+  createdAt?: string;
+  /** As in a quote: the owner said something after this that is kept out of memory. */
+  laterWordsNotShown?: true;
+};
+
 export type PeekEpisodeSlice = {
   /** There is more than this slice holds. */
   omitted?: boolean;
-  turns?: readonly { role: "user" | "assistant"; text: string; createdAt?: string }[];
+  turns?: readonly PeekTurn[];
   taskOutcomes?: readonly { status: string; title?: string; summary?: string }[];
   /** What the tasks that were read drew on. */
   sources?: Sources;
@@ -908,8 +916,12 @@ function composePeek(
   return { text: text.join("\n"), omitted };
 }
 
-const turnLines = (turns: readonly { role: string; text: string }[] = []) =>
-  turns.map((turn) => `${turn.role}: ${turn.text}`);
+const LATER_WORDS_NOT_SHOWN = "(The owner said something after this that is not shown here.)";
+const turnLines = (turns: readonly (Omit<PeekTurn, "role"> & { role: string })[] = []) =>
+  turns.map(
+    (turn) =>
+      `${turn.role}: ${turn.text}${turn.laterWordsNotShown ? ` ${LATER_WORDS_NOT_SHOWN}` : ""}`,
+  );
 
 const composeEpisode = (
   pointer: ContextPointer,
@@ -1330,7 +1342,7 @@ export function createSqliteContextPointerResolvers(options: {
       isLaterRead?: boolean;
     },
   ): {
-    turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
+    turns: PeekTurn[];
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
     omitted: boolean;
     note?: string;
@@ -1343,7 +1355,7 @@ export function createSqliteContextPointerResolvers(options: {
       if (taskId) taskOf.set(item, taskId);
       return item;
     };
-    let turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
+    let turns: PeekTurn[] = [];
     let taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
     const focus = readOptions?.focus?.trim() || undefined;
     // One past the limit tells that there are more. A focus may be anywhere, so it reads all.
@@ -1399,7 +1411,9 @@ export function createSqliteContextPointerResolvers(options: {
       const turnClauses = [
         "session_id = ?",
         "event_type IN ('UserTurnFinal', 'AssistantTurnFinal')",
-        "COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'",
+        // Of the owner's words that are kept out, the reader below takes only that there are some.
+        `(COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+          OR (event_type = 'UserTurnFinal' AND event_id GLOB 'voice:*'))`,
       ];
       const turnParams: string[] = [sessionId];
       if (hasProviderScopedEvents && voicePrefixPattern) {
@@ -1440,7 +1454,8 @@ export function createSqliteContextPointerResolvers(options: {
         .iterate(...turnParams);
 
       const spokenRows = inSpokenOrder(options.database, sessionId, turnRows);
-      const allEligibleTurns = readNewest(spokenRows, enough(40), (row) => {
+      let isLaterHidden = false;
+      const allEligibleTurns = readNewest(spokenRows, enough(40), (row): PeekTurn | undefined => {
         try {
           const envelope = JSON.parse(row.envelope_json) as {
             type?: string;
@@ -1448,20 +1463,26 @@ export function createSqliteContextPointerResolvers(options: {
             ingestionPolicy?: string;
             payload?: Record<string, unknown>;
           };
-          if (envelope.ingestionPolicy === "exclude") return;
           if (cleared.hides(row)) return;
+          if (envelope.ingestionPolicy === "exclude") {
+            isLaterHidden = readOptions?.isLaterRead === true;
+            return;
+          }
           if (readOptions?.shared && envelope.taskId && excludedTaskIds.has(envelope.taskId))
             return;
           const text = envelope.payload?.text;
           if (typeof text !== "string" || !text.trim()) return;
-          const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
+          const role: PeekTurn["role"] = row.event_type === "UserTurnFinal" ? "user" : "assistant";
           const isHidden =
             readOptions?.isLaterRead && isHiddenReply(options.database, sessionId, row.eventId);
+          const isMarked = role === "user" && isLaterHidden;
+          if (role === "user") isLaterHidden = false;
           return ofTask(
             {
-              role: role as "user" | "assistant",
+              role,
               text: isHidden ? REPLY_NOT_SHOWN : text.trim(),
               createdAt: row.createdAt,
+              ...(isMarked && { laterWordsNotShown: true as const }),
             },
             isHidden ? undefined : envelope.taskId,
           );
