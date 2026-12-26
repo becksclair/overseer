@@ -192,9 +192,11 @@ async function emulatorWith(details: string) {
   const path = join(directories.make(), "pid_1.ini");
   await writeFile(path, details);
   const calls: string[] = [];
-  const state = { console: path, unanswered: 0 };
+  const state = { console: path, unanswered: 0, refused: "" };
   const exec: Run = async (command) => {
-    calls.push(command.slice(3).join(" "));
+    const call = command.slice(3).join(" ");
+    calls.push(call);
+    if (call === state.refused) throw new CommandFailed("adb exited 1: Unknown package");
     if (state.unanswered-- > 0)
       throw new CommandFailed("adb exited 1: device 'emulator-5554' not found");
     return command.includes("discoverypath") ? `${state.console}\r\nOK\r\n` : "1\n";
@@ -232,6 +234,22 @@ test("skips a check whose emulator crashes instead of blaming the app", async ()
   crashing.state.unanswered = Infinity;
   const result = await check("calendar", async () => emulator.adb(["shell", "id"]));
   expect(result).toMatchObject({ status: "skipped", detail: expect.stringContaining("crashed") });
+});
+
+test("keeps the store from replacing the WebView under a running check", async () => {
+  const stopUpdates = "shell pm disable-user --user 0 com.android.vending";
+  const writable = await emulatorWith(`cmdline="emulator" "@AVD"\nport.serial=5554\n`);
+  await expect(writable.open()).rejects.toThrow("-read-only");
+  expect(writable.calls).not.toContain(stopUpdates);
+
+  const throwaway = await emulatorWith(`cmdline="emulator" "-read-only"\nport.serial=5554\n`);
+  await throwaway.open();
+  expect(throwaway.calls).toContain(stopUpdates);
+
+  const withoutStore = await emulatorWith(`cmdline="emulator" "-read-only"\nport.serial=5554\n`);
+  withoutStore.state.refused = stopUpdates;
+  const emulator = await withoutStore.open();
+  expect(await emulator.adb(["shell", "id"])).toBe("1\n");
 });
 
 const notRunning: Run = async () => {
