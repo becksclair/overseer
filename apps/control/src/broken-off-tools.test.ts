@@ -5,7 +5,7 @@ import { NothingDoneError } from "@overseer/operator-contract";
 import { toolService } from "./control-service-fixture.ts";
 import type { WorkDone } from "./done-so-far.ts";
 import { createLegReads, inOneTransaction, wasUndone } from "./leg-reads.ts";
-import { brokenOff } from "./silent-owner-cards.ts";
+import { brokenOff, silentOwnerRule } from "./silent-owner-cards.ts";
 
 const TIMES = { dueAt: "2099-01-03T18:00:00+01:00", timezone: "Europe/Madrid" };
 
@@ -65,6 +65,9 @@ test("of a tool that may have acted, nothing is claimed", () => {
   // It could have come after the save, and so could one from a tool that does more than save.
   for (const tool of ["save_reminder", "run_android_intent", "invented_tool"])
     expect(brokenOff(tool, error)).toBe(error);
+  // Asked how a job stands, it first sends an instruction that is still on its way, or stops the job.
+  expect(brokenOff("coding_status", error)).toBe(error);
+  expect(silentOwnerRule("coding_status")).toBe("free");
 });
 
 const fails = (work: () => unknown) => {

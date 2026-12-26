@@ -88,7 +88,6 @@ const ONLY_READ: ReadonlySet<string> = new Set([
   "find_android_intents",
   "find_nearby_place",
   voicePlaces.name,
-  "coding_status",
   listT3ThreadsTool.name,
   LIST_PLUGINS_TOOL_NAME,
   LIST_AGENTS_TOOL_NAME,
@@ -170,6 +169,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ["coding_cancel", "free"],
   ["run_android_intent", "free"],
   [sendDtmfToolName, "free"],
+  // It also carries on with what was asked for before: an instruction on its way, or a stop.
+  ["coding_status", "free"],
   // Their plugin calls ask by themselves, and so do those of a worker that is prompted.
   [SPAWN_AGENT_TOOL_NAME, "free"],
   [SEND_INPUT_TOOL_NAME, "free"],
