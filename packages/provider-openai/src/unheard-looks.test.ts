@@ -391,9 +391,9 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.notes()).toEqual([]);
   });
 
-  test("says that she may have answered already only if she has spoken since", async () => {
+  test("asks for the answer, unless she has told it, only if she has spoken since", async () => {
     const quiet = await call(kind);
-    expect(quiet.given()[0]).not.toContain("may already have answered");
+    expect(quiet.given()[0]).not.toContain("unless you have already told them");
     const c = await call(kind, { answersLate: false });
     c.she(1_500, 3_000, "Let me look.");
     c.answer();
@@ -401,7 +401,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.given()).toHaveLength(1);
     // For a look at the screen of the computer, a judge has read her words by then.
     if (kind === "capture") expect(c.given()[0]).toBe(SEEN);
-    else expect(c.given()[0]).toContain("may already have answered");
+    else expect(c.given()[0]).toContain("unless you have already told them");
   });
 });
 

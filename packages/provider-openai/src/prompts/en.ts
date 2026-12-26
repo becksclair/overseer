@@ -334,7 +334,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   visualFailedNote: "Visual inspection failed and is no longer active.",
   visualAlreadyAnswered:
     "That visual question was already handled by the screen inspection lane. Do not repeat it.",
-  spokenSinceAsked: "You have spoken since they asked this, so you may already have answered it.",
+  spokenSinceAsked:
+    "You have spoken since they asked this. Give them the answer, unless you have already told them what this shows.",
   lookMissed: (question) =>
     `Something came back from the camera, the screen or the Mac on “${question}”. Going by the times alone, they may not have heard it from you. It can be looked at again.`,
   lookLeft: (isMac) =>
