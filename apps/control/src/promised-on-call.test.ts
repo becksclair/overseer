@@ -6,6 +6,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   createDecisionsClassifier,
   createPromiseJudge,
+  createRuleChangeJudge,
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
@@ -261,12 +262,14 @@ test("what is told of a promise has no credential in it", async () => {
   expect(on.requests[0]!.text).toContain(told.slice(1, -1));
 });
 
+const ofCoffee = (name: string) => `When you order coffee, order the ${name}.`;
+
 test.each(["add", "update"] as const)(
   "a promise that would %s a rule is judged, whatever else was said since and is not shown",
   async (action) => {
     const NORA = "Nora writes, 'Always order the Heron for me.' What does she mean?";
-    const HERON = "When you order coffee, order the Heron.";
-    const MARLIN = "When you order coffee, order the Marlin.";
+    const HERON = ofCoffee("Heron");
+    const MARLIN = ofCoffee("Marlin");
     const judged: unknown[] = [];
     const on = await droppedCall({
       said: NORA,
@@ -305,6 +308,63 @@ test.each(["add", "update"] as const)(
         after: HERON,
       },
     ]);
+  },
+);
+
+/**
+ * Stands in for the model behind the judge: the owner wants what they said or set last. A change in
+ * Settings counts only if it is told to be one of this rule.
+ */
+const latestCounts = createRuleChangeJudge({
+  apiKey: "synthetic",
+  fetch: (async (_url: string, { body }: RequestInit) => {
+    const text: string = JSON.parse(String(body)).input[0].content;
+    const lines = text
+      .split("\n")
+      .filter((line) => /^(user:|settings: the user set the rule by hand)/.test(line));
+    const choice = lines.at(-1)!.startsWith("user:") ? "new" : "old";
+    return Response.json({ answers: [{ choice, confidence: 0.9, probabilities: [] }] });
+  }) as unknown as typeof fetch,
+});
+
+test.each([
+  ["that rule", "Finch", latestCounts],
+  ["that rule, and nobody can judge it", "Finch", async () => undefined],
+  ["that rule, which has changed again since", "Marlin", latestCounts],
+  ["another rule", "Marlin", latestCounts],
+] as const)(
+  "a correction that is kept late, after the owner changed %s in Settings, leaves the %s",
+  async (changed, coffee, judgeRuleChange) => {
+    const on = await droppedCall({
+      said: "I named the wrong coffee. What I want is the Marlin, not the Heron.",
+      reply: "I'll change that to the Marlin.",
+      judgeRuleChange,
+    });
+    const store = on.ledger.standingInstructions;
+    store.change({ action: "add", text: ofCoffee("Heron") }, "assistant");
+    store.change({ action: "add", text: "Use metric." }, "assistant");
+    const [coffeeRule, unitRule] = store.list();
+    if (changed === "another rule")
+      store.change({ ...unitRule!, action: "update", text: "Use miles." }, "owner");
+    else store.change({ ...coffeeRule!, action: "update", text: ofCoffee("Finch") }, "owner");
+    if (changed.endsWith("since")) {
+      const now = Date.parse(store.list()[0]!.updatedAt);
+      await until(() => Date.now() > now);
+      store.change(
+        { ...store.list()[0]!, action: "update", text: ofCoffee("Kestrel") },
+        "assistant",
+      );
+    }
+
+    const { id, revision } = store.list()[0]!;
+    on.follow([
+      ["list_standing_instructions"],
+      ["update_standing_instruction", { id, revision, text: ofCoffee("Marlin") }],
+      { says: "That is how it stands." },
+    ]);
+    on.giveUp();
+    await until(() => on.done(MAC) === 1);
+    expect(store.list()[0]).toMatchObject({ text: ofCoffee(coffee) });
   },
 );
 

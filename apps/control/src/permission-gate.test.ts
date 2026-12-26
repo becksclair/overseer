@@ -1396,7 +1396,6 @@ test("a verdict is not used once the owner has said something else, or changed t
   expect(judged.at(-1)).toEqual([
     { role: "user", text: ASKED },
     { role: "user", text: LEAVE },
-    { role: "settings", action: "add" },
   ]);
   expect(store.list()).toMatchObject([{ text: HERON }, { text: "Use metric." }]);
 });

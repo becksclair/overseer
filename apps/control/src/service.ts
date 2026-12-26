@@ -7610,12 +7610,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (source) => source !== "transcript" && source !== "standing-instructions",
         );
       /** What decides on a change to a rule. `state` changes with it, but not with what she says. */
-      const readRules = () => {
+      const readRules = (id: unknown) => {
         const { byHand } = ledger.standingInstructions;
         const rules = ledger.standingInstructions.list();
-        const dialogue = readConversation(ledger.database, sessionId, byHand);
+        const rule = rules.find((one) => one.id === id);
+        // Of a saved rule it counts whether the owner themselves made it say what it says now.
+        const changes = rule
+          ? byHand.filter((change) => change.id === id && change.at === rule.updatedAt)
+          : byHand;
+        const dialogue = readConversation(ledger.database, sessionId, changes);
         const byOwner = dialogue.filter(({ role }) => role !== "assistant");
-        return { rules, dialogue, byOwner, state: JSON.stringify([rules, byOwner]) };
+        return { rule, dialogue, byOwner, state: JSON.stringify([rules, byOwner]) };
       };
       /**
        * Why this change must not be made, if so. A request that has read words of others may carry
@@ -7632,8 +7637,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const { id, text } = (args ?? {}) as { id?: unknown; text?: unknown };
         const after = typeof text === "string" ? withoutCredentials(text) : undefined;
         for (;;) {
-          const { rules, dialogue, byOwner, state } = readRules();
-          const rule = rules.find((one) => one.id === id);
+          const { rule, dialogue, byOwner, state } = readRules(id);
           // Nothing is written for one that is not there.
           if (tool !== "add_standing_instruction" && !rule) return;
           // If their newest words are not shown, those may be the request, or have come after it.
@@ -7641,15 +7645,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             byOwner.findLast(({ role }) => role !== "settings")?.role === "user" ||
             (byOwner.some(({ role }) => role === "user") &&
               showsRequest(ledger.database, sessionId, expected.taskId));
-          if (!isInSight && !readOutside(call)) return;
+          const isSetSince = !!rule && byOwner.at(-1)?.role === "settings";
+          if (!isInSight && !isSetSince && !readOutside(call)) return;
           const isWanted = await options.judgeRuleChange?.(
             { dialogue, before: rule && withoutCredentials(rule.text), after },
             call.signal,
           );
           if (call.signal?.aborted) return RULE_NOT_CHECKED;
           // The owner can have said something else meanwhile, also on another device.
-          if (readRules().state !== state) continue;
-          if (isWanted || (isWanted === undefined && !readOutside(call))) return;
+          if (readRules(id).state !== state) continue;
+          // Without a verdict nothing goes over what they set by hand.
+          const isByHand = !!rule && byOwner.some(({ role }) => role === "settings");
+          if (isWanted || (isWanted === undefined && !isByHand && !readOutside(call))) return;
           return isWanted === false ? NOT_THEIR_RULE : RULE_NOT_CHECKED;
         }
       };

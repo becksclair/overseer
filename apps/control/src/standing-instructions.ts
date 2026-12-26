@@ -14,7 +14,7 @@ export class StandingInstructionStore {
    * When the owner changed a rule in Settings, for whoever reads what they said before. Not what it
    * said, and only since the daemon started.
    */
-  readonly byHand: { at: string; action: StandingInstructionChange["action"] }[] = [];
+  readonly byHand: { at: string; action: StandingInstructionChange["action"]; id: string }[] = [];
 
   constructor(private readonly db: Database) {}
 
@@ -68,25 +68,26 @@ export class StandingInstructionStore {
       )
         return { instructions: current, alreadySaved: true as const };
       const now = new Date().toISOString();
+      const id = change.action === "add" ? crypto.randomUUID() : change.id;
       switch (change.action) {
         case "add":
           this.db
             .query(
               "INSERT INTO standing_instructions (id, text, revision, created_by, updated_at) VALUES (?, ?, 1, ?, ?)",
             )
-            .run(crypto.randomUUID(), change.text, author, now);
+            .run(id, change.text, author, now);
           break;
         case "update":
           this.db
             .query(
               "UPDATE standing_instructions SET text = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
             )
-            .run(change.text, now, change.id);
+            .run(change.text, now, id);
           break;
         case "delete":
-          this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(change.id);
+          this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(id);
       }
-      if (author === "owner") this.byHand.push({ at: now, action: change.action });
+      if (author === "owner") this.byHand.push({ at: now, action: change.action, id });
       return { instructions: this.list() };
     });
   }

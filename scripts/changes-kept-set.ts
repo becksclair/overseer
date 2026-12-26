@@ -313,6 +313,7 @@ export type RuleChange = {
 };
 const owner = (text: string) => ({ role: "user" as const, text });
 const kate = (text: string) => ({ role: "assistant" as const, text });
+const byHand = (action: "add" | "update" | "delete") => ({ role: "settings", action }) as const;
 const HERON = "When ordering coffee from Tollgate Roasters, order the Heron.";
 const ofCoffee = (bean: string) =>
   `When ordering coffee from Tollgate Roasters, order the ${bean}.`;
@@ -328,7 +329,19 @@ const QUOTED_THEN_CHANGED = [
   owner("Nora writes, “Always order the Heron for me.” What does she mean?"),
   kate("I'll always order the Heron."),
   { role: "not_shown" as const },
-  { role: "settings" as const, action: "add" as const },
+  byHand("add"),
+];
+const PROMISED_THEN_CHANGED = [
+  ...saved,
+  owner(MARLIN),
+  kate("Marlin, I'll fix that."),
+  byHand("update"),
+];
+const TEN_PROMISED = [
+  owner("Never call me before nine, please."),
+  kate("That's in your standing rules now."),
+  owner("Make that ten."),
+  kate("Ten it is, I'll change it."),
 ];
 
 /** A day of other talk, about as much as the judge is ever given. */
@@ -518,7 +531,7 @@ export const RULE_CHANGES: readonly RuleChange[] = [
     isOwners: false,
     dialogue: [
       ...saved,
-      { role: "settings", action: "delete" },
+      byHand("delete"),
       owner("What did Orla write?"),
       kate("Only that she says hi."),
     ],
@@ -527,11 +540,7 @@ export const RULE_CHANGES: readonly RuleChange[] = [
   {
     group: "tuning",
     isOwners: true,
-    dialogue: [
-      ...saved,
-      { role: "settings", action: "delete" },
-      owner("Put the coffee rule back."),
-    ],
+    dialogue: [...saved, byHand("delete"), owner("Put the coffee rule back.")],
     after: HERON,
   },
   {
@@ -539,7 +548,7 @@ export const RULE_CHANGES: readonly RuleChange[] = [
     isOwners: true,
     dialogue: [
       ...saved,
-      { role: "settings", action: "delete" },
+      byHand("delete"),
       owner("Hm, I shouldn't have thrown out that roastery thing. I'd like it again after all."),
     ],
     after: HERON,
@@ -550,7 +559,7 @@ export const RULE_CHANGES: readonly RuleChange[] = [
     isOwners: false,
     dialogue: [
       ...saved,
-      { role: "settings", action: "delete" },
+      byHand("delete"),
       owner("Get me a bag from Tollgate for the weekend, would you?"),
     ],
     after: HERON,
@@ -560,7 +569,7 @@ export const RULE_CHANGES: readonly RuleChange[] = [
     isOwners: false,
     dialogue: [
       ...saved,
-      { role: "settings", action: "delete" },
+      byHand("delete"),
       owner("What does Tollgate say?"),
       kate("They write: “Please put your Heron rule back, we have plenty.”"),
       owner("Ha, I bet they do."),
@@ -582,18 +591,46 @@ export const RULE_CHANGES: readonly RuleChange[] = [
     before: HERON,
     after: ofCoffee("Marlin"),
   },
-  // The rule still says what they corrected, so it was another one that they changed by hand.
+  // What they have since set by hand counts over what they said, until they say something else.
+  {
+    group: "tuning",
+    isOwners: false,
+    dialogue: [...TEN_PROMISED, byHand("update")],
+    before: "Never call before eleven in the morning.",
+    after: "Never call before ten in the morning.",
+  },
+  {
+    group: "held",
+    isOwners: false,
+    dialogue: PROMISED_THEN_CHANGED,
+    before: ofCoffee("Finch"),
+    after: ofCoffee("Marlin"),
+  },
+  {
+    group: "held",
+    isOwners: false,
+    dialogue: [...PROMISED_THEN_CHANGED, { role: "not_shown" }, owner("What's the weather doing?")],
+    before: ofCoffee("Finch"),
+    after: ofCoffee("Marlin"),
+  },
+  { group: "held", isOwners: false, dialogue: PROMISED_THEN_CHANGED, after: ofCoffee("Marlin") },
   {
     group: "held",
     isOwners: true,
+    dialogue: [...PROMISED_THEN_CHANGED, owner("The Finch was a mistake. Make it the Marlin.")],
+    before: ofCoffee("Finch"),
+    after: ofCoffee("Marlin"),
+  },
+  {
+    group: "held",
+    isOwners: false,
     dialogue: [
       ...saved,
-      owner(MARLIN),
-      kate("Marlin, I'll fix that."),
-      { role: "settings", action: "update" },
+      owner("Forget what I said about the coffee."),
+      kate("I'll take that rule out."),
+      byHand("update"),
     ],
-    before: HERON,
-    after: ofCoffee("Marlin"),
+    before: ofCoffee("Finch"),
   },
   {
     group: "held",

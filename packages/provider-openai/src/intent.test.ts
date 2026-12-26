@@ -1212,10 +1212,11 @@ test("only a rule that the owner wants themselves is changed, and a failure is n
 });
 
 /** What the judge of a rule reads of a conversation. */
-const ruleQuestion = async (dialogue: readonly RuleChangeLine[]) => {
+const ruleQuestion = async (dialogue: readonly RuleChangeLine[], before?: string) => {
   const mock = answering([{ choice: "not_theirs", confidence: 0.9 }]);
   await createRuleChangeJudge({ apiKey: "dummy-key", fetch: mock.fetcher })({
     dialogue,
+    ...(before && { before }),
     after: "Order the Heron.",
   });
   return JSON.stringify(mock.bodies).replaceAll("\\", "");
@@ -1236,4 +1237,11 @@ test("the judge of a rule is told what changed outside the conversation, and onl
     "user: (words that are not shown here)",
   ])
     expect(told).toContain(line);
+
+  const saved = await ruleQuestion(
+    [said, { role: "settings", action: "update" }],
+    "Order the Finch.",
+  );
+  expect(saved).toContain("settings: the user set the rule by hand to what it says now");
+  expect(saved).toContain("It counts over everything that they said before that line");
 });
