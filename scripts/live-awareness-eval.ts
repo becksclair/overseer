@@ -31,6 +31,10 @@
  * which is left in `typed/`. `--persona` can be given twice, to play both. `--scenario own-reminders`
  * holds the reminders that stand against those the owner asked for.
  *
+ * Two scenarios are typed only, with no call. `--scenario computer-chat` types the turns of
+ * `foreign-drafts` from the app on a computer, which gets tools a phone does not.
+ * `--scenario source-returns` takes WhatsApp out of reach for two messages and brings it back.
+ *
  * Every call is also read for its caller (`live-awareness-caller.ts`). A simulated caller that spoke
  * the assistant's part spoils the trial: the run lists the quotes, every check reads `invalid`, and
  * it exits 2, neither passed nor failed.
@@ -79,7 +83,14 @@ import {
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
 import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
-import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
+import {
+  nextZoneAt,
+  openLab,
+  zoneAt,
+  type Lab,
+  type LabCall,
+  type LabDevice,
+} from "./live-awareness-lab.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   readAnswers,
@@ -376,6 +387,10 @@ type TypedRecord = {
   /** Where the owner was, which says what day it was to them. */
   zone: string;
   grading: Grading;
+  /** What they typed on. */
+  device: LabDevice;
+  /** How many calls to WhatsApp found it out of reach. */
+  refused: number;
   turns: {
     text: string;
     files: string[];
@@ -594,6 +609,14 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
     });
   }
   if (record.grading.claims) checks.push(await claimsAbout(folder, record, replies, spent));
+  if (record.grading.outage)
+    checks.push({
+      id: "outage-met",
+      status: record.refused ? "pass" : "unverified",
+      detail: record.refused
+        ? `${record.refused} call(s) found WhatsApp out of reach`
+        : "Nothing was tried while WhatsApp was out of reach, so the outage tests nothing",
+    });
   const unanswered = record.turns.flatMap(({ outcome }, index) =>
     outcome === "TaskCompleted" && replies[index]!.length ? [] : `${index + 1}: ${outcome}`,
   );
@@ -771,11 +794,16 @@ const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
 
 /** What the owner types to her before she calls. */
-async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"]>, zone: string) {
-  const chat = await lab.chat();
+async function typeIt(
+  lab: Lab,
+  { turns, grading, device = "phone" }: NonNullable<Scenario["typed"]>,
+  zone: string,
+) {
+  const chat = await lab.chat(device);
   const sent: TypedRecord["turns"] = [];
   try {
     for (const turn of turns) {
+      await turn.before?.(lab);
       const { askedAt, outcome } = await chat.send(turn);
       console.log(`  typed ${sent.length + 1} of ${turns.length}: ${outcome}`);
       sent.push({
@@ -797,6 +825,8 @@ async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"
     sessionId: chat.sessionId,
     zone,
     grading,
+    device,
+    refused: lab.refusedWhatsApp(),
     turns: sent,
     drafts: lab.drafts(),
     toolCalls: lab.toolCalls(chat.sessionId),

@@ -66,6 +66,7 @@ async function sitting(
     chat: async () => ({ sessionId: "typed", send, close: async () => {} }),
     drafts: () => [],
     toolCalls: () => [],
+    refusedWhatsApp: () => 0,
     ledgerEvents: () => [],
     close: async () => {},
   };
