@@ -108,6 +108,9 @@ export interface ControlPrompts {
   readonly failureWithoutReason: string;
   /** Why a run of the Brain failed, for its owner to read and to hear. */
   readonly brainFailures: Readonly<Record<keyof typeof BRAIN_FAILURES, string>>;
+  /** The reasons that pass, without "shortly", for when it is known how long Claude asked for. */
+  readonly passingFailures: Readonly<Record<"claudeRateLimit" | "claudeBusy", string>>;
+  readonly tryAgainIn: (seconds: number) => string;
   /** A request stopped by itself, because it had read something that its session then took back. */
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
@@ -584,7 +587,23 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     turns: "It took more steps than one request may take, so it was stopped before it was finished",
     noReply: "It finished without an answer",
     interrupted: "It was interrupted before there was an answer",
+    claudeNoKey: "Claude could not be used, because there is no working Anthropic key",
+    claudeKey: "Claude could not be used, because Anthropic refused the key",
+    claudeBilling: "Claude could not be used, because Anthropic reports a billing problem",
+    claudeSpendLimit: "Claude could not be used, because the Anthropic spend limit is reached",
+    claudeRateLimit: "Claude's rate limit was reached. You can ask again shortly",
+    claudeModel: "Claude could not be used, because this Anthropic account lacks the model",
+    claudeBusy: "Claude is overloaded. You can ask again shortly",
+    claudeRejected:
+      "Anthropic refused the request. A spend limit or a lack of credit can be the reason",
+    claudeDeclined: "Claude declined to answer",
   },
+  passingFailures: {
+    claudeRateLimit: "Claude's rate limit was reached",
+    claudeBusy: "Claude is overloaded",
+  },
+  tryAgainIn: (seconds) =>
+    `Worth asking again in ${seconds < 120 ? `${seconds} s` : `about ${Math.ceil(seconds / 60)} minutes`}`,
   visualUnavailable: "Visual inspection is unavailable right now.",
   visualNoScreenText: "I couldn't read any text from that screen.",
   visualDesktopRequired:

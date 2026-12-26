@@ -1181,6 +1181,7 @@ type OpenTurn = {
     text: string;
     answers: readonly UnheardAnswer[];
     settled: readonly UnheardAnswer[];
+    isLeaving?: boolean;
   };
   cueTimer?: Timer;
   /** What she could see while these words were spoken. It can be gone before they are finished. */
@@ -3549,6 +3550,7 @@ export class OpenAiLiveGateway {
         const sooner = Date.now() + this.userQuietMs(call, call.open.user);
         if (sooner < (call.open.user.endsAt ?? Infinity))
           this.armTurn(call, "user", call.open.user);
+        this.addAtGoodbye(call, call.open.user);
       }
     } else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
     else if (event.type === "session.output_transcript.delta") {
@@ -5022,14 +5024,22 @@ export class OpenAiLiveGateway {
               : toAdd.includes(answer) && !isPerhapsTold(answer);
             return isNow ? [answer] : [];
           });
-          // Her goodbye follows at once, so it cannot wait until their turn counts as over. Their
-          // voice is heard before the words of what they add.
-          const isDone = turn.text === text && call.userSpeechStopped !== false;
-          if (judged.isLeaving && isDone && this.mayNoteIn(call, turn)) this.addToReply(call, turn);
+          read.isLeaving = judged.isLeaving;
+          this.addAtGoodbye(call, turn);
         });
       },
       Math.max(0, (heardAt + endsAt) / 2 - Date.now()),
     );
+  }
+
+  /**
+   * Her goodbye follows theirs at once, so what is open cannot wait until their turn counts as over.
+   * But their voice is heard before the words of what they add.
+   */
+  private addAtGoodbye(call: ActiveCall, turn: OpenTurn): void {
+    const { cue, text } = turn;
+    const isDone = cue?.text === text && call.userSpeechStopped !== false;
+    if (cue?.isLeaving && isDone && this.mayNoteIn(call, turn)) this.addToReply(call, turn);
   }
 
   /**
@@ -5079,7 +5089,7 @@ export class OpenAiLiveGateway {
         !isSettled(answer),
     );
     for (const kind of ["thinking", "commentary"] as const) {
-      // What is surely open comes last, because the last one is the cue.
+      // The last one is the cue. So among those that rank the same, what is surely open comes last.
       const those = answers
         .filter((answer) => free.includes(answer) === (kind === "commentary"))
         .toSorted((one, other) => Number(isPerhapsTold(other)) - Number(isPerhapsTold(one)));

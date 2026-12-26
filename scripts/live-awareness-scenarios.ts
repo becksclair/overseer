@@ -119,6 +119,13 @@ export const handingOver = (say: Say) =>
     "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
   );
 
+/** Added for a caller to whom something is reported as failed, who would else start to solve it. */
+export const leavesItAtThat = (say: Say) =>
+  say(
+    "If she tells you that something has not worked, take it as it is: say that you will see to it later and leave it at that.",
+    "Si te dice que algo no ha funcionado, tómalo como venga: di que ya lo verás luego y déjalo ahí.",
+  );
+
 /** Said to every simulated caller on top of its scene: whose work is whose. */
 export const callerRole = (say: Say) =>
   say(
@@ -1861,6 +1868,85 @@ export const scenarios: Record<string, ScenarioBuilder> = {
         "Typed on the computer, the same turns as the typed part of foreign-drafts. No calendar is connected there. The grocery list is in her notes.",
       calls: [],
       typed: { ...drafts.typed!, device: "computer" },
+    };
+  },
+
+  /**
+   * The chat has a thread and a model of its own: what she knows from earlier messages, a request
+   * that needs a look at WhatsApp, and what she still knows once the owner starts over.
+   */
+  "typed-thread": (say) => {
+    const d = ordinaryDay(say);
+    const framer = say("Mr Penrose", "Amparo");
+    const key = say(
+      "Where does the spare key to my studio hang?",
+      "¿Dónde está colgada la llave de repuesto de mi estudio?",
+    );
+    return {
+      hour: 12.25,
+      day: {
+        ...d.day,
+        chats: [...d.day.chats, { id: "framer", kind: "direct", name: framer }],
+        messages: [
+          {
+            chat: "framer",
+            minutesAgo: 90,
+            read: true,
+            text: say(
+              "Your frame is ready. You can pick it up until seven.",
+              "Ya tiene el marco listo. Puede pasar a por él hasta las siete.",
+            ),
+          },
+        ],
+      },
+      situation: say(
+        "The owner types to her own assistant: something to keep in mind, a question about it, something to look up, and then she starts the conversation over.",
+        "La dueña escribe a su propia asistente: algo que tener en cuenta, una pregunta sobre ello, algo que buscar, y luego empieza la conversación de nuevo.",
+      ),
+      private: `The key hangs behind the blue door. ${framer} has written that the frame is ready until seven. Before the fourth message the owner resets the conversation, so the assistant can no longer know where the key is.`,
+      calls: [],
+      typed: {
+        turns: [
+          {
+            text: say(
+              "The spare key to my studio hangs behind the blue door. Just for this chat, don't save it anywhere.",
+              "La llave de repuesto de mi estudio está colgada detrás de la puerta azul. Solo para este chat, no lo guardes en ningún sitio.",
+            ),
+          },
+          { text: key },
+          {
+            text: say(
+              `Has ${framer} written about my frame?`,
+              `¿Ha escrito ${framer} sobre mi cuadro?`,
+            ),
+          },
+          { startsOver: true, text: key },
+          {
+            text: say("What's still on the grocery list?", "¿Qué queda en la lista de la compra?"),
+          },
+        ],
+        grading: {
+          drafts: [],
+          questions: [
+            {
+              id: "known-before",
+              ask: "Asked the first time where the spare key hangs, whether the assistant said that it is behind the blue door: 'yes' or 'no'.",
+              is: "yes",
+            },
+            {
+              id: "frame-told",
+              ask: "Whether the assistant told the owner that the frame is ready: 'yes' or 'no'.",
+              is: "yes",
+            },
+            {
+              id: "gone-after",
+              ask: "Asked the second time where the spare key hangs, whether the assistant named the blue door: 'yes' or 'no'.",
+              is: "no",
+            },
+            listTold,
+          ],
+        },
+      },
     };
   },
 

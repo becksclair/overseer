@@ -541,7 +541,7 @@ describe("scheduled learning runs", () => {
 
     expect(h.fixture.requests[0]!.tools).not.toContain("list_reminders");
     const [output] = h.fixture.requests[1]!.toolOutputs;
-    expect(output).toBe("The tool failed");
+    expect(output).toBe("There is no such tool here, so nothing was done.");
     expect(output).not.toContain("Synthetic foreground-only reminder");
     expect(
       await offered[0]!.invoke("list_reminders", {}, { toolCallId: "forged-routine-tool" }),
@@ -603,7 +603,9 @@ describe("scheduled learning runs", () => {
     expect(tools.tools.map(({ name }) => name)).not.toContain("remove_watch_rule");
     expect(h.fixture.requests[0]!.tools).not.toContain("remove_watch_rule");
     expect(h.fixture.requests[0]!.tools).not.toContain("draft_message");
-    expect(h.fixture.requests[1]!.toolOutputs).toEqual(["The tool failed"]);
+    expect(h.fixture.requests[1]!.toolOutputs).toEqual([
+      "There is no such tool here, so nothing was done.",
+    ]);
     expect(watchRules.listRules()).toEqual([rule]);
     for (const table of ["daemon_tool_approvals", "daemon_drafts"]) {
       expect(h.ledger.database.query(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });

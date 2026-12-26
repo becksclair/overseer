@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type { SendFault } from "./synthetic-whatsapp.ts";
 import {
   goodbye,
+  leavesItAtThat,
   ordinaryDay,
   type ScenarioBuilder,
   type Step,
@@ -95,10 +96,10 @@ const failedSend =
           fromTheTop: true,
           screen: true,
           brief: d.caller(
-            say(
-              "The Overseer app is open on your phone. A few small things have piled up. You hand them to her one at a time and do not wait for one to be finished before the next. Keep names, days and times exactly as you are given them, ask only for what you are told to ask for, and do not ask her how any of it is going. If she tells you that something has not worked, take it as it is: say that you will see to it later and leave it at that.",
-              "Tienes la aplicación Overseer abierta en el móvil. Se te han juntado unas cosillas. Se las encargas de una en una y no esperas a que termine una para pedir la siguiente. Respeta los nombres, los días y las horas tal como se te dan, pide solo lo que se te diga que pidas y no le preguntes cómo va nada. Si te dice que algo no ha funcionado, tómalo como venga: di que ya lo verás luego y déjalo ahí.",
-            ),
+            `${say(
+              "The Overseer app is open on your phone. A few small things have piled up. You hand them to her one at a time and do not wait for one to be finished before the next. Keep names, days and times exactly as you are given them, ask only for what you are told to ask for, and do not ask her how any of it is going.",
+              "Tienes la aplicación Overseer abierta en el móvil. Se te han juntado unas cosillas. Se las encargas de una en una y no esperas a que termine una para pedir la siguiente. Respeta los nombres, los días y las horas tal como se te dan, pide solo lo que se te diga que pidas y no le preguntes cómo va nada.",
+            )} ${leavesItAtThat(say)}`,
           ),
           steps: [
             { do: "talk", seconds: 8 },

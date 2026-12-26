@@ -289,6 +289,7 @@ export {
   marketplaceCatalogEntrySummarySchema,
   marketplaceIdSchema,
   marketplaceSummarySchema,
+  pluginAdditionalScopesSchema,
   pluginAppliedUpdateSchema,
   pluginEnableRequestSchema,
   pluginInstallRequestSchema,
@@ -2057,6 +2058,11 @@ const commandPayloadSchemas = {
       driveLookup: z.literal(true).optional(),
       windowLookup: windowLookupSchema.optional(),
       includeTranscriptTail: z.boolean().optional(),
+      /**
+       * The failed typed request that this sends again, with its words. The daemon adds its files,
+       * and takes each request only once.
+       */
+      repeats: z.string().min(1).optional(),
       attachmentIds: z
         .array(z.string().min(1))
         .max(MAX_ATTACHMENT_FILES)
@@ -2143,6 +2149,8 @@ const eventPayloadSchemas = {
     title: z.string().min(1).optional(),
     /** Held until T3 Code answers: it does not hold the operator until it starts. */
     queued: z.literal(true).optional(),
+    /** The failed request that this one sends again. */
+    repeats: z.string().min(1).optional(),
     submission: z
       .object({
         text: z.string(),
@@ -2214,6 +2222,11 @@ const eventPayloadSchemas = {
     message: z.string().min(1),
     retryable: z.boolean(),
     forVoice: z.string().min(1).optional(),
+    /**
+     * Set for a typed request that can be sent again: `check-first` if it may have done something
+     * that a second run would do twice.
+     */
+    sendAgain: z.enum(["safe", "check-first"]).optional(),
   }),
   TaskCancelled: z.object({
     reason: z.string().optional(),

@@ -329,7 +329,25 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       "Ha necesitado más pasos de los que admite una petición y se ha detenido antes de terminar",
     noReply: "Ha terminado sin dar una respuesta",
     interrupted: "Se ha interrumpido antes de que hubiera una respuesta",
+    claudeNoKey: "No se ha podido usar Claude porque no hay una clave de Anthropic que funcione",
+    claudeKey: "No se ha podido usar Claude porque Anthropic ha rechazado la clave",
+    claudeBilling: "No se ha podido usar Claude porque Anthropic indica un problema de facturación",
+    claudeSpendLimit:
+      "No se ha podido usar Claude porque se ha alcanzado el límite de gasto de Anthropic",
+    claudeRateLimit:
+      "Se ha alcanzado el límite de peticiones de Claude. Puedes volver a pedirlo en un momento",
+    claudeModel: "No se ha podido usar Claude porque esta cuenta de Anthropic no tiene ese modelo",
+    claudeBusy: "Claude está sobrecargado. Puedes volver a pedirlo en un momento",
+    claudeRejected:
+      "Anthropic ha rechazado la petición. Puede deberse a un límite de gasto o a falta de saldo",
+    claudeDeclined: "Claude no ha querido responder",
   },
+  passingFailures: {
+    claudeRateLimit: "Se ha alcanzado el límite de peticiones de Claude",
+    claudeBusy: "Claude está sobrecargado",
+  },
+  tryAgainIn: (seconds) =>
+    `Conviene volver a pedirlo dentro de ${seconds < 120 ? `${seconds} s` : `unos ${Math.ceil(seconds / 60)} minutos`}`,
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
   visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",
   visualDesktopRequired:

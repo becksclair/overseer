@@ -23,6 +23,7 @@ type WorkerRun = {
   isRunning: number;
 };
 type WorkerEvent =
+  | { type: "completed"; at: string; detail: unknown }
   | { type: "owner_card"; at: string; detail: WorkerCard }
   | { type: "mcp_call"; at: string; detail: McpCall };
 type McpCall = { plugin: string; tool: string; isError: boolean; mayChange?: boolean };
@@ -45,6 +46,15 @@ function doneByWorkers(
     stated: [] as string[],
     /** What the workers that are still at it drew on. */
     atWork: [] as Sources[],
+    /**
+     * Whether a turn has not completed: still going on, stopped, failed or cut off, so that a call
+     * may have gone out unrecorded. A filed result does not end a turn.
+     */
+    mayHaveUnrecorded: false,
+    /** How many turns of workers are on record. A session that keeps no results records none. */
+    turns: 0,
+    /** How each card stands, also one that nobody has answered. */
+    states: [] as WorkerCard["state"][],
   };
   if (!tableExists(database, "brain_worker_runs")) return found;
   const runs = database
@@ -57,13 +67,16 @@ function doneByWorkers(
       WHERE r.voice_session_id = ? AND r.task_id = ? ORDER BY r.seq
     `)
     .all(sessionId, taskId);
+  found.turns = runs.length;
   for (const { agentId, startedAt, until, isRunning } of runs) {
+    let isCompleted = false;
     if (isRunning) found.atWork.push(helperWorkSources(database, sessionId, agentId));
     const events = database
       .query<{ type: string; at: string; detail: string }, [string, string]>(`
         SELECT event_type AS type, created_at AS at, detail_json AS detail
         FROM brain_subagent_events
-        WHERE agent_id = ? AND event_type IN ('owner_card', 'mcp_call') AND created_at >= ?
+        WHERE agent_id = ? AND event_type IN ('owner_card', 'mcp_call', 'completed')
+          AND created_at >= ?
         ORDER BY seq
       `)
       .all(agentId, startedAt)
@@ -73,6 +86,10 @@ function doneByWorkers(
     const asked: string[] = [];
     for (const { type, at, detail } of events) {
       const isInRun = until === null || at < until;
+      if (type === "completed") {
+        if (isInRun) isCompleted = true;
+        continue;
+      }
       const tool = `the ${quotedLabel(detail.plugin)} action ${quotedLabel(detail.tool)}`;
       if (type === "owner_card") {
         if (!isInRun && !cards.has(detail.id)) continue;
@@ -86,8 +103,10 @@ function doneByWorkers(
           found.calls.push(`${tool} (${detail.isError ? "ended with an error" : "answered"})`);
       }
     }
+    if (!isCompleted) found.mayHaveUnrecorded = true;
     for (const card of cards.values()) {
       const state = card.state === "approved" && !isRunning ? "unknown" : card.state;
+      found.states.push(state);
       if (!WAS_APPROVED.has(state)) continue;
       found.stated.push(card.id);
       if (toldOf?.has(agentId)) continue;
@@ -142,36 +161,46 @@ export const IS_WORKED_ON = (database: Database, event: string) =>
         WHERE r.finished_at IS NULL AND s.status = 'running')`
     : "0";
 
-/** What came of the other cards that the owner approved, which Overseer keeps itself. */
-function doneByOverseer(database: Database, sessionId: string, taskId: string, isNamed: boolean) {
+/** The other cards of a request, which Overseer keeps itself. */
+function cardsOfOverseer(database: Database, sessionId: string, taskId: string) {
+  const kept = [
+    ["daemon_drafts", "'message' AS kind, recipient_name AS name"],
+    ["daemon_reminder_creates", "'reminder' AS kind, title AS name"],
+    ["daemon_tool_approvals", "'rule' AS kind, rule_id AS name"],
+  ].flatMap(([table, columns]) =>
+    tableExists(database, table!)
+      ? `SELECT ${columns}, status AS state FROM ${table}
+         WHERE session_id = ?1 AND dispatch_id IN request`
+      : [],
+  );
+  if (!kept.length) return [];
   return database
     .query<
       { kind: "message" | "reminder" | "rule"; name: string; state: string },
       [string, string]
     >(`
       WITH request AS (SELECT command_id FROM task_dispatches WHERE session_id = ?1 AND task_id = ?2)
-      SELECT 'message' AS kind, recipient_name AS name, status AS state FROM daemon_drafts
-        WHERE session_id = ?1 AND dispatch_id IN request
-      UNION ALL SELECT 'reminder', title, status FROM daemon_reminder_creates
-        WHERE session_id = ?1 AND dispatch_id IN request
-      UNION ALL SELECT 'rule', rule_id, status FROM daemon_tool_approvals
-        WHERE session_id = ?1 AND dispatch_id IN request
+      ${kept.join(" UNION ALL ")}
     `)
-    .all(sessionId, taskId)
-    .flatMap(({ kind, name, state }) => {
-      const became = BECAME[state];
-      if (!became) return [];
-      const what = {
-        message: isNamed ? `the message to ${quotedLabel(scrubPointerText(name))}` : "a message",
-        reminder: isNamed
-          ? `the new reminder ${quotedLabel(scrubPointerText(name))}`
-          : "a new reminder",
-        rule: isNamed
-          ? `the removal of the watch rule ${quotedLabel(scrubPointerText(name))}`
-          : "the removal of a watch rule",
-      }[kind];
-      return `The owner approved ${what} on a card. ${became}`;
-    });
+    .all(sessionId, taskId);
+}
+
+/** What came of those that the owner approved. */
+function doneByOverseer(database: Database, sessionId: string, taskId: string, isNamed: boolean) {
+  return cardsOfOverseer(database, sessionId, taskId).flatMap(({ kind, name, state }) => {
+    const became = BECAME[state];
+    if (!became) return [];
+    const what = {
+      message: isNamed ? `the message to ${quotedLabel(scrubPointerText(name))}` : "a message",
+      reminder: isNamed
+        ? `the new reminder ${quotedLabel(scrubPointerText(name))}`
+        : "a new reminder",
+      rule: isNamed
+        ? `the removal of the watch rule ${quotedLabel(scrubPointerText(name))}`
+        : "the removal of a watch rule",
+    }[kind];
+    return `The owner approved ${what} on a card. ${became}`;
+  });
 }
 const MAYBE = "How that ended is not known, so it may or may not have been done.";
 const BECAME: Readonly<Record<string, string>> = {
@@ -184,7 +213,7 @@ const BECAME: Readonly<Record<string, string>> = {
 };
 
 /** The operator's own tool calls in a request, and how each one ended. */
-function ownCalls(database: Database, sessionId: string, taskId: string): string[] {
+function ownCalls(database: Database, sessionId: string, taskId: string) {
   const request = database
     .query<{ generation: number; first: number; end: number | null }, [string, string]>(`
       SELECT first.thread_generation AS generation, first.sequence AS first, (
@@ -224,9 +253,136 @@ function ownCalls(database: Database, sessionId: string, taskId: string): string
     const call = calls.get(message.toolCallId);
     if (call) call.ended = message.isError ? "failed" : "done";
   }
-  const how = { done: "ended", failed: "ended with an error" };
-  return [...calls.values()].map(
-    ({ name, ended }) => `${name} (${ended ? how[ended] : "was cut off"})`,
+  return [...calls.values()];
+}
+
+const HOW_ENDED = { done: "ended", failed: "ended with an error" };
+
+/**
+ * Calls that change nothing that a second run of the request would do twice: they only look, they
+ * set what is already so, or a card asks the owner first and is counted as a card. What a worker does
+ * is on its own record. Any tool that is not here may have acted.
+ */
+const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
+  // They look.
+  "calendar_list_upcoming",
+  "coding_status",
+  "contacts_find_name",
+  "desktop_inspect_elements",
+  "desktop_list_menu_commands",
+  "desktop_list_windows",
+  "desktop_look",
+  "desktop_observe",
+  "drive_doc_modified_time",
+  "fastmail_search_subjects",
+  "find_android_intents",
+  "find_nearby_place",
+  "find_procedures",
+  "get_call_weather",
+  "get_current_model",
+  "get_daemon_health",
+  "get_session_voice",
+  "gmail_label_count",
+  "list_connector_event_subscriptions",
+  "list_connector_events",
+  "list_reminders",
+  "list_routines",
+  "list_standing_instructions",
+  "list_t3_threads",
+  "list_watch_rules",
+  "memory_recall",
+  "nearby_places",
+  "obsidian_find_notes",
+  "obsidian_read_note",
+  "op_list_items",
+  "op_resolve_secret",
+  "peek_context",
+  "phone_calendar_list",
+  "public_web_fetch",
+  "public_web_search",
+  "read_personal_reference",
+  "read_procedure",
+  "search_pointers",
+  "session_plan_read",
+  "tool_search",
+  // Workers.
+  "close_agent",
+  "list_agents",
+  "list_plugins",
+  "read_agent",
+  "send_input",
+  "spawn_agent",
+  "wait_agent",
+  // The same twice is as good as once, or a card comes first.
+  "cancel_after_call_playback",
+  "draft_message",
+  "end_phone_call",
+  "end_voice_call",
+  "learn_from_previous_task",
+  "mark_owner_correction",
+  "memory_retain",
+  "open_link",
+  "open_map",
+  "remove_watch_rule",
+  "session_plan_update",
+  "show_in_conversation",
+  "stop_watching_t3_thread",
+  "unsubscribe_connector_event",
+  "walk_to_place",
+  "watch_t3_thread",
+]);
+
+/** Of a card or what it asked for: it did not come about and cannot any more. */
+const NEVER_CAME: ReadonlySet<string> = new Set([
+  "absent",
+  "cancelled",
+  "denied",
+  "elapsed",
+  "failed",
+  "not_run",
+  "refused",
+  "superseded",
+]);
+
+/** Whether a request was handed to a thread of T3, which keeps to itself what it did there. */
+const wentToT3 = (database: Database, sessionId: string, taskId: string) =>
+  database
+    .query(`
+      SELECT 1 FROM task_dispatches d JOIN operator_thread_bindings b
+        ON b.voice_session_id = d.session_id AND b.lane = d.lane
+      WHERE d.session_id = ? AND d.task_id = ? AND d.state NOT IN ('queued', 'pending')
+        AND b.status = 'active' AND b.driver = 't3' AND b.opencode_session_id IS NOT NULL
+    `)
+    .get(sessionId, taskId) !== null;
+
+/**
+ * Whether a request may have done something that a second run of it would do twice, or has a card
+ * that still can. What the daemon cannot tell counts as done.
+ */
+export function mayHaveActed(database: Database, sessionId: string, taskId: string): boolean {
+  const workers = doneByWorkers(database, sessionId, taskId, [], {
+    toldOf: undefined,
+    mayName: () => false,
+  });
+  const cards = [
+    ...cardsOfOverseer(database, sessionId, taskId),
+    ...ownCardsOf(database, sessionId, taskId),
+  ];
+  const calls = ownCalls(database, sessionId, taskId);
+  return (
+    wentToT3(database, sessionId, taskId) ||
+    // A call is written down only once it has answered.
+    workers.mayHaveUnrecorded ||
+    // Without a record of any turn, what a worker did cannot be told.
+    (workers.turns === 0 &&
+      calls.some(({ name }) => name === "spawn_agent" || name === "send_input")) ||
+    workers.calls.length > 0 ||
+    workers.states.some((state) => !NEVER_CAME.has(state)) ||
+    cards.some(({ state }) => !NEVER_CAME.has(state)) ||
+    calls.some(
+      // The configured status reads each give one short word.
+      ({ name }) => !HARMLESS_AGAIN.has(name) && !name.startsWith("portable_status"),
+    )
   );
 }
 
@@ -277,7 +433,11 @@ export function workOnRecord(
   const waits = waiting.map((card) =>
     ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }),
   );
-  const own = isElsewhere ? ownCalls(database, sessionId, taskId) : [];
+  const own = isElsewhere
+    ? ownCalls(database, sessionId, taskId).map(
+        ({ name, ended }) => `${name} (${ended ? HOW_ENDED[ended] : "was cut off"})`,
+      )
+    : [];
   const text = [
     ...workers.cards,
     ...kept,

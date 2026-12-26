@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { OperatorLane } from "@overseer/operator-contract";
 import type { SessionChatMessage } from "@overseer/protocol";
 import { z } from "zod";
 import { readCleared } from "./call-limits.ts";
@@ -10,6 +11,7 @@ import {
   KEEPS_TASK_OUT_OF_RECAPS,
   KEEPS_TASK_OUT,
 } from "./main-conversation.ts";
+import { IS_IN_LANE } from "./operator-lanes.ts";
 import { hiddenReplies } from "./source-labels.ts";
 import { ownerTurnsBeforeHidden, turnsAfterHidden } from "./spoken-order.ts";
 
@@ -155,6 +157,28 @@ type SharedEvent = Pick<EventRow, "sequence" | "begun"> & {
 };
 export type SharedTurn = { event: SharedEvent; message: SharedMessage };
 
+/** Only what was `spoken` on calls or was not, or only what one lane was asked and answered. */
+export type Part = { spoken?: boolean | undefined; lane?: OperatorLane | undefined };
+/**
+ * The legs that a part is read from. Only a session itself asks for one of its lanes. It can read it
+ * if that is withheld from the others too, or if somebody called there, so that it is no leg any
+ * more. The threads of both lanes begin with a Reset.
+ */
+export const LEGS_FOR = ({ lane }: Part) =>
+  lane
+    ? `(SELECT s.session_id, 0 AS withheld, max(coalesce(l.cleared_through_sequence, 0),
+          coalesce(b.context_start_sequence, 0)) AS cleared_through_sequence
+        FROM sessions s LEFT JOIN conversation_legs l ON l.session_id = s.session_id
+        LEFT JOIN operator_thread_bindings b
+          ON b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active')`
+    : "conversation_legs";
+export const IS_PART = (event: string, { spoken, lane }: Part) =>
+  [
+    "1",
+    ...(spoken === undefined ? [] : [`${event}.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`]),
+    ...(lane ? [`${event}.event_id NOT GLOB 'voice:*'`, IS_IN_LANE(event, lane)] : []),
+  ].join(" AND ");
+
 /** What one leg shares with the others up to an event, oldest first. A model reads it, so what a
  * Reset cleared is not there. The owner finds it in `readConversationHistory` or the session. */
 export const readSharedMessages = (
@@ -166,8 +190,9 @@ export const readSharedMessages = (
 
 /**
  * The same for a part of the leg, with the event behind each message: what came after one event, and
- * of that only the `newest` events, only what was `spoken` on calls or was not, or only the events
- * that are named. `isAll` says whether nothing older is left in that part.
+ * of that only the `newest` events, only what was `spoken` on calls or was not, only the requests of
+ * one `lane` with their answers, or only the events that are named. `isAll` says whether nothing
+ * older is left in that part.
  */
 export function readSharedTurns(
   database: Database,
@@ -177,12 +202,12 @@ export function readSharedTurns(
     through = Number.MAX_SAFE_INTEGER,
     newest = -1,
     spoken,
+    lane,
     sequences,
-  }: {
+  }: Part & {
     after?: number;
     through?: number;
     newest?: number;
-    spoken?: boolean;
     sequences?: Iterable<number>;
   },
 ): { turns: SharedTurn[]; isAll: boolean } {
@@ -191,9 +216,9 @@ export function readSharedTurns(
     .query<SharedEvent, (string | number)[]>(`
       SELECT e.sequence, e.event_id AS eventId, ${BEGUN} AS begun, e.event_type AS type,
         json_extract(e.envelope_json, '$.taskId') AS taskId
-      FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
+      FROM session_events e JOIN ${LEGS_FOR({ lane })} leg ON leg.session_id = e.session_id
       WHERE e.session_id = ? AND e.sequence > ? AND e.sequence <= ?
-        AND e.event_type IN (${HISTORY_EVENT_TYPES}) ${spoken === undefined ? "" : `AND e.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`}
+        AND e.event_type IN (${HISTORY_EVENT_TYPES}) AND ${IS_PART("e", { spoken, lane })}
         ${sequences ? "AND e.sequence IN (SELECT value FROM json_each(?))" : ""}
         AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
       ORDER BY e.sequence DESC LIMIT ?

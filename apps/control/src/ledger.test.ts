@@ -3591,7 +3591,17 @@ describe("SQLite ledger", () => {
         )
         .all(),
       // Schema 39 records that every generation from before it ran on T3.
-    ).toEqual(before.map((row) => Object.assign({}, row, { driver: "t3" })));
+    ).toEqual(
+      before.map((row) =>
+        Object.assign({}, row, {
+          driver: "t3",
+          lane: "work",
+          ...((row as { thread_generation: number }).thread_generation === 1
+            ? { origin: "session", predecessor: null }
+            : { origin: "reset", predecessor: 1 }),
+        }),
+      ),
+    );
     expect(
       ledger.database
         .query<{ name: string }, []>(
@@ -3700,6 +3710,7 @@ describe("SQLite ledger", () => {
     for (const row of before) {
       row.queued_at = null;
       row.quarantined_session_id = null;
+      row.lane = "work";
     }
     expect(
       ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
