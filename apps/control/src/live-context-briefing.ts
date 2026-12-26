@@ -1552,12 +1552,12 @@ export class LiveContextBriefingBuilder {
       included.get(source)!.push(...items);
     }
     // An event that both calendars show is written once and known from either.
-    const told = new Set(included.get("calendar")?.map(({ version }) => version));
+    const told = statedBy(included.get("calendar") ?? []);
     const isKnown = (source: AmbientSource) => {
       const written = new Set(included.get(source)?.map(({ key }) => key));
       return of(source).every(
-        ({ key, version }) =>
-          written.has(key) || (source === "deviceCalendar" && told.has(version)),
+        ({ key, version, text }) =>
+          written.has(key) || (source === "deviceCalendar" && told.has(version ?? text)),
       );
     };
     const [complete, partial] = [true, false].map((all) =>

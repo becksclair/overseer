@@ -996,6 +996,29 @@ profile>>>`,
     },
   );
 
+  test("an event with a mark that the phone also shows is written once and known from both", () => {
+    const state = {
+      outcome: "fresh" as const,
+      trust: "untrusted" as const,
+      observedAtMs: 0,
+    };
+    const lunch = { key: "lunch", fact: "lunch@14" };
+    const briefing = new LiveContextBriefingBuilder({}).compose({ sessionId: "marked" }, [
+      {
+        ...state,
+        source: "calendar",
+        items: [{ ...lunch, text: "14:00: Lunch (marked as free)", version: "lunch@14, free" }],
+      },
+      {
+        ...state,
+        source: "deviceCalendar",
+        items: [{ ...lunch, text: "14:00 – 15:00 · Lunch", version: "lunch@14" }],
+      },
+    ]);
+    expect(briefing.instructionsBlock!.match(/Lunch.*/gu)).toEqual(["Lunch (marked as free)"]);
+    expect(briefing.coveredAreas).toEqual(["calendar"]);
+  });
+
   test("computes coveredAreas, included items, and hasUntrustedExternal strictly from surviving lines, sends the rest later, and separates workGraph from t3_threads", async () => {
     const nowMs = Date.parse("2026-12-19T08:45:00.000Z");
 
