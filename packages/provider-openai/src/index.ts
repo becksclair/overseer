@@ -918,8 +918,6 @@ const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">)
   !visual && !withheld;
 type WatchFact = {
   brief: string;
-  /** All of it, where `brief` had to be cut. */
-  words: string;
   sources: Sources;
   standing?: StandingRule;
   toldWhenSending?: true;
@@ -941,26 +939,14 @@ type WatchFact = {
   /** She was given it to say. "heard" once a judge found it in what she said. */
   said?: "unsure" | "heard";
 };
-/** The last update that she was given about a watched thing, silently or to be said. */
-type WatchGiven = {
-  words: string;
-  append?: string;
-  givenAt?: number;
-  takenAt?: number;
-  isTakenIn?: boolean;
-  /** When she last had these same words in mind before this, with nothing else about it between. */
-  sameAt?: number;
-};
 /**
  * For a new connection, which has been given none of them. It names its appends from the start
  * again, so an update must not pass for given there when Live takes another of the same name.
  */
-function forNewConnection<Update extends { append?: string; takenAt?: number }>(
-  updates: ReadonlyMap<string, Update>,
-): Map<string, Update> {
-  const kept = new Map<string, Update>();
-  for (const [key, update] of updates)
-    kept.set(key, { ...update, append: undefined, takenAt: undefined });
+function forNewConnection(facts: ReadonlyMap<string, WatchFact>): Map<string, WatchFact> {
+  const kept = new Map<string, WatchFact>();
+  for (const [key, fact] of facts)
+    kept.set(key, { ...fact, append: undefined, takenAt: undefined });
   return kept;
 }
 /** When somebody spoke, on the clock of the connection. */
@@ -1400,8 +1386,6 @@ type ActiveCall = {
   /** The latest watch update per watched thing, and those not yet given to the voice model. */
   watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
-  /** Per watched thing, so that the same words can be told from news. */
-  watchGiven: Map<string, WatchGiven>;
   watchTimer?: Timer;
   /** She read them again after a compaction. That stays in force until another block replaces it. */
   isWatchRestated?: true;
@@ -2147,7 +2131,6 @@ export class OpenAiLiveGateway {
       | "providerSessionId"
       | "watchFacts"
       | "watchPending"
-      | "watchGiven"
       | "idleNudges"
       | "unheard"
       | "looks"
@@ -2673,7 +2656,6 @@ export class OpenAiLiveGateway {
         results: [],
         watchFacts: new Map(),
         watchPending: new Set(),
-        watchGiven: swapFrom ? forNewConnection(swapFrom.watchGiven) : new Map(),
         lastTranscriptAt: Date.now(),
         idleNudges: swapFrom ? [...swapFrom.idleNudges] : [],
         analysisTriggerTrace: swapFrom ? [...swapFrom.analysisTriggerTrace] : [],
@@ -8292,10 +8274,10 @@ export class OpenAiLiveGateway {
     if (typeof append !== "string") return;
     const cued = call.work?.cued;
     if (cued && cued.append === append) cued.isGiven = true;
-    for (const update of [...call.watchFacts.values(), ...call.watchGiven.values()])
-      if (update.append === append) {
-        update.takenAt ??= Date.now();
-        update.givenAt ??= update.takenAt;
+    for (const fact of call.watchFacts.values())
+      if (fact.append === append) {
+        fact.takenAt ??= Date.now();
+        fact.givenAt ??= fact.takenAt;
       }
   }
 
@@ -8317,9 +8299,8 @@ export class OpenAiLiveGateway {
     const answered = call.unanswered.findLast(({ endMs }) => endMs <= theirs.startMs);
     call.unanswered = call.unanswered.filter(({ startMs }) => startMs >= theirs.endMs);
     if (!answered) return;
-    for (const update of [...call.watchFacts.values(), ...call.watchGiven.values()])
-      if (update.takenAt !== undefined && update.takenAt < answered.startedAt)
-        update.isTakenIn = true;
+    for (const fact of call.watchFacts.values())
+      if (fact.takenAt !== undefined && fact.takenAt < answered.startedAt) fact.isTakenIn = true;
   }
 
   /** What came of the owner's own request, unlike news from outside, goes with a Reset. */
@@ -8355,7 +8336,6 @@ export class OpenAiLiveGateway {
       call.watchFacts.set(key, fact);
       call.watchPending.add(key);
     }
-    call.watchGiven = forNewConnection(left.watchGiven);
     call.idleNudges.push(...left.idleNudges);
     call.unheard = left.unheard;
     call.looks = left.looks;
@@ -8466,7 +8446,6 @@ export class OpenAiLiveGateway {
     call.watchFacts.delete(key);
     call.watchFacts.set(key, {
       brief,
-      words: trimmed(input.brief),
       sources: input.standing ? [] : (input.sources ?? "unknown"),
       ...(input.standing && { standing: input.standing }),
       ...(input.bare && { bare: true }),
@@ -9743,13 +9722,12 @@ export class OpenAiLiveGateway {
                 undefined,
                 fact.bare
                   ? fact.brief
-                  : `${this.sameWords(call, key, fact.words)}${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
+                  : `${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
                 fact.sources,
               ))
         )
           break;
         if (fact) fact.append = call.lastAppend;
-        if (fact && !fact.bare && !fact.standing) this.noteGiven(call, key, fact.words);
         call.watchPending.delete(key);
         if (fact?.toSay) this.sayFact(call, key, fact);
       }
@@ -9758,28 +9736,6 @@ export class OpenAiLiveGateway {
     // Wait for the acknowledgement, the end of her words, or for the sideband to come back.
     call.watchTimer = setTimeout(() => this.flushWatch(call), ackDue ? 250 : 1_000);
     call.watchTimer.unref?.();
-  }
-
-  /** When she had these words about it in mind last, if she was given nothing else about it since. */
-  private sameAt(call: ActiveCall, key: string, words: string): number | undefined {
-    const last = call.watchGiven.get(key);
-    if (last?.words !== words) return;
-    return last.isTakenIn ? last.givenAt : last.sameAt;
-  }
-
-  /**
-   * An update can come again in the same words. She gets it, since only she can tell whether that
-   * matters now, and with it that she had it before, and when.
-   */
-  private sameWords(call: ActiveCall, key: string, words: string): string {
-    const at = this.sameAt(call, key, words);
-    return at === undefined ? "" : openAiPrompts(call.locale).watchSameWords(secondsSince(at));
-  }
-
-  /** The last append gave her these words about it. */
-  private noteGiven(call: ActiveCall, key: string, words: string): void {
-    const sameAt = this.sameAt(call, key, words);
-    call.watchGiven.set(key, { words, append: call.lastAppend!, sameAt });
   }
 
   /**
@@ -9868,17 +9824,15 @@ export class OpenAiLiveGateway {
     while (call.idleNudges.length && !(words = call.idleNudges[0]!.words()))
       call.idleNudges.shift();
     if (!words) return;
-    const { key, sources } = call.idleNudges[0]!;
+    const { sources } = call.idleNudges[0]!;
     const { watchIdleNudgeHeader, watchFooter } = openAiPrompts(call.locale);
     const update = words.slice(0, 800).replace(/>{3,}/gu, ">");
-    const same = key ? this.sameWords(call, key, words) : "";
-    const text = `${same}${watchIdleNudgeHeader}${update}${watchFooter}`;
+    const text = `${watchIdleNudgeHeader}${update}${watchFooter}`;
     if (!this.append(call, "commentary", undefined, text, sources)) {
       // Back off instead of retrying a failing sideband in a zero-delay loop.
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;
     }
-    if (key) this.noteGiven(call, key, words);
     call.idleNudges.shift();
     call.lastTranscriptAt = Date.now();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
@@ -10847,7 +10801,6 @@ export class OpenAiLiveGateway {
       watchFacts: call.watchFacts,
       // The next connection has been told none of them, so it marks its own.
       watchPending: new Set(),
-      watchGiven: call.watchGiven,
       idleNudges: [...call.idleNudges],
       unheard: call.unheard.carried(),
       looks: this.looksLeft(call),

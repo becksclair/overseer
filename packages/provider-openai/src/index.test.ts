@@ -429,14 +429,6 @@ async function speaking(options?: Parameters<typeof harness>[0]) {
   };
 }
 
-type Speaking = Awaited<ReturnType<typeof speaking>>;
-
-/** All that she was given on the current call, silently or to be said. */
-const allGiven = ({ live }: Speaking) =>
-  live.sent
-    .filter(({ type }) => /^session\.(?:thinking|commentary)\.append$/u.test(type))
-    .map(({ content }) => String(content));
-
 const warning = { key: "card:1", brief: "Not sent.", toSay: () => "Not sent. Tell them." };
 
 test("each caller turn starts with its first words when Live announces no voice", async () => {
@@ -1669,6 +1661,26 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("thinking").at(-1)?.content).toContain("Thread one finished.");
   });
 
+  test("an update in the words of an earlier one comes whole, with no claim that it is old", async () => {
+    const live = harness({ timing: { idleNudgeQuietMs: 1 } });
+    await live.start();
+    const brief = "The build failed.";
+    const note = () =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key: "watch:build",
+        brief,
+      });
+    note();
+    await until(() => live.appends("thinking").length === 1);
+    note();
+    await until(() => live.appends("thinking").length === 2);
+    const [first, second] = live.appends("thinking").map(({ content }) => content);
+    expect(first).toContain(brief);
+    expect(second).toBe(first);
+  });
+
   test("a bare fact reaches her silently, with no word on what to do with it", async () => {
     const live = harness();
     await live.start();
@@ -2045,154 +2057,6 @@ describe("OpenAiLiveGateway", () => {
         lines.flatMap((line) => (line.startsWith(told) ? [line.slice(told.length)] : [])),
       ).toEqual(facts.map(({ brief }) => brief));
       call.live.gateway.closeCall("voice-1");
-    });
-  });
-
-  describe("the same words about a watched thing again", () => {
-    const parcel = { key: "watch:parcel", brief: "The parcel is at the depot.", bare: false };
-    const again = /^You were already given this update on this call in the same words (.+? ago), /u;
-    /** Both ways of giving her an update, and what she gets of it. */
-    const ways = {
-      silently: (call: Speaking, { key, brief }: typeof parcel) => {
-        call.note({ key, brief, bare: false });
-      },
-      "to be said": (call: Speaking, { key, brief }: typeof parcel) => {
-        call.live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", key, content: brief });
-      },
-    };
-    /** She is given it, Live takes it, and she says a word. */
-    const has = async (
-      call: Speaking,
-      give: (call: Speaking, update: typeof parcel) => void,
-      update = parcel,
-    ) => {
-      const before = allGiven(call).length;
-      give(call, update);
-      await until(() => allGiven(call).length > before);
-      call.takes();
-      await Bun.sleep(1_000);
-      await call.chats();
-      return allGiven(call).at(-1)!;
-    };
-
-    test.each(Object.entries(ways))(
-      "%s come with when she had them, and whole",
-      async (_, give) => {
-        const call = await speaking();
-        try {
-          expect(await has(call, give)).not.toMatch(again);
-          await Bun.sleep(5 * 60_000);
-          const second = await has(call, give);
-          expect(second.match(again)?.[1]).toBe("5 minutes ago");
-          expect(second).toContain(`<<<watch\n${parcel.brief}\nwatch>>>`);
-          await Bun.sleep(2 * 60_000);
-          const long = { ...parcel, key: "watch:long", brief: "Walnut ".repeat(200) };
-          await has(call, give, long);
-          expect(await has(call, give, long)).toMatch(again);
-          // It counts from the last time.
-          expect((await has(call, give)).match(again)?.[1]).toBe("2 minutes ago");
-        } finally {
-          call.live.gateway.closeCall("voice-1");
-        }
-      },
-    );
-
-    test.each(Object.entries(ways))("%s are news after something else", async (_, give) => {
-      const call = await speaking();
-      try {
-        await has(call, give);
-        for (const update of [
-          { ...parcel, brief: "The parcel is on its way." },
-          parcel,
-          { ...parcel, key: "watch:other" },
-          // The start is the same, and she cannot see where they differ.
-          { ...parcel, brief: `${"Walnut ".repeat(200)}one` },
-          { ...parcel, brief: `${"Walnut ".repeat(200)}two` },
-        ])
-          expect(await has(call, give, update)).not.toMatch(again);
-      } finally {
-        call.live.gateway.closeCall("voice-1");
-      }
-    });
-
-    test.each(Object.entries(ways))("%s are news if she never had them", async (_, give) => {
-      const call = await speaking();
-      try {
-        // Live does not take the first, only one about something else. They speak over what she
-        // says after the second.
-        give(call, parcel);
-        give(call, { ...parcel, key: "watch:other", brief: "The shop is open." });
-        await until(() => allGiven(call).length === 2);
-        call.takes(-1);
-        await Bun.sleep(1_000);
-        await call.chats();
-        give(call, parcel);
-        await until(() => allGiven(call).length === 3);
-        call.takes(-1);
-        await Bun.sleep(1_000);
-        call.begins();
-        call.cutsIn();
-        await Bun.sleep(3_000);
-        const third = await has(call, give);
-        expect(allGiven(call)).toHaveLength(4);
-        for (const text of allGiven(call)) expect(text).not.toMatch(again);
-        expect(third).toContain(parcel.brief);
-      } finally {
-        call.live.gateway.closeCall("voice-1");
-      }
-    });
-
-    test.each([
-      ["they went out right before the line dropped", false],
-      ["the line dropped before she spoke", true],
-    ])("are news if %s", async (_, isTaken) => {
-      const call = await speaking({ isMediaReconnect: true });
-      const give = ways["to be said"];
-      try {
-        give(call, parcel);
-        await until(() => allGiven(call).length === 1);
-        if (isTaken) call.takes();
-        const after = await call.reconnect();
-        // What Live confirms without a name is not that one either.
-        call.live.push({ type: "session.commentary.appended" });
-        // The new connection gives its first append the name that the lost one had.
-        await has(call, give, { ...parcel, key: "watch:other" });
-        await has(call, give);
-        expect(after("commentary")).toHaveLength(2);
-        for (const text of after("commentary")) expect(text).not.toMatch(again);
-      } finally {
-        call.live.gateway.closeCall("voice-1");
-      }
-    });
-
-    test("count from when she had them, not from when they came and passed her by", async () => {
-      const call = await speaking();
-      try {
-        await has(call, ways.silently);
-        await Bun.sleep(4 * 60_000);
-        ways.silently(call, parcel);
-        await Bun.sleep(4 * 60_000);
-        ways.silently(call, parcel);
-        expect(allGiven(call).at(-1)!.match(again)?.[1]).toBe("8 minutes ago");
-      } finally {
-        call.live.gateway.closeCall("voice-1");
-      }
-    });
-
-    test.each(Object.entries(ways))("%s are known after a reconnect too", async (_, give) => {
-      const call = await speaking({ isMediaReconnect: true, language: "es-ES" });
-      try {
-        await has(call, give);
-        await Bun.sleep(5 * 60_000);
-        await call.reconnect();
-        const last = await has(call, give);
-        expect(last).toStartWith(
-          "Esta novedad ya la recibiste en esta llamada con las mismas palabras hace 5 minutos",
-        );
-        expect(last).toContain(parcel.brief);
-      } finally {
-        call.live.gateway.closeCall("voice-1");
-      }
     });
   });
 

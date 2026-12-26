@@ -30,6 +30,16 @@ export interface T3WatchEvent {
   observedAt: string;
 }
 
+/** The approval a thread waits for. T3 can count it before it lists the item that names it. */
+interface ReportedApproval {
+  runId: string;
+  itemId?: string;
+  /** How many requests were pending at the last look. */
+  pendingCount: number;
+}
+
+type ActivityItem = Awaited<ReturnType<T3ReadOnlyInspector["readThreadActivity"]>>["items"][number];
+
 export interface T3ThreadWatcherOptions {
   inspector: T3ReadOnlyInspector;
   /** Return the ingestion promise so the watcher can observe a failed write. */
@@ -49,6 +59,19 @@ const TERMINAL_FAILURE_STATUSES = new Set([
 ]);
 
 /**
+ * Whether what is pending is the approval already reported. Its item can be listed only later, and
+ * can fall out of the recent items again. An item that is listed as ended was another approval.
+ */
+function isSameApproval(
+  reported: ReportedApproval,
+  itemId: string | undefined,
+  items: ActivityItem[],
+): boolean {
+  if (!reported.itemId || itemId) return !reported.itemId || itemId === reported.itemId;
+  return !items.some((item) => item.itemId === reported.itemId);
+}
+
+/**
  * Read-only opt-in watcher for user-selected T3 Code threads.
  * Detects blocked approvals (`pendingRequestCount > 0` + `approval_request` or empty question list),
  * pending structured questions, terminal run outcomes, and moves to another machine without ever approving or mutating threads.
@@ -56,6 +79,8 @@ const TERMINAL_FAILURE_STATUSES = new Set([
 export class T3ThreadWatcher {
   private readonly watches = new Map<string, T3WatchEntry>();
   private readonly emittedKeys = new Set<string>();
+  /** Per watched thread, while it still waits. */
+  private readonly approvals = new Map<string, ReportedApproval>();
   private readonly events: T3WatchEvent[] = [];
   private readonly retries = new Map<string, T3WatchEvent>();
   private readonly inspector: T3ReadOnlyInspector;
@@ -96,6 +121,7 @@ export class T3ThreadWatcher {
   unwatch(threadId: string): boolean {
     const id = threadId.trim();
     this.retries.delete(id);
+    this.approvals.delete(id);
     return this.watches.delete(id);
   }
 
@@ -186,7 +212,8 @@ export class T3ThreadWatcher {
           }
 
           const pendingCount = thread.pendingRequestCount ?? 0;
-          if (pendingCount > 0) {
+          if (pendingCount === 0) this.approvals.delete(entry.threadId);
+          else {
             const approvalItem = (read.items ?? []).findLast(
               (item) =>
                 item.type === "approval_request" &&
@@ -197,6 +224,7 @@ export class T3ThreadWatcher {
             const pendingQuestions = await this.inspector.listPendingQuestions(entry.threadId);
             if (!isEntryActive(entry)) continue;
             if (pendingQuestions.requestIds.length > 0 && !approvalItem) {
+              this.approvals.delete(entry.threadId);
               const firstId = pendingQuestions.requestIds[0]!;
               // Let transient detail-lookup failures retry on the next poll instead of burning
               // the dedupe key with a generic placeholder.
@@ -219,10 +247,26 @@ export class T3ThreadWatcher {
               );
               if (ev) newlyEmitted.push(ev);
             } else {
-              const approvalKey = approvalItem?.itemId ?? "pending";
+              const itemId = approvalItem?.itemId;
+              const keyOf = (id: string) => `${entry.threadId}:${runId}:waiting_approval:${id}`;
+              const reported = this.approvals.get(entry.threadId);
+              const isReported =
+                reported?.runId === runId &&
+                pendingCount <= reported.pendingCount &&
+                isSameApproval(reported, itemId, read.items ?? []);
+              this.approvals.set(entry.threadId, {
+                runId,
+                itemId: itemId ?? (isReported ? reported.itemId : undefined),
+                pendingCount,
+              });
+              if (isReported) {
+                if (itemId) this.emittedKeys.add(keyOf(itemId));
+                continue;
+              }
               const ev = await this.recordIfNew(
                 entry,
-                `${entry.threadId}:${runId}:waiting_approval:${approvalKey}`,
+                // One without a name must not pass for the last one that had none.
+                keyOf(itemId ?? `unnamed:${observedAt}`),
                 {
                   title: displayTitle,
                   runId,

@@ -1253,29 +1253,6 @@ test("the state after a compaction still fits one append when nothing was told",
   expect(state).toEndWith("state>>>");
 });
 
-test("the same words of a watch are known again after Analysis Mode", async () => {
-  const c = await call(() => "told");
-  const update = async (at: number) => {
-    c.gateway.enqueueIdleNudge({
-      voiceSessionId: "session",
-      key: "parcel",
-      content: "It is here.",
-    });
-    await longSilence();
-    c.push("session.commentary.appended", { client_event_id: c.ids("commentary").at(-1) });
-    await turnEnds();
-    c.she(at, at + 500, "Oh, the parcel is here.");
-    await turnEnds();
-    c.owner(at + 600, at + 900, "Good.");
-    await turnEnds();
-    return c.contents("commentary").at(-1);
-  };
-  expect(await update(1_000)).not.toContain("already given");
-  await c.analysis(true);
-  await c.analysis(false);
-  expect(await update(2_000)).toContain("already given this update on this call");
-});
-
 test("a Reset leaves nothing to tell, not even from a verdict on its way", async () => {
   const gate = Promise.withResolvers<HeardVerdict>();
   const c = await call(() => gate.promise);
