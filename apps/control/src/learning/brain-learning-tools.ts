@@ -51,7 +51,7 @@ const stale = denied("Tool binding is no longer active");
 
 /**
  * Learning tools for one eligible owner dispatch. The host passes `learn` only for a typed owner
- * request with no attachments, transcript tail or excluded history, and owns its authority checks.
+ * request with no attachments or excluded history, and owns its authority checks.
  */
 export function bindBrainLearningTools(
   isCurrent: () => boolean,
@@ -65,7 +65,15 @@ export function bindBrainLearningTools(
       const current = () => !call.signal?.aborted && isCurrent() === true;
       if (!current()) return stale;
       // Content the owner did not type cannot ask to learn or claim a correction.
-      if (call.untrustedSources?.length) return denied("Only the owner's own request can do this");
+      if (call.untrustedSources?.length)
+        return denied(
+          "Only the owner's own words can do this, and other text came with this request, such as what was said on a call. Nothing was learned or recorded",
+        );
+      // The whole request is kept out of what is learned from.
+      if (call.sources === "kept-out")
+        return denied(
+          "This request draws on something private, which nothing is learned from. Nothing was learned or recorded",
+        );
       if (name === learnFromPreviousToolName) {
         if (!learnInput.safeParse(args).success) return denied("Invalid arguments");
         if (learned) return denied("The previous task was already reviewed for this request");

@@ -693,7 +693,11 @@ export function installBrainHistory(db: Database) {
       AND a.envelope_json ->> '$.taskId' = d.task_id
       AND a.envelope_json ->> '$.source' = 'operator'
       AND a.envelope_json ->> '$.ingestionPolicy' = 'eligible'
-      AND d.transcript_tail_json IS NULL AND d.queued_at IS NULL
+      -- What was said on the call comes along with some typed requests. If any words did, none of
+      -- its reads is stamped.
+      AND (d.transcript_tail_json IS NULL
+        OR a.envelope_json ->> '$.payload.submission' IS NOT NULL)
+      AND d.queued_at IS NULL
       AND c.command_type = 'TaskSteer' AND c.state = 'succeeded'
       AND c.content_erased_at IS NULL AND c.envelope_json IS NOT NULL
       AND c.envelope_json ->> '$.commandId' = d.command_id

@@ -13,6 +13,7 @@ import { command, task } from "../brain-driver-fixture.ts";
 import { reviewProvider } from "../learning-executor-fixture.ts";
 import { Ledger } from "../ledger.ts";
 import { brainFromEnvironment, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "../operator-drivers.ts";
+import { FakePhoneRealtime } from "../phone-runtime-fixture.ts";
 import { createOperatorRuntime } from "../runtime.ts";
 import {
   findProceduresToolName as find,
@@ -128,6 +129,8 @@ async function session(
   id: string,
   mode: "discover" | "direct",
   snapshots: OperatorAvailability[] = [],
+  /** Something private was said last on a call that goes on. */
+  isAfterPrivate = false,
 ) {
   const provider = offlineModel(mode);
   const controller = new AbortController();
@@ -189,6 +192,9 @@ async function session(
       authenticate: () => ({ kind: "admin", ownedDesktop: true }),
       procedureDiscovery: procedureDiscovery(paths.workspace),
       nativeLearning: { paths, signal: controller.signal },
+      ...(isAfterPrivate && {
+        openAiRealtime: Object.assign(new FakePhoneRealtime(), { lastHiddenReply: () => ({}) }),
+      }),
     });
     let epoch = 0;
     let rejected = false;
@@ -381,6 +387,17 @@ test("the Brain's learning tool saves the previous verified read and never revie
   const saved = await readSkill(paths.workspace, skills[0]!.name);
   expect(saved.content?.includes(health)).toBe(true);
   expect((await listSkillRevisions(paths.workspace, saved.name)).length).toBe(1);
+});
+
+test("words from a call that come along keep a typed request out of learning, and it is told so", async () => {
+  const paths = library();
+  await using local = await session(paths, "private", "direct", [], true);
+  expect((await local.ask(healthQuestion)).stamped).toEqual([]);
+  const refused = await local.ask(learnRequest);
+  expect(refused.actions).toEqual([learn]);
+  expect(refused.summary).toBe("Not saved.");
+  expect(JSON.stringify(local.requests.at(-1))).toContain("Nothing was learned or recorded");
+  expect(await listSkills(paths.workspace)).toEqual([]);
 });
 
 const version = (db: Database) =>

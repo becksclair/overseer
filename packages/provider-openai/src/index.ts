@@ -1415,7 +1415,7 @@ type ActiveCall = {
   watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
   /** Those that had to make room for newer ones, so that she is told that there were more. */
-  watchDropped: Map<string, Pick<WatchFact, "bare">>;
+  watchDropped: Map<string, Pick<WatchFact, "bare" | "thisConnectionOnly">>;
   watchTimer?: Timer;
   /** She read them again after a compaction. That stays in force until another block replaces it. */
   isWatchRestated?: true;
@@ -8460,7 +8460,8 @@ export class OpenAiLiveGateway {
       call.watchFacts.set(key, fact);
       call.watchPending.add(key);
     }
-    call.watchDropped = left.watchDropped;
+    for (const [key, gone] of left.watchDropped)
+      if (!gone.thisConnectionOnly) call.watchDropped.set(key, gone);
     call.idleNudges.push(...left.idleNudges);
     call.unheard = left.unheard;
     call.looks = left.looks;
@@ -8590,7 +8591,10 @@ export class OpenAiLiveGateway {
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
       const [oldest, gone] = history.find(([, { standing }]) => !standing) ?? history[0]!;
       // A compaction gives back neither a rule nor what was over once it was given.
-      if (!gone.standing && !gone.isPassing) call.watchDropped.set(oldest, { bare: gone.bare });
+      if (!gone.standing && !gone.isPassing) {
+        const { bare, thisConnectionOnly } = gone;
+        call.watchDropped.set(oldest, { bare, thisConnectionOnly });
+      }
       call.watchFacts.delete(oldest);
       call.watchPending.delete(oldest);
     }

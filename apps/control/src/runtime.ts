@@ -2350,13 +2350,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
   /**
-   * Whether a call handed over this request: it has a delegation, or brings what was just said. One
-   * that was typed during a call can bring that as well.
-   */
-  const isFromCall = (task: TaskDispatch) =>
-    (task.transcriptTail !== undefined && !ledger.isTyped(task.commandId)) ||
-    ledger.delegationForTask(task.sessionId, task.taskId) !== null;
-  /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
    * her voice. The ledger records it, so that holds after a restart too. So is anything typed during
    * a call, when only the voice speaks. That call is known only while it is up: after a restart, she
@@ -2364,7 +2357,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * A look at a window goes through the computer-use route, which keeps its own prompt either way.
    */
   const isOwnerChat = (task: TaskDispatch) =>
-    isPrivateConversation(task.sessionId) && !liveCallId(task.sessionId) && !isFromCall(task);
+    isPrivateConversation(task.sessionId) &&
+    !liveCallId(task.sessionId) &&
+    !ledger.isFromCall(task);
   /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
   const saidElsewhere = (
     { sessionId, taskId: asked }: TaskDispatch,
@@ -2420,7 +2415,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** For a request that the owner typed: which replies they did not have yet when they wrote it. */
   const waitOf = (task: TaskDispatch) => {
-    if (isFromCall(task)) return;
+    if (ledger.isFromCall(task)) return;
     try {
       return describeWait(ledger.database, task, {
         withElsewhere: canPeekContext(task.sessionId),
@@ -5830,7 +5825,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       background === undefined &&
       !attachments!.length &&
       !claimed.queuedAt &&
-      !isFromCall(claimed) &&
+      !ledger.isFromCall(claimed) &&
       claimed.ingestionPolicy === "eligible" &&
       service.ownsDesktopBrain(owner, true)
     ) {
@@ -5899,7 +5894,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         foregroundTools?.trigger === "user" &&
         background === undefined &&
         !attachments!.length &&
-        !isFromCall(claimed) &&
+        !ledger.isFromCall(claimed) &&
         claimed.ingestionPolicy === "eligible"
       ) {
         let sendable: boolean;
@@ -12489,8 +12484,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : [];
     const endOf = (asked: string) => {
       const latest = ledger.taskOutcome(sessionId, asked);
-      if (latest && latest.terminalEventSequence !== null)
-        return ledger.taskDispatchForCommand(latest.commandId)?.state;
+      if (!latest || latest.terminalEventSequence === null) return;
+      const state = ledger.taskDispatchForCommand(latest.commandId)?.state;
+      return { state, at: ledger.eventTime(sessionId, latest.terminalEventSequence) };
     };
     const leftOut = (ambient.leftOut ??= new Set());
     const known = {
@@ -12505,8 +12501,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const id = `${result.handle}/${result.number}`;
         // The Brain had it while it wrote an answer, or else nobody has told what it says.
         const asked = workers.results.requestOf(result.handle);
-        const isAnswered =
-          asked !== undefined && endOf(asked) === "completed" && workers.results.toldAt(result);
+        const end = asked === undefined ? undefined : endOf(asked);
+        const toldAt = workers.results.toldAt(result);
+        const isAnswered = end?.state === "completed" && end.at && toldAt && toldAt <= end.at;
         const wasInterim = ambient.results?.some(
           ({ key, isInterim }) => key === result.handle && isInterim,
         );

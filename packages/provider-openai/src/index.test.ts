@@ -2233,6 +2233,27 @@ describe("OpenAiLiveGateway", () => {
     live.gateway.closeCall("voice-1");
   });
 
+  test("one about the old connection is not counted on a new one", async () => {
+    const { live, note, reconnect } = await reconnecting();
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      key: "plugins",
+      brief: "Fastmail is enabled.",
+      bare: true,
+      thisConnectionOnly: true,
+    });
+    for (let index = 0; index < 17; index += 1)
+      note({ key: `card-${index}`, brief: `Card ${index}.` });
+    live.gateway.closeCall("voice-1");
+    const after = await reconnect();
+    for (const usage_ratio of [0.92, 0.31])
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+    await until(() => after("instructions").length > 1);
+    expect(after("instructions").at(-1)).toContain("(1 more left out");
+    live.gateway.closeCall("voice-1");
+  });
+
   test("no newer card is left out while an older one stays", async () => {
     // What is newest fills the append, up to less than the start of another long one.
     const long = [1, 2, 3, 4].map((index) => ({

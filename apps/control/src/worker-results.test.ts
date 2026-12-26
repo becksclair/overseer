@@ -2373,6 +2373,26 @@ describe("a result that the call is about to be given to say", () => {
       },
     );
 
+    test("is told again if only a later request was given it, although that one is answered", async () => {
+      const { call, files, use, operator, places, last, line, answer } = await searching();
+      answer("Nothing so far.");
+      await until(() => line() >= 0);
+      expect(last(NOTHING)).toContain("Interim");
+
+      await call.runtime.handleOpenAiFunctionCall({
+        ...call.voiceCall,
+        providerCallId: "later",
+        name: "delegate_to_operator",
+        instruction: "Which day is the framer open?",
+      });
+      await until(() => operator.actions.length === 2);
+      // Its thread learns of the first search only now.
+      await use("list_agents", {});
+      files[1]!(SHED);
+      await until(() => last(NOTHING)?.includes("Interim") === false);
+      expect(places(NOTHING).at(-1)!).toBeGreaterThan(line());
+    });
+
     test("counts those whose names may not be told", async () => {
       const { call, use, files, places, last } = await delegated({ outcome: "empty" });
       const search = (task_name: string) =>

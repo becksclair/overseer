@@ -62,10 +62,16 @@ test("the learning tools act once per dispatch, only for the owner's own request
   );
   const owner = { toolCallId: "call" };
   expect(tools.tools.map((tool) => tool.name)).toEqual([learnTool, markTool]);
-  for (const untrustedSources of [["background"], ["operator-skill"]])
+  for (const more of [
+    { untrustedSources: ["background"] },
+    { untrustedSources: ["operator-skill"] },
+    { untrustedSources: ["transcript"] },
+    { sources: "kept-out" as const },
+  ])
     for (const name of [learnTool, markTool])
-      expect(await tools.invoke(name, {}, { ...owner, untrustedSources })).toMatchObject({
+      expect(await tools.invoke(name, { previousRead: voice }, { ...owner, ...more })).toEqual({
         kind: "denied",
+        reason: expect.stringContaining("Nothing was learned or recorded"),
       });
   expect(await tools.invoke(learnTool, { extra: 1 }, owner)).toMatchObject({ kind: "denied" });
   expect(await tools.invoke(learnTool, {}, owner)).toEqual({ kind: "result", status: "saved" });

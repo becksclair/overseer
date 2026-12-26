@@ -5226,6 +5226,28 @@ export class Ledger {
     );
   }
 
+  /**
+   * Whether a call handed over this request: it has a delegation, or brings what was just said. One
+   * that was typed during a call can bring that as well.
+   */
+  isFromCall(
+    task: Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "transcriptTail">,
+  ): boolean {
+    return (
+      (task.transcriptTail !== undefined && !this.isTyped(task.commandId)) ||
+      this.delegationForTask(task.sessionId, task.taskId) !== null
+    );
+  }
+
+  /** When this event was written. */
+  eventTime(sessionId: string, sequence: number): string | undefined {
+    return this.database
+      .query<{ at: string }, [string, number]>(
+        "SELECT created_at AS at FROM session_events WHERE session_id = ? AND sequence = ?",
+      )
+      .get(sessionId, sequence)?.at;
+  }
+
   /** Whether the owner asked to cancel this task. */
   taskCancelRequested(sessionId: string, taskId: string): boolean {
     return (
