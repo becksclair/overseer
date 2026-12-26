@@ -2,6 +2,7 @@
 // conversation is deleted. What the owner wrote is never lost, sent twice or given to anybody else.
 import assert from "node:assert/strict";
 import { openHistory, OWN } from "./halo-one-conversation.mjs";
+import { HANGS_MS } from "./halo-page.mjs";
 
 const TABLE = ["```editable-table", "| Day | Plan |", "|---|---|", "| Mon | Ferry |", "```"].join(
   "\n",
@@ -30,8 +31,9 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
       ({ payload }) => payload.instruction === text,
     );
   const until = async (isDone, what) => {
-    for (let tries = 0; !(await isDone()); tries++) {
-      assert(tries < 100, what);
+    const hangsAt = Date.now() + HANGS_MS;
+    while (!(await isDone())) {
+      assert(Date.now() < hangsAt, what);
       await page.waitForTimeout(50);
     }
   };
@@ -53,9 +55,9 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
     }, parts);
   const stored = () =>
     page.evaluate(
-      () =>
+      (hangsMs) =>
         new Promise((resolve, reject) => {
-          setTimeout(() => reject(new Error("The database does not answer")), 5_000);
+          setTimeout(() => reject(new Error("The database does not answer")), hangsMs);
           const open = indexedDB.open("overseer-unsent", 1);
           open.addEventListener("error", () => reject(open.error));
           open.addEventListener("success", () => {
@@ -67,6 +69,7 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
             });
           });
         }),
+      HANGS_MS,
     );
   const isStored = (text) =>
     until(async () => (await stored()).includes(text), `${text} is stored`);

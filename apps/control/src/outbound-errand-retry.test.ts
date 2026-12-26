@@ -148,7 +148,7 @@ function start(
             : { kind: "unavailable", ...(kind === "lost" && { unconfirmed: true }) },
       })
       .invoke(paCalendarCreateEventToolName, {}, { toolCallId: "save" });
-  const inbox = () => ledger.phoneErrands.listInboxItems();
+  const inbox = () => ledger.phoneErrands.listInboxItems({ nowIso: clock.now });
   return {
     ledger,
     errands,

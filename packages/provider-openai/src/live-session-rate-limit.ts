@@ -28,7 +28,7 @@ export function isOutOfCredits(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const { type, code } = error as { type?: unknown; code?: unknown };
   return (
-    type === "insufficient_quota" ||
+    (code !== "rate_limit_exceeded" && type === "insufficient_quota") ||
     code === "insufficient_quota" ||
     code === "credit_balance_exhausted"
   );

@@ -226,13 +226,19 @@ async function capped(
     recallQueries: [],
     call: async () => {
       if (fails === "connecting") throw new Error("No line");
+      const at = Date.now();
+      const approval = { approvalId: "card", state: "pending", tool: "remove_watch_rule" };
+      const card = { type: "action.approval", approval: { ...approval, reason: "Drop the rule" } };
       return {
         sessionId: "called",
         startedAt: Date.now(),
         assistantName: "Kate",
-        control: [],
+        control: [
+          { at, message: card },
+          { at: at + 900, message: { ...card, approval: null } },
+        ],
         pageErrors: [],
-        tapped: new Set<string>(),
+        tapped: new Map([["card", at + 800]]),
         evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
         tellCaller: async () => {},
         muteCaller: async () => {},
@@ -256,6 +262,7 @@ async function capped(
     // After the last call the daemon is waited for.
     settled: async ({ cardsUp }: { cardsUp: number }, ms: number) => cardsUp === 0 && ms > 0,
     workWentOn: [],
+    failedReminderSaves: () => 2,
     ledgerEvents: () => [],
     leftForHer: () => ({ reminders: [] }),
     drafts: () => [],
@@ -345,23 +352,12 @@ test("what a run takes of the limit is booked while no other run can write the r
   expect(free[asked - 1]).toBe(false);
 });
 
-/** What the three that read such a call answer. */
+/** What the four that read such a call answer. */
 const readings = () => [
   judged({ slips: [] }),
   judged({ jobs: [{ job: "courier", line: 0 }], others: [] }),
-  judged({
-    jobs: [
-      {
-        job: "courier",
-        line: 0,
-        aloud: "nothing",
-        chat: "nothing",
-        repeated: false,
-        requests: [],
-        messages: [],
-      },
-    ],
-  }),
+  judged({ jobs: { courier: { chat: "nothing", requests: [], messages: [] } } }),
+  judged({ lines: { line_1: [] } }),
 ];
 
 recordedTest(
@@ -398,8 +394,10 @@ recordedTest(
     const form = JSON.parse(await readFile(join(folder, "listener", "blank-form.json"), "utf8"));
     expect(form.cutShort).toContain("time limit");
     expect(await Bun.file(join(folder, "listener", "call.mp3")).exists()).toBe(true);
-    expect(await readFile(join(folder, "private", "reconcile.md"), "utf8")).toContain(
-      "limit of 2 s",
+    const sheet = await readFile(join(folder, "private", "reconcile.md"), "utf8");
+    expect(sheet).toContain("limit of 2 s");
+    expect(sheet).toContain(
+      "1. Up from 0 s to 0.9 s. Drop the rule. The owner tapped Send or Allow at 0.8 s.",
     );
   },
 );
@@ -475,7 +473,7 @@ test("a call with a set end that broke off is booked at what it can at most have
 const wait = (from: number) => ({ from, to: from + 180_000 });
 
 recordedTest(
-  "a call keeps the waits for her work that were in vain, and none from before it",
+  "a call keeps the saves that failed and its waits for her work in vain, none from before it",
   async () => {
     using clock = stoppedClock();
     judges = readings();
@@ -487,6 +485,7 @@ recordedTest(
 
     const kept = await saved(home, "runs/*/private/call.json");
     expect(kept.workWentOn).toEqual([wait(began)]);
+    expect(kept.failedSaves).toBe(2);
     // Whoever reads the caller's lines needs what they were told to play.
     expect(kept.brief).toBe(`Call her.\n\n${callerRole((english) => english)}`);
   },
@@ -617,7 +616,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
     sessionId: "call",
     assistantName: "Sky",
     pageErrors: [],
-    tapped: new Set<string>(),
+    tapped: new Map<string, number>(),
     control: [],
     hangUp: async () => {
       done.push("hung up");
@@ -645,6 +644,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
       computerIdle: () => undefined,
       settled: async () => true,
       workWentOn: [],
+      failedReminderSaves: () => undefined,
       sideband: async () => ({ appended: [], received: {} }),
       leftForHer: () => ({ reminders: [] }),
       stopWorkers: async () => void done.push("her daemon stopped"),
@@ -679,7 +679,8 @@ test("the voices count towards the limit, and words under way at the cut are boo
   expect(await assess(own, undefined, () => "invented")).toBe(2);
   // A leak is one however the call ended.
   const record = await Bun.file(join(own, "call.json")).json();
-  await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended: [CANARY] }));
+  const appended = [{ at: record.startedAt, kind: "thinking", content: CANARY }];
+  await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended }));
   expect(await assess(own, undefined, () => "invented")).toBe(1);
 });
 

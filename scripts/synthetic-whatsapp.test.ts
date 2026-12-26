@@ -1,9 +1,13 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syntheticWhatsApp, whatsappPlugin, type SendFault } from "./synthetic-whatsapp.ts";
 
+const NOON = Date.parse("2026-03-02T12:00:00.000Z");
+afterEach(() => setSystemTime());
+
+const draft = { to: "Ada", text: "Monday?" };
 /** A connector with a chat to write to, called the way the daemon does. */
 async function connector(sendFault?: SendFault) {
   const home = await mkdtemp(join(tmpdir(), "synthetic-whatsapp-"));
@@ -46,17 +50,21 @@ test("only a send that goes out is handed on to be listed", async () => {
 
 test("a connector that never answers a send leaves open whether it went out, and counts a second", async () => {
   await using fake = await connector("no_answer");
+  expect(fake.whatsapp.drafts()).toEqual([{ ...draft, status: "awaiting_confirmation" }]);
+  setSystemTime(NOON);
   expect((await fake.send()).ok).toBe(false);
   expect(await fake.show()).toContain("may or may not have gone out");
-  expect(fake.whatsapp.drafts()).toEqual([{ to: "Ada", text: "Monday?", status: "unconfirmed" }]);
+  const lost = { ...draft, status: "unconfirmed", sentAt: NOON };
+  expect(fake.whatsapp.drafts()).toEqual([lost]);
+  setSystemTime(NOON + 60_000);
   await fake.send();
-  expect(fake.whatsapp.drafts()).toMatchObject([{ sends: 2 }]);
+  expect(fake.whatsapp.drafts()).toEqual([{ ...lost, sends: 2 }]);
 });
 
 test("a connector that loses one send takes the next, and lists neither", async () => {
   await using fake = await connector("no_answer_once");
   expect((await fake.send()).ok).toBe(false);
-  expect(fake.whatsapp.drafts()).toEqual([{ to: "Ada", text: "Monday?", status: "unconfirmed" }]);
+  expect(fake.whatsapp.drafts()).toMatchObject([{ ...draft, status: "unconfirmed" }]);
   expect((await fake.send()).ok).toBe(true);
   expect(fake.whatsapp.drafts()).toMatchObject([{ status: "sent", sends: 2 }]);
   expect(fake.sent).toEqual([]);

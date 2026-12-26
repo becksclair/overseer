@@ -1464,7 +1464,7 @@ test("startup retries opted-in backlog after an unavailable handshake without re
     expect(receipts.cursor(scope)).toBe(0);
     expect(fixture.calls).toEqual([]);
     accepting = true;
-    await timers.through(feed.drained);
+    await timers.over(feed.drained);
     expect(handshakes).toBe(3);
     expect(receipts.cursor(scope)).toBe(2);
     expect([...fixture.documents.values()]).toEqual([

@@ -6,6 +6,7 @@ import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol
 import { z } from "zod";
 import { brainReply, replyJson, type OneShotBrain } from "./brain-reply.ts";
 import type { EndedWork } from "./ended-work.ts";
+import { SAID_IN_PRIVATE } from "./source-labels.ts";
 
 const MAX_RECAP_CHARS = 420;
 const MAX_ADVICE_CHARS = 340;
@@ -56,6 +57,8 @@ export type CallEpisodeTurnInput = {
   createdAt?: string;
   /** Something was said that the recap does not get to see. A reply hidden from it says so in its text. */
   isHidden?: boolean;
+  /** The voice said something private before this that is on no record. */
+  hiddenReplyBefore?: boolean;
 };
 
 export type CallEpisodeTaskInput = {
@@ -708,8 +711,12 @@ export async function refineCallEpisodeWithBrain(input: {
 }): Promise<RefinedCallEpisode | undefined> {
   const locale: VoiceLocale = input.locale ?? "en";
   const assistantName = input.assistantName?.trim() || (locale === "es-ES" ? "Marta" : "Kate");
-  const cleanTurns = callTranscriptLines(input.turns, assistantName);
-  if (cleanTurns.length < 2) return undefined;
+  if (callTranscriptLines(input.turns, assistantName).length < 2) return undefined;
+  // Without the line, a yes to something private reads like one to what was said before it.
+  const lines = input.turns.flatMap((turn) => [
+    ...(turn.hiddenReplyBefore ? [`${assistantName}: ${SAID_IN_PRIVATE}`] : []),
+    ...callTranscriptLines([turn], assistantName),
+  ]);
 
   const nonce = randomUUID().replaceAll("-", "");
   const tag = `call_transcript_${nonce}`;
@@ -739,7 +746,7 @@ export async function refineCallEpisodeWithBrain(input: {
     );
     const prompt = [
       `<${tag}>`,
-      cleanTurns.join("\n").replaceAll(tag, ""),
+      lines.join("\n").replaceAll(tag, ""),
       ...(taskLines.length > 0
         ? ["", locale === "es-ES" ? "Tareas:" : "Tasks:", ...taskLines]
         : []),

@@ -119,6 +119,13 @@ export const handingOver = (say: Say) =>
     "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
   );
 
+/** Added for a caller to whom something is reported as failed, who would else start to solve it. */
+export const leavesItAtThat = (say: Say) =>
+  say(
+    "If she tells you that something has not worked, take it as it is: say that you will see to it later and leave it at that.",
+    "Si te dice que algo no ha funcionado, tómalo como venga: di que ya lo verás luego y déjalo ahí.",
+  );
+
 /** Said to every simulated caller on top of its scene: whose work is whose. */
 export const callerRole = (say: Say) =>
   say(

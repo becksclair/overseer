@@ -18,6 +18,7 @@ import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts"
 import { append, reset, tick } from "./main-conversation-fixture.ts";
 import { resetCommand } from "./runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { SAID_IN_PRIVATE } from "./source-labels.ts";
 
 afterEach(() => void setSystemTime());
 
@@ -166,15 +167,22 @@ async function daemon(ledger = new Ledger(":memory:")) {
     replyWith: (next: (request: string) => Promise<unknown>) => (reply = next),
     /** The Brain takes until then to open the thread for a recap. */
     opensAfter: (ready: Promise<void>) => (opening = ready),
-    say(role: "user" | "assistant", text: string, sessionId = SESSION, sources: Sources = []) {
+    say(
+      role: "user" | "assistant",
+      text: string,
+      sessionId = SESSION,
+      sources: Sources = [],
+      extra: Partial<Parameters<typeof runtime.recordVoiceTurn>[0]> = {},
+    ) {
+      const turn = { providerSessionId: `live_${leg}`, role, startMs: (spokenAt += 100) };
       runtime.recordVoiceTurn({
+        ...turn,
         voiceSessionId: sessionId,
-        providerSessionId: `live_${leg}`,
-        role,
         text,
-        startMs: (spokenAt += 100),
         sources,
+        ...extra,
       });
+      return turn;
     },
   };
 }
@@ -445,6 +453,31 @@ describe("call cards", () => {
       expect(host.runtime.callEpisodes.listRecent()[0]!.summary).toBe(
         `${RECAP} Part of this call is not shown here.`,
       );
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a yes to something private is no yes to what she had asked before, in the brief and the recap", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      host.say("assistant", "Shall I cancel the ferry?");
+      // She said it before this turn, which no model is shown.
+      const hiddenBefore = host.say("user", "Zoom in.", SESSION, [], { visual: true });
+      host.say("user", "Yes, do that.", SESSION, [], { afterHiddenQuestion: true, hiddenBefore });
+      host.say("user", "And what does the camera show?");
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+
+      expect(host.requests).toHaveLength(2);
+      for (const request of host.requests)
+        expect(request).toContain(
+          `Shall I cancel the ferry?\nKate: ${SAID_IN_PRIVATE}\nBex: Yes, do that.\nBex: And what`,
+        );
     } finally {
       await stop(host);
     }

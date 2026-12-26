@@ -21,10 +21,9 @@ type WorkerRun = {
   /** When the worker was next asked for something. */
   until: string | null;
   isRunning: number;
-  /** Nobody wrote down how it ended: it is at it, or a restart cut it off. */
-  isOpen: number;
 };
 type WorkerEvent =
+  | { type: "completed"; at: string; detail: unknown }
   | { type: "owner_card"; at: string; detail: WorkerCard }
   | { type: "mcp_call"; at: string; detail: McpCall };
 type McpCall = { plugin: string; tool: string; isError: boolean; mayChange?: boolean };
@@ -47,8 +46,13 @@ function doneByWorkers(
     stated: [] as string[],
     /** What the workers that are still at it drew on. */
     atWork: [] as Sources[],
-    /** Whether a turn of one has no end on record, so a call of it may have gone out unrecorded. */
-    hasOpenRun: false,
+    /**
+     * Whether a turn has not completed: still going on, stopped, failed or cut off, so that a call
+     * may have gone out unrecorded. A filed result does not end a turn.
+     */
+    mayHaveUnrecorded: false,
+    /** How many turns of workers are on record. A session that keeps no results records none. */
+    turns: 0,
     /** How each card stands, also one that nobody has answered. */
     states: [] as WorkerCard["state"][],
   };
@@ -57,21 +61,22 @@ function doneByWorkers(
     .query<WorkerRun, [string, string]>(`
       SELECT r.agent_id AS agentId, r.started_at AS startedAt,
         r.finished_at IS NULL AND s.status = 'running' AS isRunning,
-        r.finished_at IS NULL AS isOpen,
         (SELECT min(later.started_at) FROM brain_worker_runs later
           WHERE later.agent_id = r.agent_id AND later.seq > r.seq) AS until
       FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
       WHERE r.voice_session_id = ? AND r.task_id = ? ORDER BY r.seq
     `)
     .all(sessionId, taskId);
-  for (const { agentId, startedAt, until, isRunning, isOpen } of runs) {
-    if (isOpen) found.hasOpenRun = true;
+  found.turns = runs.length;
+  for (const { agentId, startedAt, until, isRunning } of runs) {
+    let isCompleted = false;
     if (isRunning) found.atWork.push(helperWorkSources(database, sessionId, agentId));
     const events = database
       .query<{ type: string; at: string; detail: string }, [string, string]>(`
         SELECT event_type AS type, created_at AS at, detail_json AS detail
         FROM brain_subagent_events
-        WHERE agent_id = ? AND event_type IN ('owner_card', 'mcp_call') AND created_at >= ?
+        WHERE agent_id = ? AND event_type IN ('owner_card', 'mcp_call', 'completed')
+          AND created_at >= ?
         ORDER BY seq
       `)
       .all(agentId, startedAt)
@@ -81,6 +86,10 @@ function doneByWorkers(
     const asked: string[] = [];
     for (const { type, at, detail } of events) {
       const isInRun = until === null || at < until;
+      if (type === "completed") {
+        if (isInRun) isCompleted = true;
+        continue;
+      }
       const tool = `the ${quotedLabel(detail.plugin)} action ${quotedLabel(detail.tool)}`;
       if (type === "owner_card") {
         if (!isInRun && !cards.has(detail.id)) continue;
@@ -94,6 +103,7 @@ function doneByWorkers(
           found.calls.push(`${tool} (${detail.isError ? "ended with an error" : "answered"})`);
       }
     }
+    if (!isCompleted) found.mayHaveUnrecorded = true;
     for (const card of cards.values()) {
       const state = card.state === "approved" && !isRunning ? "unknown" : card.state;
       found.states.push(state);
@@ -358,14 +368,18 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
     ...cardsOfOverseer(database, sessionId, taskId),
     ...ownCardsOf(database, sessionId, taskId),
   ];
+  const calls = ownCalls(database, sessionId, taskId);
   return (
     wentToT3(database, sessionId, taskId) ||
     // A call is written down only once it has answered.
-    workers.hasOpenRun ||
+    workers.mayHaveUnrecorded ||
+    // Without a record of any turn, what a worker did cannot be told.
+    (workers.turns === 0 &&
+      calls.some(({ name }) => name === "spawn_agent" || name === "send_input")) ||
     workers.calls.length > 0 ||
     workers.states.some((state) => !NEVER_CAME.has(state)) ||
     cards.some(({ state }) => !NEVER_CAME.has(state)) ||
-    ownCalls(database, sessionId, taskId).some(
+    calls.some(
       // The configured status reads each give one short word.
       ({ name }) => !HARMLESS_AGAIN.has(name) && !name.startsWith("portable_status"),
     )

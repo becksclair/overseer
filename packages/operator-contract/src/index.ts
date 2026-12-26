@@ -195,6 +195,8 @@ export type OperatorEvent =
       eventId: string;
       threadId: string;
       message: string;
+      /** For a reason that passes: how long the provider asked to be left alone. */
+      tryAgainInSeconds?: number;
       verbatim?: unknown;
       lastPromptId?: string;
       /** The prompts it closed never reached the model, so work that goes on does not cover them. */

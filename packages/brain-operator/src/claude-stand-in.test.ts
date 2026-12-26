@@ -106,6 +106,10 @@ const ended = (events: OperatorEvent[]) => {
   const last = events.at(-1);
   return last?.kind === "failed" ? last.message : last?.kind;
 };
+const tryAgainIn = (events: OperatorEvent[]) => {
+  const last = events.at(-1);
+  return last?.kind === "failed" ? last.tryAgainInSeconds : undefined;
+};
 
 test("a refused account is answered by the usual model, and the owner hears of it once", async () => {
   const { claude, codex, operator } = await setup();
@@ -212,14 +216,14 @@ test("without another model, a longer wait ends the request at once and says whe
   claude.refuseOnce(...LIMITED, { "retry-after": "3600" });
   const { seen } = await onOwnClock(() => send(operator, "an hour"));
   expect(waits(seen)).toEqual([]);
-  expect(ended(seen)).toBe(`${claudeRateLimit}. Worth trying again in about 60 minutes`);
+  expect([ended(seen), tryAgainIn(seen)]).toEqual([claudeRateLimit, 3600]);
 
   // The minute is for all the waits of a request together.
   claude.refuseOnce(...LIMITED, { "retry-after": "40" });
   claude.refuseOnce(...LIMITED, { "retry-after": "40" });
   const second = await onOwnClock(() => send(operator, "again and again"));
   expect(waits(second.seen)).toHaveLength(1);
-  expect(ended(second.seen)).toBe(`${claudeRateLimit}. Worth trying again in 40 s`);
+  expect([ended(second.seen), tryAgainIn(second.seen)]).toEqual([claudeRateLimit, 40]);
   expect(claude.requests).toHaveLength(3);
 });
 
@@ -323,6 +327,14 @@ test("a key that went missing is answered for too", async () => {
   expect([claude.requests.length, codex.requests.length]).toEqual([0, 1]);
 });
 
+test("a missing key stays the reason when the usual model fails too", async () => {
+  const { codex, keyFile, operator } = await setup();
+  await rm(keyFile);
+  codex.fail(400, "{}");
+  const { seen } = await send(operator, "hello");
+  expect(ended(seen)).toBe(CLAUDE_FAILURES.claudeNoKey);
+});
+
 test("without another model to use, the reason stands", async () => {
   const { claude, codex, operator } = await setup(CLAUDE);
   claude.fail(...BAD_KEY);
@@ -350,9 +362,7 @@ test("a reason that passes, and stands after all, says when to try again", async
   claude.refuseOnce(...LIMITED, { "retry-after": "3600" });
   codex.fail(400, "{}");
   const { seen } = await send(operator, "now");
-  expect(ended(seen)).toBe(
-    `${CLAUDE_FAILURES.claudeRateLimit}. Worth trying again in about 60 minutes`,
-  );
+  expect([ended(seen), tryAgainIn(seen)]).toEqual([CLAUDE_FAILURES.claudeRateLimit, 3600]);
 });
 
 test("a usual model that finds the chat too long gets it condensed, and then answers", async () => {
@@ -368,6 +378,18 @@ test("a usual model that finds the chat too long gets it condensed, and then ans
 });
 
 const isSummary = (text: string) => text.includes("Conversation turns to summarize:");
+
+test.each([
+  ["the chat cannot be condensed", () => true],
+  ["the condensed chat is still too long", (text: string) => !isSummary(text)],
+])("Claude's reason and its wait stand if %s", async (_, isTooLong) => {
+  const { claude, codex, operator } = await setup();
+  await send(operator, "before");
+  claude.fail(...LIMITED, { "retry-after": "3600" });
+  codex.fail(400, JSON.stringify({ error: { message: "context_length_exceeded" } }), isTooLong);
+  const { seen } = await send(operator, "after");
+  expect([ended(seen), tryAgainIn(seen)]).toEqual([CLAUDE_FAILURES.claudeRateLimit, 3600]);
+});
 type Asked = { lastUserText: string; dialogue: string[] };
 /** The history that the last request which was not for a summary was given. */
 const givenLast = (requests: Asked[]) =>
@@ -375,9 +397,13 @@ const givenLast = (requests: Asked[]) =>
 
 /**
  * Two turns. In the second, Claude calls a tool and reports a context too long to go on with as it
- * is, and it refuses the account from then on.
+ * is, and from then on it answers nothing but `refusal`.
  */
-async function longChat(usual?: OperatorModelSelection, before: (codex: Codex) => void = () => {}) {
+async function longChat(
+  usual?: OperatorModelSelection,
+  before: (codex: Codex) => void = () => {},
+  refusal: Parameters<ReturnType<typeof startAnthropicFixture>["fail"]> = [...BAD_KEY],
+) {
   const fixtures = await setup(usual, { compactAtTokens: 30_000, keepRecentTokens: 10 });
   const { claude, codex, operator } = fixtures;
   await send(operator, "first");
@@ -405,19 +431,28 @@ async function longChat(usual?: OperatorModelSelection, before: (codex: Codex) =
     },
   });
   await asked;
-  claude.fail(...BAD_KEY);
+  claude.fail(...refusal);
   return { ...fixtures, ...(await sent) };
 }
 
-test("a refused account does not cost a long chat its history: the usual model condenses it", async () => {
-  const { codex, seen } = await longChat(undefined, (usual) =>
-    usual.answer((text) => (isSummary(text) ? "The garden, condensed." : undefined)),
-  );
-  expect(ended(seen)).toBe("completed");
-  const summary = codex.requests.find((request) => isSummary(request.lastUserText))!;
-  expect(summary.lastUserText).toContain("first");
-  expect(givenLast(codex.requests)).toContain("The garden, condensed.");
-});
+test.each([
+  ["a refused account", [...BAD_KEY]],
+  ["a long rate limit", [...LIMITED, { "retry-after": "3600" }]],
+] as const)(
+  "%s does not cost a long chat its history: the usual model condenses it",
+  async (...of) => {
+    const [status, body, headers] = of[1];
+    const { codex, seen } = await longChat(
+      undefined,
+      (usual) => usual.answer((text) => (isSummary(text) ? "The garden, condensed." : undefined)),
+      [status, body, headers],
+    );
+    expect(ended(seen)).toBe("completed");
+    const summary = codex.requests.find((request) => isSummary(request.lastUserText))!;
+    expect(summary.lastUserText).toContain("first");
+    expect(givenLast(codex.requests)).toContain("The garden, condensed.");
+  },
+);
 
 test("a long chat stays whole while no model can condense it", async () => {
   const alone = await longChat(CLAUDE);

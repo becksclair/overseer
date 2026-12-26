@@ -247,7 +247,7 @@ export async function proveTakeover(page, { served, theme, picture }) {
 
   // What is said there arrives here, also after a restart, and nothing takes the conversation back.
   daemon.add(OWN, "UserTurnFinal", { turnId: "there", text: "Typed on the other computer" });
-  await chat.getByText("Typed on the other computer").waitFor({ timeout: 20_000 });
+  await chat.getByText("Typed on the other computer").waitFor();
   assert.equal(await connects(), before, "It leaves the other computer alone");
   assert(await notice.isVisible());
 
@@ -340,7 +340,7 @@ export async function proveCallElsewhere(page, { served, theme, picture }) {
   // The end of the call is what brings this one back.
   await page.evaluate(() => (window.qaCall.callElsewhere = false));
   daemon.call(OWN, { ...call, endedAt: inHours(0), brief: { state: "missing" } });
-  await notice.waitFor({ state: "detached", timeout: 35_000 });
+  await notice.waitFor({ state: "detached" });
   await page.waitForFunction(() =>
     window.qaCall.sent.some(({ payload }) => payload?.instruction === "Is the late ferry full?"),
   );

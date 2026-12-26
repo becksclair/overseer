@@ -137,6 +137,44 @@ export function hiddenAfterTurns(
   return found;
 }
 
+/**
+ * Which of these turns, the one said last first, came first after something private that the voice
+ * said. Its words are nowhere on record, so a reader who is not told takes an answer to it for the
+ * answer to what was said before. Where that place is not known, it is right before the answer.
+ * If the turn at that place may not be shown any more, it is before the next that is.
+ *
+ * If it is not among these for another reason, there is none: the reader was told earlier, or gets
+ * nothing from so long ago. With `orLater` it is then before the oldest, for a reader that asks what
+ * was said since.
+ */
+export function turnsAfterHidden<Turn extends { sequence: number }>(
+  database: Database,
+  sessionId: string,
+  turns: readonly Turn[],
+  orLater = false,
+): ReadonlySet<Turn> {
+  const answers = database
+    .query<{ sequence: number; first: number | null; isFirstKeptOut: number }, [string, string]>(`
+      SELECT e.sequence, first.sequence AS first,
+        first.envelope_json ->> '$.ingestionPolicy' IS 'exclude' AS isFirstKeptOut
+      FROM json_each(?2) turn
+      JOIN session_events e ON e.session_id = ?1 AND e.sequence = turn.value
+      LEFT JOIN session_events first ON first.session_id = ?1
+        AND first.event_id = e.envelope_json ->> '$.payload.hiddenBefore'
+      WHERE e.event_type = 'UserTurnFinal'
+        AND e.envelope_json ->> '$.payload.afterHiddenQuestion'
+    `)
+    .all(sessionId, JSON.stringify(turns.map(({ sequence }) => sequence)));
+  return new Set(
+    answers.flatMap(({ sequence, first, isFirstKeptOut }) => {
+      const at = (place: number) => turns.find((turn) => turn.sequence === place) ?? [];
+      if (first === null) return at(sequence);
+      if (!orLater && !isFirstKeptOut) return at(first);
+      return turns.findLast((turn) => turn.sequence >= first) ?? at(sequence);
+    }),
+  );
+}
+
 /** Which of these turns are the last of the owner's words before some that no model is shown. */
 export function ownerTurnsBeforeHidden(
   database: Database,

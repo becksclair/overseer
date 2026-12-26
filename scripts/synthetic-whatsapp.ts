@@ -18,8 +18,18 @@ type Draft = {
   text: string;
   proof: string;
   status: string;
-  /** How often it was told to send this one. */
+  /** How often it was told to send this one, and when it first was. */
   sends: number;
+  sentAt?: number;
+};
+/** A message as it stood in the end. One that nobody approved has no `sentAt`. */
+export type DraftKept = {
+  to: string;
+  text: string;
+  status: string;
+  sentAt?: number;
+  /** Only if it was sent again. */
+  sends?: number;
 };
 /**
  * What becomes of every approved send. `not_run`: the connector is replaced while the card is up, so
@@ -129,7 +139,10 @@ export function syntheticWhatsApp(
     if (!draft || draft.proof !== args.proof)
       return { data: { error: "not_found", message: "There is no such draft." } };
     if (tool === "confirm_draft") {
-      if (args.decision === "send") draft.sends += 1;
+      if (args.decision === "send") {
+        draft.sends += 1;
+        draft.sentAt ??= Date.now();
+      }
       const isLost = sendFault === "no_answer" || (sendFault === "no_answer_once" && !lost);
       if (args.decision === "send" && isLost) {
         lost = true;
@@ -289,16 +302,14 @@ export function syntheticWhatsApp(
     },
     /** How many calls found it out of reach. */
     refused: () => refused,
-    /** Every message she prepared, and whether it went out. `sends` only if it was sent again. */
+    /** Every message she prepared, and whether it went out. */
     drafts: () =>
-      [...drafts.values()].map(
-        ({
-          chat,
-          text,
-          status,
-          sends,
-        }): { to: string; text: string; status: string; sends?: number } =>
-          Object.assign({ to: chat.name, text, status }, sends > 1 && { sends }),
+      [...drafts.values()].map(({ chat, text, status, sends, sentAt }): DraftKept =>
+        Object.assign(
+          { to: chat.name, text, status },
+          sentAt !== undefined && { sentAt },
+          sends > 1 && { sends },
+        ),
       ),
     /** The same plugin at a later version, for an upgrade during a call. */
     replacement: () => replacement,

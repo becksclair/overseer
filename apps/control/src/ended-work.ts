@@ -14,8 +14,21 @@ export const STOPPED_BY_ITSELF =
  * quote whatever a driver was sent, and those who read a recap get no sources for it.
  */
 const OWN_REASONS = new Set<string | null>([STOPPED_BY_ITSELF]);
-for (const { brainFailures, sourceWithdrawn } of Object.values(CONTROL_PROMPTS_BY_LOCALE))
+/** Those of them that can have how long to wait after them. */
+const PASSING_REASONS = new Set<string>();
+for (const { brainFailures, passingFailures, sourceWithdrawn } of Object.values(
+  CONTROL_PROMPTS_BY_LOCALE,
+)) {
   for (const reason of [sourceWithdrawn, ...Object.values(brainFailures)]) OWN_REASONS.add(reason);
+  for (const reason of Object.values(passingFailures)) PASSING_REASONS.add(reason);
+}
+
+/** As much of a recorded reason as is a text of Overseer's own. How long to wait is left out. */
+function ownReason(reason: string | null) {
+  if (OWN_REASONS.has(reason)) return reason;
+  const first = reason?.split(". ", 1)[0];
+  return first !== undefined && PASSING_REASONS.has(first) ? first : undefined;
+}
 
 type EndType = "TaskCompleted" | "TaskFailed" | "TaskCancelled" | "stopped";
 
@@ -107,9 +120,10 @@ export function endedSince(
   return ended.map(({ taskId, type, title, reason, isRunning }) => {
     const isNamed = !isUntitled(taskId);
     const end = isRunning ? `${words[type]}, ${words.goesOn}` : words[type];
+    const own = isNamed ? ownReason(reason) : undefined;
     return {
       title: (title && isNamed && scrubOwnerPointerText(title)) || words.untitled,
-      end: isNamed && OWN_REASONS.has(reason) ? `${end}: ${reason}` : end,
+      end: own ? `${end}: ${own}` : end,
     };
   });
 }

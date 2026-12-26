@@ -1,7 +1,22 @@
+import { FakeOperator, managerFor } from "./runtime-fixture.ts";
+import { t3Ledger } from "./test-support.ts";
+import { openAiChecks } from "./openai-checks.ts";
+import { FakeSocket } from "@overseer/provider-openai/testing";
+import { voiceCallEndedControlMessageSchema } from "@overseer/protocol";
+import { createVisionLane } from "./vision-lane.ts";
 import { until } from "@overseer/test-support";
 import { afterEach, expect, test } from "bun:test";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
-import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
+import {
+  OpenAiLiveGateway,
+  LiveCreditsExhausted,
+  LiveSessionRateLimit,
+  createToolIntentJudge,
+  createCodeEar,
+  createOpenTurnJudge,
+  createScreenJudge,
+  createDecisionsClassifier,
+} from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
@@ -550,3 +565,291 @@ test("scopes call-latency telemetry routes by principal and surface", async () =
   expect(getFromAdmin.status).toBe(200);
   expect(((await getFromAdmin.json()) as { sampleCount: number }).sampleCount).toBe(1);
 });
+
+function localOpenAi() {
+  const calls: string[] = [];
+  let refusal: string | undefined;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      calls.push(path);
+      if (refusal)
+        return Response.json(
+          {
+            error: {
+              code: refusal,
+              type: "insufficient_quota",
+              message:
+                refusal === "rate_limit_exceeded"
+                  ? "You have no credits remaining"
+                  : "private detail",
+            },
+          },
+          { status: 429, headers: { "retry-after": "30" } },
+        );
+      if (path === "/v1/decisions")
+        return Response.json({ answers: [{ choice: "aligned", confidence: 1 }] });
+      return Response.json({ session: { id: "live_local" }, transport: { sdp: "v=0\r\n" } });
+    },
+  });
+  closers.push(() => server.stop(true));
+  return {
+    calls,
+    answer(code?: string) {
+      refusal = code;
+    },
+    fetch: Object.assign(
+      async (url: RequestInfo | URL, init?: RequestInit) =>
+        fetch(new URL(new URL(String(url)).pathname, server.url), init),
+      fetch,
+    ),
+  };
+}
+
+for (const [owner, event, code] of [
+  ["android", "error", "credit_balance_exhausted"],
+  ["desktop", "session.closed", "insufficient_quota"],
+  ["android", "session.closed", "insufficient_quota"],
+  ["desktop", "error", "credit_balance_exhausted"],
+] as const) {
+  test(`${owner} keeps the last request and recap when credits run out (${event})`, async () => {
+    const local = localOpenAi();
+    const sideband = new FakeSocket();
+    const ledger = t3Ledger(":memory:");
+    if (owner === "android")
+      ledger.database.exec(
+        `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+       VALUES ('phone-a','Test phone','fixture','active',CURRENT_TIMESTAMP)`,
+      );
+    const operator = new FakeOperator();
+    const last = "Check the ferry times.";
+    const heard: string[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "fixture",
+      fetch: local.fetch,
+      socketFactory: async () => {
+        setImmediate(() => sideband.onopen?.());
+        return sideband;
+      },
+      judgeScreen: async () => "ordinary",
+      timing: { userTurnGapMs: 1, assistantTurnGapMs: 1, missedDelegationMs: 1 },
+      classify: async ({ dialogue }) => (dialogue.at(-1)?.text === last ? "delegate" : "none"),
+      onTurn(turn) {
+        heard.push(turn.text);
+        runtime.recordVoiceTurn(turn);
+      },
+      onFunctionCall: (request) => runtime.handleOpenAiFunctionCall(request),
+    });
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: managerFor(operator),
+      authenticate: () =>
+        owner === "android" ? { kind: "device", deviceId: "phone-a" } : { kind: "admin" },
+      openAiRealtime: gateway,
+    });
+    closers.push(() => runtime.close());
+    const sessionId = "credit-test";
+    const voiceCallId = crypto.randomUUID();
+    const { socket, epoch } = await connectSession(runtime.port!, {
+      token: "fixture",
+      sessionId,
+      owner,
+      clientId: "test",
+      ...(owner === "android" && { voiceCallId }),
+    });
+    const ended: unknown[] = [];
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data));
+      if (message.type === "voice_call_ended")
+        ended.push(voiceCallEndedControlMessageSchema.parse(message));
+    });
+    const offer = () =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { Authorization: "Bearer fixture", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId,
+          connectionEpoch: epoch,
+          sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+          ...(owner === "android"
+            ? { voiceCallId }
+            : { desktopAttemptId: crypto.randomUUID(), dcid: 4 }),
+        }),
+      });
+    local.answer(code);
+    const refused = await offer();
+    expect(refused.status).toBe(402);
+    const body = (await refused.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("out_of_credits");
+    expect(body.error.message).toBe(
+      "Calls stopped because your OpenAI account is out of credits. Top it up to call again. You can still type.",
+    );
+    local.answer();
+    const started = await offer();
+    expect(started.status).toBe(200);
+    const call = { voiceSessionId: sessionId, providerSessionId: "live_local" };
+    sideband.emit({
+      type: "error",
+      error: { code: "rate_limit_exceeded", message: "You have no credits remaining" },
+    });
+    expect(gateway.isCallActive(call)).toBe(true);
+    if (event === "session.closed") {
+      sideband.emit({
+        type: "session.input_transcript.delta",
+        delta: "Hello.",
+        start_ms: 1000,
+        end_ms: 1300,
+      });
+      await until(() => heard.includes("Hello."), "first turn");
+
+      sideband.emit({
+        type: "session.output_transcript.delta",
+        delta: "Good morning.",
+        start_ms: 2000,
+        end_ms: 2500,
+      });
+      await until(() => heard.includes("Good morning."), "reply");
+    }
+    sideband.emit({
+      type: "session.input_transcript.delta",
+      delta: last,
+      start_ms: 3000,
+      end_ms: 4000,
+    });
+    sideband.emit({ type: event, error: { code, message: "private detail" } });
+    expect(gateway.isCallActive(call)).toBe(false);
+    sideband.emit({ type: "session.closed", error: { code } });
+    await until(() => ended.length, "terminal call notice");
+    expect(heard).toContain(last);
+    if (event === "session.closed") expect(heard).toEqual(["Hello.", "Good morning.", last]);
+    await until(() => operator.actions.length, "last request");
+    await until(() => runtime.callEpisodes.listRecent().length, "recap");
+    expect(runtime.callEpisodes.listRecent()).toHaveLength(1);
+    expect(runtime.callEpisodes.listRecent()[0]!.summary).toContain(last);
+    expect(operator.actions).toHaveLength(1);
+    expect(JSON.stringify(operator.actions)).toContain(last);
+    expect(ended[0]).not.toHaveProperty("code");
+    expect(ended).toMatchObject([
+      { sessionId, connectionEpoch: epoch, reason: body.error.message },
+    ]);
+    expect(local.calls).toEqual(["/v1/live/sessions", "/v1/live/sessions"]);
+  });
+}
+
+test("the gateway reports the first credit failure even before a background check", async () => {
+  const local = localOpenAi();
+  const lines: string[] = [];
+  const checks = openAiChecks((line) => lines.push(line));
+  const liveErrors: unknown[] = [];
+  const report = checks.report((error) => liveErrors.push(error));
+  const refused = new LiveCreditsExhausted();
+  report(refused);
+  report(new LiveCreditsExhausted());
+  expect(liveErrors).toEqual([refused]);
+
+  const check = checks.wrap(local.fetch);
+  local.answer("insufficient_quota");
+  await expect(check("https://api.openai.com/v1/decisions")).rejects.toBeInstanceOf(
+    LiveCreditsExhausted,
+  );
+  expect(lines).toEqual([]);
+  local.answer();
+  expect((await check("https://api.openai.com/v1/decisions")).ok).toBeTrue();
+  report(refused);
+  expect(liveErrors).toEqual([refused, refused]);
+  checks.recovered();
+  report(refused);
+  expect(liveErrors).toHaveLength(3);
+});
+
+test("a refusal of background checks fails closed and logs once until a check succeeds", async () => {
+  const local = localOpenAi();
+  local.answer("credit_balance_exhausted");
+  const lines: string[] = [];
+  const log = (error: unknown) => lines.push(String(error));
+  const checks = openAiChecks(log);
+  const options = {
+    apiKey: "fixture",
+    fetch: checks.wrap(local.fetch),
+    onError: checks.report(log),
+  };
+  const judge = createToolIntentJudge(options);
+  const classify = createDecisionsClassifier(options);
+  const vision = createVisionLane({ ...options, fetch: checks.wrap(local.fetch) });
+  const request = {
+    instruction: "Check the tide",
+    tool: "read",
+    arguments: "{}",
+    sources: [],
+    signal: new AbortController().signal,
+  };
+  expect(await judge(request)).toBeUndefined();
+  local.answer("insufficient_quota");
+  expect(await classify({ dialogue: [{ role: "user", text: "Check the tide" }] })).toBe("unsure");
+  expect(
+    (await vision.inspect({ question: "What is there?", snapshots: [], screenText: "Tides" })).ok,
+  ).toBe(false);
+  local.answer("unfamiliar_code");
+  const screen = createScreenJudge(options);
+  const open = createOpenTurnJudge(options);
+  const ear = createCodeEar({ ...options, isCode: async () => true });
+  for (const check of [
+    () => screen({ dialogue: [{ role: "user", text: "Check the tide" }] }),
+    () => open({ said: "Check the tide", reply: "Which beach?" }),
+    () => ear({ pcm: new Uint8Array(48), said: "Code 1234", locale: "en", allowed: () => true }),
+  ]) {
+    const result = await check().catch((error: unknown) => {
+      options.onError(error);
+      return error;
+    });
+    expect(result).toBeInstanceOf(LiveCreditsExhausted);
+  }
+  expect(local.calls).toContain("/v1/audio/transcriptions");
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("out of credits");
+  expect(lines[0]).not.toContain("private detail");
+  local.answer();
+  expect(await judge(request)).toBe("aligned");
+  local.answer("credit_balance_exhausted");
+  expect(await judge(request)).toBeUndefined();
+  expect(lines).toHaveLength(2);
+  local.answer("rate_limit_exceeded");
+  expect(await judge(request)).toBeUndefined();
+  expect(lines.at(-1)).toContain("HTTP 429");
+  expect(local.calls).toContain("/v1/responses");
+  expect(local.calls).toContain("/v1/decisions");
+});
+
+for (const type of ["error", "session.closed"]) {
+  test(`a credit refusal on the opening sideband (${type}) reaches the caller`, async () => {
+    const local = localOpenAi();
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "fixture",
+      fetch: local.fetch,
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        setImmediate(() => {
+          socket.onopen?.();
+          socket.emit({ type, error: { code: "insufficient_quota", message: "private detail" } });
+        });
+        return socket;
+      },
+      onFunctionCall() {},
+    });
+    try {
+      await expect(
+        gateway.createCall({
+          voiceSessionId: "opening",
+          sdp: "v=0\r\n",
+          persona: { effectiveLiveInstructions: "Help with the ferry.", voice: "marin" },
+        }),
+      ).rejects.toBeInstanceOf(LiveCreditsExhausted);
+      expect(local.calls).toEqual(["/v1/live/sessions"]);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+}
