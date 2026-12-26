@@ -385,8 +385,12 @@ test("a page of memories says that the owner said something later that is still 
 /** Writes the brief of a call with two jobs. Each attempt gets the next answer. */
 async function writeBrief(
   locale: "en" | "es-ES",
-  answers: ("fails" | "never ends" | "unreadable" | "brief" | object)[],
-  { result = "Found. The contact is written Ilse.", isGone = false } = {},
+  answers: ("fails" | "never ends" | "takes a minute" | "unreadable" | "brief" | object)[],
+  {
+    result = "Found. The contact is written Ilse.",
+    isGone = false,
+    areResultsTold = undefined as (() => Promise<boolean>) | undefined,
+  } = {},
 ) {
   const turns = [
     { role: "user" as const, text: "Could you find what Ilsa wrote me about the key" },
@@ -399,9 +403,9 @@ async function writeBrief(
   const instructions: string[] = [];
   const prompts: string[] = [];
   // Time runs out for an attempt when the test says so.
-  const limits: AbortController[] = [];
-  const timeout = spyOn(AbortSignal, "timeout").mockImplementation(() => {
-    limits.push(new AbortController());
+  const limits: (AbortController & { ms?: number })[] = [];
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    limits.push(Object.assign(new AbortController(), { ms }));
     return limits.at(-1)!.signal;
   });
   try {
@@ -414,15 +418,15 @@ async function writeBrief(
             threadId: "brief",
             async events(signal: AbortSignal) {
               return (async function* () {
-                if (answer === "never ends") {
-                  limits.at(-1)!.abort();
-                  signal.throwIfAborted();
-                }
+                const limit = limits.at(-1)!;
+                if (answer === "never ends" || (answer === "takes a minute" && limit.ms! < 60_000))
+                  limit.abort();
+                signal.throwIfAborted();
                 if (answer === "fails") yield { kind: "failed", message: "Too long" };
                 const reply = { summary: "They looked for a key.", ownerBrief: "I found the key." };
                 const more = typeof answer === "object" ? answer : {};
                 const text =
-                  answer === "brief" || typeof answer === "object"
+                  answer === "brief" || answer === "takes a minute" || typeof answer === "object"
                     ? JSON.stringify({ ...reply, ...more })
                     : "No JSON";
                 yield { kind: "assistant-text", text };
@@ -449,6 +453,7 @@ async function writeBrief(
       locale,
       turns,
       tasks,
+      areResultsTold,
       mayAsk: () => !(prompts.length && isGone),
     });
     return { written, instructions, prompts, title: turns[0]!.text };
@@ -487,7 +492,24 @@ for (const [locale, label, sound, left] of [
       expect(written!.episode!.summary).toStartWith("They looked for a key.");
     },
   );
+
+  test(`a brief without the results says so only if the call lacks one of them (${locale})`, async () => {
+    const told = await writeBrief(locale, ["fails", "brief"], { areResultsTold: async () => true });
+    expect(told.prompts).toHaveLength(2);
+    expect(told.instructions[1]).not.toContain('"leftOut"');
+    expect(told.written!.ownerBrief).toBe("I found the key.");
+    const untold = await writeBrief(locale, ["fails", "brief"], {
+      areResultsTold: async () => false,
+    });
+    expect(untold.written!.ownerBrief).toStartWith(`I found the key. ${left}`);
+  });
 }
+
+test("a brief that takes the model a minute to write keeps the results", async () => {
+  const { written, prompts } = await writeBrief("en", ["takes a minute"]);
+  expect(prompts).toHaveLength(1);
+  expect(written!.ownerBrief).toBe("I found the key.");
+});
 
 test("what a brief says of missing details is in the language of the brief", async () => {
   const [ownerBrief, leftOut] = ["He encontrado la llave.", "Pueden faltar detalles."];
