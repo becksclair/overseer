@@ -151,6 +151,8 @@ const BESIDE_LEDGER = [
 const INSIDE = /^(?:$|\/)/u;
 /** Also a copy that is written before it takes the file's name, or that an editor or a person left. */
 const COPIES = /^(?:$|\/|~$|\.(?:bak|old|orig)$|\.(?:[^/]+\.)?tmp$)/u;
+/** A sign-in is written to `.<name>.<uuid>.tmp` beside the file it becomes. */
+const BEING_WRITTEN = /^\.[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.tmp$/u;
 /** Also SQLite's files beside a ledger, the attachments and the backups that upgrades make. */
 const LEDGER = new RegExp(
   `${COPIES.source}|^(?:-(?:wal|shm|journal)$|\\.(?:attachments|v\\d+-[^/]+)(?:$|/))`,
@@ -175,6 +177,7 @@ const plain = (path: string) =>
     .toLowerCase()
     .replace(/^\/system\/volumes\/data(?=\/)/u, "");
 const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}:${ino}`;
+const statOf = (path: string) => stat(path, { bigint: true }).catch(() => undefined);
 /** The data of another app. macOS can ask the owner when one app looks at it, so nothing here does. */
 const isContainer = (path: string) => /\/Library\/(?:Group )?Containers\/[^/]+$/u.test(path);
 /** Where a path leads, also if the last part of it does not exist. */
@@ -230,7 +233,7 @@ function closedPaths({ ledger, environment = process.env, home = homedir() }: Cl
     files.push(...below([folder], BESIDE_LEDGER));
     tokenFolders.push(folder);
     // The one Overseer makes in a project. The usual folders of the app are listed above.
-    if (basename(folder) === ".overseer") places.push(folder);
+    if (plain(basename(folder)) === ".overseer") places.push(folder);
   }
   return {
     closed: [
@@ -239,7 +242,15 @@ function closedPaths({ ledger, environment = process.env, home = homedir() }: Cl
       { paths: files, rest: COPIES },
       { paths: ledgers, rest: LEDGER },
     ],
-    tokens: { paths: tokenFolders, rest: TOKENS },
+    // The paths here only begin a closed name. What is at them is not closed.
+    names: [
+      { paths: tokenFolders, rest: TOKENS },
+      {
+        paths: files.map((path) => join(dirname(path), `.${basename(path)}`)),
+        rest: BEING_WRITTEN,
+      },
+    ],
+    tokenFolders,
   };
 }
 
@@ -264,19 +275,31 @@ export class ClosedPlaces {
   }
 
   static async now(options: ClosedPlacesOptions = {}): Promise<ClosedPlaces> {
-    const { closed, tokens } = closedPaths(options);
-    const identities = await Promise.all(
-      closed
-        .flatMap(({ paths }) => paths)
-        .filter((path) => !isContainer(path))
-        .map((path) => stat(path, { bigint: true }).then(identity, () => undefined)),
+    const { closed, names, tokenFolders } = closedPaths(options);
+    // Tokens have no fixed name, so the ones beside the ledger are looked up. One further down is
+    // closed by its path only, because the folder can hold anything.
+    const tokens = await Promise.all(
+      tokenFolders.map(async (folder) =>
+        (await readdir(folder).catch(() => []))
+          .filter((name) => TOKENS.test(plain(`/${name}`)))
+          .map((name) => join(folder, name)),
+      ),
     );
+    const looks = await Promise.all([
+      ...closed.flatMap(({ paths }) => paths.filter((path) => !isContainer(path)).map(statOf)),
+      // A name like that can also lead to a folder, which holds other things.
+      ...tokens.flat().map(async (path) => {
+        const info = await statOf(path);
+        return info?.isFile() ? info : undefined;
+      }),
+    ]);
+    const identities = looks.flatMap((info) => (info ? identity(info) : []));
     const written = await Promise.all(
-      [...closed, tokens].map(async ({ paths, rest }) =>
+      [...closed, ...names].map(async ({ paths, rest }) =>
         (await spellings(paths)).map((path) => ({ path, rest })),
       ),
     );
-    return new ClosedPlaces(written.flat(), new Set(identities.filter((id) => id !== undefined)));
+    return new ClosedPlaces(written.flat(), new Set(identities));
   }
 
   /** Whether a path as it is written leads into a closed place. It does not look at the disk. */
