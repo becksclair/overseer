@@ -133,9 +133,14 @@ export type TurnIntentRequest = {
   askIfAsked?: boolean;
   /**
    * What is saved for the user now, such as their standing rules and reminders, in their words. Given,
-   * also if it is empty, it is judged whether the turn leaves something that is kept for them wrong.
+   * also if it is empty, it is judged whether the turn leaves something that is kept for them wrong,
+   * and whether it says how something is to be done from now on.
    */
   kept?: readonly string[];
+  /** Called if it does either, so the turn is work of which something should stay. */
+  onLasting?: () => void;
+  /** Called if the judge gave no answer, also when asked again. The verdict then says nothing. */
+  onUnjudged?: () => void;
   /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
@@ -170,6 +175,8 @@ export type TurnAnswer = {
   calledOff?: { choice: string; confidence: number };
   /** Whether what is kept for the user has to change after the turn, where it was asked. */
   changesKept?: { choice: string; confidence: number };
+  /** Whether the turn says how something is to be done from now on, where it was asked. */
+  lastingWish?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -325,6 +332,30 @@ const CHANGES_KEPT: Question = {
   ],
 };
 const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
+
+/**
+ * Asked beside it. A wish for the future said in passing sounds like talk, a request and an offer all
+ * at once, so as one more choice of the intent it loses to those. `scripts/changes-kept-eval.ts`
+ * counts it, with wishes for one time as the counterexamples.
+ */
+const LASTING_WISH: Question = {
+  name: "lasting_wish",
+  instructions:
+    "Does the user's last turn contain a standing wish for the assistant, even as an aside?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        'A standing wish says how the assistant should do a kind of thing in general, also by only stating how it should be. Example: "when you book a table, ask for one outside", "my tables should be outside", "I\'d rather sit outside, for when you book"',
+    },
+    {
+      value: "no",
+      description:
+        'No standing wish. Example: "book a table outside for tonight", "sit me outside until the rain stops", "I often end up outside", "my sister always sits outside", "Ann, sit outside", "yes, outside, as I said"',
+    },
+  ],
+};
+const LASTING_WISH_MIN_CONFIDENCE = 0.25;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -656,6 +687,9 @@ type Message = { role: "developer" | "user" | "assistant"; text: string };
 
 type Question = { name: string; instructions: string; choices: readonly Choice[] };
 
+/** The judge does not take such a request, so it is no use to ask again. */
+class InputRefused extends Error {}
+
 /**
  * Ask one or more multiple-choice questions about the same input. Each answer is the offered
  * choice the model named, with its confidence, or undefined. Throws when the request fails.
@@ -692,7 +726,13 @@ async function decideWithConfidence(
       questions: questions.map((question) => ({ type: "choice", ...question })),
     }),
   });
-  if (!response.ok) throw new Error(`Decisions API responded with HTTP ${response.status}`);
+  if (!response.ok) {
+    const { status } = response;
+    const message = `Decisions API responded with HTTP ${status}`;
+    throw status >= 500 || status === 429 || status === 408
+      ? new Error(message)
+      : new InputRefused(message);
+  }
   const parsed = (await readMeteredResponse(
     response,
     `${DECISIONS_MODEL}:decisions`,
@@ -775,6 +815,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       hiddenReply,
       onAsksNoState,
       kept,
+      onLasting,
+      onUnjudged,
       askIfAsked,
       onLookupMode,
       signal,
@@ -1052,8 +1094,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           "Asks for a specific fact from an earlier conversation beyond the broad decision or outstanding task, such as a location, identifier, quantity or exact wording. Includes a recap combined with even one such question. Excludes simple recaps and repeating what was just said.",
       });
     }
-    try {
-      const [answer, ...additional] = await decideWithConfidence(
+    const ask = () =>
+      decideWithConfidence(
         { ...options, owner },
         [
           {
@@ -1246,12 +1288,19 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
-          ...(kept ? [CHANGES_KEPT] : []),
+          ...(kept ? [CHANGES_KEPT, LASTING_WISH] : []),
           CALLED_OFF,
         ],
         signal,
       );
+    try {
+      const [answer, ...additional] = await ask().catch((error: unknown) => {
+        if (signal?.aborted || error instanceof InputRefused) throw error;
+        options.onError?.(error);
+        return ask();
+      });
       const calledOff = additional.pop();
+      const lastingWish = kept && additional.pop();
       const changesKept = kept && additional.pop();
       const asksState = onAsksNoState && additional.pop();
       if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
@@ -1292,15 +1341,28 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(asked && { asked: verdictOf(asked) }),
           ...(calledOff && { calledOff: verdictOf(calledOff) }),
           ...(changesKept && { changesKept: verdictOf(changesKept) }),
+          ...(lastingWish && { lastingWish: verdictOf(lastingWish) }),
         },
       );
-      if (!answer) return "unsure";
+      if (!answer) {
+        onUnjudged?.();
+        return "unsure";
+      }
       // A request of its own, whatever it was taken for: it stops no other work. Unless it was said
-      // to somebody else.
-      const changesSaved =
-        (calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE) ||
-        (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE);
-      if (changesSaved && answer.choice !== "ambient") return activeTask ? "steer" : "delegate";
+      // to somebody else. Only the question of a wish asks whether it is one for the assistant, so
+      // the surer of the two decides.
+      const isForOthers = answer.choice === "ambient";
+      const isLasting =
+        (changesKept?.choice === "yes" &&
+          changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE &&
+          !isForOthers) ||
+        (lastingWish?.choice === "yes" &&
+          lastingWish.confidence >= LASTING_WISH_MIN_CONFIDENCE &&
+          !(isForOthers && answer.confidence >= lastingWish.confidence));
+      if (isLasting) onLasting?.();
+      const callsOffReminder =
+        calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
+      if (isLasting || (callsOffReminder && !isForOthers)) return activeTask ? "steer" : "delegate";
       if (LOOKED_INTO.has(answer.choice)) {
         if (shown?.choice === "phone_screen") {
           onOfferedScreen?.("yes");
@@ -1378,6 +1440,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       return choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);
+      if (!signal?.aborted) onUnjudged?.();
       return "unsure";
     }
   };

@@ -64,6 +64,7 @@ async function call(
     state,
     calledOff = verdict("nothing", 0.9),
     changesKept = NO,
+    lastingWish = NO,
     channel,
     judged,
     ...options
@@ -73,6 +74,8 @@ async function call(
     calledOff?: Verdict;
     /** Whether something that is saved for the owner is wrong now. Asked only with `kept`. */
     changesKept?: Verdict;
+    /** Whether the words hold a wish for the future. Asked with it. */
+    lastingWish?: Verdict;
     channel?: "phone_call";
     /** Holds the judge's answer until it settles. */
     judged?: Promise<void>;
@@ -114,7 +117,9 @@ async function call(
                   ? state
                   : name === "changes_kept"
                     ? changesKept
-                    : calledOff,
+                    : name === "lasting_wish"
+                      ? lastingWish
+                      : calledOff,
           ),
         });
       }) as unknown as typeof fetch,
@@ -822,6 +827,96 @@ describe("a correction of what is saved for the owner", () => {
     c.says(CORRECTION);
     await Bun.sleep(6_000);
     expect(c.questions.flat()).not.toContain("changes_kept");
+  });
+});
+
+describe("a wish for the future said in passing", () => {
+  const WISH = "This blue is lovely. Oh, and when you order my coffee, I want the Heron.";
+
+  test.each([
+    ["with nothing running", {}, "delegate_to_operator"],
+    ["beside other work", running, "steer_operator"],
+  ] as const)("is handed over as one that should stay, %s", async (_, work, name) => {
+    const c = await call(TALK, { ...work, kept, asked: NO, lastingWish: YES });
+    c.says(WISH);
+    await Bun.sleep(6_000);
+    expect(c.calls).toMatchObject([{ name, instruction: WISH, isLasting: true }]);
+  });
+
+  test("is handed over as one that should stay when the call ends right after it", async () => {
+    const c = await call(TALK, { kept, asked: NO, lastingWish: YES });
+    c.says(WISH);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: WISH, isLasting: true, afterHangUp: true }]);
+  });
+
+  test("is not what a request for once is", async () => {
+    const c = await call(verdict("delegate", 0.8), { kept });
+    c.says("Order me the Marlin today, just this once.");
+    await Bun.sleep(6_000);
+    expect(c.calls).toHaveLength(1);
+    expect(c.calls[0]).not.toHaveProperty("isLasting");
+  });
+});
+
+const outOfReach = (): Verdict => {
+  throw new Error("The judge is out of reach");
+};
+
+describe("words that nobody could judge", () => {
+  test.each([
+    ["with nothing running", {}, { name: "delegate_to_operator" }],
+    // If that work waits for an answer, this is not known to be it.
+    ["beside other work", running, { name: "steer_operator", isUnclear: true }],
+  ])("go to whoever does the work, %s", async (_, work, handedOver) => {
+    const c = await call(outOfReach, work);
+    c.says(CORRECTION);
+    await Bun.sleep(6_000);
+    expect(c.calls).toMatchObject([{ ...handedOver, instruction: CORRECTION }]);
+    expect(c.questions).toHaveLength(2);
+  });
+
+  test("are what she took them for if she handed them over", async () => {
+    const c = await call(outOfReach, running);
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(6_000);
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: CORRECTION }]);
+    expect(c.calls[0]).not.toHaveProperty("isUnclear");
+  });
+
+  test("go there when the call ends right after them", async () => {
+    const c = await call(outOfReach);
+    c.says(CORRECTION);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+
+  test("do not answer an offer, and may be about the screen of a Mac", async () => {
+    const waitingTask = { state: "offered", instruction: LETTER, offerId: "offer" } as const;
+    const offered = await call(outOfReach, { waitingTask: () => waitingTask });
+    offered.says("Go on, then.");
+    await Bun.sleep(6_000);
+    expect(offered.calls).toEqual([]);
+
+    for (const screen of ["ordinary", "unsure"] as const) {
+      const c = await call(outOfReach, {
+        desktopMode: () => "read",
+        judgeScreen: async () => screen,
+      });
+      c.saysAtMac(CORRECTION);
+      await Bun.sleep(6_000);
+      expect(c.calls).toHaveLength(screen === "ordinary" ? 1 : 0);
+    }
+  });
+
+  test("of a caller start nothing", async () => {
+    const c = await call(outOfReach, { channel: "phone_call", isExternalPhoneSession: () => true });
+    c.says(CORRECTION);
+    await Bun.sleep(6_000);
+    expect(c.calls).toEqual([]);
   });
 });
 

@@ -1137,10 +1137,11 @@ const judgeChangesKept = (
   choice: string,
   changesKept: { choice: string; confidence: number },
   input: Partial<TurnIntentRequest>,
+  lastingWish = { choice: "no", confidence: 0.9 },
 ) => {
   const { fetcher, bodies } = answering([
     { choice, confidence: 0.6 },
-    ...(input.kept ? [changesKept] : []),
+    ...(input.kept ? [changesKept, lastingWish] : []),
     { choice: "nothing", confidence: 0.9 },
   ]);
   const verdict = createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
@@ -1174,6 +1175,105 @@ test("what changes something that is saved for the owner is work, however it was
   const { verdict, bodies } = judgeChangesKept("none", yes, { kept });
   await verdict;
   expect(JSON.stringify(bodies)).toContain("Order the Heron on Fridays.");
+});
+
+/** What a turn is taken for with this answer on a wish, and whether it counts as one. */
+const judgeWish = async (choice: string, wish: string, confidence: number, extra = {}) => {
+  let isLasting = false;
+  const input = { kept: [], onLasting: () => void (isLasting = true), ...extra };
+  const { verdict } = judgeChangesKept(choice, { choice: "no", confidence: 0.9 }, input, {
+    choice: wish,
+    confidence,
+  });
+  return [await verdict, isLasting];
+};
+
+test("a wish for the future is work, also in passing, and is told from other work", async () => {
+  expect(await judgeWish("none", "yes", 0.4)).toEqual(["delegate", true]);
+  expect(await judgeWish("offer", "yes", 0.4)).toEqual(["delegate", true]);
+  expect(await judgeWish("none", "yes", 0.4, { activeTask: "Send Nora the letter" })).toEqual([
+    "steer",
+    true,
+  ]);
+  expect(await judgeWish("delegate", "yes", 0.4)).toEqual(["delegate", true]);
+  expect(await judgeWish("delegate", "no", 0.9)).toEqual(["delegate", false]);
+  expect(await judgeWish("none", "yes", 0.2)).toEqual(["none", false]);
+  // Taken for words to somebody else with a confidence of 0.6.
+  const onMac = { desktopMode: "on" };
+  expect(await judgeWish("ambient", "yes", 0.5, onMac)).toEqual(["desktop_comment", false]);
+  expect(await judgeWish("ambient", "yes", 0.7, onMac)).toEqual(["delegate", true]);
+});
+
+/** What comes of a turn if the service answers like this. */
+const judgeWith = async (answers: (() => Response)[], signal?: AbortSignal) => {
+  const errors: unknown[] = [];
+  let asked = 0;
+  let isUnjudged = false;
+  const classify = createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: (async () => answers[asked++]!()) as unknown as typeof fetch,
+    onError: (error) => errors.push(error),
+  });
+  const verdict = await classify({
+    dialogue: [{ role: "user", text: "The Marlin, I meant." }],
+    onUnjudged: () => void (isUnjudged = true),
+    ...(signal && { signal }),
+  });
+  return { verdict, asked, isUnjudged, errors: errors.length };
+};
+const DELEGATES = () =>
+  Response.json({
+    answers: [
+      { choice: "delegate", confidence: 0.9 },
+      { choice: "nothing", confidence: 0.9 },
+    ],
+  });
+const fails = (status: number) => () => new Response(null, { status });
+const timesOut = () => {
+  throw new DOMException("The operation timed out.", "TimeoutError");
+};
+
+describe("a turn that the judge could not be asked about", () => {
+  test.each([
+    ["it timed out", timesOut],
+    ["the service failed", fails(503)],
+    ["there were too many", fails(429)],
+  ] as const)("is put to it once more: %s", async (_, failure) => {
+    expect(await judgeWith([failure, DELEGATES])).toEqual({
+      verdict: "delegate",
+      asked: 2,
+      isUnjudged: false,
+      errors: 1,
+    });
+    expect(await judgeWith([failure, failure])).toEqual({
+      verdict: "unsure",
+      asked: 2,
+      isUnjudged: true,
+      errors: 2,
+    });
+  });
+
+  test("is not put to it again if it refuses it, and counts as not judged", async () => {
+    const refused = { verdict: "unsure" as const, asked: 1, isUnjudged: true, errors: 1 };
+    expect(await judgeWith([fails(413)])).toEqual(refused);
+    // An answer without a verdict is none.
+    expect(await judgeWith([() => Response.json({ answers: [] })])).toEqual({
+      ...refused,
+      errors: 0,
+    });
+  });
+
+  test("is let go once nobody waits for it", async () => {
+    const nobodyWaits = new AbortController();
+    const hangsUp = () => {
+      nobodyWaits.abort();
+      return timesOut();
+    };
+    expect(await judgeWith([hangsUp], nobodyWaits.signal)).toMatchObject({
+      asked: 1,
+      isUnjudged: false,
+    });
+  });
 });
 
 const judgePromise = (answers: { choice: string; confidence: number }[]) =>
