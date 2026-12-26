@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, jest, onTestFinished, setSystemTime, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
 import {
+  callUsageRollupSchema,
   conversationPageSchema,
   conversationUpdatesSchema,
   type EventEnvelope,
@@ -137,6 +138,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
         }),
       });
       if (!response.ok) throw new Error(await response.text());
+      return response;
     };
     const cards = () =>
       socket.messages.flatMap((message) =>
@@ -306,6 +308,38 @@ describe("call cards", () => {
       await stop(host);
     }
   });
+
+  for (const spoken of [true, false]) {
+    test(`usage stays partial until last words settle (spoken: ${spoken})`, async () => {
+      const host = await daemon();
+      const settled = Promise.withResolvers<void>();
+      host.lastWordsAfter(settled.promise);
+      const desktopAttemptId = crypto.randomUUID();
+      try {
+        const owner = await host.connect();
+        await owner.call("POST", { desktopAttemptId });
+        if (spoken) talk(host);
+        host.ledger.usage.upsertVoiceUsage({
+          voiceSessionId: SESSION,
+          providerSessionId: "live_1",
+          activeSeconds: 30,
+        });
+        const response = await owner.call("DELETE", { desktopAttemptId });
+        expect(await response.json()).toMatchObject({ rollup: { costBasis: { missing: 1 } } });
+        settled.resolve();
+        const usage = `http://127.0.0.1:${host.runtime.port}/v1/sessions/${SESSION}/usage?callId=${desktopAttemptId}`;
+        await until(async () => {
+          const result = await fetch(usage);
+          const rollup = callUsageRollupSchema.parse(await result.json());
+          return rollup.costBasis?.missing === 0;
+        }, "final call cost");
+        expect(host.requests.length > 0).toBe(spoken);
+      } finally {
+        settled.resolve();
+        await stop(host);
+      }
+    });
+  }
 
   test("a call is open for memory until its last words are settled", async () => {
     const host = await daemon();
@@ -2051,7 +2085,8 @@ describe("after a Reset", () => {
       expect(toldAtStart(next)).not.toMatch(FERRY);
       // So does work that it hands over.
       expect(ledger.liveCallId(SESSION)).toBe(back.card()!.callId);
-      next.say("user", "Plant them on Sunday.");
+      // Words that today's date, which she is told as well, cannot say.
+      next.say("user", "Plant them by the gazebo.");
       next.say("assistant", "Before the ferry leaves, then.");
       await back.call("DELETE", { desktopAttemptId });
       await until(() => ended(back.card()));
@@ -2061,7 +2096,7 @@ describe("after a Reset", () => {
       const told = await nextCall(next);
       expect(told).toContain(NOTE);
       expect(told).not.toMatch(FERRY);
-      expect(told).not.toMatch(/tulips|Sunday/iu);
+      expect(told).not.toMatch(/tulips|gazebo/iu);
     } finally {
       await next.runtime.close();
       ledger.close();

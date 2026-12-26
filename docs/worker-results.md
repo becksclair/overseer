@@ -53,9 +53,10 @@ That answer does not say whether it arrived or was read. Answered: Sent, word fo
 ```
 
 The record comes from the `owner_card` events of that worker, so it survives a restart. It also says
-when the owner declined, did not answer or was never asked, and when an approved call came to
-nothing. If the daemon ended during an approved call, nobody knows whether it went through, and the
-record says so. The worker itself reads the same answers under `ownerApprovals` in the result of its run.
+when the owner declined, did not answer or was never asked, when a message needed no card because they
+had asked for exactly it, and when an approved call came to nothing. If the daemon ended during an
+approved call, nobody knows whether it went through, and the record says so. The worker itself reads
+the same answers under `ownerApprovals` in the result of its run.
 
 Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
@@ -128,8 +129,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     word of it. It chooses only among turns that nobody has read for that part yet, also those from
     before the result came. So each turn is read once, and what they go on to talk about closes
     nothing that nobody has said. If it finds the part told and cannot name a turn, all of these
-    turns stay in doubt. That she said she would do it or look for it does not say that it is done or
-    what came of it. The judge has an answer of its own for that, which closes nothing.
+    turns stay in doubt. Beside that, it is asked plainly whether they still have to hear the part.
+    Both have to say that it is settled: the question for the turn alone sees one in words that only
+    sound alike, and the plain one alone counts turns that were read before. That she said she would
+    do it or look for it does not say that it is done or what came of it. The judge has an answer of
+    its own for that, which closes nothing.
   - A turn that had ended when the result came closes it only if the judge is sure of that. She could
     have told it there from what she knew, but mostly she had promised to look. So neither a doubt
     about such a turn nor a likely "told" that rests on it counts for anything.
@@ -140,6 +144,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     leaves such a doubt and does not close the part. That is kept with the turn, so it holds on a new connection
     too. Less than half a second over hers does not count, since it is a sound of listening or the
     edge of a turn.
+  - A turn that the result surely proves wrong does not close it, and neither do their words after
+    it. Only she can have put it right later. So the correction stays open until she has given it.
   - If she gave only some of a part, that stays known and the judge reads it with later turns. The
     rest is owed like any other. She reads that they may not have heard all of it.
   - Each part has a note of its own, with what was asked for.
@@ -147,9 +153,26 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
     only a clear verdict closes it.
   - A part can be overtaken, as when the card that it calls waiting was approved since. Once she was
-    given another result or update after it, its note also says how long ago she was given it and that
-    the later one holds. That goes for a cue as well. After a restart it is not known what else she
-    was given, so every note from before says it. Whether the part still holds is hers to judge.
+    given another result or update after it, or told that work was called off, its note also says how
+    long ago she was given it and that the later one holds. That goes for a cue as well. After a
+    restart it is not known what else she was given, so the note of every answer from before says it.
+    It then counts from when the answer was written, which can be earlier than when she was given it.
+    What a worker brought by itself is followed anew, so its note says it only once something newer
+    came. Whether the part still holds is hers to judge.
+  - What has become of the approval cards that were open when a result was written is looked up anew
+    each time (`PluginApprovals.changedSince`), without a name or a word of what they said. The judge
+    sees it beside the result. If it is sure that the result no longer holds and says nothing else
+    that they still have to hear, it closes it. Otherwise the part stays open, and she reads what has
+    changed right ahead of its note. A card that closed without an approval is known only until a
+    restart. Other news that overtakes a result has only the age of the result to show for it.
+  - What they ask her and she takes on herself has no result that could be brought back. If the judge
+    of their words hears a request in them and no work is started on it, what they asked is followed
+    in the same way, in their own words (`UnheardAnswers.asked`). She reads once silently, at their
+    next words, that they have had no answer, and gets it once to say, in a silence or as they leave.
+    Whether and how she comes back to it is hers. If the judge finds an answer or half finds one, that
+    they let it go, or that it asked for nothing, such as a sentence that broke off, it does not come
+    back. It is not followed after a reply that is kept back, about the camera or the Mac's screen, in
+    Analysis Mode, for a caller who is not the owner, or over a restart of the daemon.
   - A result that says what she had already told them by herself is given to her silently. If she had
     finished and they had not talked over her, it is closed with that, and no later reading opens it
     again. One in several parts stays open until each part is found told, and one text that answers
@@ -306,12 +329,89 @@ seconds after the start, when the devices have said whether the owner is at them
 already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
+A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
+answer to the job nor what the others found. What comes of it later is told by itself.
+
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call
 before the app reports the hang-up. If it may not have worked, or if it needed the screen, they get
 an item that says so. A call that is only lost starts nothing.
 
 Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
 workers answer in plain text, as they did before.
+
+## What she writes by herself
+
+An answer that the chat already shows needs no second message. A worker's result that came in after it
+does, and so does an errand or a coding job that ended. Kate writes those to the owner herself
+(`own-posts.ts`), and the message alerts them like any other result unless they have it in front of them.
+
+| What ended            | Where it waits until it is told                                         |
+| --------------------- | ----------------------------------------------------------------------- |
+| Background worker     | The `job_alerts` row of its job, and `brain_worker_runs`                |
+| Errand                | Its inbox item, and an `item:` row in `job_alerts`                      |
+| Coding job in T3 Code | A `coding:` row from its first instruction, then an inbox item as above |
+| Message from a caller | Not told by her. It reaches the chat with the caller's exact words      |
+
+- **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets everything of that conversation that is
+  untold at that moment, so jobs that end close together share a turn. No waiting time decides that.
+  Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
+  owner knows something already, or leaves it in the inbox. What she writes outside the tool is not shown.
+- **Who knows the report.** She writes on the work thread, which receives the full reports it may
+  read, including references and corrections. Only those reports count as given to that thread.
+  When the chat has its own thread, it keeps its own record of which reports it has received.
+  If a typed request interrupts her, she answers it first. In the chat that begins at once, without
+  waiting for her turn to end. When she resumes, she gets a reference
+  to any unchanged report her thread still holds. If the chat received the report after the job
+  ended, she knows she may already have told the owner there and decides whether to write.
+- **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
+  the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
+  An outcome that changed is offered again. The post, its inbox item and the end of the row are one
+  transaction, so a restart neither loses the message nor sends a second one.
+- **Heard on a call.** A worker's result that she told on a call is not posted. One that they may have
+  heard only in part is still given to her, with a note that says so. Her last words are judged after
+  the hang-up, and a verdict that comes in while she writes counts too.
+- **A coding job that is also watched.** Its end is told once, as the end of the job, since a watch knows
+  only that the run is over. The watch leaves its event unread until then. If the job cannot be
+  followed any more, the watch tells it. If the owner had the end from a watch before, nothing is
+  posted, and what came of the job stays unread in the inbox without an alert.
+- **Two minutes at most.** An outcome waits no longer than that for other work, for a call on another
+  device or because she was interrupted, however often. The owner then gets it as it is, with an alert.
+  Nothing begins that time anew except a restart. A card can hold the operator for days, so nothing
+  waits with one at all, whichever came first. A card in the chat does not hold her up: she writes on
+  the other thread.
+- **The owner comes first.** A message, a call, a Reset or the switch ends her turn, and so does a
+  request from somebody else who is on the line. What she has not posted stays untold.
+- **During a call.** A call in the conversation of the job is told of a worker's result in the
+  background, and what she did not say there follows after the hang-up. On a call on another device she
+  is given a worker's result, or how a coding job ended, to say in a pause. It counts as told only once
+  the owner has heard it. If they hang up before that, she writes, and knows that she had it to say.
+  If no pause comes within two minutes, it alerts them as it is. So does a coding job, at once, if no
+  call can be told: in standby, on the phone line, or if the outcome or its request may not be known
+  there. An errand that ends during any call of the owner's still alerts them as it is.
+- **One last request.** If the model finishes normally with work still undecided, the same turn
+  gets one more request naming only those open IDs. The Brain requires a tool call on Fireworks
+  and OpenAI Codex. Claude Sonnet and Opus 5.6 get the same reminder without a forced call. She
+  still decides what to post, what the owner knows and what can wait quietly. The request ends
+  after that response, even if it called the tool. A worker alert starts with the new result and
+  keeps the earlier answer after it.
+- **It never tries forever.** If her turn fails, takes longer than two minutes or ends without a
+  decision, or if three of her messages are refused, the owner gets the outcome as it is, with an
+  alert. `own_post.failed` in the diagnostics log has the reason. The same happens if the switch is
+  off, or if no model may read the outcome.
+- **Data stays data.** The outcomes are outside background, fenced and one JSON line each. The message
+  has the sources of what she was given. The notification says only that a job is finished, failed or
+  needs a decision, as before. The inbox copy follows the same limits as the conversation on
+  other devices. A Reset does not release the results of an earlier request, even if they reach
+  the inbox afterward. A call checks the sources again at the pause when it can say the result.
+- **The switch** is one row in `own_writing`, read and changed through `GET` and
+  `PUT /v1/settings/own-writing`. It governs unasked messages in chat. She can still tell the
+  owner on a call when it is off. If they hang up before hearing the result, it alerts them as it is.
+  A change made on another device in the meantime is refused with the current value.
+
+**Adding a cause.** Something else that ends, such as a watch, needs no path of its own. If its outcome
+is an inbox item, save it with normal priority and call `JobAlerts.tellItem` with its key in the
+same transaction. Name its sources in `itemSources`, or no model reads it and it alerts the owner
+as it is.
 
 ## Which model does what
 

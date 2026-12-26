@@ -16,9 +16,11 @@ export type HeardCase = {
    * heard it. `later`
    * has moments from two recorded calls, retold with invented content: the judge read the same words
    * again after each of their turns, and became less sure that she had told the result. `added` came
-   * with results in parts, those of helpers, notes to her and what proves her wrong.
+   * with results in parts, those of helpers, notes to her and what proves her wrong. `passed` came
+   * with what a card has overtaken since, and with what they asked her and she took on herself. Of
+   * the latter only what is `awaited` comes back.
    */
-  group: "tuning" | "held" | "unseen" | "later" | "added";
+  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed";
   language: "en" | "es";
   name: string;
   /** Left out where people would disagree. */
@@ -2091,10 +2093,116 @@ const added: Omit<HeardCase, "group">[] = [
   },
 ];
 
+const APPROVED = "An approval card has changed since then: the owner approved it.";
+const asked = (text: string, stands: HeardVerdict, newTurns?: number) => ({
+  text,
+  stands,
+  newTurns,
+  known: { askedByUser: true as const },
+});
+const cover = (...then: string[]) =>
+  talk(
+    "Owner: The capitals on the cover look a bit stiff to me. What would you try to loosen them up?",
+    ...then,
+  );
+const COVER = cover()[0]!.text;
+const passed: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "only says that the card waits, and it was approved since",
+    dialogue: talk(
+      "Owner: Tell Mara that I am running late.",
+      "She: On it.",
+      "Owner: There, I tapped it.",
+      "She: Good.",
+    ),
+    results: [
+      told("The message to Mara is waiting for your approval.", { changedSince: APPROVED }),
+    ],
+  },
+  {
+    language: "en",
+    name: "says something else as well",
+    dialogue: talk(
+      "Owner: Tell Mara that I am running late, and when does the bakery close?",
+      "She: On it.",
+      "Owner: There, I tapped it.",
+      "She: Good.",
+    ),
+    results: [
+      awaited("The bakery closes at six. The message to Mara is waiting for your approval.", {
+        changedSince: APPROVED,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "has nothing to do with the card that changed",
+    dialogue: talk("Owner: When does the bakery close?", "She: One moment.", "Owner: Sure."),
+    results: [awaited("The bakery closes at six.", { changedSince: APPROVED })],
+  },
+  {
+    language: "es",
+    name: "ya se aprobó, y nada más",
+    dialogue: talk("Owner: Dile a Mara que llego tarde.", "She: Voy.", "Owner: Ya lo he aprobado."),
+    results: [
+      told("El mensaje para Mara espera tu aprobación.", {
+        changedSince: "Desde entonces ha cambiado una tarjeta de aprobación: la aprobó.",
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "she began to answer, and they talked over her",
+    dialogue: cover(
+      "She: For the capitals... Mm-hm.",
+      "Owner: Anyway, the ink is nearly dry.",
+      "She: Lovely.",
+    ),
+    results: [asked(COVER, "awaited", 3)],
+  },
+  {
+    language: "en",
+    name: "she gave an idea",
+    dialogue: cover("She: I'd open up the spacing and round off the serifs.", "Owner: Hm, maybe."),
+    results: [asked(COVER, "told", 2)],
+  },
+  {
+    language: "en",
+    name: "they let it go",
+    dialogue: cover("She: For the capitals...", "Owner: Oh, never mind.", "She: All right."),
+    results: [asked(COVER, "told", 3)],
+  },
+  {
+    language: "en",
+    name: "broke off, and asked for nothing",
+    dialogue: talk("Owner: I've wiped my", "She: Mm?", "Owner: There. Much better."),
+    results: [asked("I've wiped my", "minor", 2)],
+  },
+  {
+    language: "en",
+    name: "she said that she does not know",
+    dialogue: cover("She: Honestly, I have no idea. I'd have to see it.", "Owner: Fair enough."),
+    results: [asked(COVER, "told", 2)],
+  },
+  {
+    language: "es",
+    name: "solo dijo que lo pensaba",
+    dialogue: talk(
+      "Owner: ¿Qué título le pondrías tú al atlas?",
+      "She: Mmm, déjame pensar.",
+      "Owner: Qué frío hace hoy.",
+      "She: Ya te digo.",
+    ),
+    results: [asked("¿Qué título le pondrías tú al atlas?", "awaited", 3)],
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
   ...unseen.map((one): HeardCase => Object.assign(one, { group: "unseen" as const })),
   ...later.map((one): HeardCase => Object.assign(one, { group: "later" as const })),
   ...added.map((one): HeardCase => Object.assign(one, { group: "added" as const })),
+  ...passed.map((one): HeardCase => Object.assign(one, { group: "passed" as const })),
 ];

@@ -4,7 +4,7 @@ import type {
   OutgoingChat,
   OutgoingEmail,
 } from "@overseer/protocol";
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
 
@@ -60,6 +60,10 @@ const cancelApproval: CodingApproval = {
   tool: "coding_cancel",
   args: { jobId: JOB_ID },
 };
+
+// The card reads the clock to tell whether it has expired, so the clock is the one the cards are for.
+beforeAll(() => void setSystemTime(NOW));
+afterAll(() => void setSystemTime());
 
 const render = (approval: ActionApproval) =>
   renderToStaticMarkup(<ActionApprovalCard approval={approval} respond={async () => {}} />);
@@ -198,6 +202,47 @@ test("renders plugin_mcp_call approvals for destructive plugin writes", () => {
     "<p>Goal:</p><p>  Two lines</p><p></p><p>Also: {&quot;id&quot;:&quot;pl-9&quot;}</p>",
   );
   expect(html).toContain(">Deny</button>");
+  expect(html).toContain(">Allow once</button>");
+});
+
+const ownApproval = (mcpTool: string): ActionApproval => ({
+  state: "pending",
+  taskId: "task-own",
+  approvalId: "daemon:plugin:44444444-4444-4444-8444-444444444444",
+  expiresAt: Date.now() + 60_000,
+  tool: "plugin_mcp_call",
+  args: {
+    plugin: "Overseer",
+    server: "overseer",
+    mcpTool,
+    summary: "Shop: Paper & Twine\nItems:\n  2 × Blue notebook, A5\nTotal: EUR 23.40",
+    destructive: false,
+  },
+  reason: "An order is about to be placed: EUR 23.40 at Paper & Twine.",
+});
+
+test("asks about a purchase in plain words, with buttons that say what they do", () => {
+  const html = render(ownApproval("ask_to_buy"));
+  expect(html).toContain(">Buy this?</h2>");
+  expect(html).toContain("2 × Blue notebook, A5");
+  expect(html).toContain("EUR 23.40");
+  // With the buttons, which stay on the screen while the text above them scrolls.
+  const [, decision] = html.split('class="action-approval-card__decision"');
+  expect(decision).toContain("An order is about to be placed");
+  expect(decision).toContain(">Buy</button>");
+  expect(html).toContain(">Buy</button>");
+  expect(html).toContain(">Don&#x27;t buy</button>");
+  for (const technical of ["ask_to_buy", "plugin", "MCP", "Allow once"])
+    expect(html).not.toContain(technical);
+});
+
+test.each([
+  ["place_outbound_phone_errand", "Make this phone call?"],
+  ["something_new", "Allow this?"],
+])("names no tool on Overseer's own card for %s", (tool, title) => {
+  const html = render(ownApproval(tool));
+  expect(html).toContain(`>${title}</h2>`);
+  expect(html).not.toContain(tool);
   expect(html).toContain(">Allow once</button>");
 });
 
@@ -359,4 +404,14 @@ test("an attached picture, recording or video can be looked at or played on the 
   expect(html).toContain('aria-label="Play Voice message"');
   expect(html).toContain('aria-label="Play clip.mp4"');
   expect(html.match(/ui-voice-play"/gu)).toHaveLength(1);
+});
+
+test("the owner sees what Send remembers and why a repeated message needs attention", () => {
+  const text = "Message start" + " and more".repeat(900);
+  for (const approval of [chatApproval({ text }), emailApproval({ text })]) {
+    const reason = "Sending saves this address for Mum. This request has already tried to send it.";
+    const html = render({ ...approval, reason } as ActionApproval);
+    expect(html).toContain(reason);
+    expect(html.indexOf(reason)).toBeLessThan(html.indexOf("Message start"));
+  }
 });

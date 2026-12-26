@@ -29,7 +29,7 @@ Each stored document has a schema version and monotonically increasing revision.
 Application semantics are fixed:
 
 - persona package, provider voices, realtime model, and operator effort are pinned when a new session and OpenCode thread are created;
-- the owner's own conversation takes the Brain effort from the current defaults at the first prompt of each task, and a running task keeps it. A session on another Brain model than the defaults, a call on the phone line and a session of anyone else keep the effort in their snapshot;
+- the owner's own conversation takes the Brain effort from the current defaults at the first prompt of each task, and a running task keeps it. Typed chat takes neither the Brain model nor the effort from the defaults while its own lane is on. A session on another Brain model than the defaults, a call on the phone line and a session of anyone else keep the effort in their snapshot;
 - explicit resume uses the exact recorded session snapshot and binding;
 - no setting changes on an active call. The GPT-Live voice model decides turn-taking itself and a Live session takes no noise-reduction, turn-detection or transcription setting, so the Realtime-era `audio.input.noise_reduction` and `audio.input.turn_detection` settings were removed; ledger schema 27 strips them from stored defaults and session snapshots.
 

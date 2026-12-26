@@ -1,5 +1,6 @@
 import {
   alertedCard,
+  areNamed,
   cardItemKey,
   type ConversationAttention,
   type ConversationCard,
@@ -7,6 +8,8 @@ import {
 } from "@overseer/protocol";
 import { saveJobItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
+import { isFreeOfSecrets } from "./main-conversation.ts";
+import { codingResultSources } from "./worker-jobs.ts";
 
 /** How long the apps get to report that the owner has the card in front of them. */
 const SEEN_WAIT_MS = 3_000;
@@ -257,6 +260,52 @@ export class CardAlerts {
     if (isNew) this.options.onChange();
   }
 
+  /** Apply the same rule to the inbox copy as to the conversation, including after a Reset. */
+  mayShow(item: PhoneInboxItem, deviceId?: string): boolean {
+    return (
+      item.kind !== "job_result" ||
+      !item.sessionId ||
+      this.#mayShowResult(item.sessionId, item.dedupeKey, deviceId)
+    );
+  }
+
+  #mayShowResult(sessionId: string, key: string, deviceId?: string): boolean {
+    const { ledger } = this.options;
+    if (ledger.sessionDeviceId(sessionId) === (deviceId ?? null)) return true;
+    const { database } = ledger;
+    const workers = key.lastIndexOf(":workers");
+    const taskId = key.startsWith("job:")
+      ? key.slice("job:".length, workers < 0 ? key.lastIndexOf(":") : workers)
+      : null;
+    // Reset lifts withholding for new work. A result can reach the inbox after Reset
+    // even though the request and its words belong to the earlier conversation.
+    const limited = database
+      .query(`
+        SELECT 1 FROM conversation_legs leg JOIN phone_inbox_items i USING (session_id)
+        WHERE leg.session_id = ?1 AND i.dedupe_key = ?2
+          AND (leg.withheld OR i.created_at <= leg.cleared_at OR (
+            ?3 IS NOT NULL AND leg.cleared_at <> '' AND EXISTS (
+              SELECT 1 FROM task_dispatches task
+              WHERE task.session_id = ?1 AND task.task_id = ?3 AND task.created_at <= leg.cleared_at
+            )
+          ))
+      `)
+      .get(sessionId, key, taskId);
+    if (!limited) return true;
+    if (key.startsWith("post:"))
+      return isFreeOfSecrets(database, sessionId, { eventId: key.slice("post:".length) });
+    if (key.startsWith("coding:")) {
+      const sources = codingResultSources(database, sessionId, key);
+      return !!sources && areNamed(sources);
+    }
+    if (taskId === null) return true;
+    // A worker's words need their own label. The request alone says nothing about them.
+    return (
+      isFreeOfSecrets(database, sessionId, { eventId: taskId }) &&
+      (workers < 0 || isFreeOfSecrets(database, sessionId, { eventId: key }))
+    );
+  }
+
   /** Whether an inbox item alerts this device. Only cards and results go to one after the other. */
   isFor(item: PhoneInboxItem, recipient: Recipient): boolean {
     if (item.kind !== "job_result") return true;
@@ -436,12 +485,15 @@ export class CardAlerts {
   #runs = (recipient: Recipient) =>
     Date.now() - (this.#asked.get(recipient)?.at ?? -Infinity) < RUNS_MS;
 
-  #mayAlert(recipient: Recipient, { card }: Alert): boolean {
-    // Every app shows a result, and a device that no push can wake has to ask for it.
-    if (!card)
+  #mayAlert(recipient: Recipient, { card, sessionId, dedupeKey }: Alert): boolean {
+    // A device that no push can wake has to ask for the result.
+    if (!card) {
+      if (!this.#mayShowResult(sessionId, dedupeKey, isDesktop(recipient) ? undefined : recipient))
+        return false;
       return this.options.phones().includes(recipient)
         ? this.options.resultPhones().includes(recipient)
         : this.#asked.has(recipient);
+    }
     // A tap has to lead to the card, so an older app gets only those of its own leg.
     const holder = this.options.ledger.sessionDeviceId(card.sessionId);
     if (isDesktop(recipient) ? holder === null : holder === recipient) return true;

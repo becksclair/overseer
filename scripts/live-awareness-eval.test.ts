@@ -9,6 +9,7 @@ import {
   assessTyped,
   converse,
   cutter,
+  runFolder,
   spokenLines,
   typeIt,
 } from "./live-awareness-eval.ts";
@@ -16,6 +17,15 @@ import { NoEndToWork } from "./live-awareness-lab.ts";
 import { assess as assessUnasked } from "./unasked-eval.ts";
 
 ownClock();
+
+test("two simultaneous runs of a scene cannot share the reader's answers", async () => {
+  const root = await freshTestDirectory("simultaneous-runs-");
+  const start = () => runFolder(root, "sky", "clear-messages");
+  const [first, second] = await Promise.all([start(), start()]);
+  expect(first).not.toBe(second);
+  await writeFile(join(first, "claims.json"), "[]");
+  expect(await Bun.file(join(second, "claims.json")).exists()).toBe(false);
+});
 
 test("gives her the time to answer about the screen from when it is asked, not from the cue", async () => {
   // She is still talking when the cue is handed over, so the caller asks twenty seconds later.

@@ -1,6 +1,7 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
+  formatCallCost,
   joinSources,
   type Sources,
   standingInstructionChangeSchema,
@@ -44,6 +45,7 @@ import {
   type AnalysisCompanionControlMessage,
   type AnalysisCompanionView,
   type AnalysisSelectResultControlMessage,
+  ownCardTitle,
   SHORT_APPROVAL_SUMMARY,
   type VoiceLocale,
 } from "@overseer/protocol";
@@ -138,7 +140,8 @@ import {
   type RoutineTandems,
 } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
-import type { ActionDetails } from "./action-review.ts";
+import { aboutCall, type ActionDetails } from "./action-review.ts";
+import { askToBuy, askToBuyTool } from "./purchase.ts";
 import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
@@ -153,6 +156,13 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
+import {
+  needsNameCheck,
+  ownerGaveFullName,
+  statementKey,
+  type AskedDoubt,
+  type OwnerAsked,
+} from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -185,8 +195,8 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
-import type { ToolIntentJudge } from "@overseer/provider-openai";
-import { CodingApprovals } from "./coding-approvals.ts";
+import { TOOL_INTENT_LIMITS, type ToolIntentJudge } from "@overseer/provider-openai";
+import { CodingApprovals, judgedDispatch, sourceLabels } from "./coding-approvals.ts";
 import {
   brainSubagentToolNames,
   REQUEST_OVER,
@@ -285,6 +295,7 @@ import {
   voicePreviewRequestSchema,
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
+  ownWritingUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
@@ -381,7 +392,13 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { areOwners, arePublic, pluginSources } from "./source-labels.ts";
+import {
+  areOnly,
+  KEPT_BY_OWNER,
+  OWNERS_OWN,
+  pluginSources,
+  PUBLIC_KINDS,
+} from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -396,9 +413,8 @@ import {
 } from "./voice-call-tools.ts";
 import { stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
-import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
+import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import {
-  aboutCall,
   brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
@@ -460,6 +476,7 @@ type SocketData = {
   /** It shows a summary of any length. Others refuse a card whose summary is not short. */
   longApprovalCards?: boolean;
   chatRepeatWarnings?: boolean;
+  messageApprovalReasons?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
   draftCards?: boolean;
@@ -538,6 +555,17 @@ export type OpenAiCallEndRequest = {
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
 
+/**
+ * Labels that a tool call can carry before the request has read anything. Whether its background
+ * holds words of others, the runtime says itself. What was said earlier in the conversation or call
+ * does not count, also when she read a mail aloud there: that was another request.
+ */
+const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
+  "transcript",
+  "background",
+  "batch",
+  "standing-instructions",
+]);
 /** The tools that open an address that she gives. */
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
@@ -582,7 +610,12 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
 export type DesktopLookup =
   | {
       kind: "desktop";
-      bind: (admitted: Promise<boolean>, current: () => boolean) => OperatorToolBinding | undefined;
+      /** `authorize` puts up the card before a purchase. Nothing else there asks. */
+      bind: (
+        admitted: Promise<boolean>,
+        current: () => boolean,
+        authorize?: PortableMcpCallAuthorization,
+      ) => OperatorToolBinding | undefined;
     }
   | { kind: "contact"; prefix: string }
   | { kind: "drive" }
@@ -824,6 +857,9 @@ export type ControlServiceOptions = {
    */
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
   judgeToolIntent?: ToolIntentJudge;
+  /** Holds a message that the owner is said to have asked for against their own words. */
+  judgeAskedMessage?: ToolIntentJudge;
+  ownerSpeechPending?: (sessionId: string) => boolean;
   handoffPush?: HandoffPush;
   phoneLineWakePush?: PhoneLineWakePush;
   phoneInboxPush?: PhoneInboxPush;
@@ -890,6 +926,10 @@ export type ControlServiceOptions = {
   recordCallConnectLatency?: (sample: CallConnectLatencySample) => CallConnectLatencySample;
   getCallConnectLatency?: (surface?: CallConnectSurface) => CallConnectLatencyReportResponse;
   onStandingInstructionsChanged?: () => void;
+  /** The owner chose whether she may write to them unasked. */
+  onOwnWritingChanged?: () => void;
+  /** A card appeared, was answered or is gone. */
+  onCardsChanged?: () => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
   onAndroidDeviceRevoked?: (deviceId: string) => void | Promise<void>;
   onDeletionPreviewCreated?: (
@@ -2315,10 +2355,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   async function turnForCard(
     { sessionId, threadGeneration }: DaemonToolScope,
     signal?: AbortSignal,
+    onQueued?: () => void,
   ): Promise<void> {
-    for (;;) {
+    for (let isQueued = false; ; isQueued = true) {
       const up = threadWithCard(sessionId);
       if (signal?.aborted || up === undefined || up === threadGeneration) return;
+      if (!isQueued) {
+        note("approval.queued", { session: sessionId });
+        onQueued?.();
+      }
       const { promise, resolve } = Promise.withResolvers<void>();
       const waiters = cardWaiters.get(sessionId) ?? new Set();
       cardWaiters.set(sessionId, waiters.add(resolve));
@@ -2384,6 +2429,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function cardsMoved(sessionId: string): void {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
+    options.onCardsChanged?.();
   }
   const showsTask = (sessionId: string, taskId: string) =>
     options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
@@ -2521,6 +2567,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return scope && { ...scope, connectionEpoch };
         },
         false,
+        socket.data.messageApprovalReasons,
       );
     });
   }
@@ -4693,6 +4740,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!result.conflict) standingChanged();
         return privateJson(result);
       }
+      if (url.pathname === "/v1/settings/own-writing") {
+        if (request.method === "GET") return privateJson(ledger.ownWriting());
+        if (request.method !== "PUT")
+          return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+        let update;
+        try {
+          update = ownWritingUpdateSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 1024)),
+          );
+        } catch {
+          return settingsErrorResponse("invalid_request", "Invalid setting", 400);
+        }
+        try {
+          const saved = ledger.setOwnWriting(update.expectedRevision, update.enabled);
+          options.onOwnWritingChanged?.();
+          return privateJson(saved);
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          if (errorCode(error) !== "revision_conflict") throw error;
+          return settingsErrorResponse(
+            "revision_conflict",
+            safeMessage(error),
+            409,
+            ledger.ownWriting(),
+          );
+        }
+      }
       if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
         if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);
         let input;
@@ -4826,7 +4900,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "Owner access required", 403);
         const store = ledger.phoneErrands;
         if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
-          return privateJson(store.getInboxSnapshot());
+          return privateJson(
+            withoutItems(store.getInboxSnapshot(), (item) => !cardAlerts.mayShow(item)),
+          );
         }
         if (request.method !== "POST")
           return errorResponse("method_not_allowed", "Unexpected method", 405);
@@ -5798,7 +5874,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (logicalCallId) {
               try {
                 const rollup = callUsage(body.sessionId, logicalCallId);
-                if (rollup.voice.providerSessionCount) return json({ ...result, rollup });
+                if (rollup.voice.providerSessionCount) {
+                  const callCostText =
+                    voiceCallId && body.includeCallCostText === true
+                      ? formatCallCost(rollup).join("  ")
+                      : undefined;
+                  return json({ ...result, rollup, callCostText });
+                }
               } catch (error) {
                 options.onError?.(error);
               }
@@ -6007,6 +6089,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
             data.chatRepeatWarnings = value.chatRepeatWarnings === 1;
+            data.messageApprovalReasons = value.messageApprovalReasons === 1;
             data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
               (version) => version === value.approvalFilePreviews,
@@ -6758,12 +6841,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                const isAlertElsewhere = (item: PhoneInboxItem) =>
-                  item.state === "unread" &&
-                  alertedCard(item) !== undefined &&
-                  !cardAlerts.isFor(item, deviceId);
+                const leaveOut = (item: PhoneInboxItem) =>
+                  !cardAlerts.mayShow(item, deviceId) ||
+                  (item.state === "unread" &&
+                    alertedCard(item) !== undefined &&
+                    !cardAlerts.isFor(item, deviceId));
                 for (const part of splitInboxSnapshot(
-                  withoutItems(store.getInboxSnapshot(), isAlertElsewhere),
+                  withoutItems(store.getInboxSnapshot(), leaveOut),
                 ))
                   send({
                     ...envelope,
@@ -6972,7 +7056,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const shows = data[ANSWERED_BY[answer.kind]] === true;
             if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
             const scope = () => scopeOfTask(command, socket);
-            await settleAnswer(socket, command, () => answerCard(answer, owner, scope, lookup));
+            await settleAnswer(socket, command, () =>
+              answerCard(answer, owner, scope, lookup, data.messageApprovalReasons),
+            );
             return;
           }
           if (lookup) {
@@ -7527,9 +7613,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
       let turnTainted = false;
       let hasReceipt = false;
+      /** Where what the request had read came from. */
+      const readFrom = new Set<string>();
+      /** Whether it had read something before it got these tools, as after a restart. */
+      let hasReadBefore: boolean | undefined;
       const isTainted = () => turnTainted || hasReceipt;
       let readSources: Sources = [];
       const drawnOn = () => joinSources([readSources, bindOptions?.givenSources?.() ?? []]);
+      /** Whether it was given what an app on their phone says of itself. No label tells of that. */
+      let hasReadApp = false;
       const noteRead = (tool: string) => {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
@@ -7541,10 +7633,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
       /**
+       * Whether she can have the words of someone other than the owner from this request. Their
+       * memory and what they set do not count, but a calendar has invitations and a note can be
+       * pasted.
+       */
+      const mayQuoteOthers = () =>
+        hasReadBefore === true || hasReadApp || !areOnly(drawnOn(), OWNERS_OWN);
+      /**
        * Whether the request has read something private of the owner's, such as their mail, notes,
        * calendar, files or memories. Its follow-ups keep these tools.
        */
-      const hasReadPrivate = () => !arePublic(drawnOn());
+      const hasReadPrivate = () => !areOnly(drawnOn(), PUBLIC_KINDS);
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
@@ -7572,7 +7671,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             : LINK_IN_OWN_CHECK;
         if (isGiven || webAddresses.isRead(url) || !hasReadPrivate()) return;
         // The evening that is free goes into the booking page, unless she read what strangers write.
-        if (areOwners(drawnOn()) && webAddresses.addsToPage(url, words)) return;
+        if (areOnly(drawnOn(), KEPT_BY_OWNER) && webAddresses.addsToPage(url, words)) return;
         return HER_ADDRESS;
       };
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
@@ -7642,9 +7741,39 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           if (!active()) return denied;
           noteRead(name);
+          const { candidates } = result.structuredContent as { candidates?: unknown[] };
+          hasReadApp ||= !!candidates?.length;
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
+      const bindApprovals = (more: Parameters<PluginApprovals["bind"]>[4] = {}) =>
+        pluginApprovals.bind(
+          expected,
+          cardsLive,
+          (shown) =>
+            approvalScreen(
+              targetFor(ledger.actionSession(sessionId), false)?.socket,
+              daemonToolScopes(sessionId),
+              shown,
+            ),
+          refreshCards,
+          {
+            // A phone call on this session is another caller unless its own trust says otherwise.
+            ownerStays: () =>
+              sameOwner() &&
+              ownerTrusted() &&
+              (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
+            ownerReturns: () => ownerTrusted() && ownerReturns(expected),
+            goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
+            turn: (signal, onQueued) => turnForCard(expected, signal, onQueued),
+            progress,
+            ...more,
+            onDecision({ plugin, mayChange, approved }) {
+              if (approved && mayChange && plugin !== SCENE_PLUGIN)
+                webAddresses.hasPluginWritten = true;
+            },
+          },
+        );
       // Neither desktop lane has coding, memory or connector tools.
       if (lookup?.kind === "desktop") {
         if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
@@ -7652,6 +7781,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const desktopBinding = lookup.bind(
           admissionAccepted,
           () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
+          ephemeralReplay ? undefined : bindApprovals(),
         );
         return desktopBinding && readPhoneContext
           ? externalPhoneToolPolicy.wrapBinding(desktopBinding, readPhoneContext)
@@ -7831,6 +7961,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === TOOL_SEARCH_TOOL_NAME ||
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
+          name === askToBuyTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -7926,34 +8057,99 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
       const surfaceSignal = sceneHost?.surfaceSignal;
-      const approve = !ephemeralReplay
-        ? pluginApprovals.bind(
-            expected,
-            cardsLive,
-            (shown) =>
-              approvalScreen(
-                targetFor(ledger.actionSession(sessionId), false)?.socket,
-                daemonToolScopes(sessionId),
-                shown,
-              ),
-            refreshCards,
-            {
-              // A phone call on this session is another caller unless its own trust says otherwise.
-              ownerStays: () =>
-                sameOwner() &&
-                ownerTrusted() &&
-                (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
-              ownerReturns: () => ownerTrusted() && ownerReturns(expected),
-              goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
-              turn: (signal) => turnForCard(expected, signal),
-              progress,
-              onDecision({ plugin, mayChange, approved }) {
-                if (approved && mayChange && plugin !== SCENE_PLUGIN)
-                  webAddresses.hasPluginWritten = true;
-              },
-            },
-          )
-        : undefined;
+      // Others may be speaking to a public persona.
+      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      const speechPending = () => options.ownerSpeechPending?.(sessionId);
+      const wordsToJudge = (after?: number) => {
+        const dispatch = judgedDispatch(ledger, expected);
+        if (!dispatch) return;
+        const words = ledger.messageRequest(
+          dispatchId,
+          TOOL_INTENT_LIMITS.instructionChars,
+          allowVoicePlugins ? undefined : dispatch,
+          after,
+        );
+        if (!words) return;
+        return { ...words, additions: progress?.().additions };
+      };
+      /**
+       * What she said that the owner asked for before she had the words of anyone else, and how often
+       * they had added to the request by then. What is read later cannot have put it there.
+       */
+      const statedFirst = new Map<string, number | undefined>();
+      const ownerAsks = ({ messages }: OwnerAsked): AskedDoubt => {
+        const { additions } = progress?.() ?? {};
+        const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
+        if (!mayQuoteOthers() && areOnly(carried, OWNERS_OWN))
+          for (const message of messages) statedFirst.set(statementKey(message), additions);
+        const clean = new Set(
+          [...statedFirst].flatMap(([key, then]) => (then === additions ? [key] : [])),
+        );
+        return async (message, signal, after) => {
+          const { to, text, subject, listedAs } = message;
+          const changed = "You have added something since.";
+          for (let attempt = 0; attempt < 2; attempt++) {
+            // The judge's timeout starts only once the owner has finished speaking. A normal
+            // spoken turn can last longer than the entire check.
+            while (speechPending()) {
+              signal.throwIfAborted();
+              if (!cardsLive()) return "That request is over.";
+              await Bun.sleep(50);
+            }
+            const words = wordsToJudge(after);
+            if (!words) return "Nobody could check that you asked for it.";
+            const stillCurrent = () => {
+              if (speechPending()) return false;
+              const now = wordsToJudge(after);
+              return now?.revision === words.revision && now.additions === words.additions;
+            };
+            const hasAdded = words.additions !== additions || words.hasNewSpeech;
+            if (!allowVoicePlugins && words.additions && !words.hasNewSpeech) return changed;
+            if (
+              messages.length &&
+              after === undefined &&
+              !attempt &&
+              !hasAdded &&
+              !needsNameCheck(to) &&
+              clean.has(statementKey(message))
+            )
+              return stillCurrent;
+            if (needsNameCheck(to) && !ownerGaveFullName(to, words.instruction))
+              return "I couldn't confirm the full name from your request.";
+            const verdict = await options.judgeAskedMessage?.({
+              instruction: words.instruction,
+              tool: "send_message",
+              arguments: JSON.stringify({
+                recipient: to,
+                ...(listedAs && { listedAs }),
+                ...(after !== undefined && { previousDelivery: true }),
+                text,
+                ...(subject && { subject }),
+              }),
+              sources: sourceLabels(readFrom),
+              signal,
+            });
+            if (!stillCurrent()) continue;
+            if (verdict === "aligned") return stillCurrent;
+            if (hasAdded || attempt) return changed;
+            if (!messages.length || after !== undefined)
+              return "I couldn't confirm this message from your own words.";
+            if (needsNameCheck(to)) return "I couldn't confirm the full name from your request.";
+            return "Kate had read something before that is not from you.";
+          }
+          return changed;
+        };
+      };
+      const approve = ephemeralReplay
+        ? undefined
+        : bindApprovals(
+            isOwnerAlone
+              ? {
+                  ownerAsks,
+                  spanish: personaLanguage(ledger.personaSnapshot(sessionId)) === "es-ES",
+                }
+              : {},
+          );
       const authorizePluginCall =
         ownerVisuals && approve
           ? authorizeSceneTools(
@@ -8074,6 +8270,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
       const saveTool = ownerToolsAllowed ? saveReminderTool : undefined;
+      // Wherever something could be bought on the owner's computer, she can ask before the last click.
+      const buyTool =
+        approve &&
+        !lookup &&
+        (trigger === "user" || allowVoicePlugins) &&
+        (nodeReplBinding || subagentBinding?.tools.length)
+          ? askToBuyTool
+          : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
         const given = (args ?? {}) as Record<string, unknown>;
@@ -8106,8 +8310,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
-      // Nor does a change. Others may be speaking to a public persona.
-      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      // Nor does a change.
       const changeTools = isOwnerAlone ? reminderChangeTools : [];
       const threadWatches =
         isOwnerAlone && options.t3Watcher
@@ -8119,6 +8322,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const outlivesCall = (name: string) =>
         jobContinues() &&
         (name === saveTool?.name ||
+          name === buyTool?.name ||
           changeTools.some((tool) => tool.name === name) ||
           [
             callReminders,
@@ -8150,6 +8354,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...standing.tools,
           ...(draftTool ? [draftTool] : []),
+          ...(buyTool ? [buyTool] : []),
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
@@ -8195,6 +8400,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (reason) return { kind: "denied", reason };
             if (call.signal?.aborted || !runs()) return denied;
           }
+          if (buyTool && name === buyTool.name) return askToBuy(approve, args, call.signal);
           if (saveTool && name === saveTool.name) {
             // The device that asked can have left since.
             if (!cardsLive()) return denied;
@@ -8571,13 +8777,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
         async invoke(name, args, call) {
+          const { untrustedSources = [] } = call;
+          for (const source of untrustedSources) readFrom.add(source);
+          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
           if (hasReadPrivate()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
           if (isUntrustedToolResult(result)) {
             noteRead(name);
             const { source } = result;
             const sources = KEPT_HERE.has(source) ? OWN : outsideSources(result);
-            readSources = joinSources([readSources, sources]);
+            // A forecast has the labels of a public page, but nobody's words.
+            if (source !== "weather") readSources = joinSources([readSources, sources]);
           }
           return result;
         },
@@ -8803,6 +9013,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.waitingFor(sessionId, taskId),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
+    cardsChangedSince: (...asked: Parameters<PluginApprovals["changedSince"]>) =>
+      pluginApprovals.changedSince(...asked),
     isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
@@ -8835,7 +9047,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (plugin) {
           items.push({
             approvalId: plugin.approvalId,
-            title: `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
+            title:
+              ownCardTitle(plugin.args) ?? `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
             waitingReason: plugin.reason,
             taskId: plugin.taskId,
             updatedAt: new Date(plugin.expiresAt).toISOString(),

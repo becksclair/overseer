@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import {
   CodingTargetRejected,
   CodingThreadChanged,
@@ -9,6 +10,7 @@ import {
   T3McpError,
   type CodingWorkerBinding,
   type CodingWorkerHost,
+  type CodingWorkerState,
 } from "@overseer/t3-operator";
 import { z } from "zod";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
@@ -30,8 +32,10 @@ import {
   startSession,
 } from "./main-conversation-fixture.ts";
 import { everyCommit, resetBoundSession, startBoundSession } from "./test-support.ts";
+import { codingThreadOf } from "./worker-jobs.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
+import { codingTask } from "./purchase.ts";
 
 const operatorBinding = (threadGeneration: number) =>
   ({
@@ -135,8 +139,16 @@ function fixture() {
     }),
   } as CodingWorkerHost;
   const lanes: ReturnType<typeof createCodingWorkerLane>[] = [];
-  const lane = async (ledgerFor = ledger, overrides: Partial<CodingWorkerHost> = {}) => {
-    const created = createCodingWorkerLane({ ledger: ledgerFor, host: { ...host, ...overrides } });
+  const lane = async (
+    ledgerFor = ledger,
+    overrides: Partial<CodingWorkerHost> = {},
+    onEnded?: (sessionId: string) => void,
+  ) => {
+    const created = createCodingWorkerLane({
+      ledger: ledgerFor,
+      host: { ...host, ...overrides },
+      ...(onEnded && { onEnded }),
+    });
     lanes.push(created);
     await created.start();
     return created;
@@ -284,7 +296,7 @@ test("when the model goes offline the owner can still inspect and stop an existi
     kind: "result",
     status: "stopped",
   });
-  expect(local.names()).toEqual(["launch", "send", "read", "interrupt", "read"]);
+  expect(local.names()).toEqual(["launch", "send", "read", "read", "interrupt", "read"]);
   expect(local.outstanding()).toBe(false);
 });
 
@@ -322,7 +334,7 @@ test("a job runs under its own ids and only its session generation can reach it"
   const launchId = `overseer-worker:${jobId}`;
   expect(local.calls).toEqual([
     ["launch", launchId, "Overseer coding job"],
-    ["send", "worker-thread", "Fix the synthetic fixture", `${launchId}:task`],
+    ["send", "worker-thread", codingTask("Fix the synthetic fixture"), `${launchId}:task`],
   ]);
 
   expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toEqual({
@@ -482,7 +494,8 @@ test("only the stock job replays its unconfirmed send after a restart with the s
       ["open", 1],
     ]);
     expect(local.calls).toEqual([
-      ["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`],
+      ["send", "worker-thread", codingTask("Fix it"), `overseer-worker:${jobId}:task`],
+      ["read", "worker-thread"],
     ]);
   } finally {
     reopened.close();
@@ -647,7 +660,12 @@ test("after restart an explicit effort job replays only with the same effort", a
     try {
       await local.lane(reopened);
       expect(local.calls).toEqual(
-        keepEffort ? [["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`]] : [],
+        keepEffort
+          ? [
+              ["send", "worker-thread", codingTask("Fix it"), `overseer-worker:${jobId}:task`],
+              ["read", "worker-thread"],
+            ]
+          : [],
       );
       expect(local.outstanding(reopened)).toBe(keepEffort);
     } finally {
@@ -1246,7 +1264,10 @@ test("a closed lane starts no host call and leaves an in-flight send recoverable
     const reopened = new Ledger(local.path);
     try {
       const resumed = await local.lane(reopened);
-      expect(local.calls).toEqual([["send", "worker-thread", "Fix it", sendId]]);
+      expect(local.calls).toEqual([
+        ["send", "worker-thread", codingTask("Fix it"), sendId],
+        ["read", "worker-thread"],
+      ]);
       const owned = resumed.bind(local.scope(), () => true)!;
       const jobId = String(sendId).split(":")[1];
       expect(await owned.invoke("coding_status", {}, call("recover"))).toEqual({
@@ -1259,7 +1280,7 @@ test("a closed lane starts no host call and leaves an in-flight send recoverable
           await resumed.bind(other, () => true)!.invoke("coding_status", {}, call("other")),
         ).toMatchObject({ data: { jobs: [] } });
       }
-      expect(local.names()).toEqual(["send"]);
+      expect(local.names()).toEqual(["send", "read"]);
       expect(await owned.invoke("coding_cancel", { jobId }, call("stop"))).toMatchObject({
         status: "stopped",
       });
@@ -1357,9 +1378,9 @@ test("an unreachable T3 during a replay keeps the earlier send pending", async (
   expect(
     local.calls.filter(([name]) => name === "send").map(([, , text, id]) => [text, id]),
   ).toEqual([
-    ["Fix it", `overseer-worker:${jobId}:task`],
-    ["Fix it", `overseer-worker:${jobId}:task`],
-    ["Fix it", `overseer-worker:${jobId}:task`],
+    [codingTask("Fix it"), `overseer-worker:${jobId}:task`],
+    [codingTask("Fix it"), `overseer-worker:${jobId}:task`],
+    [codingTask("Fix it"), `overseer-worker:${jobId}:task`],
     ["Then lint", `overseer-worker:${jobId}:call-3`],
   ]);
 });
@@ -1459,6 +1480,10 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
   await connect("fixture-admin", "desktop");
   expect(laneTools("fixture-admin", "read-only")).toEqual([]);
   expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
+  // A coding job never buys, so with nothing else to buy with there is nothing to ask about.
+  expect(offered("fixture-admin", "user").tools.map(({ name }) => name)).not.toContain(
+    PURCHASE_CARD_TOOL,
+  );
   for (const admitted of [false, true]) {
     const admission = Promise.withResolvers<boolean>();
     let active = true;
@@ -1509,7 +1534,7 @@ test("an instruction that waited through the schema 84 upgrade is still sent", a
   const upgraded = new Ledger(local.path);
   try {
     await local.lane(upgraded);
-    expect(local.names()).toEqual(["launch", "send", "send"]);
+    expect(local.names()).toEqual(["launch", "send", "send", "read"]);
   } finally {
     upgraded.close();
   }
@@ -1874,7 +1899,7 @@ test("a Cancel leaves an instruction of another request to be sent again", async
   delete local.fail.send;
   runningRequest(local).cancel();
   await lane.start();
-  expect(local.names()).toEqual(["launch", "send", "send"]);
+  expect(local.names()).toEqual(["launch", "send", "send", "read"]);
 });
 
 test.each([
@@ -1899,3 +1924,112 @@ test.each([
     ).toEqual([{ send_id: null, send_text: null, delivery_unknown: unknown }]);
   },
 );
+
+/** A job that has its task, and whose worker is at it. */
+async function startedJob(local: ReturnType<typeof fixture>, read: () => CodingWorkerState) {
+  const ended: string[] = [];
+  const lane = await local.lane(local.ledger, { read: async () => read() }, (sessionId) =>
+    ended.push(sessionId),
+  );
+  const tools = lane.bind(local.scope(), () => true)!;
+  const job = await tools.invoke("delegate_coding", { task: "Fix it" }, call("start"));
+  const { jobId } = job as Started;
+  await lane.start();
+  return { lane, tools, jobId, ended };
+}
+const savedEnds = ({ phoneErrands }: Ledger) => phoneErrands.listInboxItems({ kind: "job_result" });
+const waitingEnds = ({ database }: Ledger) =>
+  database.query<{ task_id: string }, []>("SELECT task_id FROM job_alerts").all();
+
+/** T3 Code names a run by its thread, which a delegated one has a long name for. */
+const RUN = `run:thread:delegated-task:${"x".repeat(230)}:ordinal:1`;
+
+describe("the end of a job is saved once for the owner", () => {
+  test.each([
+    { status: "completed", as: "finished" },
+    { status: "failed", as: "failed" },
+    { status: "interrupted", as: "failed" },
+  ] as const)("with what the worker said, when its run is $status", async ({ status, as }) => {
+    using local = fixture();
+    let state: CodingWorkerState = { status: "running", running: true, latest: "On it" };
+    const { lane, tools, jobId, ended } = await startedJob(local, () => state);
+    expect([savedEnds(local.ledger), ended]).toEqual([[], []]);
+    const ending = new RegExp(`^coding:${jobId}:\\w+$`, "u");
+
+    state = { status, running: false, latest: "The bug was in the parser.", runId: RUN };
+    await lane.start();
+    await lane.start();
+    expect(ended).toEqual(["voice-1"]);
+    expect(savedEnds(local.ledger)).toMatchObject([
+      {
+        dedupeKey: expect.stringMatching(ending),
+        // Nothing alerts them before she could write to them.
+        priority: "normal",
+        state: "unread",
+        summary: expect.stringMatching(/^The coding job .+\n\nThe bug was in the parser\.$/u),
+        job: { status: as },
+      },
+    ]);
+    const first = savedEnds(local.ledger)[0]!.dedupeKey;
+    expect(waitingEnds(local.ledger)).toEqual([{ task_id: `item:${first}` }]);
+    expect(codingThreadOf(local.ledger.database, first)).toBe("worker-thread");
+
+    // A follow-up has an end of its own.
+    state = { status: "running", running: true };
+    await tools.invoke("coding_steer", { jobId, message: "Add a test" }, call("steer"));
+    await lane.start();
+    state = { status: "completed", running: false, runId: "run-2" };
+    await lane.start();
+    const keys = savedEnds(local.ledger).map(({ dedupeKey }) => dedupeKey);
+    expect(keys).toEqual([expect.stringMatching(ending), expect.stringMatching(ending)]);
+    expect(new Set(keys).size).toBe(2);
+  });
+
+  test("unless they stop it or clear the conversation", async () => {
+    for (const stop of ["cancel", "reset"] as const) {
+      using local = fixture();
+      let state: CodingWorkerState = { status: "running", running: true };
+      const { lane, tools, jobId, ended } = await startedJob(local, () => state);
+      if (stop === "reset") local.reset();
+      state = { status: "interrupted", running: false, runId: "run-1" };
+      if (stop === "cancel") await tools.invoke("coding_cancel", { jobId }, call("stop"));
+      else await lane.afterReset("voice-1");
+      await lane.start();
+      expect([savedEnds(local.ledger), waitingEnds(local.ledger), ended]).toEqual([[], [], []]);
+    }
+  });
+
+  test("also if it ended while the daemon was down", async () => {
+    using local = fixture();
+    await startedJob(local, () => ({ status: "running", running: true }));
+    const reopened = new Ledger(local.path);
+    const ended: string[] = [];
+    await local.lane(
+      reopened,
+      { read: async () => ({ status: "completed", running: false, runId: "run-1" }) },
+      (sessionId) => ended.push(sessionId),
+    );
+    expect(ended).toEqual(["voice-1"]);
+    expect(savedEnds(reopened)).toHaveLength(1);
+    reopened.close();
+  });
+
+  test("a manual handoff after Reset cannot revive an earlier job", async () => {
+    using local = fixture();
+    await startedJob(local, () => ({ status: "running", running: true }));
+    local.reset();
+    releaseCodingWorkers(local.ledger);
+    expect([savedEnds(local.ledger), waitingEnds(local.ledger)]).toEqual([[], []]);
+  });
+
+  test("and says so if nothing can follow it any more", async () => {
+    using local = fixture();
+    await startedJob(local, () => ({ status: "running", running: true }));
+    releaseCodingWorkers(local.ledger);
+    releaseCodingWorkers(local.ledger);
+    expect(savedEnds(local.ledger)).toMatchObject([
+      { summary: expect.stringContaining("T3 Code"), job: { status: "needs_decision" } },
+    ]);
+    expect(waitingEnds(local.ledger)).toHaveLength(1);
+  });
+});

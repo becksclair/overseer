@@ -1,5 +1,7 @@
 // The cards of the owner's other devices, in the built clients. A stand-in daemon says what waits.
 import assert from "node:assert/strict";
+import { PURCHASE_CARD_TOOL } from "../packages/protocol/src/index.ts";
+import { resizeTo } from "./halo-page.mjs";
 
 const MAC = { sessionId: "mac", kind: "desktop", name: "Studio Mac" };
 /** The same card of another device. */
@@ -40,6 +42,48 @@ export const purchase = (last = "1") => {
       },
     }),
   );
+};
+/** The question before the last click of a purchase, asked a second time. */
+const buyThis = waits(
+  "action",
+  "daemon:plugin:4f3c1c0e-7a52-4c8e-9d1b-2a6f0b7e5d19",
+  pending({
+    approvalId: "daemon:plugin:4f3c1c0e-7a52-4c8e-9d1b-2a6f0b7e5d19",
+    tool: "plugin_mcp_call",
+    reason:
+      "You already approved EUR 25.40 at Paper & Twine in the same request. If that went through, this is another order. An order is about to be placed: EUR 27.80 at Paper & Twine. If you approve, the last button is clicked once. If you do not, nothing is bought.",
+    args: {
+      plugin: "Overseer",
+      server: "overseer",
+      mcpTool: PURCHASE_CARD_TOOL,
+      summary: [
+        "Shop: Paper & Twine",
+        "Items:",
+        "  2 × Blue notebook, A5, dotted",
+        "  1 × Pencils, HB, box of 12",
+        "Total: EUR 27.80",
+        "Delivery: Standard, 2 to 4 working days, to 4 Invented Lane, Port Sample",
+        "Paid with: the saved test card",
+        "Since the last question: Delivery went up by EUR 2.40. That click was not made.",
+      ].join("\n"),
+      destructive: false,
+    },
+  }),
+);
+/** The same with as much to read as a shop can make of it. */
+const buyMuch = {
+  ...buyThis.card,
+  reason: buyThis.card.reason.replaceAll(
+    "Paper & Twine",
+    "Paper & Twine, the Stationery Department of the Port Sample Trading House (paper-and-twine.example)",
+  ),
+  args: {
+    ...buyThis.card.args,
+    summary: [
+      buyThis.card.args.summary,
+      ...Array.from({ length: 30 }, (_, item) => `Note ${item + 1}: Gift wrap in brown paper`),
+    ].join("\n"),
+  },
 };
 const lampQuestion = waits("question", "which-lamp", {
   questionId: "which-lamp",
@@ -96,6 +140,57 @@ export const cardLine = (page) => ({
   receipt: ({ commandId }) =>
     page.evaluate((id) => window.qaCall.receive({ type: "command", commandId: id }), commandId),
 });
+
+/** Has the daemon put this device's own approval card up, or take it down, and says whose it is. */
+const showOwnCard = (page, approval) =>
+  page.evaluate((card) => {
+    const { sessionId } = window.qaCall.connects.at(-1);
+    const own = { sessionId, connectionEpoch: window.qaCall.connects.length };
+    window.qaCall.receive({ type: "action.approval", ...own, approval: card });
+    return own;
+  }, approval);
+
+/** The button can be pressed as it is, without scrolling to it first. */
+async function inReach(page, button) {
+  await button.waitFor();
+  await page.waitForFunction(
+    (element) => {
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      return [top + 2, bottom - 2].every((y) =>
+        element.contains(document.elementFromPoint((left + right) / 2, y)),
+      );
+    },
+    await button.elementHandle(),
+  );
+}
+
+/** What the owner has to know before the button is read on the same screen as it, wherever it scrolls. */
+async function warnsAtTheButton(page, root) {
+  const reason = root.getByText("You already approved EUR 25.40");
+  const lines = () =>
+    reason.evaluate((element) => {
+      const { left, top, bottom } = element.getBoundingClientRect();
+      const text = document.createRange();
+      const end = element.textContent.indexOf("in the same request");
+      text.setStart(element.firstChild, 0);
+      text.setEnd(element.firstChild, end);
+      return [...text.getClientRects()].every((line) => {
+        const hit = document.elementFromPoint(left + 4, (line.top + line.bottom) / 2);
+        return line.top >= top - 1 && line.bottom <= bottom + 1 && element.contains(hit);
+      });
+    });
+  for (const [text, block] of [
+    ["Buy this?", "start"],
+    ["Note 30:", "center"],
+  ]) {
+    await root.getByText(text).evaluate((element, to) => {
+      element.scrollIntoView({ block: to });
+    }, block);
+    for (const name of ["Buy", "Don't buy"])
+      await inReach(page, root.getByRole("button", { name, exact: true }));
+    assert(await lines(), `The warning is hidden with "${text}" on the screen`);
+  }
+}
 
 /** A card can be answered on every device, and closes on all of them with what was decided. */
 export async function proveCardsAnywhere(
@@ -165,6 +260,45 @@ export async function proveCardsAnywhere(
   await line.show([], { decided: [decided(which, "answered", elsewhere)] });
   await says(`Answered ${on}.`);
   await button("Close").click();
+
+  const order = cardFrom(elsewhere, buyThis);
+  await line.show([order]);
+  for (const text of ["Buy this?", "Total: EUR 27.80", "this is another order"]) await says(text);
+  for (const text of ["Buy", "Don't buy"]) await inReach(page, button(text));
+  await shot("buy");
+  await button("Don't buy").click();
+  const refusal = await line.answer(3);
+  assert.deepEqual(refusal.payload, { approvalId: order.cardId, decision: "deny" });
+  await line.receipt(refusal);
+  await line.show([], { decided: [decided(order, "declined", { sessionId: own })] });
+  await says(/^Declined\.$/u);
+  await button("Close").click();
+  await root.waitFor({ state: "hidden" });
+
+  // The same question, asked on this device.
+  const ownRoot = page.locator("#action-approval-root");
+  await showOwnCard(page, buyThis.card);
+  for (const text of ["Buy", "Don't buy"])
+    await inReach(page, ownRoot.getByRole("button", { name: text, exact: true }));
+  await shot("buy-here");
+  // Much to read, on this screen and on one as narrow as a small phone.
+  const { width, height } = page.viewportSize();
+  for (const wide of [width, 320]) {
+    await resizeTo(page, { width: wide, height: Math.min(height, 640) });
+    await showOwnCard(page, buyMuch);
+    await warnsAtTheButton(page, ownRoot);
+    await shot(`buy-much-${wide}`);
+    await showOwnCard(page, null);
+    await ownRoot.getByText("Buy this?").waitFor({ state: "hidden" });
+    await line.show([{ ...order, card: buyMuch }]);
+    await warnsAtTheButton(page, root);
+    await shot(`buy-much-there-${wide}`);
+    await line.show([]);
+    await root.waitFor({ state: "hidden" });
+  }
+  await resizeTo(page, { width, height });
+  await showOwnCard(page, null);
+  await ownRoot.getByText("Buy this?").waitFor({ state: "hidden" });
 
   // What is typed here outlasts a change from another device, and the end of the draft.
   const lunch = (revision, body) => cardFrom(elsewhere, draft(revision, body));
@@ -334,17 +468,9 @@ export async function proveCardsInView(page, { elsewhere, closeSettings }) {
   await root.getByRole("button", { name: "Close", exact: true }).click();
 
   // This computer's own card, which the phone answers.
-  const own = await page.evaluate(() => {
-    const { sessionId } = window.qaCall.connects.at(-1);
-    return { sessionId, connectionEpoch: window.qaCall.connects.length };
-  });
   const { card } = purchase("2");
   const ownRoot = page.locator("#action-approval-root");
-  await page.evaluate((message) => window.qaCall.receive(message), {
-    type: "action.approval",
-    ...own,
-    approval: card,
-  });
+  const own = await showOwnCard(page, card);
   await ownRoot.getByRole("button", { name: "Allow once" }).waitFor();
   await attends(true, card.approvalId);
   await line.show([], {

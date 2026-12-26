@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { forCard } from "./approval-display.ts";
 import { MessageReviewError } from "./message-review.ts";
 
 /**
@@ -35,4 +36,22 @@ export function actionDetails(
   if (!parsed.success)
     throw new MessageReviewError("The plugin did not say what this action is about.");
   return { details: parsed.data.details, covers };
+}
+
+/**
+ * Says what a call is about in place of the arguments that `covers` names, or nothing if one of the
+ * lines is unknown.
+ */
+export function aboutCall(
+  covers: string[],
+  lines: Record<string, unknown>,
+): ActionDetails | undefined {
+  if (Object.values(lines).some((value) => typeof value !== "string")) return;
+  const card = forCard(lines, true);
+  if (!card) return;
+  const details = Object.entries(card.shown).map(([label, value]) => ({
+    label,
+    value: `${value}`,
+  }));
+  return { details: [...details, ...card.hidden], covers };
 }

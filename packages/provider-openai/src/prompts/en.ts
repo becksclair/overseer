@@ -106,6 +106,10 @@ export type FunctionOutputPrompts = {
   readonly stillOpen: (note: string, isAsked: boolean) => string;
   /** Goes ahead of any of these once she was given something newer. */
   readonly older: (seconds: number) => string;
+  /** What they asked her, on which no work was started. */
+  readonly unanswered: (asked: string) => string;
+  /** Goes ahead of a result that does not know of this yet. */
+  readonly overtaken: (change: string) => string;
   /** Goes ahead of several notes that she is given to say something of. */
   readonly severalOpen: string;
   /** Goes ahead of a result that proves wrong what she had said. */
@@ -544,7 +548,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
   stillWorking: ({ seconds, step, waitsFor, sameSince, isMoreOpen }) =>
-    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : "Another little sound, a word on where it stands, or something else: that is up to you."}`,
+    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago${waitsFor ? ", which can be the one that waits" : ""}: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : "Another little sound, a word on where it stands, or something else: that is up to you."}`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:
@@ -774,6 +778,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `This came a while ago, and you have read it before. It is still open${isAsked ? "" : ", and nothing hurries it"}. ${note}`,
     older: (seconds) =>
       `You were given this ${ago("en", seconds)}. Where something that you were given later says otherwise, the later one holds.`,
+    unanswered: (asked) =>
+      `They said this to you, and as far as this call shows they have had no answer to it, or not all of one: “${asked}”`,
+    overtaken: (change) =>
+      `The result that follows was written before this: ${change} Where it says otherwise, this is what holds.`,
     severalOpen:
       "The notes that follow are on several things that they may still be missing. They are for you to choose from, not to read out. What matters now and how you say it is up to you.",
     saidOtherwise: (said) =>

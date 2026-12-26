@@ -528,6 +528,11 @@ select {
   border-radius: 1.2rem;
   padding: 0.5rem;
   background: var(--t3-card);
+
+  /* Down to the edge of the list, past its padding. */
+  .action-approval-card--whole .action-approval-card__actions {
+    bottom: -0.5rem;
+  }
 }
 :root[data-shell="phone"] #owner-cards-root {
   max-height: calc(100dvh - var(--titlebar-height) - var(--call-head-height, 108px) - 9rem);

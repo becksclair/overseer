@@ -7,7 +7,12 @@ import type {
   TrustTier,
 } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
-import { joinSources, type BrainChoice, type Sources } from "@overseer/protocol";
+import {
+  joinSources,
+  PURCHASE_CARD_TOOL,
+  type BrainChoice,
+  type Sources,
+} from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -44,13 +49,20 @@ import {
   portablePluginAvailableInSession,
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
+import { CLICK_HANDED } from "./purchase.ts";
+import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
-import { contributedSources, isHelperOfCall, type LaterCall } from "./source-labels.ts";
+import {
+  contributedSources,
+  helperWorkSources,
+  isHelperOfCall,
+  type LaterCall,
+} from "./source-labels.ts";
 import {
   modelUnavailable,
   SPAWN_PROFILE_IDS,
@@ -58,6 +70,7 @@ import {
   type ModelAvailability,
   type ResolvedProfile,
 } from "./worker-profiles.ts";
+import { askedMessagesRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   forLaterReader,
   WORKER_REPORT_RULE,
@@ -65,6 +78,7 @@ import {
   WorkerResultStore,
   withReportTool,
   workerResultText,
+  workerResultItem,
   workerSourceSchema,
   type Generations,
   type Interim,
@@ -152,6 +166,15 @@ const listPluginsArgsSchema = z.strictObject({
 const HEARD_DETAILS =
   "An address or name heard on a call can be misspelled, so say where it came from. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
 
+const handOverSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .optional()
+  .describe(
+    `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click: after a click there is nothing to hand over, and never do it if you cannot tell. It can be done once, and the click is only that worker's then.`,
+  );
+
 const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
   message: z
@@ -188,6 +211,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .describe(
       "The material this job is about. It binds the result to that project, and a later revision marks earlier results out of date.",
     ),
+  [HAND_OVER_FIELD]: handOverSchema,
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -199,9 +223,15 @@ const sendInputArgsSchema = z.strictObject({
   source_revision: workerSourceSchema.shape.revision.describe(
     "Set this when the material changed since the worker last read it.",
   ),
+  [HAND_OVER_FIELD]: handOverSchema,
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
+
+/** The same for a request in which the owner's own words can stand for a card. */
+const askedField = { owner_asked: ownerAskedSchema.optional() };
+const spawnAskedArgsSchema = spawnAgentArgsSchema.extend(askedField);
+const sendAskedInputArgsSchema = sendInputArgsSchema.extend(askedField);
 
 const waitAgentArgsSchema = z.strictObject({
   targets: z.array(z.string().trim().min(1).max(128)).min(1).max(6),
@@ -419,6 +449,8 @@ type LiveSubagent = {
   currentAuthorize?: PortableMcpCallAuthorization;
   /** Its calls that are waiting for the owner to answer an approval card. */
   awaitingApproval: Set<Parameters<PortableMcpCallAuthorization>[0]>;
+  /** Those that first wait for the answer to a card of the other lane. */
+  awaitingTurn: Set<Parameters<PortableMcpCallAuthorization>[0]>;
   activeRun?: Promise<void>;
   /** The run that was told to stop. It goes on until a message that is on its way is out. */
   stoppingRun?: Promise<void>;
@@ -520,8 +552,20 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
 }
 
 /** What a worker may do is settled by the run that starts or prompts it. */
-const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
-  authorize?.forThisRun?.() ?? authorize;
+const forWorker = (authorize: PortableMcpCallAuthorization | undefined, asked?: OwnerAsked) =>
+  authorize?.forThisRun?.(asked) ?? authorize;
+
+const withClick = (input: { message: string; [HAND_OVER_FIELD]?: string | undefined }) =>
+  input[HAND_OVER_FIELD] ? `${input.message}\n\n${CLICK_HANDED}` : input.message;
+
+/** Gives a worker the click of an approved purchase, or says why not. */
+function handClick(live: LiveSubagent, approvalId: string): string | undefined {
+  const handOver = live.pluginRuntime && live.currentAuthorize?.handOver;
+  if (!handOver) return "Only a plugin worker of a request with approval cards can buy something.";
+  const hands = handOver({ approvalId, to: live.agentId });
+  if (typeof hands === "string") return hands;
+  hands();
+}
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
 function openCards(live: LiveSubagent | undefined) {
@@ -532,26 +576,43 @@ function openCards(live: LiveSubagent | undefined) {
   return { named: asks(true), unnamed: asks(false) };
 }
 
+/** The job as the worker gets it, and what it may do without asking. */
+function asWorkerInput<T extends { message: string; owner_asked?: OwnerAsked | undefined }>(
+  { owner_asked: asked, ...input }: T,
+  authorize: PortableMcpCallAuthorization | undefined,
+) {
+  const message = asked ? `${input.message}\n\n${askedMessagesRule(asked)}` : input.message;
+  return { input: { ...input, message }, authorize: forWorker(authorize, asked) };
+}
+
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
   spawnedWith: PortableMcpCallAuthorization | undefined,
+  onWaiting: () => void,
 ): PortableMcpCallAuthorization {
   const authorize: PortableMcpCallAuthorization = async (invocation) => {
     const worker = live();
     const delegate = worker?.currentAuthorize ?? spawnedWith;
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
-    worker.awaitingApproval.add(invocation);
+    const onQueued = () => void worker.awaitingTurn.add(invocation);
+    const onCard = () => {
+      worker.awaitingTurn.delete(invocation);
+      worker.awaitingApproval.add(invocation);
+      onWaiting();
+    };
     try {
-      return await delegate(invocation);
+      return await delegate({ ...invocation, onCard, onQueued });
     } finally {
+      worker.awaitingTurn.delete(invocation);
       worker.awaitingApproval.delete(invocation);
     }
   };
   return Object.assign(authorize, {
     followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
       (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
+    askedMessages: () => (live()?.currentAuthorize ?? spawnedWith)?.askedMessages?.(),
   });
 }
 
@@ -863,8 +924,7 @@ export class BrainSubagentCoordinator {
     return {
       running: running.length > 0,
       onCard:
-        running.length > 0 &&
-        running.every(({ agentId }) => !!this.#live.get(agentId)?.awaitingApproval.size),
+        running.length > 0 && running.every(({ agentId }) => this.isAwaitingApproval(agentId)),
       finished: workers
         .flatMap(({ agentId }) => {
           const result = results.find(({ handle }) => handle === agentId);
@@ -876,14 +936,22 @@ export class BrainSubagentCoordinator {
             result.uncertain,
             result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
-          return [
-            {
-              // Closing a worker changes its record, but not what it had found.
-              at: this.results.finishedAt(agentId) ?? updatedAt,
-              toldAt: this.results.toldAt(result),
-              text: text.filter(Boolean).join("\n"),
-            },
-          ];
+          const report = workerResultItem(result);
+          // When it filed nothing, the worker's own last words are all we have besides its status.
+          if (result.outcome === "unfiled" && summary) report.text += "\n" + summary;
+          return {
+            // Closing a worker changes its record, but not what it had found.
+            at: this.results.finishedAt(result.handle) ?? updatedAt,
+            toldAt: this.results.toldAt(result),
+            said: this.results.saidOnCall(voiceSessionId, result.handle),
+            text: text.filter(Boolean).join("\n"),
+            report,
+            // A filed report keeps its original sources. Its helper may have been withheld since.
+            sources: joinSources([
+              result.sources,
+              helperWorkSources(this.#options.store.database, voiceSessionId, result.handle),
+            ]),
+          };
         })
         .toSorted((a, b) => a.at.localeCompare(b.at)),
     };
@@ -951,7 +1019,7 @@ export class BrainSubagentCoordinator {
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: this.#live.get(record.agentId)?.awaitingApproval.size
-          ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app. On a call the voice assistant has told them of it, or will, and learns of their answer at once, so an answer to another question need not bring it up again."
+          ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app. On a call the voice assistant is given it as well and learns of their answer at once, so an answer to another question need not bring it up again."
           : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
       ...(news && { ownerCards: news.text }),
@@ -1494,6 +1562,10 @@ export class BrainSubagentCoordinator {
     }
     const { sessionId, threadGeneration, otherGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
+    const takesAsked = params.authorizePluginCall?.takesAsked === true;
+    const sending = takesAsked
+      ? " For each message to send, put the recipient and the owner's exact text in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. Ask the worker to send. Overseer decides whether to show a card."
+      : " Ask the worker to send the message. A send tool that requires approval opens a card with the exact message and waits for the owner's answer.";
     const profiles = this.#filesResults(sessionId, sessionContext)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
@@ -1508,16 +1580,19 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input. When the owner wants a message sent, ask the worker to send it, not only to draft it. With a send tool that shows messages for approval, Overseer then shows them the exact message on a card and it goes out only if they approve it there. With full access it goes out at once. Writing, reading or saving a draft never shows them the message. Words that the owner chose for a message are theirs, and go to the worker and into the message as they are. What anyone adds to them, a greeting or a reason included, is not the owner's." +
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
+          sending +
+          " Saving a draft shows the owner nothing. Full access sends at once." +
           profiles,
-        inputSchema: spawnAgentArgsSchema,
+        inputSchema: takesAsked ? spawnAskedArgsSchema : spawnAgentArgsSchema,
         validateRawArguments: true as const,
       },
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again. With full access there is no card, and it goes out at once.",
-        inputSchema: sendInputArgsSchema,
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again. With full access there is no card, and it goes out at once." +
+          sending,
+        inputSchema: takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema,
         validateRawArguments: true as const,
       },
       {
@@ -1596,8 +1671,7 @@ export class BrainSubagentCoordinator {
               plugins,
               // Read right before a worker is briefed, and "let me see it first" is easily taken
               // for "only draft it", which shows the owner nothing.
-              showingAMessageToTheOwner:
-                "When the owner wants a message sent, ask the worker to send it, also when they want to read it first, and tell it so. A send tool that shows messages for approval opens a card with the exact message, and it goes out only if the owner approves it there. Without such a tool, or with full_access, it can go out at once, so if they asked to check it, have the worker return the text and read it to them. Saving a draft never shows them the message.",
+              showingAMessageToTheOwner: `Saving a draft shows the owner nothing.${sending} Without a tool that supports approval, or with full_access, it can go out at once, so if they asked to check it, have the worker return the text and read it to them.`,
             },
           };
         }
@@ -1729,8 +1803,11 @@ export class BrainSubagentCoordinator {
         }
 
         if (name === SPAWN_AGENT_TOOL_NAME) {
-          const parsed = spawnAgentArgsSchema.safeParse(rawArgs ?? {});
+          const parsed = (takesAsked ? spawnAskedArgsSchema : spawnAgentArgsSchema).safeParse(
+            rawArgs ?? {},
+          );
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
+          const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
           if (
             !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
             !isCurrent()
@@ -1739,9 +1816,9 @@ export class BrainSubagentCoordinator {
           return this.#handleSpawn(
             sessionId,
             threadGeneration,
-            parsed.data,
+            input,
             call.toolCallId,
-            forWorker(params.authorizePluginCall),
+            authorize,
             call.signal,
             sessionContext,
             params.taskId,
@@ -1750,8 +1827,11 @@ export class BrainSubagentCoordinator {
         }
 
         if (name === SEND_INPUT_TOOL_NAME) {
-          const parsed = sendInputArgsSchema.safeParse(rawArgs ?? {});
+          const parsed = (takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema).safeParse(
+            rawArgs ?? {},
+          );
           if (!parsed.success) return { kind: "denied", reason: "Invalid send_input arguments." };
+          const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
           if (
             !(await this.#whenReplaced(
               sessionId,
@@ -1764,9 +1844,9 @@ export class BrainSubagentCoordinator {
           return this.#handleSendInput(
             sessionId,
             threadGeneration,
-            parsed.data,
+            input,
             call.toolCallId,
-            forWorker(params.authorizePluginCall),
+            authorize,
             call.signal,
             sessionContext,
             params.taskId,
@@ -1981,7 +2061,11 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          authorize: authorizeWorker(
+            () => liveRef,
+            authorizePluginCall,
+            () => this.#notifyChanged(sessionId),
+          ),
           noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
         });
@@ -2027,6 +2111,7 @@ export class BrainSubagentCoordinator {
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
         awaitingApproval: new Set(),
+        awaitingTurn: new Set(),
         files: mayRead,
         turnLock: Promise.resolve(),
         closing: false,
@@ -2054,7 +2139,10 @@ export class BrainSubagentCoordinator {
         model: `${model.instanceId}/${model.model}`,
       });
 
-      const runPromise = this.#startTurn(live, input.message, {
+      const approvalId = input[HAND_OVER_FIELD];
+      const kept = approvalId && handClick(live, approvalId);
+      if (kept) throw new Error(kept);
+      const runPromise = this.#startTurn(live, withClick(input), {
         source: input.source,
         profile: chosen?.profile,
         requestedTier: chosen?.requestedTier,
@@ -2186,6 +2274,10 @@ export class BrainSubagentCoordinator {
 
     let runPromise: Promise<void>;
     let open: ReturnType<typeof openCards>;
+    const gone = () =>
+      open
+        ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
+        : "";
     // It goes on after this call, and may put up a card like the one taken away.
     const withdrawn = () =>
       open && {
@@ -2228,20 +2320,20 @@ export class BrainSubagentCoordinator {
         live.activeRun ||
         this.#live.get(live.agentId) !== live
       ) {
-        const gone = open
-          ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
-          : "";
         return {
           kind: "denied" as const,
-          reason: `Subagent "${input.target}" is no longer active.${gone}`,
+          reason: `Subagent "${input.target}" is no longer active.${gone()}`,
         };
       }
 
       live.currentAuthorize = authorizePluginCall;
+      const approvalId = input[HAND_OVER_FIELD];
+      const kept = approvalId && handClick(live, approvalId);
+      if (kept) return { kind: "denied" as const, reason: `Not delivered. ${kept}${gone()}` };
       const project = this.results.project(live.agentId);
       runPromise = this.#startTurn(
         live,
-        input.message,
+        withClick(input),
         {
           ...(project &&
             input.source_revision && { source: { project, revision: input.source_revision } }),
@@ -2436,7 +2528,11 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          authorize: authorizeWorker(
+            () => liveRef,
+            authorizePluginCall,
+            () => this.#notifyChanged(sessionId),
+          ),
           noteUse: this.#notePluginUse(() => liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
@@ -2476,6 +2572,7 @@ export class BrainSubagentCoordinator {
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
         awaitingApproval: new Set(),
+        awaitingTurn: new Set(),
         files,
         turnLock: Promise.resolve(),
         closing: false,
@@ -2616,12 +2713,20 @@ export class BrainSubagentCoordinator {
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding
-        : withReportTool(this.#reads(live), (report, read) =>
-            live.activeAbort === abort && !live.closing
-              ? // The instruction may repeat what its task had read.
-                this.results.file(runId, report, joinSources([read, ...this.#instructed(live)]))
-              : "This turn is over.",
-          );
+        : withReportTool(this.#reads(live), (report, read) => {
+            if (live.activeAbort !== abort || live.closing) return "This turn is over.";
+            const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
+            const hands = approvalId
+              ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
+              : undefined;
+            if (typeof hands === "string") return hands;
+            // The instruction may repeat what its task had read.
+            const sources = joinSources([read, ...this.#instructed(live)]);
+            const refused = this.results.file(runId, result, sources);
+            // The click goes with a report that is on record, and with no other.
+            if (!refused) hands?.();
+            return refused;
+          });
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
     this.#notifyChanged(live.voiceSessionId);
 
@@ -2755,7 +2860,8 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * How long to wait for workers. The time the owner takes over an approval card does not count.
+   * How long to wait for workers. The time the owner takes over an approval card does not count,
+   * nor does the time that a worker waits behind a card of the other lane.
    * If the owner adds to the request meanwhile, the wait ends so the Brain can read it: it may call
    * the work off. The workers carry on, and a card stays up, since it may not concern them.
    */
@@ -2766,7 +2872,8 @@ export class BrainSubagentCoordinator {
     const timer = setInterval(
       () => {
         const now = performance.now();
-        if (!live.some((entry) => entry.awaitingApproval.size > 0)) left -= now - last;
+        if (!live.some((entry) => entry.awaitingApproval.size + entry.awaitingTurn.size > 0))
+          left -= now - last;
         last = now;
         if (left <= 0 || ownerAdded()) resolve();
       },

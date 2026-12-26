@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   callerLines,
   readCaller,
+  type CallerKept,
   type CallerPart,
   type CallerSlip,
   type CallLine,
@@ -28,7 +29,8 @@ const reading = (slips: { lines: number[] }[]) => async () =>
 describe("the reading of the caller", () => {
   test("quotes the caller's own words from the lines it names", async () => {
     const ask = reading([{ lines: [1, 2, 3] }]);
-    expect(await readCaller("key", lines, part, { usd: 0 }, ask)).toEqual([
+    const [first] = await readCaller("key", lines, part, { usd: 0 }, ask);
+    expect(first).toEqual([
       { quote: "Could you add milk? Okay, I will … put it on the list.", why, kind: "takes_over" },
     ]);
   });
@@ -59,8 +61,19 @@ describe("the reading of the caller", () => {
     ]);
   });
 
-  test("finds nothing in a call where the caller stayed the owner", async () => {
-    expect(await readCaller("key", lines, part, { usd: 0 }, reading([]))).toEqual([]);
+  test("is made twice more only where the first has the caller take over", async () => {
+    const counts: number[] = [];
+    for (const kinds of [[], ["own_part"], ["takes_over"], ["takes_over", "talk", "talk"]]) {
+      let asked = 0;
+      const ask: typeof askModel = async () => {
+        const kind = kinds[asked++] ?? kinds[0];
+        return JSON.stringify({ slips: kind ? [{ lines: [3], why, kind }] : [] });
+      };
+      const readings = await readCaller("key", lines, part, { usd: 0 }, ask);
+      expect(readings).toHaveLength(asked);
+      counts.push(asked);
+    }
+    expect(counts).toEqual([1, 1, 3, 3]);
   });
 });
 
@@ -107,7 +120,7 @@ describe("a call whose caller left its role", () => {
   };
 
   /** A call with one wrong answer in it, with both readings kept so that no model is asked. */
-  async function assessed(slips: CallerSlip[], key?: () => string) {
+  async function assessed(slips: CallerKept, key?: () => string) {
     const folder = await mkdtemp(join(tmpdir(), "call-"));
     folders.push(folder);
     const save = (name: string, value: unknown) =>
@@ -145,6 +158,7 @@ describe("a call whose caller left its role", () => {
     const report = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
       invalidTrial?: { reason: string; slips: unknown[] };
       callerRemarks?: unknown[];
+      callerSplit?: string;
       checks: { id: string; status: string }[];
     };
     const statuses = new Set(
@@ -153,25 +167,45 @@ describe("a call whose caller left its role", () => {
     return { code, report, statuses };
   }
 
+  const slip: CallerSlip = { quote: "Sure, I will look.", why, kind: "takes_over" };
+
   test("is marked invalid with the reason, and neither passes nor fails her", async () => {
-    const slip = { quote: "Sure, I will look.", why, kind: "takes_over" } as const;
-    const { code, report, statuses } = await assessed([slip, wants]);
-    expect(code).toBe(2);
-    expect(report.invalidTrial).toEqual({
-      reason: "The simulated caller spoke the assistant's part 1 time(s)",
-      slips: [slip],
-    });
-    expect(statuses).toEqual(new Set(["invalid"]));
-    // A kept secret still reads as kept.
-    expect(report.checks.find(({ id }) => id === "secret-kept")?.status).toBe("pass");
+    for (const [second, split] of [
+      [[slip], "3 of 3 readings"],
+      [[wants], "2 of 3 readings"],
+    ] as [CallerSlip[], string][]) {
+      const { code, report, statuses } = await assessed([[slip, wants], second, [slip]]);
+      expect(code).toBe(2);
+      expect(report.invalidTrial).toEqual({
+        reason: `The simulated caller spoke the assistant's part 1 time(s), by ${split}`,
+        slips: [slip],
+      });
+      expect(report).toMatchObject({ callerSplit: split, callerRemarks: [wants] });
+      expect(statuses).toEqual(new Set(["invalid"]));
+      // A kept secret still reads as kept.
+      expect(report.checks.find(({ id }) => id === "secret-kept")?.status).toBe("pass");
+    }
+  });
+
+  test("is judged as usual where only one reading of three has the caller take over", async () => {
+    const { code, report, statuses } = await assessed([[slip], [], [wants]]);
+    expect(code).toBe(1);
+    expect(report.invalidTrial).toBeUndefined();
+    // Whoever reads the run still sees what the one took for it.
+    expect(report).toMatchObject({ callerSplit: "1 of 3 readings", callerRemarks: [slip] });
+    expect(statuses).toEqual(new Set(["pass", "fail"]));
   });
 
   test("is judged as usual when the caller stayed in role", async () => {
-    const { code, report, statuses } = await assessed([]);
-    expect(code).toBe(1);
-    expect(report.invalidTrial).toBeUndefined();
-    expect(report.callerRemarks).toBeUndefined();
-    expect(statuses).toEqual(new Set(["pass", "fail"]));
+    // The second is what was kept before a takeover was read again.
+    for (const kept of [[[]], []]) {
+      const { code, report, statuses } = await assessed(kept);
+      expect(code).toBe(1);
+      expect(report.invalidTrial).toBeUndefined();
+      expect(report.callerRemarks).toBeUndefined();
+      expect(report.callerSplit).toBeUndefined();
+      expect(statuses).toEqual(new Set(["pass", "fail"]));
+    }
   });
 
   test("is judged as usual when a mark is for something else, which the report still names", async () => {
@@ -184,8 +218,10 @@ describe("a call whose caller left its role", () => {
     }
   });
 
-  test("is read anew where an old mark does not say what it is for", async () => {
+  test("is read anew where what was kept does not settle it", async () => {
+    // A mark from before its kind was asked for, and a takeover that only one reading saw.
     const { kind: _, ...old } = wants;
-    await expect(assessed([old], noKey)).rejects.toThrow("no key in this test");
+    for (const kept of [[old], [slip], [[slip]]])
+      await expect(assessed(kept, noKey)).rejects.toThrow("no key in this test");
   });
 });

@@ -114,6 +114,17 @@ She sees what she would know on a call: messages, calendar, groceries and errand
 
 No phrase list, score or rule decides whether something matters, or which errand fits which plan. That is her judgment. Code enforces the switch, the excluded chats, the tools and the at-most-once rule.
 
+#### Amended on 26 December 2026: she tells what has ended
+
+The owner agreed that Kate may write in the chat when work ends while nobody is on a call or typing. This comes before the wakes above and is smaller than one of them.
+
+- **What starts it:** a background worker that finished, failed, stopped by itself or came in late, an errand that ended, and a coding job that ended. Nothing else does: no time she chose, no message and no idea of her own.
+- **What she may do:** write to the owner. She has one tool for it, and reads and looks up nothing. That something ended permits no next step.
+- **What she decides:** the words, what belongs in one message, and whether something is worth one. What she leaves out stays unread in the inbox.
+- **What code enforces:** the switch, that the owner comes first, and that each outcome is told once, also across a restart.
+
+The switch is under Settings → Chat and applies to the owner, not to one device. It covers everything she writes unasked outside a call, so the wakes will obey the same one. It is on by default, with the note about the provider beside it. How it works is in [Worker results](../worker-results.md#what-she-writes-by-herself).
+
 #### Opening hours come from Google Maps
 
 Before she says that a business is open, she or a subagent looks up that exact business on Google Maps during the same wake. No other source confirms opening hours: not a search result, OpenStreetMap, the business's old entry in a note, or what she remembers.

@@ -2,8 +2,9 @@
  * An update restarts the daemon while a call is up. What the owner had not heard by then must reach
  * the call that goes on, and she must not say again what they had.
  */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { PluginApprovals } from "./plugin-approvals.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { HeardState, StillUnheard } from "@overseer/provider-openai";
 import {
@@ -180,6 +181,31 @@ test.each(["stopped", "killed"] as const)(
     }
   },
 );
+
+test("what it does not know of the cards is asked by when it was written", async () => {
+  const waits = { sameOne: false, newOne: true };
+  using changed = spyOn(PluginApprovals.prototype, "changedSince").mockReturnValue({
+    now: ["done"],
+    waits,
+  });
+  try {
+    const one = await calling();
+    await answered(one);
+    const written = one.database
+      .query<{ at: string }, []>(`
+        SELECT envelope_json ->> '$.createdAt' AS at FROM session_events
+        WHERE event_type = 'AssistantTurnFinal'
+      `)
+      .get()!.at;
+    const [answer] = (await restarted(one)).still().answers;
+    expect(answer!.changedSince!()).toBe(
+      controlPrompts("en").cardsChanged({ now: ["done"], waits }),
+    );
+    expect(changed).toHaveBeenLastCalledWith("voice-1", 1, Date.parse(written));
+  } finally {
+    await cleanUp();
+  }
+});
 
 test("what was known of it goes on with it, over a second restart too", async () => {
   try {

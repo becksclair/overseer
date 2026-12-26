@@ -15,6 +15,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.service.voice.VoiceInteractionService;
 import android.util.Log;
+import android.widget.Toast;
 import com.getcapacitor.JSObject;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -121,6 +122,7 @@ final class AssistantVoice {
             return;
         }
         AssistantVoice opening = new AssistantVoice(app, device, status);
+        AssistantHangup.callStarted();
         current = opening;
         // The watch saves its pending binding before checking CallAudioPlugin.callInProgress().
         if (WearPhoneService.binding(app) != null) {
@@ -525,6 +527,7 @@ final class AssistantVoice {
     void finish(String reason) {
         if (current != this) return;
         current = null;
+        boolean connected = live != null;
         live = null;
         MAIN.removeCallbacks(deadline);
         clearScreenOffer();
@@ -550,21 +553,21 @@ final class AssistantVoice {
         control.close();
         if (controlBinding != null) {
             Binding target = controlBinding;
-            SIGNALING.execute(() -> hangup(target, 0));
+            AssistantHangup endingCall = new AssistantHangup(target, () -> control.hangup(target),
+                connected ? AssistantHangup.currentReceipt(MAIN::post,
+                    text -> Toast.makeText(app, text, Toast.LENGTH_LONG).show()) : null);
+            SIGNALING.execute(() -> hangup(endingCall, 0));
         }
         Consumer<String> listener = status;
         status = null;
         listener.accept(reason);
     }
 
-    private void hangup(Binding target, int attempt) {
-        try {
-            control.hangup(target);
-        } catch (Exception unavailable) {
-            if (unavailable instanceof SecureCredentialPlugin.HttpStatusException status &&
-                (status.code == 401 || status.code == 403 || status.code == 404)) return;
-            if (attempt < 2) SIGNALING.schedule(() -> hangup(target, attempt + 1), 2L << attempt, TimeUnit.SECONDS);
-            else Log.w("AssistantVoice", "Voice hangup was not acknowledged");
+    private static void hangup(AssistantHangup call, int attempt) {
+        switch (call.tryEnd(attempt == 2)) {
+            case RETRY -> SIGNALING.schedule(() -> hangup(call, attempt + 1), 2L << attempt, TimeUnit.SECONDS);
+            case UNACKNOWLEDGED -> Log.w("AssistantVoice", "Voice hangup was not acknowledged");
+            case DONE -> {}
         }
     }
 }

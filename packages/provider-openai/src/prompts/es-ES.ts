@@ -200,7 +200,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   busySound:
     "Mientras esperas este resultado, prueba a tararear bajito o a hacer otro sonidito suave de estar pensando, y luego guarda silencio.",
   stillWorking: ({ seconds, step, waitsFor, sameSince, isMoreOpen }) =>
-    `Esto empezó hace ${seconds} segundos y todavía no hay resultado. ${waitsFor === "answer" ? "Está esperando que ella responda a su pregunta. " : waitsFor ? "Algo de esto espera a que ella lo apruebe, y solo eso está parado. Lo demás puede seguir en marcha. " : ""}${step && waitsFor !== "answer" ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no has recibido nada más nuevo sobre ello. `}Hace un rato que nadie dice nada. ${isMoreOpen ? "Las notas silenciosas justo anteriores son sobre otra cosa que quizá aún esperan oír, y eso no tiene que esperar a este resultado. Qué sacas de todo esto, si sacas algo, lo decides tú." : "Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides."}`,
+    `Esto empezó hace ${seconds} segundos y todavía no hay resultado. ${waitsFor === "answer" ? "Está esperando que ella responda a su pregunta. " : waitsFor ? "Algo de esto espera a que ella lo apruebe, y solo eso está parado. Lo demás puede seguir en marcha. " : ""}${step && waitsFor !== "answer" ? `El último paso, empezado hace ${step.seconds} segundos${waitsFor ? ", que puede ser el que espera" : ""}: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no has recibido nada más nuevo sobre ello. `}Hace un rato que nadie dice nada. ${isMoreOpen ? "Las notas silenciosas justo anteriores son sobre otra cosa que quizá aún esperan oír, y eso no tiene que esperar a este resultado. Qué sacas de todo esto, si sacas algo, lo decides tú." : "Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides."}`,
   registerPrefix: "Guía de tono, sustituyendo cualquier guía de tono anterior:",
   registerLines: {
     flirting:
@@ -437,6 +437,10 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       `Esto llegó hace un rato y ya lo has leído. Sigue pendiente${isAsked ? "" : " y no corre prisa"}. ${note}`,
     older: (seconds) =>
       `Esto se te dio ${ago("es-ES", seconds)}. Si algo que se te dio después dice otra cosa, vale lo posterior.`,
+    unanswered: (asked) =>
+      `Te dijeron esto y, por lo que consta en esta llamada, no han tenido respuesta, o no completa: «${asked}»`,
+    overtaken: (change) =>
+      `El resultado que sigue se escribió antes de esto: ${change} Si dice otra cosa, vale esto.`,
     severalOpen:
       "Las notas que siguen son sobre varias cosas que quizá todavía le falten. Son para que elijas, no para leerlas en voz alta. Qué importa ahora y cómo lo dices es cosa tuya.",
     saidOtherwise: (said) =>

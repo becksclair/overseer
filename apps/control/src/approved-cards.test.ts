@@ -1,6 +1,6 @@
 /** What a new daemon knows of the cards that the owner approved before it started. */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
-import type { PluginMcpApproval } from "@overseer/protocol";
+import { type PluginMcpApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { command, task } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -121,6 +121,15 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
 
 const never = new Promise<never>(() => {});
 const size = (card: PluginMcpApproval) => Buffer.byteLength(JSON.stringify(card));
+
+test("another plugin call cannot bypass an open decision about the same action", async () => {
+  const at = conversation().start();
+  const action = { arguments: { id: "archive-item" } };
+  const open = await at.ask(action);
+  expect(await at.request({ ...action, decision: "allow" })).toBe(false);
+  expect(await at.request({ arguments: { id: "different-item" }, decision: "allow" })).toBe(true);
+  await open.tap();
+});
 
 test("a message under way when the daemon ends has an unknown outcome", async () => {
   const at = conversation();
@@ -246,6 +255,32 @@ test.each(["approve", "deny"] as const)(
     expect(work.approvals.cards(SESSION, chat!)).toHaveLength(decision === "approve" ? 1 : 0);
   },
 );
+
+test("the click that an approval was for is still known after a restart, and that it is used up", async () => {
+  const at = conversation();
+  const before = at.start();
+  const tool = { name: PURCHASE_CARD_TOOL, inputSchema: {} };
+  await before.approve({
+    plugin: "Overseer",
+    tool,
+    isOwnTool: true,
+    purchase: {
+      shop: "Paper & Twine",
+      price: "EUR 23.40",
+      isChanged: false,
+    },
+  });
+  // A plugin can call a tool of its own the same.
+  await before.approve({ tool, outcome: never });
+  const next = at.start();
+  next.approvals.cutOff({ ...at.scope, since: 0, cause: "stop" });
+  const [bought, called] = next.news()!.text.split("\n");
+  expect(bought).toContain('approved one click for a purchase, "EUR 23.40 at Paper & Twine".');
+  expect(bought).toContain("for one click and is used up");
+  expect(bought).toContain("never click again for it");
+  expect(called).toContain(`approved the "messenger" action "${PURCHASE_CARD_TOOL}".`);
+  expect(called).not.toContain("click");
+});
 
 test("nothing is left of a conversation that was deleted", async () => {
   const at = conversation();
@@ -443,14 +478,24 @@ describe("a card for what the owner approved before", () => {
   });
 
   test("is refused if it fits only without the warning, which can become due later", async () => {
-    const { approvals, seen, request, send } = conversation().start();
-    const first = await send(never);
-    const again = await send(never);
-    expect(isRepeat(again)).toEqual([true, true]);
-    const warning = size(again) - size(first);
-    // Of this length, a card with the warning is as large as one may be.
-    const longest = TEXT.length + MAX_CARD_BYTES - size(again);
+    const at = conversation();
+    const pocket = conversation(at.ledger, "pocket").start();
+    const { approvals, seen, request, send } = at.start(pocket.approvals);
+    // The longest version reports both a delivery of this text while the card was up
+    // and a different message to the same person that is still in flight.
+    const waiting = await pocket.ask(message(never));
+    await send(never, "Another message.");
+    const earlier = pocket.seen.at(-1)!;
+    expect(earlier.reason).toContain('An earlier message to "Nora"');
+    await send(Promise.resolve("done"));
+    await until(() => approvals.cards(SESSION, 1).at(-1)?.state === "done");
+    const both = pocket.seen.at(-1)!;
+    expect(both.reason).toContain(DONE);
+    expect(both.reason).toContain('An earlier message to "Nora"');
+    const warning = size(both) - size(earlier);
+    const longest = TEXT.length + MAX_CARD_BYTES - size(both);
     expect(size(await send(never, "x".repeat(longest)))).toBe(MAX_CARD_BYTES - warning);
+    await waiting.tap();
 
     const shown = seen.length;
     const said: string[] = [];

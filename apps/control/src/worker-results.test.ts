@@ -14,6 +14,7 @@ import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import { Ledger } from "./ledger.ts";
 import { append, pointerTools, startSession } from "./main-conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import { PluginApprovals } from "./plugin-approvals.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -996,6 +997,29 @@ test.each<[string, Partial<WorkerReport> | "stops"]>([
     expect(alerted()! > toldAt).toBeTrue();
   },
 );
+
+test("the chat received a work thread's filing only when it took that report", async () => {
+  const made = background();
+  const { coordinator, turns } = made;
+  await hand(made, "oak", "Reconcile Oak");
+  await until(() => turns.length === 1);
+  await turns[0]!(answered);
+  const item = coordinator.jobWorkers(SESSION, 1, "oak").finished[0]!.report!;
+  const store = coordinator.results;
+  const chat = coordinator.nextResults(SESSION, 2, 1)!;
+  const after = "2026-08-01T10:01:00.000Z";
+  setSystemTime(new Date(after));
+  cleanups.push(() => setSystemTime());
+  expect(store.givenToChatSince(item, 2, after)).toBeFalse();
+  setSystemTime(Date.parse(after) + 1);
+  chat.accepted();
+  expect(store.givenToChatSince(item, 2, after)).toBeTrue();
+  expect(store.givenToChatSince(item, 2, new Date().toISOString())).toBeFalse();
+  expect(store.givenToChatSince({ ...item, number: 2 }, 2, after)).toBeFalse();
+  expect(store.givenToChatSince({ ...item, version: "corrected" }, 2, after)).toBeFalse();
+  coordinator.forgetTold(SESSION + "/2", SESSION + "/1");
+  expect(store.givenToChatSince(item, 2, after)).toBeFalse();
+});
 
 test("a recheck that confirms the answer is no news for the thread, but was not told to its job", async () => {
   const made = background();
@@ -2426,6 +2450,13 @@ describe("a result that the call is about to be given to say", () => {
         expect(late.isPending!()).toBe(true);
         // She has it in full by then, so a note recalls it in short.
         expect(late.isKnown!()).toBe(true);
+        using changed = spyOn(PluginApprovals.prototype, "changedSince");
+        expect(late.changedSince!()).toBeUndefined();
+        const { handle } = at.coordinator
+          .workerResults(SESSION, 1)!
+          .find((result) => late.id!.startsWith(result.handle))!;
+        const finishedAt = Date.parse(at.coordinator.results.finishedAt(handle)!);
+        expect(changed).toHaveBeenLastCalledWith(SESSION, 1, finishedAt);
 
         // What is known of it is kept, and once they have heard it, it is followed no more.
         const again = async (states: readonly HeardState[]) => {
@@ -2534,10 +2565,16 @@ describe("a result that the call is about to be given to say", () => {
       await hangUp();
       expect(said()).toBe("no");
       // Her last words are judged once the call is over.
+      const known = () =>
+        coordinator
+          .jobWorkers(SESSION, 1, coordinator.results.requestOf(kiln)!)
+          .finished.map((result) => result.said);
+      expect(known()).toEqual(["no"]);
       const isLooked = spyOn(coordinator, "jobWorkers");
       late(kiln)!.onTold!();
       expect(said()).toBe("yes");
       expect(isLooked).toHaveBeenCalled();
+      expect(known()).toEqual(["yes"]);
     });
 
     test("is told while another worker looks for the same", async () => {

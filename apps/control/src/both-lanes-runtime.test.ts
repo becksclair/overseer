@@ -7,6 +7,7 @@ import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { MAC, note, session, working } from "./chat-lane-fixture.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import { openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -677,16 +678,24 @@ test("a job that waits for an approval does not hold up the chat, and the cards 
   expect(open()).toEqual({ work: "active" });
 
   const owner = await device();
-  work.follow([write("Bring the ferns")]);
+  const [spawn, args] = write("Bring the ferns");
+  work.follow([[spawn, { ...args, timeout_ms: 1_000 }]]);
+  let isQueued = false;
+  const stopListening = addDiagnosticSink({
+    record: (type) => (isQueued ||= type === "approval.queued"),
+    protect: () => {},
+  });
   owner.socket.send({ ...task(MAC, owner.socket.epoch, "ferns", "Ask her"), source: "desktop" });
-  // Both helpers have asked by now, and the owner sees one card.
-  const asking = () =>
-    work.runtime
-      .openWork(MAC)!
-      .filter(({ by, state }) => by === "helper" && state === "waits_for_approval");
-  await until(() => asking().length === 2);
+  await until(() => isQueued);
+  stopListening();
+  // Both have asked, and only the one whose card is up waits for the owner.
   const shown = await owner.card();
   expect(shown.approvalId).toBe(first.approvalId);
+  const asking = work.runtime.openWork(MAC)!.filter(({ state }) => state === "waits_for_approval");
+  expect(asking.filter(({ by }) => by === "helper")).toHaveLength(1);
+  // The other one's request does not give up on it meanwhile.
+  await Bun.sleep(1_500);
+  expect(open()).toEqual({ work: "active", chat: "active" });
   owner.approve(shown);
   owner.approve(await owner.card(shown));
   await until(() => ends().length === 3);

@@ -72,7 +72,7 @@ Clients send audio directly to the realtime provider. A provider plugs into the 
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd` |
 
-Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, making a purchase) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, making a purchase) before it runs. A [message you clearly asked for](#messages-to-other-people) needs none. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -308,7 +308,7 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 ### Brain driver
 
-**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies from your next request, in the conversation you already have. A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
+**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies to calls and other work from the next request, in the conversation you already have. Typed chat ignores it while it has [a model and effort of its own](docs/adr/0002-model-routing-and-fail-closed-auth.md). A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
 
 On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Their saved messages stay in the conversation, and the apps go on in another session. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
@@ -327,7 +327,7 @@ OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 
 Install a build that supports 1214 before changing the router. Overseer 9.0.1 rejects 1214 at startup. On the Mac that runs the daemon, change only `OVERSEER_BRAIN_MODEL` in `~/.overseer/daemon.env` if you already use 1017. Once calls and tasks are idle, quit and reopen Overseer. A value inherited from the launch environment takes precedence over the file.
 
-That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and new chats use the one you save. Each model keeps its own effort. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. The model of an existing chat stays pinned, but a new speed reaches open chats on that model with their next request.
+That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and new conversations use the one you save for calls and other work. Typed chat uses it only while it has no model of its own. Each model keeps its own effort. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. The model of an existing chat stays pinned, but a new speed reaches open chats on that model with their next request.
 
 | DeepSeek V4.1 Flash 1214 | [Price per million output tokens](https://docs.fireworks.ai/serverless/pricing) | Trade-off                               |
 | ------------------------ | ------------------------------------------------------------------------------- | --------------------------------------- |
@@ -710,6 +710,7 @@ Overseer sets speech wake at Live's default threshold of 0.5 when opening the ca
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `OVERSEER_RECORD_CALLS_DIR`  | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                                                        |
 | `OVERSEER_REGISTER_ROUTING`  | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                                                   |
+| `OVERSEER_MESSAGE_CHECK`     | Set to `0` to turn off the check that a [message](#messages-to-other-people) is what you asked for. On by default.                                                                                                                                                                                                                    |
 | `OVERSEER_DESKTOP_PHRASES`   | Set to `1` on `overseerd` to run a few exact spoken scroll, tab and browser requests without a Brain turn while Computer Use is on. Off by default.                                                                                                                                                                                   |
 | `OVERSEER_BACKGROUND_CHECKS` | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                                                            |
 | `OVERSEER_CODE_EAR`          | Set to `0` to stop checking codes said aloud. On by default: when the voice says a code or long number, the daemon sends those few seconds of its own voice to OpenAI transcription and has it correct a digit, or a letter spelled with a word, that came out wrong. The other person's voice is not sent, and the clip is not kept. |
@@ -1372,7 +1373,7 @@ model, job ID when applicable and full instruction. **Allow once** applies only 
 card expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
 Job status stays read-only.
 
-Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check on the
+Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check. It covers the
 first coding action of each typed request after outside content. An earlier clean action
 uses up that opportunity. If the proposed text differs or the request omits a required job ID,
 the daemon goes straight to the card without calling OpenAI. Parallel proposals after outside
@@ -1386,7 +1387,7 @@ requests with attachments, transcript context or required lookups skip the check
 Only a confident match (at least 0.75) can proceed silently. The text must also match the
 owner's instruction and the owner must have named any existing job by ID. Otherwise the
 desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination or skip a mandatory draft card.
+its destination.
 
 If the request ends while a new job is being sent, Overseer requests a stop. If a restart
 lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
@@ -1438,6 +1439,57 @@ bundled resources. Enable only executables you trust.
 HTTP accepts HTTPS or loopback HTTP and connects directly without redirects. A tool
 invocation requires the daemon's authorization for its exact capability, revision,
 and validated arguments.
+
+### Messages to other people
+
+A plugin that saves a draft and shows it for review, such as WhatsApp or Fastmail, sends a message
+without a card if you said who gets it and what it says: "Tell Ilse that Tuesday works." Kate then
+says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends both. You see the exact
+message on a card first if she worded any of it, or if it is unclear who or what you meant. A group, a
+file, a copy, a quoted message or a reaction also shows the card. This works in what you type and on
+your own calls in the app, not on the phone line. If you choose **Ask every time** for the plugin,
+you get a card even for a clear message.
+
+Overseer checks the recipient against the plugin's own data. It sends without a card to a phone number
+or email address you gave in full, to a person in your WhatsApp chats whose name you said, and to the
+sender of a mail you answer. A first name is enough if nobody else in your chats has it. For anyone
+else, such as "Mum", the card tells you when sending will also save that address for the name in
+that plugin. Older apps that cannot show the notice approve only the one send.
+
+If a message might already have gone out, even when the plugin returned an error, you get a
+card before it goes again. This holds across calls, typed requests and restarts. Sending the
+same words to the same person again always takes a tap, even if you ask again later. If Kate
+omitted the statement of who and what, only one message per person in that request can go out
+without a card, even if the next draft uses different words. A card for a different message
+warns you about an uncertain earlier send to the same person. Approving it and having it go
+through clears that general warning. The original words keep their own delivery history.
+
+A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
+that mail, your answer to Ilse goes to them without a card.
+
+"Read Ilse's mail and tell her: yes, Tuesday works" needs no card either.
+
+If Kate has already seen outside text, such as unread messages at the start of a call, Overseer checks
+the proposed message against your own words. It also checks when Kate gives a multi-part name,
+since a search by full name can hide someone with the same first name. The full name must
+appear in your own words for it to settle who you meant. If Kate left the recipient
+and text out of the handoff, the check uses the reviewed draft. Anything you say or type in the
+conversation before sending counts, even on another device or while your request is queued.
+If you add something during the check, Overseer checks once more. If the result is still unsettled,
+you get a card. On speakerphone, Overseer cannot tell who spoke into the microphone.
+
+This check is on by default and uses OpenAI's metered Responses API with `gpt-6-luna` and
+`store: false`. It sends your typed request or the latest whole turns you spoke on this call,
+including later words from the same conversation (up to 1,000 characters in total), plus the
+proposed recipient, text and subject. When a draft supplies a unique short name, the check also
+receives the full name from the listing to catch a different surname. When an earlier delivery
+limits the words it can use, it learns that a message already went to that person. It omits the
+kinds of sources Kate read and their contents, except for what is included in those fields.
+
+If the check says no, is unsure, fails or takes longer than four seconds, the card appears. Some
+requests skip the check and show the card: a typed one or a message of more than about 1,000
+characters, one with a file, or one about what your screen or camera shows. Set `OVERSEER_MESSAGE_CHECK=0` to turn the check off. The card then appears in all these cases. The rules are in
+[ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
 ### Offer portable status reads
 
