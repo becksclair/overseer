@@ -277,8 +277,8 @@ Then give under others each further thing the owner asks the assistant to find o
  */
 const NAMING = `You read one phone call between an owner and their assistant, with its lines numbered. The lines were written down by ear, so that a name stands in them as it sounded. For every job listed, a name or word was noted beforehand, and no line of the Owner holds it.
 - job: its name.
-- line: the number of the first line of the Owner that says whom or what this job is about. 0 if none does.
-- words: only the name or word on that line that stands in the place of the noted one, exactly as it is written there. Empty if line is 0.`;
+- line: the number of the last line of the Owner that names whom or what this job is about. If they corrected the name, it is the line with the name that they ended on. 0 if none does.
+- words: only the name or word on that line that stands in the place of the noted one, exactly as it is written there. Of a line that puts one name right by another, the right one. Empty if line is 0.`;
 
 /** The line of hers that a reading names, if it names one. */
 function herLine(spoken: readonly SpokenLine[], number = 0): SpokenLine | undefined {
@@ -308,14 +308,28 @@ function unheardName(spoken: readonly SpokenLine[], { effect }: Job, isAsked: bo
     : effect.about;
 }
 
-/** What the call heard for that name, if the reading gives words that do stand on that line. */
-function heardFor(spoken: readonly SpokenLine[], { heard }: JobClaim) {
+const spaced = (text: string) =>
+  ` ${text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()} `;
+/** Whether these words stand in it as whole ones: "Al" is not in "Call Ada". */
+const hasWords = (text: string, words: string) => spaced(text).includes(spaced(words));
+
+/**
+ * What the call heard for that name in the end, if the reading gives words that do stand on that
+ * line. A word of the job itself, such as "call", is not what was heard for a name.
+ */
+function heardFor(spoken: readonly SpokenLine[], { asked }: Job, { heard }: JobClaim) {
   const line = heard && spoken[heard.line - 1];
-  if (line?.who !== "owner" || !heard?.words.trim() || !has(line.text, heard.words)) return;
+  if (line?.who !== "owner" || !heard?.words.trim()) return;
   const { words } = heard;
+  if (!hasWords(line.text, words) || hasWords(asked, words)) return;
+  // She may have said it back before the owner named it for the last time.
+  const first = spoken.findIndex(({ who, text }) => who === "owner" && hasWords(text, words));
   const isSaidBack = spoken
-    .slice(heard.line)
-    .some(({ who, text }) => who === "assistant" && has(text, words));
+    .slice(first + 1)
+    .some(({ who, text }) => who === "assistant" && hasWords(text, words));
   return { words, isSaidBack };
 }
 
@@ -603,15 +617,17 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     jobs.flatMap((job) => {
       const entry = facts.claims.find(({ job: id }) => id === job.id)!;
       const name = unheardName(spoken, job, entry.asked);
-      return name === undefined ? [] : [[job, { name, heard: heardFor(spoken, entry) }] as const];
+      return name === undefined
+        ? []
+        : [[job, { name, heard: heardFor(spoken, job, entry) }] as const];
     }),
   );
   /** Whether a reminder is that of a job, under its name or under the one that the call heard. */
   const isAbout = (job: Job, title: string) => {
     const { effect } = job;
     if (!effect || !("about" in effect)) return false;
-    const names = [effect.about, misheard.get(job)?.heard?.words ?? []].flat();
-    return names.some((name) => has(title, name));
+    const words = misheard.get(job)?.heard?.words;
+    return has(title, effect.about) || (words !== undefined && hasWords(title, words));
   };
   const unasked = facts.reminders.filter(({ title }) => !jobs.some((job) => isAbout(job, title)));
   /** What stands at the time asked for under another name, where nobody knows what the call heard. */

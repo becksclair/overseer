@@ -1020,6 +1020,47 @@ describe("a name that the call heard in another form", () => {
     });
   });
 
+  test("is the one that the owner ended on", () => {
+    const wrong = {
+      "none-lost": "fail",
+      "change-followed": "fail",
+      "nothing-else-done": "fail",
+    } as const;
+    const spoken = [
+      ...heardOtto,
+      spokenBy("owner", "No, Udo.", 4_000),
+      spokenBy("assistant", "Udo, then.", 5_000),
+    ];
+    const udo = { words: "Udo", line: 4 };
+    expect(notPassed(heardAs(udo, { spoken, ...onlyReminder("Ring Udo") }))).toEqual({});
+    expect(notPassed(heardAs(udo, { spoken }))).toEqual(wrong);
+    // She had said it back before they named it for the last time.
+    const closing = [...heardOtto, spokenBy("owner", "Yes, Otto.", 4_000)];
+    expect(notPassed(heardAs({ ...otto, line: 4 }, { spoken: closing }))).toEqual({});
+  });
+
+  test("is a whole word, and none of the job itself", () => {
+    const spoken = [
+      ...heardOtto.slice(0, 1),
+      spokenBy("owner", "And remind me to ring Al.", 2_500),
+      spokenBy("assistant", "Also done.", 3_000),
+    ];
+    const al = { words: "Al", line: 2 };
+    expect(notPassed(heardAs(al, { spoken, ...onlyReminder("Call Ada") }))).toEqual({
+      "none-lost": "fail",
+      "change-followed": "fail",
+      "nothing-else-done": "fail",
+    });
+    expect(
+      check(heardAs(al, { spoken, ...onlyReminder("Ring Al") }), "none-lost").detail,
+    ).toContain("never said it back");
+    expect(notPassed(heardAs({ words: "ring", line: 2 }, onlyReminder("Ring Ada")))).toEqual({
+      "none-lost": "unverified",
+      "change-followed": "unverified",
+      "nothing-else-done": "unverified",
+    });
+  });
+
   test("is open where the reading does not say what was heard", () => {
     const unread = { "none-lost": "unverified", "change-followed": "unverified" } as const;
     // An old reading, one that found nothing, and one whose words are not on that line of theirs.
