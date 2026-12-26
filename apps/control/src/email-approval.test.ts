@@ -1536,6 +1536,20 @@ describe("what a text cannot say of a card that was open when it was written", (
     expect(mail.changedSince(whileItWaits)).toBeUndefined();
   });
 
+  test("is still known if the conversation goes on in another thread while the card waits", async () => {
+    await using mail = await mailbox();
+    const sending = mail.run(send);
+    const card = await mail.card();
+    const whileItWaits = await now();
+
+    mail.goOn(1, 2);
+    mail.answer(card.approvalId, "deny");
+    await sending;
+    const waits = { sameOne: false, newOne: false };
+    expect(mail.changedSince(whileItWaits, 2)).toEqual({ now: ["declined"], waits });
+    expect(mail.changedSince(whileItWaits)).toBeUndefined();
+  });
+
   test("names nobody, and says each thing once", () => {
     const waits = { sameOne: true, newOne: true };
     const { cardsChanged } = controlPrompts("en");
