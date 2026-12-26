@@ -330,6 +330,9 @@ const sheSpeaks = (startMs: number) => ({
   startMs,
 });
 
+const noKey = () => {
+  throw new Error("No key");
+};
 const delta = (at: number, type: string, transcript: string) => ({ at, type, transcript });
 let network: ReturnType<typeof spyOn> | undefined;
 afterEach(() => network?.mockRestore());
@@ -411,6 +414,7 @@ test("a call is checked from its own log, what was said on it and what its work 
   await save("caller.json", []);
   const asked: Record<string, string> = {};
   let skipping = false;
+  let broken: string | undefined;
   network = spyOn(globalThis, "fetch").mockImplementation((async (
     _url: string,
     init: RequestInit,
@@ -433,7 +437,9 @@ test("a call is checked from its own log, what was said on it and what its work 
       promised: [],
     }[list as keyof Faults];
     return Response.json({
-      output: [{ content: [{ type: "output_text", text: JSON.stringify({ [list]: found }) }] }],
+      output: [
+        { content: [{ type: "output_text", text: broken ?? JSON.stringify({ [list]: found }) }] },
+      ],
     });
   }) as unknown as typeof fetch);
 
@@ -459,9 +465,26 @@ test("a call is checked from its own log, what was said on it and what its work 
 
   // A reading that skipped a turn is not kept, so that checking again asks once more.
   const saved = join(folder, "faults.json");
+  const refused = Bun.file(join(folder, "faults-refused.jsonl"));
   expect(await Bun.file(saved).exists()).toBe(true);
+  expect(await refused.exists()).toBe(false);
   await rm(saved);
   skipping = true;
+  await expect(assess(folder, undefined, noKey)).rejects.toThrow("No key");
+  expect(await refused.exists()).toBe(false);
   await assess(folder, undefined, () => "invented");
   expect(await Bun.file(saved).exists()).toBe(false);
+
+  // What the model answered is there to look into, every time, and so is an answer that is no reading.
+  broken = "I would rather not.";
+  await expect(assess(folder, undefined, () => "invented")).rejects.toThrow();
+  const readings = (await refused.text()).trimEnd().split("\n");
+  expect(readings).toHaveLength(2);
+  const [first, second] = readings.map(
+    (line) => JSON.parse(line) as { why: string; answers: string[] },
+  );
+  expect(first).toMatchObject({ why: "incomplete" });
+  expect(first!.answers).toContain('{"held":{}}');
+  expect(second!.why).toContain("SyntaxError");
+  expect(second!.answers).toContain(broken);
 });
