@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
+import { readBtwContextSnapshot } from "./btw-mode.ts";
+import { ControlSocket } from "./phone-runtime-fixture.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
+
+const texts = (turns: readonly { text: string }[]) => turns.map(({ text }) => text);
 
 test("a new call remembers ordinary speech from one that could see the screen, never half an exchange", async () => {
   using timers = stoppedClock();
@@ -90,6 +94,135 @@ test.each([false, true])(
     }
   },
 );
+
+test("words recorded during the next call are read where they were said", async () => {
+  using timers = stoppedClock();
+  const lastWords = Promise.withResolvers<void>();
+  const { call, say, kept, created, runtime, ledger, ids, close } = await conversation({
+    judgeScreen: async ({ dialogue }) => {
+      if (dialogue.at(-1)!.text === "And tell her that") await lastWords.promise;
+      return "ordinary";
+    },
+    mayUseComputer: true,
+  });
+  const sessionId = ids().voiceSessionId;
+  const connectionEpoch = ledger.currentSessionConnection(sessionId)!.connectionEpoch;
+  const event = {
+    eventId: "cake",
+    source: "operator" as const,
+    ingestionPolicy: "eligible" as const,
+  };
+  try {
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    say("input", "My sister lands on Friday.", 100);
+    await timers.until(() => kept().length === 1);
+    say("input", "And tell her that", 900);
+    say("output", "I will.", 1_000);
+    await timers.pass(80);
+    say("input", "Bring milk too.", 1_500);
+    await timers.until(() => kept().length === 2);
+    expect((await timers.through(call("DELETE"))).ok).toBe(true);
+    await timers.pass(10);
+    runtime.appendEvent(sessionId, connectionEpoch, {
+      ...event,
+      type: "AssistantTurnFinal",
+      payload: { turnId: "cake", text: "The cake is ordered." },
+    });
+
+    const next = call("POST");
+    await timers.pass(1_000);
+    expect((await timers.through(next)).ok).toBe(true);
+    say("input", "Is the fair on?", 100);
+    say("output", "It opens at ten.", 200);
+    await timers.until(() => kept().includes("It opens at ten."));
+    lastWords.resolve();
+    await timers.until(() => kept().includes("I will."));
+    say("input", "Good, book it.", 900);
+    await timers.until(() => kept().includes("Good, book it."));
+
+    const said = [
+      "My sister lands on Friday.",
+      "And tell her that",
+      "I will.",
+      "Bring milk too.",
+      "The cake is ordered.",
+      "Is the fair on?",
+      "It opens at ten.",
+      "Good, book it.",
+    ];
+    expect(kept()).not.toEqual(said);
+    ledger.commitCommand({
+      protocolVersion: 1,
+      sessionId,
+      provider: "openai",
+      connectionEpoch,
+      eventId: "book",
+      commandId: "book",
+      taskId: "book",
+      source: "openai",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction: "Book it", includeTranscriptTail: true },
+    });
+    expect(texts(ledger.taskDispatchForCommand("book")!.transcriptTail!.items)).toEqual(said);
+    expect(texts(ledger.transcriptTailNow("book")!.items)).toEqual(said);
+    expect(texts(readBtwContextSnapshot(ledger.database, sessionId))).toEqual(said);
+
+    expect((await timers.through(call("DELETE"))).ok).toBe(true);
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    const places = said.map((text) => created[2]!.lastIndexOf(text));
+    expect(places).not.toContain(-1);
+    expect(places).toEqual(places.toSorted((a, b) => a - b));
+  } finally {
+    lastWords.resolve();
+    await close();
+  }
+});
+
+test("a phone call cannot take the session of an app call before its last words are settled", async () => {
+  using timers = stoppedClock();
+  const lastWords = Promise.withResolvers<void>();
+  const { call, say, kept, runtime, ids, close } = await conversation({
+    judgeScreen: async () => {
+      await lastWords.promise;
+      return "ordinary";
+    },
+  });
+  const sessionId = ids().voiceSessionId;
+  const phone = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+  const line = await ControlSocket.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  try {
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    expect((await timers.through(call("POST", phone))).ok).toBe(false);
+    say("input", "Yes, do that.", 100);
+    expect((await timers.through(call("DELETE"))).ok).toBe(true);
+
+    const taken = call("POST", phone);
+    await timers.pass(1_000);
+    expect((await timers.through(taken)).ok).toBe(false);
+    line.send({
+      type: "resume",
+      sessionId,
+      provider: "openai",
+      owner: "desktop",
+      afterSequence: 0,
+      ...phone,
+    });
+    await timers.until(() => line.messages.length > 0);
+    expect(line.messages[0]!.type).toBe("error");
+    expect(runtime.phoneTrustGate(sessionId)).toBeUndefined();
+
+    lastWords.resolve();
+    await timers.until(() => kept().length === 1);
+    expect(kept()).toEqual(["Yes, do that."]);
+    expect((await timers.through(call("POST", phone))).ok).toBe(true);
+  } finally {
+    lastWords.resolve();
+    line.close();
+    await close();
+  }
+});
 
 test.each(["screen", "ordinary"] as const)(
   "the next call hears the last words of a camera call only if they were ordinary (%s)",

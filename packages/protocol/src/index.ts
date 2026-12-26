@@ -853,14 +853,21 @@ function validateSnapshotMetrics(
         message: `${source} includedUtf8Bytes does not match content`,
         path: ["metrics", source, "includedUtf8Bytes"],
       });
-    for (let index = 1; index < items.length; index += 1)
-      if (items[index]!.sequence >= items[index - 1]!.sequence)
-        context.addIssue({
-          code: "custom",
-          message: `${source} items must be newest first`,
-          path: [source, index, "sequence"],
-        });
   }
+  // It is in the order in which it was said, and some words are recorded late.
+  if (new Set(value.dialogue.map(({ sequence }) => sequence)).size !== value.dialogue.length)
+    context.addIssue({
+      code: "custom",
+      message: "dialogue items must not repeat",
+      path: ["dialogue"],
+    });
+  for (let index = 1; index < value.tasks.length; index += 1)
+    if (value.tasks[index]!.sequence >= value.tasks[index - 1]!.sequence)
+      context.addIssue({
+        code: "custom",
+        message: "tasks items must be newest first",
+        path: ["tasks", index, "sequence"],
+      });
 }
 
 export const contextSnapshotRequestSchema = z
