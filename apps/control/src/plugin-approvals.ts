@@ -24,14 +24,16 @@ import { quotedLabel } from "./prompts/en.ts";
 import { type MessageOnCard, messageOnCard } from "./message-on-card.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import {
-  AskedMessages,
+  AskedByOwner,
   contentKey,
   deliveredText,
   recipientKeys,
+  type StatedAction,
   statementKey,
   type AskedDoubt,
   type OwnerAsked,
   type StatedMessage,
+  statedValues,
 } from "./owner-asked.ts";
 import type { FactReach } from "@overseer/provider-openai";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
@@ -48,6 +50,8 @@ import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 export const pluginApprovalPrefix = "daemon:plugin:";
 
 const APPROVAL_TTL_MS = 2 * 60_000;
+/** The same action again within this time is more likely done twice than asked for twice. */
+const REPEAT_MS = 10 * 60_000;
 /** A message, or a long action, takes longer to read. */
 const LONG_APPROVAL_TTL_MS = 10 * 60_000;
 /** A phone closes its connection on a frame over 256 KiB, and a card is most of one. */
@@ -83,6 +87,8 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
     "The owner was not asked: this is too long or too deeply nested to show them all of it on a card, and they approve nothing that they cannot read. It can be asked for in a shorter form or in parts.",
   busy: "The owner was not asked: another approval card is already waiting for an answer.",
 };
+const BEING_CHECKED =
+  "Nothing was done, and the owner was not asked: another call for the same thing that they asked for is being checked right now. Look at what became of that one first. If this one is still needed then, it can be tried again.";
 
 /** What a card shows of a call. Not every app can show a message or a long summary. */
 export type ShownCall = Pick<PluginMcpApproval["args"], "message" | "summary">;
@@ -113,7 +119,7 @@ export type PluginApprovalChange = {
   isPurchase?: true;
   /** Whom the message is for, in the plugin's words, or the shop and the total of a purchase. */
   to?: string;
-  /** No card was shown, because the owner had asked for exactly this message. */
+  /** No card was shown, because the owner had asked for exactly this. */
   isAsked?: true;
   /** Only while the card waits. It is not kept with what became of the card. */
   message?: MessageOnCard;
@@ -333,7 +339,7 @@ export function ownerCardBrief(card: OwnerCard): string {
   if (isAsked) {
     const became =
       state === "not_run"
-        ? "It came to nothing before it reached the plugin. Another try needs their answer on a card."
+        ? `It came to nothing before it reached the plugin.${card.sendsMessage ? " Another try needs their answer on a card." : ""}`
         : state === "done" && cutOff
           ? ANSWERED
           : BECAME[state];
@@ -432,6 +438,8 @@ type Acted = {
     compared: number;
   };
   state: "approved" | "declined" | AllowedCallOutcome;
+  /** The action that she had stated for it, if she had, or each that it can have been. */
+  asked?: string[];
 };
 
 /**
@@ -526,6 +534,8 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
+  /** What was stated for the calls that are being checked, so that no two of them use the same. */
+  readonly #beingChecked = new Set<string>();
   readonly #closed = new Map<string, ClosedCard[]>();
   /** When a card that was approved since went up. After a restart that is not known. */
   readonly #upAt = new WeakMap<OwnerCard, number>();
@@ -951,20 +961,20 @@ export class PluginApprovals {
     /** The calls of this request that may have done something, or that the owner declined. */
     acted = new RequestRecord<Acted>(options.progress),
     /** What the owner asked for in the job of the worker that this is for. */
-    asked?: AskedMessages,
+    asked?: AskedByOwner,
   ): PortableMcpCallAuthorization {
-    const madeEarlier = ({ plugin, server, tool }: ToolOfServer) =>
-      tool.annotations?.readOnlyHint === true
+    const isOf =
+      ({ plugin, server, tool }: ToolOfServer) =>
+      (what: Acted) =>
+        what.plugin === plugin && what.server === server && what.tool === tool.name;
+    const madeEarlier = (call: ToolOfServer) =>
+      call.tool.annotations?.readOnlyHint === true
         ? []
         : acted
             .earlier()
             .filter(
               ({ what }) =>
-                what.plugin === plugin &&
-                what.server === server &&
-                what.tool === tool.name &&
-                what.state !== "not_run" &&
-                what.state !== "refused",
+                isOf(call)(what) && what.state !== "not_run" && what.state !== "refused",
             );
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
@@ -978,6 +988,7 @@ export class PluginApprovals {
       files,
       details,
       isOwnTool,
+      isOneOfSeveral,
       purchase,
       subject,
       refuse,
@@ -1003,9 +1014,14 @@ export class PluginApprovals {
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const to = message ? recipients(message) : purchase && purchaseName(purchase);
       const matches = matchesOf(subject, message, toolArgs);
+      const asksFor = {
+        plugin: shownLine(plugin, "plugin"),
+        tool: shownLine(tool.name, "tool"),
+        matches,
+      };
       // A new task, a renamed contact or another send tool does not undo a delivery.
       // A saved draft ID alone is insufficient: the owner may have changed the text.
-      const deliveries = message ? matches.slice(subject ? 1 : 0) : [];
+      const deliveries = message && subject ? matches.slice(1) : matches;
       const addresses = message ? recipientKeys(message).map(fingerprint) : [];
       type Delivery = OwnerCard | "possible" | undefined;
       const earlierDelivery = (cards: readonly OwnerCard[]): Delivery => {
@@ -1014,7 +1030,8 @@ export class PluginApprovals {
         // Approval order matters. Only a later retry that the owner approved and that
         // succeeded settles an error or unknown outcome for the same address and text.
         for (const card of cards) {
-          if (!card.sendsMessage || !shareOne(card.matches, deliveries)) continue;
+          const isAlike = message ? card.sendsMessage : isSame(card, asksFor);
+          if (!isAlike || !shareOne(card.matches, deliveries)) continue;
           if (card.state === "approved") return "possible";
           if (isUnclear(card) || card.state === "refused") {
             // The final fingerprint includes the display name. Rely on it only on an
@@ -1050,8 +1067,14 @@ export class PluginApprovals {
       // Without a statement, check different words only against a fresh request
       // since the last delivery to this person.
       const beforeRequest = (cards: readonly OwnerCard[]): OwnerCard | "card" | undefined => {
-        if (earlierDelivery(cards)) return "card";
-        if (!asked?.fromDraft) return;
+        const earlier = earlierDelivery(cards);
+        if (earlier === "possible" || (message && earlier)) return "card";
+        // An action can be asked for anew, but not by the words that it was already done for.
+        if (earlier) {
+          const isRecent = Date.now() - earlier.since < REPEAT_MS;
+          return isRecent || earlier.taskId === scope.taskId ? "card" : earlier;
+        }
+        if (!message || !asked?.fromDraft) return;
         if (uncertainAddress(cards)) return "card";
         let latest: OwnerCard | undefined;
         for (const card of cards) {
@@ -1078,6 +1101,7 @@ export class PluginApprovals {
               compared: 0,
             },
           }),
+          ...(action && { asked: action.of.map(actionKey) }),
           state,
         };
         acted.add(call);
@@ -1085,17 +1109,48 @@ export class PluginApprovals {
       };
       let doubt: string | undefined;
       const stated = message && asked?.match(message, plugin);
+      const action = message
+        ? undefined
+        : asked?.matchAction({ plugin, server, tool: tool.name, isOneOfSeveral }, toolArgs);
+      const actionKey = ({ asked: one }: { asked: StatedAction }) =>
+        fingerprint({
+          request: scope.taskId,
+          plugin,
+          server,
+          tool: tool.name,
+          stated: statedValues(one),
+        });
+      /** What the owner asked for once is done once in a request, whatever a worker fills in. */
+      const claims = (action?.of ?? []).map((one) =>
+        Array.from({ length: one.times }, (_, nth) => ({
+          nth,
+          id: fingerprint({ stated: actionKey(one), nth }),
+        })),
+      );
+      /** For each statement that the call can belong to, the first of its times that is still free. */
+      const firstFree = () => {
+        const held = new Set([
+          ...this.#beingChecked,
+          ...this.#everywhere(session).flatMap(({ state, matches: of }) =>
+            state === "not_run" ? [] : of,
+          ),
+        ]);
+        return claims.map((times) => times.find(({ id }) => !held.has(id)));
+      };
+      const freeClaims = () => firstFree().flatMap((claim) => claim ?? []);
+      const withClaims = () => [...freeClaims().map(({ id }) => id), ...matches];
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
       let settlesRecipient = false;
       const settle = (
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
         isAsked?: true,
+        refusal = outcome === "approved" ? "" : refusals[outcome],
       ) => {
         const approved = outcome === "approved";
         // An answer on a card was already recorded synchronously as the owner gave it.
         if (approved && (!card || isAsked)) record("approved", undefined);
-        if (outcome !== "approved") refuse?.(refusals[outcome]);
+        if (!approved) refuse?.(refusal);
         if (decision === "require_approval")
           answered?.({
             outcome,
@@ -1104,9 +1159,9 @@ export class PluginApprovals {
             ...(isAsked && { isAsked }),
             ...(doubt && { doubt }),
             says: isAsked
-              ? `The owner had asked for exactly this message${to ? ` to ${quotedLabel(to)}` : ""} themselves, so they were shown no card.`
-              : outcome !== "approved"
-                ? refusals[outcome]
+              ? `The owner had asked for exactly this ${withMessage ? `message${to ? ` to ${quotedLabel(to)}` : ""}` : "action"} themselves, so they were shown no card.`
+              : !approved
+                ? refusal
                 : withMessage
                   ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
                   : "The owner was shown a card for this call and approved it there.",
@@ -1186,16 +1241,17 @@ export class PluginApprovals {
         );
         return false;
       }
-      const asksFor = {
-        plugin: shownLine(plugin, "plugin"),
-        tool: shownLine(tool.name, "tool"),
-        matches,
-      };
       if (decision === "allow") {
         if (tool.annotations?.readOnlyHint !== true && this.#waiting(session, asksFor, message))
           return settle("busy");
         return settle(valid() || (!signal.aborted && options.goesOn?.()) ? "approved" : "over");
       }
+
+      // A card for this one would not stop the other, and the owner would get both for one request.
+      const free = firstFree();
+      const isChecking = ({ id }: { id: string }) => this.#beingChecked.has(id);
+      if (claims.some((times, one) => !free[one] && times.some(isChecking)))
+        return settle("busy", undefined, undefined, BEING_CHECKED);
 
       const { threadGeneration } = scope;
       const { plugin: safePlugin, tool: safeTool } = asksFor;
@@ -1216,26 +1272,39 @@ export class PluginApprovals {
       if (requestChanged) doubt = "You have added something since.";
       else if (
         permissionTier !== "ask" &&
-        message &&
         asked &&
-        stated &&
+        (stated || action) &&
         !same &&
         !acted.isOwnerSilent
       ) {
         let stillCurrent: (() => boolean) | undefined;
-        doubt = stated.differs;
+        doubt = stated ? stated.differs : action!.differs;
+        if (action && tool.annotations?.destructiveHint === true)
+          doubt ??= "The plugin says that it can take something away for good.";
         const previous = beforeRequest(this.#everywhere(session));
         const confirmed = previous === "card" ? undefined : previous;
-        if (asked.fromDraft && author?.sources === "kept-out")
+        if (stated && asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
-        if (stated.asked && (!doubt || stated.unproven) && previous !== "card") {
+        const [claim] = freeClaims();
+        const proposed = stated
+          ? stated.asked
+          : {
+              action: action!.of[0].asked,
+              args: toolArgs,
+              ...(action!.needsCheck && { needsCheck: true as const }),
+              nth: claim?.nth ?? 0,
+            };
+        if (proposed && (stated || claim) && (!doubt || stated?.unproven) && previous !== "card") {
+          if (claim) this.#beingChecked.add(claim.id);
           const other = await asked
-            .doubt(stated.asked, signal, confirmed?.since)
+            .doubt(proposed, signal, confirmed?.since)
             .catch(() => "Nobody could check that you asked for it.");
+          // What follows runs in one go until the call or its card holds the claim.
+          if (claim) this.#beingChecked.delete(claim.id);
           if (typeof other === "function") stillCurrent = other;
           if (typeof other === "string") doubt ??= other;
           else if (stillCurrent && !stillCurrent()) doubt = "You have added something since.";
-          else settlesRecipient = !!stated.unproven;
+          else settlesRecipient = !!stated?.unproven;
         }
         // The owner's words do not outlast the request that they started.
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
@@ -1249,22 +1318,45 @@ export class PluginApprovals {
               (earlier !== confirmed || !stillCurrent || confirmed?.taskId === scope.taskId)) ||
             mayBeDone(asksFor, tries)
           )
-            doubt = options.spanish
-              ? "Comprueba si quieres volver a enviarlo."
-              : "Check whether you want to send this again.";
+            doubt = action
+              ? "Check whether you want this done again."
+              : options.spanish
+                ? "Comprueba si quieres volver a enviarlo."
+                : "Check whether you want to send this again.";
         }
-        if (!doubt)
-          doubt = this.#claim(scope, message, stated.asked, true, callOutcome, asked.fromDraft);
+        // Their no holds for the call and for what was stated, whatever changes about the other.
+        const isDeclined = (what: Acted) =>
+          what.state === "declined" &&
+          isOf({ plugin, server, tool })(what) &&
+          shareOne(
+            [...(what.asked ?? []), ...what.matches],
+            [...action!.of.map(actionKey), ...own],
+          );
+        if (!doubt && action && acted.some(isDeclined))
+          doubt = "You said no to this before, in the same request.";
+        if (!doubt && action && !freeClaims().length)
+          doubt = "What you asked for was done or tried once already in this request.";
+        if (!doubt && message)
+          doubt = this.#claim(scope, message, stated!.asked, true, callOutcome, asked.fromDraft);
         if (!doubt) {
           const now = Date.now();
           this.#approvedAt = Math.max(now, this.#approvedAt + 1);
           const change = { ...about, isAsked: true } as const;
           const times = { at: this.#approvedAt, since: now };
-          const sent: OwnerCard = { ...change, matches, addresses, ...times, state: "approved" };
+          const sent: OwnerCard = {
+            ...change,
+            matches: withClaims(),
+            ...(message && { addresses }),
+            ...times,
+            state: "approved",
+          };
           this.#addCard(sent);
           this.#save(sent, "add");
           this.#reviewWaiting();
-          this.#follow(sent, callOutcome, (state) => this.#report({ ...change, state }));
+          this.#follow(sent, callOutcome, (state) => {
+            // The worker reports an action that was done.
+            if (message || cameToNothing(state)) this.#report({ ...change, state });
+          });
           goesAsAsked?.(stillCurrent);
           return settle("approved", { approvalId }, true);
         }
@@ -1332,7 +1424,10 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
-      if (doubt) candidate.reason = doubt;
+      if (doubt)
+        candidate.reason = message
+          ? doubt
+          : `${candidate.reason} You asked for this, but it needs your look: ${doubt}`;
       if (settlesRecipient && stated?.asked) {
         const name = quotedLabel(stated.asked.to);
         if (options.spanish) {
@@ -1349,11 +1444,13 @@ export class PluginApprovals {
           ? options.spanish
             ? `${candidate.reason} ${done ? "Este mensaje ya se envió." : "Puede que este mensaje ya se haya enviado."}`
             : `${candidate.reason} This message ${done ? "has already been sent" : "may already have been sent"} to this person.`
-          : same
-            ? candidate.reason
-            : message && options.spanish
-              ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
-              : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
+          : action
+            ? `${candidate.reason} The same ${done ? "has been done" : "may have been done"} before.`
+            : same
+              ? candidate.reason
+              : message && options.spanish
+                ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
+                : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
       });
       // A different message needs a warning in the reason alone. The repeat flag tells
       // the app to say that this very message may already have been sent.
@@ -1383,7 +1480,7 @@ export class PluginApprovals {
       const since = Date.now();
       const shown: OwnerCard = {
         ...about,
-        matches,
+        matches: withClaims(),
         ...(message && { addresses }),
         at: since,
         since,
@@ -1394,7 +1491,7 @@ export class PluginApprovals {
       const says = { ...shown, matches: matches.slice(-1) };
       const version = () => {
         const tries = this.#before(shown);
-        const sameText = stated && earlierDelivery(tries);
+        const sameText = (stated || action) && earlierDelivery(tries);
         if (sameText === "possible") return repeat;
         const otherInDoubt = message && uncertainAddress(tries);
         const isDoneSince = tries.some(
@@ -1522,7 +1619,7 @@ export class PluginApprovals {
     };
     return Object.assign(authorize, {
       takesAsked: options.ownerAsks !== undefined,
-      askedMessages: () => asked,
+      askedByOwner: () => asked,
       forThisRun: (stated?: OwnerAsked) =>
         this.bind(
           scope,
@@ -1532,9 +1629,9 @@ export class PluginApprovals {
           options,
           acted.forThisRun(),
           options.ownerAsks &&
-            new AskedMessages(
-              stated?.messages ?? [],
-              options.ownerAsks(stated ?? { messages: [] }),
+            new AskedByOwner(
+              stated ?? {},
+              options.ownerAsks(stated ?? {}),
               this.ledger.plugins.knownRecipients,
             ),
         ),
