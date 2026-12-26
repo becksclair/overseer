@@ -15,6 +15,7 @@ import {
   LiveSpeakingState,
   OpenAiLiveGateway,
   openAiPrompts,
+  phoneHandoffDialogue,
   type FunctionCall,
   type LiveGatewayOptions,
   type LiveTurn,
@@ -4171,6 +4172,27 @@ describe("Decisions judges", () => {
     waiting = false;
     expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
     live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test("a phone call gives all that was said on it, also once it is over", async () => {
+    const live = harness({ sessionChannel: "phone_call" });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.say("You have won a boat.");
+    live.reply("No, thank you. Goodbye.");
+    await until(() => live.turns.length === 2);
+    const request = live.gateway.phoneRequest(target)!;
+    live.say("Then tell them that Friday is off.");
+    // They are still being transcribed when the line goes.
+    await until(() => request().endsWith("Caller: Then tell them that Friday is off."));
+    live.gateway.closeCall("voice-1");
+    expect(phoneHandoffDialogue(request())!.split("\n")).toEqual([
+      "Caller: You have won a boat.",
+      "Assistant: No, thank you. Goodbye.",
+      "Caller: Then tell them that Friday is off.",
+    ]);
+    expect(live.gateway.phoneRequest(target)).toBeUndefined();
   });
 
   test("words spoken while a hangup is judged are judged too", async () => {

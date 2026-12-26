@@ -945,6 +945,10 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
     }): Promise<string[] | undefined>;
+    phoneRequest?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+    }): (() => string) | undefined;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     hasUnsettledTurns?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
@@ -1299,12 +1303,23 @@ function decision(
   }
 }
 
+const FOR_OWNER =
+  "This was passed on to the owner as a message. Nobody has worked on it or answered it.";
 const LINE_OPEN = "If it was to end this call: the call has not ended.";
 /** What the assistant on a call hears of a request that went to the owner instead. */
 const PASSED_ON: Record<CallerWork, string> = {
-  untouched: `This was passed on to the owner as a message. Nobody has worked on it or answered it. ${LINE_OPEN}`,
+  untouched: `${FOR_OWNER} ${LINE_OPEN}`,
   unfinished: `This could not be finished. It was passed on to the owner as a message. ${LINE_OPEN}`,
   call_ended: "The call has ended.",
+};
+/** How long a caller who asks something at the goodbye can go on, if nobody can work on it. */
+const LEAVE_MS = 3 * 60_000;
+/** What the assistant hears if they do, so that she can tell them how long there is. */
+const stillOnLine = (left: number) => {
+  const minutes = Math.round(left / 60_000);
+  const time =
+    minutes > 1 ? `about ${minutes} minutes` : minutes === 1 ? "about a minute" : "a few seconds";
+  return `${FOR_OWNER} The call has not ended, because the caller still wanted something. You can take that down for the owner as well. In ${time}, your goodbye ends the call even if they ask something more, so tell them how long there is.`;
 };
 
 function controlAction(command: CommandEnvelope): OperatorAction | undefined {
@@ -2101,6 +2116,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     readonly isPhoneCall: boolean;
     /** The number that a phone call from outside came from, if the line showed one. */
     readonly callerNumber?: string | null;
+    /** Until when a question of the caller keeps the line open after a goodbye. */
+    leaveBy?: number;
     /** What callers wanted, as this call was given it. It counts as told once she spoke. */
     callers?: CallerNews | undefined;
     /** The provider ended this phone call, and the line has not hung up yet. */
@@ -4366,6 +4383,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task: ActiveTask,
     reason: string,
     work: CallerWork = "untouched",
+    summary = PASSED_ON[work],
   ): boolean => {
     if (!passOn(task, work, reason)) return false;
     append(
@@ -4375,7 +4393,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         source: "operator",
         ingestionPolicy: "exclude",
         type: "TaskCompleted",
-        payload: { summary: PASSED_ON[work] },
+        payload: { summary },
       },
       "completed",
     );
@@ -12996,22 +13014,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : actOnFunctionCall(call, assertOpenAiCall(call));
   };
 
+  /** Requests of callers that are saved once the goodbye is over. The daemon waits for them to stop. */
+  const goodbyes = new Set<Promise<void>>();
+
   /**
    * Ends a phone call if its assistant wants nothing else, and only while the operator, who else does
-   * that, is busy. Returns whether it did.
+   * that, is busy. Returns whether it did, and until when the caller can go on if they wanted to.
    */
   const endsCall = async (
     { voiceSessionId, providerSessionId, providerCallId }: FunctionCall,
     connection: OpenAiConnection,
     instruction: string,
-  ): Promise<boolean> => {
+  ): Promise<{ hasEnded: boolean; leaveBy?: number }> => {
+    const goesOn = { hasEnded: false };
     const dialogue = phoneHandoffDialogue(instruction);
     const usage = usageForLeg(voiceSessionId, providerSessionId);
-    if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return false;
+    if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return goesOn;
     // Her goodbye plays out first, and whoever called may answer it. They may still want something.
     const target = { voiceSessionId, providerSessionId };
     const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.(target);
-    if (unanswered?.length) return false;
+    if (unanswered?.length) {
+      // By now the operator may be free to help them.
+      if (slot.free) return goesOn;
+      connection.leaveBy ??= Date.now() + LEAVE_MS;
+      if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
+    }
     // This also refuses if the caller hung up meanwhile.
     const args = { reason: "The assistant ended the call" };
     const result = await invokePhoneCallToolFor(
@@ -13021,9 +13048,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       args,
       providerCallId,
     );
-    if (isDeniedToolResult(result)) return false;
+    if (isDeniedToolResult(result)) return goesOn;
     note("caller.call_ended", { session: voiceSessionId, call: providerCallId });
-    return true;
+    return { hasEnded: true };
   };
 
   const actOnFunctionCall = async (
@@ -13300,13 +13327,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       throw new Error("Operator delegation is blocked while owner phone authentication is locked");
     }
     if (!call.instruction) throw new Error("Delegation instruction is missing");
-    const sanitizedDelegateInstruction = phoneEntry
-      ? await phoneEntry.gate.sanitizeTranscript(call.instruction)
-      : externalPhoneSession
-        ? await (options.phoneLinePassphrase ?? service.phoneLinePassphrase).scrubPassphrase(
-            call.instruction,
-          )
-        : call.instruction;
+    const sanitized = async (instruction: string) =>
+      phoneEntry
+        ? phoneEntry.gate.sanitizeTranscript(instruction)
+        : externalPhoneSession
+          ? (options.phoneLinePassphrase ?? service.phoneLinePassphrase).scrubPassphrase(
+              instruction,
+            )
+          : instruction;
+    let sanitizedDelegateInstruction = await sanitized(call.instruction);
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
     const voiceSessionId = call.voiceSessionId;
@@ -13333,8 +13362,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // There is one operator for everybody. A caller does not wait for other work, which may need the
     // owner first, and hears nothing of it: their request goes to the owner as a message.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
-    const hasEndedCall =
-      isCaller && !slot.free && (await endsCall(call, connection, sanitizedDelegateInstruction));
+    let goodbye: Awaited<ReturnType<typeof endsCall>> | undefined;
+    const takeLeave = async () => {
+      const request = options.openAiRealtime?.phoneRequest?.({ voiceSessionId, providerSessionId });
+      goodbye = await endsCall(call, connection, sanitizedDelegateInstruction);
+      // What was said meanwhile belongs to it. If the line is gone, nothing else brings it.
+      if (request) sanitizedDelegateInstruction = await sanitized(request());
+    };
+    if (isCaller && !slot.free) {
+      const leaving = takeLeave();
+      goodbyes.add(leaving);
+      await leaving.finally(() => goodbyes.delete(leaving));
+    }
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
@@ -13363,7 +13402,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.isWithheldTask(holder.sessionId, holder.taskId);
       throw new HeldByApproval(holder.taskId, isElsewhere);
     }
-    const isPassedOn = hasEndedCall || (isCaller && !slot.free);
+    const isPassedOn = goodbye?.hasEnded || (isCaller && !slot.free);
     ledger.commitCommand(
       command,
       isPassedOn ? () => [taskAccepted(command)] : decide,
@@ -13393,8 +13432,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
     // If the model was wrong about the wish to hang up, the owner still has what the caller said.
-    const became = hasEndedCall ? "call_ended" : "untouched";
-    if (isPassedOn && endPassedOn(pending, "Other work holds the operator", became)) return;
+    const became = goodbye?.hasEnded ? "call_ended" : "untouched";
+    const heard = goodbye?.leaveBy ? stillOnLine(goodbye.leaveBy - Date.now()) : undefined;
+    if (isPassedOn && endPassedOn(pending, "Other work holds the operator", became, heard)) return;
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
     const scenes = connection.scenes?.context();
@@ -14661,10 +14701,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       const settling = options.openAiRealtime?.closeAll();
-      if (settling || lastWords.size) {
+      if (settling || lastWords.size || goodbyes.size) {
         const earlier = [...lastWords.values()].map((words) => Promise.all(words.keys()));
         options.onStopDelayed?.(STOP_LAST_WORDS_WAIT_MS);
-        const words = Promise.all([settling, ...earlier]);
+        const words = Promise.all([settling, ...earlier, Promise.allSettled(goodbyes)]);
         await Promise.race([words, Bun.sleep(STOP_LAST_WORDS_WAIT_MS)]);
       }
       // Until here a call can still see something, and what it leaves undecided stays recorded.

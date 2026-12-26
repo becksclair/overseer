@@ -9230,6 +9230,23 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /**
+   * Hands over a phone call as it stands when it is asked, with the words still being transcribed.
+   * After the call it still gives all that was said on it.
+   */
+  phoneRequest(target: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }): (() => string) | undefined {
+    const call = this.calls.get(target.voiceSessionId);
+    if (
+      call?.sessionChannel !== "phone_call" ||
+      call.providerSessionId !== target.providerSessionId
+    )
+      return;
+    return () => this.buildPhoneCallDelegationInstruction(call, call.open.user?.text);
+  }
+
   private async drainPhoneSpeech(call: ActiveCall, deadline: number): Promise<void> {
     // Allow a return farewell even when the hangup tool arrives after playout.
     // The remote voice can start before its first transcript delta arrives.
