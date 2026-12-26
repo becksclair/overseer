@@ -6360,6 +6360,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(clearOpts?.minClientGeneration !== undefined
         ? { minClientGeneration: clearOpts.minClientGeneration }
         : {}),
+      ...(clearOpts?.isReplaced && { isReplaced: true }),
     });
   };
   type SpokenDesktop = {

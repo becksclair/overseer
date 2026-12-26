@@ -7016,13 +7016,15 @@ export class OpenAiLiveGateway {
     voiceSessionId: string;
     preserveArm?: boolean;
     minClientGeneration?: number;
+    /** A newer capture was uploaded, and nobody cleared anything. */
+    isReplaced?: boolean;
   }): boolean {
-    const minGen = input.minClientGeneration;
+    const { minClientGeneration: minGen, isReplaced } = input;
     // The next connection would say that something was still open.
-    this.leftOver.get(input.voiceSessionId)?.looks.clear(minGen);
+    this.leftOver.get(input.voiceSessionId)?.looks.clear(minGen, isReplaced);
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
-    call.looks.clear(minGen);
+    call.looks.clear(minGen, isReplaced);
     this.clearDesktop(call);
     if (!input.preserveArm && (minGen === undefined || (call.visualArm?.generation ?? -1) < minGen))
       call.visualArm = undefined;

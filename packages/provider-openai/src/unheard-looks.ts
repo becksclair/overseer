@@ -220,12 +220,14 @@ export class UnheardLooks {
   /**
    * All of them, or those that did not come from a capture of `generation` or a later one. What an
    * earlier connection left open goes either way, since nothing says which capture that was. She
-   * still knows what she has read, so what she may repeat stays kept back.
+   * still knows what she has read, so what she may repeat stays kept back. `isReplaced` says that
+   * nobody cleared anything: a newer capture only takes the place of the older ones.
    */
-  clear(generation = Infinity): void {
-    this.#left.clear();
+  clear(generation = Infinity, isReplaced = false): void {
+    if (!isReplaced) this.#left.clear();
+    const without = isReplaced ? Infinity : -Infinity;
     for (const look of this.#looks.values())
-      if ((look.generation ?? -Infinity) < generation) this.letGo(look);
+      if ((look.generation ?? without) < generation) this.letGo(look);
   }
 
   /** For a new connection of the same call: that something is open, and neither question nor answer. */

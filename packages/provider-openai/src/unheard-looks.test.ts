@@ -716,6 +716,40 @@ test("a missed look at a room does not publish what she may repeat of the Mac", 
   expect(looks.begins("assistant")).toBe("mac");
 });
 
+test.each([...KINDS])("is still noted if a newer capture is uploaded (%s)", async (kind) => {
+  const c = await call(kind);
+  const upload = ({ gateway }: typeof c) =>
+    void gateway.clearVisualSnapshot({
+      voiceSessionId: SESSION,
+      preserveArm: true,
+      minClientGeneration: 1,
+      isReplaced: true,
+    });
+  upload(c);
+  c.owner(30_000, 31_000, "What a day.");
+  expect(c.notes()).toHaveLength(1);
+  await turnEnds();
+
+  const other = await call(kind);
+  await other.replace(() => upload(other));
+  upload(other);
+  other.owner(100, 900, "Can you hear me?");
+  expect(other.notes()).toHaveLength(1);
+});
+
+test("an upload ends the note about an older capture", async () => {
+  const c = await call("capture", { generation: 1 });
+  c.gateway.clearVisualSnapshot({
+    voiceSessionId: SESSION,
+    preserveArm: true,
+    minClientGeneration: 2,
+    isReplaced: true,
+  });
+  c.owner(30_000, 31_000, "What a day.");
+  await turnEnds();
+  expect(c.notes()).toEqual([]);
+});
+
 describe("what a look at the computer screen saw, once she has answered the question herself", () => {
   const HERS = "It says 4711 Rosenweg, as far as I know.";
 
