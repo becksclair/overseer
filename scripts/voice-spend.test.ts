@@ -185,7 +185,8 @@ test("the awareness eval starts no conversation once its purpose has spent the l
   );
   const [code, said] = await Promise.all([started.exited, new Response(started.stderr).text()]);
   expect(said).toContain('$0.500 is spent for "baseline"');
-  expect(code).not.toBe(0);
+  // Spoiled for the limit, and not a fault of the run.
+  expect(code).toBe(2);
 });
 
 test("a record from before the columns were added is kept and extended", () => {

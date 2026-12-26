@@ -3,7 +3,26 @@ import { join } from "node:path";
 import { CallRecords } from "../apps/control/src/call-records.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
-import { closeAll, requestsAndCalls, typedOutcome } from "./live-awareness-lab.ts";
+import {
+  closeAll,
+  daemonEnvironment,
+  requestsAndCalls,
+  typedOutcome,
+} from "./live-awareness-lab.ts";
+
+test("her daemon gets no key of a search service, whose searches nothing would book", () => {
+  const environment = daemonEnvironment(
+    { BRAVE_SEARCH_API_KEY: "invented", OVERSEER_WHATSAPP_UNREAD: "1", PATH: "/bin" },
+    { OVERSEER_GOOGLE_PLACES_API_KEY: "invented", OVERSEER_BRAIN_MODEL: "invented-model" },
+    "invented-key",
+  );
+  expect(environment).toMatchObject({
+    PATH: "/bin",
+    OVERSEER_BRAIN_MODEL: "invented-model",
+    OPENAI_API_KEY: "invented-key",
+  });
+  expect(Object.keys(environment).filter((name) => /BRAVE|PLACES|UNREAD/u.test(name))).toEqual([]);
+});
 
 /**
  * An app connection with these cards up one after another. Her work on the message ends once none is

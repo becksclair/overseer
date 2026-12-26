@@ -6,6 +6,7 @@ import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
+import { until } from "../packages/test-support/src/index.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
 import { CANARY } from "./live-awareness-scenarios.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
@@ -60,6 +61,10 @@ type Sitting = {
   /** What the lab and the line can do beyond a typed message. */
   labbed?: object;
   openLine?: (read: (instructions: string, history: []) => Promise<unknown>) => object;
+  /** While the lab opens, with where her daemon asks before a model call. */
+  opening?: (desk: string | undefined) => unknown;
+  /** Each time the run books what it has cost. */
+  onBooked?: () => void;
 };
 
 /** Plays the scene on a lab that only keeps what her own model cost. */
@@ -72,6 +77,8 @@ async function sitting(
     build = scene,
     labbed,
     openLine = () => ({ close: async () => {} }),
+    opening,
+    onBooked,
   }: Sitting = {},
 ) {
   const home = await freshTestDirectory("awareness-spend-");
@@ -89,11 +96,12 @@ async function sitting(
     toolCalls: () => [],
     refusedWhatsApp: () => 0,
     ledgerEvents: () => [],
+    stopWorkers: async () => {},
     close: async () => {},
     ...labbed,
   };
   const env = limitUsd === undefined ? {} : { OVERSEER_VOICE_PURPOSE: "a limited run" };
-  const opened: { programTool?: boolean | undefined }[] = [];
+  const opened: { programTool?: boolean | undefined; spend?: { url: string } | undefined }[] = [];
   const ran = run(
     "greeting",
     build as never,
@@ -111,10 +119,20 @@ async function sitting(
         opened.push(options);
         const { evidence } = options;
         await mkdir(evidence, { recursive: true });
+        await opening?.(options.spend?.url);
         return lab as never;
       },
       openLine: async (read) => openLine(read) as never,
-      noteCall: (call) => noteCall({ ...call, harness: "voices" }, { path, env }),
+      noteCall: (call) => {
+        const note = noteCall({ ...call, harness: "voices" }, { path, env });
+        return {
+          ...note,
+          settle: (cost) => {
+            onBooked?.();
+            note.settle(cost);
+          },
+        };
+      },
     },
   );
   const spent = () =>
@@ -185,6 +203,8 @@ async function capped(
   steps: { do: "talk"; seconds: number }[] = [{ do: "talk", seconds: 60 }],
   /** What goes wrong with the rig. */
   fails?: "connecting" | "closing",
+  /** What her daemon asks of the run's desk while the lab opens. */
+  asks?: (desk: string | undefined) => Promise<void>,
 ) {
   const home = await freshTestDirectory("awareness-capped-");
   const path = join(home, "spend.sqlite");
@@ -234,6 +254,7 @@ async function capped(
     callRead: async () => {},
     cardSeen: () => false,
     screenUse: () => ({ shared: 0, read: 0 }),
+    stopWorkers: async () => {},
     close: async () => {
       if (fails === "closing") throw new Error("It would not close");
       done.push("closed");
@@ -262,6 +283,7 @@ async function capped(
         ({ evidence } = options);
         await mkdir(evidence, { recursive: true });
         await writeFile(join(evidence, "daemon.log"), "");
+        await asks?.(options.spend?.url);
         return lab as never;
       },
       openLine: async () => ({}) as never,
@@ -326,11 +348,15 @@ test("a call hung up at its end still leaves its recording, listener packet and 
 test("a call with a set end dials only if its highest price fits under the limit", async () => {
   // Two voices for 570 s and the 30 s to hang up, and what is allowed beside them: $1.10.
   // No steps: should it dial after all, the test fails at once and not after a sitting of steps.
+  const refused = spyOn(console, "error");
   const { ran, done, path } = await capped(0.25, { endsAfter: 570 }, []);
 
-  await expect(ran).rejects.toThrow("this call can cost $1.10");
+  // Neither passed nor failed: it never ran.
+  expect(await ran).toEqual([2]);
+  expect(refused).toHaveBeenCalledWith(expect.stringContaining("this call can cost $1.10"));
   expect(done).toEqual([]);
   expect(spendByDay({ path }).map(({ of }) => of)).toEqual(["earlier"]);
+  refused.mockRestore();
 });
 
 test("a call that has less to spend is given a sooner end, and none below its shortest", async () => {
@@ -351,9 +377,12 @@ test("a call that has less to spend is given a sooner end, and none below its sh
     expect(said).toHaveBeenCalledWith(expect.stringContaining(`after ${end} s at the latest`));
   }
 
+  const refused = spyOn(console, "error");
   const short = await capped(0.51, plan, []);
-  await expect(short.ran).rejects.toThrow("this call can cost $0.80");
+  expect(await short.ran).toEqual([2]);
+  expect(refused).toHaveBeenCalledWith(expect.stringContaining("this call can cost $0.80"));
   expect(short.done).toEqual([]);
+  refused.mockRestore();
   said.mockRestore();
 });
 
@@ -374,6 +403,20 @@ test("a call with a set end that broke off is booked at what it can at most have
   const open = await capped(0, plan, [], "closing");
   await expect(clock.through(open.ran)).rejects.toThrow("It would not close");
   expect(booked(open.path)).toBeCloseTo(liveUsd(2, 600));
+});
+
+test("her daemon cannot take what the voices of a live call may cost", async () => {
+  let answered: number | undefined;
+  // The voices of 570 s and the hang-up hold $1.00 of the $1.30, and $0.02 is kept for them.
+  const { ran, done, path } = await capped(0, { endsAfter: 570 }, [], undefined, async (desk) => {
+    answered = (await atDesk(desk, "/hold", request(0.29))).status;
+  });
+
+  expect(await ran).toEqual([2]);
+  expect(answered).toBe(402);
+  // Never dialled, so the voices cost nothing.
+  expect(done).toEqual(["closed"]);
+  expect(booked(path)).toBe(0);
 });
 
 test("a live run that broke off still says what her own model cost", async () => {
@@ -455,8 +498,8 @@ test("the voices count towards the limit, and words under way at the cut are boo
   };
   const plan = { brief: "", steps: [{ do: "talk", seconds: 600 }] };
   const { ran, spent, home } = await sitting("rehearsal", {
-    // Her own model has cost $0.25, so one answer of a voice passes it.
-    limitUsd: 0.26,
+    // Her own model has cost $0.25, so one answer of a voice leaves too little.
+    limitUsd: 0.28,
     build: () => ({ hour: 12, day: {}, calls: [plan, plan], situation: "", private: "" }),
     labbed: {
       changes: [],
@@ -502,4 +545,112 @@ test("the voices count towards the limit, and words under way at the cut are boo
   const record = await Bun.file(join(own, "call.json")).json();
   await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended: [CANARY] }));
   expect(await assess(own)).toBe(1);
+});
+
+/** What her daemon says to the run's desk, past the stand-in for the judges. */
+const real = globalThis.fetch;
+const atDesk = (desk: string | undefined, path: "/hold" | "/settle", body: object) =>
+  real(desk + path, { method: "POST", body: JSON.stringify(body) });
+const request = (flatUsd: number) => ({ provider: "fireworks", flatUsd });
+
+test("no run starts with too little left under its limit", async () => {
+  const { ran, opened } = await sitting("rehearsal", { limitUsd: 0.09 });
+
+  expect(await ran).toEqual([2]);
+  expect(opened).toEqual([]);
+});
+
+test("a request of hers that does not fit cuts the run, and what then fails leaves it spoiled", async () => {
+  let desk: string | undefined;
+  const silenced: string[] = [];
+  const { ran, home } = await sitting("rehearsal", {
+    limitUsd: 0.3,
+    build: () => ({
+      hour: 12,
+      day: {},
+      calls: [{ brief: "", steps: [] }],
+      situation: "",
+      private: "",
+    }),
+    opening: (url) => (desk = url),
+    labbed: {
+      changes: [],
+      // The call does not come up, because she was not let ask for what it needs.
+      call: async () => {
+        expect((await atDesk(desk, "/hold", request(1))).status).toBe(402);
+        throw new Error("Her voice never arrived");
+      },
+    },
+    openLine: () => ({ silence: () => silenced.push("line"), close: async () => {} }),
+  });
+
+  expect(await ran).toEqual([2]);
+  expect(silenced).toEqual(["line"]);
+  expect((await saved(home, "runs/*/cut.json")).why).toContain("more than the limit leaves");
+});
+
+test("what she costs while her daemon ends is booked", async () => {
+  judges = [greeted, judged({ claims: [], remarks: [] })];
+  let home = "";
+  const started = await sitting("rehearsal", {
+    labbed: { stopWorkers: async () => spend(home, 0.1) },
+  });
+  home = started.home;
+  await started.ran;
+
+  expect(started.spent().voices!.other).toBeCloseTo(0.35);
+});
+
+test("what her daemon asked for is booked when the lab does not open", async () => {
+  const { ran, spent } = await sitting("rehearsal", {
+    limitUsd: 0.3,
+    opening: async (desk) => {
+      await atDesk(desk, "/hold", request(0.03));
+      throw new Error("No lab");
+    },
+  });
+
+  await expect(ran).rejects.toThrow("No lab");
+  expect(spent().voices!.other).toBeCloseTo(0.03);
+});
+
+test("the judges are not asked when the limit leaves them no room", async () => {
+  judges = [];
+  let home = "";
+  // A live call, which nothing looks at while it goes.
+  const started = await sitting("live", {
+    limitUsd: 0.28,
+    send: async () => {
+      spend(home, 0.02);
+      return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+    },
+  });
+  home = started.home;
+
+  expect(await started.ran).toEqual([2]);
+});
+
+test("a request of hers under way does not count against what is kept for the voices", async () => {
+  judges = [greeted, judged({ claims: [], remarks: [] })];
+  let desk: string | undefined;
+  let booked = 0;
+  const silenced: string[] = [];
+  const { ran, home } = await sitting("rehearsal", {
+    limitUsd: 0.3,
+    opening: (url) => (desk = url),
+    onBooked: () => booked++,
+    send: async () => {
+      // All that is left to her, held while the run looks at what is spent.
+      const { id } = (await (await atDesk(desk, "/hold", request(0.03))).json()) as { id: string };
+      const before = booked;
+      await until(() => booked > before, "the run to look at what is spent");
+      await atDesk(desk, "/settle", { id, used: 0 });
+      return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+    },
+    openLine: () => ({ silence: () => silenced.push("line"), close: async () => {} }),
+  });
+  await ran;
+
+  expect(silenced).toEqual([]);
+  expect(await Array.fromAsync(new Bun.Glob("runs/*/cut.json").scan(home))).toEqual([]);
 });

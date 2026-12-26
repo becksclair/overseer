@@ -225,12 +225,13 @@ export function meterCalls({
       const purpose = env.OVERSEER_VOICE_PURPOSE;
       return limitUsd - (purpose ? spentFor(purpose, path) : meter.usd + held());
     },
-    /** What is spent against the limit, once that leaves no room. */
-    reached() {
+    /** What is spent against the limit, once that leaves no more than `margin`. */
+    reached(margin = 0) {
       if (limitUsd === undefined) return;
       const left = meter.left();
-      if (left <= 0)
-        return `${spentSoFar(limitUsd - left)}, at or over the $${limitUsd.toFixed(2)} limit`;
+      if (left > margin) return;
+      const where = left > 0 ? "too near" : "at or over";
+      return `${spentSoFar(limitUsd - left)}, ${where} the $${limitUsd.toFixed(2)} limit`;
     },
     /** Why no call starts, one that can cost up to `needs` included. */
     refusal(needs = 0) {

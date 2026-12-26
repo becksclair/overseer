@@ -388,6 +388,24 @@ export async function closeAll(closers: (() => unknown)[], daemon?: Pick<Walled,
   await daemon?.exited;
 }
 
+/**
+ * Her daemon's environment from this machine's. The keys of the search services stay out: nothing
+ * books a search made with them, so hers go to OpenAI, where it is booked.
+ */
+export function daemonEnvironment(
+  shell: NodeJS.ProcessEnv,
+  credentials: Record<string, string>,
+  apiKey: string,
+): Record<string, string | undefined> {
+  const {
+    OVERSEER_WHATSAPP_UNREAD: _startup,
+    BRAVE_SEARCH_API_KEY: _search,
+    OVERSEER_GOOGLE_PLACES_API_KEY: _places,
+    ...kept
+  } = { ...selftestEnvironment(shell), ...credentials };
+  return { ...kept, OPENAI_API_KEY: apiKey };
+}
+
 export async function openLab(options: {
   root: string;
   evidence: string;
@@ -404,9 +422,11 @@ export async function openLab(options: {
   clockOffsetMs?: number | undefined;
   /** Her worker may run programs and write files, behind the wall. */
   programTool?: boolean | undefined;
+  /** Where her daemon asks before a model call, on a run with a limit. */
+  spend?: { url: string; port: number } | undefined;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
-  const { connectors = [], clockOffsetMs } = options;
+  const { connectors = [], clockOffsetMs, spend } = options;
   assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
@@ -483,13 +503,13 @@ export async function openLab(options: {
       closers.push(connector.stop);
       await connector.setup(home);
     }
-    const { OVERSEER_WHATSAPP_UNREAD: _startup, ...inherited } = selftestEnvironment(process.env);
     const credentials = await loadSelftestBrainEnv({
       envPath: join(homedir(), ".overseer", "daemon.env"),
     });
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
-    const environment = { ...inherited, ...credentials, OPENAI_API_KEY: apiKey };
+    const environment = daemonEnvironment(process.env, credentials, apiKey);
+    console.log(`  Her model: ${environment.OVERSEER_BRAIN_MODEL ?? "the daemon's default"}`);
     const token = crypto.randomUUID();
     const logPath = join(evidence, "daemon.log");
     const log = await open(logPath, "w", 0o600);
@@ -506,6 +526,8 @@ export async function openLab(options: {
       join(import.meta.dir, "voice-opening-preload.ts"),
       ...(clockOffsetMs ? ["--preload", join(import.meta.dir, "lab-clock.ts")] : []),
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
+      // Last, so that it is asked before anything else sees a request.
+      ...(spend ? ["--preload", join(import.meta.dir, "lab-spend-gate.ts")] : []),
       "apps/control/src/main.ts",
     ];
     const daemon = await spawnWalled({
@@ -517,6 +539,7 @@ export async function openLab(options: {
         memory.port,
         ...connectors.map((connector) => connector.port),
         ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
+        ...(spend ? [spend.port] : []),
       ],
       serves: [port],
       output: log.fd,
@@ -532,6 +555,7 @@ export async function openLab(options: {
         OVERSEER_VOICE_OPENING: opening,
         OVERSEER_DIAGNOSTICS: "1",
         ...(clockOffsetMs && { OVERSEER_LAB_CLOCK_OFFSET_MS: String(clockOffsetMs) }),
+        ...(spend && { OVERSEER_LAB_SPEND_URL: spend.url }),
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : { OVERSEER_RECORD_CALLS_DIR: evidence }),

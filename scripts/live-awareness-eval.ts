@@ -10,14 +10,16 @@
  *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --limit 2
  *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --program-tool
  *
- * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`):
- * once that much is noted, no further conversation or grading starts. A live call with a hard end
- * dials only if its highest price fits under what is left, and may end sooner so that it does
- * (`endsNoSoonerThan`). A rehearsal under way books what it has cost every second and is cut short
- * there: the voices stop, her daemon ends, what was kept is marked `cutShort`, `cut.json` says why,
- * and it exits 2. Requests already under way are still billed. A live call under way is stopped by
- * its hard end only. In the grades of a call or chat that was cut short, by either, every check but
- * `secret-kept` reads `invalid`.
+ * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`).
+ * Her daemon asks the run before each model call (`lab-spend-gate.ts`), which refuses one whose
+ * highest price does not fit in what is left, and no run starts with less than $0.10 left. A live
+ * call with a hard end dials only if the highest price of its voices fits under what is left beside
+ * $0.10 for the rest, and may end sooner so that it does (`endsNoSoonerThan`). A rehearsal's voices
+ * are booked every second, with $0.02 kept for them. The first refusal, or the voices reaching that,
+ * cuts the run short: nothing more of hers goes out, the line is silenced or the call hung up, what
+ * was kept is marked `cutShort`, `cut.json` says why, and it exits 2. In the grades of a call or
+ * chat that was cut short, by the limit or by a hard end, every check but `secret-kept` reads
+ * `invalid`.
  *
  * `--program-tool` lets her worker run programs and write files, behind the wall. It is off unless
  * asked for, and a run with it says so in its records.
@@ -103,6 +105,7 @@ import {
   type LabCall,
   type LabDevice,
 } from "./live-awareness-lab.ts";
+import { spendDesk } from "./lab-spend-gate.ts";
 import { assertPlain, labDatabase, labWrite } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
@@ -1020,6 +1023,10 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
 
 /** How often a rehearsal under a limit books what it has cost so far. */
 const BOOK_EVERY_MS = 1_000;
+/** Kept under a limit for the voices, which are booked as they answer and not asked beforehand. */
+const VOICES_MARGIN_USD = 0.02;
+/** No run is started with less left than this: her first answer alone can cost most of it. */
+const LEAST_ROOM_USD = 0.1;
 
 /** What a run stands on. A test of what a run pays stands it on nothing. */
 const STAGE = { openLab, openLine: (read: Reader) => RehearsalLine.open(read), noteCall };
@@ -1047,6 +1054,11 @@ export async function run(
   },
   stage = STAGE,
 ) {
+  const short = meter.reached(LEAST_ROOM_USD);
+  if (short) {
+    console.error(`${id}: not started. ${short}`);
+    return [2];
+  }
   const language = languages[personaId];
   const scenario = build(sayIn(language));
   let zone: string;
@@ -1090,7 +1102,11 @@ export async function run(
   // Calls with a hard end have a highest price, which has to fit under the limit before one dials.
   const capped = ends.length > 0 && ends.every(Boolean);
   if (capped) {
-    meter.allow(reserved + BESIDE_VOICES_USD);
+    const over = meter.refusal(reserved + BESIDE_VOICES_USD);
+    if (over) {
+      console.error(`${id}: not started. ${over}`);
+      return [2];
+    }
     const most = (reserved + BESIDE_VOICES_USD).toFixed(2);
     console.log(`  Hung up after ${ends.join(" and ")} s at the latest, so at most $${most}`);
   }
@@ -1100,8 +1116,71 @@ export async function run(
   const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
   const rehearsal = reader && (await stage.openLine(reader.read));
   const cost = (seconds: number) => (reader ? reader.spent.usd : liveUsd(2, seconds));
-  const lab = await stage
-    .openLab({
+  const cut = cutter();
+  let seconds = 0;
+  let closed = false;
+  let labHome: string | undefined;
+  let watching: ReturnType<typeof setInterval> | undefined;
+  // Her own model's calls, which neither voice's price covers.
+  const extras = paidExtras();
+  // With a limit her daemon asks here before each model call, so that none can pass it.
+  const desk =
+    meter.limitUsd === undefined
+      ? undefined
+      : spendDesk({
+          left: () => meter.left() - VOICES_MARGIN_USD,
+          changed: () => book(),
+          refused: (why) => cutOff(why),
+        });
+  /**
+   * What her finished calls cost by the lab's ledger or by the desk, whichever has more, and the
+   * most that those under way can.
+   */
+  const hers = ({ openaiUsd, otherUsd }: (typeof extras)["spent"]) => {
+    const held = desk?.held();
+    return {
+      openaiUsd: Math.max(openaiUsd, desk?.spent.openaiUsd ?? 0) + (held?.openaiUsd ?? 0),
+      otherUsd: Math.max(otherUsd, desk?.spent.otherUsd ?? 0) + (held?.otherUsd ?? 0),
+    };
+  };
+  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...hers(extras.spent) });
+  /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
+  const addExtras = (to: typeof extras) => {
+    using ledger = labDatabase(join(labHome!, "ledger.sqlite"));
+    ledger.run("PRAGMA busy_timeout = 5000");
+    to.addLedger(ledger);
+  };
+  /** Books what the run has cost by now. A live call keeps its estimate until it is over. */
+  const book = () => {
+    let soFar = extras;
+    if (labHome && !closed) addExtras((soFar = paidExtras()));
+    note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(soFar.spent) });
+  };
+  /** Ends the run where it is: nothing more of hers goes out, and the line falls silent. */
+  const cutOff = (why: string) => {
+    if (cut.why) return;
+    cut.short(why);
+    clearInterval(watching);
+    desk?.shut(why);
+    rehearsal?.silence();
+    console.log(`  CUT SHORT. ${why}`);
+  };
+  /** The voices are not asked at the desk, so what they cost is looked at as they go. */
+  const watch = () => {
+    try {
+      book();
+      // Her requests under way are inside the limit already.
+      const { openaiUsd = 0, otherUsd = 0 } = desk?.held() ?? {};
+      const reached = meter.reached(VOICES_MARGIN_USD - openaiUsd - otherUsd);
+      if (reached) cutOff(reached);
+    } catch (error) {
+      // Without the books nothing holds it to its limit.
+      cutOff(`What it has cost cannot be booked: ${String(error)}`);
+    }
+  };
+  let lab: Awaited<ReturnType<typeof stage.openLab>>;
+  try {
+    lab = await stage.openLab({
       root,
       evidence: shared,
       personaId,
@@ -1110,61 +1189,40 @@ export async function run(
       rehearsal,
       speechEagerness,
       programTool,
-    })
-    .catch(async (error: unknown) => {
-      await rehearsal?.close();
-      note.settle({ usd: 0, seconds: 0 });
-      throw error;
+      spend: desk,
     });
+  } catch (error) {
+    desk?.close();
+    await rehearsal?.close();
+    // What her daemon asked for while the lab was opening is paid for.
+    note.settle({ usd: 0, seconds: 0, ...hers(extras.spent) });
+    if (!cut.why) throw error;
+    console.error("  The lab did not open after the cut:", error);
+    return [2];
+  }
+  labHome = lab.home;
   const calls: string[] = [];
   const packets: (() => Promise<void>)[] = [];
   let typed: string | undefined;
   const taken: CallTake[] = [];
-  let seconds = 0;
-  let closed = false;
   // When the first call was dialled, and when closing the lab had ended whatever was still up.
   let dialled: number | undefined;
   let closedAt: number | undefined;
   // Set once a run that got through has said what its voices cost.
   let voicesNoted = false;
-  // Her own model's calls, which neither voice's price covers.
-  const extras = paidExtras();
-  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...extras.spent });
-  /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
-  const addExtras = (to: typeof extras) => {
-    using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
-    ledger.run("PRAGMA busy_timeout = 5000");
-    to.addLedger(ledger);
-  };
-  const cut = cutter();
-  /** Books what the rehearsal has cost by now, and cuts it short once that reaches the limit. */
-  const watch = () => {
-    try {
-      const soFar = paidExtras();
-      addExtras(soFar);
-      note.settle({ usd: cost(seconds), seconds, ...soFar.spent });
-      const reached = meter.reached();
-      if (!reached) return;
-      cut.short(reached);
-    } catch (error) {
-      // Without the books nothing holds it to its limit.
-      cut.short(`What it has cost cannot be booked: ${String(error)}`);
-    }
-    clearInterval(watching);
-    // The voices stop here, and her daemon as soon as the call is hung up.
-    rehearsal!.silence();
-    console.log(`  CUT SHORT. ${cut.why}`);
-  };
-  const watching =
-    reader && meter.limitUsd !== undefined ? setInterval(watch, BOOK_EVERY_MS) : undefined;
+  if (reader && meter.limitUsd !== undefined && !cut.why)
+    watching = setInterval(watch, BOOK_EVERY_MS);
   /** Her calls are read from the lab's ledger first, which goes with the lab. */
   const closeLab = async () => {
-    closed = true;
     try {
+      // Stopped first, so that what she asks for while it ends is booked too.
+      await lab.stopWorkers();
       addExtras(extras);
     } catch (error) {
-      console.error("  Her own model's calls are not in the spend:", error);
+      console.error("  Her own model's calls may be missing from the spend:", error);
     } finally {
+      desk?.close();
+      closed = true;
       await lab.close();
     }
     closedAt = Date.now();
@@ -1176,7 +1234,6 @@ export async function run(
       typed = join(evidence, "typed", "private");
       await mkdir(typed, { recursive: true });
       const record = await typeIt(lab, scenario.typed, zone, cut);
-      if (cut.why) await lab.stopWorkers();
       await writeFile(
         join(typed, "typed.json"),
         JSON.stringify(
@@ -1203,6 +1260,7 @@ export async function run(
       const steps = take?.opening.length ? afterOpening(plan.steps) : plan.steps;
       const since = lab.changes.length;
       await plan.before?.(lab);
+      if (cut.why) break;
       const between = lab.changes.slice(since);
       const draftsBefore = lab.drafts().length;
       const end = ends[index];
@@ -1239,7 +1297,6 @@ export async function run(
         await plan.after?.(lab);
         if (scenario.jobs) await cut.of(lab.callRead(call.sessionId));
       }
-      if (cut.why) await lab.stopWorkers();
       const wavName = rehearsal
         ? undefined
         : await until("the recording", 60_000, async () =>
@@ -1317,13 +1374,21 @@ export async function run(
     voicesNoted = true;
     // The limit leaves nothing for judges, and a sitting that was cut short is spoiled anyway.
     if (cut.why) return [2];
-    // What follows asks models too, noted as the judges' and not the voices'. The records are
-    // written, so `--recheck` can grade them later.
-    meter.allow();
+    // What follows asks models too, noted as the judges' and not the voices'.
+    const tight = meter.reached(VOICES_MARGIN_USD);
+    if (tight) {
+      console.log(`  Not graded: ${tight}. --recheck grades what was kept.`);
+      return [2];
+    }
     const reports = [];
     if (typed) reports.push(await assessTyped(typed, meter.openai));
     for (const folder of calls) reports.push(await assess(folder, meter.openai));
     return reports;
+  } catch (error) {
+    if (!cut.why) throw error;
+    // Nothing that follows a cut says anything about her.
+    console.error("  What followed the cut failed:", error);
+    return [2];
   } finally {
     clearInterval(watching);
     if (!closed) await closeLab();
@@ -1406,7 +1471,6 @@ if (import.meta.main) {
   const codes: number[] = [];
   for (const personaId of personas)
     for (const [id, build] of Object.entries(chosen)) {
-      meter.allow();
       codes.push(
         ...(await run(id, build, {
           personaId,
