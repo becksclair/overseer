@@ -28,7 +28,7 @@ export type HeardState = "settled" | "likely" | "unclear" | "raised" | "noted" |
 /** An answer that this gateway did not send, or of which it has nothing in memory any more. */
 export type StoredAnswer = Pick<
   UnheardAnswer,
-  "id" | "about" | "sources" | "request" | "task" | "notesToHer" | "isPending" | "onTold"
+  "id" | "about" | "sources" | "request" | "task" | "notesToHer" | "isPending" | "onTold" | "sentAt"
 > & {
   turns: number;
   states: readonly HeardState[];
@@ -110,7 +110,7 @@ export type UnheardAnswer = {
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;
-  /** When it was sent to her, unless that was on an earlier connection that left no more of it. */
+  /** When it was sent to her, on whichever connection of the call. */
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;

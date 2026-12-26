@@ -4292,6 +4292,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             request: event.commandId && requestOf(event.commandId),
             turns,
             states,
+            sentAt: Date.parse(event.createdAt),
             // The source of a part can be taken back while the rest still runs.
             isPending: isPartOnly
               ? () => !callRecords.unheard(sessionId, callId)?.parts[id]?.includes("settled")
