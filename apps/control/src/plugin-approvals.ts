@@ -944,6 +944,8 @@ export class PluginApprovals {
       ownerReturns?: () => boolean;
       /** Whether what needs no card goes on although the turn is over. */
       goesOn?: () => boolean;
+      /** Waits until no request of the other lane has a card up. If one has, it says so first. */
+      turn?: (signal: AbortSignal, onQueued?: () => void) => Promise<void>;
       /** How far the request has come. A follow-up of Overseer's own does nothing twice. */
       progress?: () => RequestProgress;
       /**
@@ -1001,6 +1003,7 @@ export class PluginApprovals {
       goesAsAsked,
       requestChanged,
       onCard,
+      onQueued,
       outcome: callOutcome,
       ownOutcome,
       signal: callSignal,
@@ -1393,6 +1396,7 @@ export class PluginApprovals {
         const now = screen(display);
         return now === "no_screen" && options.ownerReturns?.() ? "ready" : now;
       };
+      if (options.turn) await options.turn(signal, onQueued);
       const ready = this.#pending.has(session) ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);

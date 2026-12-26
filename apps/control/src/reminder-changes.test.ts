@@ -289,7 +289,7 @@ test.each(["desktop", "android"] as const)(
 test("a request that was never admitted, has ended or gave way to another changes nothing", async () => {
   let newer: DaemonToolScope | undefined;
   await using fixture = toolService(
-    { activeToolDispatch: () => newer ?? fixture.scope("owner") },
+    { activeToolDispatches: () => [newer ?? fixture.scope("owner")] },
     "Delete the vet",
   );
   await fixture.connect("owner", "desktop");

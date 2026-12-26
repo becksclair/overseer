@@ -67,7 +67,8 @@ function setup(options: ControlServiceOptions = {}) {
     afterCommit(command, _result, scope) {
       if (scope) scopes.set(command.sessionId, scope);
     },
-    activeToolDispatch: (sessionId) => scopes.get(sessionId),
+    activeToolDispatches: (sessionId) =>
+      [scopes.get(sessionId)].filter((scope) => scope !== undefined),
     procedureDiscovery: procedureDiscovery(workspace),
     ...options,
   });

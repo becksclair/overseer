@@ -8,6 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { CodingWorkerHost } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
+import { inBothLanes } from "./test-support.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -182,10 +183,10 @@ async function everything(from: From) {
         }),
         spoke() {},
       },
-      nodeRepl: {
+      nodeRepl: inBothLanes({
         available: true,
         bind: (input: never) => recorded(repl.bind(input)?.tools),
-      } as never,
+      }) as never,
       brainSubagents: {
         bind: (input: never) => recorded(workers.bind(input).tools),
       } as never,

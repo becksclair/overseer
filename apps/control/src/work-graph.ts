@@ -56,6 +56,8 @@ export type WorkGraphSnapshot = {
 
 export type WorkGraphForegroundTaskInput = {
   taskId: string;
+  /** The thread that works on it. Its helpers are of the same one. */
+  thread?: number;
   label?: string;
   instruction?: string;
   state: WorkNodeState;
@@ -83,6 +85,8 @@ export type WorkGraphSubagentInput = {
   /** Explicit foreground/background flag; omitted derives from generation and status. */
   foreground?: boolean;
   threadGeneration?: number;
+  /** The thread that started it. */
+  thread?: number;
   waitingReason?: string;
   summary?: string;
   plugins?: readonly string[];
@@ -160,6 +164,8 @@ export type WorkGraphDraftInput = {
 };
 
 export type WorkGraphNodeReplInput = {
+  /** The thread that uses it, as each has a kernel of its own. */
+  thread?: number;
   running?: boolean;
   activeCallTitle?: string;
   startedAt?: string;
@@ -203,7 +209,8 @@ export type WorkGraphSources = {
     "errandId" | "goal" | "state" | "createdAt" | "updatedAt"
   >[];
   getThreadGeneration?: (sessionId: string) => number | null;
-  getForegroundTask?: (sessionId: string) => WorkGraphForegroundTaskInput | null | undefined;
+  /** At most one for each lane. What calls ask for is first. */
+  listForegroundTasks?: (sessionId: string) => readonly WorkGraphForegroundTaskInput[];
   listSubagents?: (
     sessionId: string,
     threadGeneration?: number,
@@ -212,7 +219,7 @@ export type WorkGraphSources = {
   listRoutineRuns?: () => readonly WorkGraphRoutineRunInput[];
   listPendingApprovals?: (sessionId: string) => readonly WorkGraphApprovalInput[];
   listPendingDrafts?: (sessionId: string) => readonly WorkGraphDraftInput[];
-  getNodeReplStatus?: (sessionId: string) => WorkGraphNodeReplInput | null | undefined;
+  listNodeRepls?: (sessionId: string) => readonly WorkGraphNodeReplInput[];
 };
 
 export type WorkGraphProjectorOptions = {
@@ -445,15 +452,17 @@ export class WorkGraphProjector {
     const rootId = `session:${sessionId}`;
     const threadGeneration = sources.getThreadGeneration?.(sessionId) ?? null;
 
-    const foregroundInput = sources.getForegroundTask?.(sessionId) ?? undefined;
-    const foregroundTaskId = foregroundInput ? `task:${foregroundInput.taskId}` : null;
-    const foregroundTaskActive =
-      foregroundInput !== undefined && ACTIVE_STATES.has(foregroundInput.state);
-    const activeForegroundTaskId = foregroundTaskActive ? foregroundTaskId : null;
+    const foregroundInputs = sources.listForegroundTasks?.(sessionId) ?? [];
+    const activeInputs = foregroundInputs.filter(({ state }) => ACTIVE_STATES.has(state));
+    /** What a node belongs under: the request of its thread, or the first one if none is known. */
+    const requestNode = (thread?: number) => {
+      const request = activeInputs.find((input) => thread === undefined || input.thread === thread);
+      return request ? `task:${request.taskId}` : rootId;
+    };
 
     const childNodes: WorkGraphNode[] = [];
 
-    if (foregroundInput) {
+    for (const foregroundInput of foregroundInputs) {
       childNodes.push({
         id: `task:${foregroundInput.taskId}`,
         parentId: rootId,
@@ -508,8 +517,7 @@ export class WorkGraphProjector {
       subagentOwnership.set(nodeId, ownership);
       childNodes.push({
         id: nodeId,
-        parentId:
-          ownership === "foreground" && activeForegroundTaskId ? activeForegroundTaskId : rootId,
+        parentId: ownership === "foreground" ? requestNode(input.thread) : rootId,
         kind: "subagent",
         label: input.taskName || input.agentId,
         ownership,
@@ -530,10 +538,8 @@ export class WorkGraphProjector {
     const parentForOwner = (subagentId?: string, taskId?: string): string => {
       if (subagentId !== undefined && subagentOwnership.has(`subagent:${subagentId}`))
         return `subagent:${subagentId}`;
-      if (taskId !== undefined && foregroundInput?.taskId === taskId) return `task:${taskId}`;
-      if (subagentId === undefined && taskId === undefined && activeForegroundTaskId)
-        return activeForegroundTaskId;
-      return rootId;
+      if (foregroundInputs.some((input) => input.taskId === taskId)) return `task:${taskId}`;
+      return subagentId === undefined && taskId === undefined ? requestNode() : rootId;
     };
 
     const ownershipOfParent = (parentId: string): WorkNodeOwnership => {
@@ -584,11 +590,11 @@ export class WorkGraphProjector {
       });
     }
 
-    const nodeRepl = sources.getNodeReplStatus?.(sessionId) ?? undefined;
-    if (nodeRepl && (nodeRepl.running || nodeRepl.activeCallTitle)) {
+    for (const nodeRepl of sources.listNodeRepls?.(sessionId) ?? []) {
+      if (!nodeRepl.running && !nodeRepl.activeCallTitle) continue;
       childNodes.push({
-        id: `node_repl:${sessionId}`,
-        parentId: activeForegroundTaskId ?? rootId,
+        id: `node_repl:${nodeRepl.thread === undefined ? "" : `${nodeRepl.thread}:`}${sessionId}`,
+        parentId: requestNode(nodeRepl.thread),
         kind: "node_repl",
         label: nodeRepl.activeCallTitle ?? "Node REPL",
         ownership: "foreground",
@@ -666,7 +672,7 @@ export class WorkGraphProjector {
     );
     const rootState: WorkNodeState = rootBlocked ? "blocked" : rootRunning ? "running" : "idle";
     const rootWaitingReason = rootBlocked
-      ? (foregroundInput?.waitingReason ??
+      ? (foregroundInputs.find(({ waitingReason }) => waitingReason)?.waitingReason ??
         (approvals.length > 0
           ? "Waiting for owner approval"
           : drafts.length > 0
@@ -728,7 +734,7 @@ export class WorkGraphProjector {
       waitingCount: workNodes.filter((node) => node.state === "waiting" || node.state === "blocked")
         .length,
       backgroundCount: ordered.filter((node) => node.ownership === "background").length,
-      foregroundTaskId: foregroundTaskActive ? foregroundInput.taskId : null,
+      foregroundTaskId: activeInputs[0]?.taskId ?? null,
     };
 
     return { threadGeneration, nodes: ordered, summary };

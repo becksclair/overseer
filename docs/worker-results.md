@@ -403,8 +403,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 | Coding job in T3 Code | A `coding:` row from its first instruction, then an inbox item as above |
 | Message from a caller | Not told by her. It reaches the chat with the caller's exact words      |
 
-- **One turn, no task.** Once the operator is free, she gets everything of that conversation that is
-  untold at that moment, so jobs that end close together share a turn. No waiting time decides that.
+- **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets
+  everything of that conversation that is untold at that moment, so jobs that end close together
+  share a turn. No waiting time decides that.
   Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
   owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
@@ -412,8 +413,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **Who knows the report.** She writes on the work thread, which receives the full reports it may
   read, including references and corrections. Only those reports count as given to that thread.
   When the chat has its own thread, it keeps its own record of which reports it has received.
-  If a typed request interrupts her, she answers it first. The report stays in the conversation.
-  The instructions for using the writing tool apply only to her writing turn. When she resumes,
+  If a typed request interrupts her, she answers it first. In the chat that begins at once, without
+  waiting for her turn to end. The report stays in the conversation. The instructions for using the writing tool apply only to her writing turn. When she resumes,
   she gets the full report for each open result, even if her thread already has it. The owner
   cannot see these background reports. Alongside each interrupted report she gets her answers
   since the interruption, with the same omissions and sources as chat history. If the separate
@@ -438,7 +439,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **Two minutes at most.** An outcome waits no longer than that for other work, for a call on another
   device or because she was interrupted, however often. The owner then gets it as it is, with an alert.
   Nothing begins that time anew except a restart. A card can hold the operator for days, so nothing
-  waits with one at all, whichever came first.
+  waits with one at all, whichever came first. A card in the chat does not hold her up: she writes on
+  the other thread.
 - **The owner comes first.** A message, a call, a Reset or the switch ends her turn, and so does a
   request from somebody else who is on the line. What she has not posted stays untold.
 - **During a call.** A call in the conversation of the job is told of a worker's result in the
