@@ -9563,16 +9563,26 @@ export class OpenAiLiveGateway {
         ...(alsoOpen.length && { isMoreOpen: true }),
       });
     // The step and the names can be any words. For all else a token has two bytes or more.
+    // They are measured as they are sent, since the quotes and line breaks in them get longer.
+    const excess = (count: number, text: string) => {
+      const asSent = [text, ...running.slice(0, count)].map((words) => JSON.stringify(words));
+      return Math.ceil(byteLength(worded(count, text) + asSent.join("")) / 2) - APPEND_TOKENS;
+    };
     // First the count, then the step, then as many names as still fit.
-    const room = roomWithin(worded(0));
-    const [start = "", more] = splitText(step?.text ?? "", room);
-    const text = more
-      ? `${splitText(start, room - byteLength(`… ${cutShort}`))[0]!.trimEnd()}… ${cutShort}`
-      : start;
+    const whole = waitsFor === "answer" ? "" : (step?.text ?? "");
+    let limit = Math.min(byteLength(whole), APPEND_TOKENS);
+    const cut = () => {
+      const [start = "", more] = splitText(whole, limit);
+      return more ? `${start.trimEnd()}… ${cutShort}` : start;
+    };
+    let text = cut();
+    for (let over = excess(0, text); over > 0 && limit > 0; over = excess(0, text)) {
+      // One byte is sent as six at most, so this never takes away more than it has to.
+      limit -= Math.ceil(over / 6);
+      text = cut();
+    }
     let named = running.length;
-    const tokens = () =>
-      byteLength(worded(named, text) + text + running.slice(0, named).join("")) / 2;
-    while (named && tokens() > APPEND_TOKENS) named -= 1;
+    while (named && excess(named, text) > 0) named -= 1;
     const cue = isSound ? busySound : worded(named, text);
     this.noteOpen(call, "thinking", alsoOpen, noop);
     const sources = active ? joinSources([active.sources, helpers?.sources ?? []]) : [];

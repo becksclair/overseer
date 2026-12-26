@@ -230,7 +230,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     That names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,
     those given after words of someone else were read, and those that do not fit into the cue are
-    counted. The latest step is cut short before the count is left out. While something else runs than
+    counted. A name can still quote a shared invite or note, so names stand between marks as data, the
+    way they do in the list of open work. The latest step is cut short before the count is left out. While something else runs than
     what she waits for, the cue says neither.
     If a part is open then, the judge reads whether they still lack it and would mind hearing it. If
     they would not, the part takes the place of that cue, once. If she passes it over and it is still
