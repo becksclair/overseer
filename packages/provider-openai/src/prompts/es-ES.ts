@@ -449,7 +449,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     completedWrapUpThinking:
       "Si el resultado termina con una pregunta de cierre para quien llama, da el resultado, incluido cuándo surte efecto, y haz esa única pregunta. Termina tu turno en la pregunta y espera en silencio. Si rechaza, di solo una despedida breve. Si pide otra cosa, ayúdala con eso.",
     completedInChat:
-      "La respuesta escrita queda en el chat aunque ella pase a otra cosa. Puede que aún no sepa si algo ha salido mal o si le queda algo por hacer.",
+      "La respuesta escrita queda en el chat aunque ella pase a otra cosa. Si algo ha salido mal o le queda algo por hacer, puede que aún no lo sepa.",
     completedDefault: "Ya está.",
     failedWithReason: (reason) =>
       `Ha fallado y no se volverá a intentar. Motivo indicado: ${reason}`,

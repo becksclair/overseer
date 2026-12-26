@@ -767,7 +767,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     completedWrapUpThinking:
       "If the result ends with a wrap-up question for the caller, give the result, including when it takes effect, and ask that one question. End your turn on the question and wait silently. If the caller declines, say only a brief goodbye. If they ask for something else, help with that.",
     completedInChat:
-      "The written answer stays in her chat even if she moves on. She may not know yet if anything went wrong or there’s something she still needs to do.",
+      "The written answer stays in her chat even if she moves on. If anything went wrong or there’s something she still needs to do, she may not know yet.",
     completedDefault: "It is done.",
     failedWithReason: (reason) =>
       `It failed, and it will not be tried again. The reason given: ${reason}`,
