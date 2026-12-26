@@ -1455,14 +1455,18 @@ sender of a mail you answer. A first name is enough if nobody else in your chats
 else, such as "Mum", the card tells you when sending will also save that address for the name in
 that plugin. Older apps that cannot show the notice approve only the one send.
 
+If the same text went to the same address earlier in this conversation, or might have gone,
+you get a card before it goes again. This holds across calls, typed requests and restarts.
+
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
 
 "Read Ilse's mail and tell her: yes, Tuesday works" needs no card either.
 
 If Kate has already seen outside text, such as unread messages at the start of a call, Overseer checks
-the proposed message against your own words. It also checks if you speak again before sending. New
-speech during the check triggers one more check with your latest words. If the result is still
+the proposed message against your own words. It also checks when Kate gives a multi-part name,
+since a search by full name can hide someone with the same first name, and when you speak again
+before sending. New speech during the check triggers one more check with your latest words. If the result is still
 unsettled, you get a card. On speakerphone, Overseer cannot tell who spoke into the microphone.
 
 This check is on by default and uses OpenAI's metered Responses API with `gpt-6-luna` and

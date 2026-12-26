@@ -152,7 +152,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
-import { statementKey, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
+import { needsNameCheck, statementKey, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -7944,7 +7944,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             };
             const hasAdded = words.additions !== additions || words.hasNewSpeech;
             if (!allowVoicePlugins && words.additions) return changed;
-            if (!attempt && !hasAdded && clean.has(statementKey(message))) return stillCurrent;
+            if (!attempt && !hasAdded && !needsNameCheck(to) && clean.has(statementKey(message)))
+              return stillCurrent;
             const verdict = await options.judgeAskedMessage?.({
               instruction: words.instruction,
               tool: "send_message",
@@ -7955,6 +7956,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!stillCurrent()) continue;
             if (verdict === "aligned") return stillCurrent;
             if (hasAdded || attempt) return changed;
+            if (needsNameCheck(to)) return "I couldn't confirm the full name from your request.";
             return "Kate had read something before that is not from you.";
           }
           return changed;

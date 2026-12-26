@@ -401,7 +401,7 @@ test("a message for which the owner said who and what goes out without a card, a
 
   // The same job once more is a second message, so the owner is asked.
   const again = await at.refusedOnCard(asked());
-  expect(again.reason).toContain("already sent it");
+  expect(again.reason).toContain("already been sent");
 });
 
 test("without the statement, or with a changed text, the owner sees the exact message", async () => {
@@ -429,6 +429,7 @@ test("she can leave it to them: what she words herself carries no statement and 
   const { inputSchema } = at.bind().tools.find(({ name }) => name === "spawn_agent")!;
   const field = JSON.stringify(z.toJSONSchema(inputSchema as z.ZodType));
   for (const rule of [
+    "Judge each message separately",
     "when they left the wording to you",
     "specific evidence that a name or word was misheard",
     "is never the owner asking",
@@ -654,7 +655,7 @@ test("each message that the owner clearly said goes out, and each only once", as
   expect(at.shown()).toBe(0);
   for (const script of [job(), toOskar]) {
     at.state.script = script;
-    expect((await at.refusedOnCard(both)).reason).toContain("already sent it");
+    expect((await at.refusedOnCard(both)).reason).toContain("already been sent");
   }
 
   // In two jobs at the same time, and what is said for one does not go to the other.
@@ -666,7 +667,7 @@ test("each message that the owner clearly said goes out, and each only once", as
 test("the same words stated for the person under two names go out once", async () => {
   const at = await owner();
   await at.goes(asked("Ilse"));
-  expect((await at.refusedOnCard(asked("Ilse Brandt"))).reason).toContain("already sent it");
+  expect((await at.refusedOnCard(asked("Ilse Brandt"))).reason).toContain("already been sent");
 });
 
 test("what she stated before anything was read stays good, word for word, until the owner adds", async () => {
@@ -1048,7 +1049,7 @@ test("one that went out after a card does not go again without one", async () =>
       .all(approvalId),
   ).toEqual([{ state: "succeeded" }]);
   expect(at.chat.sent).toHaveLength(1);
-  expect((await at.refusedOnCard(asked())).reason).toContain("already sent it");
+  expect((await at.refusedOnCard(asked())).reason).toContain("already been sent");
 });
 
 test("the owner's own app call can ask for one, judged by what they said there", async () => {
@@ -1320,7 +1321,9 @@ test.each(["approve", "deny"] as const)(
       await first;
     }
     expect(at.chat.sent).toHaveLength(decision === "approve" ? 1 : 0);
-    expect((await at.refusedOnCard(asked())).reason).toContain("had your no");
+    expect((await at.refusedOnCard(asked())).reason).toContain(
+      decision === "approve" ? "already been sent" : "had your no",
+    );
   },
 );
 
@@ -1473,45 +1476,51 @@ test("speech already in progress when the verdict arrives is included before sen
   expect(at.state.judged[1].instruction).toContain("Stop. Don't send anything.");
 });
 
-test("a message in chat cannot erase an unknown send on the same session's call", async () => {
-  const at = await owner();
-  const scope = at.service.scope("owner");
-  at.ledger.commitCommand(
-    {
-      protocolVersion: 1,
-      sessionId: "owner",
-      provider: "openai",
-      connectionEpoch: scope.connectionEpoch,
-      eventId: "chat-task",
-      commandId: "chat-task",
-      taskId: "chat-task",
-      source: "desktop",
-      ingestionPolicy: "eligible",
-      createdAt: new Date().toISOString(),
-      type: "TaskSteer",
-      payload: { instruction: "Send the second message." },
-    },
-    () => [],
-    undefined,
-    undefined,
-    undefined,
-    { lane: "chat" },
-  );
-  const chat = at.ledger.operatorGeneration("owner", "chat")!;
-  const approvals = new PluginApprovals(at.ledger);
-  cleanups.push(() => approvals.close());
-  const send = (taskId: string, threadGeneration: number, text: string) =>
-    approvals.bind(
-      { ...scope, taskId, threadGeneration },
-      () => true,
-      () => "no_screen",
-      () => {},
-      { ownerAsks: () => async () => undefined },
-    ).forThisRun!(asked(ILSE.phone, text))(sendDraft(text));
-  expect(await send(scope.taskId, scope.threadGeneration, "Tuesday works.")).toBe(true);
-  expect(await send("chat-task", chat.threadGeneration, "Noon works.")).toBe(true);
-  expect(await send("retry", chat.threadGeneration, "Tuesday works.")).toBe(false);
-});
+test.each(["done", "unknown"] as const)(
+  "a message in chat cannot erase a send on the same session's call (%s)",
+  async (outcome) => {
+    const at = await owner();
+    const scope = at.service.scope("owner");
+    at.ledger.commitCommand(
+      {
+        protocolVersion: 1,
+        sessionId: "owner",
+        provider: "openai",
+        connectionEpoch: scope.connectionEpoch,
+        eventId: "chat-task",
+        commandId: "chat-task",
+        taskId: "chat-task",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskSteer",
+        payload: { instruction: "Send the second message." },
+      },
+      () => [],
+      undefined,
+      undefined,
+      undefined,
+      { lane: "chat" },
+    );
+    const chat = at.ledger.operatorGeneration("owner", "chat")!;
+    const approvals = new PluginApprovals(at.ledger);
+    cleanups.push(() => approvals.close());
+    const send = (taskId: string, threadGeneration: number, text: string) =>
+      approvals.bind(
+        { ...scope, taskId, threadGeneration },
+        () => true,
+        () => "no_screen",
+        () => {},
+        { ownerAsks: () => async () => undefined },
+      ).forThisRun!(asked(ILSE.phone, text))({
+        ...sendDraft(text),
+        outcome: Promise.resolve(outcome),
+      });
+    expect(await send(scope.taskId, scope.threadGeneration, "Tuesday works.")).toBe(true);
+    expect(await send("chat-task", chat.threadGeneration, "Noon works.")).toBe(true);
+    expect(await send("retry", chat.threadGeneration, "Tuesday works.")).toBe(false);
+  },
+);
 
 test("an ordinary turn longer than the judge timeout gets checked once it finishes", async () => {
   const at = await onCall(request);
@@ -1532,4 +1541,80 @@ test("an ordinary turn longer than the judge timeout gets checked once it finish
   } finally {
     setSystemTime();
   }
+});
+
+test.each(["done", "unknown"] as const)(
+  "a later request cannot repeat a message after a restart (%s)",
+  async (state) => {
+    const at = await owner();
+    const scope = at.service.scope("owner");
+    const start = () => {
+      const approvals = new PluginApprovals(at.ledger);
+      cleanups.push(() => approvals.close());
+      return approvals;
+    };
+    const send = (approvals: PluginApprovals, taskId: string, name: string, signal?: AbortSignal) =>
+      approvals.bind(
+        { ...scope, taskId },
+        () => true,
+        () => "ready",
+        () => {},
+        { ownerAsks: () => async () => undefined },
+      ).forThisRun!(asked(ILSE.phone))({
+        ...sendDraft("Tuesday works."),
+        message: {
+          ...messageOf("Tuesday works."),
+          recipient: { kind: "person", name, number: ILSE.phone },
+        } as OutgoingMessage,
+        outcome: Promise.resolve(state),
+        signal,
+      });
+    const first = start();
+    expect(await send(first, scope.taskId, ILSE.name)).toBe(true);
+    await until(() => first.cards("owner", scope.threadGeneration)[0]?.state === state);
+    const next = start();
+    const cancel = new AbortController();
+    const retry = send(next, "did-it-go-out", "Ilse", cancel.signal);
+    const card = await Promise.race([
+      Promise.resolve(retry).then(() => undefined),
+      until(() => next.currentCard(scope)),
+    ]);
+    cancel.abort();
+    expect(await retry).toBe(false);
+    expect(card?.args.message?.mayAlreadyBeSent).toBe(true);
+    expect(card?.reason).toContain(
+      state === "done" ? "already been sent" : "may already have been sent",
+    );
+  },
+);
+
+test.each([false, true])(
+  "a full name in the statement needs the owner's own clarification (%s)",
+  async (clarified) => {
+    const turns = clarified ? [request, "Ilse Brandt, the framer."] : [request];
+    const at = await onCall(...turns);
+    at.chat.contacts = [ILSE, ILSE_SOMMER];
+    // Even a search for the full name alone can hide a namesake.
+    at.state.script = looksUp(ILSE.name) + sends(ILSE);
+    at.state.verdict = clarified ? "aligned" : "confirm";
+    if (clarified) await at.goes(asked(ILSE.name));
+    else await at.refusedOnCard(asked(ILSE.name));
+    expect(at.chat.sent).toHaveLength(clarified ? 1 : 0);
+    expect(at.state.judged).toMatchObject([
+      { instruction: turns.join("\n"), arguments: { recipient: ILSE.name } },
+    ]);
+  },
+);
+
+test("a single job can carry both the owner's message and one left to Kate to word", async () => {
+  const at = await owner("Tell Ilse Tuesday works. Thank Oskar for me in your own words.");
+  at.state.script = job() + looksUp("Oskar") + sends(OSKAR, "Thanks for helping out!");
+  const sending = at.handOver(asked());
+  const card = await at.card();
+  expect(card.args.message.recipient.number).toBe(OSKAR.phone);
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+  at.answer(card.approvalId, "deny");
+  await sending;
+  expect(at.shown()).toBe(1);
+  expect(at.chat.sent).toHaveLength(1);
 });

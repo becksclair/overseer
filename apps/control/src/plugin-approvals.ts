@@ -25,6 +25,7 @@ import type { ReviewedFiles } from "./message-review.ts";
 import {
   AskedMessages,
   contentKey,
+  deliveredText,
   recipientKeys,
   statementKey,
   type AskedDoubt,
@@ -372,7 +373,10 @@ function matchesOf(
   if (!message) return subject ? saved : [fingerprint({ args })];
   // These two tell of the draft's past and of its cleaning, not what the message is.
   const content = { ...message, hiddenCharacters: undefined, mayAlreadyBeSent: undefined };
-  return [...saved, fingerprint({ content })];
+  // The exact content stays last so that ledgers from before the address keys still match.
+  const text = deliveredText(message);
+  const deliveries = recipientKeys(message).map((recipient) => fingerprint({ recipient, text }));
+  return [...saved, ...deliveries, fingerprint({ content })];
 }
 
 function recipients(message: OutgoingMessage): string | undefined {
@@ -644,7 +648,7 @@ export class PluginApprovals {
       if (
         message &&
         draft &&
-        contentKey(draft) === contentKey(message) &&
+        deliveredText(draft) === deliveredText(message) &&
         shareOne(recipientKeys(draft), recipientKeys(message))
       )
         return true;
@@ -881,6 +885,18 @@ export class PluginApprovals {
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const to = message && recipients(message);
       const matches = matchesOf(subject, message, toolArgs);
+      // A new task, a renamed contact or another send tool does not undo a delivery.
+      // A saved draft ID alone is insufficient: the owner may have changed the text.
+      const deliveries = message ? matches.slice(subject ? 1 : 0) : [];
+      const earlierDelivery = (cards: readonly OwnerCard[]) => {
+        let possible = false;
+        for (const card of cards) {
+          if (!card.sendsMessage || !shareOne(card.matches, deliveries)) continue;
+          if (card.state === "done") return "done";
+          if (isUnclear(card) || card.state === "approved") possible = true;
+        }
+        return possible ? "possible" : undefined;
+      };
       const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined") => {
         if (tool.annotations?.readOnlyHint === true) return;
@@ -976,8 +992,13 @@ export class PluginApprovals {
         // The owner's words do not outlast the request that they started.
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
-        if (!doubt && mayBeDone(asksFor, this.#everywhere(session)))
-          doubt = "Nobody knows whether an earlier try sent it.";
+        if (!doubt) {
+          const tries = this.#everywhere(session);
+          if (earlierDelivery(tries) || mayBeDone(asksFor, tries))
+            doubt = options.spanish
+              ? "Comprueba si quieres volver a enviarlo."
+              : "Check whether you want to send this again.";
+        }
         if (!doubt) doubt = this.#claim(scope, message, stated.asked, true, callOutcome);
         if (!doubt) {
           const now = Date.now();
@@ -1062,11 +1083,15 @@ export class PluginApprovals {
           ...candidate.args,
           ...(message && { message: { ...message, mayAlreadyBeSent: true } }),
         },
-        reason: same
-          ? candidate.reason
-          : message && options.spanish
-            ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
-            : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
+        reason: stated
+          ? options.spanish
+            ? `${candidate.reason} ${done ? "Este mensaje ya se envió." : "Puede que este mensaje ya se haya enviado."}`
+            : `${candidate.reason} This message ${done ? "has already been sent" : "may already have been sent"} to this person.`
+          : same
+            ? candidate.reason
+            : message && options.spanish
+              ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
+              : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
       });
       // Each can be due while the card is up, so all have to fit.
       const [first, repeat, done] = [candidate, repeated(false), repeated(true)].map((version) => {
@@ -1082,6 +1107,10 @@ export class PluginApprovals {
       const says = { ...shown, matches: matches.slice(-1) };
       const version = () => {
         const tries = this.#before(shown);
+        if (stated) {
+          const earlier = earlierDelivery(tries);
+          if (earlier) return earlier === "done" ? done : repeat;
+        }
         const isDoneSince = tries.some(
           (other) => other.state === "done" && !wasDone.has(other) && isSame(other, says),
         );
