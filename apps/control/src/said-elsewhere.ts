@@ -276,7 +276,7 @@ const STATE_NOTES = {
 export type Failure = { taskId: string; code: string | null; message: string };
 /** The codes of requests that Overseer ended before the Brain had anything of them. */
 const UNSENT = ["operator_unavailable", "operator_rejected"];
-export const wasSent = ({ code }: Failure) => code === null || !UNSENT.includes(code);
+export const wasSent = ({ code }: Pick<Failure, "code">) => code === null || !UNSENT.includes(code);
 /** The words of a typed request that its own thread does not have. */
 const NEVER_ARRIVED = (event: string) => `(${event}.event_type = 'TaskAccepted' AND EXISTS (
   SELECT 1 FROM session_events failed INDEXED BY session_events_task_projection

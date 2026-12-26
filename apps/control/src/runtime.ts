@@ -174,6 +174,7 @@ import {
   readSaidElsewhere,
   readTypedElsewhere,
   signedOnly,
+  wasSent,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
@@ -234,6 +235,7 @@ import {
   voiceTurnId,
   voiceTurnLeg,
   type VoiceSettings,
+  type LateOutcomeCandidate,
   type SessionCall,
   areNamed,
   asCarried,
@@ -4010,14 +4012,62 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
     if (privateVoiceSession(input.voiceSessionId)) return;
     try {
-      service.tryAutomaticLateOutcomeReentry(input);
+      if (!service.tryAutomaticLateOutcomeReentry(input)) tellCallUp(input);
     } catch (error) {
       options.onError?.(error);
     }
   };
 
-  const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {
+  /**
+   * The app speaks a late result only if nobody has said anything since the call that it is from.
+   * Otherwise the call that is up now hears of it as news, at the next pause.
+   */
+  const tellCallUp = ({
+    voiceSessionId,
+    candidateId,
+    taskId: ended,
+  }: Pick<LateOutcomeCandidate, "voiceSessionId" | "candidateId" | "taskId">) => {
+    const connection = openAiConnections.get(voiceSessionId);
+    const candidate = ledger.lateOutcomeCandidate(candidateId);
+    const commandId = ledger.delegationForTask(voiceSessionId, ended)?.commandId;
+    const binding = ledger.operatorGeneration(voiceSessionId);
+    if (
+      !takesNews(connection) ||
+      candidate?.state !== "hidden" ||
+      candidate.expectedThreadGeneration !== binding?.threadGeneration ||
+      candidate.expectedContextEpoch !== binding.contextEpoch ||
+      !commandId ||
+      sessionTrustTier(voiceSessionId) !== "owner" ||
+      ledger.isAskedByCaller(commandId) ||
+      // What the owner cancelled is no news to them.
+      ledger.taskCancelRequested(voiceSessionId, ended)
+    )
+      return;
+    const { earlierWorkEnded } = controlPrompts(sessionLocale(voiceSessionId));
+    const work = {
+      request: ledger.taskDispatchForCommand(commandId)?.instruction ?? "",
+      outcome: candidate.information,
+    };
+    const isTold = options.openAiRealtime?.noteWatch?.({
+      voiceSessionId,
+      providerSessionId: connection.providerSessionId,
+      key: `earlier-work:${ended}`,
+      brief: earlierWorkEnded(work),
+      sources: recordedSources(ledger.database, voiceSessionId, ended),
+      restsOn: { tasks: [ended] },
+      bare: true,
+      toSay: () => earlierWorkEnded(work, true),
+    });
+    if (isTold) ledger.presentedLateOutcome(candidateId);
+  };
+
+  const drainHiddenLateOutcomesForActiveCall = (
+    sessionId: string,
+    connectionEpoch: number,
+    after = 0,
+  ) => {
     for (const candidate of ledger.hiddenLateOutcomeReentries(sessionId)) {
+      if (candidate.terminalEventSequence <= after) continue;
       const closedCall = closedOpenAiCalls.get(candidate.providerSessionId);
       if (!closedCall) continue;
       const { providerSessionId: _providerSessionId, ...rest } = candidate;
@@ -4062,6 +4112,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       "forVoice" in event.payload ? event.payload.forVoice : undefined,
     );
 
+  /**
+   * Why work has no result, for a later call to hear. Only the owner's own call hears it, about what
+   * they asked for themself, and only if the sources of the work are named. Without a reason it is
+   * still told that the work ended.
+   */
+  const lateReason = (event: EventEnvelope, commandId: string): string | undefined => {
+    if (event.type !== "TaskFailed" && event.type !== "TaskCancelled") return;
+    const { sessionId } = event;
+    if (!isPrivateConversation(sessionId) || ledger.isAskedByCaller(commandId)) return;
+    const isStopped = event.type === "TaskCancelled";
+    if (
+      (isStopped || wasSent(event.payload)) &&
+      !areNamed(recordedSources(ledger.database, sessionId, event.taskId!))
+    )
+      return;
+    if (isStopped) return event.payload.reason;
+    const { code, message } = event.payload;
+    // Another driver passes on the text of the error, which can be anything.
+    return code === "operator_failed" && ledger.operatorGeneration(sessionId)?.driver !== "brain"
+      ? "An error stopped it. The conversation has the text of the error."
+      : message;
+  };
+
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
     showResultNote(event);
@@ -4069,23 +4142,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
     const closedCall = closedOpenAiCalls.get(delegation.providerSessionId);
-    ledger.createLateOutcomeCandidate({
-      candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
-      voiceSessionId: delegation.sessionId,
-      delegationId: delegation.delegationId,
-      taskId: delegation.taskId,
-      terminalEventSequence: delegation.terminalEventSequence,
-      expectedThreadGeneration: binding.threadGeneration,
-      expectedContextEpoch: binding.contextEpoch,
-      // V1 has no provider/model classification authority. Generic delegated operator work uses
-      // the broad existing research class; compile/search producers remain explicit core callers.
-      outcomeKind: "research",
-      originCallExpired: true,
-      originEventSequence:
-        originEventSequence ??
-        closedCall?.originEventSequence ??
-        Math.max(1, delegation.terminalEventSequence - 1),
-    });
+    ledger.createLateOutcomeCandidate(
+      {
+        candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
+        voiceSessionId: delegation.sessionId,
+        delegationId: delegation.delegationId,
+        taskId: delegation.taskId,
+        terminalEventSequence: delegation.terminalEventSequence,
+        expectedThreadGeneration: binding.threadGeneration,
+        expectedContextEpoch: binding.contextEpoch,
+        // V1 has no provider/model classification authority. Generic delegated operator work uses
+        // the broad existing research class; compile/search producers remain explicit core callers.
+        outcomeKind: "research",
+        originCallExpired: true,
+        originEventSequence:
+          originEventSequence ??
+          closedCall?.originEventSequence ??
+          Math.max(1, delegation.terminalEventSequence - 1),
+      },
+      lateReason(event, delegation.commandId),
+    );
     // A provider call may expire while the owning control client remains on the
     // exact active session/binding. Claim and deliver only under that fence;
     // otherwise the hidden candidate remains available to explicit retrieval.
@@ -8889,9 +8965,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (resolvedSessionChannel !== "phone_call" && analysisSwap !== "enter")
                 updatePointerIndex(sessionId);
-              if (analysisSwap === "exit") {
-                drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
-              }
+              if (analysisSwap !== "enter")
+                drainHiddenLateOutcomesForActiveCall(
+                  sessionId,
+                  owner.connectionEpoch,
+                  // A new call was given at its start what had ended by then.
+                  analysisSwap ? 0 : captured.snapshot.capturedThroughSequence,
+                );
               if (sessionTrustTier(sessionId) === "owner") {
                 if (
                   intent?.connectionEpoch === connectionEpoch &&

@@ -1,0 +1,255 @@
+/**
+ * How work from a call that has ended reaches the owner's later calls. The real daemon, with
+ * scripted models and a gateway that records what each call is given.
+ */
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { ClientDelivery } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { command } from "./brain-driver-fixture.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
+import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+afterEach(() => void setSystemTime());
+
+const BROKEN = "The AI service that was doing it reported an error";
+const isEnd = ({ type }: { type: string }) =>
+  type === "TaskCompleted" || type === "TaskFailed" || type === "TaskCancelled";
+type Fact = { key: string; brief: string; toSay?: () => string | undefined };
+
+class Calls extends FakePhoneRealtime {
+  current = "";
+  /** What the setup of a call waits for. */
+  mayAnswer: Promise<void> | undefined;
+  readonly noted: (Fact & { providerSessionId: string })[] = [];
+  noteWatch(input: Calls["noted"][number]) {
+    this.noted.push(input);
+    return true;
+  }
+  override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
+    const call = await super.createCall(input);
+    await this.mayAnswer;
+    return { ...call, providerSessionId: this.current };
+  }
+  override isCallActive(input: { voiceSessionId: string; providerSessionId: string }) {
+    return this.active.has(input.voiceSessionId) && input.providerSessionId === this.current;
+  }
+}
+
+/** The owner's Mac, on which they call. A job is judged as told once she has said anything. */
+async function mac() {
+  const realtime = new Calls();
+  const work = await startTypedWork({
+    openAiRealtime: realtime,
+    judgeJob: async ({ said }) => ({ told: said.length > 0, stands: "done" }),
+    jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
+  });
+  const desk = await work.owner("mac");
+  const { ledger, runtime } = work;
+  const events = () => ledger.replay("mac", 0).events;
+  let calls = 0;
+  return {
+    ...work,
+    desk,
+    realtime,
+    async call() {
+      realtime.current = `rtc_${++calls}`;
+      await openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
+    },
+    async hangUp() {
+      const { epoch: connectionEpoch } = desk.socket;
+      const ended = await openAiCall(runtime, "DELETE", { sessionId: "mac", connectionEpoch });
+      expect(ended.ok).toBe(true);
+    },
+    /**
+     * Delegates a job by voice, which goes on until the returned function ends it with these steps.
+     * With `reads` she has done that by then, and is at work on what comes next.
+     */
+    async delegate(steps: Step[], reads?: Call) {
+      let release: (() => void) | undefined;
+      const isBusy = (): Call => {
+        release = work.keepBusy();
+        return ["list_reminders"];
+      };
+      if (!reads) release = work.keepBusy();
+      work.follow(reads ? [reads, isBusy, ...steps] : steps);
+      const asked = work.requests.length;
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "mac",
+        providerSessionId: realtime.current,
+        providerCallId: "job",
+        name: "delegate_to_operator",
+        instruction: "Compare three hotels",
+      });
+      await until(() => release !== undefined && work.requests.length > asked);
+      return async () => {
+        release!();
+        await until(() => events().some(isEnd));
+      };
+    },
+    says: (text: string, role: "assistant" | "user" = "assistant") =>
+      runtime.recordVoiceTurn({
+        voiceSessionId: "mac",
+        providerSessionId: realtime.current,
+        role,
+        text,
+        startMs: 1_000,
+        sources: [],
+      }),
+    taskId: () => events().find(({ type }) => type === "TaskAccepted")!.taskId!,
+    /** What the app was given for the voice, by itself. */
+    spoken: () =>
+      desk.socket.messages
+        .filter(({ type }) => type === "client.delivery")
+        .map(({ delivery }) => (delivery as ClientDelivery).payload)
+        .flatMap((payload) =>
+          payload.kind === "late_outcome" ? [payload.outcome.information] : [],
+        ),
+    /** What the call that is up now was told of the job. */
+    news: () => realtime.noted.filter(({ key }) => key.startsWith("earlier-work:")),
+    alerts: () => ledger.phoneErrands.listInboxItems({ kind: "job_result" }),
+    settled: () => until(() => ledger.database.query("SELECT 1 FROM job_alerts").get() === null),
+  };
+}
+
+describe("a job that ends without a result after its call", () => {
+  test("is given to the voice with the reason, once, and alerts the owner", async () => {
+    const at = await mac();
+    await at.call();
+    const ends = await at.delegate(["fails", "fails"]);
+    await at.hangUp();
+    await ends();
+    await at.settled();
+    expect(at.spoken()).toEqual([`The requested work could not be completed. Reason: ${BROKEN}`]);
+    expect(at.alerts()).toMatchObject([{ summary: BROKEN, job: { status: "failed" } }]);
+  });
+
+  test("a stop by Overseer never reads as if the owner had cancelled it", async () => {
+    const at = await mac();
+    const pocket = await at.owner("attic");
+    await pocket.say("picnic", "The picnic is on Saturday", [], []);
+    await at.call();
+    const [from, to] = [-1, 1].map((hours) => (Date.now() + hours * 3_600_000).toString(36));
+    const ends = await at.delegate([], ["peek_context", { pointerId: `said_${from}_${to}` }]);
+    await at.hangUp();
+    at.ledger.conversation.withhold("attic");
+    await ends();
+    const [said, ...more] = at.spoken();
+    expect(more).toEqual([]);
+    expect(said).toContain("The owner did not cancel it.");
+    expect(said).toContain("something it was using was removed");
+    expect(said).not.toContain("cancelled");
+  });
+
+  test("a reason from a source that is kept out stays out, and hearing only that it failed leaves the alert", async () => {
+    const at = await mac();
+    await at.call();
+    const ends = await at.delegate(["fails", "fails"]);
+    recordTaskSources(at.ledger.database, "mac", at.taskId(), "kept-out");
+    await at.hangUp();
+    await at.call();
+    await ends();
+    expect(at.spoken()).toEqual(["The requested work could not be completed."]);
+    at.says("The hotels did not work out.");
+    await at.hangUp();
+    await at.settled();
+    expect(at.alerts()).toMatchObject([{ job: { status: "failed" } }]);
+  });
+});
+
+describe("a job of an earlier call that ends during this one", () => {
+  test.each([
+    ["fails", ["fails", "fails"], BROKEN],
+    ["is done", [{ says: "Hotel Sol, 90 euros" }], "Hotel Sol, 90 euros"],
+  ] as [string, Step[], string][])(
+    "is told also once somebody has spoken, when it %s",
+    async (_how, steps, outcome) => {
+      const at = await mac();
+      await at.call();
+      const ends = await at.delegate(steps);
+      await at.hangUp();
+      await at.call();
+      at.says("Hello again", "user");
+      await ends();
+      await until(() => at.news().length > 0);
+      expect(at.spoken()).toEqual([]);
+      const [fact, ...more] = at.news();
+      expect(more).toEqual([]);
+      expect(fact!.providerSessionId).toBe("rtc_2");
+      for (const text of [fact!.brief, fact!.toSay!()!]) {
+        expect(text).toContain("Compare three hotels");
+        expect(text).toContain(outcome);
+      }
+      expect(fact!.toSay!()).toContain("of use to them now");
+
+      at.says("About the hotels: this is what came of it.");
+      await at.hangUp();
+      await at.settled();
+      expect(at.alerts()).toEqual([]);
+      // Nothing gives it to them a second time.
+      expect(at.ledger.hiddenLateOutcomeReentries("mac")).toEqual([]);
+      await at.call();
+      expect(at.news()).toHaveLength(1);
+    },
+  );
+
+  test("is told as well if it ended while this call was being set up", async () => {
+    const at = await mac();
+    await at.call();
+    const ends = await at.delegate(["fails", "fails"]);
+    await at.hangUp();
+    // Her last words of the first call are recorded after it.
+    at.says("Talk to you later");
+    const { promise, resolve } = Promise.withResolvers<void>();
+    at.realtime.mayAnswer = promise;
+    const isUp = at.call();
+    await until(() => at.realtime.created.length === 2);
+    await ends();
+    expect(at.news()).toEqual([]);
+    resolve();
+    await isUp;
+    expect(at.news()).toMatchObject([
+      { providerSessionId: "rtc_2", brief: expect.stringContaining(BROKEN) },
+    ]);
+  });
+
+  test("alerts the owner after the call if she did not tell them", async () => {
+    const at = await mac();
+    await at.call();
+    const ends = await at.delegate(["fails", "fails"]);
+    await at.hangUp();
+    await at.call();
+    at.says("Hello again", "user");
+    await ends();
+    await until(() => at.news().length > 0);
+    expect(at.alerts()).toEqual([]);
+    await at.hangUp();
+    await at.settled();
+    expect(at.alerts()).toMatchObject([{ summary: BROKEN }]);
+  });
+
+  test("is not told if the owner cancelled it", async () => {
+    const at = await mac();
+    await at.call();
+    const ends = await at.delegate([]);
+    await at.hangUp();
+    await at.call();
+    at.says("Hello again", "user");
+    const taskId = at.taskId();
+    at.desk.socket.send({
+      ...command("mac", at.desk.socket.epoch, "cancel"),
+      type: "TaskCancel",
+      taskId,
+      payload: {},
+    });
+    await until(() => at.ledger.taskCancelRequested("mac", taskId));
+    await ends();
+    await at.hangUp();
+    await at.settled();
+    expect(at.news()).toEqual([]);
+    expect(at.alerts()).toEqual([]);
+  });
+});

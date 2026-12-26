@@ -1005,14 +1005,36 @@ function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+type TaskEnd = Extract<EventEnvelope, { type: "TaskCompleted" | "TaskFailed" | "TaskCancelled" }>;
+
+const isTaskEnd = (event: EventEnvelope): event is TaskEnd =>
+  event.type === "TaskCompleted" || event.type === "TaskFailed" || event.type === "TaskCancelled";
+
 /**
- * A result and its note as a later call is given them. A note must not make them too long to keep:
- * it then comes first, and what does not fit is left to the conversation.
+ * How a task ended, as a later call is given it. `reason` is why, if that call may hear it. Of work
+ * that stopped by itself it always says that nobody cancelled it.
  */
-function lateOutcomeInformation(outcome: string | undefined, forVoice: string | undefined) {
+function lateOutcome(event: TaskEnd, reason?: string): string | undefined {
+  if (event.type === "TaskCompleted") return event.payload.summary?.trim();
+  const end =
+    event.type === "TaskFailed"
+      ? "The requested work could not be completed."
+      : event.payload.reason
+        ? "The requested work stopped before it was finished. The owner did not cancel it."
+        : "The requested work was cancelled.";
+  return reason ? `${end} Reason: ${reason}` : end;
+}
+
+/**
+ * That and its note, within what is kept. What does not fit is left to the conversation, and a note
+ * then comes first.
+ */
+function lateOutcomeInformation(event: TaskEnd, reason?: string) {
+  const outcome = lateOutcome(event, reason);
+  const { forVoice } = event.payload;
   const whole = wholeReply(outcome, forVoice);
   const max = LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes;
-  if (!forVoice || utf8Bytes(whole) <= max) return whole;
+  if (utf8Bytes(whole) <= max) return whole;
   const rest = "…\n\nThe rest is in the conversation.";
   return truncateUtf8(wholeReply(forVoice, outcome), max - utf8Bytes(rest)) + rest;
 }
@@ -6351,9 +6373,10 @@ export class Ledger {
   /**
    * Materializes one bounded candidate from the authoritative parent TaskCompleted event after
    * the originating provider call has expired. Coordinator child reports are not session events
-   * and cannot enter this seam directly.
+   * and cannot enter this seam directly. `reason` is why the work has no result. Only the runtime
+   * knows whether a later call may hear that, so it is never taken from the event here.
    */
-  createLateOutcomeCandidate(input: unknown): LateOutcomeCandidateCreateResult {
+  createLateOutcomeCandidate(input: unknown, reason?: string): LateOutcomeCandidateCreateResult {
     const request = lateOutcomeCandidateCreateSchema.parse(input);
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(request.voiceSessionId);
@@ -6416,29 +6439,16 @@ export class Ledger {
       if (!eventRow) throw new Error("Unknown late outcome terminal event");
       const event = parseEventEnvelope(JSON.parse(eventRow.envelope_json));
       if (
-        !["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type) ||
+        !isTaskEnd(event) ||
         event.source !== "operator" ||
         event.ingestionPolicy !== "eligible" ||
         event.taskId !== request.taskId ||
         event.commandId !== delegation.command_id
       )
         throw new Error("Late outcome source is not the normalized parent terminal event");
-      const outcome =
-        event.type === "TaskCompleted"
-          ? event.payload.summary?.trim()
-          : event.type === "TaskFailed"
-            ? "The requested work could not be completed."
-            : event.type === "TaskCancelled"
-              ? "The requested work was cancelled."
-              : undefined;
-      const information = lateOutcomeInformation(
-        outcome,
-        "forVoice" in event.payload ? event.payload.forVoice : undefined,
-      );
+      const information = lateOutcomeInformation(event, reason);
       if (!information) throw new Error("Late outcome parent completion has no user-safe summary");
       const informationUtf8Bytes = utf8Bytes(information);
-      if (informationUtf8Bytes > LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes)
-        throw new Error("Late outcome information exceeds its UTF-8 budget");
 
       const now = new Date().toISOString();
       const candidate = lateOutcomeCandidateSchema.parse({
@@ -6514,6 +6524,28 @@ export class Ledger {
       ORDER BY c.terminal_event_sequence
     `)
       .all(sessionId);
+  }
+
+  /** The daemon itself has told a call of this outcome. */
+  presentedLateOutcome(candidateId: string): void {
+    this.transaction(() => {
+      if (this.claimLateOutcomeInside(candidateId, "presented"))
+        this.recordLateOutcomeDecisionInside("eligible");
+    });
+  }
+
+  /** Whether a later call was given only that this has no result, and not why. */
+  wasToldWithoutReason(end: EventEnvelope): boolean {
+    if (!isTaskEnd(end) || end.type === "TaskCompleted") return false;
+    return (
+      this.database
+        .query<{ found: number }, [string, number, string]>(`
+          SELECT 1 AS found FROM late_outcome_candidates
+          WHERE session_id = ? AND terminal_event_sequence = ? AND state != 'hidden'
+            AND information = ?
+        `)
+        .get(end.sessionId, end.sequence, lateOutcomeInformation(end)) !== null
+    );
   }
 
   lateOutcomeCandidate(candidateId: string): LateOutcomeCandidate | null {

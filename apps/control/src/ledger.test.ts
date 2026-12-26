@@ -1782,7 +1782,7 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("uses content-free materialization for failed and cancelled parent outcomes", () => {
+  test("keeps out why a parent failed or stopped unless it is given the reason", () => {
     for (const [name, event, information] of [
       [
         "failed",
@@ -1804,6 +1804,17 @@ describe("SQLite ledger", () => {
           type: "TaskCancelled",
           payload: { reason: "SECRET_CANCELLATION" },
         },
+        "The requested work stopped before it was finished. The owner did not cancel it.",
+      ],
+      [
+        "cancelled-by-owner",
+        {
+          eventId: "owner-cancelled-terminal",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
+        },
         "The requested work was cancelled.",
       ],
     ] as const) {
@@ -1819,7 +1830,33 @@ describe("SQLite ledger", () => {
     }
   });
 
-  test("rejects non-parent, empty, and over-budget late outcome sources", () => {
+  test("a reason for the owner's own call is part of the outcome, however long it is", () => {
+    for (const reason of ["The calendar did not answer.", "🧪".repeat(600)]) {
+      const ledger = new Ledger(":memory:");
+      startCoordinatorParent(ledger);
+      const terminal = ledger.appendTaskEvent("command-1", {
+        eventId: "failed-terminal",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskFailed",
+        payload: { code: "operator_failed", message: reason, retryable: false },
+      });
+      expect(ledger.wasToldWithoutReason(terminal)).toBe(false);
+      const { information } = ledger.createLateOutcomeCandidate(
+        lateOutcomeRequest(terminal.sequence),
+        reason,
+      ).candidate;
+      expect(information).toStartWith(
+        `The requested work could not be completed. Reason: ${reason.slice(0, 20)}`,
+      );
+      expect(information.includes(reason) || information.endsWith("in the conversation.")).toBe(
+        true,
+      );
+      ledger.close();
+    }
+  });
+
+  test("rejects non-parent and empty late outcome sources", () => {
     for (const [name, event, expected] of [
       [
         "non-parent",
@@ -1842,17 +1879,6 @@ describe("SQLite ledger", () => {
           payload: {},
         },
         "no user-safe summary",
-      ],
-      [
-        "oversize",
-        {
-          eventId: "oversize-terminal",
-          source: "operator",
-          ingestionPolicy: "eligible",
-          type: "TaskCompleted",
-          payload: { summary: "🧪".repeat(513) },
-        },
-        "UTF-8 budget",
       ],
     ] as const) {
       const ledger = new Ledger(":memory:");
