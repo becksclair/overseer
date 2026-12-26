@@ -262,6 +262,92 @@ test("an app call cannot take the session of a phone call before its last words 
   }
 });
 
+test.each(["and the line hangs up", "and no hang-up follows"])(
+  "an app call waits for the last words of a phone call she ended herself, %s",
+  async (ending) => {
+    using timers = stoppedClock();
+    const lastWords = Promise.withResolvers<void>();
+    let isAsked = false;
+    const { call, say, kept, runtime, ledger, ids, close } = await conversation({
+      judgeScreen: async () => {
+        isAsked = true;
+        await lastWords.promise;
+        return "ordinary";
+      },
+      mayUseComputer: true,
+    });
+    const { voiceSessionId: sessionId } = ids();
+    const phone = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+    const spoken = () =>
+      ledger.replay(sessionId, 0).events.filter(({ type }) => type === "UserTurnFinal");
+    try {
+      expect((await timers.through(call("POST", phone))).ok).toBe(true);
+      say("input", "The code is on the blue card.", 100);
+      await timers.until(() => isAsked);
+      expect(spoken()).toEqual([]);
+      const ended = runtime.invokePhoneCallTool({
+        ...ids(),
+        sessionId,
+        name: "end_phone_call",
+        arguments: { reason: "Goodbye" },
+      });
+      expect(await timers.through(ended)).toMatchObject({ ok: true });
+      if (ending === "and the line hangs up")
+        expect((await timers.through(call("DELETE"))).ok).toBe(true);
+
+      expect((await timers.through(call("POST"))).ok).toBe(false);
+
+      lastWords.resolve();
+      await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);
+      // They are the caller's, so they are never taken for the owner's own.
+      expect(spoken().map(({ ingestionPolicy }) => ingestionPolicy)).toEqual(["exclude"]);
+      expect(kept()).toEqual([]);
+      expect((await timers.through(call("POST"))).ok).toBe(true);
+      expect(runtime.sessionTrustTier(sessionId)).toBe("owner");
+    } finally {
+      lastWords.resolve();
+      await close();
+    }
+  },
+);
+
+test("a phone call whose line died without a hang-up is over once its last words are settled", async () => {
+  using timers = stoppedClock();
+  const lastWords = Promise.withResolvers<void>();
+  let isAsked = false;
+  const { call, say, end, kept, created, runtime, ids, close } = await conversation({
+    judgeScreen: async () => {
+      isAsked = true;
+      await lastWords.promise;
+      return "ordinary";
+    },
+  });
+  const sessionId = ids().voiceSessionId;
+  const phone = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+  try {
+    expect((await timers.through(call("POST", phone))).ok).toBe(true);
+    say("input", "The code is on the blue card.", 100);
+    await timers.until(() => isAsked);
+    end();
+    expect((await timers.through(call("POST"))).ok).toBe(false);
+
+    lastWords.resolve();
+    await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    // The gate of the caller went with the call, so this one starts as the owner's own.
+    const isForOwner = created.map((body) => body.includes("Current owner standing instructions"));
+    expect(isForOwner).toEqual([false, true]);
+    expect(runtime.phoneTrustGate(sessionId)).toBeUndefined();
+    expect(runtime.sessionTrustTier(sessionId)).toBe("owner");
+    say("input", "Good morning.", 100);
+    await timers.until(() => kept().length === 1);
+    expect(kept()).toEqual(["Good morning."]);
+  } finally {
+    lastWords.resolve();
+    await close();
+  }
+});
+
 test.each(["screen", "ordinary"] as const)(
   "the next call hears the last words of a camera call only if they were ordinary (%s)",
   async (verdict) => {
