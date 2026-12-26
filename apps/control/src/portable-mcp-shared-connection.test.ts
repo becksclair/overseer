@@ -1,8 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { until } from "@overseer/test-support";
+import { arrival, until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
 import { PluginManager } from "./plugin-manager.ts";
@@ -721,6 +721,22 @@ describe("a card", () => {
     expect(await sending.cameTo).toBe("done");
     expect(plugin.web.sentAs).toEqual(["Bearer access-1"]);
   });
+});
+
+test("a server is told that its session ends before the sign-in for that can go", async () => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  await plugin.state();
+  const answer = Promise.withResolvers<void>();
+  plugin.web.closing = () => answer.promise;
+  const requests = spyOn(globalThis, "fetch");
+  try {
+    await arrival(plugin.evict(), "the end of the connection");
+    const told = requests.mock.calls.find(([, init]) => init?.method === "DELETE");
+    expect(new Headers(told?.[1]?.headers).get("authorization")).toBe("Bearer access-0");
+  } finally {
+    requests.mockRestore();
+    answer.resolve();
+  }
 });
 
 test("a call without a card uses a new sign-in at once", async () => {

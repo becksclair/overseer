@@ -1603,7 +1603,7 @@ export class PortableMcpPool {
     this.#connecting.clear();
     this.#connections.clear();
     await Promise.all([
-      ...[...this.#unended].map((conn) => this.#closeConnection(conn)),
+      ...[...this.#unended].map((conn) => this.#end(conn)),
       Promise.allSettled(inflight),
     ]);
   }
@@ -2041,8 +2041,20 @@ export class PortableMcpPool {
     conn.idleTimer.unref?.();
   }
 
-  /** Ends a connection. Closing it again waits for the same end, also when nobody else did. */
-  #closeConnection(conn: PooledConnection): Promise<void> {
+  /**
+   * Takes a connection out of use and waits until nothing of it is in the way of the next one: a
+   * program has to be gone. A remote server only has to be told, while the sign-in for that is still
+   * there. Its answer changes nothing here and can take as long as a call may, so only closing the
+   * pool waits for it.
+   */
+  async #closeConnection(conn: PooledConnection): Promise<void> {
+    const ended = this.#end(conn);
+    const { transport } = conn;
+    await (transport instanceof CallHttpTransport ? Promise.race([ended, transport.left]) : ended);
+  }
+
+  /** Ends a connection. Ending it again waits for the same end, also when nobody else did. */
+  #end(conn: PooledConnection): Promise<void> {
     conn.closed = true;
     return (conn.ending ??= this.#endConnection(conn).finally(() => this.#unended.delete(conn)));
   }
