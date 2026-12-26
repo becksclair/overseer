@@ -489,6 +489,8 @@ type ActiveTask = TaskDispatch & {
   accumulate?: boolean;
   /** What the user added while it ran. */
   additions?: string[];
+  /** How often they said something, also if it was refused. It only goes up. */
+  additionCount?: number;
   /** Counts everything sent to the operator, so a verdict on an older reply can be told apart. */
   round?: number;
   /** Every reply the operator posted for it, in order; how many were already spoken. */
@@ -5243,7 +5245,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       },
                       progress: () => ({
                         run: claimed.sentBack ?? 0,
-                        additions: claimed.additions?.length ?? 0,
+                        additions: claimed.additionCount ?? 0,
                       }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
@@ -5908,6 +5910,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       slot.task.accumulate = true;
       slot.task.round = (slot.task.round ?? 0) + 1;
       (slot.task.additions ??= []).push(claimed.instruction);
+      slot.task.additionCount = (slot.task.additionCount ?? 0) + 1;
     }
     if (!claimed) {
       const current = ledger.delegationSteerForProviderCall(
