@@ -1604,6 +1604,30 @@ describe("external phone runtime integration", () => {
       }
     });
 
+    test.each([false, true])(
+      "a phone call that cannot start leaves the phone line as it was (rang on it: %s)",
+      async (rang) => {
+        const { runtime, realtime } = await createRuntimeFixture();
+        realtime.createCall = async () => {
+          throw new Error("The provider is down.");
+        };
+        const phone = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+        const holder = () => runtime.phoneLineControl.sessionDeviceId("call");
+        const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
+        try {
+          const epoch = await socket.start("call", rang ? phone : undefined);
+          const before = holder();
+          expect(before).toBe(rang ? "admin" : null);
+          await expect(openCall(runtime, "call", epoch, phone)).rejects.toThrow(
+            "OpenAI call failed",
+          );
+          expect(holder()).toBe(before);
+        } finally {
+          socket.close();
+        }
+      },
+    );
+
     test("production phone_call routes enrolled owner caller into owner_locked, respects ownerNumberTestBypass, outbound direction, and missing passphrase fail-closed", async () => {
       const fixture = await createRuntimeFixture({
         phoneCallControl: {

@@ -8616,7 +8616,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 outboundErrands?.releaseInboundCallbackSession(sessionId);
               }
               if (!analysisSwap && resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
-                if (!hadPhoneCallBefore) phoneCallSessions.delete(sessionId);
+                if (!hadPhoneCallBefore) {
+                  phoneCallSessions.delete(sessionId);
+                  (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(
+                    sessionId,
+                  );
+                }
                 if (!previousGateEntry) clearAutoPhoneTrustGate(sessionId);
                 else if (
                   previousGateEntry.autoAttached &&
