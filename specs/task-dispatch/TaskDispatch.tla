@@ -107,13 +107,22 @@
 \* ambiguously: the task ends, the slot is free, and the interrupt is still on
 \* its way to the thread the next task will use.
 \* A durable interrupt fence survives a crash. Recovery can precede its arrival.
+\* The other lane has its own thread, slot and task, which run at the same time. The lanes are alike,
+\* so the model follows a task in one of them and keeps of the other only whether its thread exists
+\* and what became of its run:
+\*   OtherBegins     the other lane sends a task to its thread, whatever this one is doing
+\*   OtherEnds       that run finishes, or its own Cancel stops it
+\* SharedThread models lanes that share a thread: this lane's interrupt stops the other one's run.
+\* WrongLane models a recovery that looks for the thread of the other lane: it takes a claim that was
+\* sent for one that was not, because the other lane has no thread yet.
 \* Reset needs the row ended first, so a send that waits for a live row cannot
 \* reach a superseded thread either.
 
 EXTENDS Integers
 
 CONSTANTS Broken, SendBeforeBind, NoRecheck, RequeueAfterSend, CancelLost,
-          InterruptOvertakesSend, InterruptUnknownSend, ResendOnCancel, ForgetUnresolvedAbort
+          InterruptOvertakesSend, InterruptUnknownSend, ResendOnCancel, ForgetUnresolvedAbort,
+          SharedThread, WrongLane
 
 VARIABLES
   row,            \* absent | queued | pending | dispatching | active | indeterminate | failed |
@@ -136,11 +145,14 @@ VARIABLES
   run,            \* the thread's run for this task: none | running | stopped | done
   interrupt,      \* T3's side of the interrupt: none | transit | landed
   unresolved,     \* the slot holds an interrupt T3 answered ambiguously (durable across a crash)
-  waiting         \* a Cancel waits for the send's answer (cancelledBy; a crash clears it)
+  waiting,        \* a Cancel waits for the send's answer (cancelledBy; a crash clears it)
+  other,          \* the other lane's run: none | running | stopped by this lane | done
+  otherBound      \* the other lane's current generation has its thread recorded
 
-vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend,
-          held, available, tried, cancelReq, cancelling, prompt, run, interrupt, unresolved,
-          waiting>>
+thisLane == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend,
+              held, available, tried, cancelReq, cancelling, prompt, run, interrupt, unresolved,
+              waiting>>
+vars == <<thisLane, other, otherBound>>
 others == <<held, available, tried, cancelReq, cancelling>>
 cancels == <<cancelReq, cancelling>>
 slot == <<prompt, run, interrupt, unresolved, waiting>>
@@ -180,6 +192,8 @@ Init ==
   /\ interrupt = "none"
   /\ unresolved = FALSE
   /\ waiting = FALSE
+  /\ other = "none"
+  /\ otherBound \in BOOLEAN
 
 Commit ==
   /\ ~needsRecovery
@@ -545,7 +559,7 @@ Recover ==
   /\ needsRecovery' = FALSE
   /\ LET recovered == IF row = "dispatching" THEN
                          IF Broken THEN "pending"
-                         ELSE IF bound THEN "indeterminate"
+                         ELSE IF (IF WrongLane THEN otherBound ELSE bound) THEN "indeterminate"
                          ELSE IF held THEN "queued" ELSE "failed"
                        ELSE row
      IN row' = IF cancelReq /\ ~CancelLost /\ recovered \in {"pending", "queued"}
@@ -555,9 +569,24 @@ Recover ==
   /\ UNCHANGED <<held, available, tried, cancelling>>
   /\ UNCHANGED slot
 
+OtherBegins ==
+  /\ ~needsRecovery
+  /\ ~cancelling
+  /\ available
+  /\ other \in {"none", "done"}
+  /\ other' = "running"
+  /\ otherBound' = TRUE
+  /\ UNCHANGED thisLane
+
+OtherEnds ==
+  /\ other = "running"
+  /\ other' = "done"
+  /\ UNCHANGED otherBound
+  /\ UNCHANGED thisLane
+
 \* Nothing else runs between a Cancel's receipt and its application, but a crash
 \* can, and T3 keeps acting on what it already has.
-Next ==
+ThisLane ==
   \/ CancelApply
   \/ Crash
   \/ PromptLands
@@ -589,6 +618,17 @@ Next ==
         \/ Skip
         \/ RecordLate
         \/ Recover
+
+\* Whatever this lane does leaves the other one's run alone, unless its interrupt lands on a thread
+\* that both use.
+Next ==
+  \/ /\ ThisLane
+     /\ UNCHANGED otherBound
+     /\ other' = IF SharedThread /\ interrupt = "transit" /\ interrupt' = "landed"
+                     /\ other = "running"
+                  THEN "stopped" ELSE other
+  \/ OtherBegins
+  \/ OtherEnds
 
 Spec == Init /\ [][Next]_vars
 
@@ -635,6 +675,9 @@ NoUntrackedRun == row \in {"failed", "cancelled", "completed"} => run # "running
 \* land on the next task's run.
 NoInterruptLeak == interrupt = "transit" => ~SlotFree
 
+\* A Cancel, a crash or a recovery in this lane never stops what the other one is doing.
+OtherLaneGoesOn == other # "stopped"
+
 TypeOk ==
   /\ row \in {"absent", "queued", "pending", "dispatching", "active", "indeterminate", "failed",
              "cancelled", "completed"}
@@ -657,4 +700,6 @@ TypeOk ==
   /\ interrupt \in {"none", "transit", "landed"}
   /\ unresolved \in BOOLEAN
   /\ waiting \in BOOLEAN
+  /\ other \in {"none", "running", "stopped", "done"}
+  /\ otherBound \in BOOLEAN
 =============================================================================

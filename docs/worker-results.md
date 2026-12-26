@@ -161,8 +161,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     pause that ends each of their turns while such a part is open, and changes nothing if they stay.
     Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
     result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once,
-    but not once their voice is heard again. If she has begun it by then, she is not interrupted, and
-    what is open is left to the chat.
+    or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
+    then, she is not interrupted, and what is open is left to the chat.
   - That something small they asked for was done, such as a reminder set, is owed to them as well. It
     has the same notes and the same cue in her reply. No silence is broken for it alone, and with
     others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
@@ -314,6 +314,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   untold at that moment, so jobs that end close together share a turn. No waiting time decides that.
   Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
   owner knows something already, or leaves it in the inbox. What she writes outside the tool is not shown.
+- **Who knows the report.** She writes on the work thread, which receives the full reports it may
+  read, including references and corrections. Only those reports count as given to that thread.
+  When the chat has its own thread, it keeps its own record of which reports it has received.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one
@@ -344,14 +347,16 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   off, or if no model may read the outcome.
 - **Data stays data.** The outcomes are outside background, fenced and one JSON line each. The message
   has the sources of what she was given. The notification says only that a job is finished, failed or
-  needs a decision, as before.
+  needs a decision, as before. The inbox copy follows the same limits as the conversation on
+  other devices. A call checks the sources again at the pause when it can say the result.
 - **The switch** is one row in `own_writing`, read and changed through `GET` and
   `PUT /v1/settings/own-writing`. A change made on another device in the meantime is refused with the
   current value.
 
 **Adding a cause.** Something else that ends, such as a watch, needs no path of its own. If its outcome
-is an inbox item, save it with normal priority and call `JobAlerts.tellItem` with its key. Name its
-sources in `itemSources`, or no model reads it and it alerts the owner as it is.
+is an inbox item, save it with normal priority and call `JobAlerts.tellItem` with its key in the
+same transaction. Name its sources in `itemSources`, or no model reads it and it alerts the owner
+as it is.
 
 ## Which model does what
 

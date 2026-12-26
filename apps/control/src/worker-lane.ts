@@ -197,7 +197,7 @@ export function createCodingWorkerLane(options: {
       .run(...keys.map((key) => fields[key] ?? null), jobId);
   };
   const isCurrent = (job: JobRow) =>
-    ledger.operatorGeneration(job.session_id)?.threadGeneration === job.thread_generation;
+    ledger.isCurrentGeneration(job.session_id, job.thread_generation);
 
   /** A rejected project needs manual resolution. An unavailable T3 can recover. */
   async function binding(): Promise<CodingWorkerBinding | "rejected" | undefined> {

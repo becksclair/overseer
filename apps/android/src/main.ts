@@ -1199,6 +1199,10 @@ const chatTimeline = mountChatTimeline(conversation, {
   },
   onOlder: (all) => void chat.older(all),
   elsewhere: (sessionId) => chat.elsewhere(sessionId),
+  onSendAgain({ taskId, text }) {
+    outbox.sendAgain(taskId, text);
+    chatTimeline.jumpToLatest();
+  },
   onPinnedChange: (pinned) => {
     $("#jump-latest").hidden = pinned;
     if (pinned) seenReporter.check();
@@ -3531,10 +3535,14 @@ const outbox = createOutbox({
   prepare: prepareMessage,
   deliver: commands.deliver,
   askElsewhere,
-  onChange: updateComposer,
+  onChange() {
+    updateComposer();
+    chatTimeline.sendingAgain(outbox.repeating());
+  },
   onSettled(message, error) {
     if (settleTable(message.taskId, error) || error === undefined) return;
-    putBackIntoComposer(message);
+    // The failure that it repeats still offers it, with the files that only the daemon has.
+    if (!message.repeats) putBackIntoComposer(message);
     showError(error);
   },
 });
@@ -3544,7 +3552,7 @@ const OTHER_LEG =
 
 /** Files belong to one connection, so each new command brings them again. */
 async function prepareMessage(
-  { taskId, commandId, text, files, sessionId }: UnsentMessage,
+  { taskId, commandId, text, files, sessionId, repeats }: UnsentMessage,
   route: Route,
 ) {
   if (sessionId !== undefined && sessionId !== route.sessionId) throw new Error(OTHER_LEG);
@@ -3554,7 +3562,11 @@ async function prepareMessage(
   return createAndroidCommand(
     session,
     "TaskSteer",
-    { instruction: text, ...(attachmentIds.length ? { attachmentIds } : {}) },
+    {
+      instruction: text,
+      ...(attachmentIds.length ? { attachmentIds } : {}),
+      ...(repeats && { repeats }),
+    },
     taskId,
     commandId,
   );

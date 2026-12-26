@@ -61,13 +61,17 @@ async function asked(
     | Partial<OperatorRuntimeOptions>
     | ((ledger: Ledger) => Partial<OperatorRuntimeOptions>) = {},
   notes = [NOTE],
+  chatLane = false,
 ) {
-  const work = await startTypedWork((ledger) => ({
-    openAiRealtime: new FakePhoneRealtime(),
-    judgeJob: async () => ({ told: false, stands: "done" }),
-    jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
-    ...(typeof options === "function" ? options(ledger) : options),
-  }));
+  const work = await startTypedWork(
+    (ledger) => ({
+      openAiRealtime: new FakePhoneRealtime(),
+      judgeJob: async () => ({ told: false, stands: "done" }),
+      jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+      ...(typeof options === "function" ? options(ledger) : options),
+    }),
+    { isOn: chatLane },
+  );
   enrollPhone(work.ledger, "phone");
   const desk = await work.owner("mac", undefined, CARDS);
   const finish = work.holdWorkers();
@@ -191,6 +195,25 @@ describe("a worker that finishes while the owner is away", () => {
     await until(() => open().length === 0);
     expect(lastBlock(turns()[0]!.text)).toContain("Q77K23");
     expect(store.told("mac/1")[0]?.text).toContain("Q77K23");
+  });
+
+  test("a worker from the chat reaches the writing thread without marking the chat as told", async () => {
+    const { work, leaves, finish, turns, open, posts } = await asked({}, [NOTE], true);
+    expect(work.ledger.laneOf("ask-0")).toBe("chat");
+    await leaves();
+    const store = fileReport(work.ledger);
+    work.follow([writes("The bakery opens at nine.")]);
+    finish();
+    await until(() => open().length === 0);
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    expect(lastBlock(turns()[0]!.text)).toContain("Q77K23");
+    const id = "mac/" + work.ledger.operatorGeneration("mac", "chat")!.threadGeneration;
+    expect(store.told(id)).toEqual([]);
+    expect(store.forOtherThread.told(id)[0]?.text).toContain("Q77K23");
+    const desk = await work.owner("mac");
+    const [next] = await desk.say("next", "Which menu?", [], []);
+    expect(next!.text).toContain("Q77K23");
+    expect(store.told(id)[0]?.text).toContain("Q77K23");
   });
 
   test("a withheld message and its request stay off another device's inbox", async () => {
@@ -713,6 +736,7 @@ describe("an errand that ends while the owner is away", () => {
 async function codingJob(
   options: Partial<OperatorRuntimeOptions> = {},
   duringRead?: () => Promise<void>,
+  chatLane = false,
 ) {
   let state: CodingWorkerState = { status: "running", running: true };
   let lane: ReturnType<typeof codingLane> | undefined;
@@ -731,6 +755,7 @@ async function codingJob(
       )),
     }),
     [],
+    chatLane,
   );
   const { work, desk, leaves, open } = all;
   runtime = work.runtime;
@@ -785,6 +810,15 @@ test("Reset while reading a coding result keeps it out of the new thread", async
   await done;
   await until(() => open().length === 0);
   expect([turns(), posts(), item()]).toEqual([[], [], undefined]);
+});
+
+test("a coding job started in the chat is still current in that lane", async () => {
+  const { work, ends, posts, open } = await codingJob({}, undefined, true);
+  expect(work.ledger.laneOf("code")).toBe("chat");
+  work.follow([writes("The parser is fixed.")]);
+  await ends();
+  await until(() => open().length === 0);
+  expect(posts()).toEqual(["The parser is fixed."]);
 });
 
 test("a coding job that ends is told by her, once", async () => {

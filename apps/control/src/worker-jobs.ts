@@ -189,7 +189,7 @@ export function saveCodingEnd(
   const { database } = ledger;
   const { session_id: sessionId, thread_id: threadId } = job;
   // Reset can win while T3 is answering, or before a manual handoff is saved.
-  if (ledger.operatorGeneration(sessionId)?.threadGeneration !== job.thread_generation)
+  if (!ledger.isCurrentGeneration(sessionId, job.thread_generation))
     return forgetCodingEnd(database, job.job_id);
   const request = database
     .query<{ instruction: string }, [string, string]>(

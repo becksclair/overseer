@@ -72,6 +72,7 @@ import {
   workerResultText,
   workerResultItem,
   workerSourceSchema,
+  type Generations,
   type Interim,
   type UseOutcome,
   type WorkerPlace,
@@ -211,6 +212,12 @@ const sendInputArgsSchema = z.strictObject({
 const waitAgentArgsSchema = z.strictObject({
   targets: z.array(z.string().trim().min(1).max(128)).min(1).max(6),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
+});
+
+/** The workers that a call names, whatever else it says. */
+const targetsSchema = z.object({
+  target: z.string().optional(),
+  targets: z.array(z.string()).optional(),
 });
 
 const listAgentsArgsSchema = z.strictObject({
@@ -583,6 +590,8 @@ export class BrainSubagentCoordinator {
   readonly results: WorkerResultStore;
   readonly profiles: WorkerProfileSettingsStore;
   readonly #feed: WorkerResultFeed;
+  /** What each thread is told of the workers that the session's other one started. */
+  readonly #otherFeed: WorkerResultFeed;
 
   #rememberPhoneCallOnlyPlugins(plugins: readonly DiscoveredPortablePluginPackage[]) {
     for (const pkg of plugins) {
@@ -632,6 +641,10 @@ export class BrainSubagentCoordinator {
     this.#options = options;
     this.results = new WorkerResultStore(options.store.database);
     this.#feed = new WorkerResultFeed(this.results);
+    this.#otherFeed = new WorkerResultFeed(
+      this.results.forOtherThread,
+      "Filed by background workers that you started in your other thread of this session. Only that one can instruct them.",
+    );
     this.profiles = new WorkerProfileSettingsStore(
       options.store.database,
       this.results,
@@ -657,6 +670,13 @@ export class BrainSubagentCoordinator {
     const live = this.#live.get(helper);
     if (live) void this.#closeLive(live).catch(() => undefined);
     this.#notifyChanged(sessionId);
+  }
+
+  /** The conversation went on in another thread, and the workers that wait for work belong to it. */
+  goOn(sessionId: string, from: number, to: number): void {
+    for (const live of this.#live.values())
+      if (live.voiceSessionId === sessionId && live.threadGeneration === from)
+        live.threadGeneration = to;
   }
 
   /** Asked before a worker starts, so Kate hears it at once and not from a worker that failed. */
@@ -748,13 +768,13 @@ export class BrainSubagentCoordinator {
    */
   workerResults(
     voiceSessionId: string,
-    threadGeneration: number,
+    generations: Generations,
     later?: LaterCall,
   ): WorkerResult[] | undefined {
     if (!this.#filesResults(voiceSessionId, {})) return;
     const { database } = this.#options.store;
     return this.results
-      .list(voiceSessionId, threadGeneration)
+      .list(voiceSessionId, generations)
       .filter(({ handle, plugins }) => this.#mayTellOf(handle, plugins))
       .map((result) =>
         later
@@ -778,7 +798,7 @@ export class BrainSubagentCoordinator {
   interimOf(
     { handle, outcome, about }: WorkerResult,
     voiceSessionId: string,
-    threadGeneration: number,
+    generations: Generations,
     {
       isWorkedOn,
       nameSources,
@@ -790,7 +810,7 @@ export class BrainSubagentCoordinator {
     const taskId = this.results.requestOf(handle);
     if (taskId === undefined) return;
     const others = this.results
-      .forJob(voiceSessionId, threadGeneration, taskId)
+      .forJob(voiceSessionId, generations, taskId)
       .filter(({ agentId, running }) => running && agentId !== handle)
       .map((other) => Object.assign(other, { isOnCard: this.isAwaitingApproval(other.agentId) }))
       .filter(
@@ -838,16 +858,20 @@ export class BrainSubagentCoordinator {
   }
 
   /** What the workers of one job have done, for the owner to read. */
-  jobWorkers(voiceSessionId: string, threadGeneration: number, taskId: string): JobWorkers {
-    const running = this.results
-      .forJob(voiceSessionId, threadGeneration, taskId)
-      .filter((worker) => worker.running);
+  jobWorkers(voiceSessionId: string, generations: Generations, taskId: string): JobWorkers {
+    const workers = this.results.forJob(voiceSessionId, generations, taskId);
+    const results = this.workerResults(voiceSessionId, generations) ?? [];
+    const running = workers.filter((worker) => worker.running);
     return {
       running: running.length > 0,
       onCard:
         running.length > 0 && running.every(({ agentId }) => this.isAwaitingApproval(agentId)),
-      finished: this.#jobResults(voiceSessionId, threadGeneration, taskId)
-        .map(({ result, record: { updatedAt, summary } }) => {
+      finished: workers
+        .flatMap(({ agentId }) => {
+          const result = results.find(({ handle }) => handle === agentId);
+          const record = this.#options.store.get(agentId);
+          if (!result || !record || result.outcome === "cancelled") return [];
+          const { updatedAt, summary } = record;
           const text = [
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
@@ -874,38 +898,49 @@ export class BrainSubagentCoordinator {
     };
   }
 
-  /** What the workers of one job have filed, without those that were stopped on purpose. */
-  #jobResults(voiceSessionId: string, threadGeneration: number, taskId: string) {
-    const results = this.workerResults(voiceSessionId, threadGeneration) ?? [];
-    return this.results.forJob(voiceSessionId, threadGeneration, taskId).flatMap(({ agentId }) => {
-      const result = results.find(({ handle }) => handle === agentId);
-      const record = this.#options.store.get(agentId);
-      return result && record && result.outcome !== "cancelled" ? { result, record } : [];
-    });
-  }
-
-  /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */
-  nextResults(voiceSessionId: string, threadGeneration: number) {
+  /**
+   * What this Brain thread has not been told of its own workers, and of those that the session's
+   * other thread started. Call `accepted` once it has taken the turn.
+   */
+  nextResults(voiceSessionId: string, threadGeneration: number, otherGeneration?: number) {
     // The job that starts is not the one they were for.
-    const results = this.workerResults(voiceSessionId, threadGeneration, {});
-    return this.#feed.next(`${voiceSessionId}/${threadGeneration}`, results);
+    const next = (feed: WorkerResultFeed, generation: number) =>
+      feed.next(
+        `${voiceSessionId}/${generation}`,
+        this.workerResults(voiceSessionId, generation, {}),
+      );
+    const own = next(this.#feed, threadGeneration);
+    const others =
+      otherGeneration === undefined ? undefined : next(this.#otherFeed, otherGeneration);
+    if (!own || !others) return own ?? others;
+    return {
+      agentIds: new Set([...own.agentIds, ...others.agentIds]),
+      text: `${own.text}\n${others.text}`,
+      sources: joinSources([own.sources, others.sources]),
+      accepted() {
+        own.accepted();
+        others.accepted();
+      },
+    };
   }
 
-  /** The Brain compacted this thread, so it is told again. */
-  forgetTold(threadId: string) {
+  /** The Brain compacted this thread, so it is told again, also of the workers of the other one. */
+  forgetTold(threadId: string, otherThreadId?: string) {
     this.#feed.forget(threadId);
+    if (otherThreadId) this.#otherFeed.forget(otherThreadId);
   }
 
   /**
    * What a tool call returns for one worker. It also counts as telling Kate its result, unless the
    * reply never reaches her thread: an Analysis replay asked, or the call was aborted. `callId` is
-   * the tool call that returns it.
+   * the tool call that returns it. `isOthers`: the session's other thread started it.
    */
   #summary(
     record: BrainSubagentRecord,
     sessionContext: SessionChannelContext,
     callId: string,
     unheard = false,
+    isOthers = false,
   ) {
     const withheld = this.#withheld(record, sessionContext);
     if (withheld) {
@@ -913,11 +948,12 @@ export class BrainSubagentCoordinator {
       return { agentId, taskName, status, error: withheld };
     }
     const result = this.results.get(record);
-    if (result && !unheard) this.#feed.told(result);
+    if (result && !unheard) (isOthers ? this.#otherFeed : this.#feed).told(result);
     // The owner can answer a card while she works, and her last word on it would be out of date.
-    const news = unheard
-      ? undefined
-      : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
+    const news =
+      unheard || isOthers
+        ? undefined
+        : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
     news?.accepted(callId);
     return {
       ...summarizeAgent(record, result),
@@ -928,6 +964,7 @@ export class BrainSubagentCoordinator {
           : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
       ...(news && { ownerCards: news.text }),
+      ...(isOthers && { belongsTo: "Your other thread of this session, which started it." }),
     };
   }
 
@@ -1303,17 +1340,22 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Abort any currently running subagent turns for one session without closing the subagents.
+   * Abort the subagent turns that one thread of a session runs, without closing the subagents.
    * Those in `except` go on, also if a tool call that waits for them is cut off.
    */
-  async abortActiveForSession(
+  async abortActive(
     voiceSessionId: string,
+    threadGeneration: number,
     except: ReadonlySet<Promise<void>> = new Set(),
   ): Promise<number> {
     for (const run of except) this.#outlivesWait.add(run);
     const active = [...this.#live.values()].filter(
-      ({ activeRun, closing, voiceSessionId: session }) =>
-        session === voiceSessionId && !closing && activeRun && !except.has(activeRun),
+      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation }) =>
+        session === voiceSessionId &&
+        generation === threadGeneration &&
+        !closing &&
+        activeRun &&
+        !except.has(activeRun),
     );
     if (active.length === 0) return 0;
     await Promise.allSettled(
@@ -1404,6 +1446,8 @@ export class BrainSubagentCoordinator {
     params: {
       sessionId: string;
       threadGeneration: number;
+      /** The session's other thread, whose workers can be looked at here and nothing else. */
+      otherGeneration?: number | undefined;
       /** The task that these tools were given to. */
       taskId?: string;
       isCurrent: () => boolean;
@@ -1421,7 +1465,7 @@ export class BrainSubagentCoordinator {
         }),
       };
     }
-    const { sessionId, threadGeneration, isCurrent, ephemeralReplay } = params;
+    const { sessionId, threadGeneration, otherGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
     const profiles = this.#filesResults(sessionId, sessionContext)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
@@ -1495,6 +1539,20 @@ export class BrainSubagentCoordinator {
             reason: "Mutating subagent tools cannot be replayed in Analysis Mode.",
           };
         }
+        if (name !== READ_AGENT_TOOL_NAME) {
+          const { target = [], targets = [] } = targetsSchema.safeParse(rawArgs).data ?? {};
+          const foreign = [target, targets].flat().find((agentId) => {
+            const record = this.#options.store.get(agentId);
+            return (
+              record?.voiceSessionId === sessionId && record.threadGeneration === otherGeneration
+            );
+          });
+          if (foreign !== undefined)
+            return {
+              kind: "denied",
+              reason: `Subagent "${foreign}" belongs to your other thread of this session, and only that one can instruct, wait for or close it. ${READ_AGENT_TOOL_NAME} shows how far it is.`,
+            };
+        }
 
         if (name === LIST_PLUGINS_TOOL_NAME) {
           const parsed = listPluginsArgsSchema.safeParse(rawArgs ?? {});
@@ -1520,10 +1578,16 @@ export class BrainSubagentCoordinator {
         if (name === LIST_AGENTS_TOOL_NAME) {
           const parsed = listAgentsArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid list_agents arguments." };
-          const allRecords = this.#options.store.listForSession(sessionId, {
-            threadGeneration,
-            includeClosed: parsed.data.include_closed ?? false,
-          });
+          const includeClosed = parsed.data.include_closed ?? false;
+          const inThread = (generation: number) =>
+            this.#options.store.listForSession(sessionId, {
+              threadGeneration: generation,
+              includeClosed,
+            });
+          const allRecords = [
+            ...inThread(threadGeneration),
+            ...(otherGeneration === undefined ? [] : inThread(otherGeneration)),
+          ];
           const phoneCallSession = isPhoneCallSession(sessionContext);
           const phoneCallOnlyNames = phoneCallSession
             ? new Set<string>()
@@ -1546,6 +1610,7 @@ export class BrainSubagentCoordinator {
                   sessionContext,
                   call.toolCallId,
                   ephemeralReplay || call.signal?.aborted,
+                  record.threadGeneration === otherGeneration,
                 ),
               ),
             },
@@ -1556,10 +1621,11 @@ export class BrainSubagentCoordinator {
           const parsed = readAgentArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid read_agent arguments." };
           const record = this.#options.store.get(parsed.data.target);
+          const isOthers = record !== undefined && record.threadGeneration === otherGeneration;
           if (
             record &&
             record.voiceSessionId === sessionId &&
-            record.threadGeneration === threadGeneration &&
+            (isOthers || record.threadGeneration === threadGeneration) &&
             !isPhoneCallSession(sessionContext) &&
             (await this.#recordIsPhoneCallOnly(record))
           ) {
@@ -1569,7 +1635,7 @@ export class BrainSubagentCoordinator {
             record?.voiceSessionId === sessionId && this.#withheld(record, sessionContext);
           if (withheld) return { kind: "denied", reason: withheld };
           const inspected = this.inspectSubagent(sessionId, parsed.data.target, {
-            threadGeneration,
+            threadGeneration: isOthers ? otherGeneration : threadGeneration,
             includeTranscript: parsed.data.include_transcript ?? true,
             includeEvents: parsed.data.include_events ?? true,
             eventLimit: parsed.data.event_limit ?? 40,
