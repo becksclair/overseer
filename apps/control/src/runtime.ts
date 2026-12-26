@@ -4162,6 +4162,35 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
+  /**
+   * What was typed is answered in the chat, and the call hears nothing of that. She gets it
+   * silently, so that she knows what they have just read. The words of what is private stay out.
+   */
+  const noteTypedEnding = (task: ActiveTask, event: EventEnvelope): void => {
+    const { sessionId } = task;
+    const connection = openAiConnections.get(sessionId);
+    if (!takesNews(connection) || !isOwnersSession(sessionId) || !ledger.isTyped(task.commandId))
+      return;
+    const sources = recordedSources(ledger.database, sessionId, task.taskId);
+    const isPrivate =
+      !areNamed(sources) ||
+      isVisualTask(task) ||
+      task.ingestionPolicy === "exclude" ||
+      service.isWithheldTask(sessionId, task.taskId);
+    const outcome = normalizedTerminalOutput(ledger, event);
+    options.openAiRealtime?.noteWatch?.({
+      voiceSessionId: sessionId,
+      providerSessionId: connection.providerSessionId,
+      key: `typed:${task.commandId}`,
+      brief: controlPrompts(sessionLocale(sessionId)).typedEndingBrief(
+        isPrivate ? { status: outcome.status } : { ...outcome, request: task.instruction },
+      ),
+      sources: isPrivate ? [] : sources,
+      restsOn: isPrivate ? NOTHING : { tasks: [task.taskId] },
+      bare: true,
+    });
+  };
+
   const handOverTerminal = async (event: EventEnvelope): Promise<void> => {
     if (!event.taskId) return;
     if (
@@ -4410,6 +4439,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       // A result too long for a later call must not stop the job from settling.
       deliverTerminalCallback(committed).catch((error: unknown) => options.onError?.(error));
+      try {
+        noteTypedEnding(task, committed);
+      } catch (error) {
+        options.onError?.(error);
+      }
       void options.nodeRepl?.endTurn(task.sessionId, task.commandId).catch(() => undefined);
       options.workGraph?.markDirty(task.sessionId);
       // The operator is free once the caller has let go of the task.

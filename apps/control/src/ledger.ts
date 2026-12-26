@@ -5157,6 +5157,18 @@ export class Ledger {
       .get(sessionId, taskId);
   }
 
+  /** Whether the owner sent this request from the chat, and did not say it on a call. */
+  isTyped(commandId: string): boolean {
+    return (
+      this.database
+        .query(
+          `SELECT 1 FROM session_events WHERE event_id = ?
+             AND json_extract(envelope_json, '$.payload.submission') IS NOT NULL`,
+        )
+        .get(`accepted:${commandId}`) !== null
+    );
+  }
+
   /** Whether the owner asked to cancel this task. */
   taskCancelRequested(sessionId: string, taskId: string): boolean {
     return (

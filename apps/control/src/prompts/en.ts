@@ -61,6 +61,14 @@ export interface ControlPrompts {
     change: PluginApprovalChange & { onlyHere?: boolean },
     toSay?: "no card" | "new card",
   ) => string;
+  /** What came of a request from the chat. Without `request` its words are private. */
+  readonly typedEndingBrief: (ending: {
+    request?: string;
+    status: "completed" | "failed" | "cancelled";
+    summary?: string;
+    message?: string;
+    reason?: string;
+  }) => string;
   /** Goes ahead of a result whose author did not know yet what came of a card. */
   readonly olderThanCardBrief: string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
@@ -259,6 +267,21 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
       }
     }),
+  typedEndingBrief: ({ request, status, summary, message, reason = message }) => {
+    const what =
+      request === undefined
+        ? "A request that the owner typed in this chat, about something private,"
+        : withQuotedTitle(
+            request,
+            (quoted) => `The request ${quoted}, typed by the owner in this chat,`,
+          );
+    const became = {
+      completed: `has been answered there, where they can read it.${summary ? ` The answer: ${summary}` : ""}`,
+      failed: `has failed. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
+      cancelled: `was cancelled. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
+    }[status];
+    return `${what} ${became}`;
+  },
   olderThanCardBrief:
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   blockedSendNote: (senders, screen) => {

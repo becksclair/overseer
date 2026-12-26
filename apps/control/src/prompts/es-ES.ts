@@ -141,6 +141,21 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
       }
     }),
+  typedEndingBrief: ({ request, status, summary, message, reason = message }) => {
+    const what =
+      request === undefined
+        ? "Lo que ha pedido por escrito en este chat, sobre algo privado,"
+        : withQuotedTitle(
+            request,
+            (quoted) => `Lo que ha pedido por escrito en este chat, ${quoted},`,
+          );
+    const became = {
+      completed: `ya tiene respuesta allí, donde puede leerla.${summary ? ` La respuesta: ${summary}` : ""}`,
+      failed: `ha fallado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
+      cancelled: `se ha cancelado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
+    }[status];
+    return `${what} ${became}`;
+  },
   olderThanCardBrief:
     "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   blockedSendNote: (senders, screen) => {
