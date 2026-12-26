@@ -1,5 +1,11 @@
 import { areNamed, asCarried, type PhoneErrandState, type Sources } from "@overseer/protocol";
-import type { ActiveWork, AskedOn, OpenWork, OpenWorkState } from "@overseer/provider-openai";
+import {
+  isUnconfirmedJob,
+  type ActiveWork,
+  type AskedOn,
+  type OpenWork,
+  type OpenWorkState,
+} from "@overseer/provider-openai";
 import type { ConversationReader } from "./conversation-reader.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -27,14 +33,13 @@ export function isVisualTask(task: Pick<TaskDispatch, "requiredLookup">) {
   return task.requiredLookup === "window" || task.requiredLookup === "desktop";
 }
 
-type Running = Pick<
-  TaskDispatch,
-  "sessionId" | "taskId" | "instruction" | "requiredLookup" | "state" | "createdAt"
-> & {
-  cancelledBy?: unknown;
-  /** What it asks them now. */
-  question?: string | undefined;
-};
+type Request = Pick<TaskDispatch, "taskId" | "instruction" | "requiredLookup" | "ingestionPolicy">;
+type Running = Request &
+  Pick<TaskDispatch, "sessionId" | "state" | "createdAt"> & {
+    cancelledBy?: unknown;
+    /** What it asks them now. */
+    question?: string | undefined;
+  };
 type Options = {
   ledger: Ledger;
   service: Pick<ControlService, "waitingCards" | "showsTask" | "cardSessions">;
@@ -45,6 +50,8 @@ type Options = {
   offered: string | undefined;
   isOwners: (sessionId: string) => boolean;
   isHelperAwaitingApproval: (agentId: string) => boolean;
+  /** By the owner's calendar. */
+  isToday: (atMs: number) => boolean;
 };
 
 /**
@@ -55,63 +62,58 @@ type Options = {
  */
 export function openWork(sessionId: string, options: Options): OpenWork[] {
   const { ledger, running, conversation, isOwners } = options;
+  const { database } = ledger;
   const works = workOf(sessionId, options, undefined);
 
   const isLeg = (id: string) =>
     ledger.conversation.id !== undefined &&
-    readableConversation(ledger.database, id) === ledger.conversation.id;
+    readableConversation(database, id) === ledger.conversation.id;
   const elsewhere = new Set(
-    isLeg(sessionId)
-      ? [
-          ...(running ? [running.sessionId] : []),
-          ...ledger.queuedTaskDispatches().map((task) => task.sessionId),
-          ...options.service.cardSessions(),
-          ...ledger.subagents.sessionsAtWork(),
-          ...sessionsWithCodingJobs(ledger.database),
-          ...ledger.phoneErrands.sessionsWith(Object.keys(errandStates) as PhoneErrandState[]),
-        ].filter((id) => id !== sessionId && isOwners(id) && isLeg(id))
-      : [],
+    [
+      ...(running ? [running.sessionId] : []),
+      ...ledger.queuedTaskDispatches().map((task) => task.sessionId),
+      ...options.service.cardSessions(),
+      ...ledger.subagents.sessionsAtWork(),
+      ...sessionsWithCodingJobs(database),
+      ...ledger.phoneErrands.sessionsWith(Object.keys(errandStates) as PhoneErrandState[]),
+    ].filter((id) => id !== sessionId && isOwners(id)),
   );
+  const isShared = isLeg(sessionId);
   for (const id of elsewhere) {
-    const { kind, name } = conversation.devices([id])[0] ?? {};
-    works.push(...workOf(id, options, { ...(kind && { kind }), ...(name && { name }) }));
+    if (isShared && isLeg(id)) {
+      const { kind, name } = conversation.devices([id])[0] ?? {};
+      works.push(...workOf(id, options, { ...(kind && { kind }), ...(name && { name }) }));
+      continue;
+    }
+    // Sessions that are not of one conversation share nothing, but she must not say that nothing
+    // runs or waits.
+    for (const work of workOf(id, options, {}))
+      if (!isUnconfirmedJob(work))
+        works.push({ askedOn: {}, state: work.state, at: work.at, sources: [] });
   }
-  // A session that the conversation does not have shares nothing, but she must not say that nothing
-  // runs.
-  if (
-    running &&
-    running.sessionId !== sessionId &&
-    !elsewhere.has(running.sessionId) &&
-    isOwners(running.sessionId)
-  )
-    works.push({
-      askedOn: {},
-      state: "running",
-      at: Date.parse(running.createdAt),
-      sources: [],
-    });
   return works;
 }
 
 /** The same of one session. `askedOn` is its device, unless the call is in this session. */
 function workOf(
   sessionId: string,
-  { ledger, service, running, activeWork, offered, isHelperAwaitingApproval }: Options,
+  { ledger, service, running, activeWork, offered, isHelperAwaitingApproval, isToday }: Options,
   askedOn: AskedOn | undefined,
 ): OpenWork[] {
   const { database } = ledger;
   // Nobody has worked on it yet, or only its request is named, and that is the owner's own.
   const own: Sources = [];
-  // What is done on their Mac may be private, and so is what may only show on one device.
-  const mayName = (task: Pick<TaskDispatch, "taskId" | "requiredLookup">) => {
+  // What is done on their Mac may be private, and so is what may only show on one device. One that
+  // is kept out of memory can say more than their own words, as what was read from their screen.
+  const mayName = (task: Request) => {
     const isShown = service.showsTask(sessionId, task.taskId);
-    return !isVisualTask(task) && (askedOn ? isShown === true : isShown !== false);
+    return (
+      !isVisualTask(task) &&
+      task.ingestionPolicy === "eligible" &&
+      (askedOn ? isShown === true : isShown !== false)
+    );
   };
-  const requested = (
-    task: Pick<TaskDispatch, "taskId" | "instruction" | "requiredLookup">,
-    state: OpenWork["state"],
-    since?: string,
-  ): OpenWork => ({
+  const requested = (task: Request, state: OpenWork["state"], since?: string): OpenWork => ({
     ...(mayName(task) && { what: task.instruction }),
     state,
     ...(since && { at: Date.parse(since) }),
@@ -165,12 +167,12 @@ function workOf(
   if (generation !== undefined) {
     for (const { agentId, taskName, since } of ledger.subagents.atWork(sessionId, generation)) {
       const sources = asCarried(helperWorkSources(database, sessionId, agentId));
-      const isShown =
-        !askedOn ||
-        contributors(database, sessionId, "subagent", agentId).every(
-          (taskId) => service.showsTask(sessionId, taskId) === true,
-        );
-      const isNamed = isShown && areNamed(sources);
+      const isNamed =
+        areNamed(sources) &&
+        contributors(database, sessionId, "subagent", agentId).every((source) => {
+          const task = requestOf(source);
+          return task ? mayName(task) : !askedOn;
+        });
       works.push({
         ...(isNamed && { what: taskName }),
         by: "helper",
@@ -179,21 +181,25 @@ function workOf(
         sources: isNamed ? sources : own,
       });
     }
-    // The newest first: a job that has ended stays among them for good.
-    for (const { taskId, state, createdAt } of openCodingJobs(
-      database,
-      sessionId,
-      generation,
-    ).toReversed()) {
+    const jobs: (OpenWork & { at: number })[] = [];
+    let past = 0;
+    for (const { taskId, state, createdAt } of openCodingJobs(database, sessionId, generation)) {
       const task = taskId === null ? undefined : requestOf(taskId);
-      works.push({
-        ...(task && mayName(task) && { what: task.instruction }),
-        by: "coding_agent",
-        state: codingStates[state],
-        at: createdAt,
-        sources: own,
-      });
+      const at = task ? Date.parse(task.createdAt) : createdAt;
+      // A job that has ended stays among them for good, so of older ones only their number is told.
+      if (state === "open" && !isToday(at)) past += 1;
+      else
+        jobs.push({
+          ...(task && mayName(task) && { what: task.instruction }),
+          by: "coding_agent",
+          state: codingStates[state],
+          at,
+          sources: own,
+        });
     }
+    works.push(...jobs.toSorted((one, other) => other.at - one.at));
+    if (past)
+      works.push({ by: "coding_agent", state: "unconfirmed", fromBeforeToday: past, sources: own });
     for (const errand of ledger.phoneErrands.listWorkItems(sessionId, generation)) {
       const state = errandStates[errand.state];
       // Nobody recorded what its goal was written from.

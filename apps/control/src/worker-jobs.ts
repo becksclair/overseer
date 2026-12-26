@@ -47,8 +47,8 @@ export function addCodingSendTask(database: Database): void {
 const IS_OPEN = "state IN ('launching', 'open', 'cancelling')";
 
 /**
- * The coding jobs of a session that have not been stopped, oldest first, each with the last request
- * that instructed it.
+ * The coding jobs of a session that have not been stopped, each with the last request that
+ * instructed it.
  */
 export function openCodingJobs(database: Database, sessionId: string, generation: number) {
   const request = tableExists(database, "work_sources")
@@ -68,8 +68,7 @@ export function openCodingJobs(database: Database, sessionId: string, generation
       [string, number]
     >(
       `SELECT ${request} AS taskId, state, created_at AS createdAt FROM coding_worker_jobs job
-       WHERE session_id = ? AND thread_generation = ? AND ${IS_OPEN}
-       ORDER BY created_at`,
+       WHERE session_id = ? AND thread_generation = ? AND ${IS_OPEN}`,
     )
     .all(sessionId, generation);
 }

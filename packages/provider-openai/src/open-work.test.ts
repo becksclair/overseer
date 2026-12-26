@@ -21,7 +21,7 @@ ownClock();
 const { notWork } = openAiPrompts("en");
 const FERRY = "Find a ferry to the island";
 const NOTHING = "nothing she asked for is running";
-const RUNNING = "asked for 2 minutes ago, running now, no result yet";
+const RUNNING = "asked for 2 minutes ago, running now, not finished yet";
 const UNKNOWN = "could not be looked up just now";
 
 /** So long before the moment at which it is asked how things stand. */
@@ -140,7 +140,7 @@ async function call(
 
 const EN = [
   [{}, `- "${FERRY}": ${RUNNING}.\n`],
-  [{ step: 30 }, 'no result yet. Latest step, begun 30 seconds ago: "Reading the timetable".'],
+  [{ step: 30 }, 'not finished yet. Latest step, begun 30 seconds ago: "Reading the timetable".'],
   [
     { state: "waits_for_answer", question: "Which day?" },
     'asked for 2 minutes ago, waiting for her answer to: "Which day?".',
@@ -167,7 +167,7 @@ const EN = [
   [{ at: ago(90 * 24 * 60 * 60) }, "asked for 90 days ago"],
 ] as const;
 const ES = [
-  [{}, `- "${FERRY}": pedido hace 2 minutos, en marcha ahora, todavía sin resultado.\n`],
+  [{}, `- "${FERRY}": pedido hace 2 minutos, en marcha ahora, todavía sin terminar.\n`],
   [{ askedOn: { kind: "phone" } }, "(desde su teléfono): pedido hace 2 minutos"],
   [{ by: "helper", what: undefined }, "- Un ayudante: iniciado hace 2 minutos"],
   [{ step: 30 }, 'Último paso, iniciado hace 30 segundos: "Reading the timetable".'],
@@ -215,13 +215,15 @@ describe("when she answers herself", () => {
         work({ ...unconfirmed, what: undefined, at: ago(240) }),
         work(),
         work({ what: "Send the map", by: "coding_agent", state: "starting" }),
+        work({ ...unconfirmed, what: undefined, at: undefined, fromBeforeToday: 3 }),
+        work({ ...unconfirmed, what: undefined, at: undefined, fromBeforeToday: 2 }),
       ],
     });
     const told = await c.asks();
     expect(told.split("\n").slice(-4)).toEqual([
       `- "${FERRY}": ${RUNNING}.`,
       '- "Send the map" (a coding agent): begun 2 minutes ago, being handed over now.',
-      '- Handed to a coding agent, and not known whether it is still being worked on: "Fix the clock" 3 minutes ago; something 4 minutes ago.',
+      '- Handed to a coding agent, and not known whether it is still being worked on: "Fix the clock" 3 minutes ago; something 4 minutes ago; 5 from before today.',
       "work>>>",
     ]);
   });
@@ -408,13 +410,15 @@ describe("when she answers herself", () => {
 
   test("what does not fit is counted, and never passes for nothing", async () => {
     const c = await call({
-      openWork: () =>
-        Array.from({ length: 40 }, (_, at) =>
+      openWork: () => [
+        ...Array.from({ length: 40 }, (_, at) =>
           work({
             what: `Job ${at} ${"x".repeat(300)}`,
             state: at === 39 ? "waits_for_approval" : at % 2 ? "held" : "running",
           }),
         ),
+        work({ what: undefined, by: "coding_agent", state: "unconfirmed", fromBeforeToday: 7 }),
+      ],
     });
     const told = await c.asks();
     expect(Buffer.byteLength(told)).toBeLessThanOrEqual(1_600);
@@ -422,10 +426,10 @@ describe("when she answers herself", () => {
     expect(listed).toBeGreaterThan(5);
     // What waits for them is never the one left out.
     expect(told.match(/^- "Job \d+/mu)![0]).toBe('- "Job 39');
-    const [, running, held] = told.match(
-      /\(Left out for lack of room: (\d+) running, (\d+) held for later\.\)/u,
-    )!;
-    expect(Number(held) + Number(running)).toBe(40 - listed);
+    const [, left] = told.match(/\(Left out for lack of room: (.+)\.\)/u)!;
+    const count = (kind: string) => Number(left!.match(`(\\d+) ${kind}`)![1]);
+    expect(count("running") + count("held for later")).toBe(40 - listed);
+    expect(count("not known whether it is being worked on")).toBe(7);
     expect(told).toEndWith("work>>>");
   });
 

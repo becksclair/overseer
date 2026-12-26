@@ -967,7 +967,7 @@ export type ActiveWork = {
   waitsFor?: "answer" | "approval";
   sources: Sources;
 };
-export type { AskedOn, OpenWorkState } from "./prompts/index.ts";
+export { isUnconfirmedJob, type AskedOn, type OpenWorkState } from "./prompts/index.ts";
 /** One thing the owner asked for. `sources` are those of all its words. */
 export type OpenWork = Omit<OpenWorkLine, "seconds" | "step"> & {
   at?: number;
@@ -5632,12 +5632,14 @@ export class OpenAiLiveGateway {
     const ranked = works.toSorted((one, other) => rank(one) - rank(other));
     const write = (limit: number, count = works.length) => {
       const leftOut: Partial<Record<OpenWorkState, number>> = {};
-      for (const { state } of ranked.slice(count)) leftOut[state] = (leftOut[state] ?? 0) + 1;
+      for (const { state, fromBeforeToday = 1 } of ranked.slice(count))
+        leftOut[state] = (leftOut[state] ?? 0) + fromBeforeToday;
       return openWorkText(
         openWork,
         ranked
           .slice(0, count)
-          .map(({ by, askedOn, state, questionIs, what, at, step, question }) => ({
+          .map(({ by, askedOn, state, questionIs, what, at, step, question, fromBeforeToday }) => ({
+            fromBeforeToday,
             by,
             askedOn,
             state,

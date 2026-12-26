@@ -157,9 +157,37 @@ describe("what is open for the owner", () => {
   test("work of a session outside of the conversation is still not called nothing", async () => {
     const c = await open();
     try {
+      c.hold("second", "Find the ferry");
+      const heldAt = c.works()[1]!.at;
       c.ledger.conversation.leave(SESSION);
       expect(c.elsewhere()).toEqual([
         { state: "running", at: c.askedAt, sources: [], askedOn: {} },
+        { state: "held", at: heldAt, sources: [], askedOn: {} },
+      ]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("what is held in one that nobody works for now, on a call outside of the conversation", async () => {
+    const c = await open();
+    try {
+      const { ledger } = c;
+      const connectionEpoch = startSession(ledger, "garage");
+      ledger.commitCommand(
+        { ...taskCommand("garage", connectionEpoch, "later"), taskId: "task-later" },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { queued: true },
+      );
+      startSession(ledger, "kitchen");
+      expect(c.runtime.openWork("kitchen")![1]).toMatchObject({ what: "Report readiness" });
+      ledger.conversation.leave("kitchen");
+      expect(c.runtime.openWork("kitchen")).toEqual([
+        { state: "running", at: c.askedAt, sources: [], askedOn: {} },
+        { state: "held", at: expect.any(Number), sources: [], askedOn: {} },
       ]);
     } finally {
       await c.close();
@@ -344,6 +372,8 @@ describe("what is open for the owner", () => {
       ledger.subagents.appendEvent("reads", SESSION, "spawn", {}, "2026-02-01T09:00:00.000Z");
       ledger.subagents.appendEvent("reads", SESSION, "input", {}, LONG_AGO);
       job("open", "open");
+      job("unnamed", "open", Date.now());
+      for (const id of ["ended", "forgotten"]) job(id, "open");
       job("starts", "launching", Date.parse(LONG_AGO) + 1);
       job("ends", "cancelling", Date.parse(LONG_AGO) + 2);
       job("over", "stopped");
@@ -370,10 +400,13 @@ describe("what is open for the owner", () => {
       expect(held).toMatchObject({ what: "Fix the clock", state: "held" });
       expect(others.map(({ what, by, state }) => [by, what, state])).toEqual([
         ["helper", "Read the guide", "running"],
+        // Named by the last request that instructed it, and as old as that.
+        ["coding_agent", "Fix the clock", "unconfirmed"],
+        ["coding_agent", undefined, "unconfirmed"],
         ["coding_agent", undefined, "stopping"],
         ["coding_agent", undefined, "starting"],
-        // Named by the last request that instructed it.
-        ["coding_agent", "Fix the clock", "unconfirmed"],
+        // Only their number, since they can have ended long ago.
+        ["coding_agent", undefined, "unconfirmed"],
         // Nobody recorded what its goal draws on. Without it, what she says next can be remembered.
         ["phone", undefined, "running"],
         ["phone", undefined, "waits_for_answer"],
@@ -381,10 +414,14 @@ describe("what is open for the owner", () => {
       ]);
       expect(others.map(({ sources }) => sources)).toEqual([
         [{ kind: "connector", ref: "mail", isCarried: true }],
-        ...Array.from({ length: 6 }, () => []),
+        ...Array.from({ length: 8 }, () => []),
       ]);
       // The helper counts from its last job, and not from when it was first asked.
-      expect([others[0]!.at, others[3]!.at]).toEqual([Date.parse(LONG_AGO), Date.parse(LONG_AGO)]);
+      expect(others[0]!.at).toBe(Date.parse(LONG_AGO));
+      expect(others[1]!.at).toBe(held!.at);
+      expect(others.map(({ fromBeforeToday }) => fromBeforeToday)).toEqual(
+        others.map((_, index) => (index === 5 ? 2 : undefined)),
+      );
 
       const elsewhere = c.elsewhere().filter(({ by }) => by);
       expect(elsewhere.map(({ what }) => what)).toEqual(others.map(({ what }) => what));
@@ -393,6 +430,47 @@ describe("what is open for the owner", () => {
       ledger.database.run("DELETE FROM source_labels WHERE source = 'subagent:reads'");
       expect(c.works().find(({ by }) => by === "helper")).toMatchObject({ sources: [] });
       expect(c.works().find(({ by }) => by === "helper")!.what).toBeUndefined();
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("a request with what was read from their screen, without its words", async () => {
+    const c = await open();
+    try {
+      // As when a snapshot is handed over with what it shows.
+      c.hold("snapshot", "Fix this\n\nThe screen says: 4711", { ingestionPolicy: "exclude" });
+      const { ledger, generation } = c;
+      for (const [kind, refId] of [
+        ["t3_thread", "thread-fix"],
+        ["subagent", "fixes"],
+      ] as const)
+        linkWork(ledger.database, { sessionId: SESSION, kind, refId }, ["task-snapshot"]);
+      ledger.database.run(
+        `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace,
+           project_id, instance_id, model, thread_id, state, created_at)
+         VALUES ('fix', ?, ?, 'local', 'project', 'test', 'test-model', 'thread-fix', 'open', 0)`,
+        [SESSION, generation],
+      );
+      ledger.subagents.create({
+        agentId: "fixes",
+        voiceSessionId: SESSION,
+        threadGeneration: generation,
+        taskName: "Fix 4711",
+        agentType: "general",
+        plugins: [],
+        model: { instanceId: "test", model: "test-model", options: [] },
+      });
+      ledger.subagents.updateStatus("fixes", "running");
+      for (const source of ["task-snapshot", "subagent:fixes"])
+        recordSources(ledger.database, SESSION, source, []);
+      for (const works of [c.works(), c.elsewhere()])
+        expect(works.map(({ what, by, state }) => [what, by, state])).toEqual([
+          [REQUEST, undefined, "running"],
+          [undefined, undefined, "held"],
+          [undefined, "helper", "running"],
+          [undefined, "coding_agent", "unconfirmed"],
+        ]);
     } finally {
       await c.close();
     }

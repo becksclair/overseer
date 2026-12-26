@@ -13582,7 +13582,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     openWork(sessionId: string): OpenWork[] | undefined {
       if (!isOwnersSession(sessionId)) return undefined;
       const { task } = slot;
+      const timeZone = options.ownerClock?.timeZone;
       return openWork(sessionId, {
+        isToday: (atMs) => localDay(atMs, timeZone) === localDay(Date.now(), timeZone),
         ledger,
         service,
         conversation: conversationReader,

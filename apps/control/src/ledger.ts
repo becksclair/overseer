@@ -5866,7 +5866,7 @@ export class Ledger {
    * oldest first. One that ended after a hang-up counts until its late outcome was presented, or
    * belongs to a conversation from before a Reset.
    */
-  untoldEndings(sessionId: string): Pick<TaskDispatch, "taskId" | "instruction" | "completedAt">[] {
+  untoldEndings(sessionId: string): TaskDispatch[] {
     return this.database
       .query<{ command_id: string }, [string]>(
         `SELECT command_id FROM delegations d

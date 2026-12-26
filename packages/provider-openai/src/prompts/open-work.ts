@@ -36,6 +36,8 @@ export type OpenWorkLine = {
   /** How far the question has got, if the owner may not have heard it yet. */
   questionIs?: "arriving" | "unheard" | "maybe_told";
   step?: { text: string; seconds: number };
+  /** Stands for so many unconfirmed jobs from before today, of which only their number is told. */
+  fromBeforeToday?: number;
 };
 
 /** The words for it in one language. `when` begins with a space, or is empty if nobody knows. */
@@ -58,6 +60,7 @@ export type OpenWorkWords = {
   readonly somethingPrivate: string;
   readonly step: (when: string, text: string) => string;
   readonly unconfirmedJobs: (jobs: string) => string;
+  readonly fromBeforeToday: (count: number) => string;
   readonly kinds: Readonly<Record<OpenWorkState, string>>;
   readonly leftOut: (kinds: string) => string;
 };
@@ -76,14 +79,18 @@ export function openWorkText(
   const ago = (seconds?: number) => (seconds === undefined ? "" : ` ${words.ago(seconds)}`);
   const lines = works.filter((work) => !isUnconfirmedJob(work)).map(lineOf);
   const jobs = works.filter(isUnconfirmedJob);
+  const past = jobs.reduce((count, { fromBeforeToday = 0 }) => count + fromBeforeToday, 0);
   if (jobs.length)
     lines.push(
       words.unconfirmedJobs(
-        jobs
-          .map(
-            ({ what, seconds }) => (what ? JSON.stringify(what) : words.something) + ago(seconds),
-          )
-          .join("; "),
+        [
+          ...jobs
+            .filter(({ fromBeforeToday }) => !fromBeforeToday)
+            .map(
+              ({ what, seconds }) => (what ? JSON.stringify(what) : words.something) + ago(seconds),
+            ),
+          ...(past ? [words.fromBeforeToday(past)] : []),
+        ].join("; "),
       ),
     );
   const left = Object.entries(leftOut);
