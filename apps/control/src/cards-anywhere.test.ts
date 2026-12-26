@@ -836,9 +836,12 @@ describe("a card alerts the owner", () => {
 });
 
 /** Phones that a push can wake, once they have a token. */
-async function phones() {
+async function phones(options: Parameters<typeof devices>[0] = {}) {
   const pushes: string[] = [];
-  const all = await devices({ phoneInboxPush: async (token) => void pushes.push(token) });
+  const all = await devices({
+    phoneInboxPush: async (token) => void pushes.push(token),
+    ...options,
+  });
   const call = (deviceId: string | undefined, path: string, method = "GET", body?: object) =>
     fetch(`http://127.0.0.1:${all.work.runtime.port}${path}`, {
       method,
@@ -852,6 +855,7 @@ async function phones() {
   return {
     ...all,
     pushes,
+    call,
     /** What the phone's app gets when a push wakes it. */
     async alerts(deviceId: string) {
       const response = await call(deviceId, `${own}/inbox-notifications?cards=1`);
@@ -976,6 +980,76 @@ describe("the owner's phones", () => {
     await (await phone()).sees(approvalId);
     work.ledger.revokeAndroidDevice("phone");
     expect(await alerts("phone")).toBe(403);
+  });
+});
+
+/** Two phones, of which one gets results, and a job typed on the Mac or on that phone. */
+async function finished(where: "mac" | "phone", idle: number, firstWaitMs?: number) {
+  const all = await phones({ jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0, firstWaitMs } });
+  const { work, canBeWoken, setRoles } = all;
+  await setRoles({ outboundCompanionDeviceId: "phone" });
+  await canBeWoken("phone");
+  await canBeWoken("tablet");
+  await onMac(work, idle);
+  const on = await all[where]();
+  work.follow([]);
+  on.socket.send({
+    ...task(on.sessionId, on.socket.epoch, "plan", "Plan the week"),
+    source: where === "mac" ? "desktop" : "android",
+  });
+  await until(() => work.ledger.phoneErrands.listInboxItems({}).length === 1, "the result");
+  const phone = async () => ((await all.alerts("phone")) as { current: string[] }).current;
+  return { ...all, on, phone };
+}
+
+describe("the result of a job alerts the owner", () => {
+  for (const where of ["mac", "phone"] as const)
+    test(`on the Mac they are using first, if they typed it on the ${where}`, async () => {
+      const { work, on, phone, pushes, inbox } = await finished(where, 1);
+      const [item] = await onMac(work, 1);
+      expect(item).toStartWith("item:");
+      expect(await phone()).toEqual([]);
+      expect(pushes).toEqual([]);
+      // The phone's own inbox still lists it.
+      if (where === "phone") expect(await inbox(on)).toContain(item!.slice("item:".length));
+    });
+
+  test("then on the phone that gets results, until they read it anywhere", async () => {
+    const { work, on, phone, pushes, alerts } = await finished("mac", 1, 60);
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(new Set(pushes)).toEqual(new Set(["phone-token"]));
+    const current = await onMac(work, 1);
+    expect(current).toHaveLength(1);
+    expect(await phone()).toEqual(current);
+    expect(await alerts("tablet")).toMatchObject({ current: [] });
+    on.socket.send({
+      ...command("mac", on.socket.epoch, "seen"),
+      source: "desktop",
+      type: "ClientAck",
+      payload: {
+        throughSequence: work.ledger.replay("mac", 0).events.at(-1)!.sequence,
+        seen: true,
+      },
+    });
+    await until(async () => (await phone()).length === 0);
+    expect(await onMac(work, 1)).toEqual([]);
+  });
+
+  test("on the phone at once if they left the Mac", async () => {
+    const { work, phone, pushes } = await finished("mac", 90);
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(await phone()).toHaveLength(1);
+    expect(await onMac(work, 90)).toEqual([]);
+  });
+
+  test("on the phone after a restart, and the Mac keeps what it shows", async () => {
+    const { work, phone, call } = await finished("mac", 1);
+    const current = await onMac(work, 1);
+    const desktop = "?desktop=0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
+    await call(undefined, `/v1/alerts/ack${desktop}`, "POST", { keys: current });
+    await work.restart();
+    expect(await phone()).toEqual(current);
+    expect(await onMac(work, 1)).toEqual(current);
   });
 });
 

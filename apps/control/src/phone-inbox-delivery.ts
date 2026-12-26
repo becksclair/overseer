@@ -89,7 +89,9 @@ export class PhoneInboxDelivery {
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&
-        this.options.isFor?.(item, deviceId) !== false &&
+        (this.options.isFor?.(item, deviceId) !== false ||
+          // A result stays where it is until it was read, also through a restart of the daemon.
+          (alertedCard(item) === undefined && posted.has(itemKey(item)))) &&
         (item.priority === "high" || item.priority === "critical"),
     );
     return {

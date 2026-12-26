@@ -453,8 +453,10 @@ Phone errands keep their own notifications.
 
 ### Get alerts on every device
 
-A due reminder, a phone errand's result, a finished job and a question for you each alert the
-companion phone, the iPad and the Mac once. Marking a reminder done, reading a result or answering a
+A due reminder and a phone errand's result each alert the companion phone, the iPad and the Mac once.
+A finished job and a question for you go to the device you are at: a Mac that you used in the last
+minute, or the device with a running call. If you do not look at it there within 20 seconds, or are at
+none, your phones alert you. Marking a reminder done, reading a result or answering a
 question on one of them takes the alert down on the others.
 
 | Device                                   | Alerts                                                                      | Stays silent                                                          |

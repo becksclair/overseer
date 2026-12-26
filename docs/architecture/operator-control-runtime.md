@@ -82,7 +82,7 @@ Since 25 December 2026 the owner approves on the device they are at (ADR 0005, s
 - `conversation.decided` answers a command that came too late, with what was decided before and where.
 - `conversation.attention` says whether the owner is at this device and which cards are in view. The Mac counts as in use with its window in front and input within the last minute, or during a call. A card behind Settings or a dialog is not in view.
 
-The alert of a card goes to the device in use first. If the card is not seen there within 20 seconds, or no device is in use, it goes to the enrolled phones, once each. The phone that carries the assistant's line gets none. The answer, the expiry and the end of the request take the alerts away.
+The alert of a card goes to the device in use first. If the card is not seen there within 20 seconds, or no device is in use, it goes to the enrolled phones, once each. The phone that carries the assistant's line gets none. The answer, the expiry and the end of the request take the alerts away. The result of a job takes the same way, except that a phone which is not the companion gets none, and reading it takes the alerts away.
 
 Cards of a leg are withdrawn by a Reset, a deletion, a phone call in it and the removal of its device. After a restart of the daemon a request that waited on a card has ended, and its card is not open any more.
 

@@ -4929,6 +4929,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
+    onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,
     ...options.jobAlertTiming,
   });

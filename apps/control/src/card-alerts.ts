@@ -23,7 +23,11 @@ const DESKTOP = "desktop:";
 const isDesktop = (recipient: Recipient) => recipient.startsWith(DESKTOP);
 
 type Alert = {
-  card: ConversationCard;
+  /** The inbox item that it is about. */
+  dedupeKey: string;
+  sessionId: string;
+  /** None for the result of a job. */
+  card?: ConversationCard;
   /** The devices that show it as a notification now. */
   on: Set<Recipient>;
   /** Those that ever did. None of them does so twice. */
@@ -34,6 +38,13 @@ type Alert = {
   isOnCall?: boolean;
   timer?: ReturnType<typeof setTimeout>;
 };
+
+const newAlert = (about: Pick<Alert, "dedupeKey" | "sessionId" | "card">): Alert => ({
+  ...about,
+  on: new Set(),
+  told: new Set(),
+  isForAnyone: false,
+});
 
 /** How an app that asks for its alerts describes itself. */
 export type AlertRequest = {
@@ -46,11 +57,12 @@ export type AlertRequest = {
 export type CardAlertTiming = { seenWaitMs?: number; firstWaitMs?: number };
 
 /**
- * Alerts the owner to a card that waits, on the one device they are at. If nobody shows that it was
- * seen there, or they are at none, the phones they carry get it, once. All of it is taken down with
- * the answer. A tap opens the card and decides nothing.
+ * Alerts the owner to a card that waits, or to the result of a job, on the one device they are at.
+ * If nobody shows that it was seen there, or they are at none, the phones they carry get it, once.
+ * All of it is taken down with the answer, or once the result was read. A tap decides nothing.
  */
 export class CardAlerts {
+  /** By the ID of the card, or by the inbox key of a result. */
   readonly #alerts = new Map<string, Alert>();
   /** When each device was last used, also by a call on it. */
   readonly #used = new Map<Recipient, number>();
@@ -72,6 +84,8 @@ export class CardAlerts {
       isOnOlderApp: (sessionId: string) => boolean;
       /** The phones they carry that can be woken. */
       phones: () => readonly string[];
+      /** Those that also get the results of jobs. */
+      resultPhones: () => readonly string[];
       /** The parts of the conversation with a call that is up, starting or reconnecting. */
       callsUp: () => readonly string[];
       /** Who gets an alert has changed. */
@@ -96,7 +110,7 @@ export class CardAlerts {
     try {
       const open = new Map(this.options.read(sessionId).map((card) => [card.cardId, card]));
       for (const [cardId, alert] of this.#alerts)
-        if (alert.card.sessionId === sessionId && !open.has(cardId)) {
+        if (alert.card?.sessionId === sessionId && !open.has(cardId)) {
           this.#alerts.delete(cardId);
           clearTimeout(alert.timer);
           this.#takeDown(alert, "acted");
@@ -107,6 +121,25 @@ export class CardAlerts {
         if (alert.on.size && this.#isOnOlderApp(card)) this.#takeDown(alert, "read");
         if (!alert.told.size || alert.isOnCall) this.#arm(alert);
       }
+    } catch (error) {
+      this.options.onError?.(error);
+    }
+  }
+
+  /**
+   * The result of a job was saved just now, and no phone has been woken for it yet. The apps
+   * already had their time to report it as seen, so the first device gets it at once.
+   */
+  result(sessionId: string, dedupeKey: string): void {
+    try {
+      for (const [key, alert] of this.#alerts)
+        if (this.#isRead(alert)) {
+          this.#alerts.delete(key);
+          clearTimeout(alert.timer);
+        }
+      const alert = newAlert({ dedupeKey, sessionId });
+      this.#alerts.set(dedupeKey, alert);
+      this.#next(alert);
     } catch (error) {
       this.options.onError?.(error);
     }
@@ -161,20 +194,24 @@ export class CardAlerts {
     if (idleMs !== undefined)
       this.#used.set(recipient, Math.max(this.#used.get(recipient) ?? 0, now - idleMs));
     for (const alert of this.#alerts.values()) {
-      const { card, on, told, timer } = alert;
+      const { on, told, timer } = alert;
       // The only apps that show it do not run any more.
       const isLeft = on.size > 0 && !timer && !this.#isUp(alert);
-      if ((alert.isForAnyone || isLeft) && !told.has(recipient) && this.#mayAlert(recipient, card))
+      if ((alert.isForAnyone || isLeft) && !told.has(recipient) && this.#mayAlert(recipient, alert))
         this.#add(alert, [recipient]);
     }
   }
 
-  /** Whether an inbox item alerts this device. Only one about a card names the devices it is for. */
+  /** Whether an inbox item alerts this device. Only cards and results go to one after the other. */
   isFor(item: PhoneInboxItem, recipient: Recipient): boolean {
     const cardId = alertedCard(item);
-    if (cardId === undefined) return true;
-    const alert = this.#alerts.get(cardId);
-    return !!alert && alert.on.has(recipient) && this.#mayAlert(recipient, alert.card);
+    if (cardId === undefined && !item.job) return true;
+    const alert = this.#alerts.get(cardId ?? item.dedupeKey);
+    if (alert) return alert.on.has(recipient) && this.#mayAlert(recipient, alert);
+    if (cardId !== undefined) return false;
+    // A result from an earlier run of the daemon, which may not have come to the phones yet.
+    const phones = this.options.resultPhones();
+    return !phones.length || phones.includes(recipient);
   }
 
   close(): void {
@@ -183,11 +220,10 @@ export class CardAlerts {
   }
 
   #follow(card: ConversationCard): Alert {
-    const alert: Alert = { card, on: new Set(), told: new Set(), isForAnyone: false };
+    const alert = newAlert({ dedupeKey: cardItemKey(card), sessionId: card.sessionId, card });
     this.#alerts.set(card.cardId, alert);
     // A question outlives the daemon. The phones show it on without a second alert.
-    const saved = this.#items().find(({ dedupeKey }) => dedupeKey === cardItemKey(card));
-    if (saved?.state === "unread")
+    if (this.#item(alert)?.state === "unread")
       for (const phone of this.options.phones()) {
         alert.told.add(phone);
         alert.on.add(phone);
@@ -218,12 +254,14 @@ export class CardAlerts {
 
   #next(alert: Alert) {
     const { card, told } = alert;
-    if (this.#closed || this.#alerts.get(card.cardId) !== alert || this.#isInFront(card)) return;
+    if (this.#closed || this.#alerts.get(card?.cardId ?? alert.dedupeKey) !== alert) return;
+    if (card && this.#isInFront(card)) return;
     // She can still ask it on the call. Its end brings this back here.
-    alert.isOnCall = isAskedInWords(card) && this.options.callsUp().includes(card.sessionId);
+    alert.isOnCall =
+      !!card && isAskedInWords(card) && this.options.callsUp().includes(card.sessionId);
     if (alert.isOnCall) return;
 
-    const untold = this.#targets(card)
+    const untold = this.#targets(alert)
       .map((recipients) => recipients.filter((recipient) => !told.has(recipient)))
       .find((recipients) => recipients.length);
     if (untold) {
@@ -238,14 +276,15 @@ export class CardAlerts {
     [...on].some((recipient) => !isDesktop(recipient) || this.#runs(recipient));
 
   /** Where to alert them, one after the other. */
-  #targets(card: ConversationCard): Recipient[][] {
+  #targets(alert: Alert): Recipient[][] {
     const { ledger, isShared } = this.options;
+    const { card, sessionId } = alert;
     const may = (recipients: readonly Recipient[]) =>
-      recipients.filter((recipient) => this.#mayAlert(recipient, card));
-    const holder = may(this.#recipients(ledger.sessionDeviceId(card.sessionId) ?? undefined));
+      recipients.filter((recipient) => this.#mayAlert(recipient, alert));
+    const holder = may(this.#recipients(ledger.sessionDeviceId(sessionId) ?? undefined));
     const phones = may(this.options.phones());
     // Only the device that asked can answer it. The phones say so.
-    if (!isShared(card)) return [holder, phones];
+    if (card && !isShared(card)) return [holder, phones];
     const inUse = may(this.#inUse()).slice(0, 1);
     return [inUse.length || phones.length ? inUse : holder, phones];
   }
@@ -279,8 +318,13 @@ export class CardAlerts {
   #runs = (recipient: Recipient) =>
     Date.now() - (this.#asked.get(recipient)?.at ?? -Infinity) < RUNS_MS;
 
-  /** A tap has to lead to the card, so an older app gets only those of its own leg. */
-  #mayAlert(recipient: Recipient, card: ConversationCard): boolean {
+  #mayAlert(recipient: Recipient, { card }: Alert): boolean {
+    // Every app shows a result, and a device that no push can wake has to ask for it.
+    if (!card)
+      return this.options.phones().includes(recipient)
+        ? this.options.resultPhones().includes(recipient)
+        : this.#asked.has(recipient);
+    // A tap has to lead to the card, so an older app gets only those of its own leg.
     const holder = this.options.ledger.sessionDeviceId(card.sessionId);
     if (isDesktop(recipient) ? holder === null : holder === recipient) return true;
     // A phone is woken before it can say what it shows. It then gets nothing if it is older.
@@ -320,8 +364,12 @@ export class CardAlerts {
   /** The devices are named first, because saving it already wakes the phone. */
   #save(alert: Alert, address: () => void) {
     address();
+    if (alert.card) this.#saveCard(alert.card);
+    this.options.onChange();
+  }
+
+  #saveCard(card: ConversationCard) {
     const { ledger, isShared } = this.options;
-    const { card } = alert;
     const { sessionId, taskId } = card;
     const task =
       ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
@@ -337,20 +385,26 @@ export class CardAlerts {
         .filter(Boolean)
         .join("\n\n"),
     });
-    this.options.onChange();
   }
+
+  /** Whether this is a result that the owner has read since. */
+  #isRead = (alert: Alert) => !alert.card && this.#item(alert)?.state !== "unread";
 
   #takeDown(alert: Alert, state: "read" | "acted") {
     if (!alert.told.size && !alert.isForAnyone) return;
     alert.on.clear();
     alert.isForAnyone = false;
-    const item = this.#items().find(({ dedupeKey }) => dedupeKey === cardItemKey(alert.card));
+    const item = this.#item(alert);
     if (item) this.#settle(item, state);
   }
 
   #settle(item: PhoneInboxItem, state: "read" | "acted") {
     if (item.state === "unread" || (item.state === "read" && state === "acted"))
       this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, state);
+  }
+
+  #item({ dedupeKey }: Alert) {
+    return this.#items().find((item) => item.dedupeKey === dedupeKey);
   }
 
   #items() {

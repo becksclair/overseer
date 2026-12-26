@@ -2271,6 +2271,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
   }
+  const phonesToWake = () =>
+    options.phoneInboxPush ? alertedPhones().filter(({ token }) => token) : [];
   const cardAlerts = new CardAlerts({
     ledger,
     read: openCards,
@@ -2280,10 +2282,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
     },
-    phones: () =>
-      options.phoneInboxPush
-        ? alertedPhones().flatMap(({ deviceId, token }) => (token ? deviceId : []))
-        : [],
+    phones: () => phonesToWake().map(({ deviceId }) => deviceId),
+    resultPhones: () =>
+      phonesToWake().flatMap(({ deviceId, onlyCards }) => (onlyCards ? [] : deviceId)),
     callsUp: () => options.callsUp?.() ?? [],
     onChange: () => inboxDelivery.wake(),
     onError: options.onError,
@@ -6621,7 +6622,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 );
                 if (challenge) data.phoneUnlock = challenge;
                 const isAlertElsewhere = (item: PhoneInboxItem) =>
-                  item.state === "unread" && !cardAlerts.isFor(item, deviceId);
+                  item.state === "unread" &&
+                  alertedCard(item) !== undefined &&
+                  !cardAlerts.isFor(item, deviceId);
                 for (const part of splitInboxSnapshot(
                   withoutItems(store.getInboxSnapshot(), isAlertElsewhere),
                 ))
@@ -8548,6 +8551,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     callEnded: (sessionId: string) => cardAlerts.changed(sessionId),
     cardsSeen: (sessionId: string, throughSequence: number) =>
       cardAlerts.seen(sessionId, throughSequence),
+    /** The result of a job, which nobody is known to have seen, was saved just now. */
+    resultSaved: (sessionId: string, dedupeKey: string) => cardAlerts.result(sessionId, dedupeKey),
     /** Follows the alerts that an earlier run of the daemon left. */
     resumeCardAlerts: () => cardAlerts.start(),
     /** The card of this request that waits for its owner, whether or not they are there. */

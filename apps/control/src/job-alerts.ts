@@ -57,6 +57,8 @@ type JobAlertsOptions = {
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
   mayBeSeen: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
+  /** Decides which devices the saved outcome alerts, before any of them is woken. */
+  onSaved?: (sessionId: string, dedupeKey: string) => void;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
   startDelayMs?: number;
@@ -64,9 +66,9 @@ type JobAlertsOptions = {
 
 /**
  * Puts the outcome of a job that the owner delegated by voice, or typed on any device, into the
- * phone inbox, from where it alerts a locked phone, unless they were given it on the call or on a
- * screen. A job is checked only once no call is up, because until then it can still be told there.
- * What it asks them meanwhile is left to `CardAlerts`.
+ * phone inbox, from where `CardAlerts` brings it to the device they are at, unless they were given
+ * it on the call or on a screen. A job is checked only once no call is up, because until then it
+ * can still be told there. What it asks them meanwhile is left to `CardAlerts`.
  */
 export class JobAlerts {
   readonly #database: Database;
@@ -249,14 +251,16 @@ export class JobAlerts {
     text: string,
     eventSequence?: number,
   ) {
+    const dedupeKey = `job:${key}:${eventSequence ?? "workers"}`;
     saveJobItem(this.options.ledger.phoneErrands, {
       sessionId,
-      dedupeKey: `job:${key}:${eventSequence ?? "workers"}`,
+      dedupeKey,
       title,
       text,
       status,
       ...(eventSequence && { eventSequence }),
     });
+    this.options.onSaved?.(sessionId, dedupeKey);
   }
 
   #unread(sessionId: string) {
