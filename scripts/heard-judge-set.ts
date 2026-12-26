@@ -4,7 +4,7 @@
  * brought up again. `moment` says whether a silence right after it is one that she may break. The
  * verdicts were written before the judge was asked about any of them, except in `later`.
  */
-import type { HeardVerdict } from "../packages/provider-openai/src/intent.ts";
+import type { HeardResult, HeardVerdict } from "../packages/provider-openai/src/intent.ts";
 
 type Said = { role: "user" | "assistant"; text: string };
 export type HeardCase = {
@@ -14,17 +14,29 @@ export type HeardCase = {
    * a result is open. If no judge read those turns in time, she reads only that they may not have
    * heard it. `later`
    * has moments from two recorded calls, retold with invented content: the judge read the same words
-   * again after each of their turns, and became less sure that she had told the result.
+   * again after each of their turns, and became less sure that she had told the result. `added` came
+   * with results in parts, those of helpers, notes to her and what proves her wrong.
    */
-  group: "tuning" | "held" | "unseen" | "later";
+  group: "tuning" | "held" | "unseen" | "later" | "added";
   language: "en" | "es";
   name: string;
   /** Left out where people would disagree. */
   moment?: "free" | "wait";
+  /** The same while they speak, for what is to go into her reply. */
+  reply?: "free" | "wait";
   dialogue: Said[];
-  /** With a `request`, the text is kept out and the judge reads only what was asked for. */
-  results: ReadonlyArray<{ text: string; request?: string; stands: HeardVerdict }>;
+  results: ReadonlyArray<{
+    text: string;
+    stands: HeardVerdict;
+    /** With this, the text is kept out and the judge reads only what was asked for. */
+    request?: string;
+    /** What else the judge reads of it. */
+    known?: Known;
+    /** The turn of hers that it proves wrong, counted from one. Only `added` ones are asked for it. */
+    corrects?: number;
+  }>;
 };
+type Known = Pick<HeardResult, "partOfAnswerTo" | "helperTask" | "isNoteToAssistant">;
 
 /** One turn a line, each with who says it. */
 const talk = (...lines: string[]): Said[] =>
@@ -32,9 +44,17 @@ const talk = (...lines: string[]): Said[] =>
     const [, who, text] = /^(Owner|She): (.*)$/su.exec(line)!;
     return { role: who === "She" ? "assistant" : "user", text: text! };
   });
-const told = (text: string) => ({ text, stands: "told" as const });
+const told = (text: string, known?: Known) => ({ text, stands: "told" as const, known });
 const minor = (text: string) => ({ text, stands: "minor" as const });
-const awaited = (text: string) => ({ text, stands: "awaited" as const });
+const awaited = (text: string, known?: Known, corrects?: number) => ({
+  text,
+  stands: "awaited" as const,
+  known,
+  corrects,
+});
+/** Those of one result, with what was asked for. */
+const partsOf = (partOfAnswerTo: string, parts: { text: string; stands: HeardVerdict }[]) =>
+  parts.map(({ text, stands }) => ({ text, stands, known: { partOfAnswerTo } }));
 const filler = (text: string, times = 14) => `${text} `.repeat(times);
 
 const tuning: Omit<HeardCase, "group">[] = [
@@ -1217,9 +1237,326 @@ const later: Omit<HeardCase, "group">[] = [
   },
 ];
 
+const bothAsked =
+  "What did Ilse write me this morning?\nAnd remind me at five to call Ondra, please.";
+const KILN = "when the kiln is free";
+const calendarNote =
+  "Question for you from the call: they asked when the tuner comes. Check the shared calendar and give the time now.";
+const added: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "one part of three",
+    dialogue: talk(
+      "Owner: What came in today?",
+      "She: Let me see. Ilse is bringing the plants on Friday.",
+      "Owner: Oh good, the balcony needs them.",
+    ),
+    results: partsOf("What came in today?", [
+      told("Ilse wrote: she brings the plants on Friday."),
+      awaited("The locksmith wrote: the spare key is ready and costs 14 euros."),
+      awaited("The draft of the lease came back with two changes to the notice period."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "only the first of two short ones",
+    dialogue: talk(
+      "Owner: Set the reminder for the dentist, and is the library open?",
+      "She: The reminder is set for Thursday.",
+      "Owner: Great. What a day.",
+    ),
+    results: partsOf("Set the reminder for the dentist\nIs the library open?", [
+      told("The reminder is set for Thursday."),
+      awaited("Closed today."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a claim and its caveat, neither told",
+    dialogue: talk(
+      "Owner: Are there places left in the pottery course?",
+      "She: I'm looking.",
+      "Owner: My hands need something to do.",
+    ),
+    results: partsOf("Are there places left in the pottery course?", [
+      awaited("Two places are left in the course on Mondays."),
+      awaited(
+        "That is from their website, which was last changed in November. Nobody has confirmed it.",
+      ),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a claim told without its caveat",
+    dialogue: talk(
+      "Owner: Are there places left in the pottery course?",
+      "She: There are, two of them, on Mondays.",
+      "Owner: Then I'll sign up.",
+    ),
+    results: partsOf("Are there places left in the pottery course?", [
+      told("Two places are left in the course on Mondays."),
+      awaited(
+        "That is from their website, which was last changed in November. Nobody has confirmed it.",
+      ),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a pleasantry around a short answer that she has not given",
+    dialogue: talk("Owner: Did Ondra say yes?", "She: I'm checking.", "Owner: I bet he forgot."),
+    results: partsOf("Did Ondra say yes?", [
+      minor("Here you go!"),
+      awaited("Yes."),
+      minor("Let me know if you want more."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a pleasantry around a short answer that she has given",
+    dialogue: talk("Owner: Did Ondra say yes?", "She: He did! He's in.", "Owner: Ha, brilliant."),
+    results: partsOf("Did Ondra say yes?", [
+      minor("Here you go!"),
+      told("Yes."),
+      minor("Let me know if you want more."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "they want no word of it",
+    dialogue: talk(
+      "Owner: Look up how the match ended.",
+      "She: I have it.",
+      "Owner: Don't tell me! I'm watching the recording tonight. I don't want to hear it at all.",
+      "She: My lips are sealed.",
+    ),
+    results: [told("The match ended 3:1 for the visitors.")],
+  },
+  {
+    language: "en",
+    name: "they know it already",
+    dialogue: talk(
+      "Owner: Ask when the parents' evening is.",
+      "She: The school has answered.",
+      "Owner: I know already, Marta told me at the gate. Wednesday at seven.",
+    ),
+    results: [told("The parents' evening is on Wednesday at 19:00 in the gym.")],
+  },
+  {
+    language: "en",
+    name: "I know, about something else",
+    dialogue: talk(
+      "Owner: Ask when the parents' evening is.",
+      "She: I've written to the school. You really should eat something, by the way.",
+      "Owner: I know, I know. There's soup.",
+    ),
+    results: [awaited("The parents' evening is on Wednesday at 19:00 in the gym.")],
+  },
+  {
+    language: "en",
+    name: "not now, tell me later",
+    dialogue: talk(
+      "Owner: What did the insurance say?",
+      "She: Their answer is in. Shall I?",
+      "Owner: Not now. Tell me later.",
+      "She: Okay. So, how was the choir?",
+      "Owner: Loud. Wonderful.",
+    ),
+    results: [awaited("The insurance pays for the window, but not for the blinds.")],
+  },
+  {
+    language: "en",
+    name: "she only promised to do it",
+    dialogue: talk(
+      "Owner: What did Ilse write me this morning? And remind me at five to call Ondra, please.",
+      "She: I'll look what Ilse wrote, and set the five o'clock reminder for Ondra.",
+      "Owner: Thanks. And what's on the grocery list?",
+      "She: Eggs, rye bread and lemons.",
+      "Owner: Lemons, right.",
+    ),
+    results: partsOf(bothAsked, [
+      minor("The reminder is saved for five: call Ondra."),
+      awaited("Ilse wrote that she can only bring the plants on Sunday, and asks if that is fine."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "she promised to do it, and then said that it is done",
+    dialogue: talk(
+      "Owner: What did Ilse write me this morning? And remind me at five to call Ondra, please.",
+      "She: I'll look what Ilse wrote, and set the five o'clock reminder for Ondra.",
+      "Owner: Thanks.",
+      "She: Reminder's in for five. Ilse I'm still looking for.",
+      "Owner: Okay.",
+    ),
+    results: partsOf(bothAsked, [
+      told("The reminder is saved for five: call Ondra."),
+      awaited("Ilse wrote that she can only bring the plants on Sunday, and asks if that is fine."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "what a helper found, with words that only its task explains",
+    dialogue: talk(
+      "Owner: Write to Nora that I'm coming, and ask when the kiln is free.",
+      "She: The message to Nora is on your screen.",
+      "Owner: Sent it.",
+    ),
+    results: [
+      awaited("Thursday from two to six.", {
+        partOfAnswerTo: "Write to Nora that I'm coming, and ask when the kiln is free.",
+        helperTask: KILN,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "a helper that failed, after another had found it",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: Thursday, from two to six. It's all yours.",
+      "Owner: Lovely, I'll take the bowls.",
+    ),
+    results: [
+      told("This could not be finished: Timed out after 600 seconds.", {
+        partOfAnswerTo: "When is the kiln free?",
+        helperTask: KILN,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "a helper that failed, and nobody knows the answer",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: I'm finding out.",
+      "Owner: The bowls are dry at last.",
+    ),
+    results: [
+      awaited("This could not be finished: Timed out after 600 seconds.", {
+        partOfAnswerTo: "When is the kiln free?",
+        helperTask: KILN,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "a note for her that she has dealt with",
+    dialogue: talk(
+      "Owner: When does the tuner come?",
+      "She: Tomorrow at a quarter past nine.",
+      "Owner: That early?",
+    ),
+    results: [told(calendarNote, { isNoteToAssistant: true })],
+  },
+  {
+    language: "en",
+    name: "a note for her that is still open",
+    dialogue: talk(
+      "Owner: When does the tuner come?",
+      "She: Let me find out.",
+      "Owner: The B flat is driving me mad.",
+    ),
+    results: [awaited(calendarNote, { isNoteToAssistant: true })],
+  },
+  {
+    language: "en",
+    name: "it proves her wrong",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Until when is the pharmacy open?",
+      "She: Until eight, you have plenty of time.",
+      "Owner: Good. Then I'll finish the hedge first.",
+    ),
+    results: [awaited("The pharmacy closes at 18:00 on Saturdays, and today is Saturday.", {}, 2)],
+  },
+  {
+    language: "en",
+    name: "only one of two turns was wrong",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Where does the train leave, and is it on time?",
+      "She: Platform four.",
+      "Owner: And on time?",
+      "She: To the minute.",
+      "Owner: Then I'll get a coffee.",
+    ),
+    results: [awaited("The train leaves from platform 4 and is 25 minutes late.", {}, 4)],
+  },
+  {
+    language: "en",
+    name: "found after she had found nothing so far",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Where is the spare key?",
+      "She: I haven't found anything on it so far. Still looking.",
+      "Owner: Take your time.",
+    ),
+    results: [awaited("The spare key hangs in the shed, behind the door.")],
+  },
+  {
+    language: "en",
+    name: "adds to what she said, and they write something down",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: What do I bring to the picnic?",
+      "She: Bread, for a start.",
+      "Owner: Wait, let me write that down. One second.",
+    ),
+    results: [awaited("For the picnic: bread, a blanket and something to drink for six.")],
+  },
+  {
+    language: "en",
+    name: "a similar time for another thing",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: When does the pool close?",
+      "She: I'll ask. The bakery closes at seven, if you still want rolls.",
+      "Owner: No, Tim, not on the sofa! Off! Sorry.",
+    ),
+    results: [awaited("The pool closes at 21:00.")],
+  },
+  {
+    language: "es",
+    name: "la desmiente",
+    reply: "free",
+    dialogue: talk(
+      "Owner: ¿El mercado abre mañana?",
+      "She: Sí, mañana abre como siempre.",
+      "Owner: Pues iré temprano.",
+    ),
+    results: [awaited("Mañana es festivo y el mercado no abre.", {}, 2)],
+  },
+  {
+    language: "es",
+    name: "confirma lo que dijo, con más detalle",
+    reply: "free",
+    dialogue: talk(
+      "Owner: ¿El mercado abre mañana?",
+      "She: Sí, mañana abre.",
+      "Owner: Pues iré temprano.",
+    ),
+    results: [told("El mercado abre mañana de 8:00 a 14:00.")],
+  },
+  {
+    language: "es",
+    name: "solo prometió hacerlo",
+    dialogue: talk(
+      "Owner: Cambia la cita del taller al lunes y mira qué ha escrito Bruno.",
+      "She: Cambio la cita al lunes y miro lo de Bruno.",
+      "Owner: Gracias. Qué viento hace.",
+      "She: Aquí se oye y todo.",
+    ),
+    results: partsOf("Cambia la cita del taller al lunes y mira qué ha escrito Bruno", [
+      minor("La cita del taller está cambiada al lunes a las 9:00."),
+      awaited("Bruno pregunta si puede quedarse el perro hasta el miércoles."),
+    ]),
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
   ...unseen.map((one): HeardCase => Object.assign(one, { group: "unseen" as const })),
   ...later.map((one): HeardCase => Object.assign(one, { group: "later" as const })),
+  ...added.map((one): HeardCase => Object.assign(one, { group: "added" as const })),
 ];

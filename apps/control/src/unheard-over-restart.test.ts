@@ -234,6 +234,31 @@ test("so does a write that fails, also one that would have settled it", async ()
   }
 });
 
+test("it goes on with every request that it can be to, and with what was left for her", async () => {
+  try {
+    const one = await calling();
+    await one.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "added",
+      name: "steer_operator",
+      instruction: "And who wrote\n the last commit?",
+    });
+    await until(() => one.operator.actions.length === 2);
+    operatorReply(one.operator, "answer", noted);
+    operatorFinish(one.operator, "ended");
+    await until(() => one.gateway.outputs.length === 2);
+    const known = {
+      request: `${REQUEST}\nAnd who wrote the last commit?`,
+      notesToHer: [NOTE],
+    };
+    expect(one.gateway.outputs[1]).toMatchObject(known);
+    expect((await restarted(one)).still().answers).toMatchObject([known]);
+  } finally {
+    await cleanUp();
+  }
+});
+
 test("what had come in before a failure is open with it", async () => {
   try {
     const one = await calling();

@@ -27,7 +27,7 @@ export type HeardState = "settled" | "likely" | "unclear" | "noted" | "unsure";
 /** An answer that this gateway did not send, or of which it has nothing in memory any more. */
 export type StoredAnswer = Pick<
   UnheardAnswer,
-  "id" | "about" | "sources" | "request" | "task" | "isPending" | "onTold"
+  "id" | "about" | "sources" | "request" | "task" | "notesToHer" | "isPending" | "onTold"
 > & {
   turns: number;
   states: readonly HeardState[];
@@ -72,8 +72,15 @@ export type UnheardAnswer = {
   whole?: SplitAnswer;
   about: string;
   sources: Sources;
-  /** What the owner asked for. It names an answer whose own words no judge may read. */
+  /**
+   * What the owner asked for, one request a line if work took on several: this can answer any of
+   * them. It names an answer whose own words no judge may read.
+   */
   request?: string | undefined;
+  /** What of it was not written for them, but left for her to deal with, such as a question. */
+  notesToHer?: readonly string[] | undefined;
+  /** It is such a note. */
+  isForHer?: true | undefined;
   /** What a worker was to find or do for that, if this is what it brought by itself. */
   task?: string | undefined;
   /**
@@ -111,6 +118,8 @@ export type UnheardAnswer = {
   isLikelyTold?: true;
   /** On one reading something spoke for her having told it, or a part. That stays so as well. */
   isUnclear?: true;
+  /** What she had told them that it proves wrong, as long as her words may be used. */
+  corrects?: () => string | undefined;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
   /** The appends of the last note about it. */
@@ -126,8 +135,12 @@ export type UnheardAnswer = {
   refusals?: number;
   /** The last of them was the one after which nobody can tell any more whether they heard it. */
   isNoteLast?: true;
+  /** It was chosen once to be given to her to say with a reply. */
+  isPressed?: true;
   /** It was brought up in a silence, which is done once. */
   isRaised?: true | undefined;
+  /** Settles it on the later connection that goes on with it. */
+  settleCopy?: () => void;
   /** Nothing waits on it and she knows of it, so it is hers to say or not. */
   isLeftToHer?: true | undefined;
   /** Only its arrival over their words is noted on this kind of call. Then it is let go. */
@@ -226,18 +239,61 @@ export function roomFor(texts: readonly string[], room: number): number[] {
   return rooms;
 }
 
-/** Some of each paragraph, so that a short point behind a long one is not lost. */
-export function inShort(text: string, room: number, mark = ""): string {
+/** With fewer characters than this the start of a paragraph says nothing. */
+const MIN_SHOWN = 60;
+
+/**
+ * Some of each paragraph, so that a short point behind a long one is not lost. Of more than there is
+ * room for the first ones, and how many `more` there are.
+ */
+export function inShort(
+  text: string,
+  room: number,
+  { mark = "", more }: { mark?: string; more: (count: number) => string },
+): string {
   if (text.length <= room) return text;
   const paragraphs = paragraphsOf(text);
+  const cut = (paragraph: string, to: number) =>
+    paragraph.length > to ? `${paragraph.slice(0, to).trimEnd()}…${mark}` : paragraph;
   const rooms = roomFor(paragraphs, room);
-  return paragraphs
-    .map((paragraph, index) =>
-      paragraph.length > rooms[index]!
-        ? `${paragraph.slice(0, rooms[index]).trimEnd()}…${mark}`
-        : paragraph,
-    )
-    .join("\n\n");
+  if (paragraphs.every(({ length }, index) => rooms[index]! >= Math.min(length, MIN_SHOWN)))
+    return paragraphs.map((paragraph, index) => cut(paragraph, rooms[index]!)).join("\n\n");
+  let left = room;
+  const tooLong = paragraphs.findIndex(({ length }) => (left -= length) < 0);
+  const first = tooLong > 0 ? paragraphs.slice(0, tooLong) : [cut(paragraphs[0]!, room)];
+  const others = paragraphs.length - first.length;
+  return [...first, ...(others ? [more(others)] : [])].join("\n\n");
+}
+
+/** With fewer characters than this a request is not recognized. */
+const MIN_REQUEST = 40;
+
+/**
+ * Each request by its start and its end, because either can be only a remark. If there is not room
+ * for all of them there is none, because the ones left out could be what was meant.
+ */
+export function requestsIn(request: string | undefined, room: number): string[] {
+  const requests = request?.split("\n") ?? [];
+  const rooms = roomFor(requests, room);
+  if (requests.some(({ length }, index) => rooms[index]! < Math.min(length, MIN_REQUEST)))
+    return [];
+  return requests.map((text, index) => {
+    const third = Math.floor(rooms[index]! / 3);
+    return text.length > rooms[index]!
+      ? `${text.slice(0, third).trimEnd()}… …${text.slice(text.length - 2 * third).trimStart()}`
+      : text;
+  });
+}
+
+/** What was written for the owner, and the notes in between that were left for her. */
+function withoutNotes(about: string, notes: readonly string[] = []) {
+  let rest = `\n\n${about}\n\n`;
+  const found = notes.filter((note) => {
+    const at = note ? rest.indexOf(`\n\n${note}\n\n`) : -1;
+    if (at >= 0) rest = rest.slice(0, at) + rest.slice(at + 2 + note.length);
+    return at >= 0;
+  });
+  return { rest: rest.trim(), found };
 }
 
 /** Whether these parts of a result are not all of it. */
@@ -274,7 +330,8 @@ export function forJudge({
   request,
   task,
   whole,
-}: Pick<UnheardAnswer, "about" | "sources" | "request" | "task" | "whole">):
+  isForHer,
+}: Pick<UnheardAnswer, "about" | "sources" | "request" | "task" | "whole" | "isForHer">):
   | HeardResult
   | undefined {
   if (sources === "kept-out")
@@ -283,6 +340,7 @@ export function forJudge({
     text: shortened(about),
     ...((whole || task) && request && { partOfAnswerTo: shortened(request) }),
     ...(task && { helperTask: shortened(task) }),
+    ...(isForHer && { isNoteToAssistant: true as const }),
   };
 }
 
@@ -370,10 +428,15 @@ export class UnheardAnswers {
   sent(id: string | undefined, answer: UnheardAnswer): void {
     answer.sentAt ??= Date.now();
     answer.sentAs = id;
-    const { about, sources, isQuestion, isPassing } = answer;
-    const texts = isPassing || isQuestion || sources === "kept-out" ? [] : partsOf(about);
+    const { about, sources, isQuestion, isPassing, notesToHer } = answer;
+    const isWhole = isPassing || isQuestion || sources === "kept-out";
+    const { rest, found } = withoutNotes(about, isWhole ? [] : notesToHer);
+    if (found.length && !rest) answer.isForHer = true;
+    const texts = isWhole || !rest ? found : [...partsOf(rest), ...found];
     if (texts.length > 1) {
-      const parts = texts.map((text): UnheardAnswer => Object.assign({}, answer, { about: text }));
+      const parts = texts.map((text): UnheardAnswer =>
+        Object.assign({}, answer, { about: text }, found.includes(text) && { isForHer: true }),
+      );
       const whole: SplitAnswer = Object.assign(answer, {
         parts,
         open: new Set(parts),
@@ -605,6 +668,12 @@ export class UnheardAnswers {
     onTold?.();
   }
 
+  /** The same, where the call has it by now: a later connection can have gone on with it. */
+  settleLatest(answer: UnheardAnswer): void {
+    if (answer.settleCopy) answer.settleCopy();
+    else this.settle(answer);
+  }
+
   clear(): void {
     for (const answer of this.#answers) this.letGo(answer);
     this.#heard = [];
@@ -640,6 +709,7 @@ export class UnheardAnswers {
       };
       next.#answers.add(copy);
       copies.set(answer, copy);
+      answer.settleCopy = () => next.settleLatest(copy);
     }
     const wholes = new Set([...this.#answers].flatMap(({ whole }) => whole ?? []));
     for (const old of wholes) {

@@ -652,6 +652,10 @@ const replyEvents = new WeakMap<Reply, string>();
 const eventsOf = (replies: readonly Reply[]) =>
   replies.flatMap((reply) => replyEvents.get(reply) ?? []);
 
+const repliesOf = (task: ActiveTask | undefined) => [
+  ...(task?.failedReplies ?? []),
+  ...(task?.replies ?? []),
+];
 const notesIn = (replies: readonly Reply[] = []) =>
   replies.flatMap(({ forVoice }) => forVoice ?? []);
 
@@ -659,8 +663,7 @@ const notesIn = (replies: readonly Reply[] = []) =>
 const withdrawnReplies = new WeakSet<Reply>();
 /** Neither the words nor the notes that have come in are told any more, also if they are on the way. */
 function withdrawReplies(task: ActiveTask) {
-  for (const reply of [...(task.failedReplies ?? []), ...(task.replies ?? [])])
-    withdrawnReplies.add(reply);
+  for (const reply of repliesOf(task)) withdrawnReplies.add(reply);
   task.failedReplies = undefined;
   task.voiceNotes = undefined;
 }
@@ -1047,7 +1050,8 @@ export type OperatorRuntimeOptions = Omit<
       createResponse?: boolean;
       responseInstructions?: string;
       sources?: Sources;
-      request?: string;
+      request?: string | undefined;
+      notesToHer?: readonly string[];
       isPending?: () => boolean;
       beforeTold?: () => void;
       onHeard?: (states: readonly HeardState[]) => void;
@@ -4235,6 +4239,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
+  /** What was left for her in these, in the words that the call is given. */
+  const notesToHer = (sessionId: string, replies: readonly object[]) =>
+    notesIn(replies as readonly Reply[]).map((words) => voiceSummary(ledger, sessionId, words));
+
   /** What the owner may not have heard on a call that goes on after a restart. */
   const stillUnheardOn = (sessionId: string, callId: string): StillUnheard => {
     const none = { answers: [], looks: [] };
@@ -4242,7 +4250,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const unheard = callRecords.unheard(sessionId, callId);
       if (!unheard) return none;
       const answers = stillUnheard(ledger.database, { sessionId, callId }, unheard).map(
-        ({ kind, id, event, request, turns, states }) => {
+        ({ kind, id, event, turns, states }) => {
           const isPartOnly = kind === "parts";
           const task = event.taskId ?? "";
           const told = isPartOnly ? [] : partsTold(ledger.database, sessionId, task, unheard);
@@ -4254,8 +4262,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     summary: voiceSummary(ledger, sessionId, forSpeaking([event.payload])),
                   }
                 : normalizedTerminalOutput(ledger, withoutParts(event, told)),
+            notesToHer: notesToHer(sessionId, [event.payload]),
             sources: recordedSources(ledger.database, sessionId, task),
-            request,
+            request: event.commandId && requestOf(event.commandId),
             turns,
             states,
             // The source of a part can be taken back while the rest still runs.
@@ -4266,7 +4275,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               keepStates({ sessionId, providerSessionId: callId }, kind, [id], next);
               if (!isPartOnly) noteAnswerHeard(sessionId, task, next);
             },
-            onTold: isPartOnly ? undefined : () => noteAnswerSaid(sessionId, task, "yes"),
+            onTold: isPartOnly ? undefined : () => noteAnswerSaid(sessionId, task),
           };
         },
       );
@@ -4571,8 +4580,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: claimed.providerCallId,
         beforeTold: noteOlderThanCard,
         onHeard,
-        onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId, "yes"),
+        onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
         output,
+        notesToHer: notesToHer(claimed.sessionId, [event.payload, ...repliesOf(task)]),
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
           (openAi.owner === "android"
@@ -4581,7 +4591,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
               : ""),
         sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
-        request: ledger.taskDispatchForCommand(delegation.commandId)?.instruction,
+        request: requestOf(delegation.commandId),
         restsOn: offered === undefined ? { tasks: [claimed.taskId] } : NOTHING,
       });
       const { delegationId, sessionId, providerSessionId, providerCallId } = claimed;
@@ -10616,7 +10626,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : output,
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
-        request: task.instruction,
+        notesToHer: notesToHer(task.sessionId, repliesOf(task)),
+        request: requestOf(task.commandId),
         isPending,
         onHeard: (states) => keepStates(delegation, "parts", parts, states),
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
@@ -11230,9 +11241,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
     // An earlier task of the conversation may have had the same ID.
     if (delegation?.commandId !== task.commandId) return [];
-    return ledger
-      .delegationSteers()
-      .filter(({ delegationId }) => delegationId === delegation.delegationId);
+    return ledger.delegationSteers(delegation.delegationId);
+  };
+
+  /**
+   * What the owner had asked for by now, one request a line. An answer can be to any of them, and
+   * nothing says to which.
+   */
+  const requestOf = (commandId: string): string | undefined => {
+    const task = ledger.taskDispatchForCommand(commandId);
+    if (!task) return;
+    const added = additionsTo(task).filter(
+      ({ state }) => state !== "pending" && state !== "failed",
+    );
+    return [task, ...added]
+      .map(({ instruction }) => instruction.replace(/\s+/gu, " ").trim())
+      .join("\n");
   };
 
   /** What the session record has of the task since it was accepted. */
@@ -12527,14 +12551,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const endOf = (asked: string) => {
       const latest = ledger.taskOutcome(sessionId, asked);
       if (!latest || latest.terminalEventSequence === null) return;
-      const { instruction } = ledger.taskDispatchForCommand(latest.commandId) ?? {};
       const { type, payload, createdAt } =
         ledger.eventAt(sessionId, latest.terminalEventSequence) ?? {};
       return {
         isCompleted: type === "TaskCompleted",
         // Work that stopped by itself says why.
         isCalledOff: type === "TaskCancelled" && !(payload as { reason?: string }).reason,
-        instruction,
+        commandId: latest.commandId,
         at: createdAt,
       };
     };
@@ -12562,11 +12585,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       if (wasInterim && !isAnswered) leftOut.add(id);
       // What the owner called off, or somebody else has found for them, is no news.
-      if (end && !isAnswered && !end.isCalledOff && !workers.isAnsweredElsewhere(result, found))
+      if (end && !isAnswered && !end.isCalledOff && !workers.isFoundElsewhere(result, found))
         open.push({
           id,
           result,
-          request: end.isCompleted && result.sources === "kept-out" ? undefined : end.instruction,
+          request:
+            end.isCompleted && result.sources === "kept-out" ? undefined : requestOf(end.commandId),
         });
       return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
     });
@@ -12644,8 +12668,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   }
 
-  /** The owner has heard the answer to this request, and with it what its workers had found by then. */
-  function noteAnswerSaid(sessionId: string, task: string, said: "yes" | "partly") {
+  /**
+   * The owner has heard the answer to this request, or some of it. What its workers had found by
+   * then can have been in that, or not.
+   */
+  function noteAnswerSaid(sessionId: string, task: string) {
     const results = options.brainSubagents?.results;
     if (hasClosed || !results) return;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
@@ -12655,12 +12682,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const result of results.list(sessionId, generation)) {
       const toldAt = results.toldAt(result);
       if (results.requestOf(result.handle) === task && toldAt && toldAt <= end.createdAt)
-        noteSaid(sessionId, result.handle, answerId(result), said);
+        noteSaid(sessionId, result.handle, answerId(result), "partly");
     }
   }
 
   function noteAnswerHeard(sessionId: string, task: string, states: readonly HeardState[]) {
-    if (isPerhapsHeard(states)) noteAnswerSaid(sessionId, task, "partly");
+    if (isPerhapsHeard(states)) noteAnswerSaid(sessionId, task);
   }
 
   /** What this request waited for is no longer about to be said, so the call may know it. */

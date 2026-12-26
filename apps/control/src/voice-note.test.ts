@@ -61,7 +61,7 @@ async function task(options: Partial<Parameters<typeof createOperatorRuntime>[0]
         .events.flatMap(({ type, payload }) =>
           type === "AssistantTurnFinal" || type === "TaskCompleted" ? [{ type, payload }] : [],
         ),
-    given: () => JSON.stringify(voice.openAiRealtime.outputs),
+    given: () => JSON.stringify(voice.openAiRealtime.outputs.map(({ output }) => output)),
   };
 }
 
@@ -81,6 +81,7 @@ describe("what the operator leaves for the voice", () => {
       ]);
       expect(run.openAiRealtime.outputs[0]).toMatchObject({
         output: { status: "completed", summary: `Nora wrote about lunch.\n\n${note}` },
+        notesToHer: [note],
       });
     } finally {
       await run.close();
@@ -94,6 +95,7 @@ describe("what the operator leaves for the voice", () => {
       await until(() => run.openAiRealtime.outputs.length === 1);
       expect(run.given()).toContain(note);
       expect(run.given()).not.toContain(tag);
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({ notesToHer: [note] });
     } finally {
       await run.close();
     }

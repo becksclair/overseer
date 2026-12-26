@@ -88,18 +88,34 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **Not behind a slow call.** An approval card or a phone errand can take minutes. Once any other
   tool call of the request has taken three seconds, the call gets the result without its line. Kate
   may then hear of it twice, which is better than saying "not yet" about something that is done.
-- **More than one worker.** The request says with `about` what each worker is to find or do, and gives
-  those the same words that look for the same thing in different places. A worker that found nothing
+- **More than one worker.** The request says with `about` what a worker is to look up, and gives those
+  the same words that look for the same thing in different places. A worker that found nothing
   is interim while another may still find it. One for something else, or one that waits for the owner's
   answer on a card, does not count. An answer is never interim for the sake of another worker: its
   line only names what is still open beside it.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the
-  request off, or if a worker failed at what another one of the request has answered.
+  request off, or if a worker found nothing or failed at what another one of the request has found.
+  That goes only for one that looked something up. If it had a card or called a tool that can change
+  something, the owner hears that it failed, and one that is unsure can contradict the other.
+- **Which request it is to.** One run can take on several requests, and nothing says which of them a
+  result answers. So a reminder names all of them, or none if they do not fit.
+- **What Kate reads of one that stays open.** The judge reads each part of an answer by itself.
+  - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
+    given to her to say as the owner finishes, unless something keeps them from listening. That happens
+    once.
+  - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
+    still hers to deal with, not that the owner has not heard it.
+  - If a result shows that something she said is wrong, she reads what she had said ahead of it. An
+    unsure judge says nothing of that.
+  - The log event `unheard` names the parts of an answer by number, with the probabilities that the
+    judge gave for each, and holds none of their words.
 - **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,
   `partly` or `no` for what a worker says now, from the ledger. That Kate has it among what she knows
-  is a `no`, and so is a correction of what they have heard. The verdict on her last words can come
+  is a `no`, and so is a correction of what they have heard. An answer that they heard counts only as
+  `partly` for what its workers had found: it can be "it is on your screen" and leave the finding
+  out. `yes` takes the result itself, followed after the answer. The verdict on her last words can come
   after the hang-up. The job alerts of that conversation are looked at again then.
 - **Other words are no news.** A result counts as told by the facts it states, not by its text, so
   an update that words it differently neither tells the thread again nor alerts the owner. Every

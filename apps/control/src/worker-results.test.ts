@@ -2165,7 +2165,7 @@ async function delegated(
   } = {},
 ) {
   let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
-  type Outcome = "answered" | "empty" | "fails";
+  type Outcome = "answered" | "empty" | "unknown" | "fails";
   const files: ((decision: string, outcome?: Outcome) => void)[] = [];
   const { ledger, coordinator } = workers(
     async (_id, _prompt, _turn, tools) => {
@@ -2173,7 +2173,8 @@ async function delegated(
       files.push((...came) => resolve(came));
       const [decision, outcome = options.outcome ?? "answered"] = await promise;
       if (outcome === "fails") throw new Error(decision);
-      await report(tools, { outcome, decision, reference: "Notes, under Waiting" });
+      const uncertain = outcome === "unknown" ? { uncertain: "Which note is right" } : {};
+      await report(tools, { outcome, decision, reference: "Notes, under Waiting", ...uncertain });
       return "Filed.";
     },
     {
@@ -2440,7 +2441,9 @@ describe("a result that the call is about to be given to say", () => {
       // Its thread learns of the first search only now.
       await use("list_agents", {});
       files[1]!(SHED);
-      await until(() => last(NOTHING)?.includes("Interim") === false);
+      // What changed is told in one go, the older one first.
+      await until(() => places(SHED).length > 0);
+      expect(last(NOTHING)).not.toContain("Interim");
       expect(places(NOTHING).at(-1)!).toBeGreaterThan(line());
     });
 
@@ -2568,6 +2571,40 @@ describe("a result that the call is about to be given to say", () => {
       );
     });
 
+    test.each([
+      ["found nothing", "empty", undefined, false],
+      ["is unsure, which can contradict the other", "unknown", undefined, true],
+      ["failed after it had a card", "fails", "owner_card", true],
+      ["failed after it had called a tool that changes something", "fails", "mcp_call", true],
+      ["failed after it had only read", "fails", "read", false],
+    ] as const)(
+      "is told beside another that has answered the same only if its worker %s",
+      async (_, outcome, did, isTold) => {
+        const at = await afterAnswer({ other: KILN });
+        at.isOnCard.mockReturnValue(false);
+        at.files[0]!(FREE);
+        await until(() => at.late(at.nora) !== undefined);
+        const { subagents } = at.ledger;
+        if (did === "owner_card")
+          subagents.noteOwnerCard(at.kiln, SESSION, {
+            id: "card-1",
+            plugin: "calendar",
+            tool: "create_event",
+            sendsMessage: false,
+            at: new Date().toISOString(),
+            state: "approved",
+          });
+        else if (did) {
+          const mayChange = did === "mcp_call";
+          subagents.appendEvent(at.kiln, SESSION, "mcp_call", { tool: "calendar", mayChange });
+        }
+        const OTHERWISE = "The board says that it broke this morning";
+        at.files[1]!(OTHERWISE, outcome);
+        await until(() => at.places(OTHERWISE).length > 0);
+        expect(at.late(at.kiln) !== undefined).toBe(isTold);
+      },
+    );
+
     test("is no news any more once another worker has answered what it did not find", async () => {
       const at = await afterAnswer({ other: KILN });
       at.files[1]!("Timed out", "fails");
@@ -2619,7 +2656,7 @@ describe("a result that the call is about to be given to say", () => {
       expect(at.said()).toBe("partly");
     });
 
-    test("counts as heard with the answer that holds it", async () => {
+    test("counts as heard in part by an answer, which need not hold it", async () => {
       const onTold: (() => void)[] = [];
       const at = await delegated();
       const send = at.realtime.sendFunctionOutput.bind(at.realtime);
@@ -2636,7 +2673,7 @@ describe("a result that the call is about to be given to say", () => {
       const said = () => at.coordinator.results.saidOnCall(SESSION, agentId);
       expect(said()).toBe("no");
       onTold.at(-1)!();
-      expect(said()).toBe("yes");
+      expect(said()).toBe("partly");
       expect(at.followed).toEqual([]);
     });
 

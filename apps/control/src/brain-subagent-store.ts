@@ -657,6 +657,18 @@ export class BrainSubagentStore {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
   }
 
+  /** Whether it has called a tool that can do more than read, whatever came of that. */
+  hasActed(agentId: string): boolean {
+    return (
+      this.#ready()
+        .query(
+          `SELECT 1 FROM brain_subagent_events
+           WHERE agent_id = ? AND event_type = 'mcp_call' AND detail_json ->> '$.mayChange' LIMIT 1`,
+        )
+        .get(agentId) !== null
+    );
+  }
+
   listEvents(agentId: string, limit = 50): BrainSubagentEventRecord[] {
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
     return this.#ready()

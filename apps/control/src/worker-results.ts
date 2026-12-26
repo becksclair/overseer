@@ -120,7 +120,7 @@ export type WorkerResult = {
   cards?: readonly WorkerCard[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
-  /** What the job was to find or do, in the words of the request that started it. */
+  /** What the job was to find, in the words of the request that started it. */
   about?: string;
   /** Its words are kept from this reader. What was asked and how it ended stay. */
   isHidden?: true;
@@ -633,7 +633,8 @@ export class WorkerResultStore {
   /**
    * Whether the owner has heard on a call what a worker says now. That she had it among what she
    * knows is not enough, and one that was corrected since is another answer. "yes" also covers one
-   * that they want no word of, and "partly" one that they may have heard.
+   * that they want no word of. "partly" is one that they may have heard: some of it, or an answer
+   * that was written with it at hand and need not hold it.
    */
   saidOnCall(voiceSessionId: string, agentId: string): SaidOnCall {
     return this.#saidOf(voiceSessionId, agentId)?.said ?? "no";

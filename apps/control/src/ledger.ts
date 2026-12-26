@@ -7383,14 +7383,16 @@ export class Ledger {
     return row ? this.mapDelegationSteer(row) : null;
   }
 
-  delegationSteers(): DurableDelegationSteer[] {
+  /** All of them, or those of one delegation. */
+  delegationSteers(delegationId?: string): DurableDelegationSteer[] {
     return this.database
-      .query<DelegationSteerRow, []>(
+      .query<DelegationSteerRow, [string | null]>(
         `SELECT * FROM delegation_steers
          WHERE session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
+           AND (?1 IS NULL OR delegation_id = ?1)
          ORDER BY rowid`,
       )
-      .all()
+      .all(delegationId ?? null)
       .map((row) => this.mapDelegationSteer(row));
   }
 

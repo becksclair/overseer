@@ -794,14 +794,16 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Whether another worker of the same request has answered what this one was started for, so that
-   * its own failure to is no news.
+   * Whether another worker of the same request has found what this one looked for, so that it is no
+   * news that this one did not. One that is unsure can contradict the other, and of one that was to
+   * do something the owner has to hear that it did not.
    */
-  isAnsweredElsewhere(
-    { handle, outcome, about }: WorkerResult,
+  isFoundElsewhere(
+    { handle, outcome, about, cards }: WorkerResult,
     results: readonly WorkerResult[],
   ): boolean {
-    if (outcome === "answered" || !about) return false;
+    if (!about || (outcome !== "empty" && outcome !== "failed")) return false;
+    if (cards?.length || this.#options.store.hasActed(handle)) return false;
     const taskId = this.results.requestOf(handle);
     return results.some(
       (other) =>

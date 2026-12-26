@@ -1840,6 +1840,8 @@ export type HeardResult = {
   partOfAnswerTo?: string;
   /** What a helper of the assistant was to find or do, if the text is what it came back with. */
   helperTask?: string;
+  /** It was not written for the user, but left for the assistant to deal with. */
+  isNoteToAssistant?: true;
 };
 
 export type HeardJudge = (
@@ -1849,15 +1851,25 @@ export type HeardJudge = (
     results: readonly HeardResult[];
     /** Nobody is speaking, and she may begin. */
     isSilent: boolean;
+    /** The user is speaking, and one of these may be given to her to add to her reply. */
+    isReplyDue?: boolean;
+    /** The results, by index, of which is asked whether they prove her wrong. */
+    mayCorrect?: readonly number[];
   },
   owner?: UsageOwner,
 ) => Promise<{
   /** By result, how it stands on this call. One without an answer is left out. */
   verdicts: ReadonlyArray<HeardVerdict | undefined>;
+  /** By result, which turn of the dialogue it proves wrong or outdated. In doubt it is left out. */
+  corrects?: ReadonlyArray<number | undefined>;
+  /** By result, what the judge gave for each question, for the log. */
+  readings?: ReadonlyArray<Partial<Record<"closed" | "missed" | "corrects", number>>>;
   /** By result, whether they may have heard a `minor` or `awaited` one after all, or part of it. */
   isUnclear?: readonly boolean[];
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
+  /** Once a reply is due, whether they are free to hear more than that. */
+  mayAdd?: boolean;
 }>;
 
 /**
@@ -1873,12 +1885,12 @@ const HEARD_CHOICES = [
   {
     value: "closed",
     description:
-      "The assistant said aloud what this result comes to, in whatever words, rounded or summed up, even before it came in. Or the user found it out elsewhere, knows it already, called it off, no longer needs it or wants no word of it. Or a result further down the list corrects this one. Or it only says that something failed, and the user has by now what that was for",
+      "The assistant said aloud what this result comes to, in whatever words, rounded or summed up, even if she knew it before it came in. Or the user found it out elsewhere, knows it already, called it off, no longer needs it or wants no word of it. Or a result further down the list corrects this one. Or it only says that something failed, and the user has by now what that was for. Or it only tells the assistant what to do, such as where to look or what to answer, and she has done that",
   },
   {
     value: "open",
     description:
-      "The assistant has not said aloud what this result comes to: she only said that she is looking, that it is there or that she will tell it, broke off before it, told only another result, or spoke of something else that sounds alike. Also when the user asked to hear it later, or when it is news that corrects an earlier result",
+      "The assistant has not said aloud what this result comes to: she only said that she is looking, that she will do it, that it is there or that she will tell it, broke off before it, told only another result, or spoke of something else that sounds alike. A promise to do something does not say that it is done. Also when the user asked to hear it later, or when it is news that corrects an earlier result",
   },
 ];
 const MISSED_CHOICES = [
@@ -1894,24 +1906,35 @@ const MISSED_CHOICES = [
   },
 ];
 
+/** She would be told that she was wrong, so in doubt nothing is said of it. */
+const CORRECTS_THRESHOLD = 0.8;
+const NOT_CORRECTED = {
+  value: "none",
+  description:
+    "No. It confirms, completes or adds to what she said, or it is about something else. Or she had only said that she did not know yet, was still looking or had found nothing so far",
+};
+/** Enough of a turn to recognise it. All of it is in the dialogue. */
+const SAID_CHARS = 200;
+
+const KEPT_QUESTION = {
+  name: "kept",
+  instructions: "Does something keep the user from listening to the assistant right now?",
+  choices: [
+    {
+      value: "kept",
+      description:
+        "They asked for quiet or for a moment, are thinking something over, have to do something else first, or are talking to somebody else, and nothing after that shows that it is over",
+    },
+    {
+      value: "not_kept",
+      description:
+        "They are simply talking with the assistant, or what kept them is over and they are back",
+    },
+  ],
+};
 /** Either keeps her from breaking a silence. A result can wait for the user's next words. */
 const SILENCE_QUESTIONS = [
-  {
-    name: "kept",
-    instructions: "Does something keep the user from listening to the assistant right now?",
-    choices: [
-      {
-        value: "kept",
-        description:
-          "They asked for quiet or for a moment, are thinking something over, have to do something else first, or are talking to somebody else, and nothing after that shows that it is over",
-      },
-      {
-        value: "not_kept",
-        description:
-          "They are simply talking with the assistant, or what kept them is over and they are back",
-      },
-    ],
-  },
+  KEPT_QUESTION,
   {
     name: "asked",
     instructions: "Is it the user's turn to answer a question of the assistant?",
@@ -1933,7 +1956,13 @@ const HOLDS_BACK_THRESHOLD = 0.5;
 
 /** A judge backed by the Decisions API. After any failure nothing is known of any result. */
 export function createHeardJudge(options: DecisionsOptions): HeardJudge {
-  return async ({ dialogue, results, isSilent }, owner) => {
+  return async ({ dialogue, results, isSilent, isReplyDue, mayCorrect = [] }, owner) => {
+    const ofReply = isReplyDue ? [KEPT_QUESTION] : [];
+    const moment = isSilent ? SILENCE_QUESTIONS : ofReply;
+    const said = dialogue.flatMap(({ role, text }, turn) =>
+      role === "assistant" ? [{ turn, value: `turn_${turn + 1}`, text }] : [],
+    );
+    const compared = said.length ? mayCorrect : [];
     try {
       const answers = await decideWithConfidence(
         { ...options, owner },
@@ -1961,7 +1990,18 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
               choices: MISSED_CHOICES,
             },
           ]),
-          ...(isSilent ? SILENCE_QUESTIONS : []),
+          ...moment,
+          ...compared.map((index) => ({
+            name: `corrects_${index + 1}`,
+            instructions: `Does result ${index + 1} show that something the assistant told the user on this call is wrong or no longer true?`,
+            choices: [
+              NOT_CORRECTED,
+              ...said.map(({ value, text }) => ({
+                value,
+                description: `Yes, this: ${JSON.stringify(text.slice(0, SAID_CHARS))}`,
+              })),
+            ],
+          })),
         ],
       );
       const verdicts = results.map((_, index): HeardVerdict | undefined => {
@@ -1975,9 +2015,27 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
       const isUnclear = results.map(
         (_, index) => (answers[index * 2]?.probabilities.closed ?? 1) > UNTOLD_THRESHOLD,
       );
+      const readings = results.map((_, index) => ({
+        closed: answers[index * 2]?.probabilities.closed,
+        missed: answers[index * 2 + 1]?.probabilities.missed,
+        corrects: undefined as number | undefined,
+      }));
+      const corrects: (number | undefined)[] = [];
+      const firstCompared = results.length * 2 + moment.length;
+      for (const [at, index] of compared.entries()) {
+        const { probabilities } = answers[firstCompared + at] ?? {};
+        if (!probabilities) continue;
+        const likely = (value: string) => probabilities[value] ?? 0;
+        const all = said.reduce((sum, { value }) => sum + likely(value), 0);
+        readings[index]!.corrects = all;
+        if (all < CORRECTS_THRESHOLD) continue;
+        corrects[index] = said.toSorted((a, b) => likely(b.value) - likely(a.value))[0]!.turn;
+      }
       const kept = answers[results.length * 2]?.probabilities.kept ?? 1;
       const asked = answers[results.length * 2 + 1]?.probabilities.asked ?? 1;
-      return { verdicts, isUnclear, mayBegin: Math.max(kept, asked) < HOLDS_BACK_THRESHOLD };
+      const mayBegin = Math.max(kept, asked) < HOLDS_BACK_THRESHOLD;
+      const mayAdd = kept < HOLDS_BACK_THRESHOLD;
+      return { verdicts, isUnclear, corrects, readings, mayBegin, ...(isReplyDue && { mayAdd }) };
     } catch (error) {
       options.onError?.(error);
       return { verdicts: [], mayBegin: false };
