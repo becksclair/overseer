@@ -111,6 +111,8 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 `bun scripts/screen-look-eval.ts` asks the real classifier about invented turns, half of them requests to look, and counts looks that nobody asked for and requests it missed. On a Mac it also counts requests to do something that were missed or only looked at. It places no call. Run it after any change to the choices or context of the turn classifier. Word a change on `--group tuning` alone, and count on `--group held` once it is final.
 
+`bun scripts/screen-corrections-eval.ts` counts the same way where corrections go while she may use the Mac: those of a rule or a reminder to the work that can save them, and those of what she does on the screen to the Mac. With `--others` it counts how many ordinary requests, looks and remarks are taken for a correction.
+
 `bun scripts/forget-reminder-eval.ts` does the same for calling off a reminder, in English and Spanish. It counts how often that is not taken as a request, and how often a real stop or a remark is.
 
 `bun scripts/which-job-eval.ts` counts, with several jobs at work, how often a turn stops the one that is meant, one that is not, or leads to a question which one, in English and Spanish. Stopping the wrong one is the serious mistake. It also counts requests made in the same breath as a stop that would be lost. `--corrections` does so for stops beside a rule or a reminder that is changed, and `--kept` for the ordinary turns of an owner who has some saved. With `--answers` and a file, whatever is asked in the same words again costs nothing. The groups work as above. `--limit` caps what may be noted for the `OVERSEER_VOICE_PURPOSE`, and `--classifier` counts another version of `intent.ts`.

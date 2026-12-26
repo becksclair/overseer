@@ -918,6 +918,48 @@ test("onset holds before words, unrelated speech resumes, correction supersedes 
   expect(f.work).toEqual([]);
 });
 
+test("a rule put right while the Mac is at work goes to the work, and the Mac goes on", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open the photo of the harbour", "photo");
+  await Bun.sleep(30);
+  expect(f.actions).toHaveLength(1);
+
+  const answers: Record<string, string> = {
+    intent: "desktop_followup",
+    puts_right: "arrangement",
+    changes_kept: "no",
+  };
+  const classify = createDecisionsClassifier({
+    apiKey: "dummy",
+    fetch: (async (_input: string, init: RequestInit) => {
+      const { questions } = JSON.parse(String(init.body)) as { questions: { name: string }[] };
+      return Response.json({
+        answers: questions.map(({ name }) => ({
+          choice: answers[name] ?? "nothing",
+          confidence: 0.6,
+          probabilities: [],
+        })),
+      });
+    }) as unknown as typeof fetch,
+  });
+  const kept = ["When you book a table, ask for the terrace."];
+  f.state.classify = (request) => classify({ ...request, kept });
+  const words = "Not the terrace, I meant the winter garden.";
+  f.speak(words, "rule");
+  await Bun.sleep(30);
+  expect(f.work).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+  expect(f.actions).toHaveLength(1);
+  expect(f.phases.at(-1)?.phase).toBe("resume");
+
+  // The same words about the picture are for the Mac.
+  answers["puts_right"] = "computer";
+  f.speak("Not this one, the lighthouse.", "picture");
+  await Bun.sleep(30);
+  expect(f.work).toHaveLength(1);
+  expect(f.actions).toHaveLength(2);
+});
+
 test("ordinary work and unrelated providers keep their existing routes", async () => {
   const f = await fixture();
   f.state.intent = "delegate";

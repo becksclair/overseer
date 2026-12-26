@@ -225,6 +225,8 @@ export type TurnAnswer = {
   asksMore?: { choice: string; confidence: number };
   /** Whether what is kept for the user has to change after the turn, where it was asked. */
   changesKept?: { choice: string; confidence: number };
+  /** What they put right that they had said before, where it was asked. */
+  putsRight?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -604,6 +606,36 @@ const CHANGES_KEPT: Question = {
   ],
 };
 const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
+
+/**
+ * Asked beside it while she may use the Mac. Elsewhere a correction that it is unsure of still goes to
+ * the work, as a turn that adds to it. Here that choice gives way to those of the Mac, which took "not
+ * Nora, I meant her sister" for something to be done on the screen, or for talk.
+ * `scripts/screen-corrections-eval.ts` counts it, with corrections on the screen as counterexamples.
+ */
+const PUTS_RIGHT: Question = {
+  name: "puts_right",
+  instructions:
+    "Does the user's last turn put right or change something that they told the assistant before, and what is it?",
+  choices: [
+    {
+      value: "arrangement",
+      description:
+        "How the assistant is to do a kind of thing for them, or what it keeps for them: whom to ask, what to book, how to write or count something, when to remind them. In any words, also with a reason, a joke or what somebody else says about it, and also if they only name what is right instead",
+    },
+    {
+      value: "computer",
+      description:
+        "What is done, opened, shown, sorted, named or put somewhere on their computer now, such as which file, window, order, name or place",
+    },
+    {
+      value: "nothing",
+      description:
+        "Neither. A remark, a story, a question, a request of its own, or words for somebody else",
+    },
+  ],
+};
+const PUTS_RIGHT_MIN_CONFIDENCE = 0.25;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -1589,6 +1621,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
+          ...(kept && desktopMode ? [PUTS_RIGHT] : []),
           ...(kept ? [CHANGES_KEPT] : []),
           CALLED_OFF,
         ],
@@ -1596,11 +1629,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       );
       const calledOff = additional.pop();
       const changesKept = kept && additional.pop();
+      const putsRight = kept && desktopMode ? additional.pop() : undefined;
       const callsOffReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
       const isCorrection =
         answer?.choice === "standing_instructions" ||
-        (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE);
+        (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE) ||
+        (putsRight?.choice === "arrangement" && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE);
       const changesKeptThings = callsOffReminder || isCorrection;
       const isForSomebodyElse = answer?.choice === "ambient";
       let aboutJobs = await judgedJobs;
@@ -1680,6 +1715,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(whichJob && { whichJob: verdictOf(whichJob) }),
           ...(asksMore && { asksMore: verdictOf(asksMore) }),
           ...(changesKept && { changesKept: verdictOf(changesKept) }),
+          ...(putsRight && { putsRight: verdictOf(putsRight) }),
         },
       );
       if (!answer) return "unsure";

@@ -1277,14 +1277,19 @@ test("calling off a reminder is a request of its own, and stops no other work", 
     expect(await judgeCalledOff("cancel", calledOff, { activeTask })).toBe("cancel");
 });
 
-/** What a turn is taken for, with the answer to whether it changes what is kept. */
+/**
+ * What a turn is taken for, with the answer to whether it changes what is kept, and on a call that may
+ * use the Mac also to what it puts right.
+ */
 const judgeChangesKept = (
   choice: string,
   changesKept: { choice: string; confidence: number },
   input: Partial<TurnIntentRequest>,
+  putsRight = { choice: "nothing", confidence: 0.9 },
 ) => {
   const { fetcher, bodies } = answering([
     { choice, confidence: 0.6 },
+    ...(input.kept && input.desktopMode ? [putsRight] : []),
     ...(input.kept ? [changesKept] : []),
     { choice: "nothing", confidence: 0.9 },
   ]);
@@ -1319,6 +1324,45 @@ test("what changes something that is saved for the owner is work, however it was
   const { verdict, bodies } = judgeChangesKept("none", yes, { kept });
   await verdict;
   expect(JSON.stringify(bodies)).toContain("Order the Heron on Fridays.");
+});
+
+const takenFor = async (...given: Parameters<typeof judgeChangesKept>) =>
+  await judgeChangesKept(...given).verdict;
+test("what puts something right that is kept is work, and never something to do on the Mac", async () => {
+  const kept = ["Order the Heron on Fridays."];
+  const unsure = { choice: "yes", confidence: 0.2 };
+  const onMac = { kept, desktopMode: "on" as const };
+  const arrangement = { choice: "arrangement", confidence: 0.4 };
+  for (const taken of ["desktop", "none", "unsure", "cancel"]) {
+    expect(await takenFor(taken, unsure, onMac, arrangement)).toBe("delegate");
+    const activeTask = "Send Nora the letter";
+    expect(await takenFor(taken, unsure, { ...onMac, activeTask }, arrangement)).toBe("steer");
+  }
+  const atWork = { ...onMac, desktopActive: true, desktopReference: true };
+  expect(await takenFor("desktop_followup", unsure, atWork, arrangement)).toBe("delegate");
+
+  // What she is doing there goes to the Mac, as does what nobody is sure of.
+  for (const putsRight of [
+    { choice: "computer", confidence: 0.9 },
+    { choice: "nothing", confidence: 0.9 },
+    { ...arrangement, confidence: 0.2 },
+  ]) {
+    expect(await takenFor("desktop", unsure, onMac, putsRight)).toBe("desktop");
+    expect(await takenFor("desktop_followup", unsure, atWork, putsRight)).toBe("desktop_followup");
+  }
+  // Said to somebody else, it puts nothing right.
+  expect(await takenFor("ambient", unsure, onMac, arrangement)).toBe("desktop_comment");
+
+  // Elsewhere what it is unsure of goes to the work anyway, so nobody asks.
+  for (const [input, isAsked] of [
+    [onMac, true],
+    [{ kept }, false],
+    [{ desktopMode: "on" }, false],
+  ] as const) {
+    const { verdict, bodies } = judgeChangesKept("none", unsure, input);
+    await verdict;
+    expect(JSON.stringify(bodies).includes("puts_right")).toBe(isAsked);
+  }
 });
 
 const judgePromise = (answers: { choice: string; confidence: number }[]) =>
