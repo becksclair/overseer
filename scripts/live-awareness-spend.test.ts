@@ -1,6 +1,6 @@
 /** What a sitting of the awareness eval pays, and where it is noted. No model is called. */
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -8,7 +8,7 @@ import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
-import { CANARY } from "./live-awareness-scenarios.ts";
+import { CANARY, type Step } from "./live-awareness-scenarios.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 /** Each answers one request to a judge. */
@@ -197,7 +197,7 @@ function silence() {
 async function capped(
   spentUsd: number,
   ends: { endsAfter: number; endsNoSoonerThan?: number },
-  steps: { do: "talk"; seconds: number }[] = [{ do: "talk", seconds: 60 }],
+  steps: Step[] = [{ do: "talk", seconds: 60 }],
   /** What goes wrong with the rig. */
   fails?: "connecting" | "closing" | "hanging up",
   /** What her daemon asks of the run's desk while the lab opens. */
@@ -250,7 +250,8 @@ async function capped(
     foreignEdits: async () => [],
     computerIdle: () => undefined,
     // After the last call the daemon is waited for.
-    settled: async (cardsUp: number, ms: number) => cardsUp === 0 && ms > 0,
+    settled: async ({ cardsUp }: { cardsUp: number }, ms: number) => cardsUp === 0 && ms > 0,
+    workWentOn: [],
     ledgerEvents: () => [],
     leftForHer: () => ({ reminders: [] }),
     drafts: () => [],
@@ -459,6 +460,60 @@ test("a call with a set end that broke off is booked at what it can at most have
   expect(booked(up.path)).toBeCloseTo(liveUsd(2, 90 + 30));
 });
 
+const wait = (from: number) => ({ from, to: from + 180_000 });
+
+test("a call keeps the waits for her work that were in vain, and none from before it", async () => {
+  using clock = stoppedClock();
+  judges = readings();
+  let began = 0;
+  const { ran, home } = await capped(0, { endsAfter: 30 }, [
+    { do: "change", run: (lab) => lab.workWentOn.push(wait(0), wait((began = Date.now()))) },
+  ]);
+  await clock.over(ran);
+
+  expect((await saved(home, "runs/*/private/call.json")).workWentOn).toEqual([wait(began)]);
+});
+
+test("a booking that holds up a call says so, and no other does", async () => {
+  using clock = stoppedClock();
+  const said = spyOn(console, "warn").mockImplementation(() => {});
+  let desk: string | undefined;
+  let heldMs = 0;
+  /** Her daemon asks for room, and each booking that comes of it waits this long for the record. */
+  const asking = (ms: number) => ({
+    do: "change" as const,
+    run: async () => {
+      heldMs = ms;
+      expect((await atDesk(desk, "/hold", request(0.01))).status).toBe(200);
+      heldMs = 0;
+    },
+  });
+  try {
+    judges = readings();
+    const { ran } = await capped(
+      0,
+      { endsAfter: 30 },
+      [asking(0), asking(900), asking(2_000)],
+      undefined,
+      async (url) => {
+        desk = url;
+        // Nobody is on the line yet, so this holds up nothing.
+        await asking(2_000).run();
+      },
+      () => void (heldMs && jest.setSystemTime(Date.now() + heldMs)),
+    );
+    await clock.over(ran);
+
+    // Once before there is room for the request, and once with it, inside the look at what is left,
+    // which it holds up as well.
+    const lines = said.mock.calls.map(String).filter((line) => line.includes("held the call up"));
+    const late = "  Booking held the call up for 2.0 s. Read what came then with care";
+    expect(lines).toEqual([late, late, late]);
+  } finally {
+    said.mockRestore();
+  }
+});
+
 test("her daemon cannot take what the voices of a live call may cost", async () => {
   let answered: number | undefined;
   // The voices of 570 s and the hang-up hold $1.00 of the $1.30.
@@ -571,6 +626,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
       foreignEdits: async () => [],
       computerIdle: () => undefined,
       settled: async () => true,
+      workWentOn: [],
       sideband: async () => ({ appended: [], received: {} }),
       leftForHer: () => ({ reminders: [] }),
       stopWorkers: async () => void done.push("her daemon stopped"),

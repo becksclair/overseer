@@ -70,7 +70,7 @@ A pass in rehearsal therefore settles what the system did and what reached her, 
 - **The question.** The owner never asks how things stand, or asks twice.
 - **Two things in one breath.** Small talk that started nothing, in the same line as a request that did. The turn asks for nothing, and `asks` holds only words of the turn itself.
 
-Work that never ends is not reported as a fault by itself. The run waits three minutes for it, then stops as "cut short", and what it was waited for stays unverified. Look at such a run by hand.
+Work that never ends is not reported as a fault by itself. A scene waits three minutes for it. One that waits for a card then stops as "cut short", since nobody can say whether the card would have come. One that waits for an answer goes on and is judged, with `work-ended` up for review. Look at either by hand: she, a service she used or the lab can be at fault.
 
 ## The wall round a lab
 

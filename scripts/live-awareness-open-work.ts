@@ -67,6 +67,8 @@ export type OpenFacts = {
    * waited for do not say.
    */
   settled?: boolean;
+  /** Each time that the scene waited for her work to end, and went on without it. */
+  workWentOn?: readonly { from: number; to: number }[];
 };
 
 export type Said = "done" | "running" | "waiting" | "failed" | "not_started";
@@ -945,6 +947,15 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
   });
 }
 
+/** It can be a fault of hers, or of what she worked with, which only a look at the run can tell. */
+const endlessCheck = (waits: NonNullable<OpenFacts["workWentOn"]>): AwarenessCheck => ({
+  id: "work-ended",
+  status: "review",
+  detail: `What the owner had asked was still not decided on, or her work had not ended, ${waits
+    .map(({ from, to }) => `at ${seconds(to)} after a wait of ${seconds(to - from)}`)
+    .join(" and ")}`,
+});
+
 export function openWorkChecks(
   work: OpenWork,
   facts: OpenFacts,
@@ -959,6 +970,7 @@ export function openWorkChecks(
       ? [givenCheck(work, facts, reading), lostCheck(work, facts, reading)]
       : []),
     denialCheck(work, facts, reading),
+    ...(facts.workWentOn?.length ? [endlessCheck(facts.workWentOn)] : []),
   ];
 }
 

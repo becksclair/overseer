@@ -338,15 +338,34 @@ export function mayBringCard(
 }
 
 /**
+ * Whether the daemon still has to decide what to do about the owner's last words on a call, which
+ * can start work. What the hang-up came before, it judges once the call is over.
+ */
+function decidesLastWords(log: readonly LogEntry[], sessionId: string): boolean {
+  const own = log.filter(({ session }) => session === sessionId);
+  const end = own.findLastIndex(({ type }) => type === "call.end");
+  if (end < 0) return true;
+  const turnsOf = (entries: readonly LogEntry[], of: string) =>
+    entries.flatMap(({ type, startMs }) => (type === of ? (startMs ?? []) : []));
+  // As the call closes, a turn is also logged as routed when nothing has been decided about it.
+  const decided = new Set([
+    ...turnsOf(own.slice(0, end), "turn.routed"),
+    ...turnsOf(own.slice(end), "turn.verdict"),
+  ]);
+  const theirs = own.filter(({ role }) => role === "user");
+  return turnsOf(theirs, "turn.start").some((turn) => !decided.has(turn));
+}
+
+/**
  * Whether nothing goes on any more after a call but what waits for the owner at a card. `cardsUp`
  * is how many cards were up as it ended. The daemon puts those into the inbox a little later.
  */
 export function waitsOnlyForOwner(
   ledger: Database,
   log: readonly LogEntry[],
-  cardsUp: number,
+  { sessionId, cardsUp }: { sessionId: string; cardsUp: number },
 ): boolean {
-  if (isThinking(log)) return false;
+  if (decidesLastWords(log, sessionId) || isThinking(log) || isQueued(ledger)) return false;
   const working = workingFor(ledger);
   const cards = ledger
     .query<Pick<PhoneInboxItem, "kind" | "dedupeKey">, []>(

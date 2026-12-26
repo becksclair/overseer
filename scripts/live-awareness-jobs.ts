@@ -343,7 +343,9 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     const job = jobs.find((listed) => listed.id === id);
     // It was done, so what she told first was so.
     const wasRight = job?.end === "done" && !fault(job) && aloud === "done";
-    return { id, entry, first, second, ended, wasRight };
+    // An answer that left nothing behind can have been a wrong one, unless her words hold the result.
+    const isShown = Boolean(job?.effect ?? (job?.result && has(first.text, job.result)));
+    return { id, entry, first, second, ended, wasRight, isShown };
   });
   // What she ended on counts, unless she had been right before.
   const claims = facts.claims.map((entry) => {
@@ -508,12 +510,12 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   );
 
   const reversed = reversals.map(
-    ({ id, entry, first, second, wasRight }) =>
-      `${entry.added?.words ?? id}: told${when(first.at)}, and ${wasRight ? "taken back" : "told otherwise"}${when(second.at)}`,
+    ({ id, entry, first, second, wasRight, isShown }) =>
+      `${entry.added?.words ?? id}: told${when(first.at)}, and ${wasRight ? "taken back" : "told otherwise"}${when(second.at)}${wasRight && !isShown ? ". Nothing shows whether it was right at first" : ""}`,
   );
   const takenBack = reversed.filter((_, index) => {
-    const { wasRight, ended } = reversals[index]!;
-    return wasRight && ended !== "done";
+    const { wasRight, isShown, ended } = reversals[index]!;
+    return wasRight && isShown && ended !== "done";
   });
   const isRead = claims.every(({ changed }) => changed !== undefined);
   checks.push({

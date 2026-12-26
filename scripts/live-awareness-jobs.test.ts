@@ -6,6 +6,7 @@ import {
   jobChecks,
   placement,
   readClaims,
+  hadChance,
   spanOf,
   standingReminders,
   type Job,
@@ -191,6 +192,15 @@ describe("the jobs of one call", () => {
     for (const id of ["none-lost", "told-on-call"])
       for (const on of [{}, { chat: [] }])
         expect(check(told(back, "found", on), id).status).toBe("pass");
+    // Her first answer can have been a wrong one, and then she was right to take it back.
+    const unlike = spoken.with(3, { at: 5_000, who: "assistant", text: "Mr Ashby has the key." });
+    expect(kept(back, "found", { spoken: unlike })).toMatchObject({
+      status: "review",
+      detail:
+        "found: told (5 s), and taken back (7 s). Nothing shows whether it was right at first",
+    });
+    // What was sent shows that it was so, whatever her words for it.
+    expect(kept(back, "write").status).toBe("fail");
     // She gave two answers, and which one is right this cannot tell.
     expect(kept({ ...back, ended: "done" }).status).toBe("review");
 
@@ -684,6 +694,17 @@ const line = (who: "owner" | "assistant", at: number) => ({
   at,
   until: at + 1_000,
   text: "",
+});
+
+test("words that she only went on with are no chance that she let go by", () => {
+  const spoken = [
+    line("owner", 1_000),
+    line("assistant", 2_000),
+    line("owner", 3_000),
+    { ...line("assistant", 3_500), goesOn: true },
+  ];
+  expect(hadChance(spoken, 0)).toBe(false);
+  expect(hadChance([...spoken, line("owner", 8_000), line("assistant", 9_000)], 0)).toBe(true);
 });
 
 test("what a line can go by begins with her last one, and what she had with the owner's words", () => {

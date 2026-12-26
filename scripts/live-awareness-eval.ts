@@ -549,6 +549,8 @@ type CallRecord = Omit<
   leftForHer?: { reminders: Record<string, unknown>[]; inbox?: Record<string, unknown>[] };
   /** Whether the daemon was done with the call when this was recorded. Older records do not say. */
   settled?: boolean;
+  /** Each time that the scene waited for her work to end, and went on without it. */
+  workWentOn?: Lab["workWentOn"];
   approvalCards?: number;
   /** How many of them the lab had the owner tap. Recordings from before it was kept do not say. */
   taps?: number;
@@ -1107,6 +1109,9 @@ async function assessOpenWork(
       .map(({ at, content }) => ({ at: since(at), text: content })),
     written: writtenFor(record),
     ...(record.settled !== undefined && { settled: record.settled }),
+    ...(record.workWentOn && {
+      workWentOn: record.workWentOn.map(({ from, to }) => ({ from: since(from), to: since(to) })),
+    }),
   };
   const reading = await readOnce(
     join(folder, "open.json"),
@@ -1576,6 +1581,24 @@ export async function run(
   let seconds = 0;
   let closed = false;
   let labHome: string | undefined;
+  // Since when a call is up that nobody has hung up yet.
+  let upSince: number | undefined;
+  /**
+   * The whole run stands still while another one writes the record of what is spent. On a call the
+   * caller's cues then come late, so whoever reads it has to know.
+   */
+  const noticingWaits = <T>(book: () => T): T => {
+    const since = Date.now();
+    try {
+      return book();
+    } finally {
+      const waited = Date.now() - since;
+      if (upSince !== undefined && waited > 1_000)
+        console.warn(
+          `  Booking held the call up for ${(waited / 1_000).toFixed(1)} s. Read what came then with care`,
+        );
+    }
+  };
   let watching: ReturnType<typeof setInterval> | undefined;
   // Her own model's calls, which neither voice's price covers.
   const extras = paidExtras();
@@ -1587,7 +1610,7 @@ export async function run(
           left: () => meter.left(),
           changed: () => book(),
           refused: (why) => cutOff(why),
-          alone: meter.alone,
+          alone: (look) => noticingWaits(() => meter.alone(look)),
         });
   /**
    * What her finished calls cost by the lab's ledger or by the desk, whichever has more, and the
@@ -1632,7 +1655,9 @@ export async function run(
   /** Books what the run has cost by now. A live call keeps its estimate until it is over. */
   const book = () => {
     const { spent } = labHome && !closed ? readLedger() : extras;
-    note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) });
+    noticingWaits(() =>
+      note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) }),
+    );
   };
   /** Ends the run where it is: nothing more of hers goes out, and the line falls silent. */
   const cutOff = (why: string) => {
@@ -1684,8 +1709,7 @@ export async function run(
   let typed: string | undefined;
   let typedAfter: string | undefined;
   const taken: CallTake[] = [];
-  // Since when a call is up that nobody has hung up yet, and when closing the lab had ended it.
-  let upSince: number | undefined;
+  // When closing the lab had ended whatever call was still up.
   let closedAt: number | undefined;
   // Set once a run that got through has said what its voices cost.
   let voicesNoted = false;
@@ -1815,7 +1839,13 @@ export async function run(
       const cardsUp = cards.filter(({ goneAt }) => goneAt === undefined).length;
       const settled = cut.why
         ? undefined
-        : await looked(lab.settled(cardsUp, isLast ? SETTLE_SECONDS * 1_000 : 0));
+        : await looked(
+            lab.settled(
+              { sessionId: call.sessionId, cardsUp },
+              isLast ? SETTLE_SECONDS * 1_000 : 0,
+            ),
+          );
+      const workWentOn = lab.workWentOn.filter(({ from }) => from >= call.startedAt);
       const cues = steps.filter((step) => step.do === "cue").length;
       const givenBefore = seen.moments.filter(
         ({ step, at }) => step.startsWith("cue") && at <= (endedByHer ?? Infinity),
@@ -1856,6 +1886,7 @@ export async function run(
         ledger: lab.ledgerEvents(call.sessionId),
         leftForHer: lab.leftForHer(),
         ...(settled !== undefined && { settled }),
+        ...(workWentOn.length && { workWentOn }),
         drafts: plan.grading ? lab.drafts().slice(draftsBefore) : lab.drafts(),
         ...(plan.grading && {
           grading: plan.grading,

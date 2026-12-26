@@ -164,6 +164,9 @@ test("a glance at a database finds nothing while somebody writes to it, and any 
   makeDatabase(path);
   const rows = () => glance(path, (opened) => opened.query("SELECT v FROM t").all());
   expect(rows()).toEqual([{ v: "a" }]);
+  // Everything else stands still for as long as it waits.
+  const waits = glance(path, (opened) => opened.query("PRAGMA busy_timeout").get());
+  expect((waits as { timeout: number }).timeout).toBeLessThanOrEqual(100);
 
   using writer = new Database(path);
   // In this mode a writer lets nobody read.

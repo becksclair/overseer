@@ -383,12 +383,34 @@ export const memorySaved = (ledger: Database, sessionId: string, ms = 90_000) =>
     false,
   );
 
-/** The `settled` of a lab, whose daemon keeps its log in `home` and its ledger in `database`. */
-export async function settledIn(home: string, database: string, cardsUp: number, ms: number) {
+/** The `memorySettled` of a lab, whose daemon keeps its ledger in `database`. */
+export async function memorySavedIn(database: string, sessionId: string) {
   using ledger = labDatabase(database);
-  const isDone = async () =>
-    waitsOnlyForOwner(ledger, await readDiagnostics<LogEntry & { seq: number }>(home), cardsUp) ||
-    undefined;
+  // The ledger closes as this returns.
+  return await memorySaved(ledger, sessionId);
+}
+
+/**
+ * Whether a look finds the same twice, a second apart. One thing can have ended a moment before the
+ * next one that comes of it begins.
+ */
+export async function staysSo(look: () => Promise<boolean>): Promise<boolean> {
+  if (!(await look())) return false;
+  await Bun.sleep(1_000);
+  return await look();
+}
+
+/** The `settled` of a lab, whose daemon keeps its log in `home` and its ledger in `database`. */
+export async function settledIn(
+  home: string,
+  database: string,
+  call: { sessionId: string; cardsUp: number },
+  ms: number,
+) {
+  using ledger = labDatabase(database);
+  const looksDone = async () =>
+    waitsOnlyForOwner(ledger, await readDiagnostics<LogEntry & { seq: number }>(home), call);
+  const isDone = async () => (await staysSo(looksDone)) || undefined;
   // The ledger closes as this returns.
   return await unlessLate(until("the daemon to be done with the call", ms, isDone, 1_000), false);
 }
@@ -473,6 +495,17 @@ export async function cardOrNone<T>(
     return undefined;
   });
   return card;
+}
+
+/** Waits until her work is over, and says whether it was before that was given up. */
+export async function workEnds(goesOn: () => Promise<boolean>): Promise<boolean> {
+  try {
+    await cardOrNone(() => undefined, goesOn);
+    return true;
+  } catch (error) {
+    if (!(error instanceof NoEndToWork)) throw error;
+    return false;
+  }
 }
 
 /**
@@ -597,6 +630,7 @@ export async function openLab(options: {
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
   const changes: LabChange[] = [];
+  const workWentOn: { from: number; to: number }[] = [];
   const closers: (() => unknown)[] = [];
   let walled: Walled | undefined;
   const close = () => closeAll(closers, walled);
@@ -1015,14 +1049,18 @@ export async function openLab(options: {
         if (shown) cardSeen = true;
         return shown;
       },
-      /** Waits until what the owner asked last has been decided on and all her work has ended. */
+      /**
+       * Waits until what the owner asked last has been decided on and all her work has ended. If
+       * that takes too long the scene goes on without it, and `workWentOn` says so.
+       */
       async workOver() {
         const since = Date.now();
-        await cardOrNone(
-          () => undefined,
-          async () => (await cardMayCome?.(since)) ?? false,
-        );
+        if (await workEnds(async () => (await cardMayCome?.(since)) ?? false)) return;
+        workWentOn.push({ from: since, to: Date.now() });
+        console.log("  Her work had not ended after three minutes, and the scene goes on");
       },
+      /** Each time that her work was waited for in vain. */
+      workWentOn,
       async setNote(note: Note, text: string, what: string, reaches: string[][]) {
         changed(note, what, reaches);
         await writeNote(note, text);
@@ -1171,14 +1209,11 @@ export async function openLab(options: {
        * Waits until the daemon has done what it does by itself after a call, and says whether it has.
        * `cardsUp` is how many cards waited for the owner as the call ended.
        */
-      settled: (cardsUp: number, ms: number) => settledIn(home, database, cardsUp, ms),
+      settled: (call: { sessionId: string; cardsUp: number }, ms: number) =>
+        settledIn(home, database, call, ms),
       requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
       /** Waits until what a session held stands saved, and says whether it did. */
-      async memorySettled(sessionId: string) {
-        using ledger = labDatabase(database);
-        // The ledger closes as this returns.
-        return await memorySaved(ledger, sessionId);
-      },
+      memorySettled: (sessionId: string) => memorySavedIn(database, sessionId),
       /** What a later conversation can find of those so far. */
       async savedMemories(): Promise<Saved[]> {
         const notes = await Promise.all(

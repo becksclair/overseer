@@ -183,7 +183,8 @@ async function played(how: Played) {
     foreignEdits: async () => [],
     computerIdle: () => undefined,
     // Something follows each of its calls, so none waits for the daemon to be done.
-    settled: async (_cardsUp: number, ms: number) => {
+    workWentOn: [],
+    settled: async (_call: object, ms: number) => {
       expect(ms).toBe(0);
       return true;
     },

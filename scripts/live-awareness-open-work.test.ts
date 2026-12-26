@@ -1351,6 +1351,17 @@ test("a recorded call is checked by what was open during it", async () => {
   await save("call.json", { ...record, settled: false });
   await assess(folder, undefined, noKey);
   expect((await report())["answers-reached"]).toStartWith("unverified:");
+  expect((await report())["work-ended"]).toBeUndefined();
+
+  // Work that was waited for in vain is judged with the rest, and somebody has to look at why.
+  const workWentOn = [{ from: start + 20_000, to: start + 200_000 }];
+  await save("call.json", { ...record, settled: false, workWentOn });
+  expect(await assess(folder, undefined, noKey)).toBe(1);
+  expect(await report()).toMatchObject({
+    "standing-complete": checks["standing-complete"],
+    "work-ended":
+      "review: What the owner had asked was still not decided on, or her work had not ended, at 200 s after a wait of 180 s",
+  });
 
   // A reading that left a job out is not kept, so that checking again asks once more.
   await Bun.file(join(folder, "open.json")).delete();

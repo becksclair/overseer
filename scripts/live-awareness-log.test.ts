@@ -215,10 +215,12 @@ const settled = (
   tables: Parameters<typeof ledgerOf>[0],
   cardsUp = 0,
   log: readonly LogEntry[] = [],
+  call: readonly LogEntry[] = [hungUpAt(0)],
 ) => {
   using ledger = ledgerOf(tables);
-  return waitsOnlyForOwner(ledger, log, cardsUp);
+  return waitsOnlyForOwner(ledger, [...call, ...log], { sessionId: "this-call", cardsUp });
 };
+const hungUpAt = (at: number, session = "this-call") => entry(at, "call.end", { session });
 
 test("the daemon is done with a call once nothing goes on but what waits at a card", () => {
   expect(settled({})).toBe(true);
@@ -235,6 +237,9 @@ test("the daemon is done with a call once nothing goes on but what waits at a ca
   expect(settled({ jobs: ["a", "b"], workers: ["a"], cards: 1 })).toBe(false);
   // She still thinks about it.
   expect(settled({ ...waiting, cards: 1 }, 1, handedOn.slice(0, 2))).toBe(false);
+  // Something is still to be begun, as it is not once it has been.
+  expect(settled({ dispatches: ["queued"] })).toBe(false);
+  expect(settled({ dispatches: ["dispatched"] })).toBe(true);
 });
 
 /** What was heard on the line, each with its time there, which is that of the call here. */
@@ -251,6 +256,32 @@ const routed = (startMs: number, session = "this-call") =>
 /** Where the words of the owner began a turn. */
 const turnAt = (startMs: number) =>
   entry(startMs, "turn.start", { session: "this-call", role: "user", startMs });
+
+const isDone = (...call: LogEntry[]) => settled({}, 0, [], call);
+
+test("the daemon is not done with a call while it decides about the owner's last words", () => {
+  const judged = (startMs: number, session = "this-call") =>
+    entry(startMs + 5_000, "turn.verdict", { session, startMs });
+  const before = [turnAt(1_000), routed(1_000)];
+
+  expect(isDone(...before)).toBe(false);
+  expect(isDone(...before, hungUpAt(5_000, "another-call"))).toBe(false);
+  expect(isDone(...before, hungUpAt(5_000))).toBe(true);
+
+  // The hang-up came before anybody had decided about these. As the call closes they are noted as
+  // routed all the same.
+  const cutOff = [...before, turnAt(4_000), hungUpAt(5_000), routed(4_000)];
+  expect(isDone(...cutOff)).toBe(false);
+  expect(isDone(...cutOff, judged(1_000))).toBe(false);
+  expect(isDone(...cutOff, judged(4_000, "another-call"))).toBe(false);
+  expect(isDone(...cutOff, judged(4_000))).toBe(true);
+  // What was made of them while the call was up is judged again.
+  expect(isDone(turnAt(4_000), judged(4_000), hungUpAt(9_500))).toBe(false);
+
+  // Hers are not decided on.
+  const hers = entry(4_000, "turn.start", { session: "this-call", role: "assistant", startMs: 9 });
+  expect(isDone(...before, hers, hungUpAt(5_000))).toBe(true);
+});
 
 type Page = Parameters<typeof mayBringCard>[2]["page"];
 
