@@ -763,6 +763,8 @@ async function failsWhile(...names: string[]) {
 describe("a request that ended after its worker had sent a file", () => {
   const SENT =
     /was shown a card with the "messenger" action "attach" and approved it there\. The plugin answered the call\./gu;
+  /** The same, also if the record of the worker is gone. */
+  const APPROVED = / approved (?:it there|the "messenger" action "attach")\. The plugin answered/gu;
   for (const where of ["tablet", "mac"] as const) {
     test(`that failed: she is told once on the ${where} that it went out`, async () => {
       const { next, work } = await sendThatEnds("fails");
@@ -802,12 +804,56 @@ describe("a request that ended after its worker had sent a file", () => {
       const { next } = await sendThatEnds(how);
       const told = await next("tablet");
       expect(told).toContain("something it was using was removed");
-      expect(
-        told.match(
-          / approved (?:it there|the "messenger" action "attach")\. The plugin answered/gu,
-        ),
-      ).toHaveLength(1);
+      expect(told.match(APPROVED)).toHaveLength(1);
       expect(await next("tablet", "Thanks")).not.toContain("attach");
+    },
+  );
+
+  test.each(["tablet, then the Mac", "the Mac, then the tablet"])(
+    "that stopped because something one of its two workers was given was removed: both once (%s)",
+    async (order) => {
+      const all = await devices();
+      const { work } = all;
+      const [desk, pocket] = [await all.mac(), await all.phone()];
+      const id = await desk.upload("menu.txt", "Menu");
+      const file = `overseer-file:${id}`;
+      // Only the second worker is there after she has opened what is taken back.
+      work.follow([send("Ana", file), opens(), send("Ben", file)]);
+      const input = task("mac", desk.socket.epoch, "send", "Send this file to both");
+      input.payload.attachmentIds.push(id);
+      desk.socket.send({ ...input, source: "desktop" });
+
+      const first = await desk.card();
+      let finish = work.keepBusy();
+      desk.approve(first);
+      await until(() => /"state":"done"/u.test(work.stored()));
+      await pocket.leave("picnic", "The picnic is on Saturday", []);
+      await until(() => work.requests.at(-1)!.text.includes("tool_call_id"));
+      finish();
+      const second = await desk.card(first);
+      finish = work.keepBusy();
+      desk.approve(second);
+      const workers = () =>
+        work.ledger.database.query("SELECT agent_id FROM brain_subagents").all().length;
+      await until(() => work.received.length === 2 && workers() === 2);
+      await until(() => work.requests.at(-1)!.text.split("tool_call_id").length > 3);
+      work.ledger.conversation.withhold(pocket.sessionId);
+      await until(() => work.state("send") === "cancelled");
+      finish();
+      expect(workers()).toBe(1);
+
+      const table = await all.tablet();
+      const devicesInOrder = order.startsWith("tablet") ? [table, desk] : [desk, table];
+      const tell = async (on: Device, words: string) => {
+        await on.say(crypto.randomUUID(), words, [], []);
+        return latest(work);
+      };
+      for (const on of devicesInOrder) {
+        const told = await tell(on, "Did that work?");
+        expect(told).toContain("something it was using was removed");
+        expect(told.match(APPROVED)).toHaveLength(2);
+        expect(await tell(on, "Thanks")).not.toContain("attach");
+      }
     },
   );
 

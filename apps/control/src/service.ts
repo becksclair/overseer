@@ -8586,8 +8586,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
       )?.card;
     },
-    ownerCardNews: (sessionId: string, threadGeneration: number, toldOf?: ReadonlySet<string>) =>
-      pluginApprovals.news(sessionId, threadGeneration, toldOf),
+    ownerCardNews: (...asked: Parameters<PluginApprovals["news"]>) =>
+      pluginApprovals.news(...asked),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
     cutOff: (work: Parameters<PluginApprovals["cutOff"]>[0]) => pluginApprovals.cutOff(work),
     ownerCardsElsewhere: (sessionId: string) => pluginApprovals.elsewhere(sessionId),

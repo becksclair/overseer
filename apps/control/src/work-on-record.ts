@@ -41,7 +41,7 @@ function doneByWorkers(
     cards: [] as string[],
     calls: [] as string[],
     sources: [] as Sources[],
-    hasCards: false,
+    stated: [] as string[],
   };
   if (!tableExists(database, "brain_worker_runs")) return found;
   const runs = database
@@ -85,7 +85,7 @@ function doneByWorkers(
     for (const card of cards.values()) {
       const state = card.state === "approved" && !isRunning ? "unknown" : card.state;
       if (!WAS_APPROVED.has(state)) continue;
-      found.hasCards = true;
+      found.stated.push(card.id);
       if (toldOf?.has(agentId)) continue;
       // The worker chose the words that name the recipient.
       const sources = card.to
@@ -214,10 +214,11 @@ function countSame(calls: readonly string[]): string {
 
 /**
  * What a request had done when it ended. `isElsewhere` adds the operator's own tool calls and what
- * came of the owner's cards for them, which the thread that made them still has. The cards of the workers in `toldOf` are left out, because their
- * results are told beside this and state them. What names somebody or something stays out if nobody
- * recorded where it came from, or without `allowOutside` if it came from outside. `hasCards` says
- * whether the owner approved something for a worker.
+ * came of the owner's cards for them, which the thread that made them still has. The cards of the
+ * workers in `toldOf` are left out, because their results are told beside this and state them. What
+ * names somebody or something stays out if nobody recorded where it came from, or without
+ * `allowOutside` if it came from outside. `stated` are the approvals that the text
+ * or those results tell of.
  */
 export function workOnRecord(
   database: Database,
@@ -232,16 +233,15 @@ export function workOnRecord(
     toldOf?: ReadonlySet<string> | undefined;
     allowOutside?: boolean;
   } = {},
-): { text: string; sources: Sources; hasCards: boolean } {
+): { text: string; sources: Sources; stated: readonly string[] } {
   const drawn = recordedSources(database, sessionId, taskId);
   const mayName: MayName = (sources) => areNamed(sources) && (allowOutside || sources.length === 0);
   const workers = doneByWorkers(database, sessionId, taskId, drawn, { toldOf, mayName });
   const isNamed = mayName(drawn);
+  const ownCards = isElsewhere ? ownCardsOf(database, sessionId, taskId) : [];
   const kept = [
     ...doneByOverseer(database, sessionId, taskId, isNamed),
-    ...(isElsewhere ? ownCardsOf(database, sessionId, taskId) : []).map((card) =>
-      ownerCardBrief(isNamed ? card : { ...card, to: undefined }),
-    ),
+    ...ownCards.map((card) => ownerCardBrief(isNamed ? card : { ...card, to: undefined })),
   ];
   const own = isElsewhere ? ownCalls(database, sessionId, taskId) : [];
   const text = [
@@ -254,6 +254,6 @@ export function workOnRecord(
   return {
     text: text.filter(Boolean).join(" "),
     sources: joinSources([...workers.sources, kept.length > 0 && isNamed ? drawn : []]),
-    hasCards: workers.hasCards,
+    stated: [...workers.stated, ...ownCards.map(({ approvalId }) => approvalId)],
   };
 }

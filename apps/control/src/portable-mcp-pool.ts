@@ -372,7 +372,13 @@ export type OwnCallOutcome =
   | PhoneActionOpen;
 
 /** What the owner answered, or why not. `says` tells it to the model whose call it was. */
-export type OwnerAnswer = { outcome: PluginApprovalOutcome; to?: string; says: string };
+export type OwnerAnswer = {
+  outcome: PluginApprovalOutcome;
+  /** The card that they were shown. */
+  approvalId?: string;
+  to?: string;
+  says: string;
+};
 
 export type PortableMcpCallAuthorization = ((invocation: {
   plugin: string;

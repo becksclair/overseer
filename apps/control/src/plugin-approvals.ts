@@ -469,13 +469,13 @@ export class PluginApprovals {
 
   /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
-   * result, which says with what, unless the work was cut off. What became of the cards that the
-   * owner approved for workers of the tasks in `toldOf` is told beside this.
+   * result, which says with what, unless the work was cut off. What became of the approvals in
+   * `toldBeside` is told beside this.
    */
   news(
     sessionId: string,
     threadGeneration: number,
-    toldOf?: ReadonlySet<string>,
+    toldBeside?: ReadonlySet<string>,
   ): OwnerCardNews | undefined {
     const cards = this.#checked(sessionId, threadGeneration).filter(
       (card) => (card.state !== "done" || card.cutOff) && card.state !== card.told?.state,
@@ -484,10 +484,7 @@ export class PluginApprovals {
     const states = cards.map(({ state }) => state);
     return {
       text: cards
-        .filter(
-          ({ state, taskId, isOwnTool }) =>
-            state === "waiting" || isOwnTool || !toldOf?.has(taskId),
-        )
+        .filter(({ state, approvalId }) => state === "waiting" || !toldBeside?.has(approvalId))
         .map(ownerCardBrief)
         .join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
@@ -690,13 +687,14 @@ export class PluginApprovals {
         acted.add(call);
         if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
-      const settle = (outcome: PluginApprovalOutcome) => {
+      const settle = (outcome: PluginApprovalOutcome, approvalId?: string) => {
         const approved = outcome === "approved";
         if (outcome === "approved" || outcome === "declined") record(outcome);
         if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
             outcome,
+            ...(approvalId && { approvalId }),
             ...(to && { to }),
             says:
               outcome !== "approved"
@@ -918,7 +916,7 @@ export class PluginApprovals {
         refresh();
         report("waiting");
       });
-      return settle(outcome);
+      return settle(outcome, candidate.approvalId);
     };
     return Object.assign(authorize, {
       forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),

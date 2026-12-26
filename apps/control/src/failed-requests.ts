@@ -49,8 +49,8 @@ const IS_LOOKUP = ["Contact", "Drive", "Window"]
 
 /**
  * The typed requests of a session that failed or were stopped, and that its thread has not heard of.
- * One that the owner cancelled is not among them. Undefined if there is none. `tasksWithCards` are
- * those whose workers' cards it says what became of, or the results of `workersToldOf` beside it do.
+ * One that the owner cancelled is not among them. Undefined if there is none. `stated` are
+ * the approvals of which it says what became, or the results of `workersToldOf` beside it do.
  * `requests` are the ones it names, and `signed` the words that are not shown and of which it says
  * that they followed one of them.
  */
@@ -61,7 +61,7 @@ export function readFailedRequests(
   workersToldOf?: ReadonlySet<string>,
 ):
   | (LateBackground & {
-      tasksWithCards: ReadonlySet<string>;
+      stated: readonly string[];
       requests: ReadonlySet<number>;
       signed: readonly number[];
     })
@@ -143,9 +143,7 @@ export function readFailedRequests(
     sources: asCarried(sources),
     told: { failed: failures.map(({ sequence }) => sequence) } satisfies z.infer<typeof markSchema>,
     untrusted: drawsOnOutside(sources) ? ["background"] : [],
-    tasksWithCards: new Set(
-      failures.flatMap(({ taskId }, index) => (ends[index]!.hasCards ? taskId : [])),
-    ),
+    stated: ends.flatMap(({ stated }) => stated),
     requests,
     signed: [...hidden.values()].flat(),
   };

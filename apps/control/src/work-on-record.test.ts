@@ -74,7 +74,7 @@ test("an approved message says whom it was for and what came of it, once", () =>
     text: expect.stringMatching(
       /the message to "Ada" .* approved it there\. The call is under way\.$/u,
     ),
-    hasCards: true,
+    stated: ["one"],
   });
   card("done");
   call("send", { mayChange: true });
@@ -85,7 +85,7 @@ test("an approved message says whom it was for and what came of it, once", () =>
   expect(workOnRecord(ledger.database, MAC, TASK, { toldOf: new Set([AGENT]) })).toEqual({
     text: "",
     sources: [],
-    hasCards: true,
+    stated: ["one"],
   });
 });
 
@@ -97,11 +97,11 @@ test("nobody knows what came of a call whose worker ended before the answer", ()
 });
 
 test("nothing is said if nothing is on record, or only a card that was not approved", () => {
-  expect(read(true)).toEqual({ text: "", sources: [], hasCards: false });
+  expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
   works();
   card("declined");
   call("search");
-  expect(read(true)).toEqual({ text: "", sources: [], hasCards: false });
+  expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
 });
 
 test("a card for a tool of Overseer's own is there for other devices, and its worker's only once", () => {
@@ -122,12 +122,12 @@ test("a card for a tool of Overseer's own is there for other devices, and its wo
   const store = new ApprovedCardStore(ledger.database);
   store.add({ ...approved, isOwnTool: true });
   store.add({ ...approved, approvalId: "worker" });
-  expect(read()).toEqual({ text: "", sources: [], hasCards: false });
-  const { text, hasCards } = read(true);
+  expect(read()).toEqual({ text: "", sources: [], stated: [] });
+  const { text, stated } = read(true);
   expect(text).toBe(
     'At 2026-11-20T14:00:00.000Z the owner approved the message to "Ada" through "phone". It ended without an error.',
   );
-  expect(hasCards).toBe(false);
+  expect(stated).toEqual(["own"]);
 
   recordSources(ledger.database, MAC, TASK, "unknown");
   expect(read(true).text).toContain('approved the message through "phone".');

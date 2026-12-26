@@ -178,7 +178,6 @@ import {
   readSaidElsewhere,
   readTypedElsewhere,
   signedOnly,
-  type ToldEnd,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
@@ -451,7 +450,6 @@ import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts"
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
-import { workOnRecord } from "./work-on-record.ts";
 import {
   addsNothing,
   NOTHING_TO_ADD,
@@ -5556,13 +5554,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * What this session has not heard of the owner's other devices, once for all of it: the check that
    * made way there, and what became of approvals that this thread cannot know of. `told` is what the
-   * prompts of its thread have brought already. The approvals of the requests in `ended` are told
-   * beside this.
+   * prompts of its thread have brought already. The approvals in `toldBeside` are told beside this.
    */
   const newsFromElsewhere = (
     sessionId: string,
     told: readonly unknown[],
-    ended: readonly ToldEnd[] = [],
+    toldBeside: ReadonlySet<string>,
   ) => {
     if (!isOwnersLeg(sessionId)) return;
     const heard = readHeardElsewhere(told);
@@ -5578,10 +5575,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .ownerCardsElsewhere(sessionId)
       .filter((card) => isOwnersLeg(card.sessionId) && heard.cards[card.approvalId] !== card.state);
     if (!checks.length && !cards.length) return;
-    const untold = cards.filter(
-      (card) =>
-        !ended.some((end) => end.taskId === card.taskId && (card.isOwnTool || end.hasCards)),
-    );
+    const untold = cards.filter(({ approvalId }) => !toldBeside.has(approvalId));
     const { listed, left } = listApprovals(ledger.database, untold);
     const isNew = untold.filter(({ approvalId }) => !(approvalId in heard.cards));
     const calls = new Map<string, number>();
@@ -5625,21 +5619,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * What the operator has not heard yet: what its workers have finished and, for the owner, how it
-   * stands with the cards on their screen, which it cannot see.
+   * stands with the cards on their screen, which it cannot see. The approvals in `stated` are told
+   * beside this.
    */
   const newsForOperator = (
     sessionId: string,
     forOwner: boolean,
     told: readonly unknown[],
     results = resultsForOperator(sessionId),
-    beside: { tasksWithCards?: ReadonlySet<string>; ended?: readonly ToldEnd[] } = {},
+    stated: readonly string[] = [],
   ) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
-    const cards = forOwner
-      ? service.ownerCardNews(sessionId, generation, beside.tasksWithCards)
-      : undefined;
-    const elsewhere = forOwner ? newsFromElsewhere(sessionId, told, beside.ended) : undefined;
+    const toldBeside = new Set(stated);
+    const cards = forOwner ? service.ownerCardNews(sessionId, generation, toldBeside) : undefined;
+    const elsewhere = forOwner ? newsFromElsewhere(sessionId, told, toldBeside) : undefined;
     if (!results && !cards && !elsewhere) return;
     const kept = [elsewhere?.text, cards?.text].filter(Boolean).join("\n") || undefined;
     return {
@@ -6065,10 +6059,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     return joinLate(
                       said,
                       failed,
-                      readNews?.(told, results, {
-                        ...(failed && { tasksWithCards: failed.tasksWithCards }),
-                        ...(said && { ended: said.ended }),
-                      }),
+                      readNews?.(told, results, [
+                        ...(failed?.stated ?? []),
+                        ...(said?.stated ?? []),
+                      ]),
                     );
                   },
                 }),
@@ -11007,13 +11001,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       case "cancelled": {
         const isOwners = ledger.taskCancelRequested(task.sessionId, task.taskId);
-        // A typed request that Overseer stopped is told with the workers' cards on record. The record
-        // of a worker goes when something that it had read is withdrawn.
-        const isToldWithRequest =
-          !isOwners &&
-          !ledger.delegationForTask(task.sessionId, task.taskId) &&
-          workOnRecord(ledger.database, task.sessionId, task.taskId).hasCards;
-        noteCutOff(task, isToldWithRequest ? "stop" : "cancel");
+        noteCutOff(task, "cancel");
         // What came in can rest on a source that was taken back.
         if (event.reason === "source-withdrawn") {
           withdrawTold(task);
