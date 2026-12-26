@@ -504,3 +504,39 @@ test("a message that left memory is told of without its words", async () => {
   await owner.say("late", `Tell ${to} I'll be ten minutes late.`, [], [stated("I'm late.")]);
   expect(judged).toEqual([[{ outcome: "went_out", words: undefined }]]);
 });
+
+test("only a draft that was sent counts as a message before, not one that was cancelled", async () => {
+  const judged: { text: string; sentBefore: unknown }[] = [];
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ arguments: given, sentBefore }) => {
+      const before = sentBefore?.map(({ at: _at, ...one }) => one);
+      judged.push({ text: JSON.parse(given).text, sentBefore: before });
+      return "confirm";
+    },
+  });
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  let decision = "cancel";
+  // The connector saves each message first, and one tool then sends or cancels it.
+  work.helpWith(async (tools, given) => {
+    const words = JSON.stringify(given.slice("Write ".length).split("\n\n")[0]);
+    const code = `await tools.messenger.save_draft({ text: ${words} });
+      await tools.messenger.confirm_draft({ text: ${words}, proof: "v1", decision: "${decision}" });`;
+    return JSON.stringify(await tools.invoke("codemode", { code }, { toolCallId: "draft" }));
+  });
+  await owner.say("cancelled", "Draft that noon works, then drop it.", [], [write(text)]);
+  expect(work.notes).toEqual(["save_draft " + text, "cancel " + text]);
+
+  decision = "send";
+  const other = "Noon works for me.";
+  await owner.say("first", request, [], [stated(other)]);
+  expect(work.notes.slice(2)).toEqual(["save_draft " + other, "send " + other]);
+  expect(judged).toEqual([]);
+
+  const asking = owner.say("question", "Did they get it?", [], [stated("Noon is fine.")]);
+  owner.approve(await owner.card(), "deny");
+  await asking;
+  expect(judged).toEqual([
+    { text: "Noon is fine.", sentBefore: [{ outcome: "went_out", text: other }] },
+  ]);
+  expect(work.notes.slice(4)).toEqual(["save_draft Noon is fine."]);
+});
