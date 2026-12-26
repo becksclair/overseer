@@ -845,20 +845,15 @@ export async function readVoiceRecall(options: {
 }): Promise<VoiceRecall | undefined> {
   const { database, store, sessionId, instruction, current, canRecall, scrub } = options;
   if (!canRecall()) return;
-  const newest = () =>
-    database
-      .query<{ sequence: number | null }, [string]>(
-        `SELECT max(sequence) AS sequence FROM session_events
-         WHERE session_id = ? AND event_type = 'UserTurnFinal'`,
-      )
-      .get(sessionId)!.sequence;
-  const read = newest();
-  const turns = recallVoiceTurns(database, store, sessionId, instruction, current);
+  const read = () => recallVoiceTurns(database, store, sessionId, instruction, current);
+  const turns = read();
   if (!turns.length) return;
+  // Words can also be kept out after they were read, or their call cleared.
+  const asRead = JSON.stringify(turns);
   for (const turn of turns) turn.text = await scrub(turn.text);
   return {
     turns,
-    isCurrent: () => canRecall() && newest() === read,
+    isCurrent: () => canRecall() && JSON.stringify(read()) === asRead,
     // A request goes without its quotes rather than not at all.
     again: () => readVoiceRecall(options).catch(() => undefined),
   };

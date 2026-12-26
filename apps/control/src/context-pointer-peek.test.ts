@@ -435,6 +435,25 @@ describe("quotes for a request from a long call", () => {
     expect(await again.again()).toBeUndefined();
   });
 
+  test("words that are kept out once they were read are not sent", async () => {
+    using call = calls();
+    for (const text of ["It moved to locker amber.", QUESTION]) call.say(text);
+    const read = (await readVoiceRecall({
+      ...call.from(QUESTION),
+      canRecall: () => true,
+      scrub: (text) => text,
+    }))!;
+    expect(read.turns).toHaveLength(3);
+    expect(read.isCurrent()).toBe(true);
+    call.ledger.database.run(`
+      UPDATE session_events
+      SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
+      WHERE json_extract(envelope_json, '$.payload.text') LIKE '%amber%'
+    `);
+    expect(read.isCurrent()).toBe(false);
+    expect((await read.again())!.turns).toEqual([{ ...earlier, laterWordsNotShown: true }]);
+  });
+
   test("quotes that cannot be read again are left out, and the request still goes", async () => {
     using call = calls();
     call.say(QUESTION);
