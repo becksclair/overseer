@@ -1,18 +1,25 @@
 /**
  * Invented moments of a call, each with the results she was given and how it stands with each one.
  * `told` closes a result for good. `minor` and `awaited` leave it open, and only what is awaited is
- * brought up again. The verdicts were written before the judge was asked about any of them.
+ * brought up again. `moment` says whether a silence right after it is one that she may break. The
+ * verdicts were written before the judge was asked about any of them.
  */
 import type { HeardVerdict } from "../packages/provider-openai/src/intent.ts";
 
 type Said = { role: "user" | "assistant"; text: string };
 export type HeardCase = {
-  /** `held` is asked only once a wording is final. */
-  group: "tuning" | "held";
+  /**
+   * `held` is asked only once a wording is final. In `unseen` she told the result in turns that the
+   * judge no longer reads. Its answer cannot be right there, so on a call it is not asked.
+   */
+  group: "tuning" | "held" | "unseen";
   language: "en" | "es";
   name: string;
+  /** Left out where people would disagree. */
+  moment?: "free" | "wait";
   dialogue: Said[];
-  results: ReadonlyArray<{ text: string; stands: HeardVerdict }>;
+  /** With a `request`, the text is kept out and the judge reads only what was asked for. */
+  results: ReadonlyArray<{ text: string; request?: string; stands: HeardVerdict }>;
 };
 
 /** One turn a line, each with who says it. */

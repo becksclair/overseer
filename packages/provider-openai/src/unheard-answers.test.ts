@@ -5,7 +5,8 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
-import { FakeSocket } from "./gateway-fixture.ts";
+import type { ContextSnapshot } from "@overseer/protocol";
+import { budget, FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway, type LiveGatewayOptions } from "./index.ts";
 import { createHeardJudge, type HeardJudge, type HeardVerdict } from "./intent.ts";
 
@@ -15,15 +16,47 @@ const TULIPS = "The tulips cost four euros.";
 const ROSES = "The roses are sold out.";
 type Asked = Parameters<HeardJudge>[0];
 
-/** A private call. `heard` says how it stands with each result, and may take its time. */
+/** What the ledger still has of the call, newest first. */
+const snapshot = (...texts: string[]): ContextSnapshot => ({
+  schemaVersion: 1,
+  snapshotId: "snapshot",
+  voiceSessionId: "session",
+  threadGeneration: 1,
+  contextEpoch: 1,
+  capturedThroughSequence: texts.length,
+  tag: "overseer_context_snapshot",
+  possiblyStale: true,
+  dialogue: texts.map((text, index) => ({
+    sequence: texts.length - index,
+    role: "user" as const,
+    text,
+  })),
+  tasks: [],
+  metrics: {
+    dialogue: budget(12, 12_000, texts.length, Buffer.byteLength(texts.join(""))),
+    tasks: budget(8, 4_000, 0, 0),
+  },
+});
+
+/** What the judge read of each result. */
+const read = ({ results }: Asked) =>
+  results.map((result) => ("text" in result ? result.text : `for: ${result.request}`));
+
+/**
+ * A private call. `heard` says how it stands with each result, and may take its time. `mayBegin`
+ * says whether they would not mind if she broke a silence.
+ */
 async function call(
   heard: (result: string, asked: Asked) => HeardVerdict | undefined | Promise<HeardVerdict>,
-  options: Partial<LiveGatewayOptions> & { channel?: "phone_call" } = {},
+  options: Partial<LiveGatewayOptions> & {
+    channel?: "phone_call";
+    mayBegin?: () => boolean;
+  } = {},
 ) {
   const asked: Asked[] = [];
   const errors: unknown[] = [];
   let socket = new FakeSocket();
-  const { channel, ...rest } = options;
+  const { channel, mayBegin = () => true, ...rest } = options;
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     fetch: async () =>
@@ -37,18 +70,24 @@ async function call(
     judgeOpenTurn: async () => false,
     judgeHeard: async (input) => {
       asked.push(input);
-      return Promise.all(input.results.map((result) => heard(result, input)));
+      const verdicts = await Promise.all(read(input).map((result) => heard(result, input)));
+      return { verdicts, mayBegin: input.isSilent && mayBegin() };
     },
     onFunctionCall: async () => {},
     onError: (error) => errors.push(error),
     ...rest,
   });
-  const connect = (isMediaReconnect: boolean, analysisSwap?: "enter" | "exit") =>
+  const connect = (
+    isMediaReconnect: boolean,
+    analysisSwap?: "enter" | "exit",
+    contextSnapshot?: ContextSnapshot,
+  ) =>
     gateway.createCall({
       voiceSessionId: "session",
       sdp: "v=0\r\n",
       isMediaReconnect,
       supportsAnalysisSwap: true,
+      contextSnapshot,
       ...(analysisSwap && { analysisSwap }),
       ...(channel && { sessionChannel: channel }),
       persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
@@ -71,19 +110,26 @@ async function call(
     contents,
     owner: speaks("input"),
     she: speaks("output"),
-    async result(summary: string, atMs?: number) {
+    /** Without `atMs`, Live never says where it put it. */
+    async result(
+      summary: string,
+      atMs?: number,
+      input: Partial<Parameters<typeof gateway.sendFunctionOutput>[0]> = {},
+    ) {
       await gateway.sendFunctionOutput({
         voiceSessionId: "session",
         providerSessionId: "provider",
         providerCallId: "item_1",
         output: { status: "completed", summary },
         sources: [],
+        ...input,
       });
       const { event_id } = socket.sent.findLast(
         ({ type }) => type === "session.commentary.append",
       )!;
       if (atMs !== undefined)
         push("session.commentary.appended", { client_event_id: event_id, start_ms: atMs });
+      return event_id;
     },
     /** What she silently read that the owner has not heard. */
     notes: () => unheard("thinking"),
@@ -98,9 +144,17 @@ async function call(
       gateway.setAnalysisMode("session", isOn, { source: "ui" });
       await connect(false, isOn ? "enter" : "exit");
     },
-    async reconnect() {
+    async reconnect(kept: ContextSnapshot) {
       void gateway.closeCall("session");
-      await connect(true);
+      await connect(true, undefined, kept);
+    },
+    /** They and she take turns, one every two seconds of the call, from `fromMs` on. */
+    async talk(turns: number, fromMs: number) {
+      for (let turn = 0; turn < turns; turn++) {
+        const at = fromMs + turn * 2_000;
+        speaks(turn % 2 ? "output" : "input")(at, at + 500, "And so on.");
+        await turnEnds();
+      }
     },
   };
 }
@@ -128,7 +182,8 @@ test("an answer passed over is with her before she replies to the next words, un
         { role: "user", text: "What do the tulips cost?" },
         { role: "assistant", text: "Let me look." },
       ],
-      results: [TULIPS],
+      results: [{ text: TULIPS }],
+      isSilent: false,
     },
   ]);
   c.owner(5_700, 6_000, "to me.");
@@ -177,7 +232,7 @@ test("without another word from the owner it is brought up in the silence, once"
   // She may take five seconds to begin with an answer.
   await Bun.sleep(7_000);
   expect(c.asked).toEqual([]);
-  await Bun.sleep(3_000);
+  await Bun.sleep(5_000);
   expect(c.cues()).toEqual([expect.stringContaining(TULIPS)]);
   await longSilence();
   c.she(40_000, 41_000, "Anyway.");
@@ -240,6 +295,240 @@ test("what she said in a turn that no judge may read keeps an answer from being 
   await longSilence();
   expect(c.asked).toEqual([]);
   expect([...c.cues(), ...c.notes()]).toEqual([]);
+});
+
+test("what she said about work on the screen keeps an answer from being judged as well", async () => {
+  let turnId = "";
+  const c = await call(() => "awaited", {
+    classify: async () => "desktop",
+    desktopMode: () => "on",
+    onDesktopRequest: (request) => void ({ turnId } = request),
+  });
+  c.owner(1_000, 2_000, "Read the label in that window.");
+  c.push("session.delegation.created", { delegation: { id: "item_2" } });
+  await until(() => turnId !== "");
+  await c.result(TULIPS, 4_000);
+  c.gateway.deliverVisualAnswer({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    turnId,
+    summary: "It says 425.",
+  });
+  c.she(5_000, 6_000, "It says 425, and the tulips cost four euros.");
+  await longSilence();
+  c.owner(30_000, 31_000, "Good.");
+  await longSilence();
+  expect(c.asked).toEqual([]);
+  expect([...c.cues(), ...c.notes()]).toEqual([]);
+});
+
+for (const channel of [undefined, "phone_call"] as const)
+  test(`once a turn since its arrival is out of sight, nothing is called unheard (${channel ?? "app"})`, async () => {
+    // While she tells it the judge is unsure, and later it would find nothing of it.
+    let verdictNow: HeardVerdict | undefined;
+    const c = await call(() => verdictNow, { channel, isExternalPhoneSession: () => false });
+    c.owner(0, 500, "What do the tulips cost?");
+    // It comes after these words, although their turn has yet to end.
+    await c.result(TULIPS, 1_000);
+    await turnEnds();
+    c.she(1_500, 2_000, "Four euros.");
+    await turnEnds();
+    await c.talk(11, 10_000);
+    // The judge still sees all twelve turns.
+    expect(c.asked.at(-1)!.dialogue).toHaveLength(12);
+    expect(c.asked.at(-1)!.dialogue[0]!.text).toBe("What do the tulips cost?");
+    verdictNow = "awaited";
+    c.owner(40_000, 40_500, "Well.");
+    await verdict();
+    expect(c.notes()).toHaveLength(1);
+    await turnEnds();
+    const { length } = c.asked;
+    c.owner(44_000, 44_500, "Hm.");
+    await longSilence();
+    expect(c.asked).toHaveLength(length);
+    expect(c.notes()).toHaveLength(1);
+    expect(c.cues()).toEqual([]);
+    // It is not known whether they heard it.
+    expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+  });
+
+test("a new connection that brings back fewer turns than there were since says nothing of it", async () => {
+  const c = await call(() => "awaited");
+  await c.result(TULIPS, 1_000);
+  await c.talk(3, 2_000);
+  const { length } = c.asked;
+  await c.reconnect(snapshot("And so on.", "And so on."));
+  c.owner(100, 900, "Can you hear me?");
+  await longSilence();
+  expect(c.asked).toHaveLength(length);
+});
+
+test("who wants quiet or is thinking is left alone, and their next words bring it back", async () => {
+  let mayBegin = false;
+  const c = await call(() => "awaited", { mayBegin: () => mayBegin });
+  await c.result(TULIPS, 1_000);
+  c.owner(2_000, 3_000, "Be quiet a moment, I am on the other phone.");
+  await longSilence();
+  await longSilence();
+  expect(c.asked.map(({ isSilent }) => isSilent)).toEqual([false, true]);
+  expect(c.cues()).toEqual([]);
+  mayBegin = true;
+  c.owner(60_000, 61_000, "So, I am back.");
+  await verdict();
+  expect(c.notes()).toHaveLength(2);
+  await longSilence();
+  expect(c.cues()).toHaveLength(1);
+});
+
+test("nothing is brought up while the microphone is muted", async () => {
+  const c = await call(() => "awaited", {
+    audioControlFlags: { serverMuteEnabled: true, reflectedAudioEnabled: false },
+  });
+  await c.result(TULIPS, 1_000);
+  c.gateway.setInputAudioMuted("session", true);
+  await longSilence();
+  expect(c.asked).toEqual([]);
+  c.push("session.input_audio.muted");
+  c.gateway.setInputAudioMuted("session", false);
+  c.push("session.input_audio.unmuted");
+  await longSilence();
+  expect(c.cues()).toHaveLength(1);
+});
+
+test("nothing is brought up while the camera waits to be shown something", async () => {
+  const c = await call(() => "awaited", { onVisualQuestion: () => {} });
+  await c.result(TULIPS, 1_000);
+  c.gateway.armVisualSnapshot({ voiceSessionId: "session", armedUntil: Date.now() + 15_000 });
+  await Bun.sleep(14_000);
+  expect(c.asked).toEqual([]);
+  await longSilence();
+  expect(c.cues()).toHaveLength(1);
+});
+
+test("nothing is brought up while what she said is still playing", async () => {
+  const c = await call(() => "awaited");
+  await c.result(TULIPS, 1_000);
+  // Live writes down half a minute of speech long before it has been heard.
+  c.she(2_000, 32_000, "So, a long story.");
+  await Bun.sleep(35_000);
+  expect(c.asked).toEqual([]);
+  await Bun.sleep(5_000);
+  expect(c.cues()).toHaveLength(1);
+});
+
+test("what she read three times and did not say is left to her until she may have lost it", async () => {
+  const c = await call(() => "awaited");
+  await c.result(TULIPS, 1_000);
+  await c.talk(9, 2_000);
+  await longSilence();
+  expect(c.notes()).toHaveLength(3);
+  expect(c.asked).toHaveLength(3);
+  expect(c.cues()).toEqual([]);
+  c.compact();
+  c.owner(40_000, 41_000, "Well.");
+  await verdict();
+  expect(c.notes()).toHaveLength(4);
+});
+
+test("the judge reads the start and the end of a long result, and she reads all of it", async () => {
+  const c = await call(() => "awaited");
+  const long = `${TULIPS} ${"They are red. ".repeat(100)}${ROSES}`;
+  await c.result(long, 1_000);
+  c.owner(2_000, 3_000, "So?");
+  await verdict();
+  const [text] = read(c.asked[0]!);
+  expect(text!.length).toBeLessThan(800);
+  expect(text).toStartWith(TULIPS);
+  expect(text).toContain(" [shortened] ");
+  expect(text).toEndWith(ROSES);
+  expect(
+    c
+      .notes()
+      .map((note) => /“(.*)”$/su.exec(note)?.[1])
+      .join(""),
+  ).toBe(long);
+});
+
+test("of many open results the newest are judged first, and the others after them", async () => {
+  const c = await call(() => "told");
+  const all = Array.from({ length: 10 }, (_, index) => `Shop ${index} has no tulips.`);
+  for (const [index, text] of all.entries()) await c.result(text, 1_000 + index);
+  c.owner(2_000, 3_000, "So?");
+  await turnEnds();
+  c.owner(6_000, 7_000, "And?");
+  await turnEnds();
+  expect(c.asked.map(read)).toEqual([all.slice(2), all.slice(0, 2)]);
+});
+
+test("a question that was answered on a card is settled", async () => {
+  let isPending = true;
+  const gate = Promise.withResolvers<HeardVerdict>();
+  const c = await call(() => gate.promise);
+  await c.result("", 1_000, {
+    output: { status: "question", prompt: "Red or yellow tulips?" },
+    isPending: () => isPending,
+  });
+  c.owner(2_000, 3_000, "Nora wrote to me.");
+  await verdict();
+  expect(c.asked).toHaveLength(1);
+  isPending = false;
+  gate.resolve("awaited");
+  await turnEnds();
+  c.owner(6_000, 7_000, "She is well.");
+  await longSilence();
+  expect(c.asked).toHaveLength(1);
+  expect([...c.cues(), ...c.notes()]).toEqual([]);
+});
+
+test("one that was answered while they were talking is not noted either", async () => {
+  const c = await call(() => "awaited");
+  c.owner(500, 900, "Nora wrote ");
+  await c.result("", 1_000, {
+    output: { status: "question", prompt: "Red or yellow tulips?" },
+    isPending: () => false,
+  });
+  c.owner(1_100, 3_000, "to me.");
+  await longSilence();
+  expect(c.contents("thinking").filter((text) => text.includes("tulips"))).toEqual([]);
+});
+
+test("an answer that Live refused is not called told after a compaction", async () => {
+  const c = await call(() => "awaited");
+  const id = await c.result(TULIPS);
+  c.push("error", { error: { client_event_id: id, message: "Too long" } });
+  c.owner(2_000, 3_000, "So?");
+  await turnEnds();
+  expect(c.asked).toEqual([]);
+  expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+});
+
+test("without a judge a compaction calls every result told, as nothing else is known", async () => {
+  const c = await call(() => "awaited", { judgeHeard: undefined });
+  await c.result(TULIPS, 1_000);
+  expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+});
+
+test("an answer that Live never placed is let go after a while", async () => {
+  const c = await call(() => "awaited");
+  const id = await c.result(TULIPS);
+  await c.talk(13, 2_000);
+  c.push("session.commentary.appended", { client_event_id: id, start_ms: 1_000 });
+  c.owner(40_000, 41_000, "So?");
+  await longSilence();
+  expect(c.asked).toEqual([]);
+  expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+});
+
+test("of an answer that is kept out the judge reads only what was asked for", async () => {
+  const c = await call(() => "awaited");
+  const kept = { sources: "kept-out", request: "Open the code of the garden gate" } as const;
+  await c.result("The code is 4821.", 1_000, kept);
+  await c.result("The other code is 7730.", 1_100, { sources: "kept-out" });
+  c.owner(2_000, 3_000, "So?");
+  await verdict();
+  expect(c.asked.map(read)).toEqual([["for: Open the code of the garden gate"]]);
+  expect(JSON.stringify(c.asked)).not.toMatch(/4821|7730/u);
+  expect(c.notes()).toEqual([expect.stringContaining("The code is 4821.")]);
 });
 
 test("a verdict that comes after their turn adds nothing to it, and nothing waits for it", async () => {
@@ -323,10 +612,10 @@ test("of several open answers she reads those that still count, oldest first", a
   await c.result(NEWER, 1_400);
   c.owner(2_000, 3_000, "So?");
   await turnEnds();
-  expect(c.asked[0]!.results).toEqual([TULIPS, ROSES, NEWER]);
+  expect(read(c.asked[0]!)).toEqual([TULIPS, ROSES, NEWER]);
   expect(c.notes()).toEqual([expect.stringContaining(`${ROSES}\n${NEWER}`)]);
   await longSilence();
-  expect(c.asked[1]!.results).toEqual([ROSES, NEWER]);
+  expect(read(c.asked[1]!)).toEqual([ROSES, NEWER]);
   expect(c.cues()).toEqual([expect.stringContaining(`${ROSES}\n${NEWER}`)]);
 });
 
@@ -424,7 +713,7 @@ test("a call that reconnects keeps them, and has read nothing of them", async ()
   c.owner(91_000, 92_000, "So?");
   await turnEnds();
   expect(c.notes()).toHaveLength(1);
-  await c.reconnect();
+  await c.reconnect(snapshot("So?"));
   // The clock of the new session starts again.
   c.owner(100, 900, "Can you hear me?");
   await turnEnds();
@@ -491,7 +780,7 @@ test("what came in before the owner was known to be on the line stays out of it"
   expect(c.asked).toEqual([]);
   await c.result(ROSES, 30_000);
   await longSilence();
-  expect(c.asked.map(({ results }) => results)).toEqual([[ROSES]]);
+  expect(c.asked.map(read)).toEqual([[ROSES]]);
 });
 
 test("a call without results asks no judge", async () => {
@@ -509,6 +798,12 @@ const judge = (respond: (body: any) => Response) =>
     fetch: (async (_url, init) => respond(JSON.parse(String(init?.body)))) as typeof fetch,
   });
 
+const asked = (...results: string[]): Asked => ({
+  dialogue: [],
+  results: results.map((text) => ({ text })),
+  isSilent: false,
+});
+
 /** Its two answers about one result. */
 const answers = (closed: number, missed: number) => [
   { choice: "closed", confidence: 0.1, probabilities: [{ value: "closed", probability: closed }] },
@@ -517,8 +812,8 @@ const answers = (closed: number, missed: number) => [
 
 test("the judge is asked once about all results, and an unsure answer is no verdict", async () => {
   let body: any;
-  const verdicts = await judge((asked) => {
-    body = asked;
+  const { verdicts } = await judge((request) => {
+    body = request;
     return Response.json({
       answers: [
         ...answers(0.9, 0.9),
@@ -528,8 +823,8 @@ test("the judge is asked once about all results, and an unsure answer is no verd
       ],
     });
   })({
+    ...asked(TULIPS, ROSES, "Perhaps.", "Done."),
     dialogue: [{ role: "assistant", text: "The tulips are four euros." }],
-    results: [TULIPS, ROSES, "Perhaps.", "Done."],
   });
   expect(verdicts).toEqual(["told", "awaited", undefined, "minor"]);
   expect(body.questions).toHaveLength(8);
@@ -537,14 +832,32 @@ test("the judge is asked once about all results, and an unsure answer is no verd
 });
 
 test("a result that the judge left out has no verdict", async () => {
-  const verdicts = await judge(() => Response.json({ answers: answers(0.1, 0.9) }))({
-    dialogue: [],
-    results: [TULIPS, ROSES],
-  });
+  const { verdicts } = await judge(() => Response.json({ answers: answers(0.1, 0.9) }))(
+    asked(TULIPS, ROSES),
+  );
   expect(verdicts).toEqual(["awaited", undefined]);
 });
 
-test("a judge that cannot be reached knows nothing of any result", async () => {
-  const input = { dialogue: [], results: [TULIPS] };
-  expect(await judge(() => new Response("", { status: 500 }))(input)).toEqual([]);
+for (const [probability, mayBegin] of [
+  [0.9, true],
+  [0.4, false],
+] as const)
+  test(`in a silence it is also asked whether they are free (${probability})`, async () => {
+    let body: any;
+    const free = {
+      choice: "free",
+      confidence: 0.1,
+      probabilities: [{ value: "free", probability }],
+    };
+    const judged = await judge((request) => {
+      body = request;
+      return Response.json({ answers: [...answers(0.1, 0.9), free] });
+    })({ ...asked(TULIPS), isSilent: true });
+    expect(judged).toEqual({ verdicts: ["awaited"], mayBegin });
+    expect(body.questions).toHaveLength(3);
+  });
+
+test("a judge that cannot be reached knows nothing of any result, and lets no silence be broken", async () => {
+  const judged = await judge(() => new Response("", { status: 500 }))(asked(TULIPS));
+  expect(judged).toEqual({ verdicts: [], mayBegin: false });
 });

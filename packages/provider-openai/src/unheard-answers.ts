@@ -1,25 +1,71 @@
 import type { Sources } from "@overseer/protocol";
+import type { HeardResult } from "./intent.ts";
 
 /** What one side was heard to say, as Live timed it. */
 type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
+
+/** One of the last results she was given, as a compaction restates it. */
+export type KeptResult = {
+  text: string;
+  /** Nothing shows yet that the owner has heard it. */
+  isUnheard?: boolean;
+};
+
+/**
+ * How often she reads that an answer is open before it is hers to say or not. A verdict that is
+ * wrong each time would otherwise press her to repeat herself at every turn.
+ */
+const MAX_NOTES = 3;
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
   about: string;
   sources: Sources;
-  /** How a compaction restates it. */
-  result?: string | undefined;
+  /** What the owner asked for. It names an answer whose own words no judge may read. */
+  request?: string | undefined;
+  /** Whether a question still waits for its answer, which can be given on a card as well. */
+  isPending?: (() => boolean) | undefined;
+  result?: KeptResult;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;
+  /** How many turns have ended since then. */
+  turns?: number;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
+  /** How often she was told that it is open. */
+  notes?: number;
   /** It was brought up in a silence, which is done once. */
   isRaised?: true | undefined;
   /** Nothing waits on it and she knows of it, so it is hers to say or not. */
-  isLeftToHer?: true;
+  isLeftToHer?: true | undefined;
   /** Only its arrival over their words is noted on this kind of call. Then it is let go. */
   isPassing?: boolean;
 };
+
+/** Characters of a result that tell what it is about, from its start and its end. */
+const JUDGED_START = 500;
+const JUDGED_END = 250;
+
+const shortened = (text: string) =>
+  text.length > JUDGED_START + JUDGED_END
+    ? `${text.slice(0, JUDGED_START)} [shortened] ${text.slice(-JUDGED_END)}`
+    : text;
+
+/**
+ * What the judge reads of an answer to recognise it. The words of one that is kept out, such as an
+ * opened password, stay out of it. Without a request to name it by it cannot be judged.
+ */
+export function forJudge({
+  about,
+  sources,
+  request,
+}: Pick<UnheardAnswer, "about" | "sources" | "request">): HeardResult | undefined {
+  if (sources === "kept-out") return request ? { request: shortened(request) } : undefined;
+  return { text: shortened(about) };
+}
+
+/** It was a question that has been answered, on a card or by voice. */
+const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
 
 /** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
 function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
@@ -52,10 +98,11 @@ export class UnheardAnswers {
     this.#answers.set(id, answer);
   }
 
-  /** Live refused it, so it never reached her. */
+  /** Live refused it, so it never reached her, and nobody has heard it. */
   refused(id: string): void {
     const answer = this.#answers.get(id);
-    if (answer) this.settle(answer);
+    if (answer?.result) answer.result.isUnheard = true;
+    this.#answers.delete(id);
   }
 
   placed(id: string, atMs: number): UnheardAnswer | undefined {
@@ -66,6 +113,19 @@ export class UnheardAnswers {
 
   heard(said: Utterance): void {
     if (this.#answers.size) this.#heard.push(said);
+  }
+
+  /**
+   * `count` turns have ended at `endMs`, and `visible` of the last ones can be read again. An answer
+   * is let go once some that came after it cannot be: she may have told it there. It is not known to
+   * be heard either. So is one that Live never placed.
+   */
+  followed(endMs: number, count: number, visible: number): void {
+    for (const [id, answer] of this.#answers) {
+      if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
+      answer.turns = (answer.turns ?? 0) + count;
+      if (answer.turns > visible) this.#answers.delete(id);
+    }
   }
 
   /**
@@ -83,33 +143,38 @@ export class UnheardAnswers {
         continue;
       }
       if (answer.isPassing) this.settle(answer);
+      if (isAnswered(answer)) continue;
       if (atMs > turn.startMs && !saidInAGap(this.#heard, atMs, turn.endMs)) over.push(answer);
     }
     if (!only && !isWaiting) this.#heard = [];
     return over;
   }
 
-  /** Those that reached her before `ms` and that somebody may be waiting for. */
-  before(ms: number): UnheardAnswer[] {
+  /**
+   * Those that reached her before `ms`, that somebody may be waiting for, and since which every turn
+   * is among the `visible` last ones.
+   */
+  before(ms: number, visible: number): UnheardAnswer[] {
     return [...this.#answers.values()].filter(
-      ({ atMs, isLeftToHer, isPassing }) =>
-        atMs !== undefined && atMs < ms && !isLeftToHer && !isPassing,
+      (answer) =>
+        answer.atMs !== undefined &&
+        answer.atMs < ms &&
+        (answer.turns ?? 0) <= visible &&
+        (answer.notes ?? 0) < MAX_NOTES &&
+        !answer.isLeftToHer &&
+        !answer.isPassing &&
+        !isAnswered(answer),
     );
   }
 
-  /** Whether it still counts. A Reset or a verdict may have taken it meanwhile. */
+  /** Whether it still counts. A Reset, a verdict or a card may have taken it meanwhile. */
   has(answer: UnheardAnswer): boolean {
-    return [...this.#answers.values()].includes(answer);
+    return [...this.#answers.values()].includes(answer) && !isAnswered(answer);
   }
 
-  /** Whether a compaction must not call this result told. */
-  hasResult(result: string): boolean {
-    return [...this.#answers.values()].some(
-      (answer) => !answer.isPassing && answer.result === result,
-    );
-  }
-
+  /** They have heard it, or need no word of it. */
   settle(answer: UnheardAnswer): void {
+    if (answer.result) answer.result.isUnheard = false;
     for (const [id, other] of this.#answers) if (other === answer) this.#answers.delete(id);
   }
 
@@ -120,21 +185,19 @@ export class UnheardAnswers {
 
   /** The voice model may have lost what it read, so each is told in full again. */
   forgetNotes(): void {
-    for (const answer of this.#answers.values()) delete answer.isNoted;
+    for (const answer of this.#answers.values()) {
+      delete answer.isNoted;
+      delete answer.notes;
+    }
   }
 
   /** For a new connection of the same call, whose clock is another one and which has read nothing. */
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
-    for (const [id, { about, sources, result, isRaised, isPassing }] of this.#answers)
-      if (!isPassing)
-        next.sent(`carried_${id}`, {
-          about,
-          sources,
-          result,
-          isRaised,
-          atMs: -Infinity,
-        });
+    for (const [id, answer] of this.#answers)
+      if (!answer.isPassing)
+        next.sent(`carried_${id}`, { ...answer, atMs: -Infinity, isLeftToHer: undefined });
+    next.forgetNotes();
     return next;
   }
 }

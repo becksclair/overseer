@@ -458,6 +458,8 @@ export class FakeOpenAiRealtime {
     createResponse?: boolean;
     responseInstructions?: string;
     sources?: Sources;
+    request?: string;
+    isPending?: () => boolean;
   }> = [];
   connected = true;
   closed = false;

@@ -912,6 +912,8 @@ export type OperatorRuntimeOptions = Omit<
       createResponse?: boolean;
       responseInstructions?: string;
       sources?: Sources;
+      request?: string;
+      isPending?: () => boolean;
     }): Promise<void>;
     /** Returns a promise while the last words may still turn out to belong in the conversation. */
     closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
@@ -3955,6 +3957,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
               : ""),
         sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
+        request: ledger.taskDispatchForCommand(delegation.commandId)?.instruction,
         restsOn: offered === undefined ? { tasks: [claimed.taskId] } : NOTHING,
       });
       if (offered === undefined) {
@@ -9654,7 +9657,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : { text: withoutVoiceTags(reply, task.sessionId) };
 
   /** Tell the voice model about work that is still running. Best effort; false when not told. */
-  async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {
+  async function tellVoice(
+    task: ActiveTask,
+    output: Record<string, unknown>,
+    isPending?: () => boolean,
+  ): Promise<boolean> {
     if (!options.openAiRealtime) return false;
     const listening = listeningCall(task);
     if (!listening || (output.status === "partial" && listening.connection.standby)) return false;
@@ -9679,6 +9686,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : output,
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
+        request: task.instruction,
+        isPending,
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
       return true;
@@ -10096,13 +10105,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
         task.question = { requestId: event.requestId, questions: event.questions };
         options.workGraph?.markDirty(task.sessionId);
-        void tellVoice(task, {
-          status: "question",
-          prompt: event.prompt,
-          choices: event.questions.flatMap((question) =>
-            question.options.map((option) => option.label),
-          ),
-        });
+        void tellVoice(
+          task,
+          {
+            status: "question",
+            prompt: event.prompt,
+            choices: event.questions.flatMap((question) =>
+              question.options.map((option) => option.label),
+            ),
+          },
+          () => openQuestion(task)?.requestId === event.requestId,
+        );
         break;
       case "assistant-text":
         if (

@@ -1,7 +1,8 @@
 /**
  * Asks the real judge of what the owner has heard on a call about invented moments, and counts its
  * errors by what they lead to. A result that is wrongly told is lost on the call, and one that is
- * wrongly open can be repeated. Losing is worse, and an unsure judge leaves a result open.
+ * wrongly open can be repeated. Losing is worse, and an unsure judge leaves a result open. It also
+ * counts how often she would break a silence that she should not, and the other way round.
  *
  * Try a change on `--group tuning` alone, and ask `--group held` once it is final.
  * Results with the wording of 26 December 2026, one run of each. None was lost or repeated:
@@ -12,7 +13,7 @@
  *   told       8       1         6       3
  *   minor      1       1         1       0
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen] [--limit 0.01] [--price]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
@@ -20,14 +21,25 @@
 import { parseArgs } from "node:util";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { createHeardJudge } from "../packages/provider-openai/src/intent.ts";
+import { forJudge } from "../packages/provider-openai/src/unheard-answers.ts";
 import { HEARD_CASES } from "./heard-judge-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** What one judgement can come to, rounded up. */
-const TOKENS = { inputTokens: 2_000, outputTokens: 50 };
+const TOKENS = { inputTokens: 2_500, outputTokens: 60 };
 
 type Answer = { probabilities?: Array<{ value: string; probability: number }> };
+
+/** Prints how often each effect came about, by what was expected. */
+function count(rows: Array<[expected: string, effect: string]>, effects: string[]) {
+  const table: Record<string, Record<string, number>> = {};
+  for (const [expected, effect] of rows) {
+    const row = (table[expected] ??= Object.fromEntries(effects.map((one) => [one, 0])));
+    row[effect]!++;
+  }
+  console.table(table);
+}
 
 if (import.meta.main) {
   const { values } = parseArgs({
@@ -65,16 +77,35 @@ if (import.meta.main) {
       }) as typeof fetch,
     });
     const judged: Array<{ group: string; stands: string; effect: string }> = [];
+    const moments: Array<{ group: string; moment: string; effect: string }> = [];
     const took: number[] = [];
     // One after the other, as on a call, or the times would say nothing.
-    for (const { group, language, name, dialogue, results } of asks) {
+    for (const { group, language, name, moment, dialogue, results } of asks) {
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
       given = [];
       const started = performance.now();
-      const verdicts = await judge({ dialogue, results: results.map(({ text }) => text) });
+      const { verdicts, mayBegin } = await judge({
+        dialogue,
+        results: results.map(({ text, request }) =>
+          forJudge({ about: text, sources: request ? "kept-out" : [], request })!,
+        ),
+        isSilent: true,
+      });
       took.push(performance.now() - started);
       release();
+      const sureOf = (question: number, wanted: string) =>
+        given[question]?.probabilities
+          ?.find(({ value }) => value === wanted)
+          ?.probability.toFixed(2);
+      if (moment) {
+        const effect =
+          mayBegin === (moment === "free") ? "right" : mayBegin ? "DISTURBED" : "left for later";
+        moments.push({ group, moment, effect });
+        console.log(
+          `${effect}: ${group} ${language} ${name}, moment: is ${moment}, free ${sureOf(results.length * 2, "free")}`,
+        );
+      }
       results.forEach(({ stands }, index) => {
         const verdict = verdicts[index];
         const effect =
@@ -88,25 +119,19 @@ if (import.meta.main) {
                   ? "REPEATED"
                   : "open, but as the other kind";
         judged.push({ group, stands, effect });
-        const sure = ["closed", "missed"].map((wanted, offset) =>
-          given[index * 2 + offset]?.probabilities
-            ?.find(({ value }) => value === wanted)
-            ?.probability.toFixed(2),
-        );
         console.log(
-          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${sure[0]}, missed ${sure[1]}`,
+          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${sureOf(index * 2, "closed")}, missed ${sureOf(index * 2 + 1, "missed")}`,
         );
       });
     }
-    const effects = ["right", "unsure", "LOST", "REPEATED", "open, but as the other kind"];
-    const table: Record<string, Record<string, number>> = {};
-    for (const { group, stands, effect } of judged) {
-      const row = (table[`${group} ${stands}`] ??= Object.fromEntries(
-        effects.map((one) => [one, 0]),
-      ));
-      row[effect]!++;
-    }
-    console.table(table);
+    count(
+      judged.map(({ group, stands, effect }) => [`${group} ${stands}`, effect]),
+      ["right", "unsure", "LOST", "REPEATED", "open, but as the other kind"],
+    );
+    count(
+      moments.map(({ group, moment, effect }) => [`${group} ${moment}`, effect]),
+      ["right", "DISTURBED", "left for later"],
+    );
     const sorted = took.toSorted((a, b) => a - b);
     const at = (share: number) => Math.round(sorted[Math.floor((sorted.length - 1) * share)]!);
     console.log(`Took ${at(0.5)} ms in the middle, ${at(0.95)} ms at 95%, ${at(1)} ms at most`);
