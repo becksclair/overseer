@@ -704,17 +704,17 @@ test("a judge that does not fit is not asked, and the run is left not graded", a
 test("all that is left, held by a request under way, does not cut the run", async () => {
   judges = [greeted, judged({ claims: [], remarks: [] })];
   let desk: string | undefined;
-  let booked = 0;
+  let looks = 0;
   const silenced: string[] = [];
   const { ran, home } = await sitting("rehearsal", {
     limitUsd: 0.3,
     opening: (url) => (desk = url),
-    onBooked: () => booked++,
+    onBooked: () => looks++,
     send: async () => {
       // All that is left, held while the run looks at what is spent.
       const { id } = (await (await atDesk(desk, "/hold", request(0.05))).json()) as { id: string };
-      const before = booked;
-      await until(() => booked > before, "the run to look at what is spent");
+      const before = looks;
+      await until(() => looks > before, "the run to look at what is spent");
       await atDesk(desk, "/settle", { id, used: 0 });
       return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
     },
