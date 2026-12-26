@@ -540,6 +540,88 @@ test.each([
   expect(await line.chat()).toEqual(messages);
 });
 
+/** Their first try fails, and the second is sent only by the daemon that starts next. */
+async function cutOff(line: Awaited<ReturnType<typeof phoneLine>>) {
+  line.follow(["fails"]);
+  const release = line.keepBusy();
+  const caller = await line.ring("caller");
+  void caller.ask(...CALLER);
+  await until(() => line.requests.length > 0);
+  line.holdRequests();
+  release();
+  await until(() => line.ledger.database.query("SELECT 1 FROM operator_followup_sends").get());
+  return caller;
+}
+
+describe("a caller cut off by a restart while the provider is asked again", () => {
+  const FOUND = "The lemon trees arrive on Monday.\nSomebody can call back then.";
+  const UNHEARD = "but the caller has not heard the answer.";
+
+  test("leaves the owner their words and the answer, once", async () => {
+    const line = await phoneLine();
+    const caller = await cutOff(line);
+    await line.restart(() => line.follow([{ says: FOUND }]));
+    await caller.ended();
+
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    const [message] = messages;
+    expect(message).toContain(`Somebody called. The call came from ${NUMBER}`);
+    expect(message).toContain("Overseer restarted during the call.");
+    expect(message).toContain(UNHEARD);
+    expect(message).not.toContain("stopped before it was finished");
+    expect(message!.split("\n\n").slice(1)).toEqual([
+      CALLER.map((said) => `> ${said}`).join("\n"),
+      "What the work on it found:",
+      FOUND.split("\n")
+        .map((said) => `> ${said}`)
+        .join("\n"),
+    ]);
+
+    await line.restart();
+    expect(await line.chat()).toEqual(messages);
+  });
+
+  test("leaves the answer also if the owner has a message about their later request", async () => {
+    const line = await phoneLine();
+    const caller = await cutOff(line);
+    await caller.ask("Caller: And is the shop open on Friday?");
+    await line.restart(() => line.follow([{ says: FOUND }]));
+    await caller.ended(2);
+
+    const messages = await line.chat();
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toContain("This belongs to a call that was already reported.");
+    expect(messages[1]).toContain(UNHEARD);
+    expect(messages[1]).not.toContain("no answer to it will come");
+    expect(messages[1]).toContain("> Somebody can call back then.");
+  });
+
+  test("leaves nothing if the owner had made the call", async () => {
+    const line = await phoneLine();
+    const caller = await cutOff(line);
+    line.ledger.database.run("UPDATE caller_requests SET is_outbound = 1");
+    await line.restart(() => line.follow([{ says: FOUND }]));
+    await caller.ended();
+    expect(await line.chat()).toEqual([]);
+  });
+
+  test("is not said of a request that was finished without a restart", async () => {
+    const line = await phoneLine();
+    line.follow([{ says: FOUND }]);
+    const release = line.keepBusy();
+    const caller = await line.ring("caller");
+    void caller.ask(...CALLER);
+    await until(() => line.requests.length > 0);
+    await caller.hangUp();
+    release();
+    await caller.ended();
+    expect(await line.chat()).toEqual([]);
+    await line.restart();
+    expect(await line.chat()).toEqual([]);
+  });
+});
+
 describe("a caller who asks something else while the operator is at their first request", () => {
   const LATER = "Caller: And is the shop open on Friday?";
   const NOBODY = "Nobody has worked on it";

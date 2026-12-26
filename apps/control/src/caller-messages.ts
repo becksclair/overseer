@@ -81,12 +81,17 @@ const quoted = (words: string) =>
     .join("\n");
 
 type AskedTask = Pick<TaskDispatch, "commandId" | "instruction" | "createdAt">;
-/** What became of a request. `call_ended`: the assistant ended the call instead of handing it over. */
-export type CallerWork = "untouched" | "unfinished" | "call_ended";
-const WORK = {
+/**
+ * What became of a request. `call_ended`: the assistant ended the call instead of handing it over.
+ * `unheard`: it was finished after a restart had cut the caller off.
+ */
+export type CallerWork = "untouched" | "unfinished" | "call_ended" | "unheard";
+const WORK: Record<CallerWork, string> = {
   untouched: "Nobody has worked on it.",
   unfinished: "The work on it stopped before it was finished.",
   call_ended: "The assistant ended the call, and nobody has worked on it.",
+  unheard:
+    "Overseer restarted during the call. The work on it was finished after that, but the caller has not heard the answer.",
 };
 /**
  * The same if the operator finished another request among these words. It had all that was said by
@@ -101,8 +106,8 @@ const HELPING =
 const HELP_STOPPED =
   "The assistant was still working on this part of the call when the caller asked for more. That work stopped before it was finished, and no answer to it will come.";
 const besideHelp = (help: string): typeof WORK => ({
+  ...WORK,
   untouched: help,
-  unfinished: WORK.unfinished,
   call_ended: `The assistant ended the call. ${help}`,
 });
 const WORK_BESIDE_HELP = { done: besideHelp(HELPED), underway: besideHelp(HELPING) };
@@ -227,6 +232,7 @@ function callerMessage(
     timeZone,
     before,
     wasRunning,
+    answer,
   }: {
     number: string | null;
     work: CallerWork;
@@ -235,10 +241,12 @@ function callerMessage(
     before?: string | undefined;
     /** The owner was told that the work on it still ran. */
     wasRunning: boolean;
+    /** What the work found, if the caller has not heard it. */
+    answer?: string | undefined;
   },
 ): EventDraft | undefined {
   const { words, isDialogue } = newWords(instruction, before);
-  if (!words && before) return;
+  if (!words && before && !answer) return;
   // The request was only the assistant's wish to hang up, unless the caller said more before it.
   if (work === "call_ended" && isDialogue && !/^Caller:/mu.test(words)) return;
   const turnId = turnIdOf(commandId);
@@ -250,7 +258,8 @@ function callerMessage(
     : before
       ? "The caller asked for more."
       : "Somebody called.";
-  const became = wasRunning ? HELP_STOPPED : (help ? WORK_BESIDE_HELP[help] : WORK)[work];
+  const became =
+    wasRunning && work !== "unheard" ? HELP_STOPPED : (help ? WORK_BESIDE_HELP[help] : WORK)[work];
   const quote = isDialogue
     ? words
       ? `What was said on the call${before ? " since then" : ""}:`
@@ -264,8 +273,9 @@ function callerMessage(
     payload: {
       turnId,
       text: [
-        `${lead} ${who} It was ${callClock(createdAt, timeZone)}. ${became} ${quote}`,
+        `${lead} ${who} It was ${callClock(createdAt, timeZone)}. ${became}${words || !before ? ` ${quote}` : ""}`,
         ...(words ? [quoted(words)] : []),
+        ...(answer ? ["What the work on it found:", quoted(answer)] : []),
       ].join("\n\n"),
       displayed: true,
     },
@@ -296,7 +306,12 @@ export function tellOwnerOfCaller(
   {
     publish,
     ...how
-  }: { work: CallerWork; timeZone?: string; publish?: (event: EventEnvelope) => void },
+  }: {
+    work: CallerWork;
+    timeZone?: string;
+    answer?: string | undefined;
+    publish?: (event: EventEnvelope) => void;
+  },
 ): boolean {
   if (!ledger.isAskedByCaller(task.commandId)) return false;
   const { database } = ledger;

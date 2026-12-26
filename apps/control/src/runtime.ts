@@ -1461,7 +1461,7 @@ const forOwnerOnly = (isHelped: boolean) =>
   }`;
 const LINE_OPEN = "If it was to end this call: the call has not ended.";
 /** What the assistant on a call hears of a request that went to the owner instead. */
-const passedOn = (work: CallerWork, isHelped = false): string =>
+const passedOn = (work: Exclude<CallerWork, "unheard">, isHelped = false): string =>
   ({
     untouched: `${forOwnerOnly(isHelped)} ${LINE_OPEN}`,
     unfinished: `This could not be finished. It was passed on to the owner as a message. ${LINE_OPEN}`,
@@ -4918,11 +4918,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** Tells the owner of a caller's request that no Brain finished. Returns whether they have it. */
-  const passOn = (task: TaskDispatch, work: CallerWork, reason: string): boolean => {
+  const passOn = (
+    task: TaskDispatch,
+    work: CallerWork,
+    reason: string,
+    answer?: string,
+  ): boolean => {
     try {
       const { publish } = service;
       const timeZone = options.ownerClock?.timeZone;
-      if (!tellOwnerOfCaller(ledger, task, { work, timeZone, publish })) return false;
+      if (!tellOwnerOfCaller(ledger, task, { work, timeZone, answer, publish })) return false;
       note("caller.passed_on", { session: task.sessionId, task: task.commandId, reason });
       return true;
     } catch (error) {
@@ -4933,9 +4938,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * How a request ended, unless a caller asked for it and it stopped by itself. The owner then gets
-   * it as a message, and the caller hears that instead of the reason.
+   * it as a message, and the caller hears that instead of the reason. What was finished after a
+   * restart cut the caller off goes to the owner too, since nobody is left to hear it.
    */
   const endForCaller = (task: ActiveTask, event: EventDraft): EventDraft => {
+    if (event.type === "TaskCompleted") {
+      const isCutOff =
+        task.commandId === recoveredTask?.commandId &&
+        event.eventId !== passedOnEventId(task.commandId) &&
+        openAiConnections.get(task.sessionId)?.providerSessionId !==
+          ledger.delegationForTask(task.sessionId, task.taskId)?.providerSessionId;
+      const { summary, forVoice } = event.payload;
+      if (isCutOff) passOn(task, "unheard", "restart", wholeReply(summary, forVoice));
+      return event;
+    }
     if (event.type === "TaskFailed") {
       const { code, message } = event.payload;
       const work = code === "operator_unavailable" ? "untouched" : "unfinished";
@@ -4954,7 +4970,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const endPassedOn = (
     task: ActiveTask,
     reason: string,
-    work: CallerWork = "untouched",
+    work: Exclude<CallerWork, "unheard"> = "untouched",
     summary = passedOn(work),
   ): boolean => {
     if (!passOn(task, work, reason)) return false;
