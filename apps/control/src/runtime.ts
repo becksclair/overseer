@@ -1358,6 +1358,59 @@ function targetFromBinding(binding: OperatorBinding): OperatorTarget {
   }
 }
 
+/** The events of a thread, and the loop that reads them once it has begun. */
+type Subscribed = {
+  operator: OperatorContract;
+  events: AsyncIterable<OperatorEvent>;
+  abort: AbortController;
+  loop?: Promise<void>;
+};
+
+/** Only the first request that can start owns a probe. Cancellation can replace it mid-probe. */
+type QueueHead = {
+  /** The request in its operator generation. */
+  id: string;
+  task: TaskDispatch;
+  threadGeneration: number;
+  probing: boolean;
+};
+
+/**
+ * One lane of the operator. The threads of the two differ, so each has its own task, events and
+ * recovery, and neither waits for the other.
+ */
+type Line = {
+  readonly lane: OperatorLane;
+  /** Who holds the lane, and what may still reach its thread (see operator-slot.ts). */
+  readonly slot: OperatorSlot<ActiveTask>;
+  /** Whoever waits until the turn of a cancelled task has ended. */
+  readonly settlingWaiters: (() => void)[];
+  /** The task that a restart left open. */
+  readonly recovered: ActiveTask | undefined;
+  /** The session whose thread may still have had a run then. */
+  readonly leftOpen: string | undefined;
+  /** Whether that run is told again. */
+  readonly resume: boolean;
+  subscribed?: Subscribed;
+  /** The end of the last event loop that was stopped. */
+  stopping?: Promise<void> | undefined;
+  /** Set while T3 is unavailable and the recovered session's thread is not yet subscribed. */
+  recovery?:
+    | {
+        sessionId: string;
+        attempt?: Promise<void> | undefined;
+        retry?: ReturnType<typeof setTimeout>;
+      }
+    | undefined;
+  deferredCompletion?:
+    | { event: Extract<OperatorEvent, { kind: "completed" }>; operatorSessionId: string }
+    | undefined;
+  queueHead?: QueueHead | undefined;
+  abortRetry?: ReturnType<typeof setTimeout> | undefined;
+  abortRetryMs: number;
+  isReconcilingAborts: boolean;
+};
+
 function bindingFromOperator(
   generation: OperatorGeneration,
   operator: OperatorContract,
@@ -1407,7 +1460,7 @@ function taskAccepted(
 /** `queued` says a Cancel's task is held until T3 answers, so it has no operator yet. */
 function decision(
   command: CommandEnvelope,
-  slot: OperatorSlot<ActiveTask>,
+  { slot }: Pick<Line, "slot">,
   queued: boolean,
 ): EventDraft[] {
   const active = slot.task;
@@ -1934,14 +1987,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     recoveredActions = ledger.recoverOperatorActions();
     recoveredSteers = ledger.recoverDelegationSteers();
-    if (recovered.length > 1)
-      throw new Error("Multiple nonterminal operator tasks violate the slot");
+    if (new Set(recovered.map(({ lane }) => lane)).size < recovered.length)
+      throw new Error("Multiple nonterminal operator tasks violate the slot of their lane");
   } catch (error) {
     if (ownsLedger) ledger.close();
     throw error;
   }
-  const recoveredTask = recovered[0];
-  const recoveredActive: ActiveTask | undefined = recoveredTask ? { ...recoveredTask } : undefined;
   // Report attempts survive restart in the worker outbox. Once Cancel is recorded, an
   // uncertain report can only be checked for a receipt, including during startup recovery.
   function holdCancelledReport(task: ActiveTask): void {
@@ -1961,48 +2012,84 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
     }
   }
-  if (recoveredActive) {
-    recoveredActive.cancelledBy = recoveredActions.find(
-      (action) =>
-        action.kind === "abort" &&
-        action.sessionId === recoveredActive.sessionId &&
-        action.taskId === recoveredActive.taskId,
-    )?.commandId;
-    holdCancelledReport(recoveredActive);
-  }
-  const recoveredCoordinatorCompletion = recoveredTask
-    ? ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId)
-    : undefined;
   let desktopIdle: (() => void) | undefined;
-  /** Resets that wait until the turn of a cancelled task has ended. */
-  const settlingWaiters: (() => void)[] = [];
+  const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
 
-  /** Who holds the operator, and what may still reach its thread (see operator-slot.ts). */
-  const slot = new OperatorSlot<ActiveTask>({
-    persistSettling(task) {
-      if (task) ledger.setOperatorSettling(task.sessionId, task.lane);
-      else for (const lane of LANES) ledger.setOperatorSettling(undefined, lane);
-      if (!task) for (const resolve of settlingWaiters.splice(0)) resolve();
-    },
-    onIdle() {
-      desktopIdle?.();
-      drainSoon();
-    },
-    onOrphanedAborts: () => reconcileAbortsSoon(),
-  });
-  /** The lane whose cancelled turn holds the operator, which one task at a time can use. */
-  const settlingLane = () => LANES.find((lane) => ledger.operatorSettling(lane));
-  const settlingAtStartup = settlingLane();
-  const settlingSession = settlingAtStartup && ledger.operatorSettlingSessionId(settlingAtStartup);
-  slot.restore(
-    recoveredActive,
-    recoveredActive !== undefined && recoveredActive.state !== "pending",
-    settlingAtStartup !== undefined,
-    settlingSession,
-  );
+  const openLine = (lane: OperatorLane): Line => {
+    const saved = recovered.find((task) => task.lane === lane);
+    const recoveredTask: ActiveTask | undefined = saved && { ...saved };
+    if (recoveredTask) {
+      recoveredTask.cancelledBy = recoveredActions.find(
+        (action) =>
+          action.kind === "abort" &&
+          action.sessionId === recoveredTask.sessionId &&
+          action.taskId === recoveredTask.taskId,
+      )?.commandId;
+      holdCancelledReport(recoveredTask);
+    }
+    const slot = new OperatorSlot<ActiveTask>({
+      persistSettling(task) {
+        ledger.setOperatorSettling(task?.sessionId, lane);
+        if (!task) for (const resolve of line.settlingWaiters.splice(0)) resolve();
+      },
+      onIdle() {
+        // Only the work can have the Mac.
+        if (lane === "work") desktopIdle?.();
+        drainSoon();
+      },
+      onOrphanedAborts: () => reconcileAbortsSoon(line),
+    });
+    const isSettling = ledger.operatorSettling(lane);
+    const settlingSession = ledger.operatorSettlingSessionId(lane);
+    slot.restore(
+      recoveredTask,
+      recoveredTask !== undefined && recoveredTask.state !== "pending",
+      isSettling,
+      settlingSession,
+    );
+    const completion =
+      recoveredTask &&
+      ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId);
+    const line: Line = {
+      lane,
+      slot,
+      settlingWaiters: [],
+      recovered: recoveredTask,
+      // A recovered task whose session has no thread yet was never sent, so it has no run to replay.
+      leftOpen:
+        recoveredTask && ledger.operatorBinding(recoveredTask.sessionId, lane)
+          ? recoveredTask.sessionId
+          : settlingSession,
+      // Only work already handed to T3 (or a cancellation still settling) is replayed. A task that
+      // was never dispatched must not inherit the previous run's events.
+      resume: saved?.state === "active" || isSettling,
+      deferredCompletion: completion && {
+        event: {
+          kind: "completed",
+          eventId: completion.eventId,
+          threadId: completion.operatorSessionId,
+        },
+        operatorSessionId: completion.operatorSessionId,
+      },
+      abortRetryMs: firstQueueRetryMs,
+      isReconcilingAborts: false,
+    };
+    return line;
+  };
+  const lines = { work: openLine("work"), chat: openLine("chat") };
+  const allLines = LANES.map((lane) => lines[lane]);
+  /** Work from a call, and everything with the Mac, is always in this one. */
+  const work = lines.work.slot;
+  const slotOf = ({ lane }: Pick<TaskDispatch, "lane">) => lines[lane].slot;
+  /** What a session has the operator work on now, in either lane. */
+  const runningIn = (sessionId: string) =>
+    allLines.flatMap(({ slot }) => (slot.task?.sessionId === sessionId ? [slot.task] : []));
+  const runningTask = (sessionId: string, id: string | undefined) =>
+    runningIn(sessionId).find((task) => task.taskId === id);
+
   for (const saved of ledger.unresolvedInterrupts()) {
     const { commandId, taskCommandId, target, stopThread } = saved;
-    slot.restoreAbort(
+    lines[ledger.laneOf(taskCommandId)].slot.restoreAbort(
       commandId,
       taskCommandId,
       ledger.taskDispatchForCommand(taskCommandId)?.sessionId,
@@ -2022,34 +2109,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     );
   }
-  const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
   /**
    * The backoff of each held request the operator could not take, by its `QueueHead` id. The empty
    * id stands for a read that was blocked before we even knew which request is oldest.
    */
   const queueRetries = new Map<string, { ms: number; timer?: ReturnType<typeof setTimeout> }>();
-  /** Only the first request that can start owns a probe. Cancellation can replace it mid-probe. */
-  type QueueHead = {
-    /** The request in its operator generation. */
-    id: string;
-    task: TaskDispatch;
-    threadGeneration: number;
-    probing: boolean;
-  };
-  let queueHead: QueueHead | undefined;
   let coordinatorReportDelivery = Promise.resolve();
-  let deferredCoordinatorCompletion:
-    | { event: Extract<OperatorEvent, { kind: "completed" }>; operatorSessionId: string }
-    | undefined = recoveredCoordinatorCompletion
-    ? {
-        event: {
-          kind: "completed",
-          eventId: recoveredCoordinatorCompletion.eventId,
-          threadId: recoveredCoordinatorCompletion.operatorSessionId,
-        },
-        operatorSessionId: recoveredCoordinatorCompletion.operatorSessionId,
-      }
-    : undefined;
   /** The task command each sent abort was for, by the cancelled turn an idle thread reports. */
   const idleAborts = new Map<string, string>();
   const failuresDuringAbort = new Map<
@@ -2065,20 +2130,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (operator) void options.operators.discard(operator).catch(() => undefined);
     }
   };
-  let subscribedOperator: OperatorContract | undefined;
-  let eventAbort: AbortController | undefined;
-  let eventTask: Promise<void> | undefined;
-  let recoveredOperatorEvents: AsyncIterable<OperatorEvent> | undefined;
-  // A recovered task whose session has no thread yet was never sent, so it has no run to replay.
-  const subscription: ThreadOf | undefined =
-    recoveredTask && ledger.operatorBinding(recoveredTask.sessionId, recoveredTask.lane)
-      ? recoveredTask
-      : settlingAtStartup && settlingSession
-        ? { sessionId: settlingSession, lane: settlingAtStartup }
-        : undefined;
-  // Only work already handed to T3 (or a cancellation still settling) is replayed; a task that
-  // was never dispatched must not inherit the previous run's events.
-  const resume = recoveredTask?.state === "active" || settlingAtStartup !== undefined;
   /** Whether the task under `commandId` was claimed for sending, so T3 may hold its receipt. */
   const taskClaimed = (commandId: string) => {
     const state = ledger.taskDispatchForCommand(commandId)?.state;
@@ -2110,43 +2161,37 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? sharedReceipt(id, id, "report")
       : sharedReceipt(id, task.commandId, "task");
   /** Bind the recovered thread, and subscribe to it. */
-  const subscribeRecovered = async ({ sessionId, lane }: ThreadOf) => {
+  const subscribeRecovered = async (line: Line, sessionId: string) => {
+    const { lane, recovered: task, resume } = line;
     const binding = ledger.operatorBinding(sessionId, lane);
     if (!binding) throw new Error(`Recovered session ${sessionId} has no operator binding`);
     const operator = await options.operators.bind(targetFromBinding(binding));
     const abort = new AbortController();
     // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
     // An operator with durable receipts tells `recoverTask` the whole story instead.
-    const isTold =
-      operator.durableReceipts &&
-      recoveredTask?.sessionId === sessionId &&
-      recoveredTask.lane === lane;
+    const isTold = operator.durableReceipts && task?.sessionId === sessionId;
     const events = await operator.events(abort.signal, { resume: resume && !isTold });
     return { operator, events, abort };
   };
-  /** Set while T3 is unavailable and the recovered session's thread is not yet subscribed. */
-  let recovery:
-    | { thread: ThreadOf; attempt?: Promise<void>; retry?: ReturnType<typeof setTimeout> }
-    | undefined;
   let closing = false;
   /** The ledger may be closed from here on, so nothing may be recorded any more. */
   let hasClosed = false;
   // Each effort choice being made, so a Cancel or close stops its probe or pick at once.
   const effortChoicesInFlight = new Map<string, AbortController>();
-  if (subscription) {
+  for (const line of allLines) {
+    const { lane, leftOpen: sessionId } = line;
+    if (!sessionId) continue;
     try {
-      const { operator, events, abort } = await subscribeRecovered(subscription);
-      threadOperators.set(threadKey(subscription), operator);
-      subscribedOperator = operator;
-      eventAbort = abort;
-      recoveredOperatorEvents = events;
+      const { operator, events, abort } = await subscribeRecovered(line, sessionId);
+      threadOperators.set(threadKey({ sessionId, lane }), operator);
+      line.subscribed = { operator, events, abort };
     } catch (error) {
       if (!operatorUnreachable(error)) {
         if (ownsLedger) ledger.close();
         throw error;
       }
       // Serve without T3, and subscribe this session before anything else uses it.
-      recovery = { thread: subscription };
+      line.recovery = { sessionId };
     }
   }
   let service: ReturnType<typeof createControlService>;
@@ -4937,8 +4982,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** Asks what could not be asked when it came. Asked once, it does not wait any more. */
   const askWaitingQuestion = (sessionId: string) => {
-    if (closing || slot.task?.sessionId !== sessionId) return;
-    openQuestion(slot.task)?.askAgain?.();
+    if (closing) return;
+    for (const task of runningIn(sessionId)) openQuestion(task)?.askAgain?.();
   };
 
   /** Hands a call every result that still waits for it, oldest first. */
@@ -5136,7 +5181,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     noteCutOff(task, "cancel");
     stopHelpers(task);
     saveCancel(task, commandId);
-    slot.endTask(task, settle);
+    slotOf(task).endTask(task, settle);
   };
 
   /**
@@ -5270,18 +5315,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
-  function startEventLoop(
-    operator: OperatorContract,
-    events: AsyncIterable<OperatorEvent>,
-    abort: AbortController,
-  ): void {
-    subscribedOperator = operator;
-    eventAbort = abort;
-    eventTask = (async () => {
+  function startEventLoop(line: Line, subscribed: Subscribed): void {
+    const { operator, events, abort } = subscribed;
+    line.subscribed = subscribed;
+    subscribed.loop = (async () => {
       try {
         for await (const event of events) {
           if (event.threadId === operator.target.threadId)
-            await handleOperatorEvent(event, operator.target.threadId);
+            await handleOperatorEvent(line, event, operator.target.threadId);
         }
       } catch (error) {
         if (!abort.signal.aborted) options.onError?.(error);
@@ -5289,13 +5330,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     })();
   }
 
-  const stopEventLoop = async () => {
-    eventAbort?.abort();
+  const stopEventLoop = async (line: Line) => {
+    const { subscribed } = line;
+    if (!subscribed) return line.stopping;
+    subscribed.abort.abort();
     // Nobody may take the aborted loop for a live one while it winds down.
-    subscribedOperator = undefined;
-    await eventTask;
-    eventAbort = undefined;
-    eventTask = undefined;
+    line.subscribed = undefined;
+    line.stopping = subscribed.loop;
+    await subscribed.loop;
   };
 
   const continueDeletion = async (
@@ -5309,13 +5351,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return duplicate ? { ...finalized, duplicate: true } : finalized;
     }
     const sessionIds = ledger.deletionSessionIds(operation.deletionOperationId);
-    if (
-      subscribedOperator &&
-      operation.targets.some(
-        ({ opencodeSessionId }) => opencodeSessionId === subscribedOperator?.target.threadId,
-      )
-    )
-      await stopEventLoop();
+    for (const line of allLines) {
+      const threadId = line.subscribed?.operator.target.threadId;
+      if (operation.targets.some(({ opencodeSessionId }) => opencodeSessionId === threadId))
+        await stopEventLoop(line);
+    }
     for (const binding of operation.targets) {
       if (binding.state === "verified-absent") continue;
       let target: OperatorTarget;
@@ -5565,9 +5605,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     endDeadLine(command.sessionId);
     const isCallersNow = sessionTrustTier(command.sessionId) !== "owner";
     if (ledger.operatorGeneration(command.sessionId)?.driver !== "brain") return;
-    const waits = ({ sessionId, needsOwner }: TaskDispatch) =>
-      needsOwner && sessionId === command.sessionId;
-    if (!isCallersNow && slot.free && !ledger.queuedTaskDispatches().some(waits)) return;
+    const line = lines[laneFor(command)];
+    const waits = ({ sessionId, needsOwner, lane }: TaskDispatch) =>
+      needsOwner && sessionId === command.sessionId && lane === line.lane;
+    if (!isCallersNow && line.slot.free && !ledger.queuedTaskDispatches().some(waits)) return;
     return [
       taskAccepted(command, true),
       {
@@ -5579,7 +5620,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         payload: {
           message: isCallersNow
             ? "Waiting for the phone call to end"
-            : heldByApproval() && !isOwnCheck(slot.task)
+            : heldByApproval(line) && !isOwnCheck(line.slot.task)
               ? "Waiting for its turn. Earlier work needs your approval."
               : "Waiting for its turn",
         },
@@ -5587,8 +5628,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ];
   };
 
-  /** The task that holds the operator while its card waits for the owner. */
-  const heldByApproval = () => {
+  /** The task that holds a lane while its card waits for the owner. */
+  const heldByApproval = ({ slot }: Line) => {
     const holder = slot.task;
     if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
       return;
@@ -5629,7 +5670,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     !task.cancelledBy;
 
   /** Whether `task` is the one the operator is working for. */
-  const isActive = (task: TaskDispatch) => slot.task?.commandId === task.commandId;
+  const isActive = (task: TaskDispatch) => slotOf(task).task?.commandId === task.commandId;
 
   /**
    * Whether a call may hear of the task and stop it. The owner's may for every task of the session.
@@ -5658,7 +5699,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         .queuedTaskDispatches()
         .filter((task) => task.sessionId === sessionId)
         .map((task) => task.taskId);
-      if (slot.task?.sessionId === sessionId) concurrent.push(slot.task.taskId);
+      for (const task of runningIn(sessionId)) concurrent.push(task.taskId);
       const sink = turnLedger.observe(start, concurrent);
       if (sink && start.replyId !== undefined) {
         const turnId = turnLedger.listTurns(sessionId, 1)[0]?.turnId;
@@ -5666,30 +5707,35 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       return sink;
     });
-  const decide = (command: CommandEnvelope) =>
+  /** `lane` is that of a new request. Anything else is for a task that is there. */
+  const decide = (command: CommandEnvelope, lane: OperatorLane) =>
     decision(
       command,
-      slot,
+      allLines.find(
+        ({ slot }) =>
+          slot.task?.sessionId === command.sessionId && slot.task.taskId === command.taskId,
+      ) ?? lines[lane],
       command.type === "TaskCancel" &&
         command.taskId !== undefined &&
         queuedTask(command.sessionId, command.taskId) !== undefined,
     );
 
   /**
-   * Moves the one event subscription to `operator`, whose events were just subscribed, while
-   * `holds` says the caller still holds the operator. Otherwise, or once overseerd is closing, the
-   * new subscription is closed and the current one stays with whoever holds the operator now.
+   * Moves the event subscription of a lane to `operator`, whose events were just subscribed, while
+   * `holds` says the caller still holds the lane. Otherwise, or once overseerd is closing, the new
+   * subscription is closed and the current one stays with whoever holds the lane now.
    */
   const moveSubscription = async (
+    line: Line,
     operator: OperatorContract,
     events: AsyncIterable<OperatorEvent>,
     abort: AbortController,
     holds: () => boolean,
   ): Promise<boolean> => {
     if (!closing && holds()) {
-      await stopEventLoop();
+      await stopEventLoop(line);
       if (!closing && holds()) {
-        startEventLoop(operator, events, abort);
+        startEventLoop(line, { operator, events, abort });
         return true;
       }
     }
@@ -5706,13 +5752,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const subscribeForTask = async (task: TaskDispatch): Promise<OperatorContract> => {
     // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
-    if (recovery && threadKey(recovery.thread) === threadKey(task)) await recoverOperator();
+    const line = lines[task.lane];
+    if (line.recovery?.sessionId === task.sessionId) await recoverOperator(line);
     const operator = await sessionThread(task);
-    if (subscribedOperator?.target.threadId === operator.target.threadId) return subscribedOperator;
+    const subscribed = line.subscribed?.operator;
+    if (subscribed?.target.threadId === operator.target.threadId) return subscribed;
     if (!isActive(task)) return operator;
     const abort = new AbortController();
     const events = await operator.events(abort.signal);
-    await moveSubscription(operator, events, abort, () => isActive(task));
+    await moveSubscription(line, operator, events, abort, () => isActive(task));
     return operator;
   };
 
@@ -5737,7 +5785,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** Whether work for `task` may still be sent to `operator`: also, nothing is interrupting it. */
   const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
-    slot.maySend(task) && canStillReach(task, operator);
+    slotOf(task).maySend(task) && canStillReach(task, operator);
 
   /**
    * The effort that Settings has now, for the owner's own conversation. The conversation goes on in
@@ -6066,7 +6114,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const consumeCoordinatorReport = async (report: CoordinatorWorkerReport): Promise<void> => {
     if (ledger.coordinatorWorkerReportDisposition(report.reportId)) return;
-    const task = slot.task;
+    const task = work.task;
     if (
       !task ||
       task.state !== "active" ||
@@ -6100,7 +6148,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const attempt = ledger.coordinatorWorkerReportDeliveryAttempt(report.reportId);
     const recovering = attempt === "dispatching" || attempt === "indeterminate";
     if (!recovering && !ledger.claimCoordinatorWorkerReportDelivery(report.reportId)) return;
-    const answered = slot.beginSend(task);
+    const answered = work.beginSend(task);
     task.foregroundToolsClosed = true;
     try {
       let result = recovering ? undefined : await operator.dispatch(action);
@@ -6311,6 +6359,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!claimed) return;
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
+    const slot = slotOf(claimed);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
@@ -6917,13 +6966,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.endTask(claimed);
   };
 
-  /** Sends an interrupt for `taskCommandId`, which holds the slot until T3 answers it for certain. */
+  /** Sends an interrupt for `task`, which holds its slot until T3 answers it for certain. */
   const interrupt = async (
     operator: OperatorContract,
-    taskCommandId: string,
+    task: ActiveTask,
     action: OperatorAction,
   ): Promise<OperatorResult> => {
     if (action.kind !== "abort") throw new Error("Expected an interrupt");
+    const slot = slotOf(task);
+    const { commandId: taskCommandId } = task;
     ledger.recordInterrupt(
       taskCommandId,
       action.commandId,
@@ -6966,8 +7017,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       saveCancel(held, claimed.commandId);
       return "accepted";
     }
-    const task = slot.task;
-    if (!task || task.sessionId !== claimed.sessionId || task.taskId !== claimed.taskId) {
+    const task = runningTask(claimed.sessionId, claimed.taskId);
+    if (!task) {
       ledger.transitionOperatorAction(
         claimed.commandId,
         "dispatching",
@@ -6977,6 +7028,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     }
     if (claimed.kind === "abort") {
+      const slot = slotOf(task);
       task.cancelledBy ??= claimed.commandId;
       // The operator never got a task whose prompt is not sent yet, so it is cancelled here
       // without T3: there is nothing to interrupt, and no interrupt is left to stop the next
@@ -7034,6 +7086,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const operator = await resolveOperator(task);
     // Nothing overtakes a send on the thread. Check the durable outcome after the last wait,
     // including on a fresh process where the original send's answer is no longer cached.
+    const slot = slotOf(task);
     while (slot.state === "sending" && isActive(task)) await slot.afterSends();
     if (!isActive(task)) return;
     if (abort && task.state === "indeterminate" && !operator?.durableReceipts) {
@@ -7280,13 +7333,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     acknowledge: boolean,
   ): Promise<void> => {
     const claimed = ledger.claimDelegationSteer(pending.steerId);
-    if (claimed && slot.task?.taskId === claimed.taskId) {
-      slot.task.accumulate = true;
-      slot.task.round = (slot.task.round ?? 0) + 1;
-      (slot.task.additions ??= []).push(claimed.instruction);
-      slot.task.additionCount = (slot.task.additionCount ?? 0) + 1;
+    const task = claimed ? runningTask(claimed.sessionId, claimed.taskId) : undefined;
+    if (claimed && task) {
+      task.accumulate = true;
+      task.round = (task.round ?? 0) + 1;
+      (task.additions ??= []).push(claimed.instruction);
+      task.additionCount = (task.additionCount ?? 0) + 1;
       // It was a step towards what they had asked for until now.
-      delete slot.task.step;
+      delete task.step;
     }
     if (!claimed) {
       const current = ledger.delegationSteerForProviderCall(
@@ -7303,13 +7357,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         );
       return;
     }
-    const task = slot.task;
-    if (
-      !task ||
-      task.state !== "active" ||
-      task.sessionId !== claimed.sessionId ||
-      task.taskId !== claimed.taskId
-    ) {
+    if (task?.state !== "active") {
       ledger.transitionDelegationSteer(
         claimed.steerId,
         "dispatching",
@@ -7344,13 +7392,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
     else
       try {
-        const currentTask = slot.task;
         const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
         if (
-          !currentTask ||
           !canStillSend(task, operator) ||
-          currentTask.cancelledBy ||
-          currentTask.state !== "active" ||
+          task.cancelledBy ||
+          task.state !== "active" ||
           currentDelegation?.delegationId !== claimed.delegationId ||
           currentDelegation.callbackState !== "waiting_terminal"
         ) {
@@ -7359,7 +7405,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           result = { ...NOT_SENT, commandId: claimed.steerId };
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
-          const steerOwner = taskTrustTier(currentTask) === "owner";
+          const steerOwner = taskTrustTier(task) === "owner";
           const isBrain = driverOf(operator.target) === "brain";
           const transcriptTail =
             steerOwner && claimed.afterHiddenQuestion
@@ -7369,12 +7415,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const heard = isBrain
             ? [HEARD_TOO, transcriptTail && AFTER_HIDDEN_QUESTION].filter(Boolean).join("\n\n")
             : undefined;
-          answered = slot.beginSend(currentTask);
-          recordTold(currentTask, driverOf(operator.target), [
+          answered = slotOf(task).beginSend(task);
+          recordTold(task, driverOf(operator.target), [
             askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
             transcriptTail?.sources ?? [],
           ]);
-          result = await dispatchFollowup(operator, currentTask, {
+          result = await dispatchFollowup(operator, task, {
             kind: "prompt",
             text: isBrain
               ? claimed.instruction
@@ -7382,13 +7428,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...(transcriptTail && { transcriptTail }),
             ...(steerOwner
               ? {
-                  deviceContext: [deviceContext(currentTask, operator), heard]
+                  deviceContext: [deviceContext(task, operator), heard]
                     .filter(Boolean)
                     .join("\n\n"),
                 }
               : heard && { hostNote: heard }),
             commandId: claimed.steerId,
-            ingestionPolicy: currentTask.ingestionPolicy,
+            ingestionPolicy: task.ingestionPolicy,
             delivery: "steer",
           });
         }
@@ -7437,12 +7483,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           });
       // A connected call has the receipt at once, before anything can end the task.
       if (notice) await Promise.race([notice.catch(() => {}), Bun.sleep(0)]);
-      if (slot.task === task) {
+      if (isActive(task)) {
         task.round = (task.round ?? 1) - 1;
         task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
       }
       answered?.();
-      const held = slot.task === task ? task.heldCompletion : undefined;
+      const held = isActive(task) ? task.heldCompletion : undefined;
       if (held && held.round === task.round) {
         task.heldCompletion = undefined;
         completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
@@ -7463,7 +7509,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");
     // The operator is answering more now, so a finished round's replies are parts again.
-    if (slot.task === task) task.finishing = false;
+    if (isActive(task)) task.finishing = false;
     await notify("steered");
   };
 
@@ -7530,7 +7576,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           options.openAiRealtime?.noteDesktopMode?.(sessionId);
         },
         interrupt(sessionId, id) {
-          const task = slot.task;
+          const { task } = work;
           if (spokenDesktop?.run.id === id) spokenDesktop = undefined;
           desktopTelemetry({ kind: "cancellation", id, status: "start" });
           if (!task || task.sessionId !== sessionId || task.commandId !== id || closing) return;
@@ -7551,7 +7597,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // has no answer yet while the prompt is still on its way. Only wait for this
               // grant's own cancelled work. Never release the slot on a timeout.
               const settling = () =>
-                slot.settlingFor === id || (slot.task === task && task.cancelledBy !== undefined);
+                work.settlingFor === id || (work.task === task && task.cancelledBy !== undefined);
               if (outcome !== "indeterminate" && settling()) {
                 const idle = Promise.withResolvers<void>();
                 desktopIdle = idle.resolve;
@@ -7626,7 +7672,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }) {
     const owner = desktopOwner(turn.voiceSessionId, turn.providerSessionId);
     const desktop = options.desktop;
-    if (!owner || !desktop || !slot.free || spokenDesktop) return;
+    if (!owner || !desktop || !work.free || spokenDesktop) return;
     // Earlier work can still be on its last input.
     if (waitForDesktopStop || phraseSettled) return;
     const ahead = desktopAccess?.ahead(owner, turn.turnId);
@@ -7673,7 +7719,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return (
       !!owner &&
       desktopAccess?.mode(owner) === "on" &&
-      slot.free &&
+      work.free &&
       !spokenDesktop &&
       phrases.allows(owner, request.phrase, options.desktop?.preview.latest())
     );
@@ -7697,7 +7743,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (phraseSettled === running) phraseSettled = undefined;
     });
     const outcome = await running;
-    if (closing || slot.task !== task) return true;
+    if (closing || work.task !== task) return true;
     if (task.cancelledBy) {
       cancelActive(task, task.cancelledBy);
       return true;
@@ -7836,14 +7882,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       await makeWayForCall();
       // A phrase needs no files, so they are opened only if the Brain takes it over.
-      let files = !readOnly && !phrase && slot.free ? await openFiles() : undefined;
+      let files = !readOnly && !phrase && work.free ? await openFiles() : undefined;
       if (!callCurrent() || !(await run.ready())) {
         run.finish();
         return;
       }
-      if (!slot.free) {
+      if (!work.free) {
         answer(
-          heldByApproval()
+          heldByApproval(lines.work)
             ? "Earlier work is waiting for your approval. I haven't started a new desktop action."
             : "The previous task is still settling. I haven't started a new desktop action.",
         );
@@ -8208,8 +8254,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId } = input;
     const reason = input.reason.trim().slice(0, 240) || "Assistant ended the voice call";
     const hasPendingVoiceDelegation =
-      slot.task?.sessionId === sessionId &&
-      ledger.delegationForTask(sessionId, slot.task.taskId)?.callbackState === "waiting_terminal";
+      work.task?.sessionId === sessionId &&
+      ledger.delegationForTask(sessionId, work.task.taskId)?.callbackState === "waiting_terminal";
     const waitForResult = input.waitForResult ?? hasPendingVoiceDelegation;
     if (isPhoneCallSessionId(sessionId)) {
       return { ok: false, reason: "Use end_phone_call for phone-line sessions." };
@@ -8530,9 +8576,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (isRefining(sessionId, logicalCallId)) return true;
         const belongs = (task: TaskDispatch) =>
           task.sessionId === sessionId && taskUsageCall(task)?.logicalCallId === logicalCallId;
-        return (
-          Boolean(slot.task && belongs(slot.task)) || ledger.queuedTaskDispatches().some(belongs)
-        );
+        return runningIn(sessionId).some(belongs) || ledger.queuedTaskDispatches().some(belongs);
       },
       sessionPlans: sharedSessionPlans,
       desktopAccess,
@@ -9108,7 +9152,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       operatorAvailabilitySnapshot: () => options.operators.availabilitySnapshot?.(),
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
-        if (choice && slot.task?.sessionId === sessionId)
+        if (choice && runningIn(sessionId).length > 0)
           throw new Error("Wait for the operator to finish before changing models or effort");
         const binding = ledger.operatorBinding(sessionId);
         const generation = ledger.operatorGeneration(sessionId);
@@ -10589,7 +10633,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): Promise<AnalysisSessionStateSnapshot> => {
     const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
     const mode = connection?.toolContext ? desktopAccess?.mode(connection.toolContext) : undefined;
-    const activeTask = slot.task?.sessionId === sessionId ? slot.task : undefined;
+    const [activeTask] = runningIn(sessionId);
     const waiting =
       connection?.state === "ready" && connection.offer
         ? { state: "offered", instruction: connection.offer.instruction }
@@ -10951,7 +10995,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const current = () =>
       !closing &&
       !native.signal.aborted &&
-      slot.task === task &&
+      isActive(task) &&
       !task.cancelledBy &&
       service.ownsDesktopBrain(owner, true);
     const { sessionId, threadGeneration, ownerId } = owner;
@@ -11037,6 +11081,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Empty when the whole reply was for the voice.
     const payload = task.replyText ? { summary: task.replyText } : {};
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
+    const slot = slotOf(task);
     slot.endTask(task, settle);
     if (!settle) slot.settled();
     reviewRecovery(task);
@@ -11059,8 +11104,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * the check had begun, except that a message they have approved is still sent. The next task waits
    * until the run is over, so it knows what came of that.
    */
-  async function makeWay(): Promise<void> {
-    const task = slot.task;
+  async function makeWay({ slot }: Line): Promise<void> {
+    const { task } = slot;
     if (!task || !isOwnCheck(task)) return;
     const operator = await resolveOperator(task);
     // The interrupt may not overtake the prompt that starts the check, or an addition to it.
@@ -11096,7 +11141,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       true,
     );
     stopHelpers(task, task.earlierRuns);
-    await interrupt(operator, task.commandId, {
+    await interrupt(operator, task, {
       kind: "abort",
       commandId: `${task.commandId}:rest:abort`,
       madeWay: true,
@@ -11126,11 +11171,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** The same for a request on a call, which cannot wait in the queue. */
   async function makeWayForCall(): Promise<void> {
-    if (!isOwnCheck(slot.task)) return;
-    await makeWay();
-    if (!settlingLane()) return;
+    if (!isOwnCheck(work.task)) return;
+    await makeWay(lines.work);
+    if (!ledger.operatorSettling("work")) return;
     const settled = Promise.withResolvers<void>();
-    settlingWaiters.push(settled.resolve);
+    lines.work.settlingWaiters.push(settled.resolve);
     const timer = setTimeout(settled.resolve, options.resetWaitMs ?? 5_000);
     await settled.promise.finally(() => clearTimeout(timer));
   }
@@ -11150,9 +11195,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       "failed",
     );
-    slot.endTask(task);
-    deferredCoordinatorCompletion = undefined;
-    slot.settled();
+    endLine(task);
+  }
+
+  /** The task is over, and so is its turn. */
+  function endLine(task: ActiveTask) {
+    const line = lines[task.lane];
+    line.slot.endTask(task);
+    line.deferredCompletion = undefined;
+    line.slot.settled();
   }
 
   /**
@@ -11380,7 +11431,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const commandId = `${task.commandId}:${kind}`;
     // This attempt can end the task only once all sends have answered and none owns more work.
     const otherWorkRemains = async () => {
-      await slot.afterSends();
+      await slotOf(task).afterSends();
       return (
         !isActive(task) ||
         task.state === "indeterminate" ||
@@ -11660,8 +11711,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
   }
 
-  function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
-    const task = slot.task;
+  function handleOperatorEvent(line: Line, event: OperatorEvent, operatorSessionId: string) {
+    const { slot } = line;
+    const { task } = slot;
     const aborted = event.kind === "cancelled" ? idleAborts.get(event.eventId) : undefined;
     if (aborted !== undefined) {
       idleAborts.delete(event.eventId);
@@ -11712,7 +11764,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       void slot
         .nextAnswer()
         .then(() => {
-          if (isActive(task)) handleOperatorEvent(event, operatorSessionId);
+          if (isActive(task)) handleOperatorEvent(line, event, operatorSessionId);
         })
         .catch((error: unknown) => options.onError?.(error));
       return;
@@ -11876,7 +11928,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             operatorSessionId,
             eventId: event.eventId,
           });
-          deferredCoordinatorCompletion ??= {
+          line.deferredCompletion ??= {
             event: {
               kind: "completed",
               eventId: deferred.eventId,
@@ -11902,7 +11954,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           task.finishing = true;
           task
             .replyChecks!.then(() => {
-              if (isActive(task)) handleOperatorEvent(event, operatorSessionId);
+              if (isActive(task)) handleOperatorEvent(line, event, operatorSessionId);
             })
             .catch((error) => options.onError?.(error));
           return;
@@ -11947,21 +11999,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           },
           "cancelled",
         );
-        slot.endTask(task);
-        deferredCoordinatorCompletion = undefined;
-        slot.settled();
+        endLine(task);
         break;
       }
     }
   }
 
   function replayDeferredCoordinatorCompletion(): void {
-    const deferred = deferredCoordinatorCompletion;
-    const task = slot.task;
+    // Only a request from a call can have it.
+    const line = lines.work;
+    const deferred = line.deferredCompletion;
+    const { task } = line.slot;
     if (!deferred || !task || ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId))
       return;
-    handleOperatorEvent(deferred.event, deferred.operatorSessionId);
-    deferredCoordinatorCompletion = undefined;
+    handleOperatorEvent(line, deferred.event, deferred.operatorSessionId);
+    line.deferredCompletion = undefined;
   }
 
   /** What the owner added to the task, as the ledger has it now. */
@@ -12043,13 +12095,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         keepAddition(task, event.payload.message);
     }
   };
-  if (recoveredActive) {
-    // Its thread may not have read what the owner approved in it, and the work can be tried again.
-    noteCutOff(recoveredActive, "stop");
-    restoreProgress(recoveredActive);
+  for (const line of allLines) {
+    if (line.recovered) {
+      // Its thread may not have read what the owner approved in it, and the work can be tried again.
+      noteCutOff(line.recovered, "stop");
+      restoreProgress(line.recovered);
+    }
+    if (line.subscribed) startEventLoop(line, line.subscribed);
   }
-  if (recoveredOperatorEvents && subscribedOperator && eventAbort)
-    startEventLoop(subscribedOperator, recoveredOperatorEvents, eventAbort);
 
   /**
    * Brings the task that a restart left open to its end. None of its runs outlived the daemon, so
@@ -12060,7 +12113,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * Nothing is sent twice: a receipt is only read. An addition without one was never taken up, and
    * the owner hears of it with the result.
    */
-  const recoverTask = async (task: ActiveTask, operator: OperatorContract) => {
+  const recoverTask = async (line: Line, task: ActiveTask, operator: OperatorContract) => {
+    const { slot } = line;
     const receipt = (id: string) =>
       operator.reconcile(id).then(
         (result) => {
@@ -12085,7 +12139,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (cancel) {
       // Nothing is left to stop. The abort only tells the operator that the owner stopped it, so
       // its answer decides nothing here. One recorded before the restart is asked about again.
-      if (slot.maySend(task)) await interrupt(operator, task.commandId, actionFromDurable(cancel));
+      if (slot.maySend(task)) await interrupt(operator, task, actionFromDurable(cancel));
       if (isActive(task)) cancelActive(task, cancel.commandId);
       return;
     }
@@ -12125,7 +12179,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Whatever was accepted last is what the last ending closed.
     if (end?.lastPromptId && end.lastPromptId !== task.commandId)
       (task.acceptedFollowups ??= []).unshift(end.lastPromptId);
-    for (const event of past) if (event !== end) handleOperatorEvent(event, threadId);
+    for (const event of past) if (event !== end) handleOperatorEvent(line, event, threadId);
 
     const unsent = additions.filter(({ state }) => state === "pending");
     if (unsent.length && isActive(task) && slot.maySend(task)) {
@@ -12137,46 +12191,56 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         answered();
       }
     }
-    if (end && isActive(task)) handleOperatorEvent(end, threadId);
+    if (end && isActive(task)) handleOperatorEvent(line, end, threadId);
   };
 
   /** The recovery that sends to the operator, in order, once the recovered thread is subscribed. */
-  const resumeRecoveredWork = () => {
-    const task = slot.task;
+  const resumeRecoveredWork = (line: Line) => {
+    const { task } = line.slot;
+    const operator = line.subscribed?.operator;
     const isRecovered =
       task !== undefined &&
-      task === recoveredActive &&
+      task === line.recovered &&
       task.state !== "pending" &&
-      subscribedOperator?.durableReceipts;
+      operator?.durableReceipts;
     if (isRecovered)
-      recoverTask(task, subscribedOperator!).catch((error: unknown) => options.onError?.(error));
+      recoverTask(line, task, operator).catch((error: unknown) => options.onError?.(error));
     else if (task?.state === "pending") void dispatchPending(task);
-    // `recoverTask` sees to its own.
-    const isLeft = (work: { sessionId: string; taskId: string; state: string }) =>
-      work.state === "pending" &&
-      !(isRecovered && work.sessionId === task.sessionId && work.taskId === task.taskId);
+    // `recoverTask` sees to its own. What belongs to no task that runs is for the work.
+    const isLeft = (left: { sessionId: string; taskId: string; state: string }) => {
+      const other = lines[otherLane(line.lane)].slot.task;
+      const isFor = (one: ActiveTask | undefined) =>
+        one?.sessionId === left.sessionId && one.taskId === left.taskId;
+      return (
+        left.state === "pending" &&
+        (isFor(task) ? !isRecovered : line.lane === "work" && !isFor(other))
+      );
+    };
     for (const action of recoveredActions) if (isLeft(action)) void dispatchControl(action);
     for (const steer of recoveredSteers) if (isLeft(steer)) void dispatchSteer(steer, false);
-    if (ledger.fenceSupersededCoordinatorReports() > 0) deferredCoordinatorCompletion = undefined;
+    // Only a request from a call has reports.
+    if (line.lane !== "work") return;
+    if (ledger.fenceSupersededCoordinatorReports() > 0) line.deferredCompletion = undefined;
     for (const report of ledger.pendingCoordinatorWorkerReports())
       void queueCoordinatorReport(report);
   };
 
   /** One attempt, shared by concurrent callers, to subscribe the session startup could not. */
-  function recoverOperator(): Promise<void> {
-    const pending = recovery;
+  function recoverOperator(line: Line): Promise<void> {
+    const pending = line.recovery;
     if (!pending) return Promise.resolve();
     pending.attempt ??= (async () => {
-      const { operator, events, abort } = await subscribeRecovered(pending.thread);
+      const { sessionId } = pending;
+      const { operator, events, abort } = await subscribeRecovered(line, sessionId);
       // Once the recovered task was cancelled unsent, another session's task, or its cancelled
-      // turn, can hold the operator. The recovered session has no run to replay then, and its
+      // turn, can hold the lane. The recovered session has no run to replay then, and its
       // next use recovers it.
-      const holds = () => slot.holder === undefined || slot.holder === pending.thread.sessionId;
-      if (!(await moveSubscription(operator, events, abort, holds))) return;
-      threadOperators.set(threadKey(pending.thread), operator);
+      const holds = () => (line.slot.holder ?? sessionId) === sessionId;
+      if (!(await moveSubscription(line, operator, events, abort, holds))) return;
+      threadOperators.set(threadKey({ sessionId, lane: line.lane }), operator);
       clearTimeout(pending.retry);
-      recovery = undefined;
-      resumeRecoveredWork();
+      line.recovery = undefined;
+      resumeRecoveredWork(line);
     })().finally(() => {
       pending.attempt = undefined;
     });
@@ -12184,21 +12248,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /** Retries the recovered session's subscription with capped backoff until T3 returns. */
-  const retryRecovery = (delay: number) => {
-    if (!recovery || closing) return;
-    recovery.retry = setTimeout(() => {
-      recoverOperator().catch((error: unknown) => {
+  const retryRecovery = (line: Line, delay: number) => {
+    if (!line.recovery || closing) return;
+    line.recovery.retry = setTimeout(() => {
+      recoverOperator(line).catch((error: unknown) => {
         // Retrying cannot fix any other failure, so it is reported once. Recovery stays set, and
         // the session's next use tries again.
         if (!operatorUnreachable(error)) return options.onError?.(error);
-        retryRecovery(Math.min(delay * 2, 30_000));
+        retryRecovery(line, Math.min(delay * 2, 30_000));
       });
     }, delay);
-    recovery.retry.unref?.();
+    line.recovery.retry.unref?.();
   };
 
   /** Only the synchronous reads and claim can be retried. Never wrap a send or its receipt. */
-  function queueLedgerAccess<T>(operation: () => T): T {
+  function queueLedgerAccess<T>(operation: () => T, id?: string): T {
     try {
       return operation();
     } catch (error) {
@@ -12206,17 +12270,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         error instanceof SQLiteError &&
         /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "")
       )
-        retryQueue(queueHead?.id);
+        retryQueue(id);
       throw error;
     }
   }
 
   /**
-   * The oldest held request that can be tried now. One that waits for its owner to come back lets
+   * The oldest held request of a lane that can be tried now. One that waits for its owner to come back lets
    * the others pass. So does one whose operator is out of reach, except that a conversation keeps
    * its order, and so do the requests held for the same T3 Code outage.
    */
-  function currentQueueHead(): QueueHead | undefined {
+  function currentQueueHead(line: Line): QueueHead | undefined {
     const waiting: TaskDispatch[] = [];
     const ids = new Set<string>();
     let head: QueueHead | undefined;
@@ -12227,7 +12291,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )?.threadGeneration;
       const id = `${task.commandId}:${threadGeneration}`;
       ids.add(id);
-      if (head || !heldRequest(task)) continue;
+      if (head || task.lane !== line.lane || !heldRequest(task)) continue;
       if (queueRetries.get(id)?.timer) {
         waiting.push(task);
         continue;
@@ -12240,6 +12304,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         continue;
       if (threadGeneration === undefined)
         throw new Error("Queued task has no active operator generation");
+      const { queueHead } = line;
       head = queueHead?.id === id ? queueHead : { id, task, threadGeneration, probing: false };
     }
     for (const [id, { timer }] of queueRetries) {
@@ -12247,14 +12312,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       clearTimeout(timer);
       queueRetries.delete(id);
     }
-    queueHead = head;
+    line.queueHead = head;
     return head;
   }
 
   /** Probe only the head. A different head need never wait for an old probe to finish. */
-  async function drainQueue(): Promise<void> {
-    if (closing || !slot.free) return;
-    const head = queueLedgerAccess(currentQueueHead);
+  async function drainQueue(line: Line): Promise<void> {
+    if (closing || !line.slot.free) return;
+    const currentHead = () => queueLedgerAccess(() => currentQueueHead(line), line.queueHead?.id);
+    const head = currentHead();
     if (!head || head.probing) return;
     head.probing = true;
     let failure: { error: unknown } | undefined;
@@ -12268,15 +12334,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       head.probing = false;
     }
     // Cancel may already be committed even if its idle wake hasn't run yet.
-    if (closing || queueHead !== head) return;
-    if (queueLedgerAccess(currentQueueHead) !== head) return drainSoon();
+    if (closing || line.queueHead !== head) return;
+    if (currentHead() !== head) return drainSoon();
     if (failure) {
       if (!operatorUnreachable(failure.error)) options.onError?.(failure.error);
       retryQueue(head.id);
       return drainSoon();
     }
     const start = heldRequest(head.task);
-    if (slot.free && start) await dispatchPending(head.task, start);
+    if (line.slot.free && start) await dispatchPending(head.task, start);
   }
 
   /** Double this request's delay until it leaves the queue, up to 30 seconds. */
@@ -12286,24 +12352,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     queueRetries.set(id, retry);
     retry.timer = setTimeout(() => {
       retry.timer = undefined;
-      drainQueue().catch((error: unknown) => options.onError?.(error));
+      drainQueues();
     }, retry.ms);
     retry.timer.unref?.();
     retry.ms = Math.min(retry.ms * 2, 30_000);
   }
 
-  let abortRetry: ReturnType<typeof setTimeout> | undefined;
-  let abortRetryMs = firstQueueRetryMs;
-  let reconcilingAborts = false;
-
   /** Asks T3 again, after `delay`, about interrupts left ambiguous when their task ended. */
-  function reconcileAbortsSoon(delay = 0): void {
-    if (closing || abortRetry) return;
-    abortRetry = setTimeout(() => {
-      abortRetry = undefined;
-      reconcileAborts().catch((error: unknown) => options.onError?.(error));
+  function reconcileAbortsSoon(line: Line, delay = 0): void {
+    if (closing || line.abortRetry) return;
+    line.abortRetry = setTimeout(() => {
+      line.abortRetry = undefined;
+      reconcileAborts(line).catch((error: unknown) => options.onError?.(error));
     }, delay);
-    abortRetry.unref?.();
+    line.abortRetry.unref?.();
   }
 
   /**
@@ -12312,9 +12374,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * interrupt by its request id, so asking again is an authoritative lookup. While T3 does not
    * answer, it asks again with backoff.
    */
-  async function reconcileAborts(): Promise<void> {
-    if (closing || reconcilingAborts || slot.task) return;
-    reconcilingAborts = true;
+  async function reconcileAborts(line: Line): Promise<void> {
+    const { slot } = line;
+    if (closing || line.isReconcilingAborts || slot.task) return;
+    line.isReconcilingAborts = true;
     try {
       for (const abort of slot.unresolvedAborts()) {
         const idleAbort = idleAbortEventId(abort.commandId);
@@ -12332,25 +12395,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       }
     } finally {
-      reconcilingAborts = false;
+      line.isReconcilingAborts = false;
     }
     if (slot.task || !slot.unresolvedAborts().length) {
-      abortRetryMs = firstQueueRetryMs;
+      line.abortRetryMs = firstQueueRetryMs;
       return;
     }
-    const delay = abortRetryMs;
-    abortRetryMs = Math.min(abortRetryMs * 2, 30_000);
-    reconcileAbortsSoon(delay);
+    const delay = line.abortRetryMs;
+    line.abortRetryMs = Math.min(delay * 2, 30_000);
+    reconcileAbortsSoon(line, delay);
+  }
+
+  function drainQueues(): void {
+    for (const line of allLines)
+      drainQueue(line).catch((error: unknown) => options.onError?.(error));
   }
 
   /** Tries the queue once the current caller has let go of the operator. */
   function drainSoon(): void {
-    setTimeout(() => drainQueue().catch((error: unknown) => options.onError?.(error)), 0);
+    setTimeout(drainQueues, 0);
   }
 
-  if (!slot.task && slot.unresolvedAborts().length) reconcileAbortsSoon();
-  if (recovery) retryRecovery(options.recoveryRetryMs ?? 1_000);
-  else resumeRecoveredWork();
+  for (const line of allLines) {
+    if (!line.slot.task && line.slot.unresolvedAborts().length) reconcileAbortsSoon(line);
+    if (line.recovery) retryRecovery(line, firstQueueRetryMs);
+    else resumeRecoveredWork(line);
+  }
   drainSoon();
   for (const delegation of ledger.recoverEligibleDelegations()) {
     if (!delegation.terminalEventSequence) continue;
@@ -12364,7 +12434,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   recoverCutShort();
   service.resumeCardAlerts();
   // A question outlives a restart, also on the devices that did not ask it.
-  if (slot.task) service.cardsMoved(slot.task.sessionId);
+  for (const { slot } of allLines) if (slot.task) service.cardsMoved(slot.task.sessionId);
 
   /** Commit and dispatch a control command the user gave by voice for the active task. */
   const commitVoiceControl = async (
@@ -14286,7 +14356,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Earlier work can take a moment to let go of the operator.
     const end = Date.now() + (options.lastWordsWaitMs ?? 30_000);
     const occupied = () =>
-      call.name === "delegate_to_operator" && !closing && !slot.free && Date.now() < end;
+      call.name === "delegate_to_operator" && !closing && !work.free && Date.now() < end;
     while (occupied()) await Bun.sleep(100);
     const connection = resumeHungUpCall(call);
     if (!connection) return;
@@ -14316,7 +14386,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     let isLastWords = call.afterHangUp;
     if (call.name === "delegate_to_operator" && isPrivateConversation(call.voiceSessionId)) {
       if (!isLastWords) assertOpenAiCall(call);
-      if (isOwnCheck(slot.task)) {
+      if (isOwnCheck(work.task)) {
         await makeWayForCall();
         // If they hung up meanwhile, this was their last request on that call.
         if (hungUpCalls.has(call.providerSessionId)) isLastWords = true;
@@ -14351,7 +14421,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (unanswered?.length) {
       // By now the operator may be free to help them.
-      if (slot.free) return goesOn;
+      if (work.free) return goesOn;
       connection.leaveBy ??= Date.now() + LEAVE_MS;
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
@@ -14686,7 +14756,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     let goodbye: Awaited<ReturnType<typeof endsCall>> | undefined;
     const prepare = async () => {
       sanitizedDelegateInstruction = await sanitized(sanitizedDelegateInstruction);
-      if (!isCaller || slot.free) return;
+      if (!isCaller || work.free) return;
       const request = options.openAiRealtime?.phoneRequest?.({ voiceSessionId, providerSessionId });
       goodbye = await endsCall(call, connection, sanitizedDelegateInstruction);
       // What was said meanwhile belongs to it. If the line is gone, nothing else brings it.
@@ -14737,7 +14807,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    const holder = externalPhoneSession ? undefined : heldByApproval();
+    const holder = externalPhoneSession ? undefined : heldByApproval(lines.work);
     if (holder) {
       const isElsewhere =
         holder.sessionId !== call.voiceSessionId &&
@@ -14746,12 +14816,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     // Once the line is gone, a free operator would answer nobody, and without the tools of the call.
     const isPassedOn =
-      goodbye?.hasEnded || (isCaller && (!slot.free || (goodbye && !isCurrentCall())));
+      goodbye?.hasEnded || (isCaller && (!work.free || (goodbye && !isCurrentCall())));
     // The operator helps them now, so a later goodbye gives them its own time.
     if (isCaller && !isPassedOn) connection.leaveBy = undefined;
     ledger.commitCommand(
       command,
-      isPassedOn ? () => [taskAccepted(command)] : decide,
+      isPassedOn ? () => [taskAccepted(command)] : (asked) => decide(asked, "work"),
       service.publish,
       {
         delegationId,
@@ -14783,7 +14853,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const heard = goodbye?.leaveBy
       ? stillOnLine(goodbye.leaveBy - Date.now(), isHelped)
       : passedOn(became, isHelped);
-    const why = slot.free ? "The caller has hung up" : "Other work holds the operator";
+    const why = work.free ? "The caller has hung up" : "Other work holds the operator";
     if (isPassedOn && endPassedOn(pending, why, became, heard)) return;
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
@@ -15721,7 +15791,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     desktopMode,
     /** What the running Mac request is waiting for the caller to decide. */
     desktopWaiting(sessionId: string) {
-      const task = slot.task;
+      const { task } = work;
       if (task?.sessionId !== sessionId || spokenDesktop?.run.id !== task.commandId) return;
       return ledger.pendingTaskRequest(sessionId, task.taskId)?.kind;
     },
@@ -15922,7 +15992,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
     },
     issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {
-      const task = slot.task;
+      const { task } = work;
       if (!task || task.state !== "active")
         throw new Error("No active coordinator task can issue child work");
       if (ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId))
@@ -16094,13 +16164,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.analysisMode?.spatialTrace?.clearAll();
       desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();
-      clearTimeout(recovery?.retry);
       for (const { timer } of queueRetries.values()) clearTimeout(timer);
-      queueHead = undefined;
-      clearTimeout(abortRetry);
-      if (slot.task) clearTimeout(slot.task.partialTimer);
+      for (const line of allLines) {
+        clearTimeout(line.recovery?.retry);
+        line.queueHead = undefined;
+        clearTimeout(line.abortRetry);
+        clearTimeout(line.slot.task?.partialTimer);
+      }
       await coordinatorReportDelivery;
-      await stopEventLoop();
+      await Promise.all(allLines.map(stopEventLoop));
       // Before the ledger closes: a stopping run may still commit what it finished.
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
