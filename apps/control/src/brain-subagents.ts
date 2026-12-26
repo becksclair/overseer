@@ -853,8 +853,12 @@ export class BrainSubagentCoordinator {
   jobWorkers(voiceSessionId: string, generations: Generations, taskId: string): JobWorkers {
     const workers = this.results.forJob(voiceSessionId, generations, taskId);
     const results = this.workerResults(voiceSessionId, generations) ?? [];
+    const running = workers.filter((worker) => worker.running);
     return {
-      running: workers.some(({ running }) => running),
+      running: running.length > 0,
+      onCard:
+        running.length > 0 &&
+        running.every(({ agentId }) => !!this.#live.get(agentId)?.awaitingApproval.size),
       finished: workers
         .flatMap(({ agentId }) => {
           const result = results.find(({ handle }) => handle === agentId);
@@ -868,7 +872,8 @@ export class BrainSubagentCoordinator {
           ];
           return [
             {
-              at: updatedAt,
+              // Closing a worker changes its record, but not what it had found.
+              at: this.results.finishedAt(agentId) ?? updatedAt,
               toldAt: this.results.toldAt(result),
               text: text.filter(Boolean).join("\n"),
             },

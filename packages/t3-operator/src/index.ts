@@ -69,6 +69,7 @@ export interface T3ReadOnlyInspector {
       archived?: boolean;
       settled?: boolean;
       movedTo?: T3MovedTo;
+      updatedAt?: string;
     };
     items: Array<{
       itemId: string;
@@ -77,6 +78,7 @@ export interface T3ReadOnlyInspector {
       title?: string | null;
       text?: string | null;
       runId?: string | null;
+      updatedAt?: string;
     }>;
   }>;
   listPendingQuestions(threadId: string): Promise<{ requestIds: string[] }>;

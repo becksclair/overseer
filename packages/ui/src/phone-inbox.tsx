@@ -175,11 +175,6 @@ function unreadWhatsAppUpdate(item: PhoneInboxItem) {
   return item.kind === "whatsapp" && item.state === "unread" && !isPast(item.expiresAt);
 }
 
-function previewText(item: PhoneInboxItem) {
-  const transcript = item.whatsappAudio?.transcript;
-  return transcript?.status === "complete" ? `${item.summary}: ${transcript.text}` : item.summary;
-}
-
 function WhatsAppReply({
   item,
   disabled,
@@ -804,7 +799,7 @@ export type PhoneInboxDrawerProps = {
   focusedCardId: string | null;
   historyOpen: boolean;
   focusToken: number;
-  onToggle: (itemId?: string) => void;
+  onToggle: () => void;
   onRefresh: () => void;
   onClose: () => void;
   onToggleHistory: () => void;
@@ -873,7 +868,6 @@ export function PhoneInboxDrawer({
     if (unreadWhatsAppUpdate(item)) unreadWhatsApp.push(item);
     else history.push(item);
   }
-  const latest = unreadWhatsApp[0];
   const stale = Boolean(error && snapshot);
   const triggerLabel = snapshot
     ? `Phone inbox, ${unreadCount} unread${
@@ -960,7 +954,7 @@ export function PhoneInboxDrawer({
   };
 
   if (!chatOpen) {
-    return latest ? (
+    return unreadWhatsApp.length > 0 ? (
       <button
         className="phone-inbox-drawer__trigger phone-inbox-arrival"
         type="button"
@@ -975,28 +969,8 @@ export function PhoneInboxDrawer({
     ) : null;
   }
 
-  const preview = !open && latest;
   return (
     <div className="phone-inbox-drawer-mount" data-open={String(open)} onKeyDown={handleKeyDown}>
-      {preview && (
-        <div className="phone-inbox-preview">
-          <button
-            type="button"
-            className="phone-inbox-preview__detail"
-            onClick={() => onToggle(preview.itemId)}
-            aria-controls={panelId}
-          >
-            <strong dir="auto">{preview.title}</strong>
-            <span dir="auto">{previewText(preview)}</span>
-          </button>
-          <WhatsAppReply
-            key={preview.itemId}
-            item={preview}
-            disabled={stale}
-            onDraftReply={onDraftReply}
-          />
-        </div>
-      )}
       <button
         ref={triggerRef}
         type="button"
@@ -1004,13 +978,13 @@ export function PhoneInboxDrawer({
         aria-expanded={open}
         aria-controls={panelId}
         aria-label={triggerLabel}
+        title="Phone inbox"
         data-open={String(open)}
         data-unread-count={unreadCount}
         data-pending-count={pendingCount}
-        onClick={() => onToggle()}
+        onClick={onToggle}
       >
         <Phone size={15} aria-hidden="true" />
-        <span className="phone-inbox-drawer__trigger-label">Phone inbox</span>
         {pendingCount > 0 && (
           <span className="phone-inbox-drawer__pending-dot" aria-hidden="true" />
         )}
@@ -1332,10 +1306,7 @@ export function mountPhoneInbox(
         focusedCardId={state.focusedCardId}
         historyOpen={state.historyOpen}
         focusToken={state.focusToken}
-        onToggle={(itemId) => {
-          if (state.open) close();
-          else open(itemId ? { itemId } : undefined);
-        }}
+        onToggle={() => (state.open ? close() : open())}
         onRefresh={() => {
           void refresh();
         }}
@@ -1358,7 +1329,13 @@ export function mountPhoneInbox(
           })
         }
         chatOpen={chat?.isOpen()}
-        onOpenChat={chat?.open}
+        onOpenChat={
+          chat &&
+          (() => {
+            chat.open();
+            open();
+          })
+        }
         onDraftReply={chat ? handleDraftReply : undefined}
         onLoadAudio={clips.load}
       />,

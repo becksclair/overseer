@@ -209,7 +209,7 @@ test("comes due once at the saved instant, after a restart and in another time z
 });
 
 test.each(["desktop", "android"] as const)(
-  "only the owner's own voice call on %s is offered it, and it needs no card",
+  "the owner's own request on %s, typed or on their call, is saved without a card",
   async (owner) => {
     const phoneCalls = new Set<string>();
     await using fixture = toolService(
@@ -217,7 +217,7 @@ test.each(["desktop", "android"] as const)(
       "Remind me tomorrow to call the vet",
     );
     const { ledger, service } = fixture;
-    await fixture.connect("owner", owner);
+    const client = await fixture.connect("owner", owner, { reminderCreateCards: 1 });
     const bind = (trigger: "user" | "read-only", voice: boolean, outside = false) =>
       service.bindOperatorTools(
         fixture.scope("owner"),
@@ -238,13 +238,12 @@ test.each(["desktop", "android"] as const)(
       settledBy: "tomorrow at this time",
       asksFor: "new",
     };
-    const tryIt = async (tools: ReturnType<typeof bind>) => ({
+    const tryIt = async (tools: ReturnType<typeof bind>, toolCallId = "save") => ({
       offered: tools.tools.some(({ name }) => name === saveReminderTool.name),
-      result: await tools.invoke(saveReminderTool.name, args, { toolCallId: "save" }),
+      result: await tools.invoke(saveReminderTool.name, args, { toolCallId }),
     });
 
-    // A typed request keeps its card. A wake, an outside caller and a phone line get nothing.
-    const refused = [bind("user", false), bind("read-only", false), bind("read-only", true, true)];
+    const refused = [bind("read-only", false), bind("read-only", true, true)];
     phoneCalls.add("owner");
     refused.push(bind("read-only", true));
     phoneCalls.clear();
@@ -252,13 +251,21 @@ test.each(["desktop", "android"] as const)(
       expect(await tryIt(tools)).toMatchObject({ offered: false, result: { kind: "denied" } });
     expect(ledger.reminders.scheduled()).toEqual([]);
     // Nothing about reminders reaches a wake, an outside caller or a phone line.
-    for (const tools of refused.slice(1))
+    for (const tools of refused)
       expect(tools.tools.filter(({ name }) => name.includes("reminder"))).toEqual([]);
 
-    expect(await tryIt(bind("read-only", true))).toMatchObject({
-      offered: true,
-      result: { saved: true, title: "Call the vet" },
-    });
-    expect(ledger.reminders.scheduled()).toHaveLength(1);
+    for (const [trigger, voice] of [
+      ["user", false],
+      ["read-only", true],
+    ] as const) {
+      expect(await tryIt(bind(trigger, voice), trigger)).toMatchObject({
+        offered: true,
+        result: { saved: true, title: "Call the vet" },
+      });
+      const [saved] = ledger.reminders.scheduled();
+      expect(saved).toMatchObject({ title: "Call the vet" });
+      ledger.reminders.cancel(saved!.id, Date.now());
+    }
+    expect(client.messages.filter(({ type }) => type.startsWith("reminder."))).toEqual([]);
   },
 );

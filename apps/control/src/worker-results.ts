@@ -610,6 +610,22 @@ export class WorkerResultStore {
     );
   }
 
+  /**
+   * When the run that `list` takes this worker's result from was over. It is no part of the result,
+   * which is no news if the worker comes to the same again. A stopped daemon leaves a run without.
+   */
+  finishedAt(agentId: string): string | undefined {
+    return (
+      this.#db()
+        .query<{ at: string | null }, [string]>(
+          `SELECT r.finished_at AS at FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
+           WHERE r.agent_id = ? AND (r.finished_at IS NOT NULL OR NOT (${RUNS_NOW}))
+           ORDER BY r.state IN ('answered', 'empty', 'unknown') DESC, r.seq DESC LIMIT 1`,
+        )
+        .get(agentId)?.at ?? undefined
+    );
+  }
+
   /** When the Brain thread was told this result as its worker last filed it, if it was. */
   toldAt(result: WorkerResult): string | undefined {
     return this.#db()

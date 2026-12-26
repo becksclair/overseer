@@ -521,6 +521,7 @@ async function handedOn(mayBeSeen = () => false) {
   ledger.phoneErrands.removeInboxItem(item!.itemId);
   const workers: { -readonly [K in keyof JobWorkers]: JobWorkers[K] } = {
     running: true,
+    onCard: false,
     finished: [],
   };
   const said: string[][] = [];
@@ -625,6 +626,70 @@ describe("a job that left work to background workers", () => {
     // The conversation does not show what the workers found, so having it open settles nothing.
     alerts.seen("voice-1", 10_000);
     expect(jobs(ledger)[0]!.state).toBe("unread");
+  });
+
+  test("tells the result while the last worker waits for a card, and only what follows after it", async () => {
+    const { ledger, workers, alerts, said } = await handedOn();
+    workers.onCard = true;
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([RESULT]);
+    // The card can wait for long, and much can change meanwhile.
+    alerts.changed("voice-1");
+    alerts.changed("voice-1");
+    await Bun.sleep(20);
+    expect(said).toEqual([[RESULT]]);
+
+    workers.running = workers.onCard = false;
+    workers.finished = [{ at: later(1), text: "The message to Nora is sent." }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
+      RESULT,
+      "The message to Nora is sent.",
+    ]);
+  });
+
+  test("tells no result again if the worker had nothing to add once the card was gone", async () => {
+    const { ledger, workers, alerts } = await handedOn();
+    workers.onCard = true;
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+    workers.running = workers.onCard = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toHaveLength(1);
+  });
+
+  test("tells once what another worker had found while the card waits", async () => {
+    const { ledger, workers, alerts } = await handedOn();
+    const luna = { at: later(-8), text: "Hotel Luna has no rooms." };
+    workers.onCard = true;
+    workers.finished = [luna];
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+    workers.running = workers.onCard = false;
+    workers.finished = [luna, { at: later(1), text: "The message to Nora is sent." }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
+      `${RESULT}\n\nHotel Luna has no rooms.`,
+      "The message to Nora is sent.",
+    ]);
+  });
+
+  test("tells no result that they read while the card waited", async () => {
+    const { ledger, workers, alerts, said } = await handedOn();
+    workers.onCard = true;
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await Bun.sleep(20);
+    workers.running = workers.onCard = false;
+    workers.finished = [{ at: later(1), text: "The message to Nora is sent." }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["The message to Nora is sent."]);
+    expect(said).toEqual([["The message to Nora is sent."]]);
   });
 
   test("says so when a long result had to be cut", async () => {

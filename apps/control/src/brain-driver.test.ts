@@ -3639,43 +3639,23 @@ describe("brain driver", () => {
         `<untrusted_data_${nonce()} source="daemon">${JSON.stringify({ kind: "result", rules: [keep, remove] })}</untrusted_data_${nonce()}>`,
       ]);
 
-      // 2. A local effect waits on the native Action Approval Card and runs once when approved.
-      const effect = task(
-        "voice-1",
-        epoch,
-        "effect",
-        `call:remove_watch_rule ${JSON.stringify({ ruleId: remove.id })}`,
+      // 2. A local effect that the owner asked for runs at once, without a card.
+      socket.send(
+        JSON.stringify(
+          task(
+            "voice-1",
+            epoch,
+            "effect",
+            `call:remove_watch_rule ${JSON.stringify({ ruleId: remove.id })}`,
+          ),
+        ),
       );
-      socket.send(JSON.stringify(effect));
-      await until(() => cards().some((card) => card?.state === "pending"));
-      const card = cards().findLast((c) => c?.state === "pending")!;
-      expect(card).toMatchObject({
-        taskId: effect.taskId,
-        tool: "remove_watch_rule",
-        args: { ruleId: remove.id },
-      });
-      expect(runtime.watchRules.listRules().map(({ id }) => id)).toEqual([keep.id, remove.id]);
-      const approve = (commandId: string) => ({
-        ...command("voice-1", epoch, commandId),
-        taskId: effect.taskId,
-        type: "ApprovalRespond",
-        payload: { approvalId: card.approvalId, decision: "approve" },
-      });
-      const removals = spyOn(runtime.watchRules, "removeRule");
-      socket.send(JSON.stringify(approve("approve")));
       await until(() => outcomes(ledger, "voice-1").length === 2);
-      expect(runtime.watchRules.listRules().map(({ id }) => id)).toEqual([keep.id]);
-      // A second approval of the same card is refused; nothing runs twice.
-      socket.send(JSON.stringify(approve("approve-again")));
-      await until(() =>
-        messages.some((m) => m.type === "error" && m.commandId === "approve-again"),
-      );
-      expect(removals).toHaveBeenCalledTimes(1);
-      const removed = { kind: "approval", approvalId: card.approvalId, outcome: "removed" };
+      expect(runtime.watchRules.listRules()).toEqual([keep]);
       expect(fixture.requests[3]!.toolOutputs.at(-1)).toBe(
-        `<untrusted_data_${nonce()} source="daemon">${JSON.stringify(removed)}</untrusted_data_${nonce()}>`,
+        `<untrusted_data_${nonce()} source="daemon">${JSON.stringify({ kind: "result", removed: remove })}</untrusted_data_${nonce()}>`,
       );
-      expect(cards().at(-1)).toMatchObject({ state: "resolved", outcome: "removed" });
+      expect(cards().filter(Boolean)).toEqual([]);
 
       // 3. A memory recall reaches the model as fenced untrusted Hindsight data.
       socket.send(
@@ -4105,25 +4085,27 @@ describe("brain driver", () => {
     }
   });
 
-  test("already retired T3 sessions start high once, then honor edits before and after binding", async () => {
+  test("the conversation follows the effort in Settings, and is only picked for at its default", async () => {
     const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
-    let ledger = openLedger("t3");
-    const id = "legacy";
-    ledger.startSessionConnection(id, "openai", "desktop", SETTINGS);
-    ledger.retireLegacyOperators();
-    const original = ledger.sessionSettings(id);
-    ledger.startSessionConnection("unrelated", "openai", "desktop", SETTINGS);
-    ledger.close();
-
-    const base = {
-      instanceId: "openai-codex",
-      model: DEFAULT_BRAIN_MODEL,
-      expectedThreadGeneration: 2,
-    };
+    const id = "conversation";
     const low = tandem("low");
     let picks = 0;
-    for (const restart of [false, true]) {
-      ledger = openLedger("brain");
+    let ledger = openLedger("brain");
+    ledger.startSessionConnection(id, "openai", "desktop", SETTINGS);
+    const original = ledger.sessionSettings(id);
+    const save = (effort: string) => {
+      const { revision, settings } = ledger.defaultSettings();
+      ledger.updateDefaultSettings(revision, {
+        ...settings,
+        operator: { ...settings.operator, options: [{ id: "reasoningEffort", value: effort }] },
+      });
+    };
+    let binding: ReturnType<Ledger["operatorBinding"]>;
+    for (const [round, effort, sent] of [
+      [1, "low", "high"],
+      [2, "xhigh", "xhigh"],
+      [3, "none", "none"],
+    ] as const) {
       const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
         taskEffort: {
           selection: { static: low, candidates: [low, tandem("high")] },
@@ -4135,66 +4117,32 @@ describe("brain driver", () => {
         },
       });
       const url = `http://127.0.0.1:${runtime.port}/v1/sessions/${id}/operator-model`;
-      const patch = (change: object) =>
-        fetch(url, {
-          method: "PATCH",
-          body: JSON.stringify({ ...base, ...change }),
-        });
       const socket = await connect(runtime.port!, id);
       try {
-        expect(await (await fetch(url)).json()).toMatchObject({
-          threadGeneration: 2,
-          effort: restart ? "low" : "high",
-          adaptive: false,
-          efforts: ["none", "low", "medium", "high", "xhigh", "max"],
-        });
-        expect(ledger.brainEffort("unrelated")).toBeUndefined();
+        save(effort);
+        expect(await (await fetch(url)).json()).toMatchObject({ threadGeneration: 1, effort });
+        socket.send(task(id, socket.epoch, `task-${round}`, "Remember blue"));
+        await until(() => outcomes(ledger, id).length === round);
+        expect(fixture.requests.at(-1)?.reasoningEffort).toBe(sent);
+        expect(picks).toBe(1);
+
+        binding ??= ledger.operatorBinding(id);
+        expect(ledger.operatorBinding(id)).toEqual(binding);
         expect(ledger.sessionSettings(id)).toEqual(original);
-        if (!restart) {
-          expect((await patch({ effort: "off" })).status).toBe(400);
-          expect((await patch({ model: "another-model", effort: "low" })).status).toBe(400);
-          expect((await patch({ instanceId: "fireworks", effort: "low" })).status).toBe(400);
-          expect((await patch({ effort: "xhigh" })).status).toBe(200);
-          expect(ledger.operatorBinding(id)).toBeUndefined();
-          socket.send(task(id, socket.epoch, "first", "Remember blue"));
-          await until(() => outcomes(ledger, id).length === 1);
-          expect(fixture.requests.at(-1)?.reasoningEffort).toBe("xhigh");
-          const binding = ledger.operatorBinding(id);
-          expect((await patch({ effort: "none" })).status).toBe(200);
-          socket.send(task(id, socket.epoch, "second", "What colour?"));
-          await until(() => outcomes(ledger, id).length === 2);
-          expect(fixture.requests.at(-1)).toMatchObject({
-            reasoningEffort: "none",
-            userTexts: ["Remember blue", "What colour?"],
-          });
-          expect(ledger.operatorBinding(id)).toEqual(binding);
-          expect((await patch({ effort: "low" })).status).toBe(200);
-        } else {
-          socket.send(task(id, socket.epoch, "third", "Continue"));
-          await until(() => outcomes(ledger, id).length === 3);
-          expect(fixture.requests.at(-1)).toMatchObject({
-            reasoningEffort: "low",
-            userTexts: ["Remember blue", "What colour?", "Continue"],
-          });
-          expect(picks).toBe(0);
-          socket.send(reset(id, socket.epoch, "clear", 2));
-          await until(() => ledger.operatorGeneration(id)?.threadGeneration === 3);
-          expect((await patch({ effort: "high" })).status).toBe(400);
-          expect(await (await fetch(url)).json()).toMatchObject({
-            threadGeneration: 3,
-            effort: "low",
-            adaptive: true,
-          });
-        }
+        const change = { instanceId: "openai-codex", model: DEFAULT_BRAIN_MODEL, effort: "low" };
+        const refused = await fetch(url, { method: "PATCH", body: JSON.stringify(change) });
+        expect(refused.status).toBe(400);
       } finally {
         socket.close();
         await runtime.close();
         ledger.close();
       }
+      ledger = openLedger("brain");
     }
+    ledger.close();
   });
 
-  test("a previously bound T3 successor uses high without rewriting its pin", async () => {
+  test("a session on another model than the one in Settings keeps its own effort", async () => {
     const { fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("t3");
     const id = "previously-used";
@@ -4220,57 +4168,15 @@ describe("brain driver", () => {
       const url = `http://127.0.0.1:${runtime.port}/v1/sessions/${id}/operator-model`;
       expect(await (await fetch(url)).json()).toMatchObject({
         model: "gpt-6.3-astra",
-        effort: "high",
-        efforts: ["low", "medium", "high", "xhigh", "max"],
+        effort: "low",
       });
       control.send(task(id, control.epoch, "continue", "Continue locally"));
       await until(() => outcomes(ledger, id).length === 1);
       expect(fixture.requests.at(-1)).toMatchObject({
         model: "gpt-6.3-astra",
-        reasoningEffort: "high",
+        reasoningEffort: "low",
       });
       expect(ledger.operatorBindingHistory(id)).toEqual(history);
-    } finally {
-      control.close();
-      await runtime.close();
-      ledger.close();
-    }
-  });
-
-  test("only the paired Android owner can update idle Brain effort", async () => {
-    const deviceId = crypto.randomUUID();
-    const { fixture, openLedger, start } = await daemonParts((request) => ({
-      kind: "device",
-      deviceId: request.headers.has("x-other") ? "other" : deviceId,
-    }));
-    const ledger = openLedger("t3");
-    enrollPhone(ledger, deviceId);
-    ledger.startSessionConnection("phone", "openai", "android", SETTINGS, deviceId);
-    const { runtime } = await start(ledger);
-    const control = await connect(runtime.port!, "phone", { type: "resume", owner: "android" });
-    const url = `http://127.0.0.1:${runtime.port}/v1/sessions/phone/operator-model`;
-    const patch = (effort: string, headers?: HeadersInit) =>
-      fetch(url, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({
-          instanceId: "openai-codex",
-          model: DEFAULT_BRAIN_MODEL,
-          effort,
-          expectedThreadGeneration: 2,
-        }),
-      });
-    try {
-      expect((await patch("low", { "x-other": "1" })).status).toBe(403);
-      expect(await (await fetch(url)).json()).toMatchObject({ effort: "high" });
-      expect((await patch("medium")).status).toBe(200);
-      fixture.holdUntilDisconnect("Working");
-      const sent = fixture.nextRequest();
-      control.send({ ...task("phone", control.epoch, "c1", "Working"), source: "android" });
-      await sent;
-      expect(fixture.requests.at(-1)?.reasoningEffort).toBe("medium");
-      expect((await patch("high")).status).toBe(400);
-      expect(ledger.brainEffort("phone")).toBe("medium");
     } finally {
       control.close();
       await runtime.close();
@@ -4699,23 +4605,6 @@ describe("brain driver", () => {
     try {
       const bound = await connect(runtime.port!, "voice-bound");
       controls.push(bound);
-      const modelUrl = `http://127.0.0.1:${runtime.port}/v1/sessions/voice-bound/operator-model`;
-      const changeEffort = (effort: string) =>
-        fetch(modelUrl, {
-          method: "PATCH",
-          body: JSON.stringify({
-            instanceId: FIREWORKS_PROVIDER,
-            model: FIREWORKS_1017_MODEL,
-            effort,
-            expectedThreadGeneration: 1,
-          }),
-        });
-      expect((await changeEffort("medium")).status).toBe(400);
-      expect(await (await changeEffort("max")).json()).toMatchObject({
-        model: FIREWORKS_1017_MODEL,
-        effort: "max",
-        efforts: ["none", "low", "high", "max"],
-      });
       bound.send(task("voice-bound", bound.epoch, "c2", "What colour?"));
       await until(() => completed("voice-bound") === 2);
       expect(ledger.operatorBinding("voice-bound")).toEqual(boundBinding);
@@ -4762,10 +4651,10 @@ describe("brain driver", () => {
         ]),
       ).toEqual([
         [FIREWORKS_1017_MODEL, "low", true],
-        [FIREWORKS_1017_MODEL, "max", true],
+        [FIREWORKS_1017_MODEL, "low", true],
         [FIREWORKS_BRAIN_MODEL, "low", false],
         [FIREWORKS_BRAIN_MODEL, "low", false],
-        [FIREWORKS_BRAIN_MODEL, "high", false],
+        [FIREWORKS_BRAIN_MODEL, "low", false],
       ]);
       expect(codex.requests).toHaveLength(0);
     } finally {

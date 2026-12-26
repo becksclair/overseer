@@ -587,6 +587,9 @@ type Look = {
   queued?: string;
   /** A question whose text cannot be read. */
   unreadable?: string;
+  /** When the thread last changed, and since when its approvals wait. */
+  changed?: string;
+  asked?: string;
   /** The questions cannot be listed. */
   unlistable?: boolean;
   movedTo?: T3MovedTo;
@@ -607,18 +610,21 @@ const threadActivity = (threadId: string, look: Look) => ({
     pendingRequestCount: look.counted ?? 0,
     ...(look.movedTo && { movedTo: look.movedTo }),
     archived: look.archived ?? false,
+    updatedAt: look.changed,
   },
   items: [
     ...(look.approvals ?? []).map((itemId) => ({
       itemId,
       type: "approval_request",
       status: "in_progress",
+      updatedAt: look.asked,
       runId: look.run ?? "run",
     })),
     ...(look.helperApprovals ?? []).map((itemId) => ({
       itemId,
       type: "approval_request",
       status: "in_progress",
+      updatedAt: look.asked,
       runId: null,
     })),
     ...(look.lastItem ? [{ itemId: look.lastItem, type: "command_execution" }] : []),
@@ -775,6 +781,64 @@ describe("what a watched thread needs always reaches the owner", () => {
       ["waiting_approval"],
     ]);
     expect(await watchThread(database).see(second, second, second)).toEqual([[], [], []]);
+  });
+
+  describe("an approval that is counted before its item is there", () => {
+    const [counted, listed] = [
+      { counted: 1, lastItem: "command", changed: "12:01" },
+      { counted: 1, approvals: ["push"], asked: "12:01", changed: "12:02" },
+    ];
+
+    test("is told once, and stays open until it is answered", async () => {
+      using database = watchDatabase();
+      const { see, watcher } = watchThread(database);
+      expect(await see(counted, counted)).toEqual([[], ["waiting_approval"]]);
+      const open = watcher.openRequests();
+      expect(await see(listed)).toEqual([[]]);
+      expect(watcher.openRequests()).toEqual(open);
+      // The same after a restart.
+      const later = watchThread(database);
+      expect(await later.see(listed, { ...listed, approvals: [] })).toEqual([[], []]);
+      expect(later.watcher.openRequests()).toEqual(open);
+      expect(await later.see({})).toEqual([[]]);
+      expect(later.watcher.openRequests()).toEqual([]);
+    });
+
+    test("is not told again if its item comes after a restart", async () => {
+      using database = watchDatabase();
+      await watchThread(database).see(counted, counted);
+      expect(await watchThread(database).see(listed)).toEqual([[]]);
+    });
+
+    test("stays the same one when they ask for the watch again", async () => {
+      using database = watchDatabase();
+      const { ask, see, watcher } = watchThread(database, { once: false });
+      await see(counted, counted);
+      const open = watcher.openRequests();
+      const { requests } = await ask({ ...counted, lastItem: "output of a helper" });
+      expect(requests).toEqual(["waiting_approval"]);
+      expect(watcher.openRequests()).toEqual(open);
+      expect(await see(listed)).toEqual([[]]);
+    });
+
+    test("does not hide one that was asked for since", async () => {
+      using database = watchDatabase();
+      const next = { ...listed, asked: "12:02" };
+      expect(await watchThread(database).see(counted, counted, next, next)).toEqual([
+        [],
+        ["waiting_approval"],
+        ["waiting_approval"],
+        [],
+      ]);
+    });
+
+    test.each([false, true])("is told once to whoever asks for a watch (%s)", async (isWatched) => {
+      using database = watchDatabase();
+      const { ask, see } = watchThread(database, { isWatched });
+      if (isWatched) await see({});
+      expect((await ask(counted)).requests).toEqual(["waiting_approval"]);
+      expect(await see(listed, listed)).toEqual([[], []]);
+    });
   });
 
   test("an approval without an item belongs to its run", async () => {

@@ -10,7 +10,7 @@ import { command } from "./brain-driver-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { type Call, send, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -150,6 +150,8 @@ async function mac() {
 /** What the last call started with of the jobs. */
 const tasks = ({ realtime }: Awaited<ReturnType<typeof mac>>) =>
   realtime.created.at(-1)!.contextSnapshot!.tasks;
+const alerted = ({ alerts }: Awaited<ReturnType<typeof mac>>) =>
+  alerts().map(({ summary }) => summary);
 /** A job of a call failed after it. */
 async function failed(sources?: "kept-out") {
   const at = await mac();
@@ -205,6 +207,50 @@ describe("a job that ends without a result after its call", () => {
     await at.settled();
     expect(at.alerts()).toMatchObject([{ job: { status: "failed" } }]);
   });
+});
+
+describe.each(["on a call", "in the chat"])("an answer to a job asked for %s", (where) => {
+  const KILN = "The kiln is free on Thursday from two to six.";
+  /** The job also left a message with a worker, which waits for the owner's okay. */
+  async function besideCard() {
+    const at = await mac();
+    const id = await at.desk.upload("menu.txt", "Menu");
+    const [name, args] = send("Ana", `overseer-file:${id}`);
+    const steps: Step[] = [[name, { ...args, wait: false }], { says: KILN }];
+    if (where === "on a call") {
+      await at.desk.say("menu", "This is the menu", [id], []);
+      await at.settled();
+      for (const { itemId } of at.alerts()) at.ledger.phoneErrands.removeInboxItem(itemId);
+      await at.call();
+      const ends = await at.delegate(steps);
+      await at.hangUp();
+      await ends();
+    } else await at.desk.say("kiln", "Send Ana the menu, and when is the kiln free?", [id], steps);
+    return { at, card: await at.desk.card() };
+  }
+
+  test.each(["approve", "deny"] as const)(
+    "reaches them once while a card of it waits, which still works (%s)",
+    async (decision) => {
+      const { at, card } = await besideCard();
+      await until(() => at.alerts().length > 0);
+      expect(alerted(at)).toEqual([KILN]);
+      const inChat = () =>
+        at.ledger
+          .replay("mac", 0)
+          .events.filter(({ type, payload }) =>
+            type === "AssistantTurnFinal" ? (payload as { text: string }).text === KILN : false,
+          );
+      expect(inChat()).toHaveLength(1);
+      expect(at.received).toEqual([]);
+
+      at.desk.approve(card, decision);
+      await at.settled();
+      expect(at.received).toHaveLength(decision === "approve" ? 1 : 0);
+      expect(alerted(at).filter((summary) => summary.includes(KILN))).toEqual([KILN]);
+      expect(inChat()).toHaveLength(1);
+    },
+  );
 });
 
 describe("a job of an earlier call that ends during this one", () => {

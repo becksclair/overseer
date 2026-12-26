@@ -296,14 +296,16 @@ describe("a result from outside", () => {
     expect(reopened.toolOutputs.at(-1)).toBe(full!);
   });
 
-  test("counts as outside text for authority when only its stub is left", async () => {
-    await ask("Plan", ["own_plan"]);
+  test("counts as outside text for the request that read it, also when only its stub is left", async () => {
     await read();
-    await ask("Plan again", ["own_plan"]);
-    await restart();
-    await ask("Plan once more", ["own_plan"]);
-    const isTold = untrusted.map((sources) => !!sources?.includes("whatsapp"));
-    expect(isTold).toEqual([false, false, true, true]);
+    const continues = `prompt-${prompts}`;
+    for (const isRestarted of [false, true]) {
+      if (isRestarted) await restart();
+      untrusted = [];
+      await ask(`Plan something else (${prompts})`, ["own_plan"]);
+      await ask(`Go on (${prompts})`, ["own_plan"], { continues });
+      expect(untrusted.map((sources) => !!sources?.includes("whatsapp"))).toEqual([false, true]);
+    }
   });
 
   test("does not change what the thread says it answered", async () => {

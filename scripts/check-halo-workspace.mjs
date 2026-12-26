@@ -25,6 +25,7 @@ import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
 import { proveNothingIsLost } from "./halo-nothing-is-lost.mjs";
 import {
   proveCallCards,
+  proveChatHead,
   proveCallsWithOthers,
   proveChatSearch,
   proveDesktopKeysAndBriefs,
@@ -276,6 +277,12 @@ try {
     proveOnDesktop(proveCardAlert, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsInView, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsAnywhere, "desktop-narrow", { width: 420, height: 640 }),
+    proveOnDesktop(proveChatHead([1194, 834], [880, 700], [420, 640]), "desktop", {
+      width: 1194,
+      height: 834,
+    }),
+    provePlace(proveChatHead([393, 852], [360, 740]), "phone", { width: 393, height: 852 }),
+    provePlace(proveChatHead([1194, 834], [834, 1194]), "ipad", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop-narrow", { width: 420, height: 640 }),
     ...[proveWithRemoval, proveNothingIsLost, proveCardsAnywhere].flatMap((prove) => [

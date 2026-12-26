@@ -44,15 +44,15 @@ If it is unclear, nothing is stopped or added to. Kate gets the list and asks, a
 
 ## What else depends on the single slot
 
-| Invariant                    | Rests today on                                                           | With two lanes                                                                                                                  |
-| ---------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| At most one send per request | The atomic claim. The index only keeps the slot single.                  | The claim stays. The index and the check for held rows become one per lane.                                                     |
-| A Cancel hits only its task  | The slot holds until an interrupt is answered                            | One slot per lane, found by task ID. Safe because the threads differ.                                                           |
-| Recovery                     | One recovered task, one `settling` row, one subscription                 | Each lane recovers alone, in the present order. One that cannot settle blocks only itself.                                      |
-| `node_repl`                  | One kernel per session. The check for untrusted data looks at the thread | One kernel per lane. In a shared one, `work` could use what `chat` had read from outside unnoticed, and a reset would end both. |
-| Mac control                  | `slot.free`, one grant, one spoken run                                   | Only `work` can hold the grant, so there is still one driver. Turning it off leaves the chat alone.                             |
-| Approvals                    | The card belongs to the current task of the session                      | The card belongs to its task and holds up only that lane. One is shown at a time. One approval still covers one exact effect.   |
-| Memory and forgetting        | Capture position, withheld state and cuts belong to a generation         | Unchanged, as a generation is still one thread. A secret read in either one withholds the session. Clearing a source cuts both. |
+| Invariant                    | Rests today on                                                            | With two lanes                                                                                                                  |
+| ---------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| At most one send per request | The atomic claim. The index only keeps the slot single.                   | The claim stays. The index and the check for held rows become one per lane.                                                     |
+| A Cancel hits only its task  | The slot holds until an interrupt is answered                             | One slot per lane, found by task ID. Safe because the threads differ.                                                           |
+| Recovery                     | One recovered task, one `settling` row, one subscription                  | Each lane recovers alone, in the present order. One that cannot settle blocks only itself.                                      |
+| `node_repl`                  | One kernel per session. The check for untrusted data looks at the request | One kernel per lane. In a shared one, `work` could use what `chat` had read from outside unnoticed, and a reset would end both. |
+| Mac control                  | `slot.free`, one grant, one spoken run                                    | Only `work` can hold the grant, so there is still one driver. Turning it off leaves the chat alone.                             |
+| Approvals                    | The card belongs to the current task of the session                       | The card belongs to its task and holds up only that lane. One is shown at a time. One approval still covers one exact effect.   |
+| Memory and forgetting        | Capture position, withheld state and cuts belong to a generation          | Unchanged, as a generation is still one thread. A secret read in either one withholds the session. Clearing a source cuts both. |
 
 ## What changes where
 
@@ -68,7 +68,7 @@ If it is unclear, nothing is stopped or added to. Kate gets the list and asks, a
 A thread stays pinned to its model. A change starts a new thread in the same lane:
 
 - **History.** It gets the last compaction summary and, for what came after, the prompts as they were sent and the finished answers. Whole prompts, because they also hold what she was told of helpers, cards and other sessions, and what the thread has is not told again. Tool calls and reasoning stay behind, because another provider cannot read them. A note from the daemon says which calls were made and how they ended, so she does not repeat them. Cutting a withdrawn source already does this.
-- **What limits her.** Source labels, the withheld state and `untrustedSources` move along. The last is worked out from recorded tool results, which the new thread lacks, so `node_repl` and standing instructions would open up again. It is saved with the first record, as a cut already does.
+- **What limits her.** Source labels and the withheld state move along. `untrustedSources` does not: outside text counts only for the request that read it, and none goes on in another thread.
 - **What is still open.** The plan, helpers with what she was told of them, coding jobs, answered cards, phone errands, reminders and results for the next call move along. In the old generation she could neither hear of them nor instruct them.
 
 All of it is saved in one transaction with the new binding (`continued-thread.ts`), so after a crash either the old or the new thread is current. Deletion covers both. Turns of the old thread that memory has not saved yet are still saved from there.

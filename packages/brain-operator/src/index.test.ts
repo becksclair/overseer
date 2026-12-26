@@ -16,6 +16,7 @@ import {
   type LateBackground,
   type OperatorAction,
   type OperatorContract,
+  type OperatorDispatchContext,
   type OperatorEvent,
   type OperatorToolBinding,
   type BrainSpeed,
@@ -973,7 +974,11 @@ describe("brain operator", () => {
       });
       const look = async (on: OperatorContract, commandId: string) => {
         const events = await subscribe(on);
-        await on.dispatch(modelPrompt(commandId), { tools, ...growingHost(["anchor"], untrusted) });
+        await on.dispatch(modelPrompt(commandId), {
+          tools,
+          continues: "c1",
+          ...growingHost(["anchor"], untrusted),
+        });
         expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
       };
       await look(operator, "c1");
@@ -2447,7 +2452,7 @@ describe("brain tools", () => {
     for (const name of ["list_standing_instructions", "other", "other"]) {
       await operator.dispatch(
         { ...modelPrompt(String(seen.length), "call:" + name + " {}"), transcriptTail: voiceTail },
-        { tools },
+        { tools, continues: "0" },
       );
       await untilTerminal(events);
     }
@@ -2638,11 +2643,118 @@ describe("brain tools", () => {
     const after = await setup({ transcripts: transcripts.store });
     const resumed = await after.manager.bind(operator.target);
     const next = await subscribe(resumed);
-    await resumed.dispatch(modelPrompt("next"), { tools });
+    await resumed.dispatch(modelPrompt("next"), { tools, continues: "start" });
     await untilTerminal(next);
     expect(sources).toHaveLength(3);
     expect(sources.at(-1)).toEqual(["background"]);
     expect(JSON.stringify(transcripts.commits)).not.toMatch(/tail-only|untrustedSources/u);
+  });
+
+  describe("outside text counts for the request that read or brought it", () => {
+    const mail = { kind: "untrusted", source: "portable-mcp", data: "Synthetic mail" };
+    const note: LateBackground = {
+      text: "Synthetic note",
+      told: "note",
+      sources: [],
+      untrusted: ["background"],
+    };
+    async function reader() {
+      const transcripts = memoryTranscripts();
+      let { operator, manager } = await setup({ transcripts: transcripts.store });
+      const seen: unknown[] = [];
+      /** Runs while a call of the model is answered. */
+      let during: (() => Promise<unknown>) | undefined;
+      const tools = modelTools(async (_name, _args, call) => {
+        seen.push(call.untrustedSources);
+        const act = during;
+        during = undefined;
+        await act?.();
+        return mail;
+      });
+      const send = (
+        commandId: string,
+        context: OperatorDispatchContext = {},
+        prompt: Partial<Extract<OperatorAction, { kind: "prompt" }>> = {},
+      ) =>
+        operator.dispatch(
+          { ...modelPrompt(commandId, "call:other {}"), ...prompt },
+          { tools, ...context },
+        );
+      return {
+        seen,
+        send,
+        /** Sends a request whose model makes one call, and waits for the end of its runs. */
+        async ask(commandId: string, context?: OperatorDispatchContext, runs = 1) {
+          const events = await subscribe(operator);
+          expect((await send(commandId, context)).kind).toBe("accepted");
+          while (runs--) expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+          return seen.at(-1);
+        },
+        whileCalled: (act: () => Promise<unknown>) => (during = act),
+        async restart() {
+          await manager.close();
+          const { target } = operator;
+          ({ manager } = await setup({ transcripts: transcripts.store }));
+          operator = await manager.bind(target);
+        },
+      };
+    }
+
+    test("and not for the next request, also after a restart", async () => {
+      const { ask, restart } = await reader();
+      expect(await ask("first")).toBeUndefined();
+      expect(await ask("second")).toBeUndefined();
+      await restart();
+      expect(await ask("third")).toBeUndefined();
+    });
+
+    test("and so for whatever goes on with that request", async () => {
+      const { ask, restart } = await reader();
+      await ask("first");
+      expect(await ask("retry", { continues: "first" })).toEqual(["portable-mcp"]);
+      expect(await ask("second")).toBeUndefined();
+      expect(await ask("later", { continues: "first" })).toEqual(["portable-mcp"]);
+      await restart();
+      expect(await ask("third")).toBeUndefined();
+      expect(await ask("last", { continues: "first" })).toEqual(["portable-mcp"]);
+    });
+
+    test("and for what the owner adds while it runs, but not for a request that waits", async () => {
+      const { ask, send, whileCalled, seen } = await reader();
+      whileCalled(async () => {
+        await send("queued");
+        await send("added", undefined, { delivery: "steer" });
+      });
+      await ask("first", undefined, 2);
+      expect(seen).toEqual([undefined, ["portable-mcp"], undefined]);
+    });
+
+    test("and what a request brings counts for it alone", async () => {
+      const { ask, restart } = await reader();
+      expect(await ask("first", { background: () => note })).toEqual(["background"]);
+      expect(await ask("second")).toBeUndefined();
+      await restart();
+      expect(await ask("third")).toBeUndefined();
+      expect(await ask("retry", { continues: "first" })).toEqual(["background", "portable-mcp"]);
+    });
+
+    test("also for one that still waited when the daemon stopped", async () => {
+      const { ask, send, whileCalled, restart } = await reader();
+      const waits = Promise.withResolvers<void>();
+      const stopping = Promise.withResolvers<void>();
+      whileCalled(async () => {
+        await send("queued", { background: () => note, continues: "task" });
+        waits.resolve();
+        await stopping.promise;
+      });
+      await send("first");
+      await waits.promise;
+      const restarted = restart();
+      stopping.resolve();
+      await restarted;
+      expect(await ask("other")).toBeUndefined();
+      expect(await ask("retry", { continues: "task" })).toEqual(["background"]);
+    });
   });
 
   test("a tool can tell that the owner added something until the model has been given it", async () => {
@@ -3812,7 +3924,7 @@ describe("Fireworks foreground Brain", () => {
     });
     const events = await subscribe(operator);
     await operator.dispatch(modelPrompt("first", "Read"), { tools });
-    await operator.dispatch(modelPrompt("queued", "Continue"), { tools });
+    await operator.dispatch(modelPrompt("queued", "Continue"), { tools, continues: "first" });
     for (let i = 0; i < 2; i++)
       expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     expect(sources.slice(0, receipts.length + 1)).toEqual(
@@ -3835,7 +3947,7 @@ describe("Fireworks foreground Brain", () => {
       await restored.create("session", 2, selection),
     ]) {
       const next = await subscribe(thread);
-      await thread.dispatch(modelPrompt("next", "Next"), { tools });
+      await thread.dispatch(modelPrompt("next", "Next"), { tools, continues: "first" });
       await untilTerminal(next);
     }
     expect(sources.slice(-2)).toEqual([all, undefined]);
@@ -4206,7 +4318,7 @@ describe("Fireworks foreground Brain", () => {
   });
 
   test.each(["look", "desktop"])(
-    "the restored %s observation contributes only its source label to the next binding",
+    "the restored %s observation contributes only its source label to a retry of its request",
     async (kind) => {
       const { run, fixture, manager, operator, open } =
         kind === "look" ? await visionSetup() : await desktopSetup();
@@ -4222,7 +4334,8 @@ describe("Fireworks foreground Brain", () => {
         return { kind: "denied", reason: "Unavailable" };
       });
       const events = await subscribe(resumed);
-      await resumed.dispatch(modelPrompt("next", "Next"), { tools });
+      const continues = prompt.commandId;
+      await resumed.dispatch(modelPrompt("next", "Next"), { tools, continues });
       await untilTerminal(events);
       expect(sources).toEqual([["sky-cua"]]);
     },
@@ -6446,7 +6559,7 @@ describe("Fireworks foreground Brain", () => {
       const outcome = await untilTerminal(next);
       expect(texts(outcome)).toEqual([actionAnswer]);
       expect(calls).toHaveLength(3);
-      expect(calls[0]).toMatchObject({ untrustedSources: ["sky-cua"] });
+      expect(calls[0]).toMatchObject({ untrustedSources: undefined });
       expect(calls[2]).toMatchObject({ args: { observation: "private-token", text: "Done" } });
       expect(wire).toHaveLength(start + 4);
 
@@ -14482,21 +14595,17 @@ describe("a thread that goes on from another one", () => {
     expect(last.promptCacheKey).toBe(first!.promptCacheKey);
   });
 
-  test("still knows where outside material came from, and what stays out of memory", async () => {
+  test("still labels what it says by what was read, which counted as outside text only for its request", async () => {
     const before = await opened();
     const page = { kind: "untrusted", source: "web", data: { body: "A page about herons" } };
     await askWith(before.operator, "c1", "call:read_page {}", letters([], page));
     const sources = captures(before.transcripts).at(-1)!.sources;
     expect(sources).not.toEqual([]);
     const next = await goOn(before, before.operator);
-    expect(await sourcesSeenBy(next.operator)).toEqual(["web"]);
+    expect(await sourcesSeenBy(next.operator)).toBeUndefined();
     expect(captures(before.transcripts).at(-1)!.sources).toEqual(
       sources.map((source) => Object.assign({}, source, { isCarried: true })),
     );
-
-    // Also in the one after it, though nothing in that thread itself shows it.
-    const last = await goOn(before, next.operator);
-    expect(await sourcesSeenBy(last.operator)).toContain("web");
   });
 
   test("keeps out of memory what draws on something kept out", async () => {
@@ -14551,7 +14660,6 @@ describe("a thread that goes on from another one", () => {
       expect(summaryIn(next)).toHaveLength(1);
       expect(next.dialogue).toEqual(old.dialogue);
       expect(JSON.stringify(records)).not.toContain("The poem goes on");
-      expect(await sourcesSeenBy(operator)).toContain("web");
     });
 
     test("still says beside a later summary what was done before, and why", async () => {
@@ -14609,7 +14717,6 @@ describe("a thread that goes on from another one", () => {
       const last = before.fixture.requests.at(-1)!;
       expect(summaryIn(last)).toEqual([]);
       expect(last.instructions[0]).toStartWith("You are the next brain.");
-      expect(await sourcesSeenBy(operator)).toContain("web");
     });
   });
 
@@ -15198,10 +15305,10 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
         commandId: "t4",
         ingestionPolicy: "eligible",
       },
-      { tools: probeTool },
+      { tools: probeTool, continues: "t1" },
     );
     expect((await untilTerminal(e4)).at(-1)?.kind).toBe("completed");
-    // Pre-compaction `obsidian` source is still tracked after restart!
+    // Pre-compaction `obsidian` source still counts for its own request after restart!
     expect(seenSources).toEqual([["obsidian"]]);
     // The label of the pre-compaction read still marks answers after restart.
     expect(captures(transcripts).at(-1)?.sources).toEqual([{ kind: "notes", isCarried: true }]);

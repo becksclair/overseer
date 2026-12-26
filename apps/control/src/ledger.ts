@@ -3269,68 +3269,6 @@ export class Ledger {
   }
 
   /**
-   * Run after legacy retirement, before dispatch recovery. The row is also the migration
-   * receipt, so later choices (including low) win forever. Preserve both the original settings
-   * snapshot and any thread's creation options, even for an already-used successor.
-   */
-  prepareBrainEfforts(): void {
-    this.transaction(() => {
-      this.database.exec(`
-        CREATE TABLE IF NOT EXISTS brain_generation_efforts (
-          session_id TEXT NOT NULL,
-          thread_generation INTEGER NOT NULL,
-          effort TEXT NOT NULL,
-          PRIMARY KEY (session_id, thread_generation),
-          FOREIGN KEY (session_id, thread_generation)
-            REFERENCES operator_thread_bindings (voice_session_id, thread_generation) ON DELETE CASCADE
-        ) STRICT;
-        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
-        SELECT b.voice_session_id, b.thread_generation, 'high'
-        FROM operator_thread_bindings b
-        JOIN operator_thread_bindings legacy ON legacy.voice_session_id = b.voice_session_id
-          AND legacy.thread_generation = b.predecessor
-          AND legacy.driver = 't3' AND legacy.status = 'superseded'
-        WHERE b.driver = 'brain' AND b.status = 'active'
-          AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions s
-            JOIN deletion_operations o USING (deletion_operation_id)
-            WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
-        ON CONFLICT (session_id, thread_generation) DO NOTHING;
-      `);
-    });
-  }
-
-  brainEffort(sessionId: string, lane: OperatorLane = "work"): string | undefined {
-    return this.database
-      .query<{ effort: string }, [string, OperatorLane]>(`
-        SELECT e.effort FROM brain_generation_efforts e
-        JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
-          AND b.thread_generation = e.thread_generation
-        WHERE e.session_id = ? AND b.lane = ? AND b.status = 'active' AND b.driver = 'brain'
-      `)
-      .get(sessionId, lane)?.effort;
-  }
-
-  setBrainEffort(sessionId: string, generation: number, effort: string): void {
-    this.transaction(() => {
-      this.assertSessionLifecycleIdleInside(sessionId, "Changing effort");
-      const current = this.operatorGeneration(sessionId);
-      if (current?.driver !== "brain" || current.threadGeneration !== generation)
-        throw new Error("Session changed. Reopen the effort picker.");
-      this.setEffortInside(sessionId, generation, effort);
-    });
-  }
-
-  private setEffortInside(sessionId: string, generation: number, effort: string): void {
-    this.database
-      .query(`
-        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
-        VALUES (?, ?, ?)
-        ON CONFLICT (session_id, thread_generation) DO UPDATE SET effort = excluded.effort
-      `)
-      .run(sessionId, generation, effort);
-  }
-
-  /**
    * The current generation of a session in one of its lanes, whether or not its thread exists yet.
    * The one for work is always there. Clients know the session by it.
    */
@@ -3562,8 +3500,7 @@ export class Ledger {
       sessionId,
       threadGeneration: from,
       lane,
-      effort,
-    }: { sessionId: string; threadGeneration: number; lane: OperatorLane; effort: string },
+    }: { sessionId: string; threadGeneration: number; lane: OperatorLane },
     continueRecords: ContinueRecords,
     bindingOf: (generation: OperatorGeneration) => OperatorBinding,
   ): OperatorGeneration {
@@ -3597,7 +3534,6 @@ export class Ledger {
       moveOpenWork(this.database, { ...moved, contextEpoch: begun.contextEpoch });
       if (!this.bindOperatorThread(bindingOf(begun)))
         throw new Error("The new thread could not be recorded");
-      this.setEffortInside(sessionId, begun.threadGeneration, effort);
       return begun;
     });
   }
@@ -5475,13 +5411,16 @@ export class Ledger {
 
   /** Whether the owner asked to cancel this task. */
   taskCancelRequested(sessionId: string, taskId: string): boolean {
-    return (
-      this.database
-        .query(
-          "SELECT 1 FROM operator_actions WHERE session_id = ? AND task_id = ? AND kind = 'abort' LIMIT 1",
-        )
-        .get(sessionId, taskId) !== null
-    );
+    return this.cancelRequestOf(sessionId, taskId) !== undefined;
+  }
+
+  /** The first command by which the owner asked to cancel this task. */
+  cancelRequestOf(sessionId: string, taskId: string): string | undefined {
+    return this.database
+      .query<{ command_id: string }, [string, string]>(
+        "SELECT command_id FROM operator_actions WHERE session_id = ? AND task_id = ? AND kind = 'abort' ORDER BY rowid LIMIT 1",
+      )
+      .get(sessionId, taskId)?.command_id;
   }
 
   /** A pending task, or a queued one while no other holds the slot of its lane, becomes dispatching. */
@@ -5632,8 +5571,10 @@ export class Ledger {
     draft: EventDraft,
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
     publish?: (event: EventEnvelope) => void,
+    /** Follows from the event but belongs to no task. Both are saved, or neither. */
+    beside?: EventDraft,
   ): EventEnvelope {
-    const committed = this.transaction(() => {
+    const { committed, follows } = this.transaction(() => {
       const dispatch = this.taskDispatch(commandId);
       if (!dispatch) throw new Error(`Unknown task dispatch ${commandId}`);
       if (["completed", "failed", "cancelled"].includes(dispatch.state)) {
@@ -5712,9 +5653,14 @@ export class Ledger {
             );
         }
       }
-      return event;
+      return {
+        committed: event,
+        follows:
+          beside && this.appendEventInside(dispatch.sessionId, session.connection_epoch, beside),
+      };
     });
     publish?.(committed);
+    if (follows) publish?.(follows);
     return committed;
   }
 

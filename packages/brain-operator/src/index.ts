@@ -167,6 +167,7 @@ export {
   ollamaCloudCatalog,
 } from "./ollama-cloud.ts";
 export { ANTHROPIC_PROVIDER, anthropicAmbientSettings, anthropicCatalog } from "./anthropic.ts";
+export { outsideSources } from "./source-labels.ts";
 export {
   BrainSignInError,
   brainOptInSteps,
@@ -1494,7 +1495,8 @@ class BrainOperator implements OperatorContract {
   readonly #eligible = new Set<string>();
   /** What the background, files and speech in each prompt count as when a tool asks. */
   readonly #untrusted = new Map<string, ReadonlySet<string>>();
-  readonly #sources = new Set<string>();
+  /** Whose outside text a tool call has to answer for. */
+  #outsideText = new OutsideText();
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
   #isChat: OperatorDispatchContext["isChat"];
   #transcript: Batch["transcript"];
@@ -1820,10 +1822,7 @@ class BrainOperator implements OperatorContract {
     this.#trustTier = restored?.allMessages.length
       ? recordedTrustTier(restored.allMessages[0], this.#nonce)
       : initialTrustTier;
-    if (this.#trustTier === "external_phone") {
-      this.#sources.add(PHONE_CALLER_SOURCE);
-      this.#drawnOn.add("kept-out");
-    }
+    if (this.#trustTier === "external_phone") this.#drawnOn.add("kept-out");
     this.#agent.subscribe((event) => this.#onAgentEvent(event));
     if (!restored?.allMessages.length) {
       const system = this.#agent.state.messages[0];
@@ -2317,10 +2316,7 @@ class BrainOperator implements OperatorContract {
           ...(listed || attachments ? [[{ kind: "files" as const }]] : []),
           ...(tail ? [asCarried(action.transcriptTail?.sources ?? "unknown")] : []),
         ]);
-        if (effectiveTrustTier === "external_phone") {
-          this.#sources.add(PHONE_CALLER_SOURCE);
-          this.#drawnOn.add("kept-out");
-        }
+        if (effectiveTrustTier === "external_phone") this.#drawnOn.add("kept-out");
         const idle = !this.#running;
         const reading: Reading = {
           request,
@@ -2333,6 +2329,7 @@ class BrainOperator implements OperatorContract {
           // An idle thread starts the run in the same record, so the receipt and the run agree.
           this.#record("admission", {
             commandId,
+            request,
             eligible,
             ...(isOwnText && { ownTextOf: request }),
             ...(untrusted.has("background") && { background: true }),
@@ -2384,6 +2381,7 @@ class BrainOperator implements OperatorContract {
           if (batch.transcript) this.#transcript = batch.transcript;
           this.#drawnOn.add(this.#sourcesOf(message));
           this.#answering.add(request);
+          this.#outsideText.join(request);
           this.#agent.steer(message);
           this.#steered.set(message, { tools: runTools, reading });
         } else this.#queued.push(batch);
@@ -2516,7 +2514,7 @@ class BrainOperator implements OperatorContract {
     this.#isChat = isChat;
     this.#transcript = transcript;
     this.#attachments = attachments;
-    if (attachments) this.#sources.add("background");
+    this.#outsideText.begin(reading.request);
     this.#batched = false;
     this.#pendingReviews.clear();
     this.#turns = 0;
@@ -2906,8 +2904,9 @@ class BrainOperator implements OperatorContract {
         if (message.role === "user") this.#drawnOn.add(this.#sourcesOf(message));
         this.#drawnOn.add(messageSources(message));
         if (message.role === "user" && commandId)
-          for (const source of this.#untrusted.get(commandId) ?? []) this.#sources.add(source);
-        rememberSource(this.#sources, message, this.#nonce);
+          for (const source of this.#untrusted.get(commandId) ?? [])
+            this.#outsideText.current.add(source);
+        rememberSource(this.#outsideText.current, message, this.#nonce);
         if (observation && message.role === "toolResult" && message.isError) {
           this.#internalThrowInMessageEnd = true;
           throw new Error("Window observation is unavailable");
@@ -3628,7 +3627,9 @@ class BrainOperator implements OperatorContract {
   }
 
   #untrustedSources() {
-    const sources = new Set(this.#sources);
+    const sources = new Set(this.#outsideText.current);
+    // A caller's thread is theirs from the first word to the last.
+    if (this.#trustTier === "external_phone") sources.add(PHONE_CALLER_SOURCE);
     if (this.#transcript) sources.add("transcript");
     if (this.#batched) sources.add("batch");
     return sources.size ? Object.freeze([...sources]) : undefined;
@@ -3774,14 +3775,8 @@ class BrainOperator implements OperatorContract {
 
   #rememberSources(restored: ReturnType<typeof restore>) {
     for (const message of restored.abandonedDesktop) this.#abandonedDesktop.add(message);
-    this.#sources.clear();
-    if (this.#trustTier === "external_phone") {
-      this.#sources.add(PHONE_CALLER_SOURCE);
-      this.#drawnOn.add("kept-out");
-    }
-    for (const source of restored.untrusted) this.#sources.add(source);
-    for (const source of restored.removedSources) addSource(this.#sources, source);
-    for (const message of restored.allMessages) rememberSource(this.#sources, message, this.#nonce);
+    if (this.#trustTier === "external_phone") this.#drawnOn.add("kept-out");
+    this.#outsideText = restored.outsideText;
   }
 
   /**
@@ -3822,13 +3817,14 @@ class BrainOperator implements OperatorContract {
       for (const { commandId, message } of restored.undelivered) {
         this.#trackMessage(message);
         if (restored.desktop.has(commandId)) this.#abandonedDesktop.add(message);
-        for (const source of restored.untrustedOf(commandId)) this.#sources.add(source);
         const told = restored.toldOf(commandId);
         if (told !== undefined) {
           this.#told.set(commandId, told);
           tellings.set(message, [told]);
         }
-        rememberSource(this.#sources, message, this.#nonce);
+        const outside = restored.outsideTextOf(commandId);
+        for (const source of restored.untrustedOf(commandId)) outside.add(source);
+        rememberSource(outside, message, this.#nonce);
         this.#drawnOn.add(restored.sourcesOf(commandId));
         this.#drawnOn.add(messageSources(message));
       }
@@ -4218,6 +4214,37 @@ class ResultsInFull {
       taken.set(message, { ...message, content: [{ type: "text", text }] });
     }
     return taken;
+  }
+}
+
+/**
+ * The names of the outside text that each request brought or read. An addition and a retry go on
+ * with their request. What the context only still holds from another one does not count, because
+ * the owner has asked for something else since.
+ */
+class OutsideText {
+  readonly #requests = new Map<string, Set<string>>();
+  /** That of the request that runs, or of the last one that did. */
+  current = new Set<string>();
+
+  of(request: string) {
+    const names = this.#requests.get(request) ?? new Set();
+    this.#requests.set(request, names);
+    return names;
+  }
+
+  begin(request: string | undefined) {
+    this.current = request === undefined ? new Set() : this.of(request);
+  }
+
+  /**
+   * What the owner adds to a running request is part of it, also if it goes on by itself later. A
+   * restart does not restore this. It needs none, because an addition names the request it goes on
+   * with.
+   */
+  join(request: string) {
+    for (const name of this.of(request)) this.current.add(name);
+    this.#requests.set(request, this.current);
   }
 }
 
@@ -4997,8 +5024,9 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
 /**
  * What a new thread begins with that goes on from this one, for instance with another model. It has
  * the last summary and the prompts and finished answers since. Another provider can read neither
- * tool calls nor reasoning, so of those it has only which calls were made and how they ended. What
- * limits the old thread limits the new one. Memory has these messages from the old one.
+ * tool calls nor reasoning, so of those it has only which calls were made and how they ended. The
+ * source labels go along. The outside text that a request read does not, because it counts for that
+ * request alone, and none goes on in another thread. Memory has these messages from the old one.
  *
  * `placeOf` says how many of the new records there are before what the old thread read after its
  * first `count` records: none if the summary can hold it.
@@ -5025,10 +5053,6 @@ export function continuedRecords(
   const first = compaction ? firstKept(compaction, allMessages) : 1;
   const covered = allMessages.slice(1, first);
   const abandoned = new Set(restored.abandonedDesktop);
-  const sources = new Set<string>();
-  for (const source of [...restored.untrusted, ...restored.removedSources])
-    addSource(sources, source);
-  for (const message of allMessages) rememberSource(sources, message, known);
   // Its first record has the same of the thread that it went on from itself.
   const begun = JSON.parse(records[0]!.payload) as Begun;
   const summarized = new Set([
@@ -5049,7 +5073,6 @@ export function continuedRecords(
     providerSessionId: crypto.randomUUID(),
     removed: {
       labels: restored.drawnOn.current,
-      sources: [...sources],
       calls: [...summarized].map((name) => ({ id: "", name })),
       areSummarized: true,
     } satisfies Removed,
@@ -5197,7 +5220,9 @@ function restore(
     isHelper || onRecord || eligible.has(commandId)
       ? (promptSources.get(commandId) ?? (onRecord ? [] : "unknown"))
       : "kept-out";
-  const removedSources: string[] = [];
+  const outsideText = new OutsideText();
+  /** The request that each prompt belongs to, by its command. */
+  const requests = new Map<string, string>();
   let cutOff: CutOff | undefined;
   let approved: string | undefined;
   let runs = 0;
@@ -5234,13 +5259,15 @@ function restore(
     for (const message of allMessages.slice(runStart))
       if (message.role !== "system") abandonedDesktop.push(message);
   };
+  const outsideTextOf = (commandId: string) => outsideText.of(requests.get(commandId) ?? commandId);
   const deliver = (
     message: AgentMessage,
     commandId: unknown,
-    { isUntold = false, isCarried = false } = {},
+    { isUntold = false, isCarried = false, outside = outsideText.current } = {},
   ) => {
     if (!allMessages.length) nonce = recordedNonce(message);
     allMessages.push(message);
+    rememberSource(outside, message, nonce);
     drawnOn.add(messageSources(message));
     inFull.add(message, nonce);
     if (typeof commandId !== "string") {
@@ -5250,6 +5277,7 @@ function restore(
     }
     consumed.add(commandId);
     delivered.add(commandId);
+    for (const source of untrusted.get(commandId) ?? []) outside.add(source);
     if (!isUntold && toldWith.has(commandId)) {
       told.set(commandId, toldWith.get(commandId));
       tellings.set(message, [toldWith.get(commandId)]);
@@ -5267,6 +5295,7 @@ function restore(
     openRunTook = commandIds;
     lastPromptId = commandIds.at(-1);
     drawnOn.carry();
+    outsideText.begin(reading.request);
     for (const [message, stub] of inFull.begin(reading)) stubs.set(message, stub);
     for (const id of commandIds) consumed.add(id);
   };
@@ -5278,7 +5307,7 @@ function restore(
     if (removed) {
       if (removed.personal) drawnOn.add("kept-out");
       drawnOn.add(fromStored(removed.labels ?? []));
-      removedSources.push(...(removed.sources ?? []));
+      for (const source of removed.sources ?? []) addSource(outsideText.current, source);
       for (const call of (!removed.areSummarized && removed.calls) || [])
         trace.calls.push({ outcome: "unknown", ...call });
       if (removed.isStopped) trace.isStopped = true;
@@ -5334,6 +5363,7 @@ function restore(
           ownTextOf: payload.ownTextOf as string | undefined,
         });
         historyBefore.set(commandId, history.length);
+        if (typeof payload.request === "string") requests.set(commandId, payload.request);
         if (payload.eligible === true) eligible.add(commandId);
         if (payload.desktop === true) desktop.add(commandId);
         if (payload.told !== undefined) toldWith.set(commandId, payload.told);
@@ -5428,7 +5458,10 @@ function restore(
           }
           settleTrace();
           origins.set(item.message, { record: index + 1, commandId: item.commandId });
-          deliver(item.message, item.commandId, { isUntold: item.untold });
+          deliver(item.message, item.commandId, {
+            isUntold: item.untold,
+            outside: outsideTextOf(item.commandId),
+          });
         }
         for (const id of waiting) consumed.add(id);
         if (!payload.runOpen) run = [];
@@ -5483,11 +5516,11 @@ function restore(
     desktop,
     abandonedDesktop,
     eligible,
-    untrusted: new Set([...delivered].flatMap((id) => untrusted.get(id) ?? [])),
     untrustedOf: (commandId: string) => untrusted.get(commandId) ?? [],
     told,
     toldOf: (commandId: string) => toldWith.get(commandId),
-    removedSources,
+    outsideText,
+    outsideTextOf,
     drawnOn,
     sourcesOf,
     cutOff,

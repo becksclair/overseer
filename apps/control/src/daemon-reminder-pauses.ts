@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { ReminderMoveCard, ReminderPause } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { displayableTitle, namedZone, reminderDueAt } from "./daemon-reminder-creates.ts";
+import { displayableTitle, namedZone, reminderDueAt } from "./reminder-input.ts";
 import {
   cardHolder,
   cardLifetime,

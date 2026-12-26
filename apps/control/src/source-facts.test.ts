@@ -17,7 +17,6 @@ import { task } from "./brain-driver-fixture.ts";
 import { brainSubagentToolNames, BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { connectorEventToolNames } from "./connector-event-tools.ts";
 import { contextPointerToolNames } from "./context-pointer-peek.ts";
-import { createReminderTool } from "./daemon-reminder-creates.ts";
 import { daemonPolicyToolNames } from "./daemon-tool-policy.ts";
 import { deviceTools } from "./device-tools.ts";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
@@ -323,7 +322,6 @@ test("it is known of every tool whether it searches something of the owner's", (
     ...(["android", "desktop"] as const).flatMap((owner) =>
       deviceTools(owner, true).map(({ name }) => name),
     ),
-    createReminderTool.name,
     saveReminderTool.name,
     "draft_message",
     showInConversation.name,

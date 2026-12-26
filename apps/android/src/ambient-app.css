@@ -362,76 +362,11 @@ button:active:not(:disabled) {
 .chat-drawer:not([data-open="true"]) #unlock-phone-call {
   display: none;
 }
-#phone-inbox-root {
-  position: absolute;
-  top: calc(var(--grip-height, 2.75rem) + 0.35rem);
-  right: max(0.75rem, env(safe-area-inset-right));
-  z-index: 26;
-  width: min(38rem, calc(100% - 1.5rem));
-  bottom: 0.65rem;
-  pointer-events: none;
-}
-#phone-inbox-root[hidden],
-#phone-inbox-root:empty,
-.chat-drawer[data-open="false"] #phone-inbox-root:not(:has(.phone-inbox-arrival)) {
-  display: none;
-}
-.chat-drawer[data-open="false"] #phone-inbox-root {
-  inset-block: auto calc(100% + 0.6rem);
-  width: auto;
-}
-.chat-drawer[data-open="true"]:has(.phone-inbox-preview) .thread-feed {
-  margin-top: 3.75rem;
-}
-#phone-inbox-root .phone-inbox-drawer-mount {
-  justify-items: end;
-}
-#phone-inbox-root .phone-inbox-drawer__trigger,
-#phone-inbox-root .phone-inbox-drawer {
-  pointer-events: auto;
-}
-.chat-drawer[data-open="true"]:not([data-mode="split"]) .plan-checklist-host {
-  top: 4px;
-  left: max(0.75rem, env(safe-area-inset-left));
-  right: auto;
-  max-height: calc(100% - 8px);
-  overflow: auto;
-  scrollbar-width: none;
-}
-.chat-drawer:not([data-mode="split"]) .plan-checklist[data-collapsed] {
-  max-width: calc(50vw - 3.25rem);
-}
-.chat-drawer__title {
-  top: 4px;
-}
-.chat-drawer[data-open="true"]:not([data-mode="split"]):has(#search-chat:not([hidden])) {
-  .plan-checklist-host:has([data-collapsed]) {
-    left: calc(max(0.75rem, env(safe-area-inset-left)) + 0.4rem + 44px);
-  }
-  .plan-checklist[data-collapsed] {
-    max-width: calc(50vw - 3.65rem - 44px);
-  }
-}
 .chat-drawer[data-open="true"]:not([data-mode="split"]) #unlock-phone-call {
   position: static;
   flex: none;
   align-self: flex-start;
   margin: 0 var(--drawer-content-left) 0.35rem;
-}
-.chat-drawer[data-open="true"]:not([data-mode="split"]):not(:has(.phone-inbox-preview))
-  #phone-inbox-root {
-  top: 4px;
-}
-#phone-inbox-root .phone-inbox-drawer__trigger {
-  min-width: 44px;
-  min-height: 44px;
-  justify-content: center;
-}
-@media (max-width: 380px) {
-  #phone-inbox-root .phone-inbox-drawer__trigger-label {
-    position: absolute;
-    clip-path: inset(50%);
-  }
 }
 .chat-drawer__content {
   --drawer-content-left: max(0.7rem, env(safe-area-inset-left));
@@ -549,13 +484,6 @@ button:active:not(:disabled) {
   color: var(--t3-danger-foreground);
   background: var(--t3-danger);
 }
-#operator-picker-root {
-  display: flex;
-  align-items: center;
-  align-self: end;
-  height: var(--composer-row-height, 2.5rem);
-}
-
 .panel-backdrop {
   position: fixed;
   inset: 0;
