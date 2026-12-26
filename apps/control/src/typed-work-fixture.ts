@@ -73,6 +73,13 @@ export async function startTypedWork(
   const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     await mayStart;
+    if (given.startsWith("Write ")) {
+      const message = JSON.stringify({ text: given.slice("Write ".length), proof: "v1" });
+      const code = `return await tools.messenger.send_message(${message});`;
+      return JSON.stringify(
+        await (tools as OperatorToolBinding).invoke("codemode", { code }, { toolCallId: "write" }),
+      );
+    }
     const call = { to: given, caption: "Here", media: { mime_type: "text/plain" } };
     const { prompt } = workers.at(-1)!;
     const [original, photo] = [/overseer-file:[^ ]+/, /overseer-file:[^ ]+-photo/].map((ref) =>
@@ -323,6 +330,12 @@ export async function startTypedWork(
 export const send = (to: string, reference: string): Call => [
   "spawn_agent",
   { task_name: "Send a file", message: to, plugins: ["messenger"], files: [reference] },
+];
+
+/** Has a worker send Nora a message with exactly this text, once the owner approves it. */
+export const write = (text: string): Call => [
+  "spawn_agent",
+  { task_name: "Write to Nora", message: `Write ${text}`, plugins: ["messenger"] },
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do. */

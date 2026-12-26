@@ -5,6 +5,7 @@ import type { LocalClock } from "../owner-clock.ts";
 import type {
   ApprovedSender,
   MessageApprovalScreen,
+  MessageOnCard,
   PluginApprovalChange,
 } from "../plugin-approvals.ts";
 
@@ -61,6 +62,10 @@ export interface ControlPrompts {
     change: PluginApprovalChange & { onlyHere?: boolean },
     toSay?: "no card" | "new card",
   ) => string;
+  /** What the message on a waiting card says. Each part is on one line, behind its label. */
+  readonly approvalCardText: (change: PluginApprovalChange, message: MessageOnCard) => string;
+  /** That she may not be told what it says. */
+  readonly approvalCardUnseen: (change: PluginApprovalChange) => string;
   /** Goes ahead of a result whose author did not know yet what came of a card. */
   readonly olderThanCardBrief: string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
@@ -321,6 +326,21 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}.${before}`;
       }
     }),
+  approvalCardText: ({ plugin, to }, { subject, text, plainText }) =>
+    [
+      `The message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)} on the approval card, as the owner sees it there. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
+      ...(subject === undefined ? [] : [`- (its subject) ${JSON.stringify(subject)}`]),
+      `- (its text) ${JSON.stringify(text)}`,
+      ...(plainText === undefined
+        ? []
+        : [`- (its plain-text version, which says something else) ${JSON.stringify(plainText)}`]),
+    ].join("\n"),
+  approvalCardUnseen: (change) =>
+    withQuotedNames(
+      [change.plugin, namedOn(change)],
+      (plugin, name) =>
+        `You have not seen what the message ${change.to ? `to ${name} ` : ""}through ${plugin} on the approval card says. It can differ from what you told them.`,
+    ),
   olderThanCardBrief:
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   blockedSendNote: (senders, screen) => {

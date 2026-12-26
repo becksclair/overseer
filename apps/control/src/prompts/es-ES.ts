@@ -1,4 +1,11 @@
-import { canBeRepeat, namedOn, quotedNames, withQuotedNames, type ControlPrompts } from "./en.ts";
+import {
+  canBeRepeat,
+  namedOn,
+  quotedLabel,
+  quotedNames,
+  withQuotedNames,
+  type ControlPrompts,
+} from "./en.ts";
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -150,6 +157,21 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}.${before}`;
       }
     }),
+  approvalCardText: ({ plugin, to }, { subject, text, plainText }) =>
+    [
+      `El mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)} de la tarjeta, tal como se ve en ella. Quien lo escribió puede no haber tenido las palabras que tú le dijiste a la usuaria, así que puede ser distinto de esas.`,
+      ...(subject === undefined ? [] : [`- (su asunto) ${JSON.stringify(subject)}`]),
+      `- (su texto) ${JSON.stringify(text)}`,
+      ...(plainText === undefined
+        ? []
+        : [`- (su versión en texto sin formato, que dice otra cosa) ${JSON.stringify(plainText)}`]),
+    ].join("\n"),
+  approvalCardUnseen: (change) =>
+    withQuotedNames(
+      [change.plugin, namedOn(change)],
+      (plugin, name) =>
+        `No has visto lo que dice el mensaje ${change.to ? `para ${name} ` : ""}por ${plugin} de la tarjeta. Puede ser distinto de lo que le dijiste a la usuaria.`,
+    ),
   olderThanCardBrief:
     "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   blockedSendNote: (senders, screen) => {

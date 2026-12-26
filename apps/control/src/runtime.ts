@@ -168,7 +168,11 @@ import {
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
-import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
+import {
+  cameToNothing,
+  type MessageOnCard,
+  type PluginApprovalChange,
+} from "./plugin-approvals.ts";
 import {
   drawsOnOutside,
   type HeardElsewhere,
@@ -1445,6 +1449,14 @@ const from = (...kinds: SourceKind[]): SourceLabel[] => kinds.map((kind) => ({ k
 /** The same for what a call is told without a turn having asked for it. */
 const given = (...kinds: SourceKind[]) => asCarried(from(...kinds));
 
+/** The work of a helper, as something that a call can be told of. */
+const helperPiece = (sessionId: string, id: string): Opened => ({
+  pointerId: id,
+  parentSessionId: sessionId,
+  kind: "subagent",
+  refId: id,
+});
+
 const surroundingSources = (surroundings: CallSurroundings | undefined): Sources[] => [
   surroundings?.location ? from("location") : [],
   surroundings?.weather ? from("location", "web") : [],
@@ -2135,6 +2147,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
+    /** The approval cards of which it was given what their message says. */
+    cardTexts?: Set<string>;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -3895,13 +3909,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const keys = items.map(({ key }) => key);
     if (source === "episodes") return recapPieces(ledger.database, keys);
     // What a helper was given counts, and it has no pointer yet while it works.
-    if (source === "results")
-      return keys.map((id) => ({
-        pointerId: id,
-        parentSessionId: sessionId,
-        kind: "subagent",
-        refId: id,
-      }));
+    if (source === "results") return keys.map((id) => helperPiece(sessionId, id));
     return [];
   };
   const recentWeather = (fix: CallLocality) => {
@@ -7594,6 +7602,58 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
     }));
   };
+  /** What the message on a card draws on, if she may be told what it says. */
+  const sourcesOnCard = ({ message, ...card }: PluginApprovalChange) => {
+    if (!message || service.isWithheldTask(card.sessionId, card.taskId)) return;
+    const sources = joinSources([
+      recordedSources(ledger.database, card.sessionId, card.taskId),
+      ...(message.author ? [message.author.sources] : []),
+    ]);
+    return areNamed(sources) ? sources : undefined;
+  };
+  /**
+   * Gives the call what the message on a waiting card says, once for each connection, or says that
+   * she has not seen it.
+   */
+  const tellCardText = (
+    change: PluginApprovalChange,
+    message: MessageOnCard,
+    connection: OpenAiConnection,
+  ) => {
+    const { sessionId, threadGeneration, approvalId } = change;
+    const prompts = controlPrompts(sessionLocale(sessionId));
+    const call = { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId };
+    const sources = sourcesOnCard(change);
+    if (!sources) {
+      options.openAiRealtime?.noteWatch?.({
+        ...call,
+        key: `approval-card-text:${approvalId}`,
+        brief: prompts.approvalCardUnseen(change),
+        sources: recordedSources(ledger.database, sessionId, change.taskId),
+        restsOn: { tasks: [change.taskId] },
+        bare: true,
+      });
+      return;
+    }
+    if (connection.cardTexts?.has(approvalId)) return;
+    (connection.cardTexts ??= new Set()).add(approvalId);
+    options.openAiRealtime?.addBackground?.({
+      ...call,
+      brief: prompts.approvalCardText(change, message),
+      trust: "untrusted",
+      sources,
+      restsOn: {
+        tasks: [change.taskId],
+        pieces: message.author ? [helperPiece(sessionId, message.author.agentId)] : [],
+      },
+      volatile: true,
+      isCurrent: () =>
+        openAiConnections.get(sessionId) === connection &&
+        ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration &&
+        service.isCardOpen(change) &&
+        sourcesOnCard(change) !== undefined,
+    });
+  };
   /** Tells the call that is up of a card, and what came of it. */
   const noteApprovalCard = (change: PluginApprovalChange) => {
     const connection = openAiConnections.get(change.sessionId);
@@ -7622,7 +7682,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         },
       }),
     });
-    if (isTold) service.cardToldOnCall(change, callIdForUsage(connection));
+    if (!isTold) return;
+    service.cardToldOnCall(change, callIdForUsage(connection));
+    if (change.message) tellCardText(change, change.message, connection);
   };
   /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
   const recallApprovalCards = (sessionId: string, connection: OpenAiConnection) => {
@@ -9098,6 +9160,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 };
                 delete nextConnection.pointerSnapshot;
                 delete nextConnection.deliveredPeeks;
+                delete nextConnection.cardTexts;
                 if (call.replacedProviderSessionId) {
                   closedOpenAiCalls.set(call.replacedProviderSessionId, {
                     connectionEpoch: owner.connectionEpoch,
@@ -9150,6 +9213,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (!analysisSwap && !recoveringMediaConnection)
                 recallApprovalCards(sessionId, connection);
+              // It has the note of a card from before, and not what the message on it says.
+              if (recoveringMediaConnection || analysisSwap === "exit")
+                service.retellWaitingCard(sessionId);
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))

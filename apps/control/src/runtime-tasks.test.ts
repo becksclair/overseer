@@ -920,7 +920,14 @@ describe("sending work back to the operator", () => {
 
           // A second card before she could say it: the owner's tap was not on that one.
           const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
-          await until(() => openAiRealtime.watched.length === 4);
+          const cards = () =>
+            openAiRealtime.watched.filter((note) => note.key.startsWith("approval-card:"));
+          await until(() => cards().length === 4);
+          // What the new one says is given to her only if nothing keeps it out.
+          const isUnseen = openAiRealtime.watched.some((note) =>
+            note.brief.startsWith("You have not seen what the message"),
+          );
+          expect(isUnseen).toBe(isKeptOut);
           expect(toSay!()).toMatch(
             /^Nothing was sent through this card.*new card.*not answered yet/u,
           );
