@@ -3,7 +3,16 @@ import type { LateBackground } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { readCleared } from "./call-limits.ts";
-import { ContextPointerStore, pointerSources, scrubOwnerPointerText } from "./context-pointers.ts";
+import {
+  ContextPointerStore,
+  isNamedRecap,
+  isUntrustedPointerTrust,
+  pointerSources,
+  recapOrigin,
+  scrubOwnerPointerText,
+  scrubPointerText,
+  type ContextPointer,
+} from "./context-pointers.ts";
 import { readSharedTurns, type SharedTurn } from "./conversation-history.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import {
@@ -502,6 +511,9 @@ const readLegs = (database: Database, conversationId: string): Leg[] =>
     `)
     .all(conversationId);
 
+const wordsOf = ({ trust, summary }: ContextPointer) =>
+  isUntrustedPointerTrust(trust) ? scrubPointerText(summary) : scrubOwnerPointerText(summary);
+
 /** The recaps of the calls in a stretch of time, newest first, with one more than are told. */
 function recapsIn(database: Database, readerId: string, { from, to }: Stretch) {
   if (!tableExists(database, "call_episode_summaries")) return [];
@@ -519,13 +531,10 @@ function recapsIn(database: Database, readerId: string, { from, to }: Stretch) {
       const pointer = store.getVisiblePointer(readerId, id);
       if (!pointer) return [];
       const sources = pointerSources(pointer);
-      // One that holds outside text is opened inside a fence, so only its handle is given.
-      return {
-        pointer,
-        at,
-        sources,
-        isGiven: pointer.trust === "owner_memory" && areNamed(sources),
-      };
+      // What it draws on outside is named beside it and counts as `background` for the thread.
+      const isGiven =
+        isNamedRecap(pointer) || (pointer.trust === "owner_memory" && areNamed(sources));
+      return { pointer, at, sources, isGiven };
     });
 }
 
@@ -629,7 +638,7 @@ export function readSaidElsewhere(
             .slice(0, MAX_RECAPS)
             .map(
               ({ pointer, at, isGiven }) =>
-                `- ${pointer.pointerId}, ${clock.day(at)}, ${clock.time(at)}${isGiven ? `: ${scrubOwnerPointerText(pointer.summary).replaceAll(/-{3,}/gu, "-")}` : " (open it to read its recap)"}`,
+                `- ${pointer.pointerId}, ${clock.day(at)}, ${clock.time(at)}${isGiven ? `${recapOrigin(pointer)}: ${wordsOf(pointer).replaceAll(/-{3,}/gu, "-")}` : " (open it to read its recap)"}`,
             ),
           ...(recaps.length > MAX_RECAPS
             ? [`- ${recaps.length - MAX_RECAPS} more, which search_pointers finds.`]

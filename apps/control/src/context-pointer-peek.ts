@@ -13,8 +13,10 @@ import {
   contextPointerKindSchema,
   extractFtsTerms,
   foldPointerSearchText,
+  isNamedRecap,
   isUntrustedPointerTrust,
   pointerSources,
+  recapOrigin,
   scorePointerRelationshipBoost,
   scoreRecentTurnsAgainstPointer,
   scrubOwnerPointerText,
@@ -543,7 +545,8 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       }
     }
     const isLent = pointer.parentSessionId !== input.parentSessionId;
-    if ((isLent || !allowUntrusted) && isUntrustedPointerTrust(trust)) continue;
+    if (((isLent && !isNamedRecap(pointer)) || !allowUntrusted) && isUntrustedPointerTrust(trust))
+      continue;
     const salience = computePointerSalience(pointer, nowMs, salienceConfig);
     const match = scoreUtteranceAgainstPointer(utterance, pointer, salience.tier);
     const matchedFields = new Set(match.matchedFields);
@@ -640,7 +643,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
 
     const loops =
       pointer.openLoops.length > 0 ? ` Open loops: ${pointer.openLoops.join("; ")}.` : "";
-    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${pointer.title} — ${pointer.summary}${loops}`;
+    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}]${recapOrigin(pointer)} ${pointer.title} — ${pointer.summary}${loops}`;
 
     let excerpt: string;
     let fenceNonce: string | undefined;

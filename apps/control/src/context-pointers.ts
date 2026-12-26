@@ -1361,15 +1361,34 @@ function untrustedTagFor(trust: ContextPointerTrust): string {
   return "";
 }
 
+/**
+ * A recap of a call with the owner that says what it draws on. Naming that tells more than calling
+ * the whole recap untrusted. It is still opened inside a fence.
+ */
+export const isNamedRecap = ({ kind, trust, sources }: ContextPointer): boolean =>
+  (kind === "episode" || kind === "live_fork") &&
+  trust !== "fenced_phone_caller" &&
+  sources !== undefined &&
+  areNamed(sources);
+
+const kindsOf = (sources: Sources) =>
+  [...new Set(areNamed(sources) ? sources.map(({ kind }) => kind) : [])].join(", ");
+/** What follows the words of a recap that draws on something outside. */
+export const recapOrigin = (pointer: ContextPointer): string => {
+  const kinds = isNamedRecap(pointer) && pointer.sources && kindsOf(pointer.sources);
+  return kinds ? ` (from ${kinds})` : "";
+};
+
 function formatHotPointerLine(
   pointer: ContextPointer,
   options: {
     locale: VoiceLocale;
     extraSecrets?: readonly string[];
   },
+  note = recapOrigin(pointer),
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
-  const tag = untrustedTagFor(pointer.trust);
+  const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
   const title = untrusted
     ? scrubPointerText(pointer.title, {
         extraSecrets: options.extraSecrets,
@@ -1394,7 +1413,7 @@ function formatHotPointerLine(
   const loopSuffix = loops.length > 0 ? ` ${loopLabel}: ${loops.join("; ")}.` : "";
   const forkBadge =
     pointer.forkable && pointer.providerSessionId && !untrusted ? " (forkable)" : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${tag}${title} — ${summary}${loopSuffix}${forkBadge}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${tag}${title} — ${summary}${loopSuffix}${note}${forkBadge}`;
 }
 
 function formatWarmPointerLine(
@@ -1406,7 +1425,7 @@ function formatWarmPointerLine(
   },
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
-  const tag = untrustedTagFor(pointer.trust);
+  const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
   const age = formatRelativeAge(pointer.lastTouchedAt, options.nowMs, options.locale);
   const title = untrusted
     ? scrubPointerText(pointer.title, {
@@ -1420,7 +1439,7 @@ function formatWarmPointerLine(
       : cleanOwnerLine(pointer.openLoops[0], 72, options.extraSecrets)
     : undefined;
   const tail = firstLoop ? ` — ${firstLoop}` : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer)}`;
 }
 
 function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line: string): string {
@@ -1444,6 +1463,7 @@ const READ_WITH_PEEK = "Read with peek_context";
 /** A pointer without its words. They are read only inside a fence, with peek_context. */
 export const pointerHandle = (pointer: ContextPointer): ContextPointer => ({
   ...pointer,
+  sources: undefined,
   title: pointer.kind,
   summary: READ_WITH_PEEK,
   openLoops: [],
@@ -1506,13 +1526,13 @@ function titledLines(
   { summary, ...pointer }: ContextPointer,
   options: Parameters<typeof formatHotPointerLine>[1],
 ): string[] {
-  const sources = pointerSources(pointer);
-  const kinds = [...new Set(areNamed(sources) ? sources.map(({ kind }) => kind) : [])].join(", ");
+  const kinds = kindsOf(pointerSources(pointer));
   const note = ` (${pointer.updatedAt.slice(0, 10)}${kinds && `; from ${kinds}`})`;
   const line = (words: string) =>
     formatHotPointerLine(
       { ...pointer, summary: words, openLoops: [], forkable: false },
       options,
+      "",
     ).replace(/ — $/u, "") + note;
   return [line(summary), line("")];
 }
@@ -1875,15 +1895,21 @@ export class ContextPointerStore {
    * every read, because a Reset, a deletion or a revoked phone takes effect at once. The two are
    * read one after the other, so that a long history never crowds out the session's own pointers.
    *
-   * With `onlyTrusted`, the others lend only what is the owner's own memory. Anything else would make
-   * a call private, which nobody asked for when the daemon looks by itself.
+   * With `isUnasked`, the others lend only what is the owner's own memory and recaps that say what
+   * they draw on. Anything else would make a call private, or end what memory keeps of it, which
+   * nobody asked for when the daemon looks by itself.
    */
-  #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
+  #scopes(sessionId: string, { isUnasked = false } = {}): PointerScope[] {
     // What the owner cleared is closed to their own session too. And a recap that was written
     // before what it holds was found to be kept out is given to nobody, which its labels also say
     // of the recaps that were stored before that rule.
     const recapped = hasSourceLabels(this.#database)
       ? `AND NOT (cp.kind IN ('episode', 'live_fork') AND cp.sources IS '"kept-out"')`
+      : "";
+    // As `isNamedRecap`.
+    const named = hasSourceLabels(this.#database)
+      ? ` OR (cp.kind IN ('episode', 'live_fork') AND cp.trust = 'untrusted_external'
+          AND cp.sources LIKE '[%')`
       : "";
     const own = {
       join: "",
@@ -1901,7 +1927,7 @@ export class ContextPointerStore {
     const shared = {
       join: "CROSS JOIN conversation_legs leg ON leg.session_id = cp.parent_session_id",
       where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}
-        ${recapped} ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
+        ${recapped} ${isUnasked ? `AND (cp.trust = 'owner_memory'${named})` : ""}`,
       params: [conversationId, sessionId],
     };
     return [own, shared];
@@ -2381,7 +2407,7 @@ export class ContextPointerStore {
       if (t) exactRefs.add(t);
     }
 
-    const scopes = this.#scopes(parentSessionId, { onlyTrusted: options.quick });
+    const scopes = this.#scopes(parentSessionId, { isUnasked: options.quick });
     const findMatches = (expression: string, ofKind: typeof kinds, limit: number) =>
       scopes.map((scope) =>
         this.#queryFtsCandidates(scope, expression, ofKind, limit, { quick: options.quick }),

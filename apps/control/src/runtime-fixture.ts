@@ -398,10 +398,11 @@ export const openAiCall = (
   server: Server,
   method: "POST" | "DELETE",
   call: { connectionEpoch: unknown } & Record<string, unknown>,
+  headers: Record<string, string> = {},
 ) =>
   fetch(`http://127.0.0.1:${server.port}/v1/openai/calls`, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({
       sessionId: "voice-1",
       ...(method === "POST" ? { sdp: "v=0\r\n" } : {}),
