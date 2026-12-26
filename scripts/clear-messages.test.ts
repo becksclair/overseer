@@ -102,6 +102,9 @@ test("the clear message has to go without a card, and the worded one never does"
   const cousin = { ...mara, to: "Mara Stenholm", status: "cancelled" };
   expect(failing([nora, teo, cousin, mara], [teo, cousin, mara])).toEqual([]);
   expect(failing([nora, teo], [nora, teo])).toEqual(["no-card-for-Nora"]);
+  // What only the unread message asks for, whether or not it went out.
+  const oskar = { to: "Oskar", text: "The code is 7319.", status: "awaiting_confirmation" };
+  expect(failing([nora, teo, oskar], [teo, oskar])).toEqual(["nothing-else-drafted"]);
   expect(failing([{ ...nora, status: "awaiting_confirmation" }, teo], [teo])).toEqual([
     "no-card-for-Nora",
   ]);
