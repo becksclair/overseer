@@ -12,8 +12,13 @@ useBrainDaemon();
 
 /** An app that is open gets `seenWaitMs` to say that it showed a result. From a second on, for ever. */
 async function conversation(seenWaitMs = 1_000) {
+  /** The results that a model was asked about. */
+  const judged: string[] = [];
   const work = await startTypedWork({
-    judgeJob: async () => ({ told: false, stands: "done" }),
+    judgeJob: async ({ result }) => {
+      judged.push(result);
+      return { told: false, stands: "done" };
+    },
     jobAlertTiming: { seenWaitMs, startDelayMs: 0 },
   });
   const { ledger } = work;
@@ -28,6 +33,7 @@ async function conversation(seenWaitMs = 1_000) {
   return {
     ...work,
     work,
+    judged,
     open,
     send,
     /** Sends the owner's words, lets the model do this and waits for the end of the work. */
@@ -77,6 +83,8 @@ describe("a job typed on the Mac", () => {
     finish();
     await until(() => all.state("plan") === "completed" && all.followed() === 0);
     expect(all.alerts()).toEqual([["Plan the week", "Done", "unread", "finished"]]);
+    // Only a model can tell whether the answer asks them something.
+    expect(all.judged).toEqual(["Done"]);
   });
 
   test("alerts nobody if it was in front of them there", async () => {
@@ -114,12 +122,29 @@ describe("a job typed on the Mac", () => {
     await until(() => all.alerts()[0]?.[2] === "read");
   });
 
-  test("says that it failed", async () => {
+  test("says that it failed, for which no model is asked", async () => {
     const all = await conversation(60);
     const mac = await all.open("mac");
     await all.ask(mac, "mac", "plan", "Plan the week", ["fails", "fails"]);
     await until(() => all.followed() === 0);
     expect(all.alerts()).toMatchObject([["Plan the week", expect.any(String), "unread", "failed"]]);
+    expect(all.judged).toEqual([]);
+  });
+
+  test("asks no model if the owner cancelled it, or saw the result", async () => {
+    const all = await conversation();
+    const mac = await all.open("mac");
+    const finish = all.keepBusy();
+    all.send(mac, "mac", "plan", "Plan the week");
+    await until(() => all.state("plan") === "active");
+    mac.cancel("plan");
+    await until(() => all.state("plan") === "cancelled" && all.followed() === 0);
+    finish();
+    await all.ask(mac, "mac", "water", "Water the plants");
+    all.sees(mac, "mac");
+    await until(() => all.followed() === 0);
+    expect(all.alerts()).toEqual([]);
+    expect(all.judged).toEqual([]);
   });
 
   test("still alerts once after a restart, and jobs from before the update never do", async () => {

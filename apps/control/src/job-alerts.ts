@@ -175,6 +175,8 @@ export class JobAlerts {
     const stopped = terminal?.type === "TaskCancelled" && terminal.payload.reason;
     if (!terminal || (terminal.type === "TaskCancelled" && !stopped)) return settle();
 
+    const hasFailed = !!stopped || terminal.type === "TaskFailed";
+
     const workers = this.options.workers(sessionId, taskId);
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running) return;
@@ -189,17 +191,22 @@ export class JobAlerts {
     const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
-    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
     const cleared = readCleared(this.#database, sessionId);
+    const said = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared);
+    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared);
+    // Whether something was said about the outcome, or whether it asks the owner something, only a
+    // model can tell. Without words on a call, a failure leaves nothing to decide.
+    const isOpen = said.length > 0 || asked.length > 0 || later.length > 0 || !hasFailed;
+    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
     const verdict =
-      cleared.at >= since
+      cleared.at >= since || !isOpen
         ? undefined
         : await this.options.judge?.(
             {
               request: this.#request(row),
               result,
-              said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared),
-              asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
+              said,
+              asked,
               callPlaced: ledger.phoneErrands
                 .listErrands({ sessionId })
                 .some(({ createdAt }) => createdAt >= since),
@@ -213,11 +220,7 @@ export class JobAlerts {
     // They may have read it meanwhile.
     if (!later.length && this.#seenThrough(taskId) >= terminalSequence) return settle();
     const status =
-      verdict?.stands === "needs_decision"
-        ? "needs_decision"
-        : stopped || terminal.type === "TaskFailed"
-          ? "failed"
-          : "finished";
+      verdict?.stands === "needs_decision" ? "needs_decision" : hasFailed ? "failed" : "finished";
     settle(() =>
       this.#save(
         this.#subject(row),
