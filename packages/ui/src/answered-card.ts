@@ -3,16 +3,16 @@ export type StillUp = () => boolean;
 
 /** Follows the card that waits in one place of an app. */
 export function createAnsweredCard() {
-  let up: { id: string } | undefined;
+  let waiting: string | undefined;
+  /** Counts the cards that came to wait here, also one that comes back. */
+  let opening = 0;
   return {
-    /** Notes the card that waits there now. One that comes back later has lost what it showed. */
-    show(id: string | undefined) {
-      if (up?.id !== id) up = id === undefined ? undefined : { id };
-    },
-    /** Asked when an answer to the card of now goes out. */
-    stillUp(): StillUp {
-      const answered = up;
-      return () => answered !== undefined && answered === up;
+    /** Notes what waits there now. The rest belongs to what is rendered with it. */
+    show(id: string | undefined): { opening: number; stillUp: StillUp } {
+      if (id !== undefined && id !== waiting) opening += 1;
+      waiting = id;
+      const shown = opening;
+      return { opening, stillUp: () => waiting !== undefined && shown === opening };
     },
   };
 }

@@ -12,8 +12,8 @@ const { mountReminderPauseCard } = await import("./reminder-pause-card.tsx");
 beforeEach(() => roots.reset());
 
 type Card = (Record<string, unknown> & { state: string }) | null;
-/** Mounts a card of one kind and answers it as its buttons do. */
-type Place = { show(card: Card): void; answer(): StillUp };
+/** Mounts a card of one kind. `button` is what is on the screen now, and can be pressed later. */
+type Place = { show(card: Card): void; button(): () => StillUp };
 const rendered = () =>
   [...elementTree(roots.last().nodes.at(-1))].find(
     ({ props }) => "respond" in props || "actions" in props,
@@ -27,9 +27,12 @@ function approvals(mount: (host: HTMLElement, respond: never) => { show(card: ne
     const { show } = mount({} as HTMLElement, respond as never);
     return {
       show: (card) => show(card as never),
-      answer() {
-        void rendered().props.respond({}, "approve");
-        return stillUp;
+      button() {
+        const { respond: press } = rendered().props;
+        return () => {
+          void press({}, "approve");
+          return stillUp;
+        };
       },
     };
   };
@@ -41,9 +44,12 @@ function drafts(name: "respond" | "edit") {
     const { show } = mountDraftCard({} as HTMLElement, { respond: sends, edit: sends });
     return {
       show: (card) => show(card as never),
-      answer() {
-        void rendered().props.actions[name]({}, "send");
-        return stillUp;
+      button() {
+        const press = rendered().props.actions[name];
+        return () => {
+          void press({}, "send");
+          return stillUp;
+        };
       },
     };
   };
@@ -63,13 +69,18 @@ test.each<[string, () => Place, NonNullable<Card>, Card]>([
   const answered = () => {
     place.show(null);
     place.show(card);
-    return place.answer();
+    return place.button()();
   };
   const stays = answered();
   expect(stays()).toBe(true);
   // The daemon can send it once more, with a new warning for example.
   place.show({ ...card });
   expect(stays()).toBe(true);
+
+  // React can still have the old card on the screen when another one has come.
+  const press = place.button();
+  place.show(other);
+  expect(press()()).toBe(false);
 
   for (const next of [null, other, { ...card, state: "resolved" }]) {
     const gone = answered();
@@ -78,6 +89,30 @@ test.each<[string, () => Place, NonNullable<Card>, Card]>([
     // It comes back without what it had shown, and shows what goes wrong from then on.
     place.show(card);
     expect(gone()).toBe(false);
-    expect(place.answer()()).toBe(true);
+    expect(place.button()()()).toBe(true);
   }
+});
+
+/** What tells React, or a draft that stays for its text, that this is another opening. */
+const openingNow = () => {
+  const { key, props } = rendered();
+  return `${key} ${props.opening}`;
+};
+test.each([
+  ["an action", approvals(mountActionApprovalCard), one],
+  ["a pause", approvals(mountReminderPauseCard), one],
+  ["a new reminder", approvals(mountReminderCreateCard), one],
+  ["a moved reminder", approvals(mountReminderMoveCard), one],
+  ["a draft", drafts("respond"), written],
+])("the card of %s starts afresh when it comes back, and only then", (_, mount, card) => {
+  const place = mount();
+  place.show(card);
+  const first = openingNow();
+  for (const same of [{ ...card }, { ...card, state: "resolved" }]) {
+    place.show(same);
+    expect(openingNow()).toBe(first);
+  }
+  place.show(null);
+  place.show(card);
+  expect(openingNow()).not.toBe(first);
 });

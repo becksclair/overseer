@@ -662,14 +662,16 @@ export function mountActionApprovalCard(
   let approval: ActionApproval | null = null;
   function show(next: ActionApproval | null) {
     approval = next;
-    answered.show(next?.state === "pending" ? next.approvalId : undefined);
+    const { opening, stillUp } = answered.show(
+      next?.state === "pending" ? next.approvalId : undefined,
+    );
     host.hidden = next === null;
     root.render(
       next ? (
         <ActionApprovalCard
-          key={next.approvalId}
+          key={`${next.approvalId} ${opening}`}
           approval={next}
-          respond={(asked, decision) => respond(asked, decision, answered.stillUp())}
+          respond={(asked, decision) => respond(asked, decision, stillUp)}
           files={files}
         />
       ) : null,

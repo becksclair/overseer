@@ -104,14 +104,16 @@ export function mountReminderCreateCard(
   let create: Proposal | null = null;
   function show(next: Proposal | null) {
     create = next;
-    answered.show(next?.state === "pending" ? next.approvalId : undefined);
+    const { opening, stillUp } = answered.show(
+      next?.state === "pending" ? next.approvalId : undefined,
+    );
     host.hidden = next === null;
     root.render(
       next ? (
         <ReminderCreateCard
-          key={next.approvalId}
+          key={`${next.approvalId} ${opening}`}
           create={next}
-          respond={(asked, decision) => respond(asked, decision, answered.stillUp())}
+          respond={(asked, decision) => respond(asked, decision, stillUp)}
         />
       ) : null,
     );

@@ -174,14 +174,16 @@ export function mountReminderPauseCard(
   let pause: ReminderPause | null = null;
   function show(next: ReminderPause | null) {
     pause = next;
-    answered.show(next?.state === "pending" ? next.approvalId : undefined);
+    const { opening, stillUp } = answered.show(
+      next?.state === "pending" ? next.approvalId : undefined,
+    );
     host.hidden = next === null;
     root.render(
       next ? (
         <ReminderPauseCard
-          key={next.approvalId}
+          key={`${next.approvalId} ${opening}`}
           pause={next}
-          respond={(asked, decision) => respond(asked, decision, answered.stillUp())}
+          respond={(asked, decision) => respond(asked, decision, stillUp)}
         />
       ) : null,
     );

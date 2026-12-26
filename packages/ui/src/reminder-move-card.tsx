@@ -140,14 +140,16 @@ export function mountReminderMoveCard(
   let move: Proposal | null = null;
   function show(next: Proposal | null) {
     move = next;
-    answered.show(next?.state === "pending" ? next.approvalId : undefined);
+    const { opening, stillUp } = answered.show(
+      next?.state === "pending" ? next.approvalId : undefined,
+    );
     host.hidden = next === null;
     root.render(
       next ? (
         <ReminderMoveCard
-          key={next.approvalId}
+          key={`${next.approvalId} ${opening}`}
           move={next}
-          respond={(asked, decision) => respond(asked, decision, answered.stillUp())}
+          respond={(asked, decision) => respond(asked, decision, stillUp)}
         />
       ) : null,
     );

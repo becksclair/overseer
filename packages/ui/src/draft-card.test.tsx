@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { elementTree, recordRoots } from "./component-fixture.ts";
+import { elementTree, mountComponent, recordRoots } from "./component-fixture.ts";
 
 const roots = recordRoots();
 const { DraftCard, mountDraftCard, parseDraftEdit } = await import("./draft-card.tsx");
@@ -86,3 +86,53 @@ test("typed text outlasts the draft on this screen, and nothing outlasts signing
   expect(host.hidden).toBe(true);
   expect(shown()).toEqual([]);
 });
+
+test.each(["before", "after"])(
+  "a refusal that comes %s the draft is open again is not on it, and the typed text is",
+  async (when) => {
+    const refusals: (() => void)[] = [];
+    const edit = () =>
+      new Promise<void>((_, reject) => {
+        refusals.push(() => reject(new Error("Nothing was saved.")));
+      });
+    const card = mountComponent(
+      DraftCard,
+      { draft: pending, actions: { ...actions, edit }, opening: 1 } as Parameters<
+        typeof DraftCard
+      >[0],
+      { effects: true },
+    );
+    const button = (label: string) =>
+      [...elementTree(card.tree())].find(({ props }) => props.children === label)!;
+    const body = () => [...elementTree(card.tree())].findLast(({ type }) => type === "textarea")!;
+    const save = () => {
+      const form = [...elementTree(card.tree())].find(({ type }) => type === "form")!;
+      card.fire(form, "onSubmit", { preventDefault() {} });
+    };
+    const refuse = async (answer: number) => {
+      refusals[answer]!();
+      await card.settle();
+      card.render();
+    };
+    card.fire(button("Edit"), "onClick");
+    card.fire(body(), "onChange", { target: { value: "Typed here" } });
+    save();
+    expect(button("Save edits").props.disabled).toBe(true);
+
+    if (when === "before") await refuse(0);
+    card.setProps({ opening: 2 });
+    expect(card.markup()).not.toContain("Nothing was saved.");
+    expect(button("Save edits").props.disabled).toBe(false);
+    save();
+    expect(refusals).toHaveLength(2);
+    // It does not free the buttons of the answer that is under way now either.
+    if (when === "after") await refuse(0);
+    expect(card.markup()).not.toContain("Nothing was saved.");
+    expect(button("Save edits").props.disabled).toBe(true);
+    expect(body().props.value).toBe("Typed here");
+
+    await refuse(1);
+    expect(card.markup()).toContain("Nothing was saved.");
+    expect(button("Save edits").props.disabled).toBe(false);
+  },
+);
