@@ -31,6 +31,12 @@ export type UnheardAnswer = {
   atMs?: number;
   /** How many turns have ended since then. Endless once she may have told it out of sight. */
   turns?: number;
+  /** Live gave it a place, so she has read all of it. */
+  isRead?: true;
+  /** Live refused it, so she can neither have read nor told it. */
+  isRefused?: true;
+  /** The turn of theirs in which the judge was asked a last time whether she told it. */
+  askedIn?: object;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
   /** How often she was told that it is open. */
@@ -105,16 +111,24 @@ export class UnheardAnswers {
     this.#answers.set(id, answer);
   }
 
-  /** Live refused it, so it never reached her, and nobody has heard it. */
+  /** Live refused it, so it never reached her. She can still be told of it once. */
   refused(id: string): void {
     const answer = this.#answers.get(id);
-    if (answer?.result) answer.result.isUnheard = true;
-    this.#answers.delete(id);
+    if (!answer) return;
+    if (answer.result) answer.result.isUnheard = true;
+    answer.isRefused = true;
+    this.#giveUp(id, answer);
+  }
+
+  /** Nobody can tell any more whether they have heard it. If she knows that it is open, that is all. */
+  #giveUp(id: string, answer: UnheardAnswer): void {
+    if (isReminded(answer)) this.#answers.delete(id);
+    else answer.turns = Infinity;
   }
 
   placed(id: string, atMs: number): UnheardAnswer | undefined {
     const answer = this.#answers.get(id);
-    if (answer) answer.atMs = atMs;
+    if (answer) Object.assign(answer, { atMs, isRead: true });
     return answer;
   }
 
@@ -132,9 +146,7 @@ export class UnheardAnswers {
     for (const [id, answer] of this.#answers) {
       if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
       answer.turns = (answer.turns ?? 0) + count;
-      if (answer.turns <= visible) continue;
-      if (isReminded(answer)) this.#answers.delete(id);
-      else answer.turns = Infinity;
+      if (answer.turns > visible) this.#giveUp(id, answer);
     }
   }
 
@@ -210,6 +222,7 @@ export class UnheardAnswers {
   /** The voice model may have lost what it read, so each is told in full again. */
   forgetNotes(): void {
     for (const answer of this.#answers.values()) {
+      delete answer.isRead;
       delete answer.isNoted;
       delete answer.notes;
     }

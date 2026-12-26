@@ -1413,6 +1413,9 @@ const judgedTurns = ({ dialogue }: ActiveCall) => dialogue.slice(-MAX_DIALOGUE_T
 /** How many results one judgement takes. Each adds two questions to it. */
 const MAX_JUDGED = 8;
 
+/** How much of a result that she has read recalls it to her when it is let go. */
+const LAST_NOTE_CHARS = 300;
+
 /** A request that the voice model did not send itself. */
 const newProviderCallId = () => `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
 
@@ -3967,11 +3970,10 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     answers: readonly UnheardAnswer[],
     wording: (about: string) => string,
+    aboutOf = ({ about, isNoted }: UnheardAnswer) =>
+      isNoted ? clip(about, 150, openAiPrompts(call.locale).cutShort) : about,
   ): boolean {
-    const { cutShort } = openAiPrompts(call.locale);
-    const abouts = answers.map(({ about, isNoted }) =>
-      isNoted ? clip(about, 150, cutShort) : about,
-    );
+    const abouts = answers.map(aboutOf);
     const sources = joinSources(answers.map((answer) => answer.sources));
     const parts = splitText(abouts.join("\n"), APPEND_TOKENS - byteLength(wording("")));
     const last = parts.length - 1;
@@ -4042,15 +4044,33 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * No judge can tell any more whether she has told these, and she was never reminded of them. She
-   * may know it herself, so she reads that once, and nothing presses her to say it.
+   * The conversation no longer shows everything since these came, and she was never reminded of them.
+   * She may know herself whether she told them, so she reads that once, and nothing presses her to
+   * say it. The judge is asked first, since it may still see her telling one. That holds the note
+   * back for this turn at most. `isJudged` says that it has answered or failed.
    */
-  private noteUnreminded(call: ActiveCall, turn: OpenTurn): void {
+  private noteUnreminded(call: ActiveCall, turn: OpenTurn, isJudged = false): void {
+    if (!this.mayNoteIn(call, turn)) return;
     const answers = call.unheard.unreminded(judgedTurns(call).length);
-    if (!answers.length || !this.mayNoteIn(call, turn)) return;
-    const { maybeNotHeard } = openAiPrompts(call.locale).functionOutput;
-    if (this.noteAnswers(call, "thinking", answers, maybeNotHeard))
-      for (const answer of answers) call.unheard.letGo(answer);
+    const toAsk = answers.filter(({ isRefused, askedIn }) => !isRefused && !askedIn);
+    if (toAsk.length) {
+      for (const answer of toAsk) answer.askedIn = turn;
+      void this.judgeUnheard(call, toAsk, "last").then(() => this.noteUnreminded(call, turn, true));
+    }
+    const ready = answers.filter(
+      ({ isRefused, askedIn }) => isRefused || isJudged || askedIn !== turn,
+    );
+    if (!ready.length) return;
+    const { maybeNotHeard, startOfResult } = openAiPrompts(call.locale).functionOutput;
+    const named = ({ about, request, isRead, isNoted }: UnheardAnswer) =>
+      (isRead || isNoted) && about.length > LAST_NOTE_CHARS
+        ? startOfResult(
+            about.slice(0, LAST_NOTE_CHARS).trimEnd(),
+            request && clip(request, 150, ""),
+          )
+        : about;
+    if (this.noteAnswers(call, "thinking", ready, maybeNotHeard, named))
+      for (const answer of ready) call.unheard.letGo(answer);
   }
 
   /** Those from before `ms` of which the judge can still read whether they were told. */
@@ -4113,12 +4133,13 @@ export class OpenAiLiveGateway {
   private async judgeUnheard(
     call: ActiveCall,
     answers: readonly UnheardAnswer[],
-    at: "turn" | "silence",
+    at: "turn" | "silence" | "last",
   ): Promise<Judged> {
     const { voiceSessionId, providerSessionId } = call;
     const recent = judgedTurns(call);
-    // She may have said it in a turn that no judge may read.
-    const hidden = recent.filter((turn) => turn.role === "assistant" && !isKept(turn));
+    // She may have said it in a turn that no judge may read. At last only a clear "told" counts.
+    const hidden =
+      at === "last" ? [] : recent.filter((turn) => turn.role === "assistant" && !isKept(turn));
     const readable = answers.flatMap((answer) => {
       const { atMs = 0 } = answer;
       const result = forJudge(answer);

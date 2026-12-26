@@ -108,6 +108,10 @@ async function call(
     errors,
     push,
     contents,
+    ids: (kind: string) =>
+      socket.sent.flatMap(({ type, event_id }) =>
+        type === `session.${kind}.append` ? [event_id] : [],
+      ),
     owner: speaks("input"),
     she: speaks("output"),
     /** Without `atMs`, Live never says where it put it. */
@@ -324,8 +328,141 @@ test("what she said about work on the screen keeps an answer from being judged a
   await longSilence();
   // She knows whether she did, so she reads it once.
   expect(c.lastNotes()).toEqual([expect.stringContaining(TULIPS)]);
-  expect(c.asked).toEqual([]);
+  // The judge is asked once whether it still sees her telling it.
+  expect(c.asked).toHaveLength(1);
   expect([...c.cues(), ...c.notes()]).toEqual([]);
+});
+
+/**
+ * She tells an answer, they ask for work on the screen, and she speaks of that before they say more.
+ * The judge has no verdict while they ask, and `heard` gives the one after that.
+ */
+async function toldBeforeScreen(heard: () => HeardVerdict | Promise<HeardVerdict>) {
+  let turnId = "";
+  const c = await call(() => (turnId ? heard() : undefined), {
+    classify: async ({ dialogue }) =>
+      dialogue.at(-1)!.text.includes("label") ? "desktop" : "none",
+    desktopMode: () => "on",
+    onDesktopRequest: (request) => void ({ turnId } = request),
+  });
+  c.owner(0, 900, "What do the tulips cost?");
+  await turnEnds();
+  await c.result(TULIPS, 2_000);
+  c.she(2_500, 3_000, "The tulips are four euros.");
+  await turnEnds();
+  c.owner(6_000, 7_000, "Read the label in that window.");
+  c.push("session.delegation.created", { delegation: { id: "item_2" } });
+  await until(() => turnId !== "");
+  c.gateway.deliverVisualAnswer({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    turnId,
+    summary: "It says 425.",
+  });
+  c.she(8_000, 9_000, "The label says 425.");
+  await turnEnds();
+  expect(c.asked).toHaveLength(1);
+  return c;
+}
+
+test("what the judge still sees her telling needs no last word", async () => {
+  const c = await toldBeforeScreen(() => "told");
+  c.owner(30_000, 31_000, "Good.");
+  await longSilence();
+  c.owner(60_000, 61_000, "Well.");
+  await longSilence();
+  expect(c.asked).toHaveLength(2);
+  expect(c.asked[1]!.dialogue.at(-1)!.text).toBe("The tulips are four euros.");
+  expect([...c.lastNotes(), ...c.cues(), ...c.notes()]).toEqual([]);
+  expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+});
+
+test("the judge is asked a last time also if a turn since then is hidden from it", async () => {
+  let turnId = "";
+  const c = await call(
+    (_, { dialogue }) => (dialogue[0]!.text === "The tulips are four euros." ? "told" : undefined),
+    {
+      onVisualQuestion: (question) => void ({ turnId } = question),
+    },
+  );
+  c.owner(1_000, 1_400, "What do ");
+  await c.result(TULIPS, 1_500);
+  c.owner(1_600, 3_000, "the tulips cost?");
+  await turnEnds();
+  c.she(3_500, 4_000, "The tulips are four euros.");
+  await turnEnds();
+  c.gateway.armVisualSnapshot({ voiceSessionId: "session", armedUntil: Date.now() + 3_000 });
+  c.owner(6_000, 7_000, "What is this?");
+  await until(() => turnId !== "");
+  c.gateway.deliverVisualAnswer({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    turnId,
+    summary: "A tulip.",
+  });
+  c.she(8_000, 9_000, "A tulip.");
+  await turnEnds();
+  await c.talk(9, 10_000);
+  await turnEnds();
+  c.owner(40_000, 41_000, "Well.");
+  await longSilence();
+  expect(c.asked.at(-1)!.dialogue[0]!.text).toBe("The tulips are four euros.");
+  expect([...c.lastNotes(), ...c.cues(), ...c.notes()]).toEqual([]);
+});
+
+test("a judge that fails does not take the last word on an answer away", async () => {
+  const c = await toldBeforeScreen(() => {
+    throw new Error("Offline");
+  });
+  c.owner(30_000, 31_000, "Good.");
+  await verdict();
+  expect(c.lastNotes()).toEqual([expect.stringContaining(TULIPS)]);
+});
+
+test("a judge that is too late holds the last word back for one turn at most", async () => {
+  const c = await toldBeforeScreen(() => new Promise(() => {}));
+  c.owner(30_000, 31_000, "Good.");
+  await longSilence();
+  expect(c.lastNotes()).toEqual([]);
+  c.owner(60_000, 61_000, "Well.");
+  await verdict();
+  expect(c.lastNotes()).toEqual([expect.stringContaining(TULIPS)]);
+  c.owner(90_000, 91_000, "So.");
+  await longSilence();
+  expect(c.lastNotes()).toHaveLength(1);
+  expect(c.asked).toHaveLength(2);
+});
+
+/** Of what she reads in several parts, all that is quoted. */
+const quoted = (notes: string[]) =>
+  notes.map((note) => /^They may not have heard this from you: “(.*)”$/su.exec(note)?.[1]).join("");
+
+test("the last word on long answers that she has read names each by its request and its start", async () => {
+  const c = await call(() => undefined);
+  const long = (name: string) => `${name} sells tulips. ${"They are red. ".repeat(600)}`.trim();
+  for (const [index, name] of ["Ana", "Ben", "Cleo", "Dora", "Emil", "Fay"].entries())
+    await c.result(long(name), 1_000 + index, { request: `Ask ${name} for tulips` });
+  await c.talk(13, 2_000);
+  c.owner(40_000, 41_000, "Well.");
+  await verdict();
+  const text = quoted(c.lastNotes());
+  expect(text.length).toBeLessThan(3_000);
+  for (const name of ["Ana", "Ben", "Cleo", "Dora", "Emil", "Fay"])
+    expect(text).toContain(`About “Ask ${name} for tulips”: ${name} sells tulips. They are red.`);
+  expect(text.match(/This is only its start\. You have already read all of it\./gu)).toHaveLength(
+    6,
+  );
+});
+
+test("the last word gives an answer whole if she may not have it any more", async () => {
+  const c = await call(() => undefined);
+  const long = `${TULIPS} ${"They are red. ".repeat(100)}${ROSES}`;
+  await c.result(long, 1_000, { request: "Ask for tulips" });
+  c.compact();
+  await c.talk(13, 2_000);
+  c.owner(40_000, 41_000, "Well.");
+  await verdict();
+  expect(quoted(c.lastNotes())).toBe(long);
 });
 
 for (const channel of [undefined, "phone_call"] as const)
@@ -367,7 +504,7 @@ test("a new connection that brings back fewer turns than there were since says n
   await c.reconnect(snapshot("And so on.", "And so on."));
   c.owner(100, 900, "Can you hear me?");
   await longSilence();
-  expect(c.asked).toHaveLength(length);
+  expect(c.asked).toHaveLength(length + 1);
   expect(c.lastNotes()).toEqual([expect.stringContaining(TULIPS)]);
   expect(c.cues()).toEqual([]);
 });
@@ -567,13 +704,26 @@ test("one that was answered while they were talking is not noted either", async 
   expect(c.contents("thinking").filter((text) => text.includes("tulips"))).toEqual([]);
 });
 
-test("an answer that Live refused is not called told after a compaction", async () => {
-  const c = await call(() => "awaited");
-  const id = await c.result(TULIPS);
-  c.push("error", { error: { client_event_id: id, message: "Too long" } });
-  c.owner(2_000, 3_000, "So?");
+test("an answer that Live refused is given to her whole once, and is not called told", async () => {
+  const c = await call(() => "told");
+  const long = `${TULIPS} ${"They are red. ".repeat(100)}${ROSES}`;
+  const refuse = (id: unknown) =>
+    c.push("error", { error: { client_event_id: id, message: "Refused" } });
+  refuse(await c.result(long, undefined, { request: "Ask for tulips" }));
+  await longSilence();
+  expect(c.lastNotes()).toEqual([]);
+  c.owner(30_000, 31_000, "So?");
   await turnEnds();
+  expect(quoted(c.lastNotes())).toBe(long);
+  const { length } = c.lastNotes();
+  // Live refuses that as well, and nothing more follows.
+  for (const id of c.ids("thinking")) refuse(id);
+  c.owner(40_000, 41_000, "Well?");
+  await longSilence();
+  expect(c.lastNotes()).toHaveLength(length);
+  // She cannot have told it, so no judge is asked.
   expect(c.asked).toEqual([]);
+  expect(c.cues()).toEqual([]);
   expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
 });
 
@@ -583,6 +733,16 @@ test("without a judge a compaction calls every result told, as nothing else is k
   expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
 });
 
+test("a refused answer is not called told without a judge either, and she reads nothing more", async () => {
+  const c = await call(() => "told", { judgeHeard: undefined });
+  const id = await c.result(TULIPS);
+  c.push("error", { error: { client_event_id: id, message: "Refused" } });
+  c.owner(30_000, 31_000, "So?");
+  await turnEnds();
+  expect(c.lastNotes()).toEqual([]);
+  expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+});
+
 test("an answer that Live never placed is let go after a while", async () => {
   const c = await call(() => "awaited");
   const id = await c.result(TULIPS);
@@ -590,7 +750,7 @@ test("an answer that Live never placed is let go after a while", async () => {
   c.push("session.commentary.appended", { client_event_id: id, start_ms: 1_000 });
   c.owner(40_000, 41_000, "So?");
   await longSilence();
-  expect(c.asked).toEqual([]);
+  expect(c.asked).toHaveLength(1);
   expect(c.lastNotes()).toEqual([expect.stringContaining(TULIPS)]);
   expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
 });
