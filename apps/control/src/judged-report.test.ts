@@ -136,7 +136,33 @@ test("what was told before that is not told again", async () => {
   expect(c.spoken()[1]).not.toContain(first);
 });
 
-test("so is a failure", async () => {
+test.each([
+  ["the end", false],
+  ["a part and the end", true],
+])("nor when standby came while %s waited in the call", async (_what, isPartWaiting) => {
+  await using c = await call();
+  const first = "Two couriers come.";
+  operatorReply(c.operator, "first", first);
+  await c.isJudged();
+  c.decide(true);
+  await until(() => c.spoken().length === 1);
+  operatorReply(c.operator, "second", RESULT);
+  if (isPartWaiting) await c.isJudged();
+  operatorFinish(c.operator, "done");
+  await until(() => c.callback() === "sending");
+  await c.isJudged();
+  c.push("session.paused");
+  c.decide();
+  await until(() => c.callback() === "eligible");
+  expect(c.spoken()).toHaveLength(1);
+  c.push("session.resumed");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(2);
+  expect(c.spoken()[1]).toContain(RESULT);
+  expect(c.spoken()[1]).not.toContain(first);
+});
+
+test("a failure that standby kept back is told once it is over", async () => {
   await using c = await call();
   operatorReply(c.operator, "reply", RESULT);
   await c.isJudged();

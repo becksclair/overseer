@@ -1809,21 +1809,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
   let service: ReturnType<typeof createControlService>;
   const seenListeners: SeenListeners = new Set();
-  /** For a task whose earlier parts were spoken as they came in, the replies not yet spoken. */
+  /**
+   * For a task whose earlier parts were spoken as they came in, the replies not yet spoken. Kept
+   * until the call was given its end, which can be held back and handed over again.
+   */
   const toldEarlier = new Map<string, Reply[]>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
     if (scenes && event.type === "TaskCompleted") {
       const result = wholeReply(event.payload.summary, event.payload.forVoice);
       const summary = result && scenes.forSpeech(result);
-      if (summary !== result) {
-        if (event.taskId) toldEarlier.delete(event.taskId);
-        return { status: "completed", summary };
-      }
+      if (summary !== result) return { status: "completed", summary };
     }
     const rest = event.taskId ? toldEarlier.get(event.taskId) : undefined;
     if (rest === undefined || event.type !== "TaskCompleted")
       return normalizedTerminalOutput(ledger, event);
-    toldEarlier.delete(event.taskId!);
     return {
       status: "completed",
       summary: voiceSummary(ledger, event.sessionId, forSpeaking(rest)),
@@ -3965,23 +3964,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         request: ledger.taskDispatchForCommand(delegation.commandId)?.instruction,
         restsOn: offered === undefined ? { tasks: [claimed.taskId] } : NOTHING,
       });
+      const { delegationId, sessionId, providerSessionId, providerCallId } = claimed;
+      const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
+      if (kept === "held_back") {
+        ledger.releaseDelegationCallback(...callback);
+        return;
+      }
+      toldEarlier.delete(claimed.taskId);
       if (kept) {
-        const { delegationId, sessionId, providerSessionId, providerCallId } = claimed;
-        const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
-        if (kept === "held_back") ledger.releaseDelegationCallback(...callback);
         // The owner has left that conversation. It is told nowhere, and holds nothing up.
-        else ledger.completeDelegationCallback(...callback);
+        ledger.completeDelegationCallback(...callback);
         return;
       }
       if (offered === undefined) {
         contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
       }
-      ledger.completeDelegationCallback(
-        claimed.delegationId,
-        claimed.sessionId,
-        claimed.providerSessionId,
-        claimed.providerCallId,
-      );
+      ledger.completeDelegationCallback(...callback);
       if (
         offered !== undefined &&
         openAiConnections.get(event.sessionId) === openAi &&
@@ -3990,6 +3988,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )
         openAi.offer = { id: delegation.commandId, instruction: offered };
     } catch (error) {
+      toldEarlier.delete(claimed.taskId);
       ledger.markDelegationCallbackIndeterminate(
         claimed.delegationId,
         claimed.sessionId,
