@@ -138,14 +138,9 @@ type Entry = {
   isSpoken: boolean;
   /** Without those of the owner's own words, which draw on nothing. */
   sources: Sources;
-  ended?: ToldEnd;
+  /** The approvals that the note tells of. */
+  stated?: readonly string[];
 };
-
-/**
- * A request whose end is told with what it had done: the cards of Overseer's own tools and, with
- * `hasCards`, those of its workers.
- */
-export type ToldEnd = { taskId: string; hasCards: boolean };
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 type Said = Pick<Entry, "sessionId" | "sequence" | "at">;
@@ -310,9 +305,9 @@ export function endOf(
   failure: Failure,
   isElsewhere = false,
   toldOf?: ReadonlySet<string>,
-): { text: string; sources: Sources; hasCards: boolean } {
+): { text: string; sources: Sources; stated: readonly string[] } {
   const reason = reasonOf(database, sessionId, failure);
-  if (!wasSent(failure)) return { ...reason, hasCards: false };
+  if (!wasSent(failure)) return { ...reason, stated: [] };
   const done = workOnRecord(database, sessionId, failure.taskId, { isElsewhere, toldOf });
   return {
     text: [
@@ -326,7 +321,7 @@ export function endOf(
       .filter(Boolean)
       .join(" "),
     sources: joinSources([reason.sources, done.sources]),
-    hasCards: done.hasCards,
+    stated: done.stated,
   };
 }
 
@@ -358,10 +353,10 @@ function withEnd(
       ORDER BY sequence DESC LIMIT 1
     `)
     .get(entry.sessionId, taskId!)!;
-  const { text, sources, ended } = tell(database, entry, failure);
+  const { text, sources, stated } = tell(database, entry, failure);
   return {
     ...entry,
-    ...(ended && { ended }),
+    ...(stated && { stated }),
     note: ` (${text})${entry.note.slice(state.length)}`,
     sources: lentSources(sources),
   };
@@ -372,15 +367,15 @@ function fullEnd(
   database: Database,
   { sessionId }: Entry,
   failure: Failure,
-): { text: string; sources: Sources; ended?: ToldEnd } {
-  const { text, sources, hasCards } = endOf(database, sessionId, failure, true);
+): { text: string; sources: Sources; stated?: readonly string[] } {
+  const { text, sources, stated } = endOf(database, sessionId, failure, true);
   const how = wasSent(failure)
     ? failure.code !== null && "This request failed."
     : "This request failed and never reached you.";
   return {
     text: [how, text].filter(Boolean).join(" "),
     sources,
-    ended: { taskId: failure.taskId, hasCards },
+    stated,
   };
 }
 
@@ -761,13 +756,13 @@ export type SaidReader = {
  * What was said outside this thread since it was last told, for the prompt that is about to be
  * admitted: the messages of the other legs, and what was spoken in its own. Everything is read in
  * one step without waiting, and what is lent is recorded, so nothing of it may be kept for later.
- * Undefined if there is nothing to tell. `ended` are the requests whose end it tells.
+ * Undefined if there is nothing to tell. `stated` are the approvals that it tells of.
  */
 export function readSaidElsewhere(
   database: Database,
   { sessionId: readerId, threadId, withoutOwnCalls = false, timeZone, withSeconds }: SaidReader,
   told: readonly unknown[],
-): (LateBackground & { ended: readonly ToldEnd[] }) | undefined {
+): (LateBackground & { stated: readonly string[] }) | undefined {
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return;
   const heard = readMarks(told);
@@ -846,7 +841,7 @@ export function readSaidElsewhere(
   ].toSorted(byTime);
   if (entries.length === 0) {
     if (isIdle) return;
-    return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], ended: [] };
+    return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], stated: [] };
   }
 
   const times = { from: entries[0]!.at, to: entries.at(-1)!.at };
@@ -899,7 +894,7 @@ export function readSaidElsewhere(
         ? (["transcript"] as const)
         : []),
     ],
-    ended: entries.flatMap(({ ended }) => ended ?? []),
+    stated: entries.flatMap(({ stated }) => stated ?? []),
   };
 }
 

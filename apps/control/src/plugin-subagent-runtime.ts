@@ -828,7 +828,7 @@ export async function createPluginSubagentRuntime(
                   });
                   const at = new Date().toISOString();
                   if (answer) {
-                    const { outcome, to, says } = answer;
+                    const { outcome, approvalId, to, says } = answer;
                     const approval: (typeof ownerApprovals)[number] = {
                       tool: invocation.tool.name,
                       at,
@@ -836,7 +836,7 @@ export async function createPluginSubagentRuntime(
                     };
                     ownerApprovals.push(approval);
                     const card = {
-                      id: crypto.randomUUID(),
+                      id: approvalId ?? crypto.randomUUID(),
                       plugin: invocation.plugin,
                       tool: invocation.tool.name,
                       sendsMessage: !!invocation.message,

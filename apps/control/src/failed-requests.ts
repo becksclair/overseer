@@ -46,15 +46,15 @@ const IS_LOOKUP = ["Contact", "Drive", "Window"]
 
 /**
  * The typed requests of a session that failed or were stopped, and that its thread has not heard of.
- * One that the owner cancelled is not among them. Undefined if there is none. `tasksWithCards` are
- * those whose workers' cards it says what became of, or the results of `workersToldOf` beside it do.
+ * One that the owner cancelled is not among them. Undefined if there is none. `stated` are
+ * the approvals of which it says what became, or the results of `workersToldOf` beside it do.
  */
 export function readFailedRequests(
   database: Database,
   { sessionId, timeZone }: { sessionId: string; timeZone?: string | undefined },
   told: readonly unknown[],
   workersToldOf?: ReadonlySet<string>,
-): (LateBackground & { tasksWithCards: ReadonlySet<string> }) | undefined {
+): (LateBackground & { stated: readonly string[] }) | undefined {
   const known = told.flatMap((mark) => markSchema.safeParse(mark).data?.failed ?? []);
   // A typed request that was answered since has told of the failures before it, or an older version
   // left them out and they are long past. A lookup has a prompt of its own and tells nothing.
@@ -120,8 +120,6 @@ export function readFailedRequests(
     sources: asCarried(sources),
     told: { failed: failures.map(({ sequence }) => sequence) } satisfies z.infer<typeof markSchema>,
     untrusted: drawsOnOutside(sources) ? ["background"] : [],
-    tasksWithCards: new Set(
-      failures.flatMap(({ taskId }, index) => (ends[index]!.hasCards ? taskId : [])),
-    ),
+    stated: ends.flatMap(({ stated }) => stated),
   };
 }
