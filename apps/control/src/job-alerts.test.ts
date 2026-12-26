@@ -627,7 +627,7 @@ describe("an app that loses its connection while the result waits", () => {
 });
 
 describe("a job that left work to background workers", () => {
-  test("alerts once, with everything, when the last worker is done", async () => {
+  test("alerts once with the new result first, keeping the whole answer for the judge", async () => {
     const { ledger, workers, alerts, said } = await handedOn();
     alerts.changed("voice-1");
     await Bun.sleep(20);
@@ -643,8 +643,9 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
+    expect(said.flat()).toEqual([`${RESULT}\n\nHotel Luna has no rooms.`]);
     const items: PhoneInboxItem[] = jobs(ledger);
-    expect(items.map(({ summary }) => summary)).toEqual([`${RESULT}\n\nHotel Luna has no rooms.`]);
+    expect(items.map(({ summary }) => summary)).toEqual([`Hotel Luna has no rooms.\n\n${RESULT}`]);
     // The conversation does not show what the workers found, so having it open settles nothing.
     alerts.seen("voice-1", 10_000);
     expect(jobs(ledger)[0]!.state).toBe("unread");
@@ -705,7 +706,7 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
-      `${RESULT}\n\nHotel Luna has no rooms.`,
+      `Hotel Luna has no rooms.\n\n${RESULT}`,
       "The message to Nora is sent.",
     ]);
   });

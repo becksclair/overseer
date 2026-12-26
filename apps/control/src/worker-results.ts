@@ -640,6 +640,25 @@ export class WorkerResultStore {
       .get({ ...toldAs(workerResultItem(result)), $agent: result.handle })?.told_at;
   }
 
+  /** Whether this particular filing reached the separate chat after the original job ended.
+   * Receiving it there does not mean the owner was told. Copied history is not a new delivery. */
+  givenToChatSince(item: ResultItem, chat: number, after: string): boolean {
+    return (
+      this.#db()
+        .query(`
+          WITH received AS (
+            SELECT CASE WHEN thread_generation = $chat THEN told_json ELSE told_other_json END AS told_json,
+                   CASE WHEN thread_generation = $chat THEN told_at
+                        ELSE told_other_json ->> '$.receivedAt' END AS received_at
+            FROM brain_worker_runs WHERE agent_id = $agent
+          )
+          SELECT 1 FROM received
+          WHERE received_at > $after AND ${TOLD_SAME} AND NOT COALESCE(${TOLD_LINE}, 0)
+        `)
+        .get({ ...toldAs(item), $chat: chat, $after: after, $agent: item.key }) !== null
+    );
+  }
+
   /**
    * The owner has heard this answer on a call, or some of it. What was heard once stays heard. Says
    * whether that is news: a verdict can come once the worker has corrected its answer.
@@ -755,10 +774,10 @@ export class WorkerResultStore {
   #setToldOther(agentId: string, told: string | null) {
     this.#db()
       .query(
-        `UPDATE brain_worker_runs SET told_other_json = ?1
+        `UPDATE brain_worker_runs SET told_other_json = json_set(?1, '$.receivedAt', ?3)
          WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?2)`,
       )
-      .run(told, agentId);
+      .run(told, agentId, new Date().toISOString());
   }
 
   /** The other thread begins with the history of this one, so it knows what this one was told. */
