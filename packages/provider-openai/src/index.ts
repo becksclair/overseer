@@ -1769,6 +1769,10 @@ const mayBeLast = (answer: UnheardAnswer) =>
   answer.sources !== "kept-out" &&
   (!isPerhapsTold(answer) || (answer.isMissed === true && !answer.wasRaised));
 
+/** This had been said to its end when it came. She can have told it there only if she knew it. */
+const cameAfter = ({ atMs = -Infinity }: UnheardAnswer, turn?: DialogueTurn) =>
+  (turn?.endMs ?? Infinity) <= atMs;
+
 const wordsIn = (turn: DialogueTurn) => () => (isKept(turn) ? turn.text : undefined);
 
 /** The turns in which it is looked for whether she has told an answer. */
@@ -5154,10 +5158,13 @@ export class OpenAiLiveGateway {
       });
       if (at === "leaving" && !isLeaving) return NOTHING_JUDGED;
       const unheard = asked.flatMap(({ answer, turns }, index): Judged["unheard"] => {
-        const verdict = verdicts[index];
+        const said = verdicts[index];
         // Without one the same turns are read for it again.
-        if (!verdict || !call.unheard.has(answer)) return [];
+        if (!said || !call.unheard.has(answer)) return [];
         const settled = read[settledIn?.[index] ?? -1];
+        const isMissed = judged.isMissed?.[index] === true;
+        const isFromBefore = said === "likely_told" && cameAfter(answer, settled);
+        const verdict = isFromBefore && isMissed ? "awaited" : said;
         const isTalkedOver = settled !== undefined && this.isTalkedOver(call, settled);
         // They are still finishing these words. What rests on them is not known before they have.
         const isOpenEnded = judged.doubtful?.[index]?.includes(read.length) === true;
@@ -5182,15 +5189,19 @@ export class OpenAiLiveGateway {
         // She also reads once that it has become unclear, however often she read that it is open.
         const wasDue = noteDue(answer);
         // Before she has spoken since, or while it is her wrong words that sound like it, a doubt
-        // says nothing. These turns are read again.
+        // says nothing. The same goes for one about words from before it came: she can have promised
+        // it there. These turns are read again.
         const isDoubtful = !answer.isFresh && !wrongWords(answer);
-        const doubtful = new Set(
+        const unsure = new Set(
           (judged.doubtful?.[index] ?? []).flatMap((turn) => read[turn] ?? []),
+        );
+        const doubtful = new Set(
+          [...unsure].filter((turn) => isDoubtful && !cameAfter(answer, turn)),
         );
         const those = unread[index]!.flatMap((turn) => read[turn] ?? []);
         call.unheard.readTurns(
           answer,
-          isDoubtful ? those : those.filter((turn) => !doubtful.has(turn)),
+          those.filter((turn) => !unsure.has(turn) || doubtful.has(turn)),
           {
             doubtful,
             inPart: judged.isInPart?.[index]
@@ -5205,7 +5216,6 @@ export class OpenAiLiveGateway {
         if (verdict === "likely_told" && !wrong && !isTalkedOver && !isOpenEnded)
           call.unheard.leansTold(answer);
         // Their thanks and goodbye sound as if they would miss nothing.
-        const isMissed = judged.isMissed?.[index] === true;
         if (isMissed || !words) answer.isMissed = isMissed;
         if (answer.isLikelyTold) {
           answer.wanted = isMissed ? "perhaps" : undefined;

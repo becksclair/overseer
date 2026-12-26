@@ -2365,6 +2365,41 @@ describe("a result that came after her last words", () => {
     expect(c.cues()).toHaveLength(1);
   });
 
+  test.each(["awaited", "likely_told"] as const)(
+    "is still theirs to hear if her promise to look is read as %s, until she says it",
+    async (stands) => {
+      const PROMISE = "I'll look what the tulips cost.";
+      const SAID = "The tulips are four euros.";
+      const c = await call(() => stands, {
+        judgeHeard: async ({ dialogue, unread, isReplyDue }) => {
+          const at = (text: string) =>
+            unread![0]!.filter((turn) => dialogue[turn]!.text.includes(text));
+          const [promise] = at(PROMISE);
+          const [told] = at(SAID);
+          return {
+            verdicts: [told !== undefined ? "told" : promise === undefined ? "awaited" : stands],
+            settledIn: [told ?? promise],
+            doubtful: [promise === undefined ? [] : [promise]],
+            isMissed: [true],
+            mayBegin: false,
+            ...(isReplyDue && { mayAdd: true }),
+          };
+        },
+      });
+      await exchange(c, 0, "What do the tulips cost?", PROMISE);
+      await c.result(TULIPS, 5_000, { request: "What do the tulips cost?" });
+      await exchange(c, 6, "And how is the hedge?", "It is fine.");
+      await exchange(c, 12, "And the shed?", "That one, too.");
+      // She has read of it twice by then, and it is hers to say with her reply.
+      expect(counts(c)).toEqual([2, 0, 0]);
+      for (const note of c.notes()) expect(note).toStartWith(WANTED);
+      await exchange(c, 18, "Good.", SAID);
+      expect(counts(c)).toEqual([2, 0, 1]);
+      await exchange(c, 24, "I see.");
+      expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+    },
+  );
+
   test("is not said to be asked for if nothing waits on it", async () => {
     const c = await justIn("minor");
     expect(c.notes()[0]).toStartWith(`It ${AFTER}`);
