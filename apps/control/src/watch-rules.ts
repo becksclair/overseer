@@ -33,6 +33,8 @@ export interface WatchEventInput {
   title: string;
   summary: string;
   observedAt?: string;
+  /** Where in T3 Code it happened, whole, to compare it with other work on record there. */
+  thread?: { threadId: string; runId: string };
   /** Explicit delivery override that bypasses deterministic rules and LLM triage while preserving broker guarantees. */
   preferredDelivery?: WatchDeliveryAction;
 }
@@ -45,6 +47,7 @@ export interface WatchEventRecord {
   title: string;
   summary: string;
   observedAt: string;
+  thread?: { threadId: string; runId: string };
   matchedRuleId?: string;
   delivery: WatchDeliveryAction;
 }
@@ -217,6 +220,7 @@ export class WatchRulesBroker {
       title,
       summary,
       observedAt,
+      ...(input.thread && { thread: input.thread }),
     };
     // Hash only normalized caller fields. The server may supply a new timestamp on retry.
     const fields = [

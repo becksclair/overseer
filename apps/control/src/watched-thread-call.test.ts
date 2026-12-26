@@ -200,6 +200,22 @@ test("what the owner heard on a call is not in the inbox afterwards", async () =
   expect(call.inbox()).toEqual([]);
 });
 
+test.each(["heard on a call", "saved in the inbox"])(
+  "an end that was %s is on record with its thread and run",
+  async (how) => {
+    await using call = await watchedCall();
+    if (how !== "heard on a call") await call.hangUp();
+    await call.shows({ status: "completed" });
+    if (how === "heard on a call") expect(await call.heard()).toEqual(["finished"]);
+    const recorded = call.ledger.database
+      .query("SELECT event_json ->> '$.thread' AS thread, unread FROM watch_events")
+      .all();
+    expect(recorded).toEqual([
+      { thread: JSON.stringify({ threadId: THREAD, runId: "run" }), unread: 0 },
+    ]);
+  },
+);
+
 test("what they did not hear because they hung up is in the inbox", async () => {
   await using call = await watchedCall();
   await call.shows({ status: "completed" }, { talking: true });

@@ -237,6 +237,8 @@ The owner starts and stops a watch by asking for it, typed on any device or on a
 
 `watch_t3_thread` looks at the thread first. It starts no watch if nothing runs there, or if the thread moved, was archived, is gone or cannot be reached, and its result says which. What the thread waits for at that moment is in the result and is not told again. A new watch ends with the next run, unless the owner wants it to go on. The end of a job from `delegate_coding` is told nowhere else, so a watch on its thread tells nothing twice.
 
+Each event of a watched thread keeps the full IDs of its thread and run in `watch_events.event_json`, as `$.thread.threadId` and `$.thread.runId`, whether it was said on a call or went to the inbox. `coding_worker_jobs.thread_id` has the same thread ID, so whatever else tells of the end of such a job can see that a watch has told it. `$.thread.runId` is `none` if T3 named no run.
+
 ## Retrying a watch event
 
 Admin clients send `POST /v1/watch-events`. Give each occurrence its own nonblank `eventId`, unique across sources in the same ledger. Save the original JSON until the daemon responds. After a timeout, disconnect or `503`, back off and resend the same body, including the original `observedAt` if supplied. If you omitted the timestamp, keep omitting it. Without a stable ID the daemon treats each attempt as a new event.

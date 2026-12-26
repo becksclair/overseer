@@ -7216,6 +7216,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               title: event.title,
               summary: event.summary,
               observedAt: event.observedAt,
+              thread: { threadId: event.threadId, runId: event.runId },
             }),
           onError: (error) => options.onError?.(error),
         })
