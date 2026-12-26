@@ -154,7 +154,7 @@ export type TurnSources = {
   usablePlugins: readonly string[];
   /** What the voice assistant of the call that is under way was given. */
   voiceHas: readonly AmbientSource[];
-  /** The call shares the device's calendar, which the device context already explains. */
+  /** The voice was given the calendar for this call, which the device context already explains. */
   voiceAnswersCalendar: boolean;
   /**
    * Where the tools it lacks are bound: to a request typed in an app, for mail only in the desktop
@@ -224,9 +224,8 @@ const or = new Intl.ListFormat("en", { type: "disjunction" });
 export function sourceFacts(turn: TurnSources): string | undefined {
   const { tools, connected } = turn;
   const { ways, seen, hasUnknown } = withinReach(turn);
-  const unseen = OWNER_SOURCES.filter(
-    (source) => !seen.has(source) && !(source === "calendar" && turn.voiceAnswersCalendar),
-  );
+  const lacking = OWNER_SOURCES.filter((source) => !seen.has(source));
+  const unseen = lacking.filter((source) => source !== "calendar" || !turn.voiceAnswersCalendar);
   const facts: string[] = [];
 
   if (ways.length) facts.push(`Owner data in reach (no order): ${ways.join(", ")}.`);
@@ -254,7 +253,8 @@ export function sourceFacts(turn: TurnSources): string | undefined {
     facts.push(
       'No Google Calendar is connected to Overseer. A phone or tablet shares its own calendar only during a private call, while "Share calendar in private OpenAI calls" is on in its app.',
     );
-  const elsewhere = unseen.filter((source) => connected[source]);
+  // The voice knows only the days around the call, so where the rest can be read still counts.
+  const elsewhere = lacking.filter((source) => connected[source]);
   if (elsewhere.length && turn.desktopApp === "away")
     facts.push(
       `The Overseer desktop app, where this chat gets tools for the ${and.format(elsewhere)}, is not connected now.`,

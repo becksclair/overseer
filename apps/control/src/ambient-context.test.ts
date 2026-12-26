@@ -9,6 +9,9 @@ import {
   type AmbientTotals,
 } from "./ambient-context.ts";
 
+/** A calendar that says how far it was read. Here each of its items does. */
+const isCalendar = (source: AmbientSource) => source === "calendar" || source === "deviceCalendar";
+
 /** Stands in for the gateway queue: a message leaves only when the test flushes it. */
 function call(
   options: {
@@ -46,11 +49,13 @@ function call(
 const state = (
   source: AmbientSource,
   items: Record<string, string>,
-  extra: Partial<AmbientState> = {},
+  { items: given, ...extra }: Partial<AmbientState> = {},
 ): AmbientState => ({
   source,
   outcome: Object.keys(items).length ? "fresh" : "empty",
-  items: Object.entries(items).map(([key, text]) => ({ key, text })),
+  items: (given ?? Object.entries(items).map(([key, text]) => ({ key, text }))).map((item) =>
+    isCalendar(source) ? Object.assign({ isReach: true as const }, item) : item,
+  ),
   trust: "untrusted",
   observedAtMs: 0,
   ...extra,

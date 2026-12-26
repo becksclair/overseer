@@ -457,10 +457,12 @@ import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts"
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
+import { callCalendarContext, heldCalendars } from "./call-calendars.ts";
 import { workOnRecord } from "./work-on-record.ts";
 import {
   addsNothing,
   NOTHING_TO_ADD,
+  replyForVoice,
   splitVoiceNote,
   voiceNoteTag,
   wholeReply,
@@ -609,9 +611,9 @@ function keepAddition(task: ActiveTask, notice: string) {
 }
 
 /** What the voice is told of some replies: their words and what was left for it. */
-const forSpeaking = (replies: readonly Reply[]) =>
+const forSpeaking = (replies: readonly Reply[], lead: string) =>
   replies
-    .map(({ text, forVoice }) => wholeReply(text, forVoice))
+    .map(({ text, forVoice }) => replyForVoice(text, forVoice, lead))
     .filter(Boolean)
     .join("\n\n");
 
@@ -1542,10 +1544,14 @@ function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
   }
 }
 
-function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): TerminalOutput {
+function normalizedTerminalOutput(
+  ledger: Ledger,
+  event: EventEnvelope,
+  lead: string,
+): TerminalOutput {
   switch (event.type) {
     case "TaskCompleted": {
-      const result = wholeReply(event.payload.summary, event.payload.forVoice);
+      const result = replyForVoice(event.payload.summary, event.payload.forVoice, lead);
       return {
         status: "completed",
         ...(result ? { summary: voiceSummary(ledger, event.sessionId, result) } : {}),
@@ -1555,7 +1561,7 @@ function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): Termina
       return {
         status: "failed",
         code: event.payload.code,
-        message: wholeReply(event.payload.message, event.payload.forVoice),
+        message: replyForVoice(event.payload.message, event.payload.forVoice, lead),
         retryable: event.payload.retryable,
       };
     case "TaskCancelled": {
@@ -1563,7 +1569,7 @@ function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): Termina
       const { reason, forVoice } = event.payload;
       return {
         status: "cancelled",
-        ...(reason ? { reason: wholeReply(reason, forVoice) } : {}),
+        ...(reason ? { reason: replyForVoice(reason, forVoice, lead) } : {}),
       };
     }
     default:
@@ -1911,8 +1917,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** For a task whose earlier parts were spoken as they came in, the replies not yet spoken. */
   const toldEarlier = new Map<string, Reply[]>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
+    const lead = controlPrompts(sessionLocale(event.sessionId)).leftToVoice;
     if (scenes && event.type === "TaskCompleted") {
-      const result = wholeReply(event.payload.summary, event.payload.forVoice);
+      const result = replyForVoice(event.payload.summary, event.payload.forVoice, lead);
       const summary = result && scenes.forSpeech(result);
       if (summary !== result) {
         if (event.taskId) toldEarlier.delete(event.taskId);
@@ -1921,11 +1928,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const rest = event.taskId ? toldEarlier.get(event.taskId) : undefined;
     if (rest === undefined || event.type !== "TaskCompleted")
-      return normalizedTerminalOutput(ledger, event);
+      return normalizedTerminalOutput(ledger, event, lead);
     toldEarlier.delete(event.taskId!);
     return {
       status: "completed",
-      summary: voiceSummary(ledger, event.sessionId, forSpeaking(rest)),
+      summary: voiceSummary(ledger, event.sessionId, forSpeaking(rest, lead)),
       earlierPartsTold: true,
     };
   };
@@ -1963,6 +1970,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     locationDisabled?: boolean;
     pendingMotion?: PendingMotionUpdate;
     calendar?: DeviceCalendar;
+    /** When the device sent it. */
+    calendarAtMs?: number;
     /** Which of the device's calendars that covers. */
     calendarScope?: string;
   };
@@ -3947,6 +3956,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
+  /** Only what was asked on a call has a delegation. What the owner types during one has none. */
+  const isFromCall = (asked: Pick<TaskDispatch, "sessionId" | "taskId">) =>
+    ledger.delegationForTask(asked.sessionId, asked.taskId) !== null;
   const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
     const { sessionId } = task;
     const voice = currentVoice(sessionId);
@@ -3968,14 +3980,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
     if (scene) task.holdsOthersText = true;
-    // Its events stay in the call, since work she hands over is written to disk.
-    const slots = voice?.ambient?.slots;
-    let calendar: string | undefined;
-    if (slots?.knowledge().complete.includes("deviceCalendar"))
-      calendar = `The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. What only the voice assistant should read goes inside <${voiceNoteTag(sessionId)}> and </${voiceNoteTag(sessionId)}>, which keeps it out of the owner's chat. If a question is about those days and your tools do not show them, leave that question to the voice assistant there: it holds the answer in that calendar and should give it now. Answer anything else outside the tags. Do not write that you cannot see a calendar.`;
-    else if (slots?.withdrawn("deviceCalendar"))
-      calendar =
-        "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer. If a question rests on those plans, use another calendar if your tools have one. If they have none, say right away that the plans cannot be checked now. Anywhere else you could look is an offer, not something to keep Bex waiting for.";
+    const calendar = callCalendarContext(
+      voice?.ambient?.slots,
+      isFromCall(task) ? voiceNoteTag(sessionId) : undefined,
+    );
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
@@ -4025,7 +4033,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       listsInNotes: !!options.dashboardRead?.(),
       usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
       voiceHas: [...complete, ...partial],
-      voiceAnswersCalendar: complete.includes("deviceCalendar"),
+      voiceAnswersCalendar: isFromCall(task) && heldCalendars(slots).length > 0,
       ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
     });
     return { text, accepted };
@@ -6424,7 +6432,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             facts = turnSourceFacts(
               task,
               (rights === "held" && tools && task.requestTools?.names) || new Set(),
-              ledger.delegationForTask(task.sessionId, task.taskId) ? "read-only" : undefined,
+              isFromCall(task) ? "read-only" : undefined,
               !!tools && rights === "suspended",
             );
           const safeAction: Extract<OperatorAction, { kind: "prompt" }> = {
@@ -7730,6 +7738,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 return;
               const changed = snapshot !== null && intent.calendar !== undefined;
               intent.calendar = snapshot ?? undefined;
+              intent.calendarAtMs = Date.now();
               intent.calendarScope = scope;
               const connection = openAiConnections.get(sessionId);
               const ambient = creatingOpenAiCalls.get(sessionId)?.ambient ?? connection?.ambient;
@@ -10198,22 +10207,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (all.endsWith(task.replyText ?? "")) task.replyText = all;
       // Later replies add to these rather than replacing them.
       task.accumulate = true;
-      void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((told) => {
-        if (told || task.spokenReplies !== spoken) return;
-        // Not spoken after all, so the end result still has to carry them.
-        task.spokenReplies = before;
-        // It ended while this was being sent, as if they had been spoken.
-        if (!isActive(task) && !task.cancelledBy)
-          showVoiceNote(
-            task.sessionId,
-            `${task.commandId}:${spoken}`,
-            fresh
-              .flatMap(({ forVoice }) =>
-                forVoice && !task.replyText?.includes(forVoice) ? [forVoice] : [],
-              )
-              .join("\n\n"),
-          );
-      });
+      const lead = controlPrompts(sessionLocale(task.sessionId)).leftToVoice;
+      void tellVoice(task, { status: "partial", summary: forSpeaking(fresh, lead) }).then(
+        (told) => {
+          if (told || task.spokenReplies !== spoken) return;
+          // Not spoken after all, so the end result still has to carry them.
+          task.spokenReplies = before;
+          // It ended while this was being sent, as if they had been spoken.
+          if (!isActive(task) && !task.cancelledBy)
+            showVoiceNote(
+              task.sessionId,
+              `${task.commandId}:${spoken}`,
+              fresh
+                .flatMap(({ forVoice }) =>
+                  forVoice && !task.replyText?.includes(forVoice) ? [forVoice] : [],
+                )
+                .join("\n\n"),
+            );
+        },
+      );
     }, options.partialReplyDelayMs ?? 2_500);
     task.partialTimer.unref?.();
   }
@@ -11903,13 +11915,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
-        const { source, items, isNews } = message;
+        const { source, items, quoted, isNews } = message;
+        const about = [...items, ...quoted];
         const byText = new Map(items.map((item) => [item.text, item]));
         noteFading(
           connection,
           message.texts.map((text) => byText.get(text) ?? { text }),
         );
-        const found = ambientSources(ledger.database, sessionId, source, items);
+        const found = ambientSources(ledger.database, sessionId, source, about);
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
         const sources = isUnrecorded ? [] : found;
@@ -11941,7 +11954,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (
                 !withdraws &&
                 (message.trust !== "owner_memory" ||
-                  (source === "episodes" && tellsOutsideRecap(ledger.database, items)))
+                  (source === "episodes" && tellsOutsideRecap(ledger.database, about)))
               )
                 connection.privateStartup = true;
               return true;
@@ -12098,7 +12111,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function currentCoverage({ ambient }: OpenAiConnection) {
-    return ambient && coveredAreas(ambient.slots.knowledge());
+    const areas = ambient && coveredAreas(ambient.slots.knowledge());
+    // What another calendar holds does not answer for one that is no longer shared.
+    return ambient?.slots.withdrawn("deviceCalendar")
+      ? areas?.filter((area) => area !== "calendar")
+      : areas;
   }
 
   function startAmbient(
@@ -12182,10 +12199,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const intent = androidCallIntents.get(sessionId);
     const snapshot = intent?.calendar;
     if (!snapshot || intent.ended) return;
-    const items = deviceCalendarItems(snapshot, locale ?? "en", timeZone);
+    const { calendarAtMs } = intent;
+    const items = deviceCalendarItems(snapshot, locale ?? "en", timeZone, Date.now(), calendarAtMs);
     slots.update({
       source: "deviceCalendar",
-      outcome: snapshot.overflow ? "overflow" : items.length ? "fresh" : "empty",
+      outcome: snapshot.overflow ? "overflow" : snapshot.events.length ? "fresh" : "empty",
       items,
       trust: "untrusted",
       observedAtMs: Date.now(),

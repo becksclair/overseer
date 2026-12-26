@@ -6,6 +6,8 @@ import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import type { VoiceLocale } from "@overseer/protocol";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { calendarCoverage } from "./personal-read-fixture.ts";
+import { reachItem } from "./device-calendar.ts";
+import { calendarNotCovered } from "./google-calendar-read.ts";
 import {
   configurePersonalReferenceRead,
   PERSONAL_REFERENCE_NOTE_PATH,
@@ -910,7 +912,8 @@ profile>>>`,
     expect(liveHindsightCalled).toBe(false);
     expect(liveT3Called).toBe(false);
     expect(liveCalendarCalled).toBe(false);
-    expect(isolatedBriefing.coveredAreas).toEqual(["reminders"]);
+    // A calendar without plans is an answer too, and holds nothing that somebody wrote.
+    expect(isolatedBriefing.coveredAreas).toEqual(["calendar", "reminders"]);
     expect(isolatedBriefing.hasUntrustedExternal).toBe(false);
 
     // Late Obsidian Now.md & T3 arrive with trust: "untrusted" (not "owner_memory").
@@ -1007,12 +1010,18 @@ profile>>>`,
       {
         ...state,
         source: "calendar",
-        items: [{ ...lunch, text: "14:00: Lunch (marked as free)", version: "lunch@14, free" }],
+        items: [
+          { ...lunch, text: "14:00: Lunch (marked as free)", version: "lunch@14, free" },
+          reachItem("calendar", "read", "Read at 9:00."),
+        ],
       },
       {
         ...state,
         source: "deviceCalendar",
-        items: [{ ...lunch, text: "14:00 – 15:00 · Lunch", version: "lunch@14" }],
+        items: [
+          { ...lunch, text: "14:00 – 15:00 · Lunch", version: "lunch@14" },
+          reachItem("deviceCalendar", "read", "Sent at 9:00."),
+        ],
       },
     ]);
     expect(briefing.instructionsBlock!.match(/Lunch.*/gu)).toEqual(["Lunch (marked as free)"]);
@@ -1377,12 +1386,63 @@ describe("what a read may change", () => {
       /Changed to: .*10:00\sAM – 11:00\sAM: Standup \(was: .*10:15\sAM/u,
     );
     expect(sent[0]!.brief).not.toContain("Review");
-    expect(sent[0]!.brief).toMatch(/^- More events follow these/mu);
+    expect(sent[0]!.brief).toMatch(
+      /^- Read Wed 9:00\sAM, but it was cut short\. More events follow the plans/mu,
+    );
     answer = {
       events: [event("Standup", "10:00", "11:00"), event("Review", "14:00", "15:00")],
     };
     await reread(true);
-    expect(sent.slice(1).map(({ brief }) => brief)).toEqual([]);
+    expect(sent).toHaveLength(2);
+    // Only that the list is whole again.
+    expect(sent[1]!.brief).toMatch(/^- Read Wed 9:00\sAM\. In the 36 hours from then/mu);
+    expect(sent[1]!.brief).not.toContain("Review");
+  });
+
+  /** What a call that starts at this time in New York is told of the calendar. */
+  const inNewYork = async (at: string, events: object[], hasMore = false) => {
+    const builder = new LiveContextBriefingBuilder({
+      now: () => Date.parse(at),
+      googleCalendarRead: calendar(async () => ({ events: events as never, hasMore })),
+    });
+    const { briefing } = await startCall(builder, { timeZone: "America/New_York" });
+    return briefing.instructionsBlock ?? "";
+  };
+  const allDay = (title: string, start: string, endExclusive: string) => ({
+    ...event(title, "00:00", "00:00"),
+    allDay: true,
+    start,
+    endExclusive,
+  });
+
+  test("a day without a time is over when it ends where the owner is", async () => {
+    // 20:30 on 5 March in New York, when it is the 6th in UTC.
+    const evening = await inNewYork("2026-03-06T01:30:00Z", [
+      allDay("Yesterday", "2026-03-04", "2026-03-05"),
+      allDay("Fair", "2026-03-05", "2026-03-06"),
+      allDay("Regatta", "2026-03-07", "2026-03-08"),
+      allDay("Beyond", "2026-03-08", "2026-03-09"),
+    ]);
+    expect(evening).toContain("2026-03-05: Fair");
+    expect(evening).toContain("2026-03-07: Regatta");
+    expect(evening).not.toMatch(/Yesterday|Beyond/u);
+  });
+
+  test("a gap is told together with all that the look leaves out", async () => {
+    const given = await inNewYork(`${day}T12:00:00Z`, []);
+    expect(calendarNotCovered.en.length).toBeGreaterThan(0);
+    for (const missing of calendarNotCovered.en) expect(given).toContain(missing);
+    expect(given).toContain(
+      "and every other calendar that you were not given, and what those hold is unknown here.",
+    );
+  });
+
+  test("a page that goes on behind the time that is told of is whole for it", async () => {
+    const later = { ...event("Review", "14:00", "15:00") };
+    const inAWeek = { ...later, title: "Far off", start: "2030-01-01T10:00:00Z" };
+    const given = await inNewYork(`${day}T12:00:00Z`, [later, inAWeek], true);
+    expect(given).toContain("In the 36 hours from then");
+    expect(given).not.toMatch(/cut short|Far off/u);
   });
 
   test("a slow read of a note does not replace a newer copy", async () => {

@@ -113,8 +113,9 @@ export function ambientSources(
   database: Database,
   sessionId: string,
   source: AmbientSource,
-  items: readonly Pick<AmbientItem, "key" | "sources">[],
+  items: readonly Pick<AmbientItem, "key" | "sources" | "isOwn">[],
 ): Sources {
+  if (items.length && items.every(({ isOwn }) => isOwn)) return [];
   // A report always says what it draws on. One from before labels does not.
   if (source === "results") return joinSources(items.map(({ sources = "unknown" }) => sources));
   if (source === "episodes" && hasSourceLabels(database)) {

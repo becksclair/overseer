@@ -1184,6 +1184,14 @@ call is live, an edited, moved or deleted event sends a fresh snapshot within ab
 seconds. The device neither reads nor watches the calendar outside these calls and never
 polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.
 
+On a call she answers questions about your day herself, from the shared calendar and from the next
+36 hours of your Google calendar. She is told when each of them was read, how far that reaches and
+what it leaves out, so she can say as of when something holds. If a calendar cannot be read, or not
+in full, she is told that as well, and does not take a gap in it for free time. The operator that
+takes work from the call sees neither calendar. It leaves such a question to her, with the day and
+time that it is about. For a day that neither of them holds she says that she cannot look it up on
+the call. What you type in an app can read further ahead.
+
 Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
 for each answer that later deliveries never change:
 
