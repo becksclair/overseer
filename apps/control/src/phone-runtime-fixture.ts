@@ -237,6 +237,7 @@ export async function openCall(
     callerNumber?: string | null;
     callDirection?: "inbound" | "outbound";
     outboundBrief?: string;
+    desktopAttemptId?: string;
   },
 ): Promise<void> {
   const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {

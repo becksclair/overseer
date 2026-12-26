@@ -120,6 +120,20 @@ test("a read that never ends fails, and does not hold up the next check", async 
   expect(await next).toBe(true);
 });
 
+test("a check does not wait for good behind a save that never ends", async () => {
+  using timers = stoppedClock();
+  const { dir, store } = makeStore();
+  await store.setPassphrase("saffron velvet");
+  let isSaving = false;
+  const slow = new PhoneLinePassphraseStore(dir, () => ((isSaving = true), new Promise(() => {})));
+  void slow.setPassphrase("amber harbour");
+  const failed = expect(slow.verifySpokenUtterance("saffron velvet")).rejects.toThrow(
+    "could not be checked in time",
+  );
+  await timers.until(() => isSaving);
+  await timers.over(failed);
+});
+
 describe("PhoneLinePassphraseStore lifecycle and validation", () => {
   test("hasPassphrase, setPassphrase, and clearPassphrase track encrypted file state", async () => {
     const { store } = makeStore();
