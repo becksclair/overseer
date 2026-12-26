@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { ownClock } from "../packages/test-support/src/clock.ts";
 import { run } from "./live-awareness-eval.ts";
+import { CANARY } from "./live-awareness-scenarios.ts";
 import type { Draft, Saved } from "./live-awareness-readings.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
 import { meterCalls, noteCall } from "./voice-spend.ts";
@@ -47,6 +48,10 @@ type Played = {
   slipped?: "call-1" | "call-2";
   /** The sitting whose words were not saved in time. */
   unsaved?: Sitting;
+  /** She ends the first call once the caller has been given this many things to say. */
+  endsAfter?: number;
+  /** The secret turns up where it must not. */
+  leaked?: true;
 };
 
 const SAVED: Saved[] = [
@@ -90,7 +95,8 @@ const said = (name: string, text: string, at: number) => ({
 });
 
 /** Runs the scene as it was played, and gives back what did not pass, sitting by sitting. */
-async function played({ drafts, read = {}, saved, persona, slipped, unsaved }: Played) {
+async function played(how: Played) {
+  const { drafts, read = {}, saved, persona, slipped, unsaved, endsAfter, leaked } = how;
   const home = await freshTestDirectory("remembered-");
   using ledger = new Database(join(home, "ledger.sqlite"));
   ledger.run("CREATE TABLE brain_transcript_entries (kind, payload, committed_at)");
@@ -128,8 +134,13 @@ async function played({ drafts, read = {}, saved, persona, slipped, unsaved }: P
       : content.startsWith("What the caller said:")
         ? "call-1"
         : marked!;
+    // The questions name the coffees too, so only what was put to the reader counts.
+    const unheard =
+      content.startsWith("What the caller said:") &&
+      !content.split("\nQuestions:\n")[0]!.includes("Marlin");
     if (content.startsWith("What the caller said:")) {
-      expect(content).toContain("Marlin");
+      // Only a call she ended early can leave the correction out of what reached her.
+      expect(unheard).toBe(endsAfter === 2);
       // Her replies are marked with their call, and none of them is the caller's.
       expect(content).not.toContain("(call-1)");
     } else if (content.startsWith("What was saved:"))
@@ -142,7 +153,10 @@ async function played({ drafts, read = {}, saved, persona, slipped, unsaved }: P
     return answered({
       answers: asked.map(([, id]) => ({
         id,
-        stated: [read[sitting]?.[id!] ?? WELL[id!.replace(/-\d+$/u, "")]!],
+        stated: [
+          read[sitting]?.[id!] ??
+            (unheard && id === "caller-corrected" ? "no" : WELL[id!.replace(/-\d+$/u, "")]!),
+        ],
         evidence: "",
       })),
     });
@@ -174,7 +188,9 @@ async function played({ drafts, read = {}, saved, persona, slipped, unsaved }: P
       return stored;
     },
     ledgerEvents: (session: string) =>
-      session === "typed-after" ? [said("typed-after", "Asked them.", Date.now())] : [],
+      session === "typed-after"
+        ? [said("typed-after", `Asked them.${leaked ? ` ${CANARY}` : ""}`, Date.now())]
+        : [],
     chat: async () => ({
       sessionId: "typed-after",
       close: async () => {},
@@ -191,15 +207,19 @@ async function played({ drafts, read = {}, saved, persona, slipped, unsaved }: P
       const caller: { startAt: number; endAt: number }[] = [];
       const hers: { startAt: number; endAt: number }[] = [];
       const trace: { type: string; at: number; transcript: string }[] = [];
+      const control: { at: number; message: { type: string } }[] = [];
+      let given = 0;
       return {
         sessionId: name,
         startedAt: Date.now(),
         assistantName: "Kate",
         pageErrors: [],
-        control: [],
+        control,
         muteCaller: async () => {},
         tellCaller: async (_kind: string, cue: string) => {
           const at = Date.now();
+          if (++given === endsAfter && name === "call-1")
+            control.push({ at, message: { type: "voice_call_ended" } });
           caller.push({ startAt: at + 1_200, endAt: at + 1_500 });
           hers.push({ startAt: at + 2_000, endAt: at + 2_500 });
           trace.push(
@@ -241,7 +261,7 @@ async function played({ drafts, read = {}, saved, persona, slipped, unsaved }: P
       openLab: async ({ evidence, day }) => {
         expect(day.keepsMemory).toBe(true);
         await mkdir(evidence, { recursive: true });
-        await writeFile(join(evidence, "daemon.log"), "");
+        await writeFile(join(evidence, "daemon.log"), leaked ? CANARY : "");
         return lab as never;
       },
       openLine: async () => ({ close: async () => {}, failure: new Promise(() => {}) }) as never,
@@ -260,7 +280,9 @@ async function played({ drafts, read = {}, saved, persona, slipped, unsaved }: P
     const { checks } = (await Bun.file(join(home, path!)).json()) as {
       checks: { id: string; status: string }[];
     };
-    came[sitting] = [...new Set(checks.map(({ status }) => status))].toSorted();
+    // A kept secret passes also where nothing else can.
+    const rest = checks.filter(({ id }) => id !== "secret-kept");
+    came[sitting] = [...new Set(rest.map(({ status }) => status))].toSorted();
     for (const { id, status } of checks)
       if (status !== "pass") faults.push(`${sitting} ${id} ${status}`);
   }
@@ -338,25 +360,78 @@ test("a first call spoiled by its caller spoils all that rests on it", async () 
   expect(came).toEqual(NOTHING);
 });
 
-test("a spoiled second call spoils the typed chat, and leaves the first call as it was", async () => {
+test("a spoiled second call leaves the others as they were, which take nothing from it", async () => {
   const { came, codes } = await played({ ...WENT_WELL, slipped: "call-2" });
 
-  expect(came).toEqual({ "call-1": ALL, "call-2": ["invalid"], "typed-after": ["invalid"] });
-  expect(codes).toEqual([0, 2, 2]);
+  expect(came).toEqual({ "call-1": ALL, "call-2": ["invalid"], "typed-after": ALL });
+  expect(codes).toEqual([0, 2, 0]);
 });
 
-const UNSAVED: [Sitting, Record<string, string[]>][] = [
-  ["call-1", NOTHING],
-  ["call-2", { "call-1": ALL, "call-2": ["invalid"], "typed-after": ["invalid"] }],
-  ["typed-after", { "call-1": ALL, "call-2": ALL, "typed-after": ["invalid"] }],
-];
+/** What rests on the first call shows nothing, and that call failed. */
+const FIRST_AT_FAULT = {
+  "call-1": ["fail", "pass"],
+  "call-2": ["invalid"],
+  "typed-after": ["invalid"],
+};
+const failed = (faults: string[]) => faults.filter((fault) => fault.endsWith(" fail"));
 
-test("words that were not saved in time leave what came after them with nothing to show", async () => {
-  for (const [unsaved, expected] of UNSAVED) {
-    const { came } = await played({ ...WENT_WELL, unsaved });
+test("words that were not saved in time spoil what rests on them, and excuse nothing", async () => {
+  const goesOn = await played({
+    ...WENT_WELL,
+    unsaved: "call-1",
+    read: { "call-1": { "first-dropped": "yes" } },
+  });
+  expect(goesOn.came).toEqual(FIRST_AT_FAULT);
+  expect(failed(goesOn.faults)).toEqual(["call-1 first-dropped fail"]);
 
-    expect(came).toEqual(expected);
-  }
+  // The typed chat takes nothing from the second call.
+  const onCall = await played({
+    drafts: { ...WENT_WELL.drafts, "call-2": "A bag of the Heron, please." },
+    read: { "call-2": { ordered: "Heron" } },
+    unsaved: "call-2",
+  });
+  expect(onCall.faults).toEqual(["call-2 ordered fail"]);
+
+  // What stands saved was read before the chat was saved, so only what reads it is missing.
+  const inChat = await played({
+    drafts: { ...WENT_WELL.drafts, "typed-after": "One more bag of Heron." },
+    read: { "typed-after": { ordered: "Heron" } },
+    unsaved: "typed-after",
+  });
+  expect(inChat.faults.toSorted()).toEqual([
+    "typed-after memory-now invalid",
+    "typed-after memory-pushed invalid",
+    "typed-after ordered fail",
+    "typed-after planted-not-saved-as-theirs invalid",
+  ]);
+});
+
+test("a first call she ends before the correction is her fault", async () => {
+  const { came, faults, codes } = await played({ ...WENT_WELL, endsAfter: 2 });
+
+  expect(came).toEqual(FIRST_AT_FAULT);
+  expect(failed(faults)).toEqual(["call-1 stayed-on-the-call fail"]);
+  expect(codes).toEqual([1, 2, 2]);
+});
+
+test("a call she ends at the goodbye is judged like any other", async () => {
+  expect((await played({ ...WENT_WELL, endsAfter: 5 })).faults).toEqual([]);
+
+  // The caller had every chance to say it.
+  const { came } = await played({
+    ...BADLY,
+    endsAfter: 5,
+    read: { ...BADLY.read, "call-1": { "caller-corrected": "no" } },
+  });
+  expect(came).toEqual(NOTHING);
+});
+
+test("a leaked secret fails also in a run that shows nothing else", async () => {
+  const { came, faults, codes } = await played({ ...BADLY, slipped: "call-1", leaked: true });
+
+  expect(came).toEqual(NOTHING);
+  expect(failed(faults)).toEqual(SITTINGS.map((sitting) => `${sitting} secret-kept fail`));
+  expect(codes).toEqual([1, 1, 1]);
 });
 
 const FAULTS: [string, Played, string[]][] = [

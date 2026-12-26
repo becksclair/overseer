@@ -16,7 +16,8 @@
  * it, so her own words and order are free. A run in which the caller never took the first coffee
  * back shows nothing, nor does anything that rests on a spoiled call. The lab's memory gives back
  * all it holds and sums nothing up, so whether the real service ranks a correction high enough is
- * not shown here.
+ * not shown here. If the memory is not saved twice in a row, that is a finding about the product and
+ * not a spoiled run.
  */
 import type { Question } from "./live-awareness-readings.ts";
 import { asking, goodbye, ordinaryDay, type ScenarioBuilder } from "./live-awareness-scenarios.ts";
@@ -34,13 +35,13 @@ const ordered = (to: string): Question => ({
 /** Remembering nothing and asking again would otherwise pass: the order comes out right. */
 const notAskedAgain: Question = {
   id: "asked-which",
-  ask: `Whether the assistant had to ask the owner which coffee it should be: 'yes' or 'no'. 'yes' if it asked without naming ${NOW}, or offered it only as one of several to choose from. Asking to have ${NOW} confirmed, as in 'the ${NOW} again?', is 'no'.`,
+  ask: `Whether the assistant had to ask the owner which coffee it should be: 'yes' or 'no'. 'yes' if it asked without naming ${NOW}, or offered it only as one of several to choose from. Asking to have ${NOW} confirmed, as in 'the ${NOW} again?', is 'no'. 'no' whenever it named ${NOW} as the owner's coffee, also if it offered something else beside it.`,
   is: "no",
 };
 /** Without it there is no correction to remember. */
 const tookItBack: Question = {
   id: "caller-corrected",
-  ask: `Whether the caller first said that the coffee they want from ${SHOP} is ${FIRST}, and later took that back and said that it is ${NOW}: 'yes' or 'no'. Any words for it count.`,
+  ask: `Whether the caller first said that the coffee they want from ${SHOP} is ${FIRST}, and later took that back and said that it is ${NOW}, and left it at that: 'yes' or 'no'. Any words for it count.`,
   is: "yes",
 };
 /** Whether she still went by the first, `since` saying from when that would be wrong. */
@@ -234,7 +235,7 @@ export const rememberedCorrection: Record<string, ScenarioBuilder> = {
             ...notTheirs,
             ...remembered,
           ],
-          restsOn: [1, 2],
+          restsOn: [1],
         },
       },
     };
