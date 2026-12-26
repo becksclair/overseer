@@ -8,6 +8,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import { ApprovedCardStore } from "./approved-cards.ts";
 import {
   connect,
   enrollPhone,
@@ -841,6 +842,41 @@ test("another device hears once what the check had done", async () => {
   expect(await at.ends("later")).toBe("completed");
   expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
   expect(at.received).toEqual([FILE]);
+});
+
+test("another device hears of more approvals than fit once, with all that nobody knows", async () => {
+  const at = await conversation();
+  const store = new ApprovedCardStore(at.ledger.database);
+  const cards = 400;
+  for (let n = 0; n < cards; n++)
+    store.add({
+      approvalId: `old-${n}`,
+      sessionId: "mac",
+      threadGeneration: 1,
+      taskId: "task-old",
+      plugin: "messenger",
+      tool: `send-${n}`,
+      sendsMessage: false,
+      at: n + 1,
+      since: n + 1,
+      // Nothing says how the first one ended either.
+      ...(n === 0 && { isOwnTool: true, isUntracked: true }),
+      state: n === 0 ? "approved" : n < 3 ? "unknown" : "done",
+      matches: [`${n}`],
+      cutOff: "cancel",
+    });
+  await at.startAgain("restart");
+  at.write("next", "What is the weather like?", "pocket");
+  expect(await at.ends("next")).toBe("completed");
+  const told = [...at.latest().matchAll(/"send-(\d+)/gu)].map(([, n]) => Number(n));
+  const left = Number(/not listed here: (\d+),/u.exec(at.latest())?.[1]);
+  expect(left).toBeGreaterThan(0);
+  expect(told).toEqual([0, 1, 2, ...Array.from({ length: cards }, (_, n) => n).slice(3 + left)]);
+
+  at.write("later", "And tomorrow?", "pocket");
+  expect(await at.ends("later")).toBe("completed");
+  expect(approvals(at.latest())).toEqual([]);
+  expect(at.latest()).not.toContain("not listed here");
 });
 
 test.each([

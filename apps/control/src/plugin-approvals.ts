@@ -522,7 +522,13 @@ export class PluginApprovals {
       return card.sessionId !== sessionId &&
         card.state !== "waiting" &&
         (isEnded || (isUnclear(card) && !isSettled(card, all)))
-        ? [{ ...card, text: ownerCardBrief(card) }]
+        ? [
+            {
+              ...card,
+              text: ownerCardBrief(card),
+              isKnown: card.state !== "approved" && !isUnclear(card),
+            },
+          ]
         : [];
     });
   }

@@ -168,6 +168,7 @@ import {
   drawsOnOutside,
   type HeardElsewhere,
   joinLate,
+  listApprovals,
   readHeardElsewhere,
   readSaidElsewhere,
   readTypedElsewhere,
@@ -5081,6 +5082,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .ownerCardsElsewhere(sessionId)
       .filter((card) => isOwnersLeg(card.sessionId) && heard.cards[card.approvalId] !== card.state);
     if (!checks.length && !cards.length) return;
+    const { listed, left } = listApprovals(cards);
     const isNew = cards.filter(({ approvalId }) => !(approvalId in heard.cards));
     const calls = new Map<string, number>();
     for (const { name, hasEnded } of checks.flatMap((check) => check.calls)) {
@@ -5100,14 +5102,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         "Work of yours on another device was cancelled after the owner had approved something in it.",
       isNew.some(({ cutOff }) => cutOff !== "cancel" && cutOff !== "check") &&
         "In work of yours on another device the owner had approved something, and what came of it is not known.",
-      ...cards.map((card) => card.text),
+      left,
+      ...listed.map((card) => card.text),
     ];
     return {
       text: text.filter(Boolean).join("\n"),
-      sources: [...checks, ...cards].map((work) =>
+      sources: [...checks, ...listed].map((work) =>
         recordedSources(ledger.database, work.sessionId, work.taskId),
       ),
       told: {
+        // Those that are only counted too.
         cards: Object.fromEntries(cards.map(({ approvalId, state }) => [approvalId, state])),
         checks: checks.map((check) => check.taskId),
       } satisfies HeardElsewhere,

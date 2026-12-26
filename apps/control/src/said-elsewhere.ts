@@ -800,6 +800,29 @@ export function readHeardElsewhere(marks: readonly unknown[]): HeardElsewhere {
   return heard;
 }
 
+/**
+ * Which approvals on the owner's other devices one prompt lists, of these from the oldest on: each
+ * one whose outcome nobody knows and, beside those, the newest of the others that fit. `left` says
+ * what is not listed.
+ */
+export function listApprovals<Card extends { at: number; text: string; isKnown: boolean }>(
+  cards: readonly Card[],
+): { listed: readonly Card[]; left?: string } {
+  let room = SAID_BYTES;
+  for (const { text, isKnown } of cards) if (!isKnown) room -= bytes(text);
+  // Once one does not fit, no older one does.
+  const left = new Set(
+    cards.toReversed().filter(({ text, isKnown }) => isKnown && (room -= bytes(text)) < 0),
+  );
+  if (left.size === 0) return { listed: cards };
+  const times = [...left].map(({ at }) => new Date(at).toISOString());
+  const [from, to] = [times.at(-1)!, times[0]!];
+  return {
+    listed: cards.filter((card) => !left.has(card)),
+    left: `Older approvals that are not listed here: ${left.size}, from ${from} to ${to}, all with a known outcome. You are not told of them again. With ${handleOf(from, to)}, peek_context opens what was written and said on the owner's other devices in that time.`,
+  };
+}
+
 /** One text for a prompt from what several readers found. */
 export function joinLate(...parts: (LateBackground | undefined)[]): LateBackground | undefined {
   const found = parts.filter((part) => part !== undefined);

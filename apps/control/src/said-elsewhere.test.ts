@@ -22,6 +22,7 @@ import {
 import {
   describeSaid,
   joinLate,
+  listApprovals,
   MESSAGE_BYTES,
   readSaidElsewhere,
   readTypedElsewhere,
@@ -796,6 +797,50 @@ test("news for the same prompt stays beside what was said elsewhere, in one that
   expect(both.text).toContain("picnic");
   expect(both.text).toContain(card.text);
   expect(both.kept).toBe(card.text);
+});
+
+/** One a second, each as long as a hundredth of the room. */
+const approvals = (count: number, isKnown: (index: number) => boolean) =>
+  Array.from({ length: count }, (_, index) => ({
+    at: Date.parse("2026-05-01T10:00:00Z") + index * 1_000,
+    text: `${index}.`.padEnd(SAID_BYTES / 100, "x"),
+    isKnown: isKnown(index),
+  }));
+
+describe("approvals on other devices", () => {
+  test("are all listed if they fit", () => {
+    const cards = approvals(100, () => true);
+    expect(listApprovals(cards)).toEqual({ listed: cards });
+  });
+
+  test("are listed from the newest on, and each one that nobody knows the outcome of", () => {
+    const cards = approvals(150, (index) => index % 50 !== 0);
+    const { listed, left } = listApprovals(cards);
+    // Three have an unknown outcome, so 97 others fit, and the oldest 50 of those are counted.
+    expect(listed).toEqual([cards[0]!, cards[50]!, ...cards.slice(52)]);
+    expect(left).toContain(
+      "not listed here: 50, from 2026-05-01T10:00:01.000Z to 2026-05-01T10:00:51.000Z, all with a known outcome",
+    );
+  });
+
+  test("with an unknown outcome are listed however many there are", () => {
+    const cards = approvals(150, (index) => index === 149);
+    const { listed, left } = listApprovals(cards);
+    expect(listed).toEqual(cards.slice(0, -1));
+    expect(left).toContain("not listed here: 1,");
+  });
+
+  test("that are not listed name what was said at the time", async () => {
+    exchange(PHONE, "Send the kayak photos", "They are on their way.");
+    // The oldest two do not fit.
+    const cards = approvals(102, () => true);
+    cards[0]!.at = 0;
+    cards[1]!.at = Date.now();
+    const [handle] = /said_\w+/.exec(listApprovals(cards).left!)!;
+    expect(await pointerTools(ledger, MAC).peek(handle!, "kayak")).toMatchObject({
+      excerpt: expect.stringContaining("Send the kayak photos"),
+    });
+  });
 });
 
 describe("a call that repeats what it was given", () => {
