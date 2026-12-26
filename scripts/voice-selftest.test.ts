@@ -1729,6 +1729,22 @@ test("a run reads the spoken turns that the chat keeps inside a call card", asyn
   }
 });
 
+const askedOn = (more: string[], platform = "linux") =>
+  parseVoiceSelftestOptions(["--say", "Hello", ...more], false, platform);
+
+test("the program tool is asked for by name, behind the wall and never beside a secret", () => {
+  expect(askedOn([]).programTool).toBe(false);
+  expect(askedOn(["--program-tool"]).programTool).toBe(true);
+  expect(() =>
+    askedOn(["--program-tool", "--seed-plugins-from", "/somewhere", "--seed-plugin", "one"]),
+  ).toThrow("never goes with --seed-plugins-from");
+  expect(() => askedOn(["--program-tool", "--apparition-lab", "/somewhere"])).toThrow(
+    "never goes with --apparition-lab",
+  );
+  expect(() => askedOn(["--program-tool"], "darwin")).toThrow("only Linux");
+  expect(askedOn([], "darwin").programTool).toBe(false);
+});
+
 test("real sign-ins are copied only for the plugins a run names", async () => {
   expect(() =>
     parseVoiceSelftestOptions(["--say", "Hello", "--seed-plugins-from", "/somewhere"]),

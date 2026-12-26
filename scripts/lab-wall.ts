@@ -4,7 +4,8 @@
  * A home of its own hides nothing: a worker reads any path of the account. So the daemon, and all it
  * starts, has a file system of its own (bubblewrap), which holds what is named here and nothing
  * else, a network of its own (pasta), which reaches the public internet and the lab's own ports, and
- * a session keyring of its own (keyctl). Where the wall cannot be set up, nothing starts.
+ * a session keyring of its own (keyctl). The kernel's key calls fail inside. Where the wall cannot
+ * be set up, nothing starts.
  *
  * What the daemon leaves in its folders is not trusted either. A link there points wherever it was
  * told to, so while the daemon runs this side opens what is there through `labOpen` and the helpers
@@ -46,7 +47,8 @@ const KEYS = "/opt/lab/keys";
  */
 const DNS = "10.255.255.53";
 const PUBLIC_DNS = "1.1.1.1";
-const TOOLS = ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"] as const;
+// nft is where Debian has it, and a system with one folder for both has it under that name too.
+const TOOLS = ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/sbin/nft", "/usr/bin/bwrap"] as const;
 
 /** All of the project a daemon reads. What git ignores in it is empty inside, but for packages. */
 const PROJECT = [
@@ -134,6 +136,36 @@ const CLOSED = [
 ];
 
 /**
+ * A seccomp filter that fails `add_key`, `request_key` and `keyctl`, and every call made as an i386 or
+ * x32 program makes it, which would name them otherwise. Keys are neither files nor held by a
+ * namespace: who has the number of the account's user keyring can link it and read what is in it.
+ * Each line is `code`, `jt`, `jf` and `k` of the kernel's `struct sock_filter`, with the call numbers
+ * of x86_64.
+ */
+const NO_KEY_CALLS = [
+  [0x20, 0, 0, 4], // Load the architecture.
+  [0x15, 0, 5, 0xc000003e], // Fail if it is not x86_64.
+  [0x20, 0, 0, 0], // Load the number of the call.
+  [0x35, 3, 0, 0x40000000], // Fail an x32 call.
+  [0x35, 0, 1, 248], // Allow a number below add_key.
+  [0x35, 0, 1, 251], // Allow one above keyctl, and fail add_key, request_key and keyctl.
+  [0x06, 0, 0, 0x7fff0000], // Allow.
+  [0x06, 0, 0, 0x00050001], // Fail with EPERM.
+] as const;
+
+/** The filter as the kernel reads it. */
+function filterBytes() {
+  const bytes = Buffer.alloc(NO_KEY_CALLS.length * 8);
+  for (const [line, [code, jt, jf, k]] of NO_KEY_CALLS.entries()) {
+    bytes.writeUInt16LE(code, line * 8);
+    bytes.writeUInt8(jt, line * 8 + 2);
+    bytes.writeUInt8(jf, line * 8 + 3);
+    bytes.writeUInt32LE(k, line * 8 + 4);
+  }
+  return bytes;
+}
+
+/**
  * How long a daemon that was asked to end has before all of its wall is killed. It is longer than
  * any caller waits before it kills the daemon itself.
  */
@@ -145,13 +177,14 @@ const PATIENCE_SECONDS = 10;
  * has that long, and then the watcher ends everything.
  */
 const OUTSIDE = [
-  '/usr/bin/nft -f "$1" || exit 70',
+  '/usr/sbin/nft -f "$1" || exit 70',
   // To the watcher, -1 is every process of the namespace it is in. Only the first process of a
   // namespace of pasta's own may leave one that says it.
   '[ "$$" = 1 ] || exit 71',
-  'exec 3<"$2" 4<&0',
-  "shift 2",
-  `( exec 3<&-; read -r _ <&4; sleep ${PATIENCE_SECONDS}; kill -KILL -1 ) >/dev/null 2>&1 &`,
+  // bwrap reads its arguments from 3 and the filter from 5.
+  'exec 3<"$2" 5<"$3" 4<&0',
+  "shift 3",
+  `( exec 3<&- 5<&-; read -r _ <&4; sleep ${PATIENCE_SECONDS}; kill -KILL -1 ) >/dev/null 2>&1 &`,
   "exec 4<&-",
   'exec "$@"',
 ].join("\n");
@@ -165,11 +198,17 @@ const SUPERVISE = [
   'wait "$daemon"',
 ].join("\n");
 
-export function assertWall(platform: string = process.platform, has = existsSync) {
+export function assertWall(
+  platform: string = process.platform,
+  has = existsSync,
+  arch: string = process.arch,
+) {
   if (platform !== "linux")
     throw new Error(
       `The lab has no wall on ${platform === "darwin" ? "macOS" : platform}, so it does not start there.`,
     );
+  if (arch !== "x64")
+    throw new Error(`The lab's wall knows the kernel's calls of x86_64 only, not of ${arch}.`);
   const missing = TOOLS.filter((tool) => !has(tool));
   if (missing.length)
     throw new Error(`The lab's wall needs ${missing.join(", ")}. Nothing starts without it.`);
@@ -432,6 +471,17 @@ export type Walled = {
   kill(signal?: NodeJS.Signals): void;
 };
 
+/** What sky-cua's program tool is made of, in sky-cua's folder. */
+const PROGRAM_TOOL = [
+  "manifest.json",
+  "sbom.cdx.json",
+  "licenses",
+  "bin/node_repl",
+  "bin/node",
+  "lib",
+  "share",
+];
+
 /** Starts `command`, which is what would run on this side from the project folder, behind the wall. */
 export async function spawnWalled(options: {
   command: readonly string[];
@@ -449,8 +499,21 @@ export async function spawnWalled(options: {
   serves: readonly number[];
   /** Where stdout and stderr go. */
   output: number;
+  /**
+   * Puts the program tool of this computer's sky-cua inside. A worker then runs programs, which
+   * write what the daemon may write and send what they can read wherever the network goes.
+   */
+  programTool?: boolean | undefined;
 }): Promise<Walled> {
   assertWall();
+  const skyCua = process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua");
+  if (options.programTool) {
+    const missing = PROGRAM_TOOL.filter((part) => !existsSync(join(skyCua, part)));
+    if (missing.length)
+      throw new Error(
+        `The program tool is asked for, and ${skyCua} has no ${missing.join(", ")}. Nothing starts.`,
+      );
+  }
   const { home, write = [], read = [], calls, serves } = options;
   const env = environment(options.env, home);
   const { uid, gid } = userInfo();
@@ -501,15 +564,15 @@ export async function spawnWalled(options: {
     else mounts.push("--ro-bind", empty, inside);
   }
   mounts.push("--ro-bind", await realpath(process.execPath), BUN);
-  const library = join(
-    process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua"),
-    "lib",
-    "node_modules",
-  );
-  if (existsSync(library)) {
-    mounts.push("--ro-bind", await realpath(library), join(WALLED_SKY_CUA, "lib", "node_modules"));
-    env.SKY_CUA_ROOT = WALLED_SKY_CUA;
-  }
+  // Of sky-cua, the image library. With the program tool, all that the tool is made of.
+  const library = join("lib", "node_modules");
+  const parts = options.programTool
+    ? PROGRAM_TOOL
+    : [library].filter((part) => existsSync(join(skyCua, part)));
+  for (const part of parts)
+    mounts.push("--ro-bind", await realpath(join(skyCua, part)), join(WALLED_SKY_CUA, part));
+  if (parts.length) env.SKY_CUA_ROOT = WALLED_SKY_CUA;
+  if (options.programTool) env.OVERSEER_NODE_REPL_BIN = join(WALLED_SKY_CUA, "bin", "node_repl");
   for (const name of KEY_FILES) {
     const file = options.env[name];
     if (!file) continue;
@@ -530,6 +593,7 @@ export async function spawnWalled(options: {
     "--unshare-user", "--uid", String(uid), "--gid", String(gid),
     "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--disable-userns", "--cap-drop", "ALL", "--new-session", "--die-with-parent",
+    "--seccomp", "5",
     "--hostname", "lab",
     "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
@@ -546,6 +610,8 @@ export async function spawnWalled(options: {
   ];
   const sandboxFile = join(etc, "bwrap.args");
   await writeFile(sandboxFile, sandbox.map((argument) => argument + "\0").join(""));
+  const filterFile = join(etc, "keys.bpf");
+  await writeFile(filterFile, filterBytes());
   // prettier-ignore
   const child = Bun.spawn(
     [
@@ -557,7 +623,7 @@ export async function spawnWalled(options: {
         : ["-t", "none"]),
       "-u", "none", "-T", calls.length ? calls.join(",") : "none", "-U", "none",
       "--dns-forward", DNS, "--dns-host", PUBLIC_DNS,
-      "--", "/bin/sh", "-c", OUTSIDE, "wall", rules, sandboxFile,
+      "--", "/bin/sh", "-c", OUTSIDE, "wall", rules, sandboxFile, filterFile,
       "/usr/bin/bwrap", "--args", "3", "--", "/bin/sh", "-c", SUPERVISE, "lab", ...command,
     ],
     // From no folder of the owner's, which the daemon's first process would otherwise carry.

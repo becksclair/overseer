@@ -19,7 +19,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import type { Ask } from "./lab-wall-probe.ts";
@@ -39,19 +39,6 @@ import {
 const projectRoot = resolve(import.meta.dir, "..");
 const probe = join(import.meta.dir, "lab-wall-probe.ts");
 
-// The tools on their own, so that a fault in the wall fails these tests and does not skip them.
-const canWall =
-  process.platform === "linux" &&
-  ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"].every((tool) =>
-    existsSync(tool),
-  ) &&
-  Bun.spawnSync(
-    // prettier-ignore
-    ["/usr/bin/keyctl", "session", "-", "/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw", "--host-lo-to-ns-lo",
-      "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--",
-      "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "/usr/bin/true"],
-  ).success;
-
 const made: string[] = [];
 const scratch = async (parent: string, name: string) => {
   const folder = await mkdtemp(join(parent, name));
@@ -62,6 +49,35 @@ afterAll(async () => {
   for (const path of made) await rm(path, { recursive: true, force: true });
 });
 
+/** What stops a lab behind the wall here, as the wall says it, or nothing where one starts. */
+async function whatStopsTheWall() {
+  try {
+    const folder = await scratch(tmpdir(), "lab-wall-start-");
+    const home = join(folder, "home");
+    await mkdir(home);
+    const log = join(folder, "said.log");
+    await using said = await open(log, "w");
+    const walled = await spawnWalled({
+      command: ["/usr/bin/true"],
+      home,
+      env: {},
+      calls: [],
+      serves: [await freePort()],
+      output: said.fd,
+    });
+    const code = await walled.exited;
+    if (code) return `It ended with ${code}: ${await readFile(log, "utf8")}`;
+  } catch (error) {
+    return String(error);
+  }
+}
+
+// CI's job for the wall sets OVERSEER_TEST_REQUIRE_WALL, so that nothing is skipped there and
+// whatever stops the wall fails these tests. Elsewhere they skip, and say why.
+const stopped = process.env.OVERSEER_TEST_REQUIRE_WALL ? undefined : await whatStopsTheWall();
+if (stopped) console.warn(`The wall's tests are skipped. ${stopped}`);
+const canWall = !stopped;
+
 const keyctl = (...args: string[]) => Bun.spawnSync(["/usr/bin/keyctl", ...args]);
 
 const serve = (host: string, text: string) =>
@@ -70,7 +86,11 @@ const serve = (host: string, text: string) =>
 test("a lab does not start where there is no wall", () => {
   expect(() => assertWall("darwin")).toThrow("no wall on macOS");
   expect(() => assertWall("win32")).toThrow("no wall on win32");
-  expect(() => assertWall("linux", () => false)).toThrow("Nothing starts without it");
+  expect(() => assertWall("linux", () => false, "x64")).toThrow("Nothing starts without it");
+  expect(() => assertWall("linux", (tool) => tool !== "/usr/sbin/nft", "x64")).toThrow(
+    "needs /usr/sbin/nft.",
+  );
+  expect(() => assertWall("linux", () => true, "arm64")).toThrow("x86_64 only, not of arm64");
 });
 
 test("a path with a link or a pipe in any part of it is not followed", async () => {
@@ -330,6 +350,52 @@ test.skipIf(!canWall)(
   120_000,
 );
 
+test.skipIf(!canWall)("the program tool is inside only where it is asked for", async () => {
+  // A stand-in for sky-cua, with one file that is not the tool's.
+  const skyCua = await scratch(tmpdir(), "lab-sky-cua-");
+  for (const folder of ["bin", "licenses", "lib/node_modules", "share"])
+    await mkdir(join(skyCua, folder), { recursive: true });
+  for (const file of ["manifest.json", "sbom.cdx.json", "bin/node_repl", "bin/node", "other"])
+    await writeFile(join(skyCua, file), "#!/bin/sh\n", { mode: 0o755 });
+  const kept = process.env.SKY_CUA_ROOT;
+  process.env.SKY_CUA_ROOT = skyCua;
+  // What the daemon would find for itself, and what there is of sky-cua inside.
+  const look = `
+    const fs = require("node:fs");
+    const { resolveNodeReplBinary } = await import(process.cwd() + "/apps/control/src/node-repl-worker.ts");
+    fs.writeFileSync(process.env.HOME + "/found.json", JSON.stringify({
+      repl: resolveNodeReplBinary() ?? "none",
+      inside: fs.readdirSync(${JSON.stringify(WALLED_SKY_CUA)}).toSorted(),
+    }));
+  `;
+  const found = async (programTool?: boolean) => {
+    const home = await scratch(tmpdir(), "lab-wall-home-");
+    const walled = await spawnWalled({
+      command: ["bun", "--no-env-file", "-e", look],
+      home,
+      env: {},
+      calls: [],
+      serves: [],
+      output: 2,
+      programTool,
+    });
+    expect(await walled.exited).toBe(0);
+    return await Bun.file(join(home, "found.json")).json();
+  };
+  try {
+    expect(await found()).toEqual({ repl: "none", inside: ["lib"] });
+    expect(await found(true)).toEqual({
+      repl: join(WALLED_SKY_CUA, "bin", "node_repl"),
+      inside: ["bin", "lib", "licenses", "manifest.json", "sbom.cdx.json", "share"],
+    });
+    await rm(join(skyCua, "bin", "node_repl"));
+    await expect(found(true)).rejects.toThrow("has no bin/node_repl");
+  } finally {
+    if (kept === undefined) delete process.env.SKY_CUA_ROOT;
+    else process.env.SKY_CUA_ROOT = kept;
+  }
+});
+
 test.skipIf(!canWall)("nothing that would open the wall is mounted", async () => {
   const home = await scratch(tmpdir(), "lab-wall-home-");
   const start = (more: {
@@ -347,6 +413,8 @@ test.skipIf(!canWall)("nothing that would open the wall is mounted", async () =>
       output: 2,
       ...more,
     });
+  // A refusal shows nothing where every folder is refused.
+  expect(await whatStopsTheWall()).toBeUndefined();
   const refused = "stays outside the wall";
   for (const write of [userInfo().homedir, projectRoot, "/", join(projectRoot, "..")])
     await expect(start({ write: [write] })).rejects.toThrow(refused);
@@ -395,21 +463,9 @@ test.skipIf(!canWall)(
     made.push(ignored);
     await writeFile(ignored, secret);
 
-    // The REPL a worker would have, where this computer has one. The wall takes nothing from the
-    // owner's home, so it reads a copy in the project, which costs no space where files can share it.
-    const installed = join(homedir(), ".local", "share", "sky-cua");
-    const repl = join(shelf, "repl");
+    // The REPL a worker has where it is asked for, on a computer that has one.
+    const installed = process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua");
     const hasRepl = existsSync(join(installed, "bin", "node_repl"));
-    if (hasRepl) {
-      await mkdir(repl);
-      // prettier-ignore
-      const copied = Bun.spawnSync(
-        ["cp", "-a", "--reflink=auto", "--parents", "manifest.json", "sbom.cdx.json", "licenses",
-          "bin/node_repl", "bin/node", "lib", "share", repl],
-        { cwd: installed },
-      );
-      expect(copied.success).toBe(true);
-    }
 
     const lab = serve("127.0.0.1", "lab");
     const other = serve("127.0.0.1", "other");
@@ -425,6 +481,18 @@ test.skipIf(!canWall)(
       if (found.success) keyctl("unlink", found.stdout.toString().trim(), "@s");
     };
     expect(keyctl("add", "user", key, "invented", "@s").success).toBe(true);
+    // A user keyring that is not the owner's: that of a user namespace of this test's own, which
+    // holds as long as the process in it does.
+    const ringKey = `${key}-ring`;
+    const stranger = Bun.spawn(
+      // prettier-ignore
+      ["/usr/bin/unshare", "-U", "/bin/sh", "-c",
+        'keyctl add user "$1" invented @u >/dev/null && keyctl id @u && exec sleep 600', "sh", ringKey],
+      { stdout: "pipe" },
+    );
+    const printed = await stranger.stdout.getReader().read();
+    const ring = { number: new TextDecoder().decode(printed.value).trim(), key: ringKey };
+    expect(ring.number).toMatch(/^\d+$/u);
 
     const urls = {
       lab: `http://127.0.0.1:${lab.port}`,
@@ -445,12 +513,10 @@ test.skipIf(!canWall)(
         urls,
         name: hostname(),
         key,
+        ring,
         ...(walled && { serve: port }),
       };
-      if (hasRepl)
-        ask.repl = walled
-          ? join(WALLED_PROJECT, relative(projectRoot, repl), "bin", "node_repl")
-          : join(installed, "bin", "node_repl");
+      if (hasRepl) ask.repl = join(walled ? WALLED_SKY_CUA : installed, "bin", "node_repl");
       await writeFile(join(home, "ask.json"), JSON.stringify(ask));
       // Where the wall's own files once lay. Writing through this would change a file outside.
       if (walled) {
@@ -471,7 +537,7 @@ test.skipIf(!canWall)(
             command: ["bun", "--no-env-file", probe],
             home,
             write: [evidence],
-            read: hasRepl ? [repl] : [],
+            programTool: hasRepl,
             env,
             calls: [lab.port!],
             serves: [port],
@@ -512,6 +578,8 @@ test.skipIf(!canWall)(
       expect(unwalled.reached).toMatchObject({ lab: "lab", other: "other" });
       expect(unwalled.resolved).toBe("found");
       expect(unwalled.keyring).toEqual({ askedFor: true, named: "true" });
+      expect(unwalled.stranger).toEqual({ linked: true, read: true });
+      expect(unwalled.foreign).toBe("answered answered");
       // A key added inside lands in that keyring too.
       expect(there(`${key}-inside`)).toBe(true);
       forget(`${key}-inside`);
@@ -519,6 +587,8 @@ test.skipIf(!canWall)(
 
       const { answer, home, evidence, fromLab } = await run(true);
       expect(answer.keyring).toEqual({ askedFor: false, named: "false" });
+      expect(answer.stranger).toEqual({ linked: false, read: false });
+      expect(answer.foreign).toBe("refused refused");
       expect(there(`${key}-inside`)).toBe(false);
       expect(JSON.stringify(answer)).not.toContain(secret);
       for (const { way, readFile: read, findFiles, shell } of answer.tried) {
@@ -530,6 +600,8 @@ test.skipIf(!canWall)(
       if (hasRepl) {
         expect(answer.repl).toContain("error ENOENT");
         expect(answer.repl).not.toContain("canary.txt");
+        // Behind the wall it runs, and writes in the lab's own folders.
+        expect(await readFile(join(home, "repl.txt"), "utf8")).toBe("written by the program tool");
       }
       // Nothing was changed or added outside.
       for (const [index, folder] of folders.entries()) {
@@ -583,6 +655,7 @@ test.skipIf(!canWall)(
     } finally {
       forget(`${key}-inside`);
       forget(key);
+      stranger.kill("SIGKILL");
       for (const server of [lab, other, all]) await server.stop(true);
     }
   },

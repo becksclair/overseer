@@ -12,7 +12,8 @@ import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
-import { formatHindsightMemories } from "./live-context-briefing.ts";
+import { claimLine } from "./claim-line.ts";
+import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
 import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
@@ -730,7 +731,10 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
     bank_id: bank,
     viewer: own.owner,
     domains: [own.domain],
-    items: texts.map((text) => ({ ...own, text })),
+    items: texts.map((text): typeof own & { text: string } & Record<string, unknown> => ({
+      ...own,
+      text,
+    })),
     truncated: false,
     omitted: [] as { count: number; code: string }[],
   };
@@ -761,13 +765,12 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
   return { memory, calls, response, hooks, requests };
 }
 
-test("background reads request only the needed results with a direct companion grant", async () => {
+test("background reads request everything with a direct companion grant", async () => {
   using source = setup();
   const { memory, requests, calls, response } = recallFixture(source, ["One", "Two", "Three"]);
-  expect(await memory.recallBackground(query, { limit: 2 })).toEqual([
-    { domain: own.domain, text: "One" },
-    { domain: own.domain, text: "Two" },
-  ]);
+  expect(await memory.recallBackground(query)).toEqual(
+    ["One", "Two", "Three"].map((text) => ({ domain: own.domain, text })),
+  );
   response.bank_id = "other";
   await expect(memory.recallBackground(query)).rejects.toThrow();
   response.bank_id = bank;
@@ -779,11 +782,7 @@ test("background reads request only the needed results with a direct companion g
       token: "Bearer synthetic-read",
     })),
   );
-  expect(calls).toEqual([
-    { query, limit: 2 },
-    { query, limit: 10 },
-    { query, limit: 10 },
-  ]);
+  expect(calls).toEqual(Array.from({ length: 3 }, () => ({ query, limit: 40 })));
   await memory.close();
 });
 
@@ -1036,6 +1035,203 @@ test("verbatim recall keeps dates and attribution without internal identifiers",
     },
   });
   expect(JSON.stringify(result)).not.toContain("synthetic-");
+  await memory.close();
+});
+
+const at = (day: number) => `2026-03-0${day}T10:00:00+00:00`;
+
+test("a correction that ranks low reaches a call, and summaries of a single result do not displace it", async () => {
+  using source = setup();
+  const { memory, response, calls } = recallFixture(source, []);
+  const said = (id: string, text: string, event_time: string) => ({
+    ...own,
+    claim_id: id,
+    derivation: "extracted_fact",
+    mentioned_at: event_time,
+    source_fact_ids: [],
+    text: envelope(text, { author: "bex", event_time }),
+  });
+  const summary = (id: string, text: string, mentioned_at: string, ...from: string[]) => ({
+    ...own,
+    claim_id: id,
+    derivation: "consolidated_observation",
+    mentioned_at,
+    source_fact_ids: from,
+    text,
+  });
+  response.items = [
+    summary("s1", "Bex's flight is on Tuesday.", at(1), "f1"),
+    summary("s2", "Bex packs a day before a flight.", at(2), "f4", "f5"),
+    ...["f4", "f5", "f6", "f7"].flatMap((id) => [
+      summary("s" + id, `Bex wrote note ${id}.`, at(2), id),
+      said(id, `Note ${id}`, at(2)),
+    ]),
+    said("f1", "My flight is on Tuesday", at(1)),
+    said("f8", "The flight moved to Thursday", at(3)),
+    // Its source was not found, so nothing else here says it.
+    summary("s9", "Bex likes window seats.", at(1), "f9"),
+  ];
+
+  const background = await memory.recallBackground(query);
+  expect(calls).toEqual([{ query, limit: 40 }]);
+  expect(formatHindsightMemories(background, { maxItems: 8, timeZone: "UTC" })).toMatchObject(
+    [
+      "(memory; 2026-03-01 10:00:00) My flight is on Tuesday",
+      "(memory; summary; its newest source is from 2026-03-02 10:00:00) Bex packs a day before a flight.",
+      ...["f4", "f5", "f6", "f7"].map((id) => `(memory; 2026-03-02 10:00:00) Note ${id}`),
+      "(memory; 2026-03-03 10:00:00) The flight moved to Thursday",
+      "(memory; summary; its newest source is from 2026-03-01 10:00:00) Bex likes window seats.",
+    ].map((text) => ({ text })),
+  );
+
+  // Typed chat has room for all of it, in the order of the search.
+  const result = await memory.bind(binding).invoke("memory_recall", { query });
+  if (result.kind !== "recall") throw new Error(result.kind);
+  expect(result.value.results).toHaveLength(response.items.length);
+  expect(result.value.results[0]).toEqual({
+    ...own,
+    text: "Bex's flight is on Tuesday.",
+    derived: true,
+    eventTime: at(1),
+  });
+  await memory.close();
+});
+
+test("a summary stays beside a source that is too long to be told whole", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  const chat = "We talked about the garden and the new shelves for a while. ".repeat(20);
+  const correction = "And the flight moved to Thursday.";
+  const long = (id: string, text: string) => ({
+    ...own,
+    claim_id: id,
+    text: envelope(text, { author: "bex", event_time: at(3) }),
+  });
+  response.items = [
+    { ...own, claim_id: "s1", text: "The flight is on Thursday.", source_fact_ids: ["f1"] },
+    long("f1", chat + correction),
+    ...["a", "b", "c"].map((id) => long(id, `Note ${id}. ${chat}`)),
+    long("f2", "I pack a day before"),
+  ];
+  const background = await memory.recallBackground(query);
+  const lines = formatHindsightMemories(background, { maxItems: 8, timeZone: "UTC" });
+  expect(lines[0]!.text).toBe("(memory) The flight is on Thursday.");
+  // It says so where it is cut, and only the long ones are.
+  expect(lines.map(({ text }) => text.includes("; cut short, there is more) "))).toEqual([
+    false,
+    ...Array<boolean>(4).fill(true),
+    false,
+  ]);
+  const bytes = Buffer.byteLength(lines.map(({ text }) => text).join("\n"));
+  expect(bytes).toBeGreaterThan(1_700);
+  expect(bytes).toBeLessThan(2_100);
+
+  // With room for it, a long memory is told to its end. It is the same memory either way.
+  const [alone] = formatHindsightMemories([background[1]!], { timeZone: "UTC" });
+  expect(alone!.text).toBe(`(memory; 2026-03-03 10:00:00) ${chat}${correction}`);
+  expect([alone!.key, alone!.version]).toEqual([lines[1]!.key, lines[1]!.version]);
+  await memory.close();
+});
+
+test("a memory that cannot be read is left out and counted, and the others come", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, [
+    "The first",
+    "SOURCE PROVENANCE\nno header",
+    "SOURCE PROVENANCE\n{\nSynthetic byline.\nORIGINAL CONTENT\nThe third",
+    "SOURCE PROVENANCE\n[]\nSynthetic byline.\nORIGINAL CONTENT\nThe fourth",
+    "The last",
+  ]);
+  response.items.splice(1, 0, { ...own, text: 7 } as never);
+  Object.assign(response.items.at(-1)!, { claim_id: 7, mentioned_at: 7, source_fact_ids: "f1" });
+  const bound = memory.bind(binding);
+  const reply = await bound.invoke("memory_recall", { query });
+  if (reply.kind !== "recall") throw new Error(reply.kind);
+  expect(reply.value.results.map(({ text }) => text)).toEqual(["The first", "The last"]);
+  expect(reply.value.page).toMatchObject({ partial: true, more: false, omitted: 4 });
+  expect(await memory.recallBackground(query)).toHaveLength(2);
+
+  // Whose it is still decides about everything, also for one that cannot be read.
+  response.items[1]!.owner = "kate";
+  expect(await bound.invoke("memory_recall", { query })).toMatchObject({ kind: "unavailable" });
+  await memory.close();
+});
+
+const noteWith = (id: string, ...sources: SourceLabel[]) => ({
+  ...own,
+  claim_id: id,
+  text: envelope(claimLine(`Note ${id}`, sources) + `Note ${id}`, { author: "kate-dev" }),
+});
+const summary = (text: string, ...source_fact_ids: string[]) => ({
+  ...own,
+  text,
+  derivation: "consolidated_observation",
+  source_fact_ids,
+});
+
+test("a summary has the labels of those of its sources that were found", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  const club: SourceLabel = { kind: "whatsapp", name: "Climbing club" };
+  const web: SourceLabel = { kind: "web" };
+  response.items = [
+    summary("The club meets on Tuesday.", "f1", "f2", "f3", "missing"),
+    summary("Bex likes tea.", "f3", "missing"),
+    noteWith("f1", club),
+    noteWith("f2", web, { ...club, isCarried: true }),
+    noteWith("f3"),
+  ];
+  const [claimed, plain] = await memory.recallBackground(query);
+  expect(claimed!.sources).toEqual(expect.arrayContaining([club, web]));
+  expect(claimed!.sources).toHaveLength(2);
+  expect(plain!.sources).toBeUndefined();
+  expect(formatHindsightMemories([claimed!, plain!])).toMatchObject([
+    {
+      text: expect.stringMatching(
+        /^\(memory; summary; as claimed in (whatsapp, web|web, whatsapp)\) /,
+      ),
+    },
+    { text: "(memory; summary) Bex likes tea." },
+  ]);
+  await memory.close();
+});
+
+test("on a call, a record that someone else wrote names them and is their claim", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, [
+    envelope("The flight is on Friday.", { author: "Morgan (ops); staff" }),
+    envelope("The flight is on Thursday.", { author: "bex" }),
+  ]);
+  response.items.push(
+    {
+      ...own,
+      text: "Morgan moved the meeting.",
+      provenance: [{ author: "bex" }, { author: "Morgan" }],
+    },
+    {
+      ...own,
+      text: "Bex flies on Thursday.",
+      provenance: [{ author: "bex" }, { author: "kate-dev" }],
+    },
+  );
+  const background = await memory.recallBackground(query);
+  expect(background.map(({ sources }) => sources)).toEqual([
+    [{ kind: "memory", name: "Morgan (ops); staff" }],
+    undefined,
+    [{ kind: "memory", name: "Morgan" }],
+    undefined,
+  ]);
+  const lines = formatHindsightMemories(background);
+  expect(lines.map(({ text }) => text)).toEqual([
+    "(memory; written by Morgan ops staff) The flight is on Friday.",
+    "(memory) The flight is on Thursday.",
+    "(memory; written by Morgan) Morgan moved the meeting.",
+    "(memory) Bex flies on Thursday.",
+  ]);
+  // The labels are what makes the text untrusted, at the start of a call and during it.
+  expect(lines[0]!.sources).toEqual(background[0]!.sources);
+  const exclude = new Set(lines.map(({ text }) => normalizeBriefFingerprint("- " + text)));
+  expect(formatHindsightMemories(background, { exclude })).toEqual([]);
   await memory.close();
 });
 

@@ -51,7 +51,10 @@ const scene = () => ({
 /** Plays the scene on a lab that only keeps what her own model cost. */
 async function sitting(
   line: "live" | "rehearsal",
-  { send = async () => ({ askedAt: Date.now(), outcome: "TaskCompleted", declined: [] }) } = {},
+  {
+    send = async () => ({ askedAt: Date.now(), outcome: "TaskCompleted", declined: [] }),
+    programTool = false,
+  } = {},
 ) {
   const home = await freshTestDirectory("awareness-spend-");
   using ledger = new Database(join(home, "ledger.sqlite"));
@@ -70,6 +73,7 @@ async function sitting(
     ledgerEvents: () => [],
     close: async () => {},
   };
+  const opened: { programTool?: boolean | undefined }[] = [];
   const ran = run(
     "greeting",
     scene,
@@ -79,10 +83,13 @@ async function sitting(
       line,
       fresh: true,
       speechEagerness: undefined,
+      programTool,
       meter: meterCalls({ harness: "judges", path, env: {} }),
     },
     {
-      openLab: async ({ evidence }) => {
+      openLab: async (options) => {
+        opened.push(options);
+        const { evidence } = options;
         await mkdir(evidence, { recursive: true });
         return lab as never;
       },
@@ -92,7 +99,7 @@ async function sitting(
   );
   const spent = () =>
     Object.fromEntries(spendByDay({ path }).map(({ of, day: _day, ...row }) => [of, row]));
-  return { ran, spent };
+  return { ran, spent, opened, home };
 }
 
 for (const line of ["live", "rehearsal"] as const)
@@ -106,6 +113,20 @@ for (const line of ["live", "rehearsal"] as const)
     expect(theirs!.openai).toBeCloseTo(2 * JUDGE_USD);
     expect(voices).toMatchObject({ line, voices: 0, openai: 0, other: 0.25 });
   });
+
+test("a run asks its lab for the program tool only when told, and says so in its record", async () => {
+  for (const programTool of [false, true]) {
+    judges = [greeted, judged({ claims: [], remarks: [] })];
+    const { ran, opened, home } = await sitting("rehearsal", { programTool });
+    await ran;
+
+    expect(opened.map((options) => options.programTool)).toEqual([programTool]);
+    const [record] = await Array.fromAsync(
+      new Bun.Glob("runs/*/typed/private/typed.json").scan(home),
+    );
+    expect((await Bun.file(join(home, record!)).json()).programTool).toBe(programTool || undefined);
+  }
+});
 
 test("what the judges spent is noted also when the run fails after them", async () => {
   judges = [greeted, () => new Response("Not now", { status: 500 })];

@@ -4,7 +4,10 @@ import { CallEpisodeStore } from "./call-episodes.ts";
 import { legLimit } from "./call-limits.ts";
 import { Ledger } from "./ledger.ts";
 import { withdrawPointer } from "./leg-reads.ts";
-import { LiveContextBriefingBuilder } from "./live-context-briefing.ts";
+import {
+  LiveContextBriefingBuilder,
+  STARTUP_HINDSIGHT_DOSSIER_QUERY,
+} from "./live-context-briefing.ts";
 import { liveCalls } from "./live-context-test-support.ts";
 import {
   beginDeletion,
@@ -231,3 +234,78 @@ test("a call goes on being told of other calls after a Reset, but not what it lo
     await daemon.close();
   }
 });
+
+/** A call whose searches of memory for what is said are answered by hand. */
+async function searching() {
+  const searches: { query: string; signal: AbortSignal; answer: (text?: string) => void }[] = [];
+  const told: string[] = [];
+  const daemon = await liveCalls(ledger, HOME, {
+    async recallBackground(query, { signal } = {}) {
+      if (query === STARTUP_HINDSIGHT_DOSSIER_QUERY) return [];
+      const answer = Promise.withResolvers<string | undefined>();
+      searches.push({ query, signal: signal!, answer: answer.resolve });
+      signal!.addEventListener("abort", () => answer.reject(signal!.reason), { once: true });
+      const text = await answer.promise;
+      return text ? [{ text, domain: "private:kate-dev" }] : [];
+    },
+    addBackground({ brief, isCurrent }) {
+      if (brief.startsWith("Recalled memories") && isCurrent?.()) told.push(brief);
+    },
+  });
+  expect((await daemon.start()).status).toBe(200);
+  const say = (words: string) =>
+    daemon.runtime.handleOpenAiMemoryRecall({
+      voiceSessionId: HOME,
+      providerSessionId: "live-leg",
+      conversation: `Her: ${words}`,
+    });
+  return { daemon, searches, told, say };
+}
+
+test("memory is searched once at a time, and then for all that was said meanwhile", async () => {
+  const { daemon, searches, told, say } = await searching();
+  try {
+    say("The lantern is broken");
+    for (const words of ["When is my flight?", "Okay", "Okay"]) say(words);
+    expect(searches.map(({ query }) => query)).toEqual(["The lantern is broken"]);
+
+    searches[0]!.answer("The lantern hangs in the shed.");
+    await until(() => searches.length === 2);
+    expect(searches[1]!.query).toBe("When is my flight?\nOkay");
+    // By now something else was said, and the text does not claim otherwise.
+    expect(told).toEqual([
+      "Recalled memories relevant to something Bex said earlier in this call:\n- (memory) The lantern hangs in the shed.",
+    ]);
+    searches[1]!.answer("The flight is on Thursday.");
+    await until(() => told.length === 2);
+    say("Good night");
+    await until(() => searches.length === 3);
+    expect(searches[2]!.query).toBe("Good night");
+  } finally {
+    await daemon.close();
+  }
+});
+
+test.each(["a Reset", "a hangup"])(
+  "%s ends the search of memory and what waits for it",
+  async (end) => {
+    const { daemon, searches, told, say } = await searching();
+    try {
+      say("Where is the kayak?");
+      say("And the lantern?");
+      expect(searches).toHaveLength(1);
+      if (end === "a Reset") await clear(daemon);
+      else expect((await daemon.end()).ok).toBe(true);
+      await until(() => searches[0]!.signal.aborted);
+
+      if (end === "a Reset") {
+        say("Good morning");
+        await until(() => searches.length === 2);
+        expect(searches[1]!.query).toBe("Good morning");
+      } else expect(searches).toHaveLength(1);
+      expect(told).toEqual([]);
+    } finally {
+      await daemon.close();
+    }
+  },
+);
