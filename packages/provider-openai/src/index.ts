@@ -1234,7 +1234,8 @@ type ActiveCall = {
    * it is sent, so state restated after a compaction is current when she hears it.
    */
   backgroundTimer?: Timer;
-  background: Array<string | (() => string) | BackgroundPart>;
+  /** A function gets the call that its words are for: the queue moves on to a new connection. */
+  background: Array<string | ((call: ActiveCall) => string) | BackgroundPart>;
   /** Watches context use, to notice when Live compacts the conversation. */
   meter: LiveContextMeter;
   /** Estimated tokens appended since Live last reported its context use. */
@@ -3160,37 +3161,10 @@ export class OpenAiLiveGateway {
     if (!compaction) return;
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
-    call.background.push(() => {
-      // The foreground task may contain a private Mac instruction. Only restate
-      // whether the operator still has the request when this block is sent.
-      const prompts = openAiPrompts(call.locale);
-      const desktop = call.desktopWork;
-      const work = desktop ? undefined : this.opts.activeTask?.(call.voiceSessionId);
-      const waitingTask = desktop ? undefined : this.waiting(call).waitingTask;
-      const state = (worded: (result: string) => string) =>
-        prompts.compactionState([
-          desktop && this.currentDesktopOwner(call, desktop)
-            ? prompts.compactionDesktopOpen
-            : work
-              ? prompts.compactionWorkInProgress(clip(work, 250, ""))
-              : prompts.compactionNoWork(
-                  waitingTask
-                    ? {
-                        state: waitingTask.state,
-                        instruction: clip(waitingTask.instruction, 250, ""),
-                      }
-                    : undefined,
-                ),
-          ...call.results.map(({ text, isUnheard }, index) =>
-            isUnheard
-              ? prompts.compactionResultUnheard(index, worded(text))
-              : prompts.compactionResultTold(index, worded(text)),
-          ),
-        ]);
-      const spoken = state((result) => withSpokenCodes(result, call.locale));
-      return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state((result) => result);
-    });
-    call.background.push(() => this.restatedUpdates(call));
+    call.background.push(
+      (current) => this.restatedState(current),
+      (current) => this.restatedUpdates(current),
+    );
     this.flushBackground(call);
     // The camera/screen-video note may be gone too. The next frame or capability sync says it again.
     if (call.camera === "on") call.camera = undefined;
@@ -3200,6 +3174,38 @@ export class OpenAiLiveGateway {
       providerSessionId: call.providerSessionId,
       ...compaction,
     });
+  }
+
+  /** Where her work and its results stand, for after a compaction. */
+  private restatedState(call: ActiveCall): string {
+    // The foreground task may contain a private Mac instruction. Only restate
+    // whether the operator still has the request when this block is sent.
+    const prompts = openAiPrompts(call.locale);
+    const desktop = call.desktopWork;
+    const work = desktop ? undefined : this.opts.activeTask?.(call.voiceSessionId);
+    const waitingTask = desktop ? undefined : this.waiting(call).waitingTask;
+    const state = (worded: (result: string) => string) =>
+      prompts.compactionState([
+        desktop && this.currentDesktopOwner(call, desktop)
+          ? prompts.compactionDesktopOpen
+          : work
+            ? prompts.compactionWorkInProgress(clip(work, 250, ""))
+            : prompts.compactionNoWork(
+                waitingTask
+                  ? {
+                      state: waitingTask.state,
+                      instruction: clip(waitingTask.instruction, 250, ""),
+                    }
+                  : undefined,
+              ),
+        ...call.results.map(({ text, isUnheard }, index) =>
+          isUnheard
+            ? prompts.compactionResultUnheard(index, worded(text))
+            : prompts.compactionResultTold(index, worded(text)),
+        ),
+      ]);
+    const spoken = state((result) => withSpokenCodes(result, call.locale));
+    return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state((result) => result);
   }
 
   /**
@@ -7325,7 +7331,7 @@ export class OpenAiLiveGateway {
     while (call.background.length > 0) {
       const next = call.background[0]!;
       const content =
-        typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
+        typeof next === "function" ? next(call) : typeof next === "string" ? next : next.content;
       // By now there can be nothing left to restate.
       if (!content) {
         call.background.shift();

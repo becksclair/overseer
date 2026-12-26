@@ -1270,6 +1270,36 @@ test("they outlast Analysis Mode, in which nothing is judged", async () => {
   expect(c.notes()).toEqual([expect.stringContaining(TULIPS)]);
 });
 
+test.each([
+  ["replaced after", false],
+  ["left out after", true],
+])("updates that waited out Analysis Mode are %s a Reset", async (_how, isResetFirst) => {
+  const c = await call(() => "awaited");
+  const card = "The card to water the plants is done.";
+  const blocks = () => c.contents("instructions").filter((text) => text.includes("<<<updates"));
+  c.gateway.noteWatch({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    key: "reminder-card:1",
+    brief: card,
+    bare: true,
+  });
+  // Nothing is restated while she speaks, so it moves on to both connections after this one.
+  c.she(1_000, 1_500, "Let me see");
+  c.compact();
+  expect(blocks()).toEqual([]);
+  await c.analysis(true);
+  if (isResetFirst) c.gateway.forgetConversation("session");
+  await c.analysis(false);
+  await verdict();
+  expect(blocks()).toEqual(isResetFirst ? [] : [expect.stringContaining(card)]);
+  if (isResetFirst) return;
+  c.gateway.forgetConversation("session");
+  c.compact();
+  expect(blocks()).toHaveLength(2);
+  expect(blocks()[1]).not.toContain(card);
+});
+
 test("a call that ended with one open says nothing more", async () => {
   const c = await call(() => "awaited");
   await c.result(TULIPS, 1_000);
