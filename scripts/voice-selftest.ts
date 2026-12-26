@@ -72,6 +72,7 @@
  *   --start-in-analysis    begin the call from the idle Analysis button instead of Start voice
  *   --program-tool         put sky-cua's program tool behind the wall (Linux), so that a worker
  *                          can run programs and write files. Never with --seed-plugins-from
+ *                          or --apparition-lab
  *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
  *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
  *                          Hindsight, public origin, or tokens) so Analysis Brain queries work
@@ -366,7 +367,11 @@ export function modelBrainEffort(
   return requested ?? (brain?.effort ? resolveBrainEffort(options, brain.effort).value : undefined);
 }
 
-export function parseVoiceSelftestOptions(argv: string[], guided = false): VoiceSelftestOptions {
+export function parseVoiceSelftestOptions(
+  argv: string[],
+  guided = false,
+  platform: string = process.platform,
+): VoiceSelftestOptions {
   let forkFrom: string | undefined;
   const says: string[] = [];
   const seedPlugins: string[] = [];
@@ -559,10 +564,16 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     throw new Error(
       "--seed-plugins-from copies real sign-ins into the call's home: name each plugin it may copy with --seed-plugin",
     );
-  if (values.get("--seed-plugins-from") && flags.has("--program-tool"))
-    throw new Error(
-      "--program-tool never goes with --seed-plugins-from: a program could send the copied sign-ins anywhere",
-    );
+  if (flags.has("--program-tool")) {
+    const secret = ["--seed-plugins-from", "--apparition-lab"].find((name) => values.has(name));
+    if (secret)
+      throw new Error(
+        `--program-tool never goes with ${secret}: a program could send what it puts in the home anywhere`,
+      );
+    // Elsewhere there is no wall to put the tool behind, and the report would still name it.
+    if (platform !== "linux")
+      throw new Error("--program-tool puts the tool behind the wall, which only Linux has");
+  }
   return {
     says,
     voice: values.get("--voice"),
