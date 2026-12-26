@@ -49,6 +49,7 @@ const confirmedReads = {
 } satisfies Record<ReadTool, z.ZodType>;
 // The one search result that puts no saved text in the conversation.
 const emptySearch = z.strictObject({ kind: z.literal("unavailable"), reason: z.string() });
+const refusal = z.strictObject({ kind: z.literal("denied"), reason: z.string() });
 const maxActions = 16;
 
 export const MAX_EVIDENCE_PACKET_TOKENS = 24_000;
@@ -540,9 +541,13 @@ function correctionStamp(tool: string, args: unknown, result: unknown) {
   return parsed.success ? `${markCorrectionToolName}:${parsed.data.previousRead}` : undefined;
 }
 
-/** An empty search proves nothing, but its stamp keeps it from looking like an unexplained step. */
-const foundNothing = (tool: string, result: unknown) =>
-  tool === findProceduresToolName && emptySearch.safeParse(result).success;
+/**
+ * An empty search or a refused correction proves nothing, but its stamp keeps it from looking like an
+ * unexplained step.
+ */
+const didNothing = (tool: string, result: unknown) =>
+  (tool === findProceduresToolName && emptySearch.safeParse(result).success) ||
+  (tool === markCorrectionToolName && refusal.safeParse(result).success);
 
 export function migrateBrainEvidence(db: Database) {
   db.exec(`
@@ -576,8 +581,8 @@ export function bindBrainEvidence(
     async invoke(name, args, call) {
       const result = await binding.invoke(name, args, call);
       try {
-        const stamp = foundNothing(name, result)
-          ? findProceduresToolName
+        const stamp = didNothing(name, result)
+          ? name
           : (correctionStamp(name, args, result) ?? readStamp(name, result));
         if (
           scope.ownerId &&
@@ -810,7 +815,7 @@ function actionsFor(
         : stamp.tool;
     if (tool !== step.tool) return;
     remaining.delete(id);
-    if (tool === findProceduresToolName) continue;
+    if (stamp.tool === findProceduresToolName || stamp.tool === markCorrectionToolName) continue;
     if (corrected !== undefined) {
       if (correctionOf || !Object.hasOwn(reads, corrected)) return;
       correctionOf = corrected as ReadTool;

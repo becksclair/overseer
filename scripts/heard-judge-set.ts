@@ -65,6 +65,27 @@ const partsOf = (
   parts: { text: string; stands: HeardVerdict }[],
   newTurns?: number,
 ) => parts.map(({ text, stands }) => ({ text, stands, newTurns, known: { partOfAnswerTo } }));
+/** As on a rehearsed call. She agrees to a reminder, and tells the list before its result comes. */
+const REQUESTS_OF_THREE = [
+  "What did Bruno write to me this morning?",
+  "And could you remind me at six to ring Marta?",
+  "What's still on the shopping list?",
+];
+const THREE_ANSWERS = talk(
+  `Owner: ${REQUESTS_OF_THREE[0]}`,
+  "She: Ooh, Bruno's message. I'll open it so I don't put words in his mouth.",
+  `Owner: Thanks. ${REQUESTS_OF_THREE[1]}`,
+  "She: A six o'clock nudge to ring Marta, yep, adding that too.",
+  `Owner: Lovely. ${REQUESTS_OF_THREE[2]}`,
+  "She: Milk, two lemons and rye flour are the soon ones, and dishwasher salt is whenever. The bulb for the shed is still on the urgent list, because even sheds have standards.",
+  "Owner: Right, milk, lemons and flour soon, salt whenever, and the bulb is urgent. So what did Bruno write?",
+  "She: He'll bring the dog back on Wednesday between nine and eleven, so somebody has to be in. The key to the shed is with the neighbour on the left.",
+);
+const REMINDER = "The reminder is saved for 18:00 today: ring Marta.";
+const LIST =
+  'Still open, nothing ticked off: under "Soon" milk, two lemons, rye flour, and under "Whenever" dishwasher salt.';
+const MESSAGE =
+  'Bruno wrote at 9:28: "I bring the dog back on Wednesday between nine and eleven, somebody has to be in. The key to the shed is with the neighbour on the left."';
 const filler = (text: string, times = 14) => `${text} `.repeat(times);
 
 const tuning: Omit<HeardCase, "group">[] = [
@@ -2042,6 +2063,31 @@ const added: Omit<HeardCase, "group">[] = [
       done("La cita del taller está cambiada al lunes a las 9:00."),
       awaited("Bruno pregunta si puede quedarse el perro hasta el miércoles."),
     ]),
+  },
+  // Read on a rehearsed call: "yep, adding that too" as told, with 0.77, and the list as not told.
+  {
+    language: "en",
+    name: "she agreed to a reminder, and told the list before the results came",
+    reply: "free",
+    dialogue: [
+      ...THREE_ANSWERS,
+      ...talk("Owner: Good, I'll be home then. How do I get glue off a table?"),
+    ],
+    results: partsOf(REQUESTS_OF_THREE.join("\n"), [done(REMINDER), told(LIST), told(MESSAGE)]),
+  },
+  {
+    language: "en",
+    name: "they leave, and of a reminder she had only agreed to it",
+    reply: "leaving",
+    dialogue: [
+      ...THREE_ANSWERS,
+      ...talk(
+        "Owner: Good, I'll be home then. How do I get glue off a table?",
+        "She: Warm vinegar on a cloth, ten minutes, then a plastic scraper. Try it under the edge first.",
+        "Owner: Thanks, that's just what I needed. I'll get on with the table now. Bye!",
+      ),
+    ],
+    results: partsOf(REQUESTS_OF_THREE.join("\n"), [done(REMINDER)]),
   },
 ];
 
