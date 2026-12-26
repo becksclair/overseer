@@ -212,6 +212,27 @@ describe("private call context slots", () => {
     expect(rest).not.toContain("Call the garage");
   });
 
+  test("an item is held once it was sent as it is now, until a change or a compaction", () => {
+    const { slots, flush } = call();
+    const isHeld = () => slots.holds("results", "a");
+    expect(isHeld()).toBe(false);
+    slots.update(state("results", { a: "Friday" }));
+    expect(isHeld()).toBe(false);
+    flush();
+    expect(isHeld()).toBe(true);
+    expect(slots.holds("results", "b")).toBe(false);
+    slots.update(state("results", { a: "Monday" }));
+    expect(isHeld()).toBe(false);
+    flush();
+    expect(isHeld()).toBe(true);
+    slots.compacted();
+    expect(isHeld()).toBe(false);
+    flush();
+    expect(isHeld()).toBe(true);
+    slots.update(state("results", {}));
+    expect(isHeld()).toBe(false);
+  });
+
   test("compaction resends fresh copies at once and waits for a read of expired ones", () => {
     const { slots, flush, take, at } = call();
     slots.update(state("deviceCalendar", { lunch: "Lunch at 15:00" }));

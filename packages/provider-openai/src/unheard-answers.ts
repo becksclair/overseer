@@ -28,7 +28,16 @@ export type HeardState = "settled" | "likely" | "unclear" | "raised" | "noted" |
 /** An answer that this gateway did not send, or of which it has nothing in memory any more. */
 export type StoredAnswer = Pick<
   UnheardAnswer,
-  "id" | "about" | "sources" | "request" | "task" | "notesToHer" | "isPending" | "onTold" | "sentAt"
+  | "id"
+  | "about"
+  | "sources"
+  | "request"
+  | "task"
+  | "notesToHer"
+  | "isPending"
+  | "isKnown"
+  | "onTold"
+  | "sentAt"
 > & {
   turns: number;
   states: readonly HeardState[];
@@ -107,6 +116,8 @@ export type UnheardAnswer = {
    * well, or an early result that nobody has taken back.
    */
   isPending?: (() => boolean) | undefined;
+  /** Whether she has all of it among what she knows right now, besides any note about it. */
+  isKnown?: (() => boolean) | undefined;
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;

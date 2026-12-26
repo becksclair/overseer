@@ -1334,6 +1334,16 @@ describe("a result that she only has among what she knows", () => {
     expect(known).toEqual(["noted", "settled"]);
   });
 
+  test.each([true, false])("is recalled in short only while she has it (%p)", async (isKnown) => {
+    const c = await call(() => "awaited");
+    const about = "The shop on the corner has tulips. ".repeat(40).trim();
+    c.gateway.followResult(CALL, { ...late().result, about, isKnown: () => isKnown });
+    c.owner(4_000, 5_000, "So.");
+    await turnEnds();
+    expect(c.notes().some((note) => note.includes("This is shortened."))).toBe(isKnown);
+    expect(c.notes().length < 3).toBe(isKnown);
+  });
+
   test("is brought up in a silence, though nobody speaks again", async () => {
     const c = await call(() => "awaited");
     c.owner(0, 900, "Hello.");

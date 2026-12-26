@@ -4572,8 +4572,8 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * Gives her answers again, with what there is to know about them: in full the first time, and then
-   * a long one in short. Each has a note of its own, with what was asked for, as far as that is
+   * Gives her answers again, with what there is to know about them: in full unless she has it, and
+   * a long one that she has in short. Each has a note of its own, with what was asked for, as far as that is
    * known. Every append says what it is, because a silent text without that reads like background,
    * and marks what can hold the words of others. What proves her wrong comes after what she had
    * said. `answers` are some that go `apart` from others. Returns those that were sent.
@@ -4583,7 +4583,7 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     answers: readonly UnheardAnswer[],
     wordingOf: (answer: UnheardAnswer) => (about: string) => string,
-    hasRead = ({ isNoted }: UnheardAnswer) => isNoted === true,
+    hasRead = ({ isNoted, isKnown }: UnheardAnswer) => isNoted === true || isKnown?.() === true,
   ): UnheardAnswer[] {
     const prompts = openAiPrompts(call.locale);
     const { shortened, forRequest, forTask, fromOutside, saidOtherwise } = prompts.functionOutput;
