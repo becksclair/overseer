@@ -5329,6 +5329,7 @@ describe("operator unavailable", () => {
         code: "operator_unavailable",
         message: "The operator is unavailable, so the task was not sent",
         retryable: true,
+        sendAgain: "safe",
       });
 
       operator.available = true;
@@ -6124,6 +6125,7 @@ describe("operator thread created on first use", () => {
         code: "operator_unavailable",
         message: "Overseer stopped before the task was sent",
         retryable: true,
+        sendAgain: "safe",
       });
       await Bun.sleep(20);
       expect(manager.created).toEqual([]);

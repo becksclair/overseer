@@ -318,6 +318,23 @@ test("a refused message is handed back, and the next one still goes", async () =
   expect(phone.settled).toEqual(["Too much: Refused", "Fine"]);
 });
 
+test("a request that is sent again is on its way until it is settled, also after a restart", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const { phone, outbox } = await started(store, texts);
+  phone.isConnected = false;
+  outbox.sendAgain("task-before", "Order the kettle");
+  outbox.sendAgain("task-before", "Order the kettle");
+  expect([...outbox.repeating()]).toEqual(["task-before"]);
+  await Bun.sleep(100);
+
+  const next = await started(store, texts.asOfNow());
+  expect([...next.outbox.repeating()]).toEqual(["task-before"]);
+  await Bun.sleep(1_000);
+  expect(next.phone.settled).toEqual(["Order the kettle"]);
+  expect([...next.outbox.repeating()]).toEqual([]);
+});
+
 test("what was not sent is still there after the app was closed, until the device is signed out", async () => {
   const before = await started();
   before.phone.isConnected = false;

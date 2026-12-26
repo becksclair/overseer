@@ -357,7 +357,7 @@ export function awaitsMemory(ledger: Database, sessionId: string) {
   const speech = new HindsightSpeech(new HindsightReceipts(ledger));
   const calls = ledger
     .query<{ sessionId: string; threadGeneration: number }, [string]>(
-      "SELECT voice_session_id AS sessionId, thread_generation AS threadGeneration FROM operator_thread_bindings WHERE voice_session_id = ? AND status = 'active'",
+      "SELECT voice_session_id AS sessionId, thread_generation AS threadGeneration FROM operator_thread_bindings WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'",
     )
     .all(sessionId);
   if (calls.some((scope) => speech.next(scope))) return true;

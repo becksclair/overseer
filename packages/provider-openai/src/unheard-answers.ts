@@ -19,10 +19,11 @@ export type KeptResult = {
 
 /**
  * What is known of whether they have heard an answer. None of these means that she was given it, and
- * nothing more. "settled" ends it: they have heard it or need no word of it. "unsure" means that she
- * may have told it where nobody can read that again, and has yet to read that.
+ * nothing more. "settled" ends it: they have heard it or need no word of it. "raised" means that she
+ * probably told it after it was given to her to say again. "unsure" means that she may have told it
+ * where nobody can read that again, and has yet to read that.
  */
-export type HeardState = "settled" | "likely" | "unclear" | "noted" | "unsure";
+export type HeardState = "settled" | "likely" | "unclear" | "raised" | "noted" | "unsure";
 
 /** An answer that this gateway did not send, or of which it has nothing in memory any more. */
 export type StoredAnswer = Pick<
@@ -419,6 +420,7 @@ function statesOf(answer: UnheardAnswer): HeardState[] {
   return [
     ...(answer.isLikelyTold ? (["likely"] as const) : []),
     ...(isHedged(answer) ? (["unclear"] as const) : []),
+    ...(answer.wasRaised ? (["raised"] as const) : []),
     ...(answer.wasNoted ? (["noted"] as const) : []),
     ...(answer.turns === Infinity ? (["unsure"] as const) : []),
   ];
@@ -433,6 +435,7 @@ function statesOfParts({ open, told }: SplitAnswer): HeardState[] {
   return [
     ...(all("likely") ? (["likely"] as const) : []),
     ...(told.size || any("unclear") || any("likely") ? (["unclear"] as const) : []),
+    ...(all("raised") ? (["raised"] as const) : []),
     ...(all("noted") ? (["noted"] as const) : []),
     ...(any("unsure") ? (["unsure"] as const) : []),
   ];
@@ -876,6 +879,7 @@ export class UnheardAnswers {
       reported: states.join(),
       ...(states.includes("likely") && { isLikelyTold: true }),
       ...(states.includes("unclear") && { isUnclear: true }),
+      ...(states.includes("raised") && { wasRaised: true }),
       ...(isNoted && { notes: 1, isRaised: true }),
     });
   }
