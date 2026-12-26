@@ -143,6 +143,8 @@ async function quietPrepCall(
     whatsappRead?: Parameters<typeof createOperatorRuntime>[0]["whatsappRead"];
     /** What memory answers to a question for the call. */
     recall?: (query: string) => Promise<(string | Claim)[]>;
+    /** How long a child may take, in place of the usual limit. */
+    timeoutMs?: number;
   } = {},
 ) {
   const fixture = startCodexSseFixture();
@@ -287,6 +289,7 @@ async function quietPrepCall(
     ...(options.backgroundChecksEnabled !== undefined && {
       backgroundChecksEnabled: options.backgroundChecksEnabled,
     }),
+    ...(options.timeoutMs !== undefined && { quietPrepTimeoutMs: options.timeoutMs }),
   });
   const { inbox, session } = await startSession(runtime);
   const renewCall = () => openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
@@ -843,6 +846,43 @@ describe("background notes and a Reset", () => {
       await call.close();
     }
   });
+});
+
+/** Work for words that were held and then handed over again would tell her the same thing twice. */
+test.each([
+  ["is running", "look-1", { requests: 2, cancelled: 1 }],
+  ["still waits", "look-2", { requests: 1, cancelled: 0 }],
+])("work ends the look for its words that %s, and no other", async (_, endsLook, expected) => {
+  // It does not stop by running out of time.
+  const call = await quietPrepCall({ timeoutMs: 24 * 60 * 60_000 });
+  call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+  call.fixture.pause();
+  try {
+    const started = call.fixture.nextRequest();
+    await call.prepare(CONVERSATION, "look-1");
+    await started;
+    // Its words can be quoted too.
+    await call.prepare(`${CONVERSATION}\nHer: And book the table.`, "look-2");
+    await call.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "again",
+      name: "delegate_to_operator",
+      instruction: "And book the table.",
+      endsLook,
+    });
+    await until(() => call.fixture.cancelled === expected.cancelled);
+    call.fixture.resume();
+    await until(() => call.openAiRealtime.backgrounds.length === 1);
+    await Bun.sleep(100);
+    expect([call.fixture.requests.length, call.fixture.cancelled]).toEqual([
+      expected.requests,
+      expected.cancelled,
+    ]);
+    expect(call.openAiRealtime.backgrounds).toHaveLength(1);
+  } finally {
+    await call.close();
+  }
 });
 
 describe("a quietPrep child on Ollama Cloud", () => {
@@ -2007,13 +2047,24 @@ describe("a typed task's effort choice", () => {
     }
   });
 
-  test.each([
-    ["she asked for the transcript tail", { payload: { includeTranscriptTail: true } }],
-    ["it is excluded from ingestion", { ingestionPolicy: "exclude" }],
-  ] as const)("a typed task is never chosen for when %s", async (_, extra) => {
+  test("a typed task that brings the words before it is chosen for by its own", async () => {
     const d = await daemon();
     try {
       await d.open();
+      const extra = { payload: { includeTranscriptTail: true } };
+      await d.type("effort-1", "Say hello", "TaskSteer", extra);
+      await until(() => ended(d.events()));
+      expect(d.calls.picks.map(({ excerpt }) => excerpt)).toEqual(["Say hello"]);
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("a typed task is never chosen for when it is excluded from ingestion", async () => {
+    const d = await daemon();
+    try {
+      await d.open();
+      const extra = { ingestionPolicy: "exclude" } as const;
       const receipt = await d.type("effort-1", "Say hello", "TaskSteer", extra);
       expect(receipt.outcome).toMatchObject({ status: "accepted" });
       await until(() => ended(d.events()));

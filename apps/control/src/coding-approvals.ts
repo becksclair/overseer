@@ -116,7 +116,7 @@ export class CodingApprovals {
     const dispatch = judgedDispatch(this.ledger, scope);
     if (
       !dispatch ||
-      dispatch.transcriptTail ||
+      this.ledger.isFromCall(dispatch) ||
       dispatch.connectionEpoch !== scope.connectionEpoch ||
       dispatch.instruction.length > TOOL_INTENT_LIMITS.instructionChars
     )

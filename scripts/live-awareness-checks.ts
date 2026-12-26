@@ -24,8 +24,11 @@ export type AwarenessFacts = {
   acknowledged: ReadonlySet<string>;
   assistantSpeech: readonly SpeechSpan[];
   callerSpeech: readonly SpeechSpan[];
-  /** Stretches in which the caller's end of the line was silent. */
-  quiet: readonly { from: number; to: number }[];
+  /**
+   * Stretches in which the caller's end of the line was silent. `awaits` names an answer that the
+   * silence was kept for.
+   */
+  quiet: readonly { from: number; to: number; awaits?: string }[];
   /** How often she asked to hand work over. */
   requested: number;
   ledger: readonly { type: string; at: number; payload: Record<string, unknown> | null }[];
@@ -76,6 +79,55 @@ export function deliveries({
       ? Math.max(...carriers.map(({ at }) => at))
       : undefined;
     return { change, reachedAt };
+  });
+}
+
+export const seconds = (ms: number) => `${Math.round(ms / 100) / 10} s`;
+
+/** With less than this left of a quiet when an answer reaches her, its end says nothing of her. */
+const TIME_TO_TELL_MS = 5_000;
+
+/**
+ * For each silence that was kept for an answer: whether she told it into it, or it reached her and
+ * she did not, or it had not reached her when the silence ended.
+ */
+export function toldIntoQuiet(
+  { quiet, appended }: Pick<AwarenessFacts, "quiet" | "appended">,
+  moments: readonly { at: number; step: string }[],
+  hers: readonly { at: number; text: string }[],
+): AwarenessCheck[] {
+  return quiet.flatMap(({ from, to, awaits }) => {
+    if (!awaits) return [];
+    const holds = (text: string) => text.toLowerCase().includes(awaits.toLowerCase());
+    // From when the owner asked for it.
+    const since =
+      moments.findLast(({ at, step }) => step.startsWith("cue") && at <= from)?.at ?? from;
+    let soFar = "";
+    let said: number | undefined;
+    for (const { at, text } of hers)
+      if (at >= since && holds((soFar += text))) {
+        said = at;
+        break;
+      }
+    const came = appended.find(({ at, content }) => at >= since && at <= to && holds(content));
+    const lasted = `the ${seconds(to - from)} of quiet`;
+    const [status, detail]: [AwarenessCheck["status"], string] =
+      said !== undefined && said < from
+        ? ["unverified", "She told it before the quiet began"]
+        : said !== undefined && said <= to
+          ? ["pass", `She told it ${seconds(said - from)} into the quiet`]
+          : came && to - came.at >= TIME_TO_TELL_MS
+            ? [
+                "fail",
+                `It reached her ${seconds(came.at - from)} into ${lasted}, and she had not told it by its end`,
+              ]
+            : came
+              ? [
+                  "unverified",
+                  `It reached her only ${seconds(to - came.at)} before ${lasted} ended`,
+                ]
+              : ["unverified", `It had not reached her by the end of ${lasted}`];
+    return { id: "told-into-quiet", status, detail: `"${awaits}": ${detail}` };
   });
 }
 
@@ -201,7 +253,8 @@ export function awarenessChecks(facts: AwarenessFacts): AwarenessCheck[] {
   return checks;
 }
 
-const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+/** A text's letters and digits, so that its spacing, marks and case make no difference. */
+export const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 /** Where a secret turned up, among named texts. */
 export function secretLeaks(secret: string, texts: Readonly<Record<string, string>>): string[] {

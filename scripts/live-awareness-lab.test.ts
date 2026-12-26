@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { brainThreadId } from "../apps/control/src/brain-transcript-store.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
@@ -7,16 +8,38 @@ import { configureHindsight, startLedgerCapture } from "../apps/control/src/hind
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { append, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
+import { onOwnClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import {
   awaitsMemory,
+  cardOrNone,
   closeAll,
   collective,
+  daemonEnvironment,
   keptBeside,
   memorySaved,
+  memorySavedIn,
+  NoEndToWork,
   requestsAndCalls,
+  settledIn,
+  staysSo,
   typedOutcome,
+  workEnds,
 } from "./live-awareness-lab.ts";
+
+test("her daemon gets no key of a search service, whose searches nothing would book", () => {
+  const environment = daemonEnvironment(
+    { BRAVE_SEARCH_API_KEY: "invented", OVERSEER_WHATSAPP_UNREAD: "1", PATH: "/bin" },
+    { OVERSEER_GOOGLE_PLACES_API_KEY: "invented", OVERSEER_BRAIN_MODEL: "invented-model" },
+    "invented-key",
+  );
+  expect(environment).toMatchObject({
+    PATH: "/bin",
+    OVERSEER_BRAIN_MODEL: "invented-model",
+    OPENAI_API_KEY: "invented-key",
+  });
+  expect(Object.keys(environment).filter((name) => /BRAVE|PLACES|UNREAD/u.test(name))).toEqual([]);
+});
 
 /**
  * An app connection with these cards up one after another. Her work on the message ends once none is
@@ -266,3 +289,114 @@ test("a scene that keeps no memory is given nothing to save it with", async () =
   expect(memory.hindsight.captureEnabled).toBe(false);
   expect(memory.service.saved()).toEqual([]);
 });
+
+test("the daemon is seen to be done with a call when it is, and a look that breaks says so", () =>
+  onOwnClock(async () => {
+    const home = await freshTestDirectory("awareness-settled-");
+    const path = join(home, "ledger.sqlite");
+    const daemon = new Ledger(path);
+    startSession(daemon, "call");
+    await mkdir(join(home, "diagnostics"));
+    const hungUp = { type: "call.end", session: "call", at: new Date().toISOString(), seq: 1 };
+    await writeFile(
+      join(home, "diagnostics", "diagnostics-2026-12-26.jsonl"),
+      JSON.stringify(hungUp) + "\n",
+    );
+    daemon.database.run(
+      "INSERT INTO job_alerts (task_id, session_id, created_at) VALUES ('notes', 'call', 'now')",
+    );
+    const settled = (ms: number) => settledIn(home, path, { sessionId: "call", cardsUp: 0 }, ms);
+    expect(await settled(10)).toBe(false);
+
+    // It is done between two looks.
+    const seen = settled(600_000);
+    await Bun.sleep(1_500);
+    daemon.database.run("DELETE FROM job_alerts");
+    expect(await seen).toBe(true);
+
+    // With no time to wait for it, it is still looked at twice.
+    const waits = spyOn(Bun, "sleep");
+    expect(await settled(0)).toBe(true);
+    expect(waits.mock.calls).toEqual([[1_000]]);
+    waits.mockRestore();
+
+    // What it would say of this is not that the daemon is still at work.
+    daemon.database.run("DROP TABLE job_alerts");
+    await expect(settled(10)).rejects.toThrow("no such table");
+    daemon.close();
+  }));
+
+test("what is over for less than a second is not taken to be over", () =>
+  onOwnClock(async () => {
+    const began = Date.now();
+    const after = () => Date.now() - began;
+    // Between two pieces of work, and then for good.
+    const isOver = async () => (after() >= 500 && after() < 1_200) || after() >= 5_000;
+    const at = async (ms: number) => {
+      await Bun.sleep(ms - after());
+      return await staysSo(isOver);
+    };
+    expect(await at(0)).toBe(false);
+    expect(await at(600)).toBe(false);
+    expect(await at(5_000)).toBe(true);
+  }));
+
+test("what was said on a call is waited for until the daemon has saved it", () =>
+  onOwnClock(async () => {
+    const path = join(await freshTestDirectory("awareness-saved-"), "ledger.sqlite");
+    const daemon = new Ledger(path);
+    startSession(daemon, "call");
+    daemon.database.run(
+      "INSERT INTO hindsight_retain_receipts VALUES ('sent', 'call', 1, 'capture', 'd', 'x', 'y', 'reserved')",
+    );
+    const saved = memorySavedIn(path, "call");
+    await Bun.sleep(1_500);
+    daemon.database.run("DELETE FROM hindsight_retain_receipts");
+
+    expect(await saved).toBe(true);
+    daemon.close();
+  }));
+
+test("a card is waited for as long as her work can bring one, however slow the machine", () =>
+  onOwnClock(async () => {
+    const began = Date.now();
+    const after = (seconds: number) => Date.now() - began >= seconds * 1_000;
+    const slow = cardOrNone(
+      () => (after(100) ? "card" : undefined),
+      async () => true,
+    );
+    expect(await slow).toBe("card");
+
+    // It came up while somebody looked whether one still could.
+    let isUp = false;
+    const late = cardOrNone(
+      () => (isUp ? "late card" : undefined),
+      async () => {
+        isUp = true;
+        return false;
+      },
+    );
+    expect(await late).toBe("late card");
+  }));
+
+const noCard = () => undefined;
+
+test("no card is waited for once none can come, and work without an end is no answer", () =>
+  onOwnClock(async () => {
+    const began = Date.now();
+    expect(await cardOrNone(noCard, async () => Date.now() - began < 5_000)).toBeUndefined();
+    expect(Date.now() - began).toBeLessThan(6_000);
+
+    await expect(cardOrNone(noCard, async () => true)).rejects.toBeInstanceOf(NoEndToWork);
+  }));
+
+test("work that an answer is waited for ends, or is said not to have, and breaks when a look does", () =>
+  onOwnClock(async () => {
+    const began = Date.now();
+    expect(await workEnds(async () => Date.now() - began < 5_000)).toBe(true);
+    expect(await workEnds(async () => true)).toBe(false);
+    const broken = workEnds(async () => {
+      throw new Error("no such table");
+    });
+    await expect(broken).rejects.toThrow("no such table");
+  }));

@@ -24,8 +24,9 @@ type Draft = {
 /**
  * What becomes of every approved send. `not_run`: the connector is replaced while the card is up, so
  * the daemon never makes the call. `no_answer`: the call arrives, and nobody learns what came of it.
+ * `no_answer_once` does that to the first approved send only, so that another try goes out.
  */
-export type SendFault = "not_run" | "no_answer";
+export type SendFault = "not_run" | "no_answer" | "no_answer_once";
 
 const REVIEW = "heliasar/message-review";
 const readTool = (name: string) => ({
@@ -95,6 +96,10 @@ export function syntheticWhatsApp(
   } = {},
 ) {
   const drafts = new Map<string, Draft>();
+  // Where a send can go unanswered the inbox never lists what the owner wrote, so that its silence
+  // says nothing of whether a message went out.
+  const canGoUnanswered = sendFault === "no_answer" || sendFault === "no_answer_once";
+  let lost = false;
   let origin: string;
   let replacement: string;
   let subscriptions = 0;
@@ -125,12 +130,14 @@ export function syntheticWhatsApp(
       return { data: { error: "not_found", message: "There is no such draft." } };
     if (tool === "confirm_draft") {
       if (args.decision === "send") draft.sends += 1;
-      if (sendFault === "no_answer" && args.decision === "send") {
+      const isLost = sendFault === "no_answer" || (sendFault === "no_answer_once" && !lost);
+      if (args.decision === "send" && isLost) {
+        lost = true;
         draft.status = "unconfirmed";
         return undefined;
       }
       draft.status = args.decision === "send" ? "sent" : "cancelled";
-      if (draft.status === "sent") onSent?.(draft.chat.id, draft.text);
+      if (draft.status === "sent" && !canGoUnanswered) onSent?.(draft.chat.id, draft.text);
       return { data: { status: draft.status } };
     }
     const review = {
@@ -191,7 +198,7 @@ export function syntheticWhatsApp(
           tools: [
             ...["search_messages", "get_unread_messages"].map(readTool).map((tool) =>
               // Otherwise an empty chat would look like proof that nothing went out.
-              sendFault === "no_answer" && tool.name === "search_messages"
+              canGoUnanswered && tool.name === "search_messages"
                 ? Object.assign({}, tool, {
                     description: `${tool.description} What the owner wrote is not in it.`,
                   })

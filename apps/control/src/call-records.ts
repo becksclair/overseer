@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { spokenRichReply } from "@overseer/operator-contract/display";
 import { voiceTurnLeg, type SessionCall } from "@overseer/protocol";
+import type { HeardState, LookKind } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 import { canBeRolledBack } from "./settled-reads.ts";
@@ -48,6 +49,21 @@ type Answer = NonNullable<SessionCall["answers"]>[number];
 export type GivenAnswer = Answer & { id: string; leg: string; taskId: string; text: string };
 /** By answer, whether she told all of it that matters. One without a verdict is not in here. */
 export type Told = Readonly<Record<string, boolean>>;
+/**
+ * What is known of whether the owner has heard what a call was given, for when the daemon stops
+ * before the call ends. It holds IDs and states, and no words. An answer that is not in here may not
+ * have been heard: the ledger says that it was given, and nothing says more.
+ */
+export type Unheard = {
+  /** By delegation, about its result. */
+  answers: Readonly<Record<string, readonly HeardState[]>>;
+  /** By reply, about a part that was told while the rest still ran. */
+  parts: Readonly<Record<string, readonly HeardState[]>>;
+  /** By worker and number, about a result that came too late for the answer to its request. */
+  results?: Readonly<Record<string, readonly HeardState[]>>;
+  /** Looks and Mac work of which something is open. Nothing says what. */
+  looks: readonly LookKind[];
+};
 type Call = {
   callId: string;
   legs: string[];
@@ -109,6 +125,16 @@ export const callLegs = (database: Database, sessionId: string, leg: string): st
       .map((row) => row.leg),
   ]),
 ];
+
+/** The same from the ID of the call. */
+export const legsOfCall = (database: Database, sessionId: string, callId: string): string[] =>
+  database
+    .query<{ leg: string }, [string, string]>(`
+      SELECT provider_session_id AS leg FROM voice_call_usage
+      WHERE voice_session_id = ? AND ${CALL_ID("voice_call_usage")} = ?
+    `)
+    .all(sessionId, callId)
+    .map(({ leg }) => leg);
 
 /** Whether nothing in the text has to be seen, like a table, code or media. */
 function isPlain(text: string): boolean {
@@ -190,6 +216,9 @@ export class CallRecords {
     // it opens, so a kill leaves them too. Null or zero once there is a brief, or none to come.
     if (!columns.some(({ name }) => name === "brief_due"))
       database.exec("ALTER TABLE call_records ADD COLUMN brief_due INTEGER");
+    // A call from before this one has none, and neither has one that ended.
+    if (!columns.some(({ name }) => name === "unheard"))
+      database.exec("ALTER TABLE call_records ADD COLUMN unheard TEXT");
   }
 
   /**
@@ -199,8 +228,8 @@ export class CallRecords {
   open(sessionId: string, callId: string, startedAt: string, isPrivate: boolean) {
     this.#database
       .query(`
-        INSERT INTO call_records (voice_session_id, call_id, started_at, private, told, brief_due)
-        VALUES (?, ?, ?, ?, '{}', ${BRIEF_STARTS})
+        INSERT INTO call_records (voice_session_id, call_id, started_at, private, told, brief_due, unheard)
+        VALUES (?, ?, ?, ?, '{}', ${BRIEF_STARTS}, '{}')
         ON CONFLICT DO UPDATE SET
           ended_at = NULL, brief = NULL, private = max(private, excluded.private),
           brief_due = excluded.brief_due,
@@ -217,6 +246,42 @@ export class CallRecords {
         WHERE voice_session_id = ? AND call_id = ?
       `)
       .run(endedAt, Number(isPrivate), sessionId, callId);
+  }
+
+  /** Adds to what is known of a call that goes on. Later states of the same answer replace earlier. */
+  saveUnheard(sessionId: string, callId: string, change: Partial<Unheard>) {
+    this.#database
+      .query(`
+        UPDATE call_records SET unheard = json_patch(unheard, ?)
+        WHERE voice_session_id = ? AND call_id = ? AND unheard IS NOT NULL
+      `)
+      .run(JSON.stringify(change), sessionId, callId);
+  }
+
+  /** Nothing for a call that ended, or that is from before this was kept. */
+  unheard(sessionId: string, callId: string): Unheard | undefined {
+    const saved = this.#database
+      .query<{ unheard: string | null }, [string, string]>(
+        "SELECT unheard FROM call_records WHERE voice_session_id = ? AND call_id = ?",
+      )
+      .get(sessionId, callId)?.unheard;
+    if (saved) return { answers: {}, parts: {}, looks: [], ...(JSON.parse(saved) as object) };
+  }
+
+  /** The call ended. From here on its brief and the chat say what was not told. */
+  forgetUnheard(sessionId: string, callId: string) {
+    this.#database
+      .query("UPDATE call_records SET unheard = NULL WHERE voice_session_id = ? AND call_id = ?")
+      .run(sessionId, callId);
+  }
+
+  /** After a Reset nothing from before it is told. */
+  clearUnheard(sessionId: string) {
+    this.#database
+      .query(
+        "UPDATE call_records SET unheard = '{}' WHERE voice_session_id = ? AND unheard IS NOT NULL",
+      )
+      .run(sessionId);
   }
 
   /**

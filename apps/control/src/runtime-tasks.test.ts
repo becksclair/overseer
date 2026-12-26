@@ -33,13 +33,20 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   PortableMcpPool,
   type AllowedCallOutcome,
+  type OwnCallOutcome,
   type PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
 import { refuseCancels, startBoundSession, t3Ledger } from "./test-support.ts";
-import { AcknowledgementFailed } from "@overseer/provider-openai";
+import {
+  AcknowledgementFailed,
+  type FunctionCall,
+  HIDDEN_QUESTION,
+} from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 import { codingLane } from "./typed-work-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
+import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
+import { REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { callOf, recordedSources, recordSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
@@ -80,6 +87,7 @@ import {
   openAiCall,
 } from "./runtime-fixture.ts";
 import { voiceNoteTag } from "./voice-note.ts";
+import { VoiceScenes } from "./voice-scenes.ts";
 
 cleanUpRuntimeDatabases();
 
@@ -127,16 +135,19 @@ class UnknownSteerOperator extends HeldSendOperator {
   }
 }
 
+const isReply = (type: string) => type === "AssistantTurnFinal";
+
 /** A run that lost what it was using stops before it has taken up what the owner added. */
 const stopBeforeAddition = async (
   options: Parameters<typeof voiceTask>[1] = {},
   act?: (voice: Awaited<ReturnType<typeof voiceTask>>, operator: FakeOperator) => Promise<unknown>,
+  clientId?: string,
 ) => {
   const operator = new FakeOperator();
   operator.target.projectId = BRAIN_PROJECT_ID;
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
-  const voice = await voiceTask(operator, { ledger, ...options });
+  const voice = await voiceTask(operator, { ledger, ...options }, undefined, {}, clientId);
   const { runtime, voiceCall, types } = voice;
   await runtime.handleOpenAiFunctionCall({
     ...voiceCall,
@@ -359,7 +370,7 @@ describe("a call is told what its work had read", () => {
     }
   });
 
-  test("also if that is cleared and stops it after it left a note for the voice", async () => {
+  test("but not the note of work that stopped because that is cleared", async () => {
     const { ledger, operator, openAiRealtime, limit, types, close } = await workThatRead({
       partialReplyDelayMs: 600_000,
     });
@@ -375,7 +386,8 @@ describe("a call is told what its work had read", () => {
         reason: "source-withdrawn",
       });
       await until(() => openAiRealtime.outputs.length === 1);
-      expect(JSON.stringify(openAiRealtime.outputs)).toContain("blue tarp");
+      expect(openAiRealtime.outputs[0]).toMatchObject({ output: { status: "cancelled" } });
+      expect(JSON.stringify(openAiRealtime.outputs)).not.toContain("blue tarp");
       expect(limit()).toBeLessThan(Infinity);
     } finally {
       await close();
@@ -502,6 +514,15 @@ test("a late result that no call was up for limits none after a Reset", async ()
     await job.close();
   }
 });
+
+/** T3 reads nothing but the words, so what is known of them goes with them. */
+const known = (...since: string[]) =>
+  `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}\nSaid on the call: ${JSON.stringify([
+    { role: "assistant", text: HIDDEN_QUESTION },
+    { role: "user", text: "Let me think." },
+    { role: "assistant", text: REPLY_NOT_SHOWN },
+    ...since.map((text) => ({ role: "assistant", text })),
+  ])}`;
 
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
@@ -712,6 +733,7 @@ describe("sending work back to the operator", () => {
     "approved in vain while the answer was written",
     "approved in vain while the call waited for new media",
     "approved for a call of the operator's own",
+    "approved for a call of the operator's own that fails after a Cancel",
     "answered after its task",
     "answered before a Reset",
     "lost to a phone call after its task",
@@ -723,7 +745,8 @@ describe("sending work back to the operator", () => {
     async (ending) => {
       const chat = ending === "a chat message for an app that shows only emails";
       const canShow = ending !== "not shown";
-      const ownCall = ending === "approved for a call of the operator's own";
+      const ownCall = ending.startsWith("approved for a call of the operator's own");
+      const isStopped = ending.endsWith("after a Cancel");
       let phoneCall = false;
       let foreground: OperatorToolBinding | undefined;
       const dir = mkdtempSync(join(tmpdir(), "overseer-voice-email-"));
@@ -758,6 +781,7 @@ describe("sending work back to the operator", () => {
       );
       let refusal: string | undefined;
       const cameTo = Promise.withResolvers<AllowedCallOutcome>();
+      const ownEnding = Promise.withResolvers<OwnCallOutcome>();
       const abort = new AbortController();
       try {
         const { authorizePluginCall } = bound!;
@@ -782,6 +806,7 @@ describe("sending work back to the operator", () => {
           },
           refuse: (reason) => (refusal = reason),
           ...(!ownCall && { outcome: cameTo.promise }),
+          ...(isStopped && { ownOutcome: ownEnding.promise }),
           signal: abort.signal,
         };
         if (chat)
@@ -808,7 +833,9 @@ describe("sending work back to the operator", () => {
         };
         const shown = await card();
         expect(shown.args.message.text).toBe("Violet text");
-        expect(openAiRealtime.watched.at(-1)?.brief).toContain("It has not been sent");
+        expect(openAiRealtime.watched.at(-1)?.brief).toContain(
+          "Nothing was sent through this card.",
+        );
         expect(JSON.stringify(openAiRealtime.watched)).not.toContain("Violet");
 
         // What the owner says meanwhile leaves the card up.
@@ -850,6 +877,46 @@ describe("sending work back to the operator", () => {
             });
             await until(() => JSON.stringify(openAiRealtime.outputs).includes(text));
           };
+          if (isStopped) {
+            // The voice had word of the tap, and nobody tells it what came of that.
+            openAiRealtime.reached.set(openAiRealtime.watched.at(-1)!.key, {
+              state: "given",
+              at: 0,
+            });
+            await runtime.handleOpenAiFunctionCall({
+              ...voiceCall,
+              providerCallId: "cancel",
+              name: "cancel_operator_task",
+            });
+            operator.emit({
+              kind: "cancelled",
+              eventId: "stopped",
+              threadId: operator.target.threadId,
+            });
+            ownEnding.resolve("refused");
+            const { length } = operator.actions;
+            let asked = 0;
+            // It is refused until the stopped run has settled.
+            await until(() =>
+              runtime
+                .handleOpenAiFunctionCall({
+                  ...voiceCall,
+                  providerCallId: `next-${(asked += 1)}`,
+                  name: "delegate_to_operator",
+                  instruction: "What came of that?",
+                })
+                .then(
+                  () => true,
+                  () => false,
+                ),
+            );
+            const prompt = () =>
+              operator.actions.slice(length).find((action) => action.kind === "prompt");
+            expect(JSON.stringify(await until(prompt))).toMatch(
+              /ended with an error.*has not been given this\. It only knows how the card stood before/u,
+            );
+            return;
+          }
           if (ownCall) {
             // It got the owner's answer with its call, so its own answer is not older than that.
             await finish("I watch that inbox for you now");
@@ -874,9 +941,12 @@ describe("sending work back to the operator", () => {
           await until(() => openAiRealtime.watched.length === 3);
           const { key, brief, toSay } = openAiRealtime.watched.at(-1)!;
           expect(key).toBe(`approval-card:${shown.approvalId}`);
-          expect(brief).toStartWith("Not sent, although the owner approved it");
+          expect(brief).toStartWith(
+            "Nothing was sent through this card, although the owner approved it",
+          );
           expect(brief).toContain('"mara@example.com"');
-          expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
+          const [fate] = brief.split(" This card showed them");
+          expect(toSay!()).toStartWith(`${fate} No card waits for them now.`);
           if (ending.endsWith("new media")) {
             // The connection that follows is told, so it counts as told to the call as a whole.
             const before = openAiRealtime.providerSessionId;
@@ -903,6 +973,7 @@ describe("sending work back to the operator", () => {
             return;
           }
 
+          openAiRealtime.reached.set(key, { state: "given", at: 0, said: "not_yet" });
           // The operator wrote to its worker before the tap, so it hears of it with what comes next.
           await runtime.handleOpenAiFunctionCall({
             ...voiceCall,
@@ -912,13 +983,22 @@ describe("sending work back to the operator", () => {
           });
           expect(operator.actions.at(-1)).toMatchObject({
             text: "I tapped Send",
-            background: expect.stringMatching(/approved the message to "mara.*came to nothing/u),
+            background: expect.stringMatching(
+              /approved the message to "mara.*came to nothing.*has not done so yet/u,
+            ),
           });
 
           // A second card before she could say it: the owner's tap was not on that one.
           const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
-          await until(() => openAiRealtime.watched.length === 4);
-          expect(toSay!()).toMatch(/^Not sent.*this same tap.*new card.*not answered yet/u);
+          const cards = () =>
+            openAiRealtime.watched.filter((note) => note.key.startsWith("approval-card:"));
+          await until(() => cards().length === 4);
+          // What the new one says is given to her only if nothing keeps it out.
+          const isUnseen = openAiRealtime.backgrounds.some((note) =>
+            note.brief.startsWith("You have not seen what the message"),
+          );
+          expect(isUnseen).toBe(isKeptOut);
+          expect(toSay!()).toMatch(/^Nothing was sent through this card.*new card.*unanswered/u);
           let again = await card();
           while (again.approvalId === shown.approvalId) again = await card();
           approve(again);
@@ -2171,10 +2251,32 @@ describe("sending work back to the operator", () => {
       }
     });
 
+    test("leaves nothing open of what the first part had told", async () => {
+      const { ledger, close } = await stopBeforeAddition(
+        { partialReplyDelayMs: 0 },
+        async ({ openAiRealtime }, operator) => {
+          operatorReply(operator, "early", "Three files");
+          await until(() =>
+            openAiRealtime.outputs.some(({ output }) => (output as any).summary === "Three files"),
+          );
+        },
+      );
+      try {
+        const parts = () =>
+          ledger.database
+            .query<{ parts: string }, []>("SELECT unheard ->> '$.parts' AS parts FROM call_records")
+            .get()!.parts;
+        await until(() => parts() === '{"t3:early:assistant-text":["settled"]}');
+      } finally {
+        await close();
+      }
+    });
+
     test.each([false, true])(
       "does not start the first part again when it fails (after a restart: %p)",
       async (isRestarted) => {
-        const { operator, ledger, ends, tasks, last, close } = await stopBeforeAddition();
+        const { operator, ledger, ends, tasks, last, openAiRealtime, close } =
+          await stopBeforeAddition();
         let runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>> | undefined;
         try {
           await until(() => tasks().length > 1);
@@ -2190,6 +2292,9 @@ describe("sending work back to the operator", () => {
           const message = `${firstPartWithdrawn}\n\nThe line went dead`;
           expect(last()).toMatchObject({ type: "TaskFailed", payload: { message } });
           expect(operator.actions).toHaveLength(2);
+          if (isRestarted) return;
+          await until(() => openAiRealtime.outputs.length > 0);
+          expect(JSON.stringify(openAiRealtime.outputs).split(firstPartWithdrawn)).toHaveLength(2);
         } finally {
           await runtime?.close();
           if (runtime) ledger.close();
@@ -2237,6 +2342,145 @@ describe("sending work back to the operator", () => {
         }
       },
     );
+
+    test.each([
+      ["completed", "before"],
+      ["completed", "after"],
+      ["failed", "before"],
+      ["failed", "after"],
+    ] as const)(
+      "that %s tells the voice nothing of the first part, judged %s the stop",
+      async (kind, when) => {
+        const verdict = Promise.withResolvers<boolean>();
+        const files = "Two hundred files";
+        const note = "They asked for it twice";
+        const { operator, ends, tasks, types, openAiRealtime, close } = await stopBeforeAddition(
+          {
+            judgeNarration: (text) =>
+              text === files ? verdict.promise : Promise.resolve(text === "Let me see."),
+            // What was judged before the stop would have been told then.
+            partialReplyDelayMs: when === "before" ? 600_000 : 0,
+          },
+          async (voice, replying) => {
+            const tag = voiceNoteTag("voice-1");
+            operatorReply(replying, "files", `${files}\n\n<${tag}>${note}</${tag}>`);
+            operatorReply(replying, "narration", `Let me see.\n\n<${tag}>${note} today</${tag}>`);
+            await until(() => voice.types().filter(isReply).length === 2);
+            if (when === "before") verdict.resolve(false);
+            // The verdict has been acted on by the next turn of the event loop.
+            await Bun.sleep(0);
+          },
+        );
+        try {
+          await until(() => tasks().includes("TaskProgress"));
+          verdict.resolve(false);
+          operatorReply(operator, "answer", "Forty tests");
+          await until(() => types().filter(isReply).length === 3);
+          await Bun.sleep(0);
+          ends(kind);
+          const told = () => JSON.stringify(openAiRealtime.outputs);
+          await until(() => told().includes(`"status":"${kind}"`));
+          expect(told()).toContain("Forty tests");
+          expect(told().split(firstPartWithdrawn)).toHaveLength(2);
+          expect(told()).not.toContain(files);
+          expect(told()).not.toContain(note);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    test("tells the voice nothing of a second part that is stopped as well", async () => {
+      const verdict = Promise.withResolvers<boolean>();
+      const tests = "Forty tests";
+      const { operator, tasks, types, last, runtime, voiceCall, openAiRealtime, close } =
+        await stopBeforeAddition({
+          judgeNarration: (text) => (text === tests ? verdict.promise : Promise.resolve(false)),
+          partialReplyDelayMs: 0,
+        });
+      try {
+        const stops = () => tasks().filter((type) => type === "TaskProgress").length;
+        await until(() => stops() === 1);
+        const second = operator.actions.at(-1)!.commandId;
+        operatorReply(operator, "tests", tests);
+        await until(() => types().includes("AssistantTurnFinal"));
+        await runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "add-again",
+          name: "steer_operator",
+          instruction: "Also name the oldest one",
+        });
+        operator.emit({
+          kind: "cancelled",
+          eventId: "run-2:cancelled",
+          threadId: operator.target.threadId,
+          reason: "source-withdrawn",
+          lastPromptId: second,
+        });
+        await until(() => stops() === 2);
+        verdict.resolve(false);
+        await Bun.sleep(0);
+        operatorReply(operator, "oldest", "It is from May");
+        operator.emit({
+          kind: "completed",
+          eventId: "run-3:completed",
+          threadId: operator.target.threadId,
+          lastPromptId: operator.actions.at(-1)!.commandId,
+        });
+        const told = () => JSON.stringify(openAiRealtime.outputs);
+        await until(() => told().includes('"status":"completed"'));
+        expect(told()).toContain("It is from May");
+        expect(told()).not.toContain(tests);
+        // The owner can still read it.
+        expect(JSON.stringify(last())).toContain(tests);
+      } finally {
+        await close();
+      }
+    });
+
+    test("tells the voice the answer also if the first part had named a scene on a screen", async () => {
+      // Nothing on this phone confirms the scene, which replaces the whole text that names it.
+      using spoken = spyOn(VoiceScenes.prototype, "forSpeech").mockImplementation((text) =>
+        text.includes("[[apparition:") ? "Not confirmed." : text,
+      );
+      const { ends, operator, openAiRealtime, close } = await stopBeforeAddition(
+        { apparition: {} as never, partialReplyDelayMs: 600_000 },
+        async ({ runtime, session, types }, replying) => {
+          const layout = await fetch(
+            `http://127.0.0.1:${runtime.port}/v1/plugins/apparition/scene`,
+            {
+              method: "POST",
+              headers: {
+                "x-session-id": "voice-1",
+                "x-client-id": "desk",
+                "x-connection-epoch": String(session.connectionEpoch),
+              },
+              body: JSON.stringify({
+                type: "layout",
+                id: crypto.randomUUID(),
+                revision: 1,
+                items: [],
+              }),
+            },
+          );
+          expect(await layout.json()).toEqual({ ok: true });
+          operatorReply(replying, "files", `[[apparition:${crypto.randomUUID()}]] Here they are.`);
+          await until(() => types().includes("AssistantTurnFinal"));
+        },
+        "desk",
+      );
+      try {
+        operatorReply(operator, "answer", "Forty tests");
+        ends("completed");
+        const told = () => JSON.stringify(openAiRealtime.outputs);
+        await until(() => told().includes('"status":"completed"'));
+        expect(told()).toContain("Forty tests");
+        expect(told()).not.toContain("Not confirmed");
+        expect(spoken).toHaveBeenCalled();
+      } finally {
+        await close();
+      }
+    });
 
     test("ends with it if the owner cancels", async () => {
       const { tasks, last, close } = await stopBeforeAddition(
@@ -3122,7 +3366,10 @@ describe("sending work back to the operator", () => {
           prompt: "Which checkout?\nAnything to skip?",
           choices: ["overseer", "brave"],
         },
+        request: "Count the files and name the branch",
       });
+      const isPending = openAiRealtime.outputs[0]!.isPending!;
+      expect(isPending()).toBe(true);
       expect(runtime.activeTaskInstruction("voice-1")).toContain("Which checkout?");
 
       await runtime.handleOpenAiFunctionCall({
@@ -3140,6 +3387,7 @@ describe("sending work back to the operator", () => {
         providerCallId: "answer-call",
         output: { status: "answered" },
       });
+      expect(isPending()).toBe(false);
       expect(runtime.activeTaskInstruction("voice-1")).toBe("Count the files and name the branch");
 
       // With the question answered, what she says next adds to the work again.
@@ -3198,6 +3446,7 @@ describe("sending work back to the operator", () => {
         }),
       );
       await until(() => operator.actions.some(({ kind }) => kind === "question"));
+      expect(openAiRealtime.outputs[0]!.isPending!()).toBe(false);
       answered.resolve([undefined]);
       await said;
       const actions = operator.actions.slice(1);
@@ -3335,6 +3584,64 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("a step that is reported again keeps the time it began", async () => {
+    const operator = new FakeOperator();
+    const { runtime, voiceCall, close } = await voiceTask(operator);
+    let reports = 0;
+    const report = async (activity?: string, more?: { review?: string; approval?: true }) => {
+      const text = `report ${(reports += 1)}.`;
+      operator.emit({
+        kind: "progress",
+        eventId: text,
+        threadId: "operator-session",
+        text,
+        ...(activity && { activity }),
+        ...more,
+      });
+      await until(() => JSON.stringify(runtime.ledger.replay("voice-1", 0)).includes(text));
+      await Bun.sleep(5);
+      return runtime.activeWork("voice-1")!;
+    };
+    const TIMETABLE = "Reading the timetable";
+    try {
+      let last = (await report(TIMETABLE)).step!;
+      expect(last.text).toBe(TIMETABLE);
+      expect((await report(TIMETABLE)).step).toEqual(last);
+      const next = (await report("Comparing the prices")).step!;
+      expect(next.text).toBe("Comparing the prices");
+      expect(next.at).toBeGreaterThan(last.at);
+
+      // Named again after something else, it is another round of it, and no longer the same step.
+      const between = [
+        () => report("Comparing the prices"),
+        () => report(),
+        () => report(undefined, { review: "Checking what it says" }),
+        () => report(undefined, { approval: true }),
+      ];
+      for (const other of between) {
+        await other();
+        const { step, waitsFor } = await report(TIMETABLE);
+        expect(step!.at).toBeGreaterThan(last.at);
+        expect(waitsFor).toBeUndefined();
+        last = step!;
+      }
+      expect((await report(undefined, { approval: true })).waitsFor).toBe("approval");
+
+      // It was a step towards what they had asked for before.
+      await report(TIMETABLE);
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "addition",
+        name: "steer_operator",
+        instruction: "For Sunday instead",
+      });
+      expect(JSON.stringify(operator.actions.at(-1))).toContain("For Sunday instead");
+      expect(runtime.activeWork("voice-1")!.step).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
   test("an answer the operator refuses leaves the question open and asks again", async () => {
     class RefusingAnswers extends FakeOperator {
       refuse = true;
@@ -3373,6 +3680,7 @@ describe("sending work back to the operator", () => {
         output: { status: "answer_refused" },
       });
       expect(runtime.activeTaskInstruction("voice-1")).toContain("Which checkout?");
+      expect(runtime.activeWork("voice-1")?.waitsFor).toBe("answer");
       operator.refuse = false;
       await answer("answer-2", "The overseer one");
       expect(operator.actions.filter((action) => action.kind === "question")).toHaveLength(2);
@@ -3380,6 +3688,133 @@ describe("sending work back to the operator", () => {
         providerCallId: "answer-2",
         output: { status: "answered" },
       });
+      expect(runtime.activeWork("voice-1")?.waitsFor).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  test("words that may answer a private question of hers go to the work with what was said since", async () => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, types, close, session } = await voiceTask(
+      operator,
+      {
+        pickAnswers: async () => ["Delete them"],
+      },
+    );
+    const said = (
+      providerCallId: string,
+      of: Pick<FunctionCall, "afterHiddenQuestion" | "isUnclear" | "afterHangUp"> = {},
+    ) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "steer_operator",
+        instruction: "Yes, please.",
+        ...of,
+      });
+    const afterHiddenQuestion = true;
+    const turn = (role: "user" | "assistant", text: string, startMs: number, of = {}) =>
+      runtime.recordVoiceTurn({ ...voiceCall, role, text, startMs, sources: [], ...of });
+    const QUESTION = "Delete the old files?";
+    const asks = (requestId: string) =>
+      operator.emit({
+        kind: "question",
+        eventId: `${requestId}:question`,
+        threadId: "operator-session",
+        requestId,
+        prompt: QUESTION,
+        questions: [{ header: "Delete", question: QUESTION, options: [] }],
+        verbatim: {},
+      });
+    try {
+      // What was said before is none of its business, and without a question since there is no need.
+      turn("assistant", "Odile is not well today.", 50);
+      turn("user", "Let me think.", 100, { afterHiddenQuestion });
+      await said("bare", { afterHiddenQuestion });
+      const bare = `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}`;
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: bare });
+      // A call that has looked at something keeps its own words from everyone outside it.
+      turn("assistant", "Shall I throw the shoebox away?", 150, { sources: "kept-out" });
+      await said("kept out", { afterHiddenQuestion });
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: bare });
+      turn("assistant", QUESTION, 200);
+      await said("addition", { afterHiddenQuestion });
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: known(QUESTION) });
+      await said("plain addition");
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: "Yes, please." });
+
+      asks("request-1");
+      await until(() => runtime.activeWork("voice-1")?.waitsFor === "answer");
+      const before = { actions: operator.actions.length, types: types() };
+      await said("unclear", { afterHiddenQuestion, isUnclear: true });
+      expect(openAiRealtime.outputs.at(-1)).toMatchObject({
+        providerCallId: "unclear",
+        output: { status: "answer_unclear" },
+      });
+      expect(operator.actions).toHaveLength(before.actions);
+      expect(types()).toEqual(before.types);
+      expect(runtime.activeWork("voice-1")?.waitsFor).toBe("answer");
+
+      // Without a verdict on them the work decides. She is not sent back to ask again and again.
+      await said("undecided", { afterHiddenQuestion });
+      expect(operator.actions.at(-1)).toMatchObject({
+        kind: "question",
+        requestId: "request-1",
+        answers: [[known(QUESTION)]],
+      });
+      expect(openAiRealtime.outputs.at(-1)).toMatchObject({ output: { status: "answered" } });
+
+      operatorReply(operator, "result", "Three files");
+      operatorFinish(operator, "finished");
+      await until(() => runtime.activeWork("voice-1") === undefined);
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "request",
+        name: "delegate_to_operator",
+        instruction: "Yes, please.",
+        afterHiddenQuestion: true,
+      });
+      await until(() => operator.actions.at(-1)?.kind === "prompt");
+      expect(operator.actions.at(-1)).toMatchObject({ text: known(QUESTION, REPLY_NOT_SHOWN) });
+
+      // Nobody can ask them again once they have hung up.
+      asks("request-2");
+      await until(() => runtime.activeWork("voice-1")?.waitsFor === "answer");
+      await openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch });
+      await said("last words", { afterHiddenQuestion, isUnclear: true, afterHangUp: true });
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "question", requestId: "request-2" });
+    } finally {
+      await close();
+    }
+  });
+
+  test("T3 learns what the mark of words with others after them means, if there is one", async () => {
+    const operator = new FakeOperator();
+    const { runtime, voiceCall, close } = await voiceTask(operator);
+    const turn = (role: "user" | "assistant", text: string, startMs: number, of = {}) =>
+      runtime.recordVoiceTurn({ ...voiceCall, role, text, startMs, sources: [], ...of });
+    const adds = async (providerCallId: string) => {
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "steer_operator",
+        instruction: "Yes, please.",
+        afterHiddenQuestion: true,
+      });
+      const action = operator.actions.at(-1)!;
+      return action.kind === "prompt" ? action.text : "";
+    };
+    const EXPLAINED = "marks words after which something was said that no tool can show";
+    try {
+      turn("user", "Let me think.", 100, { afterHiddenQuestion: true });
+      turn("assistant", "Shall I order the lamp?", 200);
+      expect(await adds("plain")).not.toContain(EXPLAINED);
+      turn("user", "What does this say?", 300, { visual: true });
+      turn("assistant", "Shall I order the lamp now?", 400);
+      const marked = await adds("marked");
+      expect(marked).toContain('"laterWordsNotShown":true');
+      expect(marked).toContain(EXPLAINED);
     } finally {
       await close();
     }
@@ -6681,6 +7116,9 @@ describe("queueing work while T3 is down", () => {
         instruction: "Fix the failing build",
         offerId: expect.any(String),
       });
+      expect(voice.runtime.openWork("voice-1")).toEqual([
+        { what: "Fix the failing build", state: "offered", sources: [] },
+      ]);
       expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed"]);
       expect(voice.operator.actions).toEqual([]);
     } finally {

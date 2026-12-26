@@ -5,7 +5,7 @@ import {
   type BrainTranscripts,
 } from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
-import type { Sources } from "@overseer/protocol";
+import { joinSources, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -13,7 +13,7 @@ import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
 import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
-import { helperSource, recordSources } from "./source-labels.ts";
+import { helperSource, helperWorkSources, recordSources } from "./source-labels.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -442,6 +442,12 @@ export class BrainSubagentStore {
     }
   }
 
+  /** What it writes now draws on: what it was told, and what it has read until now. */
+  drawnOnBy(agentId: string, voiceSessionId: string): Sources {
+    const told = helperWorkSources(this.#ready(), voiceSessionId, agentId);
+    return joinSources([told, this.sourcesOf(agentId)]);
+  }
+
   get(agentId: string): BrainSubagentRecord | undefined {
     const row = this.#ready()
       .query<SubagentRow, [string]>(`SELECT * FROM brain_subagents WHERE agent_id = ?`)
@@ -471,6 +477,35 @@ export class BrainSubagentStore {
       )
       .all(...params)
       .map(mapSubagent);
+  }
+
+  /** The workers that are at work, oldest first, and since when each has been at its last job. */
+  atWork(
+    voiceSessionId: string,
+    threadGeneration: number,
+  ): { agentId: string; taskName: string; since: string }[] {
+    return this.#ready()
+      .query<{ agentId: string; taskName: string; since: string }, [string, number]>(
+        `SELECT agent_id AS agentId, task_name AS taskName, coalesce(
+           (SELECT max(created_at) FROM brain_subagent_events event
+            WHERE event.agent_id = brain_subagents.agent_id AND event_type IN ('spawn', 'input')),
+           created_at) AS since
+         FROM brain_subagents
+         WHERE voice_session_id = ? AND thread_generation = ? AND status = 'running'
+         ORDER BY since`,
+      )
+      .all(voiceSessionId, threadGeneration);
+  }
+
+  /** The sessions in which a worker is at work. */
+  sessionsAtWork(): string[] {
+    return this.#ready()
+      .query<{ sessionId: string }, []>(
+        `SELECT DISTINCT voice_session_id AS sessionId FROM brain_subagents
+         WHERE status = 'running' ORDER BY sessionId`,
+      )
+      .all()
+      .map(({ sessionId }) => sessionId);
   }
 
   updateStatus(
@@ -515,11 +550,27 @@ export class BrainSubagentStore {
   /**
    * Startup sweep: a turn that was `running` when the daemon stopped can't still be running, so it
    * becomes `interrupted` (with an event saying so) and can be resumed by `send_input`. Idle and
-   * completed subagents keep their state and survive the restart.
+   * completed subagents keep their state and survive the restart. A call that the owner approved and
+   * that was under way then has an unknown outcome.
    */
   abandonUnsettled(now = new Date().toISOString()): number {
     const database = this.#ready();
     return database.transaction(() => {
+      const open = database
+        .query<{ agent_id: string; voice_session_id: string; detail_json: string }, []>(
+          `SELECT agent_id, voice_session_id, detail_json FROM brain_subagent_events e
+           WHERE event_type = 'owner_card' AND detail_json ->> 'state' = 'approved'
+             AND NOT EXISTS (SELECT 1 FROM brain_subagent_events later
+               WHERE later.agent_id = e.agent_id AND later.seq > e.seq
+                 AND later.event_type = 'owner_card'
+                 AND later.detail_json ->> 'id' = e.detail_json ->> 'id')`,
+        )
+        .all();
+      for (const { agent_id, voice_session_id, detail_json } of open)
+        this.noteOwnerCard(agent_id, voice_session_id, {
+          ...(JSON.parse(detail_json) as WorkerCard),
+          state: "unknown",
+        });
       const swept = database
         .query<{ agent_id: string; voice_session_id: string }, []>(
           `SELECT agent_id, voice_session_id FROM brain_subagents WHERE status = 'running'`,
@@ -612,6 +663,18 @@ export class BrainSubagentStore {
   /** Noted again as its state changes. The last one counts. */
   noteOwnerCard(agentId: string, voiceSessionId: string, card: WorkerCard): void {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
+  }
+
+  /** Whether it has called a tool that can do more than read, whatever came of that. */
+  hasActed(agentId: string): boolean {
+    return (
+      this.#ready()
+        .query(
+          `SELECT 1 FROM brain_subagent_events
+           WHERE agent_id = ? AND event_type = 'mcp_call' AND detail_json ->> '$.mayChange' LIMIT 1`,
+        )
+        .get(agentId) !== null
+    );
   }
 
   listEvents(agentId: string, limit = 50): BrainSubagentEventRecord[] {

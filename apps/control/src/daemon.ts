@@ -27,6 +27,7 @@ import {
   createNarrationJudge,
   createCallEndJudge,
   createHangupJudge,
+  createHeardJudge,
   createRegisterJudge,
   createReplyJudge,
   createWatchTriage,
@@ -1057,7 +1058,8 @@ async function startDaemon(
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
-        | "activeTaskStep"
+        | "activeWork"
+        | "openWork"
         | "waitingTask"
         | "offerPassed"
         | "recordVoiceTurn"
@@ -1234,10 +1236,12 @@ async function startDaemon(
     videoTransmitting: (voiceSessionId) => camera?.isVideoTransmitting(voiceSessionId) ?? false,
     onSilentVisualDelegation: (delegation) => voice?.handleSilentVisualDelegation(delegation),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
-    activeStep: (voiceSessionId) => voice?.activeTaskStep(voiceSessionId),
+    activeWork: (voiceSessionId) => voice?.activeWork(voiceSessionId),
+    openWork: (voiceSessionId) => voice?.openWork(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     judgeHangup: createHangupJudge(decisions),
+    judgeHeard: createHeardJudge(decisions),
     // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
     ...(process.env.OVERSEER_REGISTER_ROUTING === "0"
       ? {}

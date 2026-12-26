@@ -411,6 +411,13 @@ test.each([
   ["a script's output", { kind: "untrusted", data: { text: "3", isError: false } }, "done"],
   ["a page", { kind: "untrusted", data: { status: 200, text: "Booked" } }, "done"],
   ["an opened link", { kind: "untrusted", data: { status: "opened" } }, "done"],
+  [
+    "a notification to tap",
+    { kind: "untrusted", data: { status: "awaiting_tap" } },
+    "awaiting_tap",
+  ],
+  ["a request passed on", { kind: "untrusted", data: { status: "requested" } }, "requested"],
+  ["what is due later", { kind: "untrusted", data: { status: "after_call" } }, "after_call"],
   ["a refusal", { kind: "denied", reason: "It changed meanwhile" }, "refused"],
   ["an error", { content: [], isError: true }, "refused"],
   ["a script that threw", { kind: "untrusted", data: { text: "Oops", isError: true } }, "refused"],

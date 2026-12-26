@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
+import { HIDDEN_QUESTION } from "@overseer/provider-openai";
 import { PersonaRegistry, loadBundledPersonas } from "@overseer/personas";
 import { legacyBaseV1Snapshot } from "@overseer/personas/migration";
 import {
@@ -15,7 +16,13 @@ import {
 } from "@overseer/protocol";
 import { DaemonToolPolicy } from "./daemon-tool-policy.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { Ledger, type EventDraft, type DelegationInput, requestTitle } from "./ledger.ts";
+import {
+  Ledger,
+  type EventDraft,
+  type DelegationInput,
+  type TaskDispatch,
+  requestTitle,
+} from "./ledger.ts";
 import { ledgerDatabase, openLedgerDatabase } from "./ledger-database.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 
@@ -264,6 +271,9 @@ function lateOutcomePresentation(
     ...overrides,
   };
 }
+
+const lines = (tail: TaskDispatch["transcriptTail"]) =>
+  tail!.items.map(({ role, text }) => `${role}: ${text}`);
 
 describe("SQLite ledger", () => {
   test("validates the recorded operator target before recovering an interrupt", () => {
@@ -709,6 +719,173 @@ describe("SQLite ledger", () => {
 
     ledger = t3Ledger(path);
     expect(ledger.restoreContextSnapshot(request)).toEqual(snapshot);
+    ledger.close();
+  });
+
+  test("running work learns that words since a private question were followed by hidden ones", () => {
+    const ledger = t3Ledger(databasePath());
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-hidden-words"),
+    );
+    const say = (startMs: number, text: string, isShown: boolean) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `voice:rtc-1:user:${startMs}`,
+        source: "openai",
+        ingestionPolicy: isShown ? "eligible" : "exclude",
+        type: "UserTurnFinal",
+        payload: {
+          turnId: `voice:rtc-1:user:${startMs}`,
+          text,
+          ...(isShown && { afterHiddenQuestion: true }),
+        },
+      });
+    say(100, "Yes, the blue one.", true);
+    say(900, "No, wait, the red one.", false);
+    for (const isOutside of [false, true])
+      expect(ledger.saidSinceHidden("session-1", "rtc-1", isOutside).items).toEqual([
+        { role: "assistant", text: HIDDEN_QUESTION },
+        { role: "user", text: "Yes, the blue one.", laterWordsNotShown: true },
+      ]);
+    ledger.close();
+  });
+
+  test("a transcript tail names a question that stays with the voice, once and in its place", () => {
+    const path = databasePath();
+    let ledger = t3Ledger(path);
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-hidden-question"),
+    );
+    let turns = 0;
+    /** `hiddenBefore` is the number of the turn that came first after what she said in private. */
+    const said = (
+      role: "user" | "assistant",
+      text: string,
+      afterHiddenQuestion?: true,
+      hiddenBefore?: number,
+    ) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `turn-${(turns += 1)}`,
+        source: "openai",
+        ingestionPolicy: "eligible",
+        type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+        payload: {
+          turnId: `turn-${turns}`,
+          text,
+          ...(afterHiddenQuestion && { afterHiddenQuestion }),
+          ...(hiddenBefore && { hiddenBefore: `turn-${hiddenBefore}` }),
+        },
+      });
+    const commit = (id: string, options = {}, more = {}) => {
+      ledger.commitCommand(
+        command(epoch, {
+          commandId: id,
+          taskId: id,
+          eventId: id,
+          payload: { instruction: "Yes, please.", includeTranscriptTail: true },
+          ...more,
+        }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        options,
+      );
+      const dispatch = ledger.taskDispatchForCommand(id)!;
+      // Only one can run at a time.
+      if (dispatch.state === "pending") {
+        ledger.claimTaskDispatch(id);
+        ledger.transitionTaskDispatch(id, "dispatching", "completed");
+      }
+      return dispatch;
+    };
+    const OPEN = "assistant: Shall I send Nora that you are coming on Friday?";
+    const LINE = `assistant: ${HIDDEN_QUESTION}`;
+
+    said("assistant", "Shall I send Nora that you are coming on Friday?");
+    said("user", "Hm, one moment.", true);
+    said("user", "Yes, please.", true, 2);
+    const asked = [OPEN, LINE, "user: Hm, one moment.", "user: Yes, please."];
+    const first = commit("first", { afterHiddenQuestion: true });
+    expect(lines(first.transcriptTail)).toEqual(asked);
+    expect(first.afterHiddenQuestion).toBe(true);
+
+    // The words are still no yes to Nora once something else is asked for.
+    said("assistant", "It ends with a date.");
+    said("user", "Then book the ferry.");
+    const later = [...asked, "assistant: It ends with a date.", "user: Then book the ferry."];
+    expect(lines(commit("second").transcriptTail)).toEqual(later);
+    expect(commit("third").afterHiddenQuestion).toBeUndefined();
+
+    ledger.close();
+    ledger = t3Ledger(path);
+    expect(lines(ledger.transcriptTailNow("first"))).toEqual(asked);
+    expect(ledger.taskDispatchForCommand("first")!.afterHiddenQuestion).toBe(true);
+    // Whoever calls the owner gets none of it, whatever the call says of their request.
+    const caller = commit(
+      "caller",
+      { afterHiddenQuestion: true },
+      { source: "openai", payload: { instruction: "Yes, please.", includeTranscriptTail: false } },
+    );
+    expect(caller.transcriptTail).toBeUndefined();
+    expect(caller.afterHiddenQuestion).toBeUndefined();
+    // One that waits takes both along.
+    const held = commit("held", { queued: true, transcriptTailOf: "first" });
+    expect(lines(held.transcriptTail)).toEqual(asked);
+    expect(held.afterHiddenQuestion).toBe(true);
+
+    // It counts among the lines that fit, and what gives way for it is counted as left out.
+    for (let turn = 0; turn < 9; turn += 1) said("assistant", `More ${turn}.`);
+    said("user", "And that too.", true);
+    const { items, metrics } = commit("full").transcriptTail!;
+    expect(items).toHaveLength(12);
+    expect(items.at(-2)!.text).toBe(HIDDEN_QUESTION);
+    expect(metrics.truncatedItems).toBe(4);
+
+    // Said before all that fits, it is left out like the rest from then, and never put later. A
+    // place that nobody knows leaves it with the words.
+    said("user", "And one more.", true, 2);
+    said("user", "And the last.", true, 99);
+    const late = lines(commit("late").transcriptTail);
+    expect(late.slice(-5)).toEqual([
+      LINE,
+      "user: And that too.",
+      "user: And one more.",
+      LINE,
+      "user: And the last.",
+    ]);
+    expect(late.filter((line) => line === LINE)).toHaveLength(2);
+
+    // Words that were typed are no turn, so they bring the place along. Without a known one it comes
+    // right before them.
+    const typed = (id: string, hiddenBefore?: string) =>
+      lines(commit(id, { afterHiddenQuestion: { hiddenBefore } }).transcriptTail).slice(-3);
+    expect(typed("last")).toEqual([LINE, "user: And the last.", LINE]);
+    expect(typed("gone", "turn-99")).toEqual([LINE, "user: And the last.", LINE]);
+    said("assistant", "Shall I order the lamp?");
+    expect(typed("since", `turn-${turns}`)).toEqual([
+      "user: And the last.",
+      LINE,
+      "assistant: Shall I order the lamp?",
+    ]);
+    const held2 = commit("held-2", { queued: true, transcriptTailOf: "last" });
+    expect(lines(held2.transcriptTail).at(-1)).toBe(LINE);
+
+    // Whoever may only have what was said after the line has nothing without one.
+    expect(lines(ledger.transcriptTailNow("since", true))).toEqual([
+      LINE,
+      "assistant: Shall I order the lamp?",
+    ]);
+    for (let turn = 0; turn < 13; turn += 1) said("assistant", `Later ${turn}.`);
+    expect(lines(commit("plain").transcriptTail)).toHaveLength(12);
+    expect(lines(ledger.transcriptTailNow("plain", true))).toEqual([]);
     ledger.close();
   });
 
@@ -4783,6 +4960,7 @@ describe("SQLite ledger", () => {
       providerCallId: "steer-call-1",
       connectionEpoch: epoch,
       instruction: "New constraint. ".repeat(128) + "Keep this as a draft until I review it.",
+      afterHiddenQuestion: true,
     } as const;
     expect(ledger.commitDelegationSteer(input)).toEqual(
       expect.objectContaining({
@@ -4809,6 +4987,7 @@ describe("SQLite ledger", () => {
     expect(ledger.claimDelegationSteer("steer-1")).toMatchObject({
       state: "dispatching",
       instruction: input.instruction,
+      afterHiddenQuestion: true,
     });
     expect(ledger.transitionDelegationSteer("steer-1", "dispatching", "completed").state).toBe(
       "completed",

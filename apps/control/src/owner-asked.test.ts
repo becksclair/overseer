@@ -863,6 +863,18 @@ test("a repeated call and a restart between the claim and the result send nothin
   ).toEqual([{ state: "indeterminate" }]);
 });
 
+test("a restart keeps that it went without a card, also in a ledger from before that was noted", async () => {
+  const at = await owner();
+  at.ledger.database.run("ALTER TABLE approved_cards DROP COLUMN is_asked");
+  new PluginApprovals(at.ledger).close();
+  await at.goes(asked());
+  const next = new PluginApprovals(at.ledger);
+  cleanups.push(() => next.close());
+  expect(next.outcomesSince("owner", 0, "a call")).toMatchObject([
+    { to: "Ilse Brandt", isAsked: true, state: "done" },
+  ]);
+});
+
 test("one that went out after a card does not go again without one", async () => {
   const at = await owner();
   const sending = at.handOver();

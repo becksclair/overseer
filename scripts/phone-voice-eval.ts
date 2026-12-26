@@ -97,6 +97,7 @@ import {
   type PartnerAudioProfile,
 } from "./voice-selftest.ts";
 import { isCodexBrainModel } from "./lab-wall.ts";
+import { opensKeys } from "./project-env.ts";
 import { wasRehearsed } from "./voice-rehearsal.ts";
 import type { CallLine } from "./voice-spend.ts";
 import { conversation, format } from "./voice-transcript.ts";
@@ -3055,7 +3056,7 @@ export type Wave2EvalEnvironment = {
  */
 export async function loadWave2EvalEnvironment(
   baseEnv: NodeJS.ProcessEnv = process.env,
-  daemonEnv = join(homedir(), ".overseer", "daemon.env"),
+  daemonEnv = opensKeys(baseEnv) ? join(homedir(), ".overseer", "daemon.env") : undefined,
 ): Promise<Wave2EvalEnvironment> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -3090,22 +3091,24 @@ export async function loadWave2EvalEnvironment(
       sources[key] = sourceLabel;
     }
   };
-  await applyFile(
-    daemonEnv,
-    ["OPENAI_API_KEY", "OVERSEER_ANTHROPIC_CREDENTIALS", "OVERSEER_BRAIN_MODEL"],
-    "~/.overseer/daemon.env",
-  );
+  if (daemonEnv)
+    await applyFile(
+      daemonEnv,
+      ["OPENAI_API_KEY", "OVERSEER_ANTHROPIC_CREDENTIALS", "OVERSEER_BRAIN_MODEL"],
+      "~/.overseer/daemon.env",
+    );
   // The business-call profile may need the ChatGPT sign-in whatever Kate's own Brain runs on. The
   // file may name that Brain's model, so whether the daemon takes a Fireworks key is known only now.
-  await applyFile(
-    daemonEnv,
-    [
-      "OVERSEER_BRAIN_CREDENTIALS",
-      ...(isCodexBrainModel(env.OVERSEER_BRAIN_MODEL) ? [] : ["OVERSEER_FIREWORKS_KEY_FILE"]),
-    ],
-    "~/.overseer/daemon.env",
-  );
-  if (!env.OPENAI_API_KEY) {
+  if (daemonEnv)
+    await applyFile(
+      daemonEnv,
+      [
+        "OVERSEER_BRAIN_CREDENTIALS",
+        ...(isCodexBrainModel(env.OVERSEER_BRAIN_MODEL) ? [] : ["OVERSEER_FIREWORKS_KEY_FILE"]),
+      ],
+      "~/.overseer/daemon.env",
+    );
+  if (!env.OPENAI_API_KEY && opensKeys(baseEnv)) {
     await applyFile(
       join(homedir(), "Projects/overseer/.env"),
       ["OPENAI_API_KEY"],

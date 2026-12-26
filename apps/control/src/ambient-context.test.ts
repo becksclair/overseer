@@ -1235,6 +1235,82 @@ describe("what she knew before a new session of the same call", () => {
     expect(take()).not.toContain("Cancelled");
   });
 
+  test("shows a move once, though the instructions list the plan as it was too", () => {
+    const day = call();
+    const { slots, flush, take } = day;
+    slots.update(google("14:00"));
+    slots.update(phone("14:00"));
+    flush();
+    take();
+    slots.hold();
+    const included = new Map(slots.states().map(({ source, items }) => [source, items]));
+    slots.update(google("15:00"));
+    slots.started(included);
+    flush();
+    const told = take();
+    expect(times(told, "- Changed to: 15:00: Lunch (was: 14:00: Lunch)")).toBe(1);
+    expect(times(told, "Bex may not know yet.")).toBe(1);
+
+    slots.update(phone("15:00"));
+    flush();
+    expect(take()).not.toContain("Changed to");
+    expect(slots.memory().get("calendar")!.changes).toHaveLength(1);
+  });
+
+  test.each([
+    ["cancelled", undefined, "- Cancelled or taken off the calendar: 15:00"],
+    ["moved on", "16:30", "- Changed to: 16:30"],
+  ])("repeats no move as current that the other calendar just %s", (_, time, last) => {
+    const day = call();
+    const { slots, flush, take } = day;
+    const review = event("review", "16:00: Review", "review@16");
+    slots.update(agenda("deviceCalendar", [review]));
+    slots.update(google("14:00"));
+    flush();
+    slots.update(google("15:00"));
+    slots.update(phone("15:00"));
+    flush();
+    take();
+    slots.hold();
+    const included = new Map(slots.states().map(({ source, items }) => [source, items]));
+    slots.update(time ? phone(time) : agenda("deviceCalendar", [review]));
+    slots.update(time ? google(time) : agenda("calendar", [review]));
+    slots.started(included);
+    flush();
+    const told = take();
+    expect(times(told, last)).toBe(2);
+    expect(told.lastIndexOf(last)).toBeGreaterThan(told.lastIndexOf("- Changed to: 15:00: Lunch"));
+    expect(told.split(toldBefore)[1]).toContain(last);
+  });
+
+  test("tells a move again once the plan had been put back, and repeats it as one", () => {
+    const day = call();
+    const { slots, flush, take } = day;
+    const move = "- Changed to: 15:00: Lunch (was: 14:00: Lunch)";
+    for (const time of ["14:00", "15:00", "14:00"]) {
+      slots.update(google(time));
+      flush();
+    }
+    take();
+    slots.hold();
+    const included = new Map(slots.states().map(({ source, items }) => [source, items]));
+    slots.update(google("15:00"));
+    slots.started(included);
+    flush();
+    const told = take();
+    expect(times(told, move)).toBe(1);
+    expect(told.split("Changed since you were last told of it in this call:")[1]).toContain(move);
+
+    for (const time of ["14:00", "15:00"]) {
+      slots.update(google(time));
+      flush();
+    }
+    take();
+    slots.compacted();
+    flush();
+    expect(times(take().split(toldBefore)[1]!, move)).toBe(1);
+  });
+
   test("stays known over a second one that comes before the next read", () => {
     const day = call();
     const { slots, at, flush, take } = day;

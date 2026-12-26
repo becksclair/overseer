@@ -54,8 +54,9 @@ That answer does not say whether it arrived or was read. Answered: Sent, word fo
 
 The record comes from the `owner_card` events of that worker, so it survives a restart. It also says
 when the owner declined, did not answer or was never asked, when a message needed no card because they
-had asked for exactly it, and when an approved call came to
-nothing. The worker itself reads the same answers under `ownerApprovals` in the result of its run.
+had asked for exactly it, and when an approved call came to nothing. If the daemon ended during an
+approved call, nobody knows whether it went through, and the record says so. The worker itself reads
+the same answers under `ownerApprovals` in the result of its run.
 
 Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
@@ -88,6 +89,101 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **Not behind a slow call.** An approval card or a phone errand can take minutes. Once any other
   tool call of the request has taken three seconds, the call gets the result without its line. Kate
   may then hear of it twice, which is better than saying "not yet" about something that is done.
+- **Done before the rest.** A request can save a reminder and then wait minutes for a card. Kate gets a
+  silent note as soon as a tool has saved, changed or removed something: a reminder, a standing rule
+  or the watch of a coding thread. It rests on the tool's own outcome and the records
+  (`done-so-far.ts`), so a refusal or a lookup gives none. A later change to the same thing replaces
+  its note. A call that starts while the request goes on gets the notes too, but not after a restart
+  of the daemon. The result of the request can name the same again. The note says so, and that it is
+  no news to an owner who has it from her. Something typed that is private is not noted, nor is a
+  secret on another device. What waits for a card is told with that card instead.
+- **Asked for on another device.** If such a request ends during a call, typed or said on a call that
+  is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
+  It is only for her to know, and corrects what the call had as still open. Of something private she
+  learns only that it has ended. What a caller asked for is not told, nor does a caller hear of the
+  owner's requests. A coding job that ends later than the request that started it is not in this.
+- **More than one worker.** The request says with `about` what a worker is to look up, and gives those
+  the same words that look for the same thing in different places. A worker that found nothing
+  is interim while another may still find it. One for something else, or one that waits for the owner's
+  answer on a card, does not count. An answer is never interim for the sake of another worker: its
+  line only names what is still open beside it.
+- **After the answer to its request.** What comes in later is followed until the owner has heard it,
+  like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
+  `about`, and between markers as text from outside. It is not followed if the owner called the
+  request off, or if a worker found nothing or failed at what another one of the request has found.
+  That goes only for one that looked something up. If it had a card or called a tool that can change
+  something, the owner hears that it failed, and one that is unsure can contradict the other.
+- **Which request it is to.** One run can take on several requests, and nothing says which of them a
+  result answers. A judge is asked that for each part of it. A reminder names the one that it is sure
+  of, and none before. What she reads of the call after a compaction names all of them until then, or
+  none if they do not fit.
+- **What Kate reads of one that stays open.** The judge reads each part of an answer by itself: what
+  its blank lines and the items of its lists set apart.
+  - Told needs a turn that says it. The judge has the last turns of the call as context and names the
+    one that settles the part: one of hers that says it, or one of theirs that shows that they need no
+    word of it. It chooses only among turns that nobody has read for that part yet, also those from
+    before the result came. So each turn is read once, and what they go on to talk about closes
+    nothing that nobody has said. If it finds the part told and cannot name a turn, all of these
+    turns stay in doubt. That she said she would do it or look for it does not say that it is done or
+    what came of it. The judge has an answer of its own for that, which closes nothing.
+  - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
+    words that they were only finishing, and on a new connection every turn that it still shows. A
+    doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
+    they may have heard it, and no cue follows until they leave. A turn of hers that they spoke over leaves such a
+    doubt and does not close the part. That is kept with the turn, so it holds on a new connection
+    too. Less than half a second over hers does not count, since it is a sound of listening or the
+    edge of a turn.
+  - If she gave only some of a part, that stays known and the judge reads it with later turns. The
+    rest is owed like any other. She reads that they may not have heard all of it.
+  - Each part has a note of its own, with what was asked for.
+  - She reads whether they asked for it and still want to know. She also reads that it came after her
+    last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
+    only a clear verdict closes it.
+  - A result that says what she had already told them by herself is given to her silently. If she had
+    finished and they had not talked over her, it is closed with that, and no later reading opens it
+    again. One in several parts stays open until each part is found told, and one text that answers
+    several requests until she has given each answer in it.
+  - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
+    given to her to say as the owner finishes. The judge first reads the words that they are
+    finishing, in the pause that ends the turn. If these settle it, it is closed as they end, unless
+    more words came after that. If something keeps them from listening, or the judge is unsure or
+    late, the third note is silent as well. So it is if the words may be for the camera or, with
+    Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
+    that. If several are open, only the last of them is the cue, and a line ahead says that they are
+    there to choose from, not to read out.
+  - If they end the call with these words, there is no later reply. So all that is open is given to
+    her to say then, however few notes she has read of it, with one cue. To hear something twice costs
+    them less than never to hear it. So that goes also for what she has perhaps or probably told, if
+    they would miss it (`missed` of at least a half) and it was not brought up before. She reads that
+    they may not have heard it, ahead of what is surely open. Whether they leave is also asked in the
+    pause that ends each of their turns while such a part is open, and changes nothing if they stay.
+    Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
+    result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once,
+    but not once their voice is heard again. If she has begun it by then, she is not interrupted, and
+    what is open is left to the chat.
+  - That something small they asked for was done, such as a reminder set, is owed to them as well. It
+    has the same notes and the same cue in her reply. No silence is broken for it alone, and with
+    others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
+    and then left to her.
+  - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
+    still hers to deal with, not that the owner has not heard it. It is never given to her to say.
+  - If a result shows that something she said is wrong, she reads all that she had said in that turn
+    ahead of it, once for all results that show it. Until then it does not count as perhaps told,
+    since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result
+    that only says that something was not found or could not be looked up proves nothing wrong, and
+    neither does one on something that she had only promised to do.
+  - The log event `unheard` names the parts of an answer by number (`part` of `parts`), with the
+    probabilities that the judge gave for each (`closed`, `inPart`, `promised`, `missed`, `done` and
+    `corrects`), and holds none of their words. `unread` counts the turns that were new to a
+    part. `settledIn` and `correctsTurn` are places among the turns that the judge read, from zero.
+    `settledAtMs` and `correctsAtMs` are the starts of these turns on the clock of the connection, and
+    missing for a turn from an earlier one. `unheard.settled` says that a part was closed by that.
+- **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,
+  `partly` or `no` for what a worker says now, from the ledger. That Kate has it among what she knows
+  is a `no`, and so is a correction of what they have heard. An answer that they heard counts only as
+  `partly` for what its workers had found: it can be "it is on your screen" and leave the finding
+  out. `yes` takes the result itself, followed after the answer. The verdict on her last words can come
+  after the hang-up. The job alerts of that conversation are looked at again then.
 - **Other words are no news.** A result counts as told by the facts it states, not by its text, so
   an update that words it differently neither tells the thread again nor alerts the owner. Every
   field of `WorkerResult` that the text states is a fact, a new one too. A result that was told
