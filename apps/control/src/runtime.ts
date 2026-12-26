@@ -4429,11 +4429,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return connection;
   };
 
-  /** Private calls that just ended, by provider session, while their last words can still arrive. */
-  const hungUpCalls = new Map<string, { sessionId: string; connection: OpenAiConnection }>();
-  const keepHungUpCall = (sessionId: string, connection: OpenAiConnection) => {
+  /**
+   * Private calls that just ended, by provider session, while their last words can still arrive.
+   * `goesOn`: only this connection did, and what was promised on it may still be with its judge.
+   */
+  const hungUpCalls = new Map<
+    string,
+    { sessionId: string; connection: OpenAiConnection; goesOn: boolean }
+  >();
+  const keepHungUpCall = (sessionId: string, connection: OpenAiConnection, goesOn = false) => {
     const { providerSessionId } = connection;
-    hungUpCalls.set(providerSessionId, { sessionId, connection });
+    hungUpCalls.set(providerSessionId, { sessionId, connection, goesOn });
     setTimeout(() => hungUpCalls.delete(providerSessionId), 120_000).unref();
   };
   /** The owner hung up while the call waited for new media. What it left to do starts now. */
@@ -10475,6 +10481,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (!analysisSwap) clearAnalysis(sessionId);
               if (!analysisSwap)
                 connection.givenThrough = captured.snapshot.capturedThroughSequence;
+              if (recoveringMediaConnection && isPrivateConversation(sessionId))
+                keepHungUpCall(sessionId, recoveringMediaConnection, true);
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) {
                 registerCallLeg(sessionId, connection);
@@ -14867,7 +14875,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ) {
         await makeWayForCall();
         // If they hung up meanwhile, this was their last request on that call.
-        if (hungUpCalls.has(call.providerSessionId)) isLastWords = true;
+        if (hungUpCalls.get(call.providerSessionId)?.goesOn === false) isLastWords = true;
       }
       await (isLastWords
         ? handleLastWords({ ...call, afterHangUp: true })

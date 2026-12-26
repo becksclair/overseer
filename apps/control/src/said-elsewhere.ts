@@ -1448,7 +1448,7 @@ export function describePromise(
     "The voice assistant told the owner on the call that this gets done, but nothing was started for it then. The owner has not asked for it again here.",
     ...promised.map(
       ({ reply, at, isDropped }) =>
-        `At ${time(at)} it answered: ${JSON.stringify(reply)}${isDropped ? " After that the line dropped." : ""}`,
+        `At ${time(at)} it answered: ${JSON.stringify(withoutCredentials(reply))}${isDropped ? " After that the line dropped." : ""}`,
     ),
     `It is ${time(Date.now())} now. What the owner has asked for since, and how that stands, is in this thread and in what was said elsewhere.`,
     ...(isMoreHidden
@@ -1512,6 +1512,21 @@ export function readConversation(
     .map(({ line }) => line)
     .filter(({ role }, index, all) => role !== "not_shown" || all[index - 1]?.role !== role);
 }
+
+/**
+ * Whether the request behind a task is one that `readConversation` can show. A call shows the words
+ * that it hands over. What the owner wrote or said elsewhere since makes no difference.
+ */
+export const showsRequest = (database: Database, sessionId: string, taskId: string) =>
+  database
+    .query<{ shown: number }, [string, string]>(`
+      SELECT 1 AS shown
+      FROM session_events e INDEXED BY session_events_type
+      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.session_id = ? AND e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?
+        AND ${isShared(database)}
+    `)
+    .get(sessionId, taskId) !== null;
 
 /** What a thread was told by the history of another one that it began with. */
 const historySchema = z.object({ history: z.number() });

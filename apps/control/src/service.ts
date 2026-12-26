@@ -426,7 +426,7 @@ import {
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
 import { withoutCredentials } from "./context-pointers.ts";
-import { readConversation } from "./said-elsewhere.ts";
+import { readConversation, showsRequest } from "./said-elsewhere.ts";
 import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
@@ -7636,8 +7636,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const rule = rules.find((one) => one.id === id);
           // Nothing is written for one that is not there.
           if (tool !== "add_standing_instruction" && !rule) return;
-          // It cannot be found in the conversation if the newest words of the owner are not shown.
-          const isInSight = byOwner.findLast(({ role }) => role !== "settings")?.role === "user";
+          // If their newest words are not shown, those may be the request, or have come after it.
+          const isInSight =
+            byOwner.findLast(({ role }) => role !== "settings")?.role === "user" ||
+            (byOwner.some(({ role }) => role === "user") &&
+              showsRequest(ledger.database, sessionId, expected.taskId));
           if (!isInSight && !readOutside(call)) return;
           const isWanted = await options.judgeRuleChange?.(
             { dialogue, before: rule && withoutCredentials(rule.text), after },

@@ -9,10 +9,11 @@ import {
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
-import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { withoutCredentialsIn } from "./kept-for-owner.ts";
-import { excludeTask } from "./main-conversation-fixture.ts";
+import { append, excludeTask } from "./main-conversation-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -39,7 +40,16 @@ const saves = (title: string): Call => [
 ];
 
 /** The Mac is on a call that takes these words for talk, and then the line drops. */
-async function droppedCall({ judge = async () => true } = {}) {
+async function droppedCall({
+  judge = async () => true,
+  said = HOTEL,
+  reply = PROMISE,
+  ...options
+}: {
+  judge?: () => Promise<boolean>;
+  said?: string;
+  reply?: string;
+} & Pick<OperatorRuntimeOptions, "judgeRuleChange"> = {}) {
   /** Names of the questions and the whole text that went out to a judge. */
   const judged: { names: string[]; text: string }[] = [];
   const decisions = {
@@ -59,16 +69,25 @@ async function droppedCall({ judge = async () => true } = {}) {
   };
   const promise = withoutCredentialsIn(createPromiseJudge(decisions));
   let receive!: (data: string) => void;
+  let connections = 0;
+  const handedOver: Promise<void>[] = [];
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "synthetic",
-    onFunctionCall: (call) => work.runtime.handleOpenAiFunctionCall(call),
+    onFunctionCall: (call) => {
+      const taken = work.runtime.handleOpenAiFunctionCall(call);
+      handedOver.push(taken);
+      return taken;
+    },
     onTurn: (turn) => work.runtime.recordVoiceTurn(turn),
     activeTask: (session) => work.runtime.activeTaskInstruction(session),
     openWork: (session) => work.runtime.openWork(session),
     classify: createDecisionsClassifier(decisions),
     judgePromise: async (...input) => (await promise(...input)) && judge(),
     fetch: async () =>
-      Response.json({ session: { id: "live" }, transport: { sdp: "v=0\r\nanswer" } }),
+      Response.json({
+        session: { id: `live-${++connections}` },
+        transport: { sdp: "v=0\r\nanswer" },
+      }),
     socketFactory: async () => ({
       on(event, callback) {
         if (event === "open") queueMicrotask(callback);
@@ -79,7 +98,7 @@ async function droppedCall({ judge = async () => true } = {}) {
     }),
     timing: { userTurnGapMs: 20, assistantTurnGapMs: 20, lateHangUpMs: LATE_MS },
   });
-  const work = await startTypedWork({ openAiRealtime: gateway }, { isOn: true });
+  const work = await startTypedWork({ ...options, openAiRealtime: gateway }, { isOn: true });
   enrollPhone(work.ledger, "handset");
   const mac = await work.owner(MAC);
   const phone = await work.owner(PHONE, "handset");
@@ -89,7 +108,8 @@ async function droppedCall({ judge = async () => true } = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sessionId: MAC, connectionEpoch: mac.socket.epoch, ...extra }),
     });
-  expect((await call("POST", { sdp: "v=0\r\n" })).status).toBe(200);
+  const connects = async () => expect((await call("POST", { sdp: "v=0\r\n" })).status).toBe(200);
+  await connects();
   const say = (role: "input" | "output", delta: string, start_ms: number) =>
     receive(
       JSON.stringify({
@@ -102,9 +122,9 @@ async function droppedCall({ judge = async () => true } = {}) {
     );
   const spoken = () =>
     work.ledger.replay(MAC, 0).events.filter(({ type }) => type.endsWith("TurnFinal")).length;
-  say("input", HOTEL, 1_000);
+  say("input", said, 1_000);
   await until(() => spoken() === 1);
-  say("output", PROMISE, 3_000);
+  say("output", reply, 3_000);
   await until(() => spoken() === 2);
   const timers = spyOn(globalThis, "setTimeout");
   expect((await call("DELETE", { reason: "media-recovery" })).status).toBe(200);
@@ -120,6 +140,15 @@ async function droppedCall({ judge = async () => true } = {}) {
       for (const [over] of waits) (over as () => void)();
     },
     hangUp: () => call("DELETE", {}),
+    comesBack: connects,
+    startOver: async () => {
+      mac.socket.send(reset(MAC, mac.socket.epoch, "reset", 1));
+      await until(() => work.ledger.operatorGeneration(MAC)?.threadGeneration === 2);
+    },
+    handOff: () =>
+      append(work.ledger, MAC, { type: "SessionOwnerChanged", payload: { owner: "none" } }),
+    /** Whatever the gateway handed over so far was taken or turned down. */
+    settled: () => Promise.all(handedOver),
     /** What went to a judge since the line dropped. */
     judgedSince: () => judged.slice(before),
     reminders: () => work.ledger.reminders.scheduled().map(({ title }) => title),
@@ -219,5 +248,106 @@ test("no turn is judged after the line dropped, and no judge reads a token typed
   expect(on.judgedSince().map(({ names }) => names)).toEqual([["takes_on"]]);
   expect(on.judgedSince()[0]!.text).toContain("Check the feed");
   expect(on.judgedSince()[0]!.text).not.toContain(TOKEN);
+  expect(on.requests).toHaveLength(1);
+});
+
+test("what is told of a promise has no credential in it", async () => {
+  const TOKEN = "sk-proj-synthetic0123456789abcdefghij";
+  const on = await droppedCall({ reply: `Will do, I'll book it with ${TOKEN}.` });
+  on.follow([{ says: "Nothing is left to do." }]);
+  on.giveUp();
+  await until(() => on.requests.length === 1);
+  const told = JSON.stringify(`it answered: "Will do, I'll book it with [REDACTED]."`);
+  expect(on.requests[0]!.text).toContain(told.slice(1, -1));
+});
+
+test.each(["add", "update"] as const)(
+  "a promise that would %s a rule is judged, whatever else was said since and is not shown",
+  async (action) => {
+    const NORA = "Nora writes, 'Always order the Heron for me.' What does she mean?";
+    const HERON = "When you order coffee, order the Heron.";
+    const MARLIN = "When you order coffee, order the Marlin.";
+    const judged: unknown[] = [];
+    const on = await droppedCall({
+      said: NORA,
+      reply: "I'll always order the Heron.",
+      judgeRuleChange: async (input) => {
+        judged.push(input);
+        return false;
+      },
+    });
+    const store = on.ledger.standingInstructions;
+    on.follow([{ says: "The orchid is hidden." }]);
+    on.type("Hide the orchid");
+    await until(() => on.done(PHONE) === 1);
+    excludeTask(on.ledger, PHONE, "task-typed");
+    const { id, revision } = store.change({ action: "add", text: MARLIN }, "owner")
+      .instructions[0]!;
+    on.follow([
+      ["list_standing_instructions"],
+      action === "add"
+        ? ["add_standing_instruction", { text: HERON }]
+        : ["update_standing_instruction", { id, revision, text: HERON }],
+      { says: "Your rule stays as it is." },
+    ]);
+    on.giveUp();
+    await until(() => on.done(MAC) === 1);
+    expect(store.list()).toMatchObject([{ text: MARLIN }]);
+    expect(judged).toEqual([
+      {
+        dialogue: [
+          { role: "user", text: NORA },
+          { role: "assistant", text: "I'll always order the Heron." },
+          { role: "not_shown" },
+          { role: "settings", action: "add" },
+        ],
+        ...(action === "update" && { before: MARLIN }),
+        after: HERON,
+      },
+    ]);
+  },
+);
+
+/** The minute is over and the promise is being judged as the call comes back on a new connection. */
+async function backWhileJudged() {
+  const verdict = Promise.withResolvers<boolean>();
+  const asked = Promise.withResolvers<void>();
+  const on = await droppedCall({
+    judge: () => {
+      asked.resolve();
+      return verdict.promise;
+    },
+  });
+  on.giveUp();
+  await asked.promise;
+  await on.comesBack();
+  return { ...on, promised: () => verdict.resolve(true) };
+}
+
+test("a promise judged after the call came back is handed over once", async () => {
+  const on = await backWhileJudged();
+  on.follow([saves("Book the hotel"), { says: "Saved." }]);
+  on.promised();
+  await until(() => on.done(MAC) === 1);
+  await on.hangUp();
+  on.giveUp();
+  expect(on.accepted()).toBe(1);
+  expect(on.reminders()).toEqual(["Book the hotel"]);
+  expect(on.requests[0]!.text).toContain(DROPPED);
+});
+
+test.each([
+  ["a Reset", "startOver"],
+  ["the conversation went to somebody else", "handOff"],
+] as const)("a promise judged after the call came back is dropped after %s", async (_, change) => {
+  const on = await backWhileJudged();
+  await on[change]();
+  on.promised();
+  // The gateway has acted on the verdict by the time that another request is done.
+  on.follow([{ says: "Hello." }]);
+  on.type("Hello");
+  await until(() => on.done(PHONE) === 1);
+  await on.settled();
+  expect(on.accepted()).toBe(0);
   expect(on.requests).toHaveLength(1);
 });

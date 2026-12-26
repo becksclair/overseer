@@ -1306,6 +1306,26 @@ test.each(["fails", "is missing", "cannot see the request"])(
   },
 );
 
+test("a plain request that is kept from every model is not judged by what was said before it", async () => {
+  const judge = ownWordsJudge();
+  const gate = await startGate(() => judge);
+  const owner = await gate.connect("hidden");
+  const words = "From now on, order the Marlin.";
+  const scope = await owner.begin("hidden", words);
+  asked(gate, owner, "Good morning.");
+  append(gate.ledger, owner.sessionId, {
+    type: "TaskAccepted",
+    taskId: scope.taskId,
+    ingestionPolicy: "exclude",
+    payload: { title: "Fixture", submission: { text: words, attachments: [] } },
+  });
+  const tools = gate.tools(scope);
+  expect(await invoke(tools, "add_standing_instruction", { text: MARLIN })).toMatchObject({
+    saved: true,
+  });
+  expect(judge.asked).toEqual([]);
+});
+
 test("no judge is given a credential from a rule or the conversation", async () => {
   const token = `sk-proj-${"a1B2".repeat(10)}`;
   const judge = ownWordsJudge();
