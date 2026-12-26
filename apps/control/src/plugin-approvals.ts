@@ -915,39 +915,32 @@ export class PluginApprovals {
         }
         return possible.size ? "possible" : sent;
       };
-      // Without a statement, another wording could be another try at the same request.
-      // An uncertain attempt counts until the owner approves a later delivery to that
-      // address and it succeeds. Keep an in-flight call, since it can still arrive.
-      const beforeRequest = (cards: readonly OwnerCard[]) => {
-        if (!message || !asked) return { tries: cards, earlier: undefined, sameText: undefined };
-        const byAddress = asked.fromDraft && addresses.length === 1;
-        const toRecipient = (card: OwnerCard) =>
-          !!card.addresses && shareOne(card.addresses, addresses);
-        const uncertain = (card: OwnerCard) => isUnclear(card) || card.state === "refused";
-        const settled = byAddress
-          ? cards.findLastIndex(
-              (card) => !card.isAsked && card.state === "done" && toRecipient(card),
-            )
-          : -1;
-        const tries =
-          settled < 0
-            ? cards
-            : cards.filter(
-                (card, index) => index >= settled || !uncertain(card) || !toRecipient(card),
-              );
-        const sameText = earlierDelivery(tries);
-        let earlier: Delivery = sameText;
-        if (byAddress && earlier !== "possible") {
-          for (const card of tries) {
-            if (!toRecipient(card)) continue;
-            if (card.state === "approved" || uncertain(card)) {
-              earlier = "possible";
-              break;
-            }
-            if (card.state === "done" && (!earlier || card.since >= earlier.since)) earlier = card;
+      // An approved delivery clears the warning for that address, but only a delivery
+      // of the same words can settle those words in earlierDelivery. An in-flight call
+      // can still arrive even after the owner has approved another message.
+      const uncertainAddress = (cards: readonly OwnerCard[]) => {
+        const uncertain = new Set<string>();
+        for (const card of cards) {
+          if (!card.addresses) continue;
+          for (const address of card.addresses) {
+            if (!addresses.includes(address)) continue;
+            if (card.state === "approved") return true;
+            if (isUnclear(card) || card.state === "refused") uncertain.add(address);
+            if (!card.isAsked && card.state === "done") uncertain.delete(address);
           }
         }
-        return { tries, earlier, sameText };
+        return uncertain.size > 0;
+      };
+      // Without a statement, another wording could be another try at the same request.
+      const beforeRequest = (cards: readonly OwnerCard[]): Delivery => {
+        let latest: Delivery = earlierDelivery(cards);
+        if (!asked?.fromDraft || latest === "possible") return latest;
+        if (uncertainAddress(cards)) return "possible";
+        for (const card of cards) {
+          if (!card.addresses || !shareOne(card.addresses, addresses)) continue;
+          if (card.state === "done" && (!latest || card.since >= latest.since)) latest = card;
+        }
+        return latest;
       };
       const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined") => {
@@ -1033,7 +1026,7 @@ export class PluginApprovals {
       else if (message && asked && stated && !same && !acted.isOwnerSilent) {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated.differs;
-        const { earlier: previous } = beforeRequest(this.#everywhere(session));
+        const previous = beforeRequest(this.#everywhere(session));
         const confirmed = previous && previous !== "possible" ? previous : undefined;
         if (asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
@@ -1050,7 +1043,8 @@ export class PluginApprovals {
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
         if (!doubt) {
-          const { tries, earlier } = beforeRequest(this.#everywhere(session));
+          const tries = this.#everywhere(session);
+          const earlier = beforeRequest(tries);
           // Only a fresh request, judged solely on words after a confirmed delivery, can
           // send the same text again. A delivery during the check invalidates that decision.
           if (
@@ -1157,12 +1151,30 @@ export class PluginApprovals {
               ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
               : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
       });
+      // A different message needs a warning in the reason alone. The repeat flag tells
+      // the app to say that this very message may already have been sent.
+      const withEarlier = (card: PluginMcpApproval) => {
+        if (!message) return card;
+        const name = addresses.length === 1 && to ? quotedLabel(to) : undefined;
+        const warning = options.spanish
+          ? `Puede que ya se haya enviado un mensaje anterior a ${name ?? "uno de estos destinatarios"}.`
+          : `An earlier message to ${name ?? "one of these recipients"} may have gone out.`;
+        return { ...card, reason: `${card.reason} ${warning}` };
+      };
       // Each can be due while the card is up, so all have to fit.
-      const [first, repeat, done] = [candidate, repeated(false), repeated(true)].map((version) => {
+      const sent = repeated(true);
+      const [first, repeat, done, earlierWarning, doneAndOther] = [
+        candidate,
+        repeated(false),
+        sent,
+        withEarlier(candidate),
+        withEarlier(sent),
+      ].map((version) => {
         const card = pluginMcpApprovalSchema.safeParse(version).data;
         return card && Buffer.byteLength(JSON.stringify(card)) <= MAX_CARD_BYTES ? card : undefined;
       });
-      if (!first || !repeat || !done) return settle("unshowable");
+      if (!first || !repeat || !done || !earlierWarning || !doneAndOther)
+        return settle("unshowable");
 
       const since = Date.now();
       const shown: OwnerCard = {
@@ -1177,16 +1189,16 @@ export class PluginApprovals {
       const wasDone = new Set(this.#before(shown).filter(({ state }) => state === "done"));
       const says = { ...shown, matches: matches.slice(-1) };
       const version = () => {
-        const { tries, earlier, sameText } = beforeRequest(this.#before(shown));
-        if (stated) {
-          if (earlier === "possible") return repeat;
-          if (sameText) return done;
-        }
+        const tries = this.#before(shown);
+        const sameText = stated && earlierDelivery(tries);
+        if (sameText === "possible") return repeat;
+        const otherInDoubt = message && uncertainAddress(tries);
         const isDoneSince = tries.some(
           (other) => other.state === "done" && !wasDone.has(other) && isSame(other, says),
         );
-        if (isDoneSince) return done;
-        return mayBeDone(shown, tries) ? repeat : first;
+        if (sameText || isDoneSince) return otherInDoubt ? doneAndOther : done;
+        if (mayBeDone(shown, tries)) return repeat;
+        return otherInDoubt ? earlierWarning : first;
       };
       const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => ({
         ...about,

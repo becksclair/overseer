@@ -1,6 +1,11 @@
 import { wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
-import { inSpokenOrder, isTypedMessage, ownerTurnsBeforeHidden } from "./spoken-order.ts";
+import {
+  inSpokenOrder,
+  isTypedMessage,
+  ownerTurnsBeforeHidden,
+  turnsAfterHidden,
+} from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
 import {
   operatorTargetSchema,
@@ -8356,20 +8361,10 @@ export class Ledger {
     );
     // Without the line, words that answer such a question read like the answer to the one before. It
     // stands where the reply was, once for all their turns since.
-    const firstSince = (eventId?: string | null) => {
-      const next = eventId ? this.sequenceOf(eventId) : undefined;
-      return next === undefined ? undefined : turns.findLast(({ sequence }) => sequence >= next);
-    };
-    const nextToRequest = firstSince(beforeRequest);
-    const isAfterHidden = new Set(
-      turns.flatMap((event) =>
-        event === nextToRequest
-          ? event
-          : event.type === "UserTurnFinal" && event.payload.afterHiddenQuestion
-            ? (firstSince(event.payload.hiddenBefore) ?? event)
-            : [],
-      ),
-    );
+    const next = beforeRequest ? this.sequenceOf(beforeRequest) : undefined;
+    const nextToRequest =
+      next === undefined ? undefined : turns.findLast(({ sequence }) => sequence >= next);
+    const isAfterHidden = turnsAfterHidden(this.database, sessionId, turns, true);
     const hiddenLine = {
       event: undefined,
       item: { role: "assistant" as const, text: HIDDEN_QUESTION },
@@ -8384,7 +8379,7 @@ export class Ledger {
           ...(marked?.has(event.eventId) && { laterWordsNotShown: true as const }),
         },
       };
-      return isAfterHidden.has(event) ? [line, hiddenLine] : [line];
+      return event === nextToRequest || isAfterHidden.has(event) ? [line, hiddenLine] : [line];
     });
     if (beforeRequest !== undefined && !nextToRequest) lines.unshift(hiddenLine);
     // Without the line nobody knows where it would be, so nothing is told.
@@ -8728,7 +8723,8 @@ export class Ledger {
   }
 
   /**
-   * Says after which words of the owner some are missing, what was typed and what they spoke over.
+   * Says after which words of the owner some are missing, before which turn the voice said
+   * something private, what was typed and what they spoke over.
    * The stored snapshot does not, because an older version could not read it.
    */
   private markTurns(snapshot: ContextSnapshot, cleared?: Cleared): ContextSnapshot {
@@ -8754,6 +8750,11 @@ export class Ledger {
       { cleared, withTyped: true },
     );
     const events = new Map(turns.map((turn) => [turn.sequence, turn]));
+    const isAfterHidden = turnsAfterHidden(
+      this.database,
+      snapshot.voiceSessionId,
+      snapshot.dialogue,
+    );
     return {
       ...snapshot,
       dialogue: snapshot.dialogue.map((turn) => {
@@ -8762,6 +8763,7 @@ export class Ledger {
           {},
           turn,
           marked.has(eventId) && { laterWordsNotShown: true },
+          isAfterHidden.has(turn) && { hiddenReplyBefore: true },
           isTyped && { typed: true },
           isSpokenOver && { spokenOver: true },
         );

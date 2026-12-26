@@ -214,13 +214,13 @@ test("a phone call cannot take the session of an app call before its last words 
   const line = await ControlSocket.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
   try {
     expect((await timers.through(call("POST"))).ok).toBe(true);
-    expect((await timers.through(call("POST", phone))).ok).toBe(false);
+    expect((await timers.over(call("POST", phone))).ok).toBe(false);
     say("input", "Yes, do that.", 100);
     expect((await timers.through(call("DELETE"))).ok).toBe(true);
 
     const taken = call("POST", phone);
     await timers.pass(1_000);
-    expect((await timers.through(taken)).ok).toBe(false);
+    expect((await timers.over(taken)).ok).toBe(false);
     expect(runtime.phoneLineControl.sessionDeviceId(sessionId)).toBeNull();
     line.send({
       type: "resume",
@@ -262,13 +262,13 @@ test("an app call cannot take the session of a phone call before its last words 
     expect((await timers.through(call("POST", phone))).ok).toBe(true);
     const gate = runtime.phoneTrustGate(sessionId);
     expect(gate).toBeDefined();
-    expect((await timers.through(call("POST"))).ok).toBe(false);
+    expect((await timers.over(call("POST"))).ok).toBe(false);
     expect(runtime.phoneTrustGate(sessionId)).toBe(gate);
     say("input", "The code is on the blue card.", 100);
     await timers.until(() => isAsked);
     expect((await timers.through(call("DELETE"))).ok).toBe(true);
 
-    expect((await timers.through(call("POST"))).ok).toBe(false);
+    expect((await timers.over(call("POST"))).ok).toBe(false);
 
     lastWords.resolve();
     await timers.until(() => runtime.openCall(sessionId) === undefined);
@@ -314,7 +314,7 @@ test.each(["and the line hangs up", "and no hang-up follows"])(
       if (ending === "and the line hangs up")
         expect((await timers.through(call("DELETE"))).ok).toBe(true);
 
-      expect((await timers.through(call("POST"))).ok).toBe(false);
+      expect((await timers.over(call("POST"))).ok).toBe(false);
 
       lastWords.resolve();
       await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);
@@ -715,7 +715,7 @@ test("a phone call whose line died without a hang-up is over once its last words
     say("input", "The code is on the blue card.", 100);
     await timers.until(() => isAsked);
     end();
-    expect((await timers.through(call("POST"))).ok).toBe(false);
+    expect((await timers.over(call("POST"))).ok).toBe(false);
 
     lastWords.resolve();
     await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);

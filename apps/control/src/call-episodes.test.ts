@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { OperatorContract } from "@overseer/operator-contract";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
@@ -546,6 +546,18 @@ describe("call episode summaries", () => {
     expect(
       buildDeterministicCallEpisode({ ...times, turns: look, locale: "es-ES" })!.summary,
     ).toEndWith("Parte de esta llamada no se muestra aquí.");
+  });
+
+  test("what the voice said in private counts as no turn of a call", async () => {
+    const turns = [{ role: "user" as const, text: "Yes, do that.", hiddenReplyBefore: true }];
+    const createEphemeral = mock(() => Promise.reject(new Error("There is no model")));
+    await refineCallEpisodeWithBrain({
+      brain: { createEphemeral, async discard() {} },
+      model: { instanceId: "brain", model: "test", options: [] },
+      baseline: buildDeterministicCallEpisode({ ...times, turns: look })!,
+      turns,
+    });
+    expect(createEphemeral).not.toHaveBeenCalled();
   });
 
   test("the model that writes a recap is told where replies are missing, and its recap says so", async () => {

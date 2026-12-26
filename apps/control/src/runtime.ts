@@ -230,7 +230,7 @@ import type {
   LiveAnalysisTelemetryEvent,
   LiveCallStateSnapshot,
   LiveStandbyChange,
-  LiveTurn,
+  TurnPlace,
   LookKind,
   JobJudge,
   NarrationJudge,
@@ -276,6 +276,7 @@ import {
   type TaskSteerTranscriptTail,
   type OperatorModelChoice,
   type SessionModel,
+  OPENAI_OUT_OF_CREDITS,
 } from "@overseer/protocol";
 import type {
   LateBackground,
@@ -369,6 +370,7 @@ import {
   titleOnly,
   type LaterCall,
 } from "./source-labels.ts";
+import { turnsAfterHidden } from "./spoken-order.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
 import { createT3Watches, T3WatchStore } from "./t3-watch-store.ts";
@@ -1026,7 +1028,7 @@ export type OperatorRuntimeOptions = Omit<
     recordCallsEnabled?: boolean;
     setCausalObserver?: (observer?: CausalObserver) => void;
     setCallClosedObserver?: (
-      observer?: (sessionId: string, providerSessionId: string) => void,
+      observer?: (sessionId: string, providerSessionId: string, code?: "out_of_credits") => void,
     ) => void;
     setMemoryObserver?: (observer?: MemoryObserver) => void;
     setLooksObserver?: (
@@ -1145,9 +1147,7 @@ export type OperatorRuntimeOptions = Omit<
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     followResult?(call: CallIdentity, result: Omit<StoredAnswer, "turns">): void;
     /** What the voice said last in private on the call, with the turn that came first after it. */
-    lastHiddenReply?(
-      voiceSessionId: string,
-    ): { next?: Pick<LiveTurn, "providerSessionId" | "role" | "startMs"> } | undefined;
+    lastHiddenReply?(voiceSessionId: string): { next?: TurnPlace } | undefined;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
@@ -2796,13 +2796,27 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     contextLedger?.clearSession(sessionId);
     analysisSelfDiagnostics?.clearSession(sessionId);
   };
-  options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
+  options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId, code) => {
     const connection = openAiConnections.get(sessionId);
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
     if (connection.isPhoneCall) connection.isLineDead = true;
-    // Keep the logical owner for recovery or final hangup, not a live media leg.
     if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
+      if (code === "out_of_credits") {
+        const intent = androidCallIntents.get(sessionId);
+        if (intent && intent.voiceCallId === connection.voiceCallId) intent.ended = true;
+        service.broadcastVoiceCallEnded(sessionId, {
+          connectionEpoch: connection.connectionEpoch,
+          reason: OPENAI_OUT_OF_CREDITS,
+        });
+        // The gateway still has to record the final turn before we seal the recap.
+        queueMicrotask(() => {
+          if (openAiConnections.get(sessionId) === connection && connection.state === "ready")
+            closeOpenAiConnection(sessionId, connection, false);
+        });
+        return;
+      }
+      // Keep the logical owner for recovery or final hangup.
       connection.state = "provider-ended";
       callMediaLost(sessionId, connection);
       options.camera?.pauseProviderLeg?.(sessionId);
@@ -3086,6 +3100,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const tasksById = new Map<string, CallEpisodeTaskInput>();
     const taskTitles = new Map<string, string | undefined>();
     const turnIds: string[] = [];
+    const spoken: { sequence: number; turn: CallEpisodeTurnInput }[] = [];
     const excludedTaskIds = new Set<string>();
     const askedInCall = new Map<string, boolean>();
     const isHiddenTurn = hiddenReplies(ledger.database, sessionId);
@@ -3126,12 +3141,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           continue;
         }
         const isHidden = isHiddenTurn({ ...event, taskId: event.taskId ?? null });
-        turns.push({
+        const turn: CallEpisodeTurnInput = {
           role,
           text: event.payload.text,
           createdAt: event.createdAt,
           ...(isHidden && { isHidden }),
-        });
+        };
+        turns.push(turn);
+        spoken.push({ sequence: event.sequence, turn });
         // What the recap does not see does not count as its source.
         if (!isHidden) turnIds.push(event.eventId);
       } else if (
@@ -3167,6 +3184,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         tasksById.set(event.taskId, existing);
       }
     }
+    for (const { turn } of turnsAfterHidden(ledger.database, sessionId, spoken.toReversed()))
+      turn.hiddenReplyBefore = true;
     const assistantName = (() => {
       try {
         return ledger.personaSnapshot(sessionId).displayName;
@@ -3213,7 +3232,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? { status: task.status, title: task.title, isHidden: true }
                 : task,
             ),
-            turns: turns.map(({ role, text, createdAt }) => ({ role, text, createdAt })),
+            turns: turns.map(({ role, text, createdAt, hiddenReplyBefore }) => ({
+              role,
+              text,
+              createdAt,
+              hiddenReplyBefore,
+            })),
           }
         : undefined,
       sources: [
@@ -15058,7 +15082,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       /** The owner spoke over it. */
       spokenOver?: true;
       afterHiddenQuestion?: true;
-      hiddenBefore?: { role: "user" | "assistant"; startMs: number };
+      hiddenBefore?: TurnPlace;
       sources?: Sources;
     },
     optionsOverride?: {
@@ -15130,7 +15154,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             afterHiddenQuestion: true,
             ...(turn.hiddenBefore && {
               hiddenBefore: voiceTurnId(
-                turn.providerSessionId,
+                turn.hiddenBefore.providerSessionId,
                 turn.hiddenBefore.role,
                 turn.hiddenBefore.startMs,
               ),
@@ -15170,7 +15194,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     analysis?: boolean;
     spokenOver?: true;
     afterHiddenQuestion?: true;
-    hiddenBefore?: { role: "user" | "assistant"; startMs: number };
+    hiddenBefore?: TurnPlace;
     sources?: Sources;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
@@ -15925,7 +15949,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isNotShown?: boolean;
       spokenOver?: true;
       afterHiddenQuestion?: true;
-      hiddenBefore?: { role: "user" | "assistant"; startMs: number };
+      hiddenBefore?: TurnPlace;
       sources?: Sources;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);

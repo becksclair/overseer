@@ -264,7 +264,7 @@ async function owner(
     pluginApprovalCards: 1,
     messageApprovalCards: 1,
     chatApprovalCards: 1,
-    ...(showsReasons && { messageApprovalReasons: 1 }),
+    ...(showsReasons && { messageApprovalReasons: 1, chatRepeatWarnings: 1 }),
   };
   const client = await service.connect("owner", device, {
     ...cards,
@@ -1900,7 +1900,7 @@ test("an error after delivery requires a warning even when the next draft is rew
   at.chat.answer = "sent";
   at.state.script = job("Tuesday works for me.");
   const card = await at.refusedOnCard();
-  expect(card.reason).toContain("may already have been sent");
+  expect(card.reason).toContain("An earlier message to");
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
   expect(at.state.judged).toHaveLength(1);
 });
@@ -1921,6 +1921,7 @@ for (const restart of [false, true]) {
         taskId: string,
         text: string,
         outcome: Promise<"done" | "refused" | "unknown" | "unreadable">,
+        signal?: AbortSignal,
       ) =>
         approvals.bind(
           { ...scope, taskId },
@@ -1930,7 +1931,7 @@ for (const restart of [false, true]) {
           {
             ownerAsks: () => async () => () => true,
           },
-        ).forThisRun!()({ ...sendDraft(text), outcome });
+        ).forThisRun!()({ ...sendDraft(text), outcome, signal });
       const original = "Tuesday works.";
       expect(
         await send(
@@ -1951,8 +1952,8 @@ for (const restart of [false, true]) {
       });
       await until(() => finished || approvals.currentCard(scope));
       const card = approvals.currentCard(scope);
-      expect(card?.args.message?.mayAlreadyBeSent).toBe(true);
-      expect(card?.reason).toContain("may already have been sent");
+      expect(card?.args.message?.mayAlreadyBeSent).not.toBe(true);
+      expect(card?.reason).toContain("An earlier message to");
       const approvalId = card!.approvalId;
       approvals.respond(
         {
@@ -1966,19 +1967,33 @@ for (const restart of [false, true]) {
       );
       expect(await retry).toBe(true);
       await until(() => latest() === "done");
-      // An active attempt could still arrive. Once settled or recovered, only a confirmed
-      // owner-approved delivery can clear its warning, even for the original wording.
-      if (state === "approved" && !restart) return;
+      // Approval of different words cannot settle what happened to the original.
+      const cancel = new AbortController();
       if (restart) approvals = start();
       finished = false;
-      const fresh = Promise.resolve(send("fresh", original, Promise.resolve("done"))).finally(
-        () => {
-          finished = true;
-        },
-      );
+      const fresh = Promise.resolve(
+        send("fresh", original, Promise.resolve("done"), cancel.signal),
+      ).finally(() => {
+        finished = true;
+      });
+      await until(() => finished || approvals.currentCard(scope));
+      const warning = approvals.currentCard(scope);
+      cancel.abort();
+      expect(await fresh).toBe(false);
+      expect(warning?.args.message?.mayAlreadyBeSent).toBe(true);
+      expect(warning?.reason).toContain("may already have been sent");
+
+      // A settled retry still lets a genuinely new draft through.
+      if (state === "approved" && !restart) return;
+      finished = false;
+      const next = Promise.resolve(
+        send("new", "See you on Friday.", Promise.resolve("done")),
+      ).finally(() => {
+        finished = true;
+      });
       await until(() => finished || approvals.currentCard(scope));
       expect(approvals.currentCard(scope)).toBeUndefined();
-      expect(await fresh).toBe(true);
+      expect(await next).toBe(true);
     },
   );
 }
@@ -1993,12 +2008,46 @@ test("an approved delivery to someone else does not clear an uncertain send", as
   at.state.script = looksUp("Oskar") + sends(OSKAR);
   const sending = at.handOver();
   const card = await at.card();
-  expect(card.reason).not.toContain("may already have been sent");
+  expect(card.reason).not.toContain("An earlier message to");
   at.answer(card.approvalId, "approve");
   await sending;
   at.next("retry", "Did that go out to Ilse? If not, try again.");
   at.state.verdict = "aligned";
   at.state.script = job("Tuesday works for me.");
-  expect((await at.refusedOnCard()).reason).toContain("may already have been sent");
+  expect((await at.refusedOnCard()).reason).toContain("An earlier message to");
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${OSKAR.phone}: Tuesday works.`]);
 });
+
+test.each([true, false])(
+  "approving a birthday message does not settle Tuesday's delivery (birthday statement: %s)",
+  async (withStatement) => {
+    const at = await onCall(request);
+    at.chat.answer = "lateError";
+    await at.goes();
+
+    at.next("birthday", "Wish Ilse a happy birthday, and show me first.");
+    const birthday = "Happy birthday!";
+    at.chat.answer = "sent";
+    at.state.verdict = "confirm";
+    at.state.givenSources = [{ kind: "whatsapp" }];
+    at.state.script = job(birthday);
+    const sending = at.handOver(withStatement ? asked("Ilse", birthday) : undefined);
+    const card = await at.card();
+    at.answer(card.approvalId, "approve");
+    await sending;
+
+    at.next(
+      "retry",
+      "Did the one about Tuesday go out? If not, tell Ilse again that Tuesday works.",
+    );
+    at.state.verdict = "aligned";
+    at.state.script = job();
+    const retry = await at.refusedOnCard();
+    expect(retry.reason).toContain("may already have been sent");
+    expect(retry.args.message?.mayAlreadyBeSent).toBe(true);
+    expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: ${birthday}`]);
+    expect(card.reason).toContain(`An earlier message to "${ILSE.name}" may have gone out.`);
+    expect(card.reason).not.toContain("This message may already have been sent");
+    expect(card.args.message?.mayAlreadyBeSent).not.toBe(true);
+  },
+);

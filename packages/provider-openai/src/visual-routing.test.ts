@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { contextSnapshotSchema, type ContextSnapshot } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import {
@@ -11,8 +12,42 @@ import {
 } from "./index.ts";
 import { FakeSocket } from "./gateway-fixture.ts";
 import type { AnswersTo } from "./intent.ts";
+import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
+
+type SaidBefore = ContextSnapshot["dialogue"][number];
+type Mark = Pick<SaidBefore, "hiddenReplyBefore">;
+const budget = (maxItems: number, maxUtf8Bytes: number, texts: readonly string[]) => ({
+  maxItems,
+  maxUtf8Bytes,
+  includedItems: texts.length,
+  includedUtf8Bytes: Buffer.byteLength(texts.join("")),
+  truncatedItems: 0,
+});
+/** What a call starts with of what was said before, oldest first. */
+function snapshotOf(said: readonly (Pick<SaidBefore, "role" | "text"> & Mark)[]): ContextSnapshot {
+  return contextSnapshotSchema.parse({
+    schemaVersion: 1,
+    snapshotId: "snapshot-1",
+    voiceSessionId: "sess-vis",
+    threadGeneration: 1,
+    contextEpoch: 1,
+    capturedThroughSequence: said.length,
+    tag: "overseer_context_snapshot",
+    possiblyStale: true,
+    dialogue: said.map((turn, index) => ({ sequence: index + 1, ...turn })).toReversed(),
+    tasks: [],
+    metrics: {
+      dialogue: budget(
+        12,
+        12_000,
+        said.map(({ text }) => text),
+      ),
+      tasks: budget(8, 4_000, []),
+    },
+  });
+}
 
 async function setupCall(
   options: {
@@ -44,6 +79,8 @@ async function setupCall(
   } = {},
 ) {
   const sockets: FakeSocket[] = [];
+  /** What each connection starts with. */
+  const started: { session: { input: { content: { text: string }[] }[] } }[] = [];
   const functionCalls: FunctionCall[] = [];
   const visualQuestions: VisualQuestion[] = [];
   const turns: LiveTurn[] = [];
@@ -81,14 +118,16 @@ async function setupCall(
       turnAndDelegationEvents.push(turn);
       options.onTurn?.(turn);
     },
-    fetch: async () =>
-      new Response(
+    fetch: async (_url, init) => {
+      started.push(JSON.parse(String(init?.body)));
+      return new Response(
         JSON.stringify({
-          session: { id: "live_vis_1" },
+          session: { id: `live_vis_${started.length}` },
           transport: { sdp: "v=0\r\n" },
         }),
         { status: 200, headers: { "content-type": "application/json" } },
-      ),
+      );
+    },
     socketFactory: async () => {
       const socket = new FakeSocket();
       sockets.push(socket);
@@ -118,6 +157,7 @@ async function setupCall(
     gateway,
     socket: sockets[0]!,
     sockets,
+    started,
     functionCalls,
     visualQuestions,
     turns,
@@ -2361,13 +2401,24 @@ describe("ordinary speech on a call that can see the screen", () => {
           sockets
             .flatMap(({ sent }) => sent)
             .filter(({ content }) => String(content).includes(part)),
-        reconnects: () =>
+        reconnects: (more: Partial<Parameters<typeof gateway.createCall>[0]> = {}) =>
           gateway.createCall({
             voiceSessionId: "sess-vis",
             sdp: "v=0\r\n",
             persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
             isMediaReconnect: true,
+            ...more,
           }),
+        /** What the latest connection starts with of what was said, as "role: text". */
+        history(): string[] {
+          const texts = call.started
+            .at(-1)!
+            .session.input.flatMap(({ content }) => content.map(({ text }) => text));
+          const [, said] = texts.find((text) => text.includes(OPEN))!.split("\n");
+          return JSON.parse(said!).map(
+            ({ role, text }: Pick<LiveTurn, "role" | "text">) => `${role}: ${text}`,
+          );
+        },
       };
     }
 
@@ -2427,6 +2478,93 @@ describe("ordinary speech on a call that can see the screen", () => {
       await talk.reconnects();
       expect(await talk.yes()).toMatchObject({ afterHiddenQuestion: true });
       talk.gateway.closeAll();
+    });
+
+    const LINE = `assistant: ${openAiPrompts("en").hiddenReply}`;
+
+    test("stands in what a new connection knows of the call, once and in its place", async () => {
+      const talk = await talking();
+      const { gateway } = talk;
+      const reconnects = async (...said: (Pick<SaidBefore, "role" | "text"> & Mark)[]) => {
+        gateway.closeCall("sess-vis");
+        await talk.reconnects({ contextSnapshot: snapshotOf(said) });
+        return talk.history();
+      };
+      const open = { role: "assistant", text: OPEN } as const;
+      const pause = { role: "user", text: "Let me think." } as const;
+      const yes = { role: "user", text: YES } as const;
+
+      // Nothing on record came after it, and nothing does on a connection without a word.
+      expect(await reconnects(open)).toEqual([`assistant: ${OPEN}`, LINE]);
+      expect(await reconnects(open)).toEqual([`assistant: ${OPEN}`, LINE]);
+
+      // From here on the record has its place, and it keeps that on the next connections.
+      await talk.they(pause.text);
+      const { startMs } = talk.turns.at(-1)!;
+      const hiddenBefore = { providerSessionId: "live_vis_3", role: "user", startMs };
+      const marked = { ...pause, hiddenReplyBefore: true } as const;
+      const known = [`assistant: ${OPEN}`, LINE, `user: ${pause.text}`];
+      expect(await reconnects(open, marked)).toEqual(known);
+      await talk.they(YES);
+      expect(talk.turns.at(-1)).toMatchObject({ text: YES, hiddenBefore });
+      expect(await reconnects(open, marked, yes)).toEqual([...known, `user: ${YES}`]);
+      await talk.they("Thank you.");
+      expect(talk.turns.at(-1)).toMatchObject({ text: "Thank you.", hiddenBefore });
+      gateway.closeAll();
+    });
+
+    test("stands there for a new call too, but not at the end of what one says", async () => {
+      const talk = await talking();
+      talk.gateway.closeCall("sess-vis", { hungUp: true });
+      const said = [
+        { role: "assistant", text: OPEN },
+        { role: "user", text: YES, hiddenReplyBefore: true },
+      ] as const;
+      const starts = { isMediaReconnect: false };
+      await talk.reconnects({ ...starts, contextSnapshot: snapshotOf(said) });
+      expect(talk.history()).toEqual([`assistant: ${OPEN}`, LINE, `user: ${YES}`]);
+      talk.gateway.closeCall("sess-vis");
+      await talk.reconnects({ ...starts, contextSnapshot: snapshotOf(said.slice(0, 1)) });
+      expect(talk.history()).toEqual([`assistant: ${OPEN}`]);
+      talk.gateway.closeAll();
+    });
+
+    test("stands in what is left of the call after Analysis Mode", async () => {
+      const pause = { role: "user", text: "Let me think.", hiddenReplyBefore: true } as const;
+      for (const isReconnected of [false, true])
+        for (const said of [[], [pause.text, YES]]) {
+          const talk = await talking();
+          for (const words of said.slice(0, 1)) await talk.they(words);
+          if (isReconnected) {
+            talk.gateway.closeCall("sess-vis");
+            const before = [
+              { role: "assistant", text: OPEN } as const,
+              ...(said.length ? [pause] : []),
+            ];
+            await talk.reconnects({
+              contextSnapshot: snapshotOf(before),
+              supportsAnalysisSwap: true,
+            });
+          }
+          for (const words of said.slice(1)) await talk.they(words);
+          for (const isOn of [true, false]) {
+            talk.gateway.setAnalysisMode("sess-vis", isOn, { source: "ui" });
+            await talk.reconnects({
+              isMediaReconnect: false,
+              supportsAnalysisSwap: true,
+              analysisSwap: isOn ? "enter" : "exit",
+            });
+            // What she says in there is no part of what is left.
+            if (isOn) talk.says("output", "I had nothing to go by.");
+            await Bun.sleep(40);
+          }
+          expect(talk.history()).toEqual([
+            `assistant: ${OPEN}`,
+            LINE,
+            ...said.map((words) => `user: ${words}`),
+          ]);
+          talk.gateway.closeAll();
+        }
     });
 
     test("is none after a restart, when nobody knows what she had said last", async () => {
@@ -2989,11 +3127,11 @@ describe("ordinary speech on a call that can see the screen", () => {
     gateway.setAnalysisMode("sess-vis", true);
     await swap("enter", 1);
     gateway.setAnalysisMode("sess-vis", false);
-    await swap("exit", 2);
+    const { providerSessionId } = await swap("exit", 2);
     const live = sockets.at(-1)!;
     await gateway.sendFunctionOutput({
       voiceSessionId: "sess-vis",
-      providerSessionId: "live_vis_1",
+      providerSessionId,
       providerCallId: "earlier",
       output: { status: "completed", summary: "The ferry leaves at nine." },
       sources: [],

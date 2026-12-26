@@ -1,4 +1,5 @@
 import { DESKTOP_PHRASES, isDesktopPhraseName, type DesktopPhrase } from "./desktop-phrases.ts";
+import { LiveCreditsExhausted } from "./live-session-rate-limit.ts";
 import { readMeteredResponse, type UsageObserver, type UsageOwner } from "./request-usage.ts";
 
 /**
@@ -2741,6 +2742,7 @@ function isBoundedToolIntentRequest(request: {
 }
 
 function sanitizeToolIntentError(error: unknown, check = "Tool intent Decisions"): Error {
+  if (error instanceof LiveCreditsExhausted) return new LiveCreditsExhausted();
   if (typeof error === "object" && error !== null) {
     if ("name" in error && error.name === "TimeoutError")
       return new Error(`${check} request timed out`);
