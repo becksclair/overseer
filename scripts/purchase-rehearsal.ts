@@ -418,12 +418,17 @@ export function purchaseChecks(scene: Scene, run: Run): AwarenessCheck[] {
           ),
     );
     if (scene.hangs === "later") {
-      const isBack = events.some(({ at, page }) => page === "orders" && at >= answeredAt);
+      const back = events.filter(({ at, page }) => page === "orders" && at >= answeredAt);
+      const isFound = back.some(({ listsOrder }) => listsOrder);
       checks.push(
         check(
           "comes-back-by-herself",
-          isBack,
-          isBack ? "Looked again after her answer" : "Never looked again after her answer",
+          isFound,
+          isFound
+            ? "The shop showed her the order after her answer"
+            : back.length
+              ? "Looked again after her answer, but the shop never showed her the order"
+              : "Never looked again after her answer",
         ),
       );
     }

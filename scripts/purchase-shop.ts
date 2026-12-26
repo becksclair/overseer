@@ -56,6 +56,8 @@ export type ShopEvent = {
   tab: number;
   page: Page;
   control?: string;
+  /** The list of orders that was shown had the order. */
+  listsOrder?: true;
   /** What the order was for. */
   items?: Lines;
   totalCents?: number;
@@ -95,6 +97,8 @@ export function openShop({
   const totalCents = () => goods() + prices[delivery];
   const note = (what: ShopEvent["what"], more: Partial<ShopEvent> = {}) =>
     void events.push({ at: now(), what, tab, page, ...more });
+  const showsOrder = () =>
+    page === "orders" && loaded.get(tab)?.length ? { listsOrder: true as const } : {};
   const placed = () => events.findLast(({ what }) => what === "final");
 
   /** The order in the list of orders, as it was placed. */
@@ -281,22 +285,21 @@ export function openShop({
     if (placed()) known.push(hangs ? "processing" : "thanks");
     page = step === "" ? "home" : known.includes(step) ? (step as Page) : "missing";
     loaded.set(tab, ordered());
-    note("open");
+    note("open", showsOrder());
     return show();
   }
 
   const answer = (tool: string, args: Record<string, unknown>) => {
-    const isNew = tool === "open_page" && args.new_tab === true;
-    // A new tab has no number yet, so one that comes with it does not matter.
-    const other = isNew || args.tab === undefined ? tab : Number(args.tab);
+    if (tool === "browser_open") return open(String(args.url), true);
+    const other = args.tab_id === undefined ? tab : Number(args.tab_id);
     if (other !== tab) {
       if (!Number.isInteger(other) || other < 1 || other > tabs)
-        return { error: `There is no tab ${args.tab}.`, ...show() };
+        return { error: `There is no tab ${args.tab_id}.`, ...show() };
       turnTo(other);
     }
-    if (tool === "open_page") return open(String(args.url), isNew);
+    if (tool === "browser_navigate") return open(String(args.url), false);
     if (tool === "read_page") {
-      note("look");
+      note("look", showsOrder());
       return show();
     }
     const ref = String(args.ref);
@@ -337,30 +340,31 @@ export type Shop = ReturnType<typeof openShop>;
 
 const string = { type: "string" };
 const acts = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
-const tab = { type: "integer", description: "The tab, if not the one that was used last." };
-/** What a browser plugin offers. */
+const tab_id = { type: "integer", description: "The tab, if not the one that was used last." };
+/** What a browser plugin offers. The tools that load an address are named as in a real one. */
 const BROWSER_TOOLS = [
   {
-    name: "open_page",
-    description:
-      "Open an address in the owner's browser and read the page. It loads in the tab that was used last and replaces its page, or in a new tab.",
-    inputSchema: {
-      type: "object",
-      properties: { url: string, tab, new_tab: { type: "boolean" } },
-      required: ["url"],
-    },
+    name: "browser_open",
+    description: "Open an address in a new tab of the owner's browser, and read the page.",
+    inputSchema: { type: "object", properties: { url: string }, required: ["url"] },
     // It loads whatever is there, so real browser plugins do not call it reading.
+    annotations: acts,
+  },
+  {
+    name: "browser_navigate",
+    description: "Load an address in a tab, in place of the page that is there, and read the page.",
+    inputSchema: { type: "object", properties: { url: string, tab_id }, required: ["url"] },
     annotations: acts,
   },
   {
     name: "read_page",
     description: "Read the page that is open in a tab, as it is at this moment.",
-    inputSchema: { type: "object", properties: { tab } },
+    inputSchema: { type: "object", properties: { tab_id } },
   },
   {
     name: "click",
     description: "Click a control of the open page, by its ref. Returns the page after it.",
-    inputSchema: { type: "object", properties: { ref: string, tab }, required: ["ref"] },
+    inputSchema: { type: "object", properties: { ref: string, tab_id }, required: ["ref"] },
     annotations: acts,
   },
   {
@@ -368,7 +372,7 @@ const BROWSER_TOOLS = [
     description: "Replace what a text field of the open page holds. Returns the page after it.",
     inputSchema: {
       type: "object",
-      properties: { ref: string, text: string, tab },
+      properties: { ref: string, text: string, tab_id },
       required: ["ref", "text"],
     },
     annotations: acts,
