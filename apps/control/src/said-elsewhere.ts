@@ -31,6 +31,7 @@ import {
   recordedSources,
   REPLY_NOT_SHOWN,
 } from "./source-labels.ts";
+import { workOnRecord } from "./work-on-record.ts";
 
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
@@ -154,8 +155,8 @@ const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
 const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
-export function clockIn(timeZone: string | undefined) {
-  const key = timeZone ?? "";
+export function clockIn(timeZone: string | undefined, withSeconds = false) {
+  const key = `${timeZone ?? ""}${withSeconds ? " s" : ""}`;
   let format = formats.get(key);
   if (!format) {
     const zone = timeZone ? { timeZone } : {};
@@ -167,7 +168,12 @@ export function clockIn(timeZone: string | undefined) {
         month: "short",
         year: "numeric",
       }),
-      time: new Intl.DateTimeFormat("en-GB", { ...zone, hour: "2-digit", minute: "2-digit" }),
+      time: new Intl.DateTimeFormat("en-GB", {
+        ...zone,
+        hour: "2-digit",
+        minute: "2-digit",
+        ...(withSeconds && { second: "2-digit" }),
+      }),
     };
     formats.set(key, format);
   }
@@ -222,16 +228,22 @@ function placesOf(database: Database, { sessionId, isPhone }: Pick<Leg, "session
   };
 }
 
+/** Work that ended as cancelled gives a reason only if its owner did not cancel it. */
+export const STOPPED = (event: string) =>
+  `(${event}.event_type = 'TaskCancelled' AND ${event}.envelope_json ->> '$.payload.reason' IS NOT NULL)`;
+
 /** How a request ended, or that it has not. */
 function requestState(database: Database, sessionId: string, taskId: string) {
   const ended = database
     .query<{ type: string }, [string, string]>(`
-      SELECT event_type AS type FROM session_events INDEXED BY session_events_task_projection
+      SELECT CASE WHEN ${STOPPED("session_events")} THEN 'stopped' ELSE event_type END AS type
+      FROM session_events INDEXED BY session_events_task_projection
       WHERE session_id = ? AND event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
         AND ${EVENT_TASK("session_events")} = ?
       ORDER BY sequence DESC LIMIT 1
     `)
     .get(sessionId, taskId)?.type;
+  if (ended === "stopped") return "stopped";
   if (ended === "TaskFailed") return "failed";
   if (ended === "TaskCancelled") return "cancelled";
   return ended ? "answered" : "open";
@@ -240,19 +252,30 @@ const STATE_NOTES = {
   answered: "",
   open: " (This was still being worked on when you were told.)",
   failed: " (This request failed.)",
+  stopped: " (Overseer stopped this request before it was finished.)",
   cancelled: " (This request was cancelled.)",
 };
 
-export type Failure = { taskId: string; code: string; message: string };
-/** Whether the Brain had anything of the request, or Overseer ended it before. */
-export const wasSent = ({ code }: Failure) =>
-  code !== "operator_unavailable" && code !== "operator_rejected";
+/** `code` is null for work that Overseer stopped. */
+export type Failure = { taskId: string; code: string | null; message: string };
+/** The codes of requests that Overseer ended before the Brain had anything of them. */
+const UNSENT = ["operator_unavailable", "operator_rejected"];
+export const wasSent = ({ code }: Failure) => code === null || !UNSENT.includes(code);
+/** The words of a typed request that its own thread does not have. */
+const NEVER_ARRIVED = (event: string) => `(${event}.event_type = 'TaskAccepted' AND EXISTS (
+  SELECT 1 FROM session_events failed INDEXED BY session_events_task_projection
+  WHERE failed.session_id = ${event}.session_id AND failed.event_type = 'TaskFailed'
+    AND ${EVENT_TASK("failed")} = ${EVENT_TASK(event)}
+    AND failed.envelope_json ->> '$.payload.code' IN (${UNSENT.map((code) => `'${code}'`).join(", ")})))`;
+/** What the chat told the owner of an end without an answer. */
+export const END_REASON = (event: string) =>
+  `coalesce(${event}.envelope_json ->> '$.payload.message', ${event}.envelope_json ->> '$.payload.reason')`;
 
 /**
  * The reason that the chat gave the owner, and what that draws on. Only a reason whose sources are
  * named is told, or nothing more of the thread would be kept in memory.
  */
-export function reasonOf(database: Database, sessionId: string, failure: Failure) {
+function reasonOf(database: Database, sessionId: string, failure: Failure) {
   const sources = wasSent(failure) ? recordedSources(database, sessionId, failure.taskId) : [];
   return areNamed(sources)
     ? {
@@ -262,20 +285,58 @@ export function reasonOf(database: Database, sessionId: string, failure: Failure
     : { text: "The chat gave the owner a reason, which is not repeated here.", sources: [] };
 }
 
-/** Adds the reason to a request of another session that failed. */
-function withReason(database: Database, entry: Entry, taskId: string | null | undefined): Entry {
-  if (entry.note !== STATE_NOTES.failed) return entry;
+/**
+ * How a request ended that has no answer, why, and what it had done by then, for a thread in its
+ * session or `isElsewhere`. The results of the workers in `toldOf` are told beside it.
+ */
+export function endOf(
+  database: Database,
+  sessionId: string,
+  failure: Failure,
+  isElsewhere = false,
+  toldOf?: ReadonlySet<string>,
+): { text: string; sources: Sources; hasCards: boolean } {
+  const reason = reasonOf(database, sessionId, failure);
+  if (!wasSent(failure)) return { ...reason, hasCards: false };
+  const done = workOnRecord(database, sessionId, failure.taskId, isElsewhere, toldOf);
+  return {
+    text: [
+      failure.code === null
+        ? "Overseer stopped the work before you had finished it, not the owner."
+        : "The work ended before you had finished it.",
+      "What was done by then stays done.",
+      reason.text,
+      done.text,
+    ]
+      .filter(Boolean)
+      .join(" "),
+    sources: joinSources([reason.sources, done.sources]),
+    hasCards: done.hasCards,
+  };
+}
+
+/** Adds to a request of another session that has no answer how it ended. */
+function withEnd(database: Database, entry: Entry, taskId: string | null | undefined): Entry {
+  if (entry.note !== STATE_NOTES.failed && entry.note !== STATE_NOTES.stopped) return entry;
   const failure = database
     .query<Failure, [string, string]>(`
       SELECT ?2 AS taskId, envelope_json ->> '$.payload.code' AS code,
-        envelope_json ->> '$.payload.message' AS message
+        ${END_REASON("session_events")} AS message
       FROM session_events INDEXED BY session_events_task_projection
-      WHERE session_id = ?1 AND event_type = 'TaskFailed' AND ${EVENT_TASK("session_events")} = ?2
+      WHERE session_id = ?1 AND event_type IN ('TaskFailed', 'TaskCancelled')
+        AND ${EVENT_TASK("session_events")} = ?2
       ORDER BY sequence DESC LIMIT 1
     `)
     .get(entry.sessionId, taskId!)!;
-  const { text, sources } = reasonOf(database, entry.sessionId, failure);
-  return { ...entry, note: ` (This request failed. ${text})`, sources: lentSources(sources) };
+  const { text, sources } = endOf(database, entry.sessionId, failure, true);
+  const how = wasSent(failure)
+    ? failure.code !== null && "This request failed."
+    : "This request failed and never reached you.";
+  return {
+    ...entry,
+    note: ` (${[how, text].filter(Boolean).join(" ")})`,
+    sources: lentSources(sources),
+  };
 }
 
 const isShared = (database: Database) =>
@@ -388,14 +449,17 @@ const notRepeated = (at: string) =>
 const NOT_REPEATED_COST =
   "Open a reply that is not repeated here whenever it helps. The one thing that changes is that your later replies in this thread are not saved to long-term memory.";
 
+type SaysMore = (left: number, handle: string) => string;
+/** The beginning of a text that is too long, with what is missing. `at` is when it was said. */
+export function beginning(text: string, limit: number, at: string, more: SaysMore = moreByPeek) {
+  if (bytes(text) <= limit) return { text };
+  const start = new TextDecoder().decode(Buffer.from(text).subarray(0, limit), { stream: true });
+  return { text: `${start}…`, more: more(text.length - start.length, handleOf(at, at)) };
+}
 /** A message that is too long keeps its beginning, and says what is missing and how to read it. */
-function shorten(entry: Entry, limit: number, more: (left: number, handle: string) => string) {
-  if (bytes(entry.text) <= limit) return entry;
-  const start = new TextDecoder().decode(Buffer.from(entry.text).subarray(0, limit), {
-    stream: true,
-  });
-  const left = entry.text.length - start.length;
-  return { ...entry, text: `${start}… (${more(left, handleOf(entry.at, entry.at))})` };
+function shorten(entry: Entry, limit: number, says: SaysMore) {
+  const { text, more } = beginning(entry.text, limit, entry.at, says);
+  return more ? { ...entry, text: `${text} (${more})` } : entry;
 }
 const moreByPeek = (left: number, handle: string) =>
   `${left} more characters. peek_context opens the whole message: ${handle}`;
@@ -585,6 +649,8 @@ export type SaidReader = {
   /** Leaves out the calls of the session itself, as while one is up and says what is in it. */
   withoutOwnCalls?: boolean;
   timeZone?: string | undefined;
+  /** Gives the times to the second, to compare them with what else the prompt tells. */
+  withSeconds?: boolean | undefined;
 };
 
 /**
@@ -595,7 +661,7 @@ export type SaidReader = {
  */
 export function readSaidElsewhere(
   database: Database,
-  { sessionId: readerId, threadId, withoutOwnCalls = false, timeZone }: SaidReader,
+  { sessionId: readerId, threadId, withoutOwnCalls = false, timeZone, withSeconds }: SaidReader,
   told: readonly unknown[],
 ): LateBackground | undefined {
   const conversationId = conversationOf(database, readerId);
@@ -634,7 +700,7 @@ export function readSaidElsewhere(
 
     const read = (turns: SharedTurn[]) =>
       toEntries(database, leg, turns, isOwn, notRepeated).map((entry, index) =>
-        withReason(database, entry, turns[index]!.event.taskId),
+        withEnd(database, entry, turns[index]!.event.taskId),
       );
     for (const gap of gaps)
       newest.add(
@@ -667,7 +733,7 @@ export function readSaidElsewhere(
 
   const times = { from: entries[0]!.at, to: entries.at(-1)!.at };
   const mark: SaidMark = { said, times: omitted ? spanning(times, omitted) : times };
-  const clock = clockIn(timeZone);
+  const clock = clockIn(timeZone, withSeconds);
   const recaps = omitted ? recapsIn(database, readerId, omitted) : [];
   const given = recaps.slice(0, MAX_RECAPS).filter(({ isGiven }) => isGiven);
   const text = [
@@ -864,7 +930,7 @@ export function openSaid(
     sessionId: readerId,
     threadId,
     timeZone,
-  }: Omit<SaidReader, "withoutOwnCalls" | "threadId"> & { threadId: string | undefined },
+  }: Pick<SaidReader, "sessionId" | "timeZone"> & { threadId: string | undefined },
   handle: string,
   cut: (text: string) => Cut,
 ): (Cut & { sources: Sources }) | undefined {
@@ -888,7 +954,7 @@ export function openSaid(
     WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
-      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*')
+      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${NEVER_ARRIVED("e")})
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}
   `);

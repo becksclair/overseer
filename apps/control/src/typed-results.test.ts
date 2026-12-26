@@ -240,6 +240,16 @@ describe("a typed request that failed", () => {
     expect(latest(await all.ask(pocket, "pocket", "thanks", "Thanks"))).not.toContain(REASON);
   });
 
+  test("can be told from a later try on another device by the second", async () => {
+    const all = await conversation();
+    const [mac, pocket] = [await all.open("mac"), await all.open("pocket")];
+    await all.ask(mac, "mac", "plan", "Plan the week", FAILS);
+    await all.ask(pocket, "pocket", "again", "Plan the week again");
+    const next = latest(await all.ask(mac, "mac", "next", "Did that work?"));
+    expect(next).toMatch(/\d\d:\d\d:\d\d Owner: Plan the week again/u);
+    expect(next).toMatch(/\d\d:\d\d:\d\d: "Plan the week"/u);
+  });
+
   test("is not told if the owner cancelled it, which she knows", async () => {
     const all = await conversation();
     const mac = await all.open("mac");

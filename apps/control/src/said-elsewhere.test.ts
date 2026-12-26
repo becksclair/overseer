@@ -83,7 +83,10 @@ const connect = (sessionId: string, leg: string) =>
 const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
 
 /** The thread of a session, which keeps what is recorded with each of its prompts. */
-const threadOf = (sessionId: string, options: { withoutOwnCalls?: boolean } = {}) => {
+const threadOf = (
+  sessionId: string,
+  options: { withoutOwnCalls?: boolean; withSeconds?: boolean } = {},
+) => {
   const marks: unknown[] = [];
   const read = () =>
     readSaidElsewhere(
@@ -202,7 +205,7 @@ test("a request without an answer says so, and how it ended follows", () => {
   });
   const failed = mac.ask()!;
   expect(failed.text).toContain(
-    '15:00 Owner: Book the ferry (This request failed. The chat gave the owner this reason: "No ferry")',
+    '15:00 Owner: Book the ferry (This request failed. The work ended before you had finished it. What was done by then stays done. The chat gave the owner this reason: "No ferry")',
   );
   expect(failed.sources).toContainEqual({ kind: "web", isCarried: true });
   expect(failed.untrusted).toEqual(["background"]);
@@ -216,6 +219,39 @@ test("a request without an answer says so, and how it ended follows", () => {
   expect(mac.lines().slice(1)).toEqual(["15:00 You: The map is printed."]);
   expect(mac.ask()?.text ?? "").toBe("");
   expect(mac.ask()).toBeUndefined();
+});
+
+test("a request that never arrived, or that Overseer stopped, says so elsewhere too", () => {
+  const mac = threadOf(MAC);
+  for (const [text, end] of [
+    [
+      "Book the ferry",
+      {
+        type: "TaskFailed",
+        payload: { code: "operator_unavailable", message: "Not sent", retryable: true },
+      },
+    ],
+    ["Print the map", { type: "TaskCancelled", payload: { reason: "Overseer restarted" } }],
+  ] as const) {
+    const taskId = `task-${text}`;
+    append(ledger, PHONE, {
+      type: "TaskAccepted",
+      payload: { title: text, submission: { text, attachments: [] } },
+      taskId,
+      source: "system",
+    });
+    recordTaskSources(ledger.database, PHONE, taskId, []);
+    append(ledger, PHONE, { ...end, taskId });
+  }
+  expect(mac.lines().slice(1)).toEqual([
+    '15:00 Owner: Book the ferry (This request failed and never reached you. The chat gave the owner this reason: "Not sent")',
+    '15:00 Owner: Print the map (Overseer stopped the work before you had finished it, not the owner. What was done by then stays done. The chat gave the owner this reason: "Overseer restarted")',
+  ]);
+});
+
+test("the times are given to the second beside something else that happened", () => {
+  exchange(PHONE, "Water the ferns", "Done.");
+  expect(threadOf(MAC, { withSeconds: true }).lines()).toContain("15:00:00 Owner: Water the ferns");
 });
 
 describe("what is not shared is not told", () => {
@@ -748,7 +784,7 @@ describe("size", () => {
     expect(mac.ask()!.text).not.toContain("Book the ferry");
     append(ledger, PHONE, {
       type: "TaskCancelled",
-      payload: { reason: "owner" },
+      payload: {},
       taskId,
     } as Parameters<typeof append>[2]);
     const text = mac.lines().join("\n");

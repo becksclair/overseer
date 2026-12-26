@@ -21,7 +21,14 @@ import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, type Card, codingLane, send, startTypedWork } from "./typed-work-fixture.ts";
+import {
+  type Call,
+  type Card,
+  codingLane,
+  send,
+  startTypedWork,
+  type Step,
+} from "./typed-work-fixture.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 
@@ -613,6 +620,126 @@ describe("work whose card waits", () => {
       await until(() => work.state("tidy") !== "active");
       expect(sentDrafts).toEqual([]);
       expect(watchRules.findRule(rule.id)).toBeDefined();
+    },
+  );
+});
+
+/** What came with the owner's latest words. */
+const latest = ({ requests }: Work) =>
+  (JSON.parse(requests.at(-1)!.text) as { role: string; content: { text: string }[] }[])
+    .findLast(({ role }) => role === "user")!
+    .content.map(({ text }) => text)
+    .join("\n");
+
+/** The owner has a file sent from the Mac, and approves the card. The work ends without an answer. */
+async function sendThatEnds(
+  how: "fails" | "restart" | "withdrawn" | "withdrawn, read by her alone",
+  to = "Ana",
+) {
+  const all = await devices();
+  const { work } = all;
+  let desk = await all.mac();
+  /** What she is told with the owner's next words there. */
+  const say = async (on: Device, words: string) => {
+    const request = crypto.randomUUID();
+    work.follow([]);
+    on.socket.send({
+      ...task(on.sessionId, on.socket.epoch, request, words),
+      source: on.sessionId === "mac" ? "desktop" : "android",
+    });
+    await isDone(work, request);
+    return latest(work);
+  };
+  // She opens what was said around now on the other devices, which the worker never sees.
+  const opens = how === "withdrawn, read by her alone";
+  const pocket = how.startsWith("withdrawn") ? await all.phone() : undefined;
+  if (pocket && !opens) await say(pocket, "The picnic is on Saturday");
+
+  const id = await desk.upload("menu.txt", "Menu");
+  const [first, last] = [-3_600_000, 3_600_000].map((ms) => (Date.now() + ms).toString(36));
+  const opened: Call = ["peek_context", { pointerId: `said_${first}_${last}` }];
+  const then: Step[] = how === "fails" ? ["fails", "fails"] : opens ? [opened] : [];
+  work.follow([send(to, `overseer-file:${id}`), ...then]);
+  const input = task("mac", desk.socket.epoch, "send", `Send this file to ${to}`);
+  input.payload.attachmentIds.push(id);
+  desk.socket.send({ ...input, source: "desktop" });
+  const card = await desk.card();
+  // Then its result is still to be told as well, in the thread that asked for it.
+  if (how === "restart") work.holdReports();
+  let finish = how === "fails" ? undefined : work.keepBusy();
+  desk.approve(card);
+  if (finish) {
+    await until(() => /"state":"done"/u.test(work.stored()));
+    if (pocket && opens) {
+      await pocket.leave("picnic", "The picnic is on Saturday", []);
+      // Her next step is asked for once she has the worker's result.
+      await until(() => work.requests.at(-1)!.text.includes("tool_call_id"));
+      finish();
+      finish = work.keepBusy();
+      await until(() => work.stored().includes("picnic is on"));
+    }
+    if (pocket) work.ledger.conversation.withhold(pocket.sessionId);
+    else await work.restart();
+  }
+  await until(() => ["failed", "cancelled"].includes(work.state("send") ?? ""));
+  finish?.();
+  if (how === "restart") desk = await all.mac();
+  const table = await all.tablet();
+  return {
+    ...all,
+    next: (where: "mac" | "tablet", words = "Did that work?") =>
+      say(where === "mac" ? desk : table, words),
+  };
+}
+
+describe("a request that ended after its worker had sent a file", () => {
+  const SENT =
+    /was shown a card with the "messenger" action "attach" and approved it there\. The plugin answered the call\./gu;
+  for (const where of ["tablet", "mac"] as const) {
+    test(`that failed: she is told once on the ${where} that it went out`, async () => {
+      const { next, work } = await sendThatEnds("fails");
+      expect(work.received).toEqual([FILE]);
+      const told = await next(where);
+      expect(told.match(SENT)).toHaveLength(1);
+      expect(told).toContain("What was done by then stays done.");
+      expect(told).toContain("The brain's provider returned an error");
+      expect(told.includes("spawn_agent (ended)")).toBe(where === "tablet");
+      expect(await next(where, "Thanks")).not.toMatch(SENT);
+    });
+
+    test(`that a restart stopped: the same on the ${where}, and not that the owner cancelled it`, async () => {
+      const { next } = await sendThatEnds("restart");
+      const told = await next(where);
+      expect(told.match(SENT)).toHaveLength(1);
+      expect(told).toContain(
+        "Overseer stopped the work before you had finished it, not the owner.",
+      );
+      expect(told).toContain("because Overseer restarted");
+      expect(told).not.toContain("cancelled");
+      expect(await next(where, "Thanks")).not.toMatch(SENT);
+    });
+
+    test(`that failed after the plugin refused: that once on the ${where} as well`, async () => {
+      const { next, work } = await sendThatEnds("fails", "Nobody");
+      expect(work.received).toEqual([]);
+      const told = await next(where);
+      expect(told.match(/ approved /gu)).toHaveLength(1);
+      expect(told).toContain("The plugin answered the call with an error.");
+    });
+  }
+
+  test.each(["withdrawn", "withdrawn, read by her alone"] as const)(
+    "that stopped because something it was using was removed (%s): once elsewhere",
+    async (how) => {
+      const { next } = await sendThatEnds(how);
+      const told = await next("tablet");
+      expect(told).toContain("something it was using was removed");
+      expect(
+        told.match(
+          / approved (?:it there|the "messenger" action "attach")\. The plugin answered/gu,
+        ),
+      ).toHaveLength(1);
+      expect(await next("tablet", "Thanks")).not.toContain("attach");
     },
   );
 });

@@ -4,12 +4,24 @@ import { asCarried, joinSources } from "@overseer/protocol";
 import { z } from "zod";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { EVENT_TASK } from "./main-conversation.ts";
-import { clockIn, drawsOnOutside, type Failure, reasonOf, wasSent } from "./said-elsewhere.ts";
+import {
+  beginning,
+  clockIn,
+  drawsOnOutside,
+  END_REASON,
+  endOf,
+  type Failure,
+  MESSAGE_BYTES,
+  SAID_BYTES,
+  STOPPED,
+  wasSent,
+} from "./said-elsewhere.ts";
 
 /*
- * Of a typed request that failed, a Brain thread holds the owner's words, or nothing if they never
- * got there. The reason is only in the ledger and in the chat, so the next typed request brings it.
- * What was told is recorded with the prompt that carried it, as in `said-elsewhere.ts`.
+ * Of a typed request that failed or that Overseer stopped, a Brain thread holds the owner's words, or
+ * nothing if they never got there. The reason is only in the ledger and in the chat, so the next
+ * typed request brings it. What was told is recorded with the prompt that carried it, as in
+ * `said-elsewhere.ts`.
  */
 
 /** What one prompt told: the events of the failures. */
@@ -33,26 +45,32 @@ const IS_LOOKUP = ["Contact", "Drive", "Window"]
   .join(" OR ");
 
 /**
- * The typed requests of a session that failed and that its thread has not heard of. One that the
- * owner cancelled is not among them. Undefined if there is none.
+ * The typed requests of a session that failed or were stopped, and that its thread has not heard of.
+ * One that the owner cancelled is not among them. Undefined if there is none. `tasksWithCards` are
+ * those whose workers' cards it says what became of, or the results of `workersToldOf` beside it do.
  */
 export function readFailedRequests(
   database: Database,
   { sessionId, timeZone }: { sessionId: string; timeZone?: string | undefined },
   told: readonly unknown[],
-): LateBackground | undefined {
+  workersToldOf?: ReadonlySet<string>,
+): (LateBackground & { tasksWithCards: ReadonlySet<string> }) | undefined {
   const known = told.flatMap((mark) => markSchema.safeParse(mark).data?.failed ?? []);
   // A typed request that was answered since has told of the failures before it, or an older version
   // left them out and they are long past. A lookup has a prompt of its own and tells nothing.
   const failures = database
-    .query<Failure & { sequence: number; at: string; request: string }, [string, string]>(`
+    .query<
+      Failure & { sequence: number; at: string; request: string; askedAt: string },
+      [string, string]
+    >(`
       SELECT * FROM (
         SELECT e.sequence, e.created_at AS at, ${EVENT_TASK("e")} AS taskId,
           e.envelope_json ->> '$.payload.code' AS code,
-          e.envelope_json ->> '$.payload.message' AS message,
-          ${typedRequest("e")} ->> '$.payload.submission.text' AS request
+          ${END_REASON("e")} AS message,
+          ${typedRequest("e")} ->> '$.payload.submission.text' AS request,
+          ${typedRequest("e")} ->> '$.createdAt' AS askedAt
         FROM session_events e INDEXED BY session_events_type
-        WHERE e.session_id = ?1 AND e.event_type = 'TaskFailed'
+        WHERE e.session_id = ?1 AND (e.event_type = 'TaskFailed' OR ${STOPPED("e")})
           AND e.sequence > max(
             coalesce((SELECT context_start_sequence FROM operator_thread_bindings
               WHERE voice_session_id = ?1 AND status = 'active'), 0),
@@ -71,29 +89,29 @@ export function readFailedRequests(
     .all(sessionId, JSON.stringify(known));
   if (failures.length === 0) return;
 
-  const clock = clockIn(timeZone);
-  const reasons = failures.map((failure) => reasonOf(database, sessionId, failure));
+  const clock = clockIn(timeZone, true);
+  const ends = failures.map((failure) => endOf(database, sessionId, failure, false, workersToldOf));
+  const unsent = failures.filter((failure) => !wasSent(failure)).length;
+  const limit = Math.min(MESSAGE_BYTES, Math.floor(SAID_BYTES / (unsent || 1)));
   /** When each of these happened, so that the same one is told once. */
   const lines = new Map<string, string[]>();
   for (const [index, failure] of failures.entries()) {
-    const { at, request } = failure;
-    const isInThread = wasSent(failure);
+    const { at, request, askedAt } = failure;
     const words = scrubOwnerPointerText(request, { preserveNewlines: true });
-    const left = isInThread ? words.length - NAMED_BY : 0;
-    const line = [
-      JSON.stringify(left > 0 ? words.slice(0, NAMED_BY) : words),
-      left > 0 && ` (${left} more characters)`,
-      isInThread ? "." : " never reached you.",
-      ` ${reasons[index]!.text}`,
-    ]
-      .filter(Boolean)
-      .join("");
+    const left = words.length - NAMED_BY;
+    // The chat keeps the whole of either. Only what never arrived has to be opened to read it.
+    const { text, more } = !wasSent(failure)
+      ? beginning(words, limit, askedAt)
+      : left > 0
+        ? { text: words.slice(0, NAMED_BY), more: `${left} more characters` }
+        : { text: words };
+    const line = `${JSON.stringify(text)}${more ? ` (${more})` : ""}${wasSent(failure) ? "." : " never reached you."} ${ends[index]!.text}`;
     lines.set(line, [...(lines.get(line) ?? []), `${clock.day(at)}, ${clock.time(at)}`]);
   }
-  const sources = joinSources(reasons.map((reason) => reason.sources));
+  const sources = joinSources(ends.map((end) => end.sources));
   return {
     text: [
-      `Requests that the owner typed here and that failed, which you were not told of before. Times are in ${clock.zone}.`,
+      `Requests that the owner typed here and that ended without an answer, which you were not told of before. Something that was said elsewhere can have come after one of them, so compare the times, which are in ${clock.zone}.`,
       ...[...lines].map(
         ([line, times]) =>
           `- ${times.length > 1 ? `${times.length} times, last on ` : ""}${times.at(-1)}: ${line}`,
@@ -102,5 +120,8 @@ export function readFailedRequests(
     sources: asCarried(sources),
     told: { failed: failures.map(({ sequence }) => sequence) } satisfies z.infer<typeof markSchema>,
     untrusted: drawsOnOutside(sources) ? ["background"] : [],
+    tasksWithCards: new Set(
+      failures.flatMap(({ taskId }, index) => (ends[index]!.hasCards ? taskId : [])),
+    ),
   };
 }

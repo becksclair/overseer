@@ -8562,13 +8562,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
       )?.card;
     },
-    ownerCardNews: (sessionId: string, threadGeneration: number) =>
-      pluginApprovals.news(sessionId, threadGeneration),
+    ownerCardNews: (sessionId: string, threadGeneration: number, toldOf?: ReadonlySet<string>) =>
+      pluginApprovals.news(sessionId, threadGeneration, toldOf),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
     cutOff: (sessionId: string, taskId: string, since: number) =>
       pluginApprovals.cutOff(sessionId, taskId, since),
-    approvedSince: (sessionId: string, threadGeneration: number, taskId: string, since: number) =>
-      pluginApprovals.approvedSince(sessionId, threadGeneration, taskId, since),
+    approvedSince: (...of: Parameters<typeof pluginApprovals.approvedSince>) =>
+      pluginApprovals.approvedSince(...of),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),

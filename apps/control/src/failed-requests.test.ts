@@ -4,7 +4,14 @@ import type { Sources } from "@overseer/protocol";
 import { delegate } from "./conversation-fixture.ts";
 import { readFailedRequests } from "./failed-requests.ts";
 import { Ledger } from "./ledger.ts";
-import { append, exchange, reset, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  exchange,
+  pointerTools,
+  reset,
+  startSession,
+} from "./main-conversation-fixture.ts";
+import { SAID_BYTES } from "./said-elsewhere.ts";
 import { recordSources } from "./source-labels.ts";
 
 const MAC = "mac";
@@ -53,8 +60,8 @@ test("the request, the time and the reason, until a prompt that the thread still
   fails("Book the ferry");
   const first = read()!;
   expect(first.text.split("\n")).toEqual([
-    "Requests that the owner typed here and that failed, which you were not told of before. Times are in UTC.",
-    '- Fri, 20 Nov 2026, 14:00: "Book the ferry". The chat gave the owner this reason: "No ferry"',
+    "Requests that the owner typed here and that ended without an answer, which you were not told of before. Something that was said elsewhere can have come after one of them, so compare the times, which are in UTC.",
+    '- Fri, 20 Nov 2026, 14:00:00: "Book the ferry". The work ended before you had finished it. What was done by then stays done. The chat gave the owner this reason: "No ferry"',
   ]);
   expect(first).toMatchObject({ sources: [], untrusted: [] });
   expect(read([first.told])).toBeUndefined();
@@ -72,7 +79,7 @@ test("the same request that failed several times for the same reason is one line
   setSystemTime(Date.now() + 5 * 60_000);
   fails("Book the ferry");
   expect(lines()).toEqual([
-    '- 2 times, last on Fri, 20 Nov 2026, 14:05: "Book the ferry". The chat gave the owner this reason: "No ferry"',
+    '- 2 times, last on Fri, 20 Nov 2026, 14:05:00: "Book the ferry". The work ended before you had finished it. What was done by then stays done. The chat gave the owner this reason: "No ferry"',
   ]);
   expect((read()!.told as { failed: number[] }).failed).toHaveLength(2);
 });
@@ -80,13 +87,55 @@ test("the same request that failed several times for the same reason is one line
 test("a long request is named by its beginning, and given whole if it never arrived", () => {
   const long = `Sort this list: ${"kayak ".repeat(100)}end`;
   fails(long);
-  expect(read()!.text).toMatch(/\(\d+ more characters\)\. The chat/u);
-  expect(read()!.text).not.toContain("end");
+  expect(read()!.text).toMatch(/\(\d+ more characters\)\. The work/u);
+  expect(read()!.text).not.toContain("kayak end");
   reset(ledger, MAC);
   fails(long, { code: "operator_unavailable", message: "Not sent", sources: "unknown" });
   expect(lines()).toEqual([
-    `- Fri, 20 Nov 2026, 14:00: "${long}" never reached you. The chat gave the owner this reason: "Not sent"`,
+    `- Fri, 20 Nov 2026, 14:00:00: "${long}" never reached you. The chat gave the owner this reason: "Not sent"`,
   ]);
+});
+
+test("long requests that never arrived share the room, and say where the rest of each is", async () => {
+  const words = ["kayak", "lantern", "marmot", "nutmeg", "orchid"];
+  for (const word of words) {
+    fails(`Sort this list: ${`${word} `.repeat(15_000)}the end`, { code: "operator_unavailable" });
+    setSystemTime(Date.now() + 60_000);
+  }
+  const { text } = read()!;
+  expect(Buffer.byteLength(text)).toBeLessThan(SAID_BYTES + 3_000);
+  const found = [
+    ...text.matchAll(/more characters\. peek_context opens the whole message: (\w+)\)/gu),
+  ];
+  expect(found).toHaveLength(5);
+  const { peek } = pointerTools(ledger, MAC);
+  for (const [index, [, handle]] of found.entries())
+    expect(await peek(handle!, "the end")).toMatchObject({
+      kind: "ok",
+      excerpt: expect.stringContaining(`${words[index]} the end`),
+    });
+  // The thread has the words of one that did arrive.
+  reset(ledger, MAC);
+  fails("Book the ferry");
+  const at = Date.now().toString(36);
+  expect(await peek(`said_${at}_${at}`)).toMatchObject({ kind: "denied" });
+});
+
+test("a request that Overseer stopped says that it was not the owner, and why", () => {
+  const taskId = fails("Book the ferry");
+  ledger.database.run(
+    `UPDATE session_events SET event_type = 'TaskCancelled', envelope_json = json_set(envelope_json,
+       '$.type', 'TaskCancelled', '$.payload', json('{"reason":"Overseer restarted"}'))
+     WHERE event_type = 'TaskFailed' AND envelope_json ->> '$.taskId' = ?`,
+    [taskId],
+  );
+  expect(lines()).toEqual([
+    '- Fri, 20 Nov 2026, 14:00:00: "Book the ferry". Overseer stopped the work before you had finished it, not the owner. What was done by then stays done. The chat gave the owner this reason: "Overseer restarted"',
+  ]);
+  ledger.database.run(
+    "UPDATE session_events SET envelope_json = json_remove(envelope_json, '$.payload.reason') WHERE event_type = 'TaskCancelled'",
+  );
+  expect(read()).toBeUndefined();
 });
 
 test("the reason carries what the work drew on, or stays out if memory would end over it", () => {
