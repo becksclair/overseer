@@ -61,8 +61,9 @@ let operators: ReturnType<typeof managerFor>;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
 let memories: HindsightBackgroundItem[];
+let grant = 0;
 /** Runs while the briefing of a call waits for what she recalls. */
-let onRecall: () => void;
+let onRecall: (query: string) => void;
 const sockets: Inbox[] = [];
 
 beforeEach(async () => {
@@ -71,6 +72,7 @@ beforeEach(async () => {
   realtime = Object.assign(new FakeOpenAiRealtime(), { recordCallsEnabled: true });
   tools = undefined;
   memories = [];
+  grant = 0;
   onRecall = () => {};
   const excluded = new Set<string>();
   operator = new (class extends FakeOperator {
@@ -90,9 +92,12 @@ beforeEach(async () => {
     hindsight: {
       bind: () => undefined,
       spoke() {},
-      recallBackground: async () => {
-        onRecall();
+      recallBackground: async (query: string) => {
+        onRecall(query);
         return memories;
+      },
+      get recallGrant() {
+        return grant;
       },
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
@@ -1496,3 +1501,41 @@ test("what a call looked up stays with it through a compaction, so a long memory
   expect(told[2]).toContain("On page 199 she wrote");
   for (const brief of told.slice(3)) expect(brief).not.toContain("she wrote");
 });
+
+test.each(["a Reset", "a change of what may be recalled"])(
+  "a memory that %s kept from a call can still be told, and one that is on its way is told once",
+  async (dropped) => {
+    const connectionEpoch = await connect("voice-1");
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    const ferry = { text: "The ferry to Cadiz leaves at seven.", domain: "private:kate" };
+    /** What a look-up brings. Something in it is always new. */
+    const lookUp = async (index: number) => {
+      const before = realtime.backgrounds.length;
+      const letter = { text: `Letter ${index} has come.`, domain: "private:kate" };
+      // Not for the briefing, which a Reset has read again.
+      onRecall = (query) => (memories = query.includes("ferry") ? [ferry, letter] : []);
+      hear(`When does the ferry leave, and what is in letter ${index}?`);
+      const found = () =>
+        realtime.backgrounds
+          .slice(before)
+          .find(({ brief }) => brief.startsWith("Recalled memories"));
+      await until(() => found() !== undefined);
+      return found()!;
+    };
+
+    const first = await lookUp(1);
+    expect(first.brief).toContain("The ferry");
+    // It waits while she speaks, and is not found a second time meanwhile.
+    expect((await lookUp(2)).brief).not.toContain("The ferry");
+
+    if (dropped === "a Reset") {
+      sockets.at(-1)!.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+      await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+    } else grant += 1;
+    expect(first.isCurrent!()).toBe(false);
+    const again = await lookUp(3);
+    expect(again.brief).toContain("The ferry");
+    again.onSent!();
+    expect((await lookUp(4)).brief).not.toContain("The ferry");
+  },
+);

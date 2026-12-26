@@ -366,6 +366,7 @@ describe("the opt-in quietPrep child", () => {
         brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
         sources: [],
         isCurrent: expect.any(Function),
+        onSent: expect.any(Function),
       });
       const [request] = call.fixture.requests;
       expect(request!.tools).toEqual([]);

@@ -2013,9 +2013,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lastTurnAtMs?: number;
     /**
      * What it was told, by `noteTold`. Instructions stay through a compaction and are `lasting`.
-     * Its start and what goes out as `volatile` may not, so that is told again after one.
+     * Its start and what goes out as `volatile` may not, so that is told again after one. What was
+     * looked up is `waiting` until it is sent, or until it is no longer going to be.
      */
-    briefed?: { lasting: Set<string>; fading: Set<string> };
+    briefed?: {
+      lasting: Set<string>;
+      fading: Set<string>;
+      waiting: Set<{ told: ReadonlySet<string>; isComing: () => boolean }>;
+    };
     deliveredPeeks?: Set<string>;
     pointerSnapshot?: PointerIndexSnapshot;
     ambient?: CallAmbient;
@@ -8620,7 +8625,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       surroundings,
                     };
                 // What only an earlier connection was told, this one does not know.
-                nextConnection.briefed = { lasting: new Set(), fading: new Set() };
+                nextConnection.briefed = {
+                  lasting: new Set(),
+                  fading: new Set(),
+                  waiting: new Set(),
+                };
                 delete nextConnection.pointerSnapshot;
                 delete nextConnection.deliveredPeeks;
                 if (call.replacedProviderSessionId) {
@@ -11018,6 +11027,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!current()) return;
     const connection = openAiConnections.get(call.voiceSessionId);
     const seen = briefedOf(connection);
+    const told = new Set<string>();
     const kept: string[] = [];
     for (const rawLine of brief.split(/\r?\n/u)) {
       const line = rawLine.trim();
@@ -11026,7 +11036,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (fp && seen.has(fp)) continue;
       if (fp) {
         seen.add(fp);
-        connection?.briefed?.lasting.add(fp);
+        told.add(fp);
       }
       kept.push(line);
     }
@@ -11049,7 +11059,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // It read mail, calendars and the like, and the words of the call itself.
       restsOn: NOTHING,
       isCurrent: current,
-      onSent,
+      onSent: noteOnceSent(connection, told, current, onSent),
     });
   };
 
@@ -11302,7 +11312,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       providerSessionId: call.providerSessionId,
     });
     if (!formatted.length) return;
-    if (connection?.briefed) noteToldItems(connection.briefed.lasting, formatted);
+    const told = new Set<string>();
+    noteToldItems(told, formatted);
+    const isComing = () => current() && isAllowed();
     const lead =
       locale === "es-ES"
         ? "Recuerdos relevantes sobre algo que Bex ha dicho antes en esta llamada:"
@@ -11317,9 +11329,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief,
-      onSent,
+      onSent: noteOnceSent(connection, told, isComing, onSent),
       isCurrent: () => {
-        if (!current() || !isAllowed()) return false;
+        if (!isComing()) return false;
         if (isClaimed && connection) connection.privateStartup = true;
         return true;
       },
@@ -11647,8 +11659,27 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** Mid-call lookups skip what she knows or is about to be told. */
   function briefedOf(connection: OpenAiConnection | undefined): Set<string> {
-    const { lasting = [], fading = [] } = connection?.briefed ?? {};
-    return new Set([...lasting, ...fading]);
+    if (!connection?.briefed) return new Set();
+    const { lasting, fading, waiting } = connection.briefed;
+    for (const item of waiting) if (!item.isComing()) waiting.delete(item);
+    const all = new Set([...lasting, ...fading]);
+    for (const { told } of waiting) for (const fp of told) all.add(fp);
+    return all;
+  }
+  /** What waits to be sent can still be dropped, and was not told then. For its `onSent`. */
+  function noteOnceSent(
+    connection: OpenAiConnection | undefined,
+    told: ReadonlySet<string>,
+    isComing: () => boolean,
+    onSent?: () => void,
+  ) {
+    const item = { told, isComing };
+    connection?.briefed?.waiting.add(item);
+    return () => {
+      connection?.briefed?.waiting.delete(item);
+      for (const fp of told) connection?.briefed?.lasting.add(fp);
+      onSent?.();
+    };
   }
   function noteFading({ briefed }: OpenAiConnection, items: Parameters<typeof noteToldItems>[1]) {
     if (briefed) noteToldItems(briefed.fading, items);
