@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { createPublicWebVerifyBinding, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
@@ -227,19 +228,20 @@ test("a request whose words are shown is judged by them, and by no others in the
   expect(on.rules()).toEqual([MARLIN]);
 });
 
-describe("a typed request beside words on the call that the work did not take", () => {
-  const asksBoth = async (on: Roaster, line: string, typed: string) => {
-    const goOn = on.keepBusy();
-    const asked = on.mac.say("typed", typed, [], [SEARCHES, ...on.does.update()]);
-    await until(() => on.requests.length === 1);
-    const words = { ...on.says(line, "Any new opening hours?"), name: "steer_operator" as const };
-    await expect(on.runtime.handleOpenAiFunctionCall(words)).rejects.toThrow(
-      "No matching active delegation to steer",
-    );
-    goOn();
-    return (await asked).at(-1)!.text;
-  };
+/** Types it, and says something on the call while she is at it. What she was last given comes back. */
+const asksBoth = async (on: Roaster, line: string, typed: string) => {
+  const goOn = on.keepBusy();
+  const asked = on.mac.say("typed", typed, [], [SEARCHES, ...on.does.update()]);
+  await until(() => on.requests.length === 1);
+  const words = { ...on.says(line, "Any new opening hours?"), name: "steer_operator" as const };
+  await expect(on.runtime.handleOpenAiFunctionCall(words)).rejects.toThrow(
+    "No matching active delegation to steer",
+  );
+  goOn();
+  return (await asked).at(-1)!.text;
+};
 
+describe("a typed request beside words on the call that the work did not take", () => {
   test("is not taken for shown because those are", async () => {
     const on = await atTheRoaster();
     await openCall(on.runtime, MAC, on.mac.socket.epoch);
@@ -285,4 +287,20 @@ test.each([
   const isShown = isRequestShown && isAdditionShown;
   expect(on.judged).toHaveLength(isShown ? 1 : 0);
   expect(on.rules()).toEqual([isShown ? MARLIN : HERON]);
+});
+
+test("a private request is not taken for one of another device that has the same ID", async () => {
+  const on = await atTheRoaster();
+  on.ledger.conversation.withhold(MAC);
+  on.phone.socket.send({
+    ...task(PHONE, on.phone.socket.epoch, "elsewhere", "Good morning."),
+    source: "android",
+    taskId: "task-news",
+  });
+  await until(() => outcomes(on.ledger, PHONE).length === 1);
+  const steps = [SEARCHES, ...on.does.update()];
+  const { text } = (await on.mac.say("news", NEWS, [], steps)).at(-1)!;
+  expect(on.rules()).toEqual([HERON]);
+  expect(on.judged).toEqual([]);
+  expect(text).toContain(REFUSED);
 });

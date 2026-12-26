@@ -1528,6 +1528,7 @@ export function readConversation(
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return nothing;
   let newest: {
+    sessionId: string;
     event: SharedTurn["event"];
     role: "user" | "assistant";
     text: string;
@@ -1543,6 +1544,7 @@ export function readConversation(
     const all = [
       ...newest,
       ...turns.map(({ event, message: { role, text, isHidden, createdAt: at } }) => ({
+        sessionId: leg.sessionId,
         event,
         role,
         text: isHidden ? REPLY_NOT_SHOWN : withoutCredentials(text),
@@ -1568,7 +1570,10 @@ export function readConversation(
       .filter(({ at }) => at >= since)
       .map(({ at, action }) => ({ at, line: { role: "settings" as const, action } })),
   ];
-  const asked = newest.flatMap(({ role, event }) => (role === "user" ? [event] : []));
+  // Another device can have a request with the same ID.
+  const asked = newest.flatMap(({ sessionId, role, event }) =>
+    role === "user" && sessionId === readerId ? [event] : [],
+  );
   return {
     lines: lines
       .toSorted((a, b) => compare(a.at, b.at))
