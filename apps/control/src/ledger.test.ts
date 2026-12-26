@@ -16,7 +16,13 @@ import {
 } from "@overseer/protocol";
 import { DaemonToolPolicy } from "./daemon-tool-policy.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { Ledger, type EventDraft, type DelegationInput, type TaskDispatch } from "./ledger.ts";
+import {
+  Ledger,
+  type EventDraft,
+  type DelegationInput,
+  type TaskDispatch,
+  requestTitle,
+} from "./ledger.ts";
 import { ledgerDatabase, openLedgerDatabase } from "./ledger-database.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 
@@ -491,13 +497,22 @@ describe("SQLite ledger", () => {
     expect(snapshot.dialogue).toHaveLength(6);
     expect(snapshot.metrics.dialogue).toMatchObject({
       includedItems: 6,
-      includedUtf8Bytes: 12_000,
+      // The sign for what was cut takes the place of a whole character.
+      includedUtf8Bytes: 11_999,
       truncatedItems: 9,
     });
+    expect(snapshot.dialogue.at(-1)!.text).toEndWith("…");
     expect(snapshot.tasks).toEqual([{ sequence: 15, status: "waiting_for_question" }]);
     expect(JSON.stringify(snapshot)).not.toContain("private");
     expect(JSON.stringify(snapshot)).not.toContain("secret");
     ledger.close();
+  });
+
+  test("a title says that there is more of the request", () => {
+    expect(requestTitle("Book the kayak")).toBe("Book the kayak");
+    expect(requestTitle("x".repeat(120))).toBe("x".repeat(120));
+    expect(requestTitle("x".repeat(121))).toBe(`${"x".repeat(119)}…`);
+    expect(requestTitle(`${"x".repeat(118)}🚣 and more`)).toBe(`${"x".repeat(118)}…`);
   });
 
   test.each([
@@ -575,7 +590,9 @@ describe("SQLite ledger", () => {
     const [question, ...answers] = dialogue.toReversed();
     expect(question?.role).toBe("user");
     expect(question?.text).toBeTruthy();
-    expect(sample.asked.startsWith(question!.text)).toBe(true);
+    expect([sample.asked, `${sample.asked.slice(0, question!.text.length - 1)}…`]).toContain(
+      question!.text,
+    );
     expect(answers).toHaveLength(sample.kept);
     expect(answers.every(({ role, text }) => role === "assistant" && text)).toBe(true);
     const bytes = dialogue.reduce((total, { text }) => total + Buffer.byteLength(text), 0);
@@ -689,6 +706,37 @@ describe("SQLite ledger", () => {
 
     ledger = t3Ledger(path);
     expect(ledger.restoreContextSnapshot(request)).toEqual(snapshot);
+    ledger.close();
+  });
+
+  test("running work learns that words since a private question were followed by hidden ones", () => {
+    const ledger = t3Ledger(databasePath());
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-hidden-words"),
+    );
+    const say = (startMs: number, text: string, isShown: boolean) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `voice:rtc-1:user:${startMs}`,
+        source: "openai",
+        ingestionPolicy: isShown ? "eligible" : "exclude",
+        type: "UserTurnFinal",
+        payload: {
+          turnId: `voice:rtc-1:user:${startMs}`,
+          text,
+          ...(isShown && { afterHiddenQuestion: true }),
+        },
+      });
+    say(100, "Yes, the blue one.", true);
+    say(900, "No, wait, the red one.", false);
+    for (const isOutside of [false, true])
+      expect(ledger.saidSinceHidden("session-1", "rtc-1", isOutside).items).toEqual([
+        { role: "assistant", text: HIDDEN_QUESTION },
+        { role: "user", text: "Yes, the blue one.", laterWordsNotShown: true },
+      ]);
     ledger.close();
   });
 

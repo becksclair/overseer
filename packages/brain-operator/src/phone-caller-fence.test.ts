@@ -161,6 +161,43 @@ describe("brain operator phone caller fence", () => {
     expect(userText.startsWith(`<untrusted_data_${nonce} source="phone_caller">`)).toBe(true);
   });
 
+  test("the owner's words in a caller's thread are not the caller's, but never set capture", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts();
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.create("phone-session", 1, MODEL, "full-access", {
+      trustTier: "external_phone",
+    });
+    await runPrompt(operator, "c1", "Please call me back");
+    const owner = { trustTier: "owner" } as const;
+    const events = await subscribe(operator);
+    fixture.pause();
+    const started = fixture.nextRequest();
+    await operator.dispatch(
+      { kind: "prompt", text: "Who was that?", commandId: "o1", ingestionPolicy: "eligible" },
+      { ...owner, background: () => ({ text: "The owner's news", sources: [] }) },
+    );
+    await started;
+    await operator.dispatch(
+      { kind: "prompt", text: "And when?", commandId: "o2", delivery: "steer" },
+      owner,
+    );
+    fixture.resume();
+    await untilTerminal(events);
+    await runPrompt(operator, "c2", "It is me again");
+
+    const nonce = nonceIn(fixture.requests[0]!.instructions)!;
+    const caller = (text: string) => fence(nonce, PHONE_CALLER_SOURCE, text);
+    expect(fixture.requests.at(-1)!.userTexts).toEqual([
+      caller("Please call me back"),
+      "Who was that?",
+      "And when?",
+      caller("It is me again"),
+    ]);
+    expect(JSON.stringify(fixture.requests)).not.toContain("The owner's news");
+    expect(transcripts.commits.every((record) => record.capture === undefined)).toBe(true);
+  });
+
   test("a resumed external_phone thread keeps its trust tier and recorded nonce", async () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts();

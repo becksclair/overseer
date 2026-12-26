@@ -851,6 +851,10 @@ type DialogueTurn = {
   recorded?: boolean;
   /** She said this in answer to a turn that is kept out. Alone it would lack its question. */
   withheld?: boolean;
+  /** Something was said after this, in an earlier call, that is kept out of memory. */
+  laterWordsNotShown?: true | undefined;
+  /** Written in the app before this call. */
+  typed?: true | undefined;
   /** It stands for a reply that is kept back, and has none of its words. */
   isNotShown?: true;
   /** All she said, when this is the part after the caller began to speak again. */
@@ -1436,6 +1440,8 @@ const cloneDialogueTurn = (entry: DialogueTurn): DialogueTurn => {
   const copy: DialogueTurn = { role: entry.role, text: entry.text };
   if (entry.visual) copy.visual = true;
   if (entry.withheld) copy.withheld = true;
+  if (entry.laterWordsNotShown) copy.laterWordsNotShown = true;
+  if (entry.typed) copy.typed = true;
   return copy;
 };
 
@@ -1453,14 +1459,28 @@ const developerMessage = (text: string) => ({
 });
 
 export function formatLiveDialogueHistory(
-  dialogue: readonly Pick<DialogueTurn, "role" | "text" | "visual" | "withheld" | "analysis">[],
+  dialogue: readonly Pick<
+    DialogueTurn,
+    "role" | "text" | "visual" | "withheld" | "analysis" | "laterWordsNotShown" | "typed"
+  >[],
   locale: VoiceLocale,
 ): string | undefined {
-  const turns = dialogue
-    .filter((turn) => isKept(turn) && !turn.analysis && turn.text !== "[REDACTED_PASSPHRASE]")
-    .map(({ role, text }) => ({ role, text }));
+  const prompts = openAiPrompts(locale);
+  const turns: { role: DialogueTurn["role"]; text: string; typed?: true; note?: string }[] = [];
+  let lastOfOwner: (typeof turns)[number] | undefined;
+  for (const { role, text, laterWordsNotShown, typed, ...turn } of dialogue) {
+    if (turn.analysis || text === "[REDACTED_PASSPHRASE]") continue;
+    const isShown = isKept(turn);
+    if (isShown) turns.push({ role, text, ...(typed && { typed }) });
+    if (role !== "user") continue;
+    if (isShown) lastOfOwner = turns.at(-1);
+    // What is missing can correct what came before it.
+    if (lastOfOwner && (laterWordsNotShown || !isShown))
+      lastOfOwner.note = prompts.laterWordsNotShown;
+  }
   if (!turns.length) return;
-  return `${openAiPrompts(locale).dialogueHistory}\n${JSON.stringify(turns)}`;
+  const typedNote = turns.some(({ typed }) => typed) ? ` ${prompts.typedDialogue}` : "";
+  return `${prompts.dialogueHistory}${typedNote}\n${JSON.stringify(turns)}`;
 }
 
 function historyInput(history: string | undefined, earlierCall?: string) {
@@ -1935,7 +1955,7 @@ export type MemoryObserver = {
   turnOrdinary(call: SessionIds, startMs: number): void;
   /** Nothing is open any more about whether a turn belongs in the conversation. */
   turnsSettled(call: SessionIds): void;
-  /** The provider ended the call before its last turns were settled. */
+  /** The call ended before its last turns were settled, and not because the owner hung up. */
   lastWords(call: SessionIds, settled: Promise<void>): void;
 };
 
@@ -2352,7 +2372,14 @@ export class OpenAiLiveGateway {
         ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
             cloneDialogueTurn,
           )
-        : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
+        : (snapshot?.dialogue ?? [])
+            .toReversed()
+            .map(({ role, text, laterWordsNotShown, typed }) => ({
+              role,
+              text,
+              laterWordsNotShown,
+              typed,
+            }));
       // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
       const reconnected =
         !swapMode &&
@@ -2378,7 +2405,9 @@ export class OpenAiLiveGateway {
       sessionInput: [
         ...historyInput(
           history,
-          !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
+          !reconnected && dialogue.some(({ typed }) => !typed)
+            ? prompts.earlierCallNote(input.priorDialogueAgeMs)
+            : undefined,
         ),
         ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
       ],
@@ -8355,6 +8384,8 @@ export class OpenAiLiveGateway {
     const left = this.leftOver.get(call.voiceSessionId);
     // After a restart nobody knows what she had said last.
     call.replies = left?.replies ?? [{ ...HIDDEN_REPLY }];
+    // All of it is for the owner.
+    if (this.isExternalPhone(call)) return;
     if (!left) {
       const stored = stillUnheard?.();
       if (!stored) return;
@@ -10879,8 +10910,8 @@ export class OpenAiLiveGateway {
       const timer = setTimeout(() => this.takeLastWords(voiceSessionId), this.timing.lateHangUpMs);
       timer.unref?.();
       this.lastWords.set(voiceSessionId, { call, unrouted: routable, settled, timer });
-      if (settled) this.memoryObserver?.lastWords(call, settled);
     }
+    if (!hungUp && settled) this.memoryObserver?.lastWords(call, settled);
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
@@ -11126,14 +11157,17 @@ export class OpenAiLiveGateway {
     this.opts.onError?.(new Error(`No recording became available for ${call.providerSessionId}`));
   }
 
-  closeAll(): void {
+  /** Returns a promise while the last words of a call may still turn out to belong in the conversation. */
+  closeAll(): Promise<void> | undefined {
     this.shutdownGeneration++;
     // closeCall starts its own attempt for any hangup it queues.
     const queued = [...this.pendingHangups.values()];
-    for (const id of new Set([...this.creating.keys(), ...this.calls.keys()])) this.closeCall(id);
+    const ids = new Set([...this.creating.keys(), ...this.calls.keys()]);
+    const settling = [...ids].flatMap((id) => this.closeCall(id) ?? []);
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();
     this.analysisTelemetryListeners.clear();
+    return settling.length ? Promise.all(settling).then(() => undefined) : undefined;
   }
 }

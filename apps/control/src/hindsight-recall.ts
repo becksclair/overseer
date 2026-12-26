@@ -55,16 +55,25 @@ export type RecallPage = {
     partial: boolean;
     more: boolean;
     continuation?: string;
-    /** Still to come is what the owner said after something here that was only heard. */
+    /** Still to come is what the owner said after something here, which it can correct. */
     ownerSaidLater?: true;
     truncated: boolean;
     omitted: number;
   };
 };
 
+/** What a memory draws on outside. The record of someone else does, whatever it drew on itself. */
+export const claimSources = ({
+  sources = [],
+  sourceAuthor,
+}: Pick<Claim, "sources" | "sourceAuthor">): readonly SourceLabel[] => [
+  ...sources,
+  ...(sourceAuthor ? [{ kind: "outside" as const, name: sourceAuthor }] : []),
+];
+
 /** What an answer that uses these memories draws on. */
-export const recalledSources = (results: readonly Pick<Claim, "sources">[]) =>
-  joinSources([[{ kind: "memory" }], ...results.map(({ sources }) => sources ?? [])]);
+export const recalledSources = (results: readonly Pick<Claim, "sources" | "sourceAuthor">[]) =>
+  joinSources([[{ kind: "memory" }], ...results.map(claimSources)]);
 
 // The binding has no model token allowance. Bound each serialized page, including
 // Brain's fence and escaping, and keep the remainder in this dispatch only.
@@ -171,9 +180,7 @@ export class RecallPages {
     if (index < claims.length) {
       this.#pending.set(next, { query, snapshot, index, offset });
       const left = claims.slice(index);
-      const isCorrectable = results.some(
-        (claim) => claim.heard && left.some((later) => saidLater(later, claim)),
-      );
+      const isCorrectable = results.some((claim) => left.some((later) => saidLater(later, claim)));
       value.page = { ...page, ...(isCorrectable && { ownerSaidLater: true }) };
     } else {
       const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);

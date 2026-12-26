@@ -7,6 +7,8 @@ import {
   ContextPointerStore,
   scrubPointerText,
 } from "./context-pointers.ts";
+import { endedSentence, type CallEpisodeSummary } from "./call-episodes.ts";
+import { endedSince } from "./ended-work.ts";
 import { readSharedMessages, type SharedMessage } from "./conversation-history.ts";
 import { inOneTransaction, withdrawPointer } from "./leg-reads.ts";
 import {
@@ -19,9 +21,14 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { forgetInObjectives } from "./objective-store.ts";
-import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import {
+  LATER_WORDS_NOT_SHOWN,
+  recordedSources,
+  recordSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
 
-type Recap = { summary: string; openLoops: string[]; topics: string[] };
+type Recap = Pick<CallEpisodeSummary, "episodeId" | "endedAt" | "summary" | "openLoops" | "topics">;
 type Archive = { recaps: Recap[]; messages: SharedMessage[] };
 
 const listOf = (json: string): string[] => {
@@ -33,8 +40,14 @@ const listOf = (json: string): string[] => {
 function readSharedRecaps(database: Database, sessionId: string, endedBy: string): Recap[] {
   if (!tableExists(database, "call_episode_summaries")) return [];
   return database
-    .query<{ summary: string; open_loops_json: string; topics_json: string }, [string, string]>(`
-      SELECT e.summary, e.open_loops_json, e.topics_json FROM call_episode_summaries e
+    .query<
+      Pick<Recap, "episodeId" | "endedAt" | "summary"> & {
+        open_loops_json: string;
+        topics_json: string;
+      },
+      [string, string]
+    >(`
+      SELECT e.episode_id AS episodeId, e.ended_at AS endedAt, e.summary, e.open_loops_json, e.topics_json FROM call_episode_summaries e
       JOIN conversation_legs leg ON leg.session_id = e.voice_session_id
       WHERE e.voice_session_id = ? AND e.ended_at <= ?
         AND leg.withheld = 0 AND e.started_at > leg.cleared_at
@@ -42,11 +55,9 @@ function readSharedRecaps(database: Database, sessionId: string, endedBy: string
       ORDER BY e.ended_at DESC
     `)
     .all(sessionId, endedBy)
-    .map((row) => ({
-      summary: row.summary,
-      openLoops: listOf(row.open_loops_json),
-      topics: listOf(row.topics_json),
-    }));
+    .map(({ open_loops_json, topics_json, ...recap }) =>
+      Object.assign(recap, { openLoops: listOf(open_loops_json), topics: listOf(topics_json) }),
+    );
 }
 
 /** What a session holds from before the move. What came later is read through its own pointers. */
@@ -84,11 +95,15 @@ export function readArchivedText(database: Database, sessionId: string): string 
   if (!leg) return undefined;
   const { recaps, messages } = readArchive(database, leg);
   // The stored text has the words, so that they can be found. A reader gets what it may be shown.
-  const shown = messages.map((message) =>
-    message.isHidden ? Object.assign(message, { text: REPLY_NOT_SHOWN }) : message,
-  );
+  for (const recap of recaps)
+    recap.summary += endedSentence(endedSince(database, { sessionId, ...recap }), "en", {
+      whole: true,
+    });
+  for (const message of messages)
+    if (message.isHidden) message.text = REPLY_NOT_SHOWN;
+    else if (message.laterWordsNotShown) message.text += ` ${LATER_WORDS_NOT_SHOWN}`;
   return scrubPointerText(
-    passages({ recaps, messages: shown })
+    passages({ recaps, messages })
       .map(({ label, text }) => `${label}: ${text}`)
       .join("\n"),
     { preserveNewlines: true },

@@ -206,6 +206,9 @@ async function loadDaemonEnv(): Promise<NodeJS.ProcessEnv> {
   return memory;
 }
 
+/** The desktop app waits a little longer than this, and than what `onStopDelayed` adds. */
+const DESKTOP_STOP_MS = 3_000;
+
 export async function runDaemon(args: string[]): Promise<void> {
   if (args.length === 1 && args[0] === "--brain-sign-in") {
     // Before the daemon's signal handlers, so Ctrl-C cancels the sign-in and its cleanup runs.
@@ -219,11 +222,18 @@ export async function runDaemon(args: string[]): Promise<void> {
   const signIn = args.length === 1 && args[0] === "--t3-sign-in";
   let close: (() => Promise<void>) | undefined;
   let stopping = false;
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  // T3 or a client can be unresponsive while an active session is shutting down.
+  const exitWithin = (ms: number) => {
+    if (!desktopOwned) return;
+    clearTimeout(guard);
+    guard = setTimeout(() => process.exit(0), ms);
+    guard.unref();
+  };
   const stop = async () => {
     if (stopping) return;
     stopping = true;
-    // T3 or a client can be unresponsive while an active session is shutting down.
-    if (desktopOwned) setTimeout(() => process.exit(0), 3000).unref();
+    exitWithin(DESKTOP_STOP_MS);
     try {
       await close?.();
     } finally {
@@ -263,6 +273,7 @@ export async function runDaemon(args: string[]): Promise<void> {
       enrollmentQr,
       desktopOwned && (process.platform === "darwin" || process.platform === "linux"),
       installedMemory,
+      (ms) => exitWithin(ms + DESKTOP_STOP_MS),
       desktopInstance,
     );
   } catch (error) {
@@ -276,6 +287,7 @@ async function startDaemon(
   enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
   macAppOwned: boolean,
   installedMemory: NodeJS.ProcessEnv,
+  onStopDelayed: (ms: number) => void,
   desktopInstance?: string,
 ) {
   const selection = process.env.OVERSEER_BRAIN_RULE;
@@ -1412,6 +1424,7 @@ async function startDaemon(
     onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
   });
   const runtime = await createOperatorRuntime({
+    onStopDelayed,
     ownerClock,
     phoneCallLearning,
     generateVoicePreview: (voiceId, language) =>

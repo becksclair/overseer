@@ -1509,8 +1509,7 @@ window
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) desktopOrbStandbyPaused = false;
   syncDesktopOrb();
-  seenReporter.check();
-  attention.check();
+  checkView();
   otherComputer.read();
 });
 window.addEventListener("blur", () => {
@@ -1522,9 +1521,7 @@ window.addEventListener("focus", () => {
   desktopWindowFocused = true;
   desktopOrbStandbyPaused = false;
   syncDesktopOrb();
-  seenReporter.check();
-  lastInputAt = Date.now();
-  attention.check();
+  void readPresence();
   if (otherComputer.isResting) otherComputer.used();
   else void legConnection.check();
 });
@@ -1561,12 +1558,26 @@ const presentCaption = createCaptionPresenter((label) => {
 });
 const assetUrl = (id: string, sessionId?: string) =>
   `overseer-asset://session/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
+/** Without any input for this long, the owner may have left the computer. */
+const AT_COMPUTER_MS = 60_000;
+/** The same without a word from them on a call, which needs no hands. */
+const ON_CALL_MS = 5 * 60_000;
+/** Unknown until the computer answers: the app also starts by itself, as after an update. */
+let lastInputAt = Number.NEGATIVE_INFINITY;
+/** The window keeps the focus behind the lock screen, and a call goes on there. */
+let isScreenLocked = false;
+const isAtComputer = () =>
+  desktopWindowFocused &&
+  !document.hidden &&
+  !isScreenLocked &&
+  Date.now() - lastInputAt < (running ? ON_CALL_MS : AT_COMPUTER_MS);
+/** Settings and dialogs cover the chat. */
+const isChatInView = () =>
+  chatDrawer.dataset.open === "true" &&
+  !document.documentElement.dataset.panel &&
+  !document.querySelector("dialog[open]");
 const seenReporter = createSeenReporter({
-  showing: () =>
-    desktopWindowFocused &&
-    !document.hidden &&
-    chatDrawer.dataset.open === "true" &&
-    chatTimeline.atLatest(),
+  showing: () => isAtComputer() && isChatInView() && chatTimeline.isRead(),
   async report(sessionId, throughSequence) {
     if (!identity) return false;
     if (sessionId === identity.sessionId)
@@ -1575,30 +1586,40 @@ const seenReporter = createSeenReporter({
     return (await window.overseer.control.send(seen)).sent;
   },
 });
-/** Without any input for this long, the owner may have left the computer. */
-const AT_COMPUTER_MS = 60_000;
-let lastInputAt = Date.now();
 const attention = createAttentionReporter({
-  isHere: () =>
-    desktopWindowFocused &&
-    !document.hidden &&
-    (running || Date.now() - lastInputAt < AT_COMPUTER_MS),
-  cards: () =>
-    chatDrawer.dataset.open === "true" &&
-    !document.documentElement.dataset.panel &&
-    !document.querySelector("dialog[open]")
-      ? cardsInView()
-      : [],
+  isHere: isAtComputer,
+  cards: () => (isChatInView() ? cardsInView() : []),
   send: (message) => window.overseer.control.send(message),
 });
-// Settings and dialogs cover the cards. `toggle` does not bubble.
-document.addEventListener("overseer-panel-change", () => attention.check());
-document.addEventListener("toggle", () => attention.check(), true);
-function noteInput() {
-  const wasAway = Date.now() - lastInputAt >= AT_COMPUTER_MS;
-  lastInputAt = Date.now();
-  if (wasAway) attention.check();
+function checkView() {
+  seenReporter.check();
+  attention.check();
 }
+document.addEventListener("overseer-panel-change", checkView);
+// `toggle` does not bubble.
+document.addEventListener("toggle", checkView, true);
+function noteInput() {
+  const wasAway = isScreenLocked || Date.now() - lastInputAt >= AT_COMPUTER_MS;
+  // A computer that wakes up without a lock screen reports no unlock.
+  isScreenLocked = false;
+  lastInputAt = Date.now();
+  if (wasAway) checkView();
+}
+/** Asks the computer. That the window has the focus does not say that somebody is there. */
+async function readPresence() {
+  const { idleSeconds, isLocked, uptimeSeconds } = await window.overseer.screen.presence();
+  isScreenLocked = isLocked;
+  // The screen may have been locked between older input and the start of the app.
+  if (idleSeconds < uptimeSeconds)
+    lastInputAt = Math.max(lastInputAt, Date.now() - idleSeconds * 1_000);
+  checkView();
+}
+void readPresence();
+window.overseer.screen.onLockChange((isLocked) => {
+  if (!isLocked) return noteInput();
+  isScreenLocked = true;
+  attention.check();
+});
 for (const eventName of ["pointerdown", "pointermove", "wheel", "keydown"] as const)
   window.addEventListener(eventName, noteInput, { passive: true });
 const chatTimeline = mountChatTimeline(timeline, {
@@ -1612,6 +1633,7 @@ const chatTimeline = mountChatTimeline(timeline, {
     jumpLatestButton.hidden = pinned;
     if (pinned) seenReporter.check();
   },
+  onTouched: () => seenReporter.check(),
   onOlder: (all) => void conversation.older(all),
   elsewhere: (sessionId) => conversation.elsewhere(sessionId),
   onRetryBrief: async (callId, sessionId) => {
@@ -3090,6 +3112,11 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
     applyToOwnWork(event);
   }
   switch (event.type) {
+    case "UserTurnFinal":
+      if (replay) break;
+      lastInputAt = Date.now();
+      checkView();
+      break;
     case "VoiceAnalysisModeChanged": {
       if (!running || !identity || event.connectionEpoch !== identity.connectionEpoch) break;
       const nextActive = event.payload.active;

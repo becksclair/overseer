@@ -5,6 +5,7 @@ import type { OperatorDispatchContext, OperatorModelSelection } from "@overseer/
 import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 import { brainReply, replyJson, type OneShotBrain } from "./brain-reply.ts";
+import type { EndedWork } from "./ended-work.ts";
 
 const MAX_RECAP_CHARS = 420;
 const MAX_ADVICE_CHARS = 340;
@@ -58,7 +59,7 @@ export type CallEpisodeTurnInput = {
 };
 
 export type CallEpisodeTaskInput = {
-  /** What it said is kept from the recap, which has its title and status only. */
+  /** What it was about is kept from the recap, which can only say how it stands. */
   isHidden?: boolean;
   status: string;
   title?: string;
@@ -136,7 +137,7 @@ function sanitizeEpisodeTasks(
   for (const task of tasks ?? []) {
     const title = task.title && isEligibleEpisodeText(task.title) ? task.title : undefined;
     const summary = task.summary && isEligibleEpisodeText(task.summary) ? task.summary : undefined;
-    if (!title && !summary) continue;
+    if (!title && !summary && !task.isHidden) continue;
     clean.push({
       status: task.status,
       ...(title ? { title } : {}),
@@ -432,6 +433,16 @@ export class CallEpisodeStore {
     return validated;
   }
 
+  /** The recap of a call, by its last leg. */
+  ofLeg(providerSessionId: string): CallEpisodeSummary | undefined {
+    const row = this.#database
+      .query<CallEpisodeRow, [string]>(
+        "SELECT * FROM call_episode_summaries WHERE provider_session_id = ?",
+      )
+      .get(providerSessionId);
+    return (row && rowToEpisode(row)) ?? undefined;
+  }
+
   has(episodeId: string): boolean {
     return (
       this.#database
@@ -544,10 +555,50 @@ export const describeEpisodeCall = (
     ...(episode.registerArc !== "friendly" ? [formatEpisodeTone(episode.registerArc, locale)] : []),
   ].join(", ");
 
+/** A recap shares its room with others, so it names the last of its work alone. */
+const ENDED_NAMED = 3;
+const ENDED_TITLE_CHARS = 60;
+const nameEnded = ({ title, end }: EndedWork) => `${title} (${end})`;
+
+/** The last work that ended, after how much more there is and where that is named. */
+export function shortEnded(ended: readonly EndedWork[], locale: VoiceLocale = "en"): string[] {
+  const more = ended.length - ENDED_NAMED;
+  return [
+    ...(more > 0
+      ? [
+          locale === "es-ES"
+            ? `${more} más, que nombra el resumen al abrirlo`
+            : `${more} more, named in the recap once it is opened`,
+        ]
+      : []),
+    ...ended.slice(-ENDED_NAMED).map(({ title, end }) => {
+      const chars = [...title];
+      const start = chars.slice(0, ENDED_TITLE_CHARS).join("").trimEnd();
+      return nameEnded({ title: chars.length > ENDED_TITLE_CHARS ? `${start}…` : title, end });
+    }),
+  ];
+}
+
+/**
+ * What ended of the work of a call after it, as a sentence that follows its recap. All of it is
+ * `whole`, for a recap that is opened.
+ */
+export function endedSentence(
+  ended: readonly EndedWork[],
+  locale: VoiceLocale = "en",
+  { whole = false } = {},
+): string {
+  if (ended.length === 0) return "";
+  const named = whole ? ended.map(nameEnded) : shortEnded(ended, locale);
+  return ` ${locale === "es-ES" ? "Terminado después de esa llamada" : "Ended after that call"}: ${named.join("; ")}.`;
+}
+
 export function formatEpisodesForBriefing(
   episodes: readonly CallEpisodeSummary[],
   nowMs = Date.now(),
   locale: VoiceLocale = "en",
+  /** What ended of the work of a call after it. */
+  endedSince?: (episode: CallEpisodeSummary) => readonly EndedWork[],
 ): string[] {
   const lines: string[] = [];
   for (const episode of episodes) {
@@ -555,7 +606,8 @@ export function formatEpisodesForBriefing(
     const loopLabel = locale === "es-ES" ? "Hilos abiertos" : "Open loops";
     const loopText =
       episode.openLoops.length > 0 ? ` ${loopLabel}: ${episode.openLoops.join("; ")}.` : "";
-    lines.push(`- ${call}: ${episode.summary}${loopText}`);
+    const ended = endedSentence(endedSince?.(episode) ?? [], locale);
+    lines.push(`- ${call}: ${episode.summary}${loopText}${ended}`);
   }
   return lines;
 }

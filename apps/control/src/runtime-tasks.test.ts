@@ -826,7 +826,9 @@ describe("sending work back to the operator", () => {
         };
         const shown = await card();
         expect(shown.args.message.text).toBe("Violet text");
-        expect(openAiRealtime.watched.at(-1)?.brief).toContain("It has not been sent");
+        expect(openAiRealtime.watched.at(-1)?.brief).toContain(
+          "Nothing was sent through this card.",
+        );
         expect(JSON.stringify(openAiRealtime.watched)).not.toContain("Violet");
 
         // What the owner says meanwhile leaves the card up.
@@ -932,9 +934,12 @@ describe("sending work back to the operator", () => {
           await until(() => openAiRealtime.watched.length === 3);
           const { key, brief, toSay } = openAiRealtime.watched.at(-1)!;
           expect(key).toBe(`approval-card:${shown.approvalId}`);
-          expect(brief).toStartWith("Not sent, although the owner approved it");
+          expect(brief).toStartWith(
+            "Nothing was sent through this card, although the owner approved it",
+          );
           expect(brief).toContain('"mara@example.com"');
-          expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
+          const [fate] = brief.split(" This card showed them");
+          expect(toSay!()).toStartWith(`${fate} No card waits for them now.`);
           if (ending.endsWith("new media")) {
             // The connection that follows is told, so it counts as told to the call as a whole.
             const before = openAiRealtime.providerSessionId;
@@ -979,7 +984,9 @@ describe("sending work back to the operator", () => {
           // A second card before she could say it: the owner's tap was not on that one.
           const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
           await until(() => openAiRealtime.watched.length === 4);
-          expect(toSay!()).toMatch(/^Not sent.*this same tap.*new card.*not answered yet/u);
+          expect(toSay!()).toMatch(
+            /^Nothing was sent through this card.*new card.*not answered yet/u,
+          );
           let again = await card();
           while (again.approvalId === shown.approvalId) again = await card();
           approve(again);
@@ -4201,6 +4208,7 @@ describe("sending work back to the operator", () => {
         brief: "Inma's birthday is Saturday 29 November (calendar)",
         sources: "unknown",
         isCurrent: expect.any(Function),
+        onSent: expect.any(Function),
       });
       expect(background.actions).toHaveLength(1);
       // The main work and the record are untouched.
@@ -4223,6 +4231,60 @@ describe("sending work back to the operator", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(openAiRealtime.backgrounds).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a finding that comes back after another one is told again, and says that it was known", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+    });
+    let asked = 0;
+    const lookUp = async (text: string) => {
+      asked += 1;
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: `prep-${asked}`,
+        name: "prepare_context",
+        instruction: `Her: How is the ferry, question ${asked}?`,
+      });
+      await until(() => manager.operators.size === 2);
+      const background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      await until(() => background.actions.length === asked);
+      const { threadId } = background.target;
+      const id = `brief-${asked}`;
+      background.emit({
+        kind: "assistant-text",
+        eventId: id,
+        threadId,
+        messageID: id,
+        text,
+        finalized: true,
+      });
+      background.emit({ kind: "completed", eventId: `${id}-done`, threadId });
+    };
+    const told = () => openAiRealtime.backgrounds.map(({ brief }) => brief);
+    const [onTime, delayed] = ["The ferry is on time (mail)", "The ferry is delayed (mail)"];
+    try {
+      await lookUp(onTime);
+      await until(() => told().length === 1);
+      // Nothing was found since that could have replaced it.
+      await lookUp(onTime);
+      await lookUp(delayed);
+      await until(() => told().length === 2);
+      await lookUp(onTime);
+      await until(() => told().length === 3);
+      await lookUp(`${onTime}\nThe harbour is open (mail)`);
+      await until(() => told().length === 4);
+      expect(told()).toEqual([
+        onTime,
+        delayed,
+        `${onTime} (You were told this before. It came up again just now.)`,
+        "The harbour is open (mail)",
+      ]);
     } finally {
       await close();
     }

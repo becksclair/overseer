@@ -59,12 +59,15 @@ export async function startTypedWork(
   writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
   const model = startCompletionsFixture();
   onCleanup(() => model.stop());
-  const ledger = openLedger("brain");
+  let ledger = openLedger("brain");
   const messenger = await installMessenger(directory, ledger);
+  let workersOf = messenger.workers;
   const extra = typeof runtimeOptions === "function" ? runtimeOptions(ledger) : runtimeOptions;
 
   /** What a worker waits for before it sends. */
   let mayStart: Promise<void> | undefined;
+  /** What a worker waits for after it has sent, before it reports back. */
+  let mayReport: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
   const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
@@ -88,6 +91,7 @@ export async function startTypedWork(
       { code },
       { toolCallId: "attach" },
     );
+    await mayReport;
     return JSON.stringify(run);
   });
   const { createSubagent } = brain;
@@ -102,7 +106,7 @@ export async function startTypedWork(
     const coordinator = new BrainSubagentCoordinator({
       brain,
       store: ledger.subagents,
-      ...messenger.workers,
+      ...workersOf,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
@@ -255,11 +259,15 @@ export async function startTypedWork(
     ]);
   return {
     owner,
-    ledger,
+    get ledger() {
+      return ledger;
+    },
     get runtime() {
       return runtime!;
     },
     outages,
+    /** The model's made-up key. Without it nothing can be sent. */
+    keyFile,
     /** Turns a conversation into a phone call until the returned function hangs up. */
     async phoneCall(sessionId: string, connectionEpoch: number) {
       await openCall(runtime!, sessionId, connectionEpoch, { sessionChannel: "phone_call" });
@@ -288,12 +296,25 @@ export async function startTypedWork(
         resolve();
       };
     },
+    /** Keeps the workers from reporting back once they have sent. */
+    holdReports: () => void (mayReport = new Promise(() => {})),
     /** Keeps her at work on her next request until the returned function runs. */
     keepBusy: () => model.hold(),
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
     async restart(whileDown?: () => void) {
       await runtime!.close();
       whileDown?.();
+      await startDaemon();
+    },
+    /** Goes on as after a kill: a new daemon has the ledger only as it stood then. */
+    async kill(copy: Uint8Array = ledger.database.serialize()) {
+      const path = join(directory, `killed-${crypto.randomUUID()}.sqlite`);
+      writeFileSync(path, copy);
+      await runtime!.close();
+      ledger.close();
+      ledger = openLedger("brain", path);
+      workersOf = messenger.workersOn(ledger);
+      ledger.subagents.abandonUnsettled();
       await startDaemon();
     },
   };

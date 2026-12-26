@@ -76,6 +76,8 @@ type Call = {
  * The calls are listed often, and once a result was handed over nothing about it changes.
  */
 const handedOver = new WeakMap<Database, Map<string, Map<string, GivenAnswer | null>>>();
+/** So many starts of the daemon may write a brief that a stop cut short. */
+const BRIEF_STARTS = 2;
 /** What the ledger does not hold about the calls of a session. */
 type Now = { liveCallId?: string; writing: (callId: string) => boolean; canWrite: boolean };
 
@@ -87,6 +89,17 @@ export function purgeCallRecords(database: Database, sessionId: string): void {
     .get();
   if (exists) database.query("DELETE FROM call_records WHERE voice_session_id = ?").run(sessionId);
 }
+
+/**
+ * The condition on a call that it was finished: its brief was tried, or is not to come. What it
+ * said is settled then, unless the call goes on after all, which makes it due again. An upgrade can
+ * ask before the column exists, and until then no call was finished.
+ */
+export const IS_FINISHED = (database: Database, sessionId: string, callId: string): string =>
+  database.query("SELECT 1 FROM pragma_table_info('call_records') WHERE name = 'brief_due'").get()
+    ? `EXISTS (SELECT 1 FROM call_records WHERE voice_session_id = ${sessionId}
+        AND call_id = ${callId} AND brief_due < ${BRIEF_STARTS})`
+    : "FALSE";
 
 /** A call that recovered has a leg for each connection. One from before logical calls has only itself. */
 const CALL_ID = (leg: string) => `COALESCE(${leg}.logical_call_id, ${leg}.provider_session_id)`;
@@ -197,6 +210,10 @@ export class CallRecords {
     const columns = database.query<{ name: string }, []>("PRAGMA table_info(call_records)").all();
     if (!columns.some(({ name }) => name === "told"))
       database.exec("ALTER TABLE call_records ADD COLUMN told TEXT");
+    // How many more starts of the daemon may write the brief. Every call of the owner's gets them as
+    // it opens, so a kill leaves them too. Null or zero once there is a brief, or none to come.
+    if (!columns.some(({ name }) => name === "brief_due"))
+      database.exec("ALTER TABLE call_records ADD COLUMN brief_due INTEGER");
     // A call from before this one has none, and neither has one that ended.
     if (!columns.some(({ name }) => name === "unheard"))
       database.exec("ALTER TABLE call_records ADD COLUMN unheard TEXT");
@@ -209,10 +226,11 @@ export class CallRecords {
   open(sessionId: string, callId: string, startedAt: string, isPrivate: boolean) {
     this.#database
       .query(`
-        INSERT INTO call_records (voice_session_id, call_id, started_at, private, told, unheard)
-        VALUES (?, ?, ?, ?, '{}', '{}')
+        INSERT INTO call_records (voice_session_id, call_id, started_at, private, told, brief_due, unheard)
+        VALUES (?, ?, ?, ?, '{}', ${BRIEF_STARTS}, '{}')
         ON CONFLICT DO UPDATE SET
           ended_at = NULL, brief = NULL, private = max(private, excluded.private),
+          brief_due = excluded.brief_due,
           told = (SELECT json_group_object(key, json('true')) FROM json_each(call_records.told)
                   WHERE value)
       `)
@@ -262,6 +280,36 @@ export class CallRecords {
         "UPDATE call_records SET unheard = '{}' WHERE voice_session_id = ? AND unheard IS NOT NULL",
       )
       .run(sessionId);
+  }
+
+  /**
+   * The calls whose recap or brief a stop of the daemon cut short, oldest first. One can have a brief
+   * already: the owner may ask for it while the call can still come back, before there is a recap.
+   */
+  briefsDue(): { sessionId: string; callId: string }[] {
+    return this.#database
+      .query<{ sessionId: string; callId: string }, []>(`
+        SELECT voice_session_id AS sessionId, call_id AS callId FROM call_records
+        WHERE brief_due > 0 AND private = 0 ORDER BY started_at
+      `)
+      .all();
+  }
+
+  /** This start tries to write it. */
+  briefTried(sessionId: string, callId: string) {
+    this.#database
+      .query(`
+        UPDATE call_records SET brief_due = brief_due - 1
+        WHERE voice_session_id = ? AND call_id = ?
+      `)
+      .run(sessionId, callId);
+  }
+
+  /** It was written, or it will not be unless the owner asks for it. */
+  briefSettled(sessionId: string, callId: string) {
+    this.#database
+      .query("UPDATE call_records SET brief_due = 0 WHERE voice_session_id = ? AND call_id = ?")
+      .run(sessionId, callId);
   }
 
   /**
