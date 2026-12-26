@@ -86,12 +86,13 @@ const coordinates = {
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180),
 };
+const travelModes = ["walking", "driving", "transit", "bicycling"] as const;
 const osmTagPattern = /^(?:shop|amenity|tourism|leisure|craft|office|healthcare):[a-z0-9_]{1,60}$/;
 const describeTools = (owner: ActionOwner) => [
   {
     name: "open_link",
     description:
-      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page or the user's own words. Once this request has read any text that is not theirs, a link that you put together waits for their approval on a card. On Android, awaiting_tap means the user must tap a notification.",
+      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page or the user's own words. Once this request has read any text that is not theirs, a link that you put together waits for their approval on a card. For directions or a place on the map use open_map instead of writing a map link. On Android, awaiting_tap means the user must tap a notification.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },
@@ -117,6 +118,17 @@ const describeTools = (owner: ActionOwner) => [
       latitude: coordinates.latitude.optional(),
       longitude: coordinates.longitude.optional(),
       ...(owner === "desktop" ? { mapsApp: z.enum(["google", "apple"]).optional() } : {}),
+    }),
+  },
+  {
+    name: "open_map",
+    description:
+      "Open Google Maps on the device running this conversation, with directions to a place or the place itself. Use it instead of writing a map link. Give the placeId of a place found in this session, or the destination in words, such as a name with its town, an address or coordinates. travelMode opens directions from where they are. Without it the map only shows the place. On Android, awaiting_tap means the user must tap a notification.",
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({
+      placeId: z.string().optional(),
+      destination: boundedText.optional(),
+      travelMode: z.enum(travelModes).optional(),
     }),
   },
 ];
@@ -213,6 +225,22 @@ function handsetUri(url: URL): string {
     encodeForHandset(target) +
     (fragment.length ? `#${encodeForHandset(fragment.join("%23"))}` : "")
   );
+}
+
+/** Google Maps with a place, or the way there. Only these fields can differ. */
+function mapUrl(to: NearbyPlace | string, travelMode?: string) {
+  const url = new URL(`https://www.google.com/maps/${travelMode ? "dir" : "search"}/`);
+  const target = travelMode ? "destination" : "query";
+  url.searchParams.set("api", "1");
+  if (typeof to === "string") url.searchParams.set(target, to);
+  else {
+    // Always decimal, since Maps cannot read an exponent.
+    const at = [to.latitude, to.longitude].map((degrees) => degrees.toFixed(7)).join(",");
+    url.searchParams.set(target, at);
+    if (to.googlePlaceId) url.searchParams.set(`${target}_place_id`, to.googlePlaceId);
+  }
+  if (travelMode) url.searchParams.set("travelmode", travelMode);
+  return url.href;
 }
 
 function failure(message: string) {
@@ -425,6 +453,20 @@ export function createDeviceActions(options: {
           );
         if (mapsApp) action.mapsApp = mapsApp;
         const result = await options.dispatch(sessionId, action);
+        return toolResult(result, result.status === "unavailable");
+      }
+      case "open_map": {
+        const { placeId, destination, travelMode } = args;
+        if ((placeId === undefined) === (destination === undefined))
+          return failure("Supply either a placeId or a destination.");
+        if (destination !== undefined && !shortText(destination))
+          return failure("Supply a destination of up to 200 characters.");
+        const to = destination?.trim() ?? selectedPlace(contextId, String(placeId));
+        if (!to) return failure("That place is unavailable in this session. Search for it again.");
+        const result = await options.dispatch(sessionId, {
+          kind: "open_link",
+          url: mapUrl(to, travelMode as string | undefined),
+        });
         return toolResult(result, result.status === "unavailable");
       }
       default:

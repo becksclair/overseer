@@ -89,6 +89,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "mark_owner_correction",
   "memory_retain",
   "open_link",
+  "open_map",
   "place_outbound_phone_errand",
   "remove_watch_rule",
   "run_android_intent",

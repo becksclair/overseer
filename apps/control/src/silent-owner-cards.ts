@@ -112,6 +112,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [showInConversation.name, "free"],
   [sceneHostTool.name, "free"],
   ["walk_to_place", "free"],
+  ["open_map", "free"],
   ["send_walking_directions_to_phone", "free"],
   ["cancel_after_call_playback", "free"],
   [SESSION_PLAN_UPDATE_TOOL_NAME, "free"],

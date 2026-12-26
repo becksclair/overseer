@@ -37,7 +37,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   directionsDefault:
     "Para indicaciones, usa el dispositivo actual cuando admita la acción solicitada.",
   nearbyPlaces:
-    " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId.",
+    " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId. Para ir de otra forma, o para enseñar un sitio en el mapa, llama a open_map.",
   androidIntents:
     " Para otra app de Android, pide al operador que descubra sus acciones con find_android_intents y use run_android_intent con una candidata que encaje.",
   desktopOpenConfirm: " Informa de una apertura solo cuando el dispositivo la confirme.",

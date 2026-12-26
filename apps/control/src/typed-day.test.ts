@@ -1,5 +1,5 @@
 /** The owner's calendar and notes, for what they type on a phone or tablet and on the computer. */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorEvent } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -294,15 +294,57 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     expect(cards()).toBe(1);
   });
 
-  test("two links, and a look at the plugins, are nothing that was read", async () => {
+  test("the way to the nearest pharmacy opens without a card, also after a note was read", async () => {
+    // The search for places reaches a public service.
+    const actualFetch = globalThis.fetch;
+    const network = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      if (!String(input).startsWith("https://photon.komoot.io/")) return actualFetch(input, init);
+      const geometry = { type: "Point", coordinates: [-3.701, 40.422] };
+      return Response.json({ features: [{ geometry, properties: { name: "Farmacia Sol" } }] });
+    }) as typeof fetch);
+    onCleanup(() => network.mockRestore());
+    const { chat, device, cards } = await day(from);
+    const near: Call = [
+      "find_nearby_place",
+      { query: "pharmacy", center: { latitude: 40.421, longitude: -3.701 } },
+    ];
+    const turn = chat.say(
+      "ask",
+      "Find the nearest pharmacy and take me there by car",
+      [],
+      [
+        READ,
+        near,
+        (request) => {
+          const placeId = /placeId\W+([\da-f-]{36})/u.exec(request)![1]!;
+          return ["open_map", { placeId, travelMode: "driving" }];
+        },
+        ["open_map", { destination: "Farmacia Sol, Ávila" }],
+      ],
+    );
+    const maps = "https://www.google.com/maps/";
+    expect(await device()).toEqual({
+      kind: "open_link",
+      url: `${maps}dir/?api=1&destination=40.4220000%2C-3.7010000&travelmode=driving`,
+    });
+    expect(await device()).toEqual({
+      kind: "open_link",
+      url: `${maps}search/?api=1&query=Farmacia+Sol%2C+%C3%81vila`,
+    });
+    await turn;
+    expect(cards()).toBe(0);
+  });
+
+  test("two links, a map and a look at the plugins are nothing that was read", async () => {
     const { chat, device, cards, opened } = await day(from);
     const [one, two] = ["https://one.example/", "https://two.example/"];
     const turn = chat.say(
       "ask",
       "Open both",
       [],
-      [["list_plugins"], link(one), link(two), open(two)],
+      [["list_plugins"], ["open_map", { destination: "Ávila" }], link(one), link(two), open(two)],
     );
+    await device();
     await device();
     await device();
     await turn;

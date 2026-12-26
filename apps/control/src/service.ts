@@ -541,7 +541,7 @@ class SnapshotBindingRefused extends Error {}
 /** The tools that open an address that she gives. */
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
-const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link"]);
+const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
 const DECLINED_ADDRESS =
   "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
 
