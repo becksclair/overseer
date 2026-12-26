@@ -1226,6 +1226,25 @@ function requestsToldAgain(database: Database, sessionId: string): number[] {
   return found;
 }
 
+/**
+ * The requests typed in a session that ended without an answer and that its own thread does not
+ * have, or no longer. It is told of their ends with their words, or the beginning of them.
+ */
+function failedOutsideThread(database: Database, sessionId: string): number[] {
+  const inThread = requestsInThread(database, sessionId);
+  return database
+    .query<{ sequence: number; taskId: string }, [string]>(`
+      SELECT DISTINCT e.sequence, ${EVENT_TASK("e")} AS taskId
+      FROM session_events ended INDEXED BY session_events_type
+      JOIN session_events e INDEXED BY session_events_task_projection
+        ON e.session_id = ended.session_id AND e.event_type = 'TaskAccepted'
+          AND ${EVENT_TASK("e")} = ${EVENT_TASK("ended")}
+      WHERE ended.session_id = ? AND (ended.event_type = 'TaskFailed' OR ${STOPPED("ended")})
+    `)
+    .all(sessionId)
+    .flatMap(({ sequence, taskId }) => (inThread.has(taskId) ? [] : sequence));
+}
+
 /** Opens a handle from the text above, for a thread that asks. Undefined if there is nothing. */
 export function openSaid(
   database: Database,
@@ -1274,12 +1293,15 @@ export function openSaid(
   let position: [string, string, number] = goesOnFrom
     ? [to, goesOnFrom, Number.parseInt(sequence!, 36)]
     : [to, LAST_ID, 0];
-  const toldAgain = JSON.stringify(requestsToldAgain(database, readerId));
+  const ownRequests = JSON.stringify([
+    ...requestsToldAgain(database, readerId),
+    ...failedOutsideThread(database, readerId),
+  ]);
   let entries: Entry[] = [];
   let isMore = true;
   // Some events show no message.
   while (isMore && entries.length === 0) {
-    const events = query.all(from, ...position, conversationId, readerId, toldAgain);
+    const events = query.all(from, ...position, conversationId, readerId, ownRequests);
     isMore = events.length > HANDLE_EVENTS;
     const page = events.slice(0, HANDLE_EVENTS);
     const oldest = page.at(-1);

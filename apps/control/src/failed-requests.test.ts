@@ -119,11 +119,22 @@ test("long requests that never arrived share the room, and say where the rest of
       kind: "ok",
       excerpt: expect.stringContaining(`${words[index]} the end`),
     });
-  // The thread has the words of one that did arrive.
-  reset(ledger, MAC);
-  fails("Book the ferry");
+});
+
+test("a request that is too long to give whole can be opened once a summary has taken it out", async () => {
+  const long = `Sort this list: ${"kayak ".repeat(3_000)}the end`;
+  sendRequest(ledger, MAC, fails(long), long);
   const at = Date.now().toString(36);
+  const { peek } = pointerTools(ledger, MAC);
+  // The thread has its words.
   expect(await peek(`said_${at}_${at}`)).toMatchObject({ kind: "denied" });
+  recordInThread(ledger, MAC, "compaction", {});
+  const [, handle] = /opens the whole message: (\w+)\)/u.exec(read()!.text)!;
+  expect(handle).toBe(`said_${at}_${at}`);
+  expect(await peek(handle!, "the end")).toMatchObject({
+    kind: "ok",
+    excerpt: expect.stringContaining("kayak the end"),
+  });
 });
 
 test("words that are not shown and followed the request leave their sign, and are named", () => {
