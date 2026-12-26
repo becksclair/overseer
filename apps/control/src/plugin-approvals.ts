@@ -1,5 +1,6 @@
 import {
   pluginMcpApprovalSchema,
+  SHORT_APPROVAL_SUMMARY,
   type OutgoingMessage,
   type PluginMcpApproval,
 } from "@overseer/protocol";
@@ -12,21 +13,24 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { keepsDelivery } from "@overseer/brain-operator";
 import { isDeepStrictEqual } from "node:util";
-import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
-import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
+import { forCard, HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
 import type { Ledger } from "./ledger.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import type { ReviewedFiles } from "./message-review.ts";
+import type { CachedMcpTool } from "./plugin-state-store.ts";
 import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
 
 const APPROVAL_TTL_MS = 2 * 60_000;
-/** A message takes longer to read than an action does. */
-const MESSAGE_APPROVAL_TTL_MS = 10 * 60_000;
+/** A message, or a long action, takes longer to read. */
+const LONG_APPROVAL_TTL_MS = 10 * 60_000;
+/** A phone closes its connection on a frame over 256 KiB, and a card is most of one. */
+const MAX_CARD_BYTES = 200_000;
 
 /** What became of a request for approval. The model is told which, so it never has to guess. */
 export type PluginApprovalOutcome =
@@ -39,6 +43,7 @@ export type PluginApprovalOutcome =
   | "screen_lost"
   | "no_screen"
   | "outdated_app"
+  | "unshowable"
   | "busy";
 
 const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
@@ -52,9 +57,14 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
   screen_lost: "The screen showing the approval card went away before the owner answered.",
   no_screen: "The owner was not asked: no connected screen can show an approval card right now.",
   outdated_app:
-    "The owner was not asked: the Overseer app they are using is an older version that cannot show a message for approval, so that app needs an update. The plugin and its connection are fine.",
+    "The owner was not asked: the Overseer app they are using is an older version that cannot show all of what they would approve, so that app needs an update. The plugin and its connection are fine.",
+  unshowable:
+    "The owner was not asked: this is too long or too deeply nested to show them all of it on a card, and they approve nothing that they cannot read. It can be asked for in a shorter form or in parts.",
   busy: "The owner was not asked: another approval card is already waiting for an answer.",
 };
+
+/** What a card shows of a call. Not every app can show a message or a long summary. */
+export type ShownCall = Pick<PluginMcpApproval["args"], "message" | "summary">;
 
 /** Whether the owner's screen can show a card now or, if not, why the owner cannot be asked. */
 export type PluginApprovalScreen = "ready" | "no_screen" | "outdated_app" | "busy";
@@ -108,6 +118,18 @@ export const cameToNothing = (
 ): state is Exclude<AllowedCallOutcome, "done"> =>
   state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
 
+/** What became of a call that the owner approved, or that needed no approval. */
+const BECAME: Record<Acted["state"], string> = {
+  declined: refusals.declined,
+  approved: "The call is under way.",
+  done: "The plugin answered it, and the worker reports with what.",
+  not_run: "It came to nothing before it reached the plugin, and that approval is used up.",
+  refused: "The plugin answered it with an error.",
+  unreadable:
+    "The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through.",
+  unknown: "No answer came back, so nobody knows whether it went through.",
+};
+
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
 function ownerCardsBrief(cards: readonly OwnerCard[]): string {
   return cards
@@ -118,19 +140,10 @@ function ownerCardsBrief(cards: readonly OwnerCard[]): string {
       const time = new Date(at).toISOString();
       if (state === "waiting")
         return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
-      const became = {
-        approved: "The call is under way.",
-        done: "The plugin answered it, and the worker reports with what.",
-        not_run: "It came to nothing before it reached the plugin, and that approval is used up.",
-        refused: "The plugin answered it with an error.",
-        unreadable:
-          "The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through.",
-        unknown: "No answer came back, so nobody knows whether it went through.",
-      }[state];
       const unseen = cameToNothing(state)
         ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
         : "";
-      return `At ${time} the owner approved ${what}. ${became}${unseen}`;
+      return `At ${time} the owner approved ${what}. ${BECAME[state]}${unseen}`;
     })
     .join("\n");
 }
@@ -143,7 +156,21 @@ const isSame = (one: OwnerCard, other: OwnerCard) =>
   one.threadGeneration === other.threadGeneration &&
   one.plugin === other.plugin &&
   one.tool === other.tool &&
-  one.matches.some((match) => other.matches.some((theirs) => isDeepStrictEqual(match, theirs)));
+  shareOne(one.matches, other.matches);
+
+const shareOne = (some: readonly unknown[], others: readonly unknown[]) =>
+  some.some((one) => others.some((other) => isDeepStrictEqual(one, other)));
+
+type ToolOfServer = { plugin: string; server: string; tool: CachedMcpTool };
+
+/** A call that was allowed, or that the owner declined, and what has become of it so far. */
+type Acted = {
+  plugin: string;
+  server: string;
+  tool: string;
+  matches: readonly unknown[];
+  state: "approved" | "declined" | AllowedCallOutcome;
+};
 
 /**
  * The saved draft, or whatever else the plugin's review reads, stays itself when it is changed and
@@ -183,49 +210,46 @@ type Pending = {
   finish(outcome: PluginApprovalOutcome): void;
 };
 
-function sanitizeApprovalLine(text: string, fallback = "unknown", most = 160): string {
-  const cleaned = text
-    .replace(HIDDEN_CONTROL_CHARS, "")
-    .replace(LINE_BREAK_CHARS, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const points = Array.from(cleaned);
-  const sliced = (points.length > most ? `${points.slice(0, most - 1).join("")}…` : cleaned).trim();
-  return sliced && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(sliced) ? sliced : fallback;
-}
+/** Writes out what a reader cannot see, so that nothing of it goes unnoticed. */
+const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
+  text.replace(unseen, (hidden) =>
+    hidden.replace(/[^]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`),
+  );
 
-function summarizeArgs(args: Record<string, unknown>, most = 1_800): string {
-  const keys = Object.keys(args);
-  if (keys.length === 0) return "(no arguments)";
-  try {
-    const secrets = new Set(environmentSecrets(process.env));
-    const scrubbed = sanitize(args, secrets);
-    const raw = JSON.stringify(scrubbed)
-      .replace(HIDDEN_CONTROL_CHARS, "")
-      .replace(/[\p{Zl}\p{Zp}]/gu, " ");
-    const points = Array.from(raw);
-    const truncated = points.length > most ? `${points.slice(0, most - 3).join("")}...` : raw;
-    const trimmed = truncated.trim();
-    return trimmed && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(trimmed)
-      ? trimmed
-      : `(${keys.length} arguments)`;
-  } catch {
-    return `(${keys.length} arguments)`;
-  }
+const shownLine = (text: string, fallback: string) =>
+  visible(text).replace(LINE_BREAK_CHARS, " ").replace(/\s+/g, " ").trim() || fallback;
+
+/**
+ * The arguments as JSON and a line for each that is hidden, or nothing if a part of them would be
+ * missing from it.
+ */
+function shownArguments(args: Record<string, unknown>, isOwnTool?: boolean): string | undefined {
+  if (Object.keys(args).length === 0) return "(no arguments)";
+  const card = forCard(args, isOwnTool);
+  if (!card) return;
+  const text = visible(visible(JSON.stringify(card.shown)), /[\p{Zl}\p{Zp}]/gu);
+  const hidden = card.hidden.map(({ label, value }) => `${shownLine(label, "A name")}: ${value}`);
+  return [text, ...hidden].join("\n");
 }
 
 /**
- * One line for each detail, so that a value cannot pass for another one, and then the arguments the
- * details leave out. They share the card's room, so a long value cannot push a line off it.
+ * All details, each on lines of its own, and then the arguments that they leave out. The further
+ * lines of a value are set in, so that none of them can pass for another detail.
  */
-function describeAction({ details, covers }: ActionDetails, args: Record<string, unknown>): string {
+function describeAction(
+  { details, covers }: ActionDetails,
+  args: Record<string, unknown>,
+  isOwnTool?: boolean,
+): string | undefined {
   const others = Object.entries(args).filter(([name]) => !covers.includes(name));
-  const rest = others.length ? [`Also: ${summarizeArgs(Object.fromEntries(others), 600)}`] : [];
-  const room = Math.floor((1_800 - rest.join().length) / details.length);
-  const lines = details.map(({ label, value }) =>
-    sanitizeApprovalLine(`${label}: ${value.trim() || "(none)"}`, label, room),
-  );
-  return [...lines, ...rest].join("\n");
+  const rest = others.length ? shownArguments(Object.fromEntries(others), isOwnTool) : "";
+  if (rest === undefined) return;
+  const shown = details.map(({ label, value }) => {
+    const lines = visible(value.trim() || "(none)").split(/\r\n|[\r\n\p{Zl}\p{Zp}]/u);
+    const text = lines.length > 1 ? ["", ...lines].join("\n  ") : ` ${lines[0]}`;
+    return `${shownLine(label, "Detail")}:${text}`;
+  });
+  return [...shown, ...(rest ? [`Also: ${rest}`] : [])].join("\n");
 }
 
 /**
@@ -348,7 +372,7 @@ export class PluginApprovals {
   bind(
     scope: DaemonToolScope,
     current: () => boolean,
-    screen: (message: OutgoingMessage | undefined) => PluginApprovalScreen,
+    screen: (shown: ShownCall) => PluginApprovalScreen,
     refresh: () => void,
     options: {
       signal?: AbortSignal;
@@ -364,6 +388,10 @@ export class PluginApprovals {
        * conversation shows no cards either, and does not end the wait.
        */
       ownerReturns?: () => boolean;
+      /** Whether what needs no card goes on although the turn is over. */
+      goesOn?: () => boolean;
+      /** How far the request has come. A follow-up of Overseer's own does nothing twice. */
+      progress?: () => RequestProgress;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -373,8 +401,23 @@ export class PluginApprovals {
         approved: boolean;
       }) => void;
     } = {},
+    /** The calls of this request that may have done something, or that the owner declined. */
+    acted = new RequestRecord<Acted>(options.progress),
   ): PortableMcpCallAuthorization {
-    return async ({
+    const madeEarlier = ({ plugin, server, tool }: ToolOfServer) =>
+      tool.annotations?.readOnlyHint === true
+        ? []
+        : acted
+            .earlier()
+            .filter(
+              ({ what }) =>
+                what.plugin === plugin &&
+                what.server === server &&
+                what.tool === tool.name &&
+                what.state !== "not_run" &&
+                what.state !== "refused",
+            );
+    const authorize: PortableMcpCallAuthorization = async ({
       plugin,
       server,
       tool,
@@ -385,6 +428,7 @@ export class PluginApprovals {
       message,
       files,
       details,
+      isOwnTool,
       subject,
       refuse,
       answered,
@@ -404,8 +448,17 @@ export class PluginApprovals {
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const to = message && recipients(message);
+      const matches = matchesOf(subject, message, toolArgs);
+      const own = [...matches, { args: toolArgs }];
+      const record = (state: "approved" | "declined") => {
+        if (tool.annotations?.readOnlyHint === true) return;
+        const call: Acted = { plugin, server, tool: tool.name, matches: own, state };
+        acted.add(call);
+        if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
+      };
       const settle = (outcome: PluginApprovalOutcome) => {
         const approved = outcome === "approved";
+        if (outcome === "approved" || outcome === "declined") record(outcome);
         if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
@@ -428,9 +481,28 @@ export class PluginApprovals {
         });
         return approved;
       };
-      if (decision === "allow") return settle(valid() ? "approved" : "over");
+      const same = madeEarlier({ plugin, server, tool }).findLast(({ what }) =>
+        shareOne(what.matches, own),
+      );
+      if (same?.repeat === "unasked" && valid()) {
+        const { state } = same.what;
+        refuse?.(
+          state === "declined"
+            ? `This request already asked the owner for exactly this, so they were not asked again. ${BECAME.declined}`
+            : `This request already made exactly this call, so it was not made again. ${BECAME[state]}`,
+        );
+        return false;
+      }
+      if (decision === "allow")
+        return settle(valid() || (!signal.aborted && options.goesOn?.()) ? "approved" : "over");
+      const summary = message
+        ? "(shown as a message)"
+        : details
+          ? describeAction(details, toolArgs, isOwnTool)
+          : shownArguments(toolArgs, isOwnTool);
+      const display: ShownCall = { summary: summary ?? "", ...(message && { message }) };
       const look = (): PluginApprovalScreen => {
-        const now = screen(message);
+        const now = screen(display);
         return now === "no_screen" && options.ownerReturns?.() ? "ready" : now;
       };
       const ready = this.#pending.has(session) ? "busy" : look();
@@ -438,10 +510,9 @@ export class PluginApprovals {
       if (!signal.aborted && ready !== "ready") return settle(ready);
       if (!valid()) return settle("over");
 
-      const safePlugin = sanitizeApprovalLine(plugin, "plugin");
-      const safeServer = sanitizeApprovalLine(server, "server");
-      const safeTool = sanitizeApprovalLine(tool.name, "tool");
-      const safeSummary = details ? describeAction(details, toolArgs) : summarizeArgs(toolArgs);
+      const safePlugin = shownLine(plugin, "plugin");
+      const safeServer = shownLine(server, "server");
+      const safeTool = shownLine(tool.name, "tool");
       const candidate: PluginMcpApproval = {
         state: "pending",
         taskId: scope.taskId,
@@ -450,17 +521,16 @@ export class PluginApprovals {
           Date.now() +
           (options.ownerReturns?.()
             ? RETURN_APPROVAL_LIFETIME_MS
-            : message
-              ? MESSAGE_APPROVAL_TTL_MS
+            : message || display.summary.length > SHORT_APPROVAL_SUMMARY
+              ? LONG_APPROVAL_TTL_MS
               : APPROVAL_TTL_MS),
         tool: "plugin_mcp_call",
         args: {
           plugin: safePlugin,
           server: safeServer,
           mcpTool: safeTool,
-          summary: safeSummary,
           destructive,
-          ...(message && { message }),
+          ...display,
         },
         reason: tainted
           ? destructive
@@ -470,21 +540,17 @@ export class PluginApprovals {
             ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
             : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
-      const parsedCard = pluginMcpApprovalSchema.safeParse(candidate);
-      const card: PluginMcpApproval = parsedCard.success
-        ? parsedCard.data
-        : pluginMcpApprovalSchema.parse({
-            ...candidate,
-            args: {
-              plugin: "plugin",
-              server: "server",
-              mcpTool: "tool",
-              summary: "(arguments redacted for approval display)",
-              destructive,
-              ...(message && { message }),
-            },
-            reason: `Plugin action requires owner approval (permission tier: ${permissionTier}).`,
-          });
+      if (same)
+        candidate.reason +=
+          same.what.state === "declined"
+            ? " You declined exactly this before, in the same request."
+            : " The same request already did exactly this once.";
+      if (acted.isOwnerSilent)
+        candidate.reason +=
+          " This comes from a check after the last reply. You have not said anything since.";
+      const card = pluginMcpApprovalSchema.safeParse(candidate).data;
+      if (!card || Buffer.byteLength(JSON.stringify(card)) > MAX_CARD_BYTES)
+        return settle("unshowable");
 
       const { threadGeneration } = scope;
       const about = {
@@ -499,7 +565,6 @@ export class PluginApprovals {
       };
       const others = this.cards(session, threadGeneration);
       const since = Date.now();
-      const matches = matchesOf(subject, message, toolArgs);
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
@@ -515,7 +580,7 @@ export class PluginApprovals {
         const lost = (): PluginApprovalOutcome | undefined => {
           if (!valid()) return "withdrawn";
           if (Date.now() >= card.expiresAt)
-            return screen(message) === "no_screen" && options.ownerReturns?.()
+            return screen(display) === "no_screen" && options.ownerReturns?.()
               ? "away"
               : "unanswered";
           const now = look();
@@ -571,6 +636,18 @@ export class PluginApprovals {
       });
       return settle(outcome);
     };
+    return Object.assign(authorize, {
+      forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),
+      followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown> }) {
+        const calls = madeEarlier(call);
+        const same = calls.findLast(({ what }) =>
+          shareOne(what.matches, [{ args: call.arguments }]),
+        );
+        if (same?.repeat === "unclear") return "ask" as const;
+        if (acted.isOwnerSilent) return "harmless" as const;
+        if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;
+      },
+    });
   }
 
   respond(command: DaemonApprovalCommand, owner: DaemonToolOwner | undefined, lookup: boolean) {

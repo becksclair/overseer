@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -22,8 +23,10 @@ import {
   awaitWithAbort,
   evaluatePluginToolPermission,
   isModelVisibleMcpTool,
+  type PortableMcpCallAuthorization,
   PortableMcpPool,
 } from "./portable-mcp-pool.ts";
+import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
 function buildMockMcpServer() {
@@ -101,7 +104,7 @@ function buildMockMcpServer() {
   return server;
 }
 
-function startMockMcpHttpServer() {
+function startMockMcpHttpServer(build = buildMockMcpServer) {
   let initializeCount = 0;
   let listToolsCount = 0;
   let callToolCount = 0;
@@ -133,7 +136,7 @@ function startMockMcpHttpServer() {
             sessions.set(id, transport!);
           },
         });
-        const mcp = buildMockMcpServer();
+        const mcp = build();
         await mcp.connect(transport);
       }
       return transport.handleRequest(req);
@@ -775,6 +778,67 @@ test("PortableMcpPool resolves host-side op:// references in non-OAuth headers v
     plane.close();
     ledger.close();
     http.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("while the owner is silent, only a tool that says it is harmless runs without a card", async () => {
+  const hints: Record<string, ToolAnnotations | undefined> = {
+    reads: { readOnlyHint: true },
+    stays_here: { destructiveHint: false, openWorldHint: false },
+    says_nothing: undefined,
+    leaves_out_the_world: { destructiveHint: false },
+    leaves_out_the_damage: { openWorldHint: false },
+    sends: { destructiveHint: false, openWorldHint: true },
+    destroys: { destructiveHint: true, openWorldHint: false },
+  };
+  using server = startMockMcpHttpServer(() => {
+    const mcp = new McpServer({ name: "hints", version: "1.0.0" });
+    for (const [name, annotations] of Object.entries(hints))
+      mcp.registerTool(name, { ...(annotations && { annotations }) }, () => ({ content: [] }));
+    return mcp;
+  });
+  const root = mkdtempSync(join(tmpdir(), "overseer-pool-"));
+  const [pluginsRoot, stateDirectory] = [join(root, "plugins"), join(root, "state")];
+  const ledger = new Ledger(":memory:");
+  const grants = new PortableMcpGrants(ledger.database);
+  const id = { plugin: "mock-bifrost", server: "bifrost" };
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+  });
+  /** The tools that run at once at this level. */
+  async function runAtOnce(permissionTier: PluginPermissionTier, limit: "harmless" | "low_risk") {
+    ledger.plugins.upsertInstallation({ plugin: id.plugin, enabled: true, permissionTier });
+    const free: string[] = [];
+    const authorize = Object.assign(
+      ({ tool, decision }: Parameters<PortableMcpCallAuthorization>[0]) => {
+        if (decision === "allow") free.push(tool.name);
+        return true;
+      },
+      { followUpLimit: () => limit },
+    );
+    for (const name of Object.keys(hints)) await pool.callTool(id, name, {}, { authorize });
+    return free;
+  }
+  try {
+    writeTestPlugin(pluginsRoot, server.url);
+    grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
+    expect(await runAtOnce("ask", "harmless")).toEqual(["reads"]);
+    for (const tier of ["allow_low_risk", "full_access"] as const)
+      expect(await runAtOnce(tier, "harmless")).toEqual(["reads", "stays_here"]);
+    // With an earlier run of the request behind it, full access counts as the level below it.
+    for (const tier of ["allow_low_risk", "full_access"] as const)
+      expect(await runAtOnce(tier, "low_risk")).toEqual([
+        "reads",
+        "stays_here",
+        "leaves_out_the_world",
+      ]);
+  } finally {
+    await pool.close();
+    ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

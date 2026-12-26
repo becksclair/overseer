@@ -24,7 +24,6 @@ import {
 const MAX_TOOL_ERROR_CODE_CHARS = 64;
 const MAX_TOOL_ERROR_MESSAGE_CHARS = 600;
 const MAX_SUBSCRIBE_ARGUMENTS_BYTES = 16_384;
-const MAX_APPROVAL_ARGUMENTS_SUMMARY_CHARS = 400;
 
 export const LIST_CONNECTOR_EVENTS_TOOL_NAME = "list_connector_events";
 export const LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME = "list_connector_event_subscriptions";
@@ -112,6 +111,8 @@ export type BindConnectorEventToolsOptions = {
   isPluginEnabled?: (plugin: string) => boolean;
   isCurrent: () => boolean;
   isTurnTainted: () => boolean;
+  /** Whether a follow-up of Overseer's own asks, with no word of the owner since the last reply. */
+  isOwnerSilent?: () => boolean;
   authorizePluginCall?: PortableMcpCallAuthorization;
 };
 
@@ -158,16 +159,6 @@ function toToolError(error: unknown): ConnectorEventToolError {
         .trim()
         .slice(0, MAX_TOOL_ERROR_MESSAGE_CHARS) || "Connector event operation failed.",
   };
-}
-
-function clampApprovalArgumentsSummary(args: Record<string, unknown>): string {
-  try {
-    const raw = JSON.stringify(args);
-    if (raw.length <= MAX_APPROVAL_ARGUMENTS_SUMMARY_CHARS) return raw;
-    return `${raw.slice(0, MAX_APPROVAL_ARGUMENTS_SUMMARY_CHARS - 3)}...`;
-  } catch {
-    return "(unserializable arguments)";
-  }
 }
 
 function parseSafeSummary(
@@ -247,6 +238,7 @@ export function bindConnectorEventTools(
     isPluginEnabled,
     isCurrent,
     isTurnTainted,
+    isOwnerSilent,
     authorizePluginCall,
   } = options;
 
@@ -270,7 +262,8 @@ export function bindConnectorEventTools(
     };
     const permissionDecision = evaluatePluginToolPermission(permissionTier, annotations);
     const tainted = isTurnTainted() || Boolean(params.untrustedSources?.length);
-    const requiresApproval = permissionDecision === "require_approval" || tainted;
+    const requiresApproval =
+      permissionDecision === "require_approval" || tainted || isOwnerSilent?.() === true;
     if (!requiresApproval) return undefined;
 
     if (!authorizePluginCall) {
@@ -293,6 +286,7 @@ export function bindConnectorEventTools(
           annotations,
         },
         arguments: params.safeSummaryArgs,
+        isOwnTool: true,
         permissionTier,
         decision: "require_approval",
         tainted,
@@ -455,8 +449,7 @@ export function bindConnectorEventTools(
           toolName: SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
           plugin: parsed.data.plugin,
           server: parsed.data.server,
-          // Place security-critical controls before bounded arguments so card truncation can never
-          // hide deliveryAction, hydrationMode, or attacker-crafted instructions.
+          // The security-critical controls come first, before arguments that can be long.
           safeSummaryArgs: {
             eventName: parsed.data.eventName,
             ...(parsed.data.deliveryAction !== undefined && {
@@ -470,7 +463,7 @@ export function bindConnectorEventTools(
             }),
             ...(parsed.data.ttlMs !== undefined && { ttlMs: parsed.data.ttlMs }),
             ...(parsed.data.arguments !== undefined && {
-              arguments: clampApprovalArgumentsSummary(parsed.data.arguments),
+              arguments: parsed.data.arguments,
             }),
           },
           signal: call.signal,

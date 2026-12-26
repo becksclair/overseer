@@ -135,24 +135,27 @@ export function requestedScopesForAuth(
   return cleaned.length > 0 ? cleaned.join(" ") : undefined;
 }
 
-export async function getPortableMcpOAuthStatus(
+/** The sign-in of a server, and when it ends if it cannot renew itself. */
+export async function readPortableMcpSignIn(
   stateDirectory: string,
   id: PortableMcpServerId,
   serverUrl: string,
   oauthDeclared: boolean,
   nowMs = Date.now(),
-): Promise<PortableMcpOAuthStatus> {
+): Promise<{ status: PortableMcpOAuthStatus; endsAtMs?: number }> {
   const stored = await readStoredState(storageFile(stateDirectory, id, serverUrl));
-  if (!stored?.tokens?.access_token) return oauthDeclared ? "disconnected" : "none";
-  if (stored.tokens.refresh_token) return "connected";
-  if (
-    typeof stored.tokens.expires_in === "number" &&
-    typeof stored.savedAtMs === "number" &&
-    stored.savedAtMs + stored.tokens.expires_in * 1000 <= nowMs
-  ) {
-    return "expired";
-  }
-  return "connected";
+  if (!stored?.tokens?.access_token) return { status: oauthDeclared ? "disconnected" : "none" };
+  const { refresh_token: renews, expires_in: seconds } = stored.tokens;
+  if (renews || typeof seconds !== "number" || typeof stored.savedAtMs !== "number")
+    return { status: "connected" };
+  const endsAtMs = stored.savedAtMs + seconds * 1000;
+  return { status: endsAtMs <= nowMs ? "expired" : "connected", endsAtMs };
+}
+
+export async function getPortableMcpOAuthStatus(
+  ...server: Parameters<typeof readPortableMcpSignIn>
+): Promise<PortableMcpOAuthStatus> {
+  return (await readPortableMcpSignIn(...server)).status;
 }
 
 /** Whether the owner's current sign-in to this server includes a scope. */

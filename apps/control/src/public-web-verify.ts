@@ -123,6 +123,16 @@ export type PublicWebVerifyOptions = {
   allowHttpForTests?: boolean;
 };
 
+export type PublicWebBinding = OperatorToolBinding & {
+  /**
+   * Whether the public web itself gave this address in the same request: a search found it, or it
+   * is a link on a page that was reached from one. Also for the next part of a page that was
+   * already loaded, which asks nobody anything. The words of a mail or of the assistant count for
+   * nothing here.
+   */
+  isOffered?(fetchArguments: unknown): boolean;
+};
+
 const publicWebSearchInputSchema = z.strictObject({
   query: z.string().trim().min(1).max(PUBLIC_WEB_MAX_QUERY_CHARS),
   maxResults: z.number().int().min(1).max(PUBLIC_WEB_MAX_SEARCH_RESULTS).optional(),
@@ -1030,6 +1040,8 @@ function extractTagName(tagInner: string): { closing: boolean; name: string } | 
 export function extractPlainTextFromHtml(
   html: string,
   baseUrl?: string,
+  /** Gets the address of each link that the text names. */
+  links: string[] = [],
 ): { title?: string; text: string } {
   const lower = html.toLowerCase();
   const out: string[] = [];
@@ -1114,7 +1126,10 @@ export function extractPlainTextFromHtml(
 
     if (baseUrl && tagInfo.name === "a") {
       if (tagInfo.closing) {
-        if (destination) out.push(" (" + destination + ")");
+        if (destination) {
+          out.push(" (" + destination + ")");
+          links.push(destination);
+        }
         destination = undefined;
       } else {
         destination = undefined;
@@ -1444,7 +1459,7 @@ function parseDuckDuckGoHtmlResults(html: string, maxResults: number): PublicWeb
  */
 export function createPublicWebVerifyBinding(
   options: PublicWebVerifyOptions = {},
-): OperatorToolBinding {
+): PublicWebBinding {
   if (options.braveSearchApiKey) {
     protectText(options.braveSearchApiKey);
   }
@@ -1473,6 +1488,11 @@ export function createPublicWebVerifyBinding(
     status: number;
   };
   const pages = new Map<string, WebPage>();
+  /** What a search found, and the links on pages that were reached from there. */
+  const offered = new Set<string>();
+  const offer = (urls: string[]) => {
+    for (const url of urls) offered.add(url);
+  };
   const maxExtractedTextBytes =
     options.maxExtractedTextBytes ?? (owner ? 16 * 1024 : PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES);
   const allowHttpForTests = options.allowHttpForTests === true;
@@ -1830,6 +1850,14 @@ export function createPublicWebVerifyBinding(
         validateRawArguments: true as const,
       },
     ],
+    isOffered(rawArgs) {
+      const { data } = fetchSchema.safeParse(rawArgs);
+      if (!data) return false;
+      const offset = "offset" in data ? data.offset : undefined;
+      return offset === undefined
+        ? offered.has(data.url)
+        : pages.get(data.url)?.nextOffset === offset;
+    },
     async invoke(name, rawArgs, call) {
       if (call.signal?.aborted) {
         return { kind: "denied", reason: "Public web lookup was aborted." };
@@ -1892,6 +1920,7 @@ export function createPublicWebVerifyBinding(
           if (options.searchBackend) {
             try {
               const out = await options.searchBackend(query, maxResults, signal);
+              offer(out.results.map(({ url }) => url));
               return {
                 kind: "untrusted",
                 source: PUBLIC_WEB_UNTRUSTED_SOURCE,
@@ -1917,6 +1946,7 @@ export function createPublicWebVerifyBinding(
           if ("denied" in searchResult) {
             return { kind: "denied", reason: searchResult.denied };
           }
+          offer(searchResult.results.map(({ url }) => url));
           return {
             kind: "untrusted",
             source: PUBLIC_WEB_UNTRUSTED_SOURCE,
@@ -1954,9 +1984,12 @@ export function createPublicWebVerifyBinding(
         const decodedBody = new TextDecoder("utf-8", { fatal: false }).decode(fetched.bytes);
         const isHtml =
           fetched.contentType === "text/html" || fetched.contentType === "application/xhtml+xml";
+        const links: string[] = [];
         const extracted = isHtml
-          ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined)
+          ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined, links)
           : { text: decodedBody.trim() };
+        // A page from elsewhere, such as one that a mail names, offers nothing.
+        if (offered.has(input.url)) offer([fetched.finalUrl, ...links]);
         return pageResult(fetched.finalUrl, {
           ...extracted,
           contentType: fetched.contentType,

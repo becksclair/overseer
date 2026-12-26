@@ -2583,6 +2583,137 @@ describe("strict owner-only security invariant", () => {
     expect(reachedUnderlying).toBe(0);
   });
 
+  test.each(["answers", "does not answer in time"])(
+    "a follow-up calls no number again that its request called (the phone %s)",
+    async (phone) => {
+      const control = new FakePhoneLineControl();
+      const place = control.placeCall.bind(control);
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings({}),
+        phoneLineControl: control,
+        researchSources: {},
+      });
+      const progress = { run: 0, additions: 0 };
+      const bind = () =>
+        orchestrator.bindOwnerTool({
+          sessionId: "owner-session",
+          isCurrent: () => true,
+          getPolicyContext: () => ({ trustTier: "owner" }),
+          progress: () => ({ ...progress }),
+        });
+      const call = (binding: ReturnType<typeof bind>, goal: string, more = {}) =>
+        binding.invoke(
+          placeOutboundPhoneErrandToolName,
+          {
+            mandate: { action: "status" },
+            goal,
+            venueName: "Kebab El Sol",
+            phoneNumber: KEBAB_NUMBER,
+            ...more,
+          },
+          { toolCallId: crypto.randomUUID() },
+        );
+      const request = bind();
+
+      // The phone refuses the first try, so nobody was called and it can be tried again.
+      control.placeCall = async () => ({
+        commandId: "refused",
+        ok: false,
+        error: "No signal",
+        timestamp: new Date().toISOString(),
+      });
+      expect(await call(request, "Confirm dinner")).toMatchObject({ reason: "No signal" });
+      progress.run += 1;
+      control.placeCall = async (number) => {
+        const ack = await place(number);
+        if (phone === "answers") return ack;
+        throw Object.assign(new Error("No answer"), { code: "command_timeout" });
+      };
+      await call(request, "Confirm dinner");
+      const { errandId } = orchestrator.pendingCalls()[0]!;
+
+      // Only the line holds this up, which is still in use.
+      const lineInUse = { reason: expect.stringContaining("pending call in progress") };
+      const again = "Ask whether dinner is still on";
+      expect(await call(request, again)).toMatchObject(lineInUse);
+      progress.run += 1;
+      const refused = {
+        kind: "unavailable",
+        reason: `No second call was placed. This request already has the errand ${errandId} for ${KEBAB_NUMBER}. If the owner asked for one more call to that number, place it with asksFor 'another'.`,
+      };
+      expect(await call(request, again)).toEqual(refused);
+      progress.additions += 1;
+      expect(await call(request, again)).toEqual(refused);
+      expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+      expect(await call(request, again, { asksFor: "another" })).toMatchObject(lineInUse);
+      expect(await call(bind(), again)).toMatchObject(lineInUse);
+    },
+  );
+
+  test("a follow-up calls nobody without a card while the owner has said nothing", async () => {
+    const control = new FakePhoneLineControl();
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({}),
+      phoneLineControl: control,
+      researchSources: {},
+    });
+    const progress = { run: 1, additions: 0, isOwnerSilent: true };
+    const shown: object[] = [];
+    let answer: string | undefined = "The owner chose not to go ahead.";
+    const bind = (isCardOffered = true) =>
+      orchestrator.bindOwnerTool({
+        sessionId: "owner-session",
+        isCurrent: () => true,
+        getPolicyContext: () => ({ trustTier: "owner" }),
+        progress: () => ({ ...progress }),
+        ...(isCardOffered && {
+          refusedOnCard: async (call) => {
+            shown.push(call);
+            return answer;
+          },
+        }),
+      });
+    const call = (binding: ReturnType<typeof bind>) =>
+      binding.invoke(
+        placeOutboundPhoneErrandToolName,
+        {
+          mandate: { action: "status" },
+          goal: "Confirm dinner",
+          venueName: "Kebab El Sol",
+          phoneNumber: KEBAB_NUMBER,
+          contextNotes: "Ask for Ana",
+          policy: { maxRetryAttempts: 3 },
+        },
+        { toolCallId: crypto.randomUUID() },
+      );
+    const request = bind();
+    // Whatever they say while it is on its way has not been read when it was decided on.
+    const placing = call(request);
+    progress.isOwnerSilent = false;
+    expect(await placing).toEqual({ kind: "unavailable", reason: answer });
+    progress.isOwnerSilent = true;
+    expect(await call(bind(false))).toMatchObject({ kind: "unavailable" });
+    expect(control.placeCalls).toEqual([]);
+
+    answer = undefined;
+    await call(request);
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+    const card = expect.arrayContaining([
+      { label: "Calls", value: `Kebab El Sol, ${KEBAB_NUMBER}` },
+      { label: "Goal", value: "Confirm dinner" },
+      { label: "Order and notes", value: "Ask for Ana" },
+      { label: "If nobody answers", value: expect.stringContaining("Up to 3 more calls") },
+    ]);
+    expect(shown).toEqual([card, card]);
+
+    // A call that the request already placed is refused without asking them.
+    progress.run += 1;
+    expect(await call(request)).toMatchObject({
+      reason: expect.stringContaining("No second call was placed"),
+    });
+    expect(shown).toHaveLength(2);
+  });
+
   test("bindOwnerTool hard-denies invocation in external_phone and owner_locked contexts even without policy wrapping", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({

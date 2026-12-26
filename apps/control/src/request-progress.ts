@@ -1,0 +1,64 @@
+/** How far a request has come: what counts as doing something for it again depends on that. */
+export type RequestProgress = {
+  /** How often Overseer has sent it back, for the rest of it or for another try. */
+  run: number;
+  /** How often the owner has added something to it. */
+  additions: number;
+  /**
+   * This run follows a reply, and no word of the owner has reached it since. Overseer started it by
+   * itself, so whatever that reply asked them is still open.
+   */
+  isOwnerSilent?: boolean;
+};
+
+/**
+ * Whether a request that stands at `now` would do again what it did `then`. Only an earlier run
+ * counts: within one run a call can be wanted twice, as in any request.
+ *
+ * `unasked`: the owner has said nothing since, so nobody wants it twice. `unclear`: they have, and
+ * only they know whether that asks for it again.
+ */
+export function repetition(
+  then: RequestProgress,
+  now: RequestProgress,
+): "unasked" | "unclear" | undefined {
+  if (then.run >= now.run) return;
+  return then.additions < now.additions ? "unclear" : "unasked";
+}
+
+/** What a request did, and how far it had come. */
+export class RequestRecord<T> {
+  constructor(
+    private readonly now: () => RequestProgress = () => ({ run: 0, additions: 0 }),
+    private readonly done: { what: T; at: RequestProgress }[] = [],
+  ) {}
+
+  /** The same record for work that this run starts, and that stays its work once it is over. */
+  forThisRun(): RequestRecord<T> {
+    const { run, isOwnerSilent = false } = this.now();
+    return new RequestRecord(() => ({ ...this.now(), run, isOwnerSilent }), this.done);
+  }
+
+  /** Nobody has asked for what this run does, so what leaves or destroys something needs a card. */
+  get isOwnerSilent(): boolean {
+    return this.now().isOwnerSilent === true;
+  }
+
+  add(what: T) {
+    this.done.push({ what, at: this.now() });
+  }
+
+  /** What an earlier run did, oldest first. */
+  earlier() {
+    const now = this.now();
+    return this.done.flatMap(({ what, at }) => {
+      const repeat = repetition(at, now);
+      return repeat ? [{ what, repeat }] : [];
+    });
+  }
+
+  /** What an earlier run did that nobody has asked for again. */
+  unasked(): T[] {
+    return this.earlier().flatMap(({ what, repeat }) => (repeat === "unasked" ? [what] : []));
+  }
+}

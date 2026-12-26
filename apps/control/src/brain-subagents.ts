@@ -32,7 +32,7 @@ import {
   type PluginSubagentRuntime,
   type PluginSubagentRuntimeOptions,
 } from "./plugin-subagent-runtime.ts";
-import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
+import { readPortableMcpSignIn, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
 import {
   awaitWithAbort,
   type PortableMcpCallAuthorization,
@@ -65,6 +65,7 @@ import {
   withoutWords,
   workerResultText,
   workerSourceSchema,
+  type WorkerPlace,
   type WorkerResult,
 } from "./worker-results.ts";
 import type { JobWorkers } from "./job-alerts.ts";
@@ -274,6 +275,8 @@ type CachedPluginInventoryEntry = {
   enabled: boolean;
   permissionTier: PluginPermissionTier;
   oauthStatus: PortableMcpOAuthStatus;
+  /** When the first of its sign-ins ends that cannot renew itself. */
+  signInEndsAtMs: number;
   skills: readonly { name: string; description?: string }[];
   mcpServers: readonly {
     name: string;
@@ -394,6 +397,8 @@ type LiveSubagent = {
   isDeliverable?: boolean;
   /** Its results go through `report_result`. */
   files: boolean;
+  /** The row of its last run, if it files results. */
+  runId?: number | undefined;
   turnLock: Promise<void>;
   closing: boolean;
   closingPromise?: Promise<void>;
@@ -480,12 +485,16 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
   };
 }
 
+/** What a worker may do is settled by the run that starts or prompts it. */
+const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
+  authorize?.forThisRun?.() ?? authorize;
+
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
   spawnedWith: PortableMcpCallAuthorization | undefined,
 ): PortableMcpCallAuthorization {
-  return async (invocation) => {
+  const authorize: PortableMcpCallAuthorization = async (invocation) => {
     const worker = live();
     const delegate = worker?.currentAuthorize ?? spawnedWith;
     if (!delegate) return invocation.decision === "allow";
@@ -497,6 +506,10 @@ function authorizeWorker(
       worker.awaitingApproval -= 1;
     }
   };
+  return Object.assign(authorize, {
+    followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
+  });
 }
 
 /**
@@ -507,6 +520,8 @@ function authorizeWorker(
 export class BrainSubagentCoordinator {
   readonly #options: BrainSubagentCoordinatorOptions;
   readonly #live = new Map<string, LiveSubagent>();
+  /** By request, the workers that its latest tool calls waited for. */
+  readonly #awaited = new Map<string, Set<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
@@ -614,6 +629,12 @@ export class BrainSubagentCoordinator {
     return !isPhoneCallSession(context) && this.#options.allowResults?.(voiceSessionId) === true;
   }
 
+  /** What a general worker of this session can read. It is told where the notes are. */
+  workerReads(voiceSessionId: string) {
+    const files = this.#filesResults(voiceSessionId, {});
+    return { files, notes: files && this.#options.notesFolder !== undefined };
+  }
+
   /** What a worker of the owner's private session is told on top of its own prompt. */
   #ownerRules(agentType: BrainSubagentType) {
     const reads = agentType === "general" ? [workerFilesRule(this.#options.notesFolder)] : [];
@@ -625,7 +646,25 @@ export class BrainSubagentCoordinator {
     if (live.pluginRuntime) return live.pluginRuntime.binding;
     return workerFiles(
       () => !live.closing && this.#options.allowResults?.(live.voiceSessionId) === true,
+      this.#options.notesFolder,
+      this.#noteUse(live),
     );
+  }
+
+  /** Records what comes of a call for the run that made it, however late that is known. */
+  #noteUse(live: LiveSubagent | undefined) {
+    const runId = live?.runId;
+    return (place: WorkerPlace, worked: boolean) => {
+      if (runId !== undefined) this.results.noteUse(runId, place, worked);
+    };
+  }
+
+  /** The same for the plugins of a worker that `live` returns once it has started. */
+  #notePluginUse(live: () => LiveSubagent | undefined) {
+    return () => {
+      const noteUse = this.#noteUse(live());
+      return (plugin: string, worked: boolean) => noteUse({ plugin }, worked);
+    };
   }
 
   /** The name of a plugin the worker read that is no longer installed and enabled. */
@@ -763,6 +802,33 @@ export class BrainSubagentCoordinator {
     return joinSources(records.map(({ agentId }) => this.#options.store.sourcesOf(agentId)));
   }
 
+  /** A tool call of this request returns only once these workers are done, or it is cut short. */
+  #waitsFor(taskId: string | undefined, agentIds: readonly string[]) {
+    if (taskId)
+      this.#awaited.set(taskId, new Set([...(this.#awaited.get(taskId) ?? []), ...agentIds]));
+  }
+
+  /** The tool call is back. It brought nothing of a worker that is still at work. */
+  #waited(taskId: string | undefined, agentIds: readonly string[]) {
+    const awaited = taskId && this.#awaited.get(taskId);
+    if (!awaited) return;
+    for (const id of agentIds) if (this.#live.get(id)?.activeRun) awaited.delete(id);
+  }
+
+  /**
+   * The workers whose results this request was just given, so that its answer is about to carry
+   * them. None while it still waits for one of them, which can take as long as an approval card.
+   */
+  awaited(taskId: string): ReadonlySet<string> {
+    const agentIds = this.#awaited.get(taskId) ?? new Set();
+    return [...agentIds].some((id) => this.#live.get(id)?.activeRun) ? new Set() : agentIds;
+  }
+
+  /** The request does something else first, or is over. Returns whether it had waited for any. */
+  goesOn(taskId: string): boolean {
+    return this.#awaited.delete(taskId);
+  }
+
   #notifyChanged(voiceSessionId: string): void {
     try {
       this.#options.onChanged?.(voiceSessionId);
@@ -785,13 +851,26 @@ export class BrainSubagentCoordinator {
 
   /**
    * Explicitly invalidate the read-only `listPlugins()` inventory cache (e.g. after plugin
-   * install/uninstall/enable/permission or OAuth state mutation). Never affects execution-time
-   * authorization, which always reads fresh state directly.
+   * install/uninstall/enable/permission or OAuth state mutation), and look again. Never affects
+   * execution-time authorization, which always reads fresh state directly.
    */
-  invalidatePluginInventory(): void {
+  invalidatePluginInventory(): Promise<void> {
     this.#pluginInventoryEpoch += 1;
     this.#pluginInventoryCache = undefined;
     this.#pluginInventoryInflight = undefined;
+    return this.lookAtPlugins();
+  }
+
+  /** Looks at the plugins in the background, so that the next turn finds them known. Never fails. */
+  async lookAtPlugins(): Promise<void> {
+    if (this.#closed) return;
+    const epoch = this.#pluginInventoryEpoch;
+    try {
+      await this.#resolvePluginInventory();
+    } catch {
+      // What an earlier look found may be over, and nothing would correct it.
+      if (epoch === this.#pluginInventoryEpoch) this.#pluginInventoryCache = undefined;
+    }
   }
 
   async #resolvePluginInventory(): Promise<readonly CachedPluginInventoryEntry[]> {
@@ -871,18 +950,20 @@ export class BrainSubagentCoordinator {
             const enabled = pluginEnabled(pkg, install);
             const permissionTier = install?.permissionTier ?? "allow_low_risk";
 
+            let signInEndsAtMs = Infinity;
             const servers = await Promise.all(
               pkg.components.mcpServers.map(async (server) => {
-                let oauthStatus: PortableMcpOAuthStatus = "none";
-                if (server.declaration.type === "streamable-http") {
-                  oauthStatus = await getPortableMcpOAuthStatus(
-                    this.#options.stateDirectory,
-                    { plugin: pkg.name, server: server.name },
-                    server.declaration.url,
-                    Boolean(server.declaration.auth),
-                    loadedAtMs,
-                  );
-                }
+                const { status: oauthStatus, endsAtMs = Infinity } =
+                  server.declaration.type === "streamable-http"
+                    ? await readPortableMcpSignIn(
+                        this.#options.stateDirectory,
+                        { plugin: pkg.name, server: server.name },
+                        server.declaration.url,
+                        Boolean(server.declaration.auth),
+                        loadedAtMs,
+                      )
+                    : { status: "none" as const };
+                signInEndsAtMs = Math.min(signInEndsAtMs, endsAtMs);
                 return {
                   name: server.name,
                   transport: server.declaration.type,
@@ -896,6 +977,7 @@ export class BrainSubagentCoordinator {
               enabled,
               permissionTier,
               oauthStatus: summarizeOAuthStatus(servers.map((s) => s.oauthStatus)),
+              signInEndsAtMs,
               skills: pkg.components.skills.map((s) =>
                 s.description ? { name: s.name, description: s.description } : { name: s.name },
               ),
@@ -930,9 +1012,9 @@ export class BrainSubagentCoordinator {
           invalidationEpoch: preEpoch,
           entries,
         };
-        if (stable && ttlMs > 0) {
-          this.#pluginInventoryCache = snapshot;
-        }
+        // Something changed during this look, so an earlier one is out of date as well.
+        if (this.#pluginInventoryEpoch === preEpoch)
+          this.#pluginInventoryCache = stable && ttlMs > 0 ? snapshot : undefined;
         return snapshot;
       }
 
@@ -949,6 +1031,25 @@ export class BrainSubagentCoordinator {
         this.#pluginInventoryInflight = undefined;
       }
     }
+  }
+
+  /**
+   * The plugins that a worker started from the owner's conversation can use: installed, enabled,
+   * and signed in where they need it. It never waits. It takes the packages and sign-ins from the
+   * last look, or names none if there is no valid one, and looks again for the next time.
+   */
+  usablePlugins(): string[] {
+    void this.lookAtPlugins();
+    const now = this.#options.now?.() ?? Date.now();
+    return (this.#pluginInventoryCache?.entries ?? [])
+      .filter(
+        ({ pkg, oauthStatus, signInEndsAtMs }) =>
+          pluginEnabled(pkg, this.#options.stateStore.getInstallation(pkg.name)) &&
+          portablePluginAvailableInSession(pkg) &&
+          oauthStatus !== "disconnected" &&
+          signInEndsAtMs > now,
+      )
+      .map(({ pkg }) => pkg.name);
   }
 
   /** Live catalog of discovered plugins merged with SQLite state, OAuth status, and active workers. */
@@ -1115,7 +1216,7 @@ export class BrainSubagentCoordinator {
   }
 
   async closeForPlugin(pluginName: string): Promise<void> {
-    this.invalidatePluginInventory();
+    void this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
@@ -1123,7 +1224,7 @@ export class BrainSubagentCoordinator {
   }
 
   async closeAllPluginSubagents(): Promise<void> {
-    this.invalidatePluginInventory();
+    void this.invalidatePluginInventory();
     this.#allPluginsCloseEpoch += 1;
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.length > 0);
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
@@ -1134,7 +1235,7 @@ export class BrainSubagentCoordinator {
     if (this.#closed) return;
     this.#closed = true;
     this.#unsubscribe();
-    this.invalidatePluginInventory();
+    void this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
     await Promise.all(all.map((entry) => this.#closeLive(entry, true)));
@@ -1376,7 +1477,7 @@ export class BrainSubagentCoordinator {
             threadGeneration,
             parsed.data,
             call.toolCallId,
-            params.authorizePluginCall,
+            forWorker(params.authorizePluginCall),
             call.signal,
             sessionContext,
             params.taskId,
@@ -1401,7 +1502,7 @@ export class BrainSubagentCoordinator {
             threadGeneration,
             parsed.data,
             call.toolCallId,
-            params.authorizePluginCall,
+            forWorker(params.authorizePluginCall),
             call.signal,
             sessionContext,
             params.taskId,
@@ -1419,6 +1520,7 @@ export class BrainSubagentCoordinator {
             call.toolCallId,
             call.signal,
             sessionContext,
+            params.taskId,
             call.ownerAdded,
           );
         }
@@ -1611,6 +1713,7 @@ export class BrainSubagentCoordinator {
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
           authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
         });
         if (isSpawnInvalidated()) {
@@ -1711,8 +1814,10 @@ export class BrainSubagentCoordinator {
         };
       }
 
+      this.#waitsFor(taskId, [agentId]);
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
       await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+      this.#waited(taskId, [agentId]);
       const record = this.#options.store.get(agentId);
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -1885,8 +1990,10 @@ export class BrainSubagentCoordinator {
       };
     }
 
+    this.#waitsFor(taskId, [live.agentId]);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+    this.#waited(taskId, [live.agentId]);
     const record = this.#options.store.get(live.agentId);
     if (!record)
       return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -2044,6 +2151,7 @@ export class BrainSubagentCoordinator {
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
           authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          noteUse: this.#notePluginUse(() => liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
         });
@@ -2118,6 +2226,7 @@ export class BrainSubagentCoordinator {
     callId: string,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
+    taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
     const targets = [...new Set(input.targets)];
@@ -2142,6 +2251,7 @@ export class BrainSubagentCoordinator {
       validIds.push(id);
     }
 
+    this.#waitsFor(taskId, validIds);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     const running = validIds
       .map((id) => this.#live.get(id))
@@ -2169,6 +2279,7 @@ export class BrainSubagentCoordinator {
         }
       }
     }
+    this.#waited(taskId, validIds);
 
     const records = validIds
       .map((id) => this.#options.store.get(id))
@@ -2211,6 +2322,7 @@ export class BrainSubagentCoordinator {
         ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
         : request;
     const runId = live.files ? this.results.begin(live, details) : undefined;
+    live.runId = runId;
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding

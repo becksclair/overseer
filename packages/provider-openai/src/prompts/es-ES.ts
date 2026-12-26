@@ -328,7 +328,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     retrying:
       "El primer intento no terminó, así que se está reintentando. Todavía no hay resultado. Dilo solo si pregunta cómo va.",
     finishing:
-      "Ha vuelto una primera respuesta que solo cubre parte de lo pedido y la parte que falta se está buscando ahora. Espera al resultado completo antes de contarle nada.",
+      "Ha vuelto una primera respuesta. Una comprobación automática cree que puede faltarle parte de lo pedido, así que se está revisando otra vez. Espera al resultado completo antes de contarle nada.",
     questionPrompt: ({ prompt, choices }) =>
       `El trabajo no puede seguir hasta que responda a esto. Pregúntaselo de forma natural, con tus propias palabras${
         choices.length > 0 ? ", metiendo las opciones en la pregunta" : ""

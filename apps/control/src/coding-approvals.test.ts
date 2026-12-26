@@ -5,6 +5,7 @@ import type { ToolIntentJudge } from "@overseer/provider-openai";
 import type { CodingWorkerBinding } from "@overseer/t3-operator";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
+import type { RequestProgress } from "./request-progress.ts";
 import { createControlService } from "./service.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
@@ -27,6 +28,7 @@ async function fixture(
     text?: string;
     /** As in the running daemon, the request stays the owner's while their app is away. */
     isKept?: boolean;
+    progress?: RequestProgress;
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
@@ -129,7 +131,19 @@ async function fixture(
     }),
   );
   expect((await next((f) => f.commandId === "request")).type).toBe("command");
-  const tools = service.bindOperatorTools(active!, "user", Promise.resolve(true), () => !!active)!;
+  const { progress } = options;
+  const tools = service.bindOperatorTools(
+    active!,
+    "user",
+    Promise.resolve(true),
+    () => !!active,
+    undefined,
+    undefined,
+    false,
+    false,
+    undefined,
+    progress && { progress: () => progress },
+  )!;
   return {
     tools,
     effects,
@@ -282,6 +296,26 @@ test("a clean job spends automatic approval before a worker result and repeated 
   await f.decide(card.approvalId, "repeat", "deny");
   expect(await repeat).toMatchObject({ kind: "denied" });
   expect(f.effects).toEqual(["launch", instruction]);
+});
+
+test.each([
+  ["declined", "they declined it"],
+  ["unanswered", "they did not answer the card"],
+  ["not asked", "they were not asked"],
+])("a job refused in a follow-up says what became of the question (%s)", async (outcome, said) => {
+  await using f = await fixture({
+    cards: outcome !== "not asked",
+    progress: { run: 1, additions: 0, isOwnerSilent: true },
+  });
+  using clock = spyOn(Date, "now");
+  const job = f.tools.invoke("delegate_coding", { task: instruction }, { toolCallId: "job" });
+  if (outcome !== "not asked") {
+    const { approvalId, expiresAt } = await f.card();
+    if (outcome === "declined") await f.decide(approvalId, "job", "deny");
+    else clock.mockReturnValue(expiresAt);
+  }
+  expect(await job).toMatchObject({ kind: "denied", reason: expect.stringContaining(said) });
+  expect(f.effects).toEqual([]);
 });
 
 test("a stale stop decision cannot change the outstanding job or queue a later interrupt", async () => {

@@ -99,6 +99,26 @@ test("a retry of the same request saves one reminder", () => {
   expect(clock.list().reminders).toHaveLength(3);
 });
 
+test("one more with the same title and time is not said to be saved", () => {
+  const { clock, save } = open();
+  save(vet);
+  const another = { ...vet, asksFor: "another" };
+  expect(save(another, "voice:2")).toEqual({
+    kind: "denied",
+    reason:
+      'Nothing more was saved. They already have "Call the vet" for Thursday, 3 January 2030 at ' +
+      "18:00, and two with the same title and time are kept as one. A second one needs another " +
+      "title or another time.",
+  });
+  expect(clock.list().reminders).toHaveLength(1);
+
+  // What the refusal names does make a second one, and a retry of that is no further one.
+  const minuteLater = { ...another, dueAt: "2030-01-03T18:01:00+01:00" };
+  expect(save(minuteLater, "voice:3")).toMatchObject({ saved: true });
+  expect(save(minuteLater, "voice:3")).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toHaveLength(2);
+});
+
 test("a paused twin does not count as saved", () => {
   const { clock, save } = open();
   save(vet);

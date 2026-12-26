@@ -561,7 +561,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     retrying:
       "The first try at this did not finish, so it is being tried again. There is no result yet. Say so only if she asks how it is going.",
     finishing:
-      "A first answer came back covering only part of what she asked, and the missing part is being looked up now. Wait for the whole result before telling her any of it.",
+      "A first answer came back. An automatic check thinks that part of what she asked may be missing from it, so it is being looked at once more. Wait for the whole result before telling her any of it.",
     questionPrompt: ({ prompt, choices }) =>
       `The work cannot go on until she answers this. Ask her conversationally, in your own words${
         choices.length > 0 ? ", with the choices folded into the question" : ""

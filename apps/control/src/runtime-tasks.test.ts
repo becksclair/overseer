@@ -2706,7 +2706,7 @@ describe("sending work back to the operator", () => {
         { asked: ["Count the files and name the branch"], reply: "Two hundred files" },
       ]);
       const rest = operator.actions[1] as Extract<OperatorAction, { kind: "prompt" }>;
-      expect(rest.text).toContain("left out part");
+      expect(rest.text).toContain("may be missing from it");
       await until(() => openAiRealtime.outputs.length === 1);
       expect(openAiRealtime.outputs[0]).toMatchObject({ output: { status: "finishing" } });
       expect(types()).not.toContain("TaskCompleted");

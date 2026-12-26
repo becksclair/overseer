@@ -37,6 +37,7 @@ async function call(look: { name: string; args: object }) {
     operators: new FakeOperatorManager(new FakeOperator()),
     authenticate: () => ({ kind: "admin" }),
     brainSubagents: {
+      lookAtPlugins: async () => {},
       listPlugins: async () => [],
       workerResults: () => [],
       bind: () => undefined,

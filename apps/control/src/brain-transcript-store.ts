@@ -15,7 +15,7 @@ import {
   parseSources,
   recordSources,
 } from "./source-labels.ts";
-import { splitVoiceNote } from "./voice-note.ts";
+import { splitVoiceNote, withoutMark } from "./voice-note.ts";
 
 type Transaction = <T>(operation: () => T) => T;
 
@@ -167,6 +167,18 @@ export class BrainTranscriptStore {
     return () => this.#listeners.delete(listener);
   }
 
+  /** Whether this Brain thread has taken a request. Its setup alone is recorded too. */
+  hasTurns({ voiceSessionId, threadGeneration }: BrainCaptureScope): boolean {
+    return (
+      this.#database
+        .query<{ found: 1 }, [string, number]>(
+          `SELECT 1 AS found FROM brain_transcript_entries
+           WHERE voice_session_id = ? AND thread_generation = ? AND kind = 'admission' LIMIT 1`,
+        )
+        .get(voiceSessionId, threadGeneration) !== null
+    );
+  }
+
   /**
    * Up to `limit` rows of one generation after `afterSequence`, in sequence order, by what the owner
    * wants kept out of memory now.
@@ -223,12 +235,12 @@ export class BrainTranscriptStore {
     const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
     const sources = record.capture?.sources ?? [];
     // What was left for the voice is no part of what was said here. The record keeps it.
+    const reply =
+      record.capture?.role === "assistant" &&
+      splitVoiceNote(record.capture.text, voiceSessionId).text;
     const said = record.capture && {
       ...record.capture,
-      text:
-        record.capture.role === "assistant"
-          ? splitVoiceNote(record.capture.text, voiceSessionId).text
-          : record.capture.text,
+      text: reply === false ? record.capture.text : withoutMark(reply),
     };
     // Without its label, memory would take what someone else said for the assistant's own knowledge.
     const capture =

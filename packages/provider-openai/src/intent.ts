@@ -1346,11 +1346,12 @@ export type ReplyJudge = (
   owner?: UsageOwner,
 ) => Promise<"complete" | "partial">;
 
+/** What waits for the user counts as given: a reply that asks her something is right to end there. */
 const REPLY_CHOICES = [
   {
     value: "complete",
     description:
-      "The reply gives every result the user wanted. A result counts as given when the reply states it, says it could not be done or found, or asks the user something it needs first",
+      "The reply gives every result the user wanted. A result counts as given when the reply states it, says it could not be done or found, or asks or waits for the user where it needs her first",
   },
   {
     value: "partial",
@@ -1371,7 +1372,7 @@ export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
         [
           {
             role: "developer",
-            text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there. How she wanted the work done (asking her first, waiting, an order of steps) is not a result, and neither is small talk. A count can be just a number, including 0. Check each requested result separately.",
+            text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there. How she wanted the work done (such as an order of steps) is not a result, and neither is small talk. A count can be just a number, including 0. Check each requested result separately. An action that she wants to approve first, or that needs a choice or a detail from her, is taken care of once the reply has shown it to her or asked her.",
           },
           ...asked.map((text) => ({ role: "user" as const, text })),
           // A reply that was all for the voice has nothing of its own.
