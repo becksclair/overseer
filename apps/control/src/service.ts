@@ -8705,6 +8705,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.cutOff(sessionId, taskId, since),
     approvedSince: (...of: Parameters<typeof pluginApprovals.approvedSince>) =>
       pluginApprovals.approvedSince(...of),
+    waitingCards: (sessionId: string, taskId: string) =>
+      pluginApprovals.waitingFor(sessionId, taskId),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),

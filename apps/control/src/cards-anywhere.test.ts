@@ -736,7 +736,7 @@ describe("a request that ended after its worker had sent a file", () => {
       const told = await next(where);
       expect(told.match(SENT)).toHaveLength(1);
       expect(told).toContain("What was done by then stays done.");
-      expect(told).toContain("The brain's provider returned an error");
+      expect(told).toContain("The AI service that was doing it reported an error");
       expect(told.includes("spawn_agent (ended)")).toBe(where === "tablet");
       expect(await next(where, "Thanks")).not.toMatch(SENT);
     });
@@ -789,7 +789,7 @@ describe("a request that ended after its worker had sent a file", () => {
     const { text } = work.requests.at(-1)!;
     const opened = text.slice(text.lastIndexOf('"role":"tool"')).replaceAll("\\", "");
     expect(opened.match(SENT)).toHaveLength(1);
-    expect(opened).toContain("The brain's provider returned an error");
+    expect(opened).toContain("The AI service that was doing it reported an error");
   });
 
   test("that failed: a phone call with somebody else hears nothing of it", async () => {
@@ -818,10 +818,15 @@ describe("a request that ended after its worker had sent a file", () => {
         const told = await tell(table);
         expect(told).toContain("The work ended before you had finished it.");
         expect(told).not.toContain(" approved ");
+        expect(told).toContain("A worker of it is still at work");
+        expect(told).toContain("has waited for the owner");
       }
       desk.approve(card);
       await until(() => work.received.length > 0);
-      expect(await tell(table, "And then?")).toContain("The call is under way.");
+      const then = await tell(table, "And then?");
+      expect(then).toContain("The call is under way.");
+      expect(then).toContain("A worker of it is still at work");
+      expect(then).not.toContain("has waited for the owner");
       expect(await tell(table, "And now?")).not.toContain("Send this file");
       answer();
       await ended();
@@ -835,7 +840,10 @@ describe("a request that ended after its worker had sent a file", () => {
     expect(await tell(table)).toContain("Send this file");
     desk.approve(card, "deny");
     await ended();
-    expect(await tell(table, "And now?")).not.toContain("Send this file");
+    // She was told that the card waits and that a worker is still at it.
+    const now = await tell(table, "And now?");
+    expect(now).toContain("Send this file");
+    expect(now).not.toMatch(/has waited for the owner|still at work/u);
     expect(await tell(table, "Thanks")).not.toContain("Send this file");
   });
 });

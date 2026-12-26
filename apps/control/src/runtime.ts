@@ -140,6 +140,7 @@ import {
 } from "./context-pointer-peek.ts";
 import {
   computePointerIndexDelta,
+  CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   pointerSources,
   saysUnknown,
   pointersToldInIndex,
@@ -174,6 +175,7 @@ import {
   readSaidElsewhere,
   readTypedElsewhere,
   signedOnly,
+  wasSent,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import {
@@ -247,6 +249,7 @@ import {
   voiceTurnId,
   voiceTurnLeg,
   type VoiceSettings,
+  type LateOutcomeCandidate,
   type SessionCall,
   areNamed,
   asCarried,
@@ -290,7 +293,7 @@ import {
   driverOf,
   type OperatorDriver,
 } from "./operator-drivers.ts";
-import { isForegroundSelection } from "@overseer/brain-operator";
+import { BRAIN_FAILURES, isForegroundSelection } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
@@ -417,7 +420,7 @@ import {
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
-import { endedSince } from "./ended-work.ts";
+import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
@@ -677,6 +680,11 @@ type CallSurroundings = {
 const LAST_WORDS_WAIT_MS = 1_000;
 /** How long a daemon that stops waits for the verdict on words that nobody could judge later. */
 const STOP_LAST_WORDS_WAIT_MS = 5_000;
+/**
+ * How long a check of what was said on the phone keeps the session from another call. After that,
+ * the words are lost if another call takes it.
+ */
+const PHONE_CHECK_LIMIT_MS = 30_000;
 /** A lookup beside a worker is mostly done by then. A card or a phone errand is not. */
 const SLOW_TOOL_CALL_MS = 3_000;
 const WAITS_FOR_WORKERS: ReadonlySet<string> = new Set([
@@ -1466,7 +1474,9 @@ function promptAction(
  */
 function spokenFailureReason(message: string, locale?: VoiceLocale): string {
   const prompts = controlPrompts(locale);
-  if (message === "The operator finished without a reply") return prompts.failureWithoutAnswer;
+  for (const [cause, text] of Object.entries(BRAIN_FAILURES))
+    if (message === text) return prompts.brainFailures[cause as keyof typeof BRAIN_FAILURES];
+  if (message === "The operator finished without a reply") return prompts.brainFailures.noReply;
   if (/^T3 run \w+$/u.test(message) || !message.trim()) return prompts.failureWithoutReason;
   return message.trim().slice(0, 300);
 }
@@ -1604,10 +1614,6 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
     commandId: action.commandId,
   };
 }
-
-/** Work that ended as cancelled although its owner did not cancel it. */
-const STOPPED_BY_ITSELF =
-  "This stopped before it was finished, for example because Overseer restarted. Part of it may already be done, so check before you ask again.";
 
 /** What was asked for did not happen, or may not have. */
 const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
@@ -2104,6 +2110,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
+    /** The call was given at its start what had ended by this event. Analysis Mode keeps it. */
+    givenThrough?: number;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -2314,6 +2322,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             timeZone: options.ownerClock?.timeZone,
             // To compare them with those of the failures.
             withSeconds: failed !== undefined,
+            waitingCards: service.waitingCards,
           },
           told,
         );
@@ -4092,17 +4101,64 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.openAiRealtime?.isPrivateHandoff?.(sessionId) ||
       analysisCoordinator?.isActive(sessionId),
     );
+  /** Only for the owner: a caller on the line hears nothing of their work. */
   const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
-    if (privateVoiceSession(input.voiceSessionId)) return;
+    const { voiceSessionId } = input;
+    if (privateVoiceSession(voiceSessionId) || sessionTrustTier(voiceSessionId) !== "owner") return;
     try {
-      service.tryAutomaticLateOutcomeReentry(input);
+      if (!service.tryAutomaticLateOutcomeReentry(input)) tellCallUp(input);
     } catch (error) {
       options.onError?.(error);
     }
   };
 
+  /**
+   * The app speaks a late result only if nobody has said anything since the call that it is from.
+   * Otherwise the call that is up now hears of it as news, at the next pause.
+   */
+  const tellCallUp = ({
+    voiceSessionId,
+    candidateId,
+    taskId: ended,
+  }: Pick<LateOutcomeCandidate, "voiceSessionId" | "candidateId" | "taskId">) => {
+    const connection = openAiConnections.get(voiceSessionId);
+    const candidate = ledger.lateOutcomeCandidate(candidateId);
+    const commandId = ledger.delegationForTask(voiceSessionId, ended)?.commandId;
+    const binding = ledger.operatorGeneration(voiceSessionId);
+    if (
+      // One that waits for its media may never go on, and gets this when it does.
+      connection?.state !== "ready" ||
+      candidate?.state !== "hidden" ||
+      candidate.expectedThreadGeneration !== binding?.threadGeneration ||
+      candidate.expectedContextEpoch !== binding.contextEpoch ||
+      !commandId ||
+      ledger.isAskedByCaller(commandId) ||
+      // What the owner cancelled is no news to them.
+      ledger.taskCancelRequested(voiceSessionId, ended)
+    )
+      return;
+    const { earlierWorkEnded } = controlPrompts(sessionLocale(voiceSessionId));
+    const work = {
+      request: ledger.taskDispatchForCommand(commandId)?.instruction ?? "",
+      outcome: candidate.information,
+    };
+    const isTold = options.openAiRealtime?.noteWatch?.({
+      voiceSessionId,
+      providerSessionId: connection.providerSessionId,
+      key: `earlier-work:${ended}`,
+      brief: earlierWorkEnded(work),
+      sources: recordedSources(ledger.database, voiceSessionId, ended),
+      restsOn: { tasks: [ended] },
+      bare: true,
+      toSay: () => earlierWorkEnded(work, true),
+    });
+    if (isTold) ledger.presentedLateOutcome(candidateId);
+  };
+
   const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {
+    const givenThrough = openAiConnections.get(sessionId)?.givenThrough ?? 0;
     for (const candidate of ledger.hiddenLateOutcomeReentries(sessionId)) {
+      if (candidate.terminalEventSequence <= givenThrough) continue;
       const closedCall = closedOpenAiCalls.get(candidate.providerSessionId);
       if (!closedCall) continue;
       const { providerSessionId: _providerSessionId, ...rest } = candidate;
@@ -4150,6 +4206,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       "forVoice" in event.payload ? event.payload.forVoice : undefined,
     );
 
+  /**
+   * Why work has no result, for a later call to hear. Only the owner's own call hears it, about what
+   * they asked for themself, and only if the sources of the work are named. Without a reason it is
+   * still told that the work ended.
+   */
+  const lateReason = (event: EventEnvelope): string | undefined => {
+    if (event.type !== "TaskFailed" && event.type !== "TaskCancelled") return;
+    const { sessionId, commandId } = event;
+    if (!commandId || !isPrivateConversation(sessionId) || ledger.isAskedByCaller(commandId))
+      return;
+    const isStopped = event.type === "TaskCancelled";
+    if (
+      (isStopped || wasSent(event.payload)) &&
+      !areNamed(recordedSources(ledger.database, sessionId, event.taskId!))
+    )
+      return;
+    if (isStopped) return event.payload.reason;
+    const { code, message } = event.payload;
+    // Another driver passes on the text of the error, which can be anything.
+    return code === "operator_failed" && ledger.operatorGeneration(sessionId)?.driver !== "brain"
+      ? "An error stopped it. The conversation has the text of the error."
+      : message;
+  };
+
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
     showResultNote(event);
@@ -4157,23 +4237,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
     const closedCall = closedOpenAiCalls.get(delegation.providerSessionId);
-    ledger.createLateOutcomeCandidate({
-      candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
-      voiceSessionId: delegation.sessionId,
-      delegationId: delegation.delegationId,
-      taskId: delegation.taskId,
-      terminalEventSequence: delegation.terminalEventSequence,
-      expectedThreadGeneration: binding.threadGeneration,
-      expectedContextEpoch: binding.contextEpoch,
-      // V1 has no provider/model classification authority. Generic delegated operator work uses
-      // the broad existing research class; compile/search producers remain explicit core callers.
-      outcomeKind: "research",
-      originCallExpired: true,
-      originEventSequence:
-        originEventSequence ??
-        closedCall?.originEventSequence ??
-        Math.max(1, delegation.terminalEventSequence - 1),
-    });
+    ledger.createLateOutcomeCandidate(
+      {
+        candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
+        voiceSessionId: delegation.sessionId,
+        delegationId: delegation.delegationId,
+        taskId: delegation.taskId,
+        terminalEventSequence: delegation.terminalEventSequence,
+        expectedThreadGeneration: binding.threadGeneration,
+        expectedContextEpoch: binding.contextEpoch,
+        // V1 has no provider/model classification authority. Generic delegated operator work uses
+        // the broad existing research class; compile/search producers remain explicit core callers.
+        outcomeKind: "research",
+        originCallExpired: true,
+        originEventSequence:
+          originEventSequence ??
+          closedCall?.originEventSequence ??
+          Math.max(1, delegation.terminalEventSequence - 1),
+      },
+      lateReason(event),
+    );
     // A provider call may expire while the owning control client remains on the
     // exact active session/binding. Claim and deliver only under that fence;
     // otherwise the hidden candidate remains available to explicit retrieval.
@@ -4508,6 +4591,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.endTask(task, settle);
   };
 
+  /** Nobody is on the call any more, whether it hung up or its line died. */
+  const isOver = ({ state, isLineDead }: OpenAiConnection) => state === "closed" || isLineDead;
+
   /**
    * The phone line names a session for each call. If an app call and a phone call ever shared one,
    * what is still to come of the words of the first would be taken for words of the second: the gate
@@ -4516,8 +4602,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const assertNoOtherCall = (sessionId: string, channel: SessionChannel) => {
     const connection = openAiConnections.get(sessionId);
     if (!connection || connection.isPhoneCall === (channel === "phone_call")) return;
-    const isOver = connection.state === "closed" || connection.isLineDead;
-    if (isOver && !lastWords.has(sessionId)) return;
+    if (isOver(connection) && !lastWords.has(sessionId)) return;
     throw new Error(
       `${connection.isPhoneCall ? "A phone" : "An app"} call on this session is not over yet`,
     );
@@ -8630,6 +8715,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     locale: personaLanguage(persona),
                     timeZone: callDevice?.timeZone ?? options.ownerClock?.timeZone,
                     allowOutside,
+                    waitingCards: service.waitingCards,
                   });
                 } catch (error) {
                   // The call starts without it.
@@ -8644,7 +8730,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // then, with what is recorded for it.
               let captured = {
                 request: snapshotRequest,
-                ...ledger.captureContextSnapshot(snapshotRequest, later),
+                ...ledger.captureContextSnapshot(snapshotRequest, later, lateReason),
               };
               // The snapshot lists dialogue newest first. The age of what was last said on a call tells
               // a reconnect from a new call.
@@ -8803,7 +8889,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   snapshotId: `openai-startup:${crypto.randomUUID()}`,
                   connectionEpoch: owner.connectionEpoch,
                 };
-                captured = { request, ...ledger.captureContextSnapshot(request, later) };
+                captured = {
+                  request,
+                  ...ledger.captureContextSnapshot(request, later, lateReason),
+                };
                 if (ownerBriefing && ambient)
                   ownerBriefing = ownerBriefingBuilder.refresh(
                     ambient,
@@ -9069,6 +9158,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
+              if (!analysisSwap)
+                connection.givenThrough = captured.snapshot.capturedThroughSequence;
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
               if (
@@ -9126,9 +9217,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (resolvedSessionChannel !== "phone_call" && analysisSwap !== "enter")
                 updatePointerIndex(sessionId);
-              if (analysisSwap === "exit") {
+              if (analysisSwap !== "enter")
                 drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
-              }
               if (sessionTrustTier(sessionId) === "owner") {
                 if (
                   intent?.connectionEpoch === connectionEpoch &&
@@ -9828,7 +9918,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       onWrapUpComplete: (
         { errandId, outcome, ownerChatPosted },
-        { originatingSessionId: id, originatingGeneration, createdAt },
+        { originatingSessionId: id, originatingGeneration, createdAt, summary },
       ) => {
         try {
           if (
@@ -9841,8 +9931,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             parentSessionId: id,
             kind: "phone_call",
             refId: errandId,
-            title: "Outbound phone errand",
-            summary: "Phone errand wrap-up: " + outcome.status,
+            // The post in the chat is kept out of memory, so nothing else tells her how it ended.
+            title: `Phone errand: ${outcome.venueName}`,
+            summary: summary.slice(0, 4 * CONTEXT_POINTER_MAX_SUMMARY_CHARS),
             state:
               outcome.status === "failed" || outcome.status === "unanswered"
                 ? "failed"
@@ -13673,6 +13764,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const prior = phoneTurnQueues.get(turn.voiceSessionId) ?? Promise.resolve();
     const next = prior.then(async () => {
       const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
+      // The passphrase opens the call it was said on, never the next one on this session.
+      const isCallOn = () => {
+        const connection = openAiConnections.get(turn.voiceSessionId);
+        return (
+          connection?.providerSessionIds?.has(turn.providerSessionId) === true &&
+          (!isOver(connection) || connection.pendingMediaReplacement === true)
+        );
+      };
       const isSameLiveCall = () =>
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
@@ -13686,7 +13785,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         capturedEntry.gate.authState === "owner_locked" &&
         !ledger.hasEvent(turnId)
       ) {
-        const authResult = await capturedEntry.gate.handleCallerUtterance(turn.text);
+        const authResult = await capturedEntry.gate.handleCallerUtterance(turn.text, isCallOn);
         // Any turn spoken while `owner_locked` MUST stay redacted even if an interleaved unlock
         // completed ahead of it in the gate's serial queue.
         sanitizedText = lockedAtEnqueue ? REDACTED_PASSPHRASE_MARKER : authResult.sanitizedText;
@@ -13756,7 +13855,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
     });
     phoneTurnQueues.set(turn.voiceSessionId, tracked);
-    awaitLastWords(turn.voiceSessionId, turn.providerSessionId, tracked);
+    const limit = Promise.withResolvers<void>();
+    const timer = setTimeout(() => {
+      options.onError?.(
+        new Error("What was said on a phone call is still being checked for the passphrase"),
+      );
+      limit.resolve();
+    }, PHONE_CHECK_LIMIT_MS);
+    void tracked.then(() => clearTimeout(timer));
+    awaitLastWords(
+      turn.voiceSessionId,
+      turn.providerSessionId,
+      Promise.race([tracked, limit.promise]),
+    );
     return next;
   };
 

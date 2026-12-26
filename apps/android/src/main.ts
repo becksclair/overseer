@@ -1057,8 +1057,9 @@ const deliveryController = createOwningClientDeliveryController({
   onProgress: () => {},
   onPresentationError: showError,
   onLateOutcome: (delivery) => {
-    const information = delivery.payload.outcome.information;
-    if (surfacedOutcomes.add(delivery.deliveryId))
+    const { information, presentation } = delivery.payload.outcome;
+    // The chat already shows how the work ended. Only the voice needs what comes by itself.
+    if (presentation !== "automatic_reentry" && surfacedOutcomes.add(delivery.deliveryId))
       chatTimeline.append({ role: "assistant", text: information });
     const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
     return {

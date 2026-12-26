@@ -284,7 +284,9 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     const ledger2 = new Ledger(dbPath);
     cleanups.push(() => ledger2.close());
     const control2 = new FakePhoneLineControl();
+    const wrapUps: { summary: string; originatingGeneration?: number }[] = [];
     const orch2 = new OutboundErrandOrchestrator({
+      onWrapUpComplete: (_result, origin) => void wrapUps.push(origin),
       judgeCallback: reviewUpdate,
       store: ledger2.phoneErrands,
       readSessionThreadGeneration: () => 4,
@@ -431,6 +433,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     );
     expect(chats[1]!.text).toContain("52,50 euros");
     expect(chats[1]!.text).toContain("TK-402");
+    expect(wrapUps).toMatchObject([{ summary: chats[1]!.text, originatingGeneration: 3 }]);
     expect(retainedMemories).toHaveLength(1);
     expect(retainedMemories[0]?.scope.threadGeneration).toBe(3);
 

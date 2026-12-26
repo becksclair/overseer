@@ -240,8 +240,10 @@ export class JobAlerts {
           );
     // A new call can tell them, so the job is checked again when that one ends.
     if (this.#closed || callActive(sessionId)) return;
+    // That it did not work out is no news to them then, but why is.
+    const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
     // An errand reports its own outcome.
-    if (verdict?.told || verdict?.stands === "calling") return settle();
+    if ((verdict?.told && !isReasonOwed) || verdict?.stands === "calling") return settle();
     // They may have read it meanwhile.
     if (!later.length && this.#seenThrough(taskId) >= terminalSequence) return settle();
     const status =
