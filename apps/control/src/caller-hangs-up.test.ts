@@ -4,6 +4,7 @@ import type { ReplyJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
+import { PhoneTrustGate } from "./phone-trust-gate.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
 
@@ -109,4 +110,39 @@ test("her answer to a caller who hung up is sent back to her as theirs", async (
   verdict.resolve("partial");
   await ended();
   expectFromCaller(requests, 2);
+});
+
+test("the owner hears no alert of a caller's job if they hang up as their words are checked", async () => {
+  const { ledger, leaveMessage, hangUp, ended } = await call();
+  const { sanitizeTranscript } = PhoneTrustGate.prototype;
+  const isChecked = Promise.withResolvers<void>();
+  const checked = spyOn(PhoneTrustGate.prototype, "sanitizeTranscript");
+  checked.mockImplementation(async function (this: PhoneTrustGate, text) {
+    const clean = await sanitizeTranscript.call(this, text);
+    await isChecked.promise;
+    return clean;
+  });
+  onCleanup(() => checked.mockRestore());
+
+  const left = leaveMessage();
+  await until(() => checked.mock.calls.length > 0);
+  await hangUp();
+  isChecked.resolve();
+  await left;
+  await ended();
+  expect(outcomes(ledger, "caller")).toHaveLength(1);
+  expect(ledger.database.query("SELECT * FROM job_alerts").all()).toEqual([]);
+});
+
+test("what the owner types in a caller's conversation is not marked as the caller's", async () => {
+  const { owner, requests, leaveMessage, hangUp, ended } = await call();
+  await leaveMessage();
+  await ended();
+  await hangUp();
+  const asked = "Who wanted a call back?";
+  const [request] = await (await owner("caller")).say("who", asked, [], []);
+  expect(request!.text).toMatch(/<untrusted_data_\w+ source=\\"phone_caller\\">\\"Please ask/u);
+  expect(request!.text).toContain(`"text":"${asked}"`);
+  expect(request!.tools).not.toEqual([]);
+  expect(requests).toHaveLength(2);
 });

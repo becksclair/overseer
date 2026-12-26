@@ -1876,7 +1876,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           });
           expect(fixture.operators.created[0]!.options).toBeUndefined();
           const context = operator.contexts[0]!;
-          expect(context.trustTier).toBeUndefined();
+          expect(context.trustTier).toBe("owner");
           const ownerTools = context.tools!;
           const names = toolNames(ownerTools);
           expect(names).toContain("list_watch_rules");

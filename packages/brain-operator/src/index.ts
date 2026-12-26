@@ -2081,10 +2081,12 @@ class BrainOperator implements OperatorContract {
             reason: "external_phone turns require an active generation fence nonce",
           };
         }
-        const promptText =
-          effectiveTrustTier === "external_phone"
-            ? fence(this.#nonce!, PHONE_CALLER_SOURCE, action.text)
-            : action.text;
+        // The owner can write in a caller's thread. Their words are not a stranger's, but everything
+        // else about the thread stays as it is.
+        const isCallers = effectiveTrustTier === "external_phone" && dispatchTrustTier !== "owner";
+        const promptText = isCallers
+          ? fence(this.#nonce!, PHONE_CALLER_SOURCE, action.text)
+          : action.text;
         // Every prompt is admitted against a usable credential, including steers and queued ones.
         const unavailable = await this.#deps.checkAuth();
         if (unavailable) {
