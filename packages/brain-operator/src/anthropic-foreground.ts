@@ -1,4 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises";
 import {
   type AssistantMessage,
   type AssistantMessageEvent,
@@ -36,6 +35,13 @@ const MAX_OUTPUT = 32_000;
 /** Waits before resending a request Anthropic refused as overloaded, before any answer began. */
 const OVERLOAD_DELAYS_MS = [250, 750];
 const OVERLOADED = new Set([503, 529]);
+
+/** Waits `ms`, or throws as soon as the signal aborts. On timers that a test can control. */
+export async function waitForClaude(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  const either = AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])]);
+  await new Promise((resolve) => either.addEventListener("abort", resolve, { once: true }));
+  signal?.throwIfAborted();
+}
 
 const NAMES: Record<(typeof CLAUDE_BRAIN_MODELS)[number], string> = {
   "claude-sonnet-5-6": "Claude Sonnet 5.6",
@@ -177,6 +183,41 @@ export const CLAUDE_FAILURES = {
     "Claude could not answer: Anthropic refused the request. A spend limit or a lack of credit can be the reason",
   claudeDeclined: "Claude declined to answer",
 } as const;
+
+/**
+ * The reasons that lie with the key, the account or the model, so another request would meet them
+ * too. A lack of credit can also come as a plain refusal of the request.
+ */
+const ACCOUNT_REFUSALS = new Set<string>([
+  CLAUDE_FAILURES.claudeNoKey,
+  CLAUDE_FAILURES.claudeKey,
+  CLAUDE_FAILURES.claudeBilling,
+  CLAUDE_FAILURES.claudeSpendLimit,
+  CLAUDE_FAILURES.claudeModel,
+  CLAUDE_FAILURES.claudeRejected,
+]);
+
+/** Whether this reason from `claudeFailure` says that Anthropic will not serve the account. */
+export const refusesTheAccount = (reason: string) => ACCOUNT_REFUSALS.has(reason);
+
+/** Whether this reason from `claudeFailure` can be over after a while. */
+export const passesInTime = (reason: string) =>
+  reason === CLAUDE_FAILURES.claudeRateLimit || reason === CLAUDE_FAILURES.claudeBusy;
+
+/** How many seconds an answer asks to wait, if it says. */
+export function retryAfterSeconds(response: Response): number | undefined {
+  const seconds = Number.parseFloat(response.headers.get("retry-after") ?? "");
+  return seconds >= 0 ? seconds : undefined;
+}
+
+/** What the owner reads while their request waits for Anthropic. */
+export function claudeWait(reason: string, ms: number): string {
+  const why =
+    reason === CLAUDE_FAILURES.claudeBusy
+      ? "Anthropic is overloaded"
+      : "Anthropic's rate limit is reached";
+  return `${why}. Trying again in ${Math.ceil(ms / 1000)} s`;
+}
 
 /** `error.details.error_code` of the answers that say a spend limit was reached. */
 const SPEND_LIMITS = new Set<unknown>([
@@ -477,7 +518,7 @@ export function claudeBrainRoute(
       const wait = OVERLOADED.has(response.status) ? OVERLOAD_DELAYS_MS[attempt] : undefined;
       if (wait === undefined) return withoutErrorBody(response);
       await response.body?.cancel();
-      await delay(wait, undefined, { signal });
+      await waitForClaude(wait, signal);
     }
   };
 
@@ -495,7 +536,7 @@ export function claudeBrainRoute(
 
 /**
  * An error body can echo the request, so none of its words pass: only the status, whether the
- * prompt was too long, and which of our own reasons applies.
+ * prompt was too long, which of our own reasons applies, and how many seconds it asks to wait.
  */
 async function withoutErrorBody(response: Response): Promise<Response> {
   const body = await response.text().catch(() => "");
@@ -504,8 +545,12 @@ async function withoutErrorBody(response: Response): Promise<Response> {
   const message = tooLong
     ? "Anthropic context_length_exceeded"
     : (refusalCause(response.status, body) ?? "Anthropic request failed");
+  const seconds = retryAfterSeconds(response);
   return Response.json(
     { type: "error", error: { type: "api_error", message } },
-    { status: response.status },
+    {
+      status: response.status,
+      headers: seconds === undefined ? {} : { "retry-after": `${seconds}` },
+    },
   );
 }

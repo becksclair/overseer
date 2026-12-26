@@ -1,13 +1,14 @@
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
+import { hasOperatorLanes } from "./operator-lanes.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import { HEARD, SecretStretches, type StretchedLeg } from "./secret-stretches.ts";
 
@@ -148,6 +149,61 @@ test.each(OPEN)("everything from before is work, with a task that is %s", (state
       status: "active",
     })),
   );
+});
+
+const version = (path: string) => {
+  using database = new Database(path, { readonly: true });
+  return database.query("PRAGMA user_version").get();
+};
+
+test("an older version can still open a copy from before the lanes, which is made once", () => {
+  const path = databasePath();
+  const before = new Ledger(path);
+  const epoch = before.startSessionConnection("mac", "openai", "desktop");
+  hold(before, steer(epoch, "kayak"));
+  removeLanes(before.database);
+  before.close();
+
+  new Ledger(path).close();
+  const copy = `${path}.v89-before-operator-lanes`;
+  expect(version(path)).toEqual({ user_version: SCHEMA_VERSION });
+  expect(version(copy)).toEqual({ user_version: 89 });
+  expect(statSync(copy).mode & 0o777).toBe(0o600);
+  {
+    using database = new Database(copy, { readonly: true });
+    expect(hasOperatorLanes(database)).toBeFalse();
+    expect(database.query("SELECT command_id FROM task_dispatches").all()).toEqual([
+      { command_id: "kayak" },
+    ]);
+  }
+
+  rmSync(copy);
+  new Ledger(path).close();
+  new Ledger(databasePath()).close();
+  for (const directory of directories) expect(readdirSync(directory)).toEqual(["ledger.sqlite"]);
+});
+
+test("a ledger that cannot be copied is not upgraded, says why, and is upgraded later", () => {
+  const path = databasePath();
+  const before = new Ledger(path);
+  before.startSessionConnection("mac", "openai", "desktop");
+  removeLanes(before.database);
+  before.close();
+  const content = readFileSync(path);
+  const copy = `${path}.v89-before-operator-lanes`;
+  // A directory in its place: the copy cannot take its name.
+  mkdirSync(join(copy, "occupied"), { recursive: true });
+
+  expect(() => new Ledger(path)).toThrow(`The ledger stays at schema 89: it could not be copied`);
+  expect(readFileSync(path).equals(content)).toBeTrue();
+  expect(readdirSync(dirname(path)).toSorted()).toEqual([
+    "ledger.sqlite",
+    "ledger.sqlite.v89-before-operator-lanes",
+  ]);
+
+  rmSync(copy, { recursive: true });
+  expect(threads(open(path))).toMatchObject([{ session: "mac", lane: "work" }]);
+  expect(version(copy)).toEqual({ user_version: 89 });
 });
 
 test("a thread from before has its reason if the ledger still knows it", () => {

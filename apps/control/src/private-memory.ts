@@ -2,7 +2,7 @@ import { isPrivatePersona } from "@overseer/personas";
 import { areNamed, type SourceLabel, type Sources } from "@overseer/protocol";
 import { isEligibleEpisodeText } from "./call-episodes.ts";
 import { isPhoneLineSession } from "./conversation-move.ts";
-import { generationsSinceReset } from "./operator-lanes.ts";
+import { generationsSinceReset, goesOnStill } from "./operator-lanes.ts";
 import { hasSecretRequest } from "./secret-stretches.ts";
 import type { HindsightScope } from "./hindsight-receipts.ts";
 import type { Ledger } from "./ledger.ts";
@@ -45,10 +45,10 @@ export function isWithheldFromMemory(
   ledger: Ledger,
   { sessionId, threadGeneration }: HindsightScope,
 ): boolean {
-  const isCurrent = ledger.isCurrentGeneration(sessionId, threadGeneration);
+  const goesOn = goesOnStill(ledger.database, sessionId, threadGeneration);
   const { from, through } = generationsSinceReset(ledger.database, sessionId, threadGeneration);
   return (
-    (isCurrent ? ledger.conversation.isWithheld(sessionId) : undefined) ??
+    (goesOn ? ledger.conversation.isWithheld(sessionId) : undefined) ??
     hasSecretRequest(ledger.database, sessionId, from, through)
   );
 }

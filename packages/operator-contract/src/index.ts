@@ -168,6 +168,11 @@ export type OperatorEvent =
       subagent?: OperatorSubagent;
       /** The run is stopped until someone approves or denies a permission request in the backend. */
       approval?: true;
+      /**
+       * `text` says what is wrong that the owner has to hear of, though the request goes on.
+       * `news` is false when they were told of it already.
+       */
+      trouble?: { news: boolean };
     }
   | {
       kind: "question";

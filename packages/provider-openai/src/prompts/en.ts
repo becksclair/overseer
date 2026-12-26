@@ -519,7 +519,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
   stillWorking: ({ seconds, step, waitsFor, sameSince }) =>
-    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor ? `It is waiting for her ${waitsFor === "answer" ? "answer to its question" : "approval of something it wants to do"}. ` : step ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
+    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:

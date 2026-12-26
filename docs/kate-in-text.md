@@ -88,7 +88,7 @@ The `chat` thread of an existing session begins in the same way, from its presen
 3. **The `chat` thread, still one task at a time.** Built. _Tests:_ something agreed on a call is known in text and the other way round. Each thing is told once, also after a stop at any commit. Still open: in rehearsal calls, work is no worse without the typed history in its thread.
 4. **Both lanes at once.** _Tests:_ a typed question is answered while a job from a call runs. A Cancel, crash, lost connection or waiting approval in one lane leaves the other and its helpers alone. The owner stops either job or both by voice, and an unclear stop leads to a question. Mac control turned off during a chat.
 5. **Joining a run, and handing over.** _Tests:_ a second question during her own long job. A reused helper stops with its present task only. One that finishes after a restart is reported once.
-6. **The model for the chat:** Claude Sonnet 5.6 at medium effort, set apart from the work's model ([ADR 0002](adr/0002-model-routing-and-fail-closed-auth.md)). Built. The lane is off until `OVERSEER_CHAT_LANE=1`, and stays off without a usable Anthropic key, so a release can ship without it. `scripts/chat-model-lab.ts` tries the model against a stand-in.
+6. **The model for the chat:** Claude Sonnet 5.6 at medium effort, set apart from the work's model ([ADR 0002](adr/0002-model-routing-and-fail-closed-auth.md)). Built. The lane is on when there is a usable Anthropic key, and `OVERSEER_CHAT_LANE=0` switches it off. `scripts/chat-model-lab.ts` tries the model against a stand-in.
 
 ## Waits for "one chat on every device"
 

@@ -346,14 +346,16 @@ export function chatModelFromEnvironment(environment: NodeJS.ProcessEnv): Operat
 }
 
 /**
- * The chat lane, decided at startup: the model it runs if it is on, and if it was switched on and
- * cannot be, why. `OVERSEER_CHAT_LANE=1` switches it on. Nothing else is off with it, so this never
- * stops the daemon.
+ * The chat lane, decided at startup: the model it runs if it is on, and if it cannot be, why. It is
+ * on unless `OVERSEER_CHAT_LANE=0` switches it off. Nothing else is off with it, so this never stops
+ * the daemon.
  */
 export async function chatLaneFromEnvironment(
   environment: NodeJS.ProcessEnv,
 ): Promise<{ model?: OperatorModelSelection; problem?: string }> {
-  if (environment.OVERSEER_CHAT_LANE !== "1") return {};
+  const { OVERSEER_CHAT_LANE: lane } = environment;
+  if (lane === "0") return {};
+  if (lane && lane !== "1") return { problem: "OVERSEER_CHAT_LANE must be 0 or 1" };
   try {
     const model = chatModelFromEnvironment(environment);
     const ambient = anthropicAmbientSettings(environment);
@@ -702,6 +704,14 @@ export class OperatorDrivers implements OperatorManagerContract {
   /** Whether what is typed outside a call gets a thread and a model of its own. */
   get isChatLaneOn(): boolean {
     return this.#chat !== undefined;
+  }
+
+  /**
+   * While the chat has a model of its own, has a session's usual model answer what the owner typed
+   * when Anthropic refuses the account. `usual` is the one that the session of a thread has.
+   */
+  answerForClaude(usual: (threadId: string) => OperatorModelSelection): void {
+    if (this.#chat) this.#brain.standInForClaude(usual);
   }
 
   /** What a new chat can run, with the daemon's configured model first. */

@@ -1523,7 +1523,7 @@ describe("a card of a part where a secret was opened", () => {
 
   test.each([
     ["wherever they have Overseer open", undefined],
-    ["only on this device, because of a secret", "kept-out"],
+    ["only on this device, due to a secret", "kept-out"],
   ] as const)("she says on a call that a card is open %s", async (where, sources) => {
     const briefs: string[] = [];
     const openAiRealtime = Object.assign(new FakePhoneRealtime(), {
