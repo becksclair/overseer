@@ -1400,6 +1400,29 @@ describe("a daemon that stopped before a brief was written", () => {
     expect(owner.card()!.brief).toEqual({ state: "ready", text: NOTE });
   });
 
+  test("has it written although a new connection failed and its hang-up is unconfirmed", async () => {
+    const { attempt, recaps, start } = await stopped("still up");
+    using timers = stoppedClock();
+    const next = await start();
+    const owner = await next.connect("resume");
+    const refused = Promise.reject(
+      Object.assign(new Error("Provider call close failed"), {
+        code: "provider-hangup-unconfirmed",
+        retryHangup: async () => {
+          throw new Error("Still offline");
+        },
+      }),
+    );
+    refused.catch(() => {});
+    next.connectsAfter(refused);
+    await timers.through(owner.call("POST", attempt).catch(() => {}));
+    expect(next.connects()).toBe(1);
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => owner.card()!.brief.state === "ready");
+    expect(next.requests).toHaveLength(1);
+    expect(recaps()).toEqual([RECAP]);
+  });
+
   test("takes a recap for outside text if no recap says what the call was told", async () => {
     const { ledger, start } = await stopped("still up");
     using timers = stoppedClock();
@@ -1960,7 +1983,7 @@ describe("after a Reset of another session", () => {
   });
 
   /** The daemon stops while the other call is up, which was told of the ferry. */
-  const cutOff = async () => {
+  const cutOff = async (before?: (host: Daemon) => void) => {
     const ledger = new Ledger(":memory:");
     const { host, other } = await twoCalls(undefined, ledger);
     onTestFinished(() => ledger.close());
@@ -1971,6 +1994,7 @@ describe("after a Reset of another session", () => {
     await other.call("POST", attempt);
     host.say("user", "And the garden path?", OTHER);
     host.say("assistant", "Gravel is best.", OTHER);
+    before?.(host);
     await host.runtime.close();
     const recaps = () =>
       ledger.database
@@ -2043,6 +2067,62 @@ describe("after a Reset of another session", () => {
     await timers.through(other.call("DELETE", attempt));
     await timers.until(() => ended(other.card()));
     expect(next.requests).toEqual([]);
+    expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
+  });
+
+  test("a call that comes back after its late recap is reached again", async () => {
+    const { ledger, attempt, recaps, start } = await cutOff(repeat);
+    using timers = stoppedClock();
+    const next = await start();
+    const other = await next.connect("resume", OTHER);
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => other.card()!.brief.state === "ready");
+    // The recap of the ferry is too old to be told again at the return, but this call knows it.
+    ledger.database
+      .query("UPDATE call_episode_summaries SET ended_at = ? WHERE voice_session_id = ?")
+      .run(new Date(Date.now() - 73 * 3_600_000).toISOString(), SESSION);
+    await timers.through(other.call("POST", attempt));
+    expect(next.instructions.at(-1)).not.toMatch(FERRY);
+
+    const asked = next.requests.length;
+    jest.advanceTimersByTime(1);
+    reset(ledger, SESSION);
+    expect(recaps()).toEqual([]);
+    next.say("user", "When do we leave again?", OTHER);
+    next.say("assistant", "With the nine o'clock ferry to Port Ellen.", OTHER);
+    await timers.through(other.call("DELETE", attempt));
+    await timers.until(() => ended(other.card()));
+    expect(next.requests).toHaveLength(asked);
+    expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
+    for (const session of [SESSION, OTHER]) {
+      const later = await next.connect("resume", session);
+      await timers.through(later.call("POST"));
+      expect(toldAtStart(next)).not.toMatch(FERRY);
+      await timers.through(later.call("DELETE"));
+    }
+  });
+
+  test("a call that lost its media is reached also once the owner had its brief written", async () => {
+    const { host, other } = await twoCalls();
+    onTestFinished(() => stop(host));
+    using timers = stoppedClock();
+    await timers.through(other.call("DELETE", { reason: "media-recovery" }));
+    jest.advanceTimersByTime(RECOVERY_MS);
+    repeat(host);
+    await timers.until(() => ended(other.card()));
+    const { callId } = other.card()!;
+    other.send({ type: "session.call.brief", sessionId: OTHER, callId });
+    await timers.until(() => other.card()!.brief.state === "ready");
+
+    const asked = host.requests.length;
+    jest.advanceTimersByTime(1);
+    reset(host.ledger, SESSION);
+    await timers.through(other.call("POST"));
+    host.say("user", "When was that again?", OTHER);
+    host.say("assistant", "The ferry leaves at nine.", OTHER);
+    await timers.through(other.call("DELETE"));
+    await timers.until(() => ended(other.card()));
+    expect(host.requests).toHaveLength(asked);
     expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
   });
 

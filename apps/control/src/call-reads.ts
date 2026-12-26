@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { type ContextSnapshot, voiceTurnLeg } from "@overseer/protocol";
 import { limitCall, moveLimits, readCleared } from "./call-limits.ts";
+import { IS_FINISHED } from "./call-records.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
 import { type Opened, type Withdrawal, withdrawPointer, workThread } from "./leg-reads.ts";
 import { EVENT_TASK, hasMainConversation, tableExists } from "./main-conversation.ts";
@@ -525,7 +526,10 @@ export const heardOthers = (database: Database, { sessionId, callId }: Call): bo
     )
     .get(sessionId, callId) !== null;
 
-/** Something was taken back, and these calls were told of it. Belongs in the same transaction. */
+/**
+ * Something was taken back, and these calls were told of it. Belongs in the same transaction. A
+ * call that was finished is left as it is, like one that hung up, but keeps its rows: it can go on.
+ */
 export function withdrawFromCalls(
   database: Database,
   where: string,
@@ -533,15 +537,16 @@ export function withdrawFromCalls(
   why: Withdrawal,
 ): void {
   if (!hasCallTold(database)) return;
+  const reached = `(${where}) AND NOT ${IS_FINISHED(database, "call_told.session_id", "call_told.call_id")}`;
   const calls = database
     .query<Call & { after: number }, [string]>(`
       SELECT session_id AS sessionId, call_id AS callId, min(after_sequence) AS after
-      FROM call_told WHERE ${where} GROUP BY session_id, call_id
+      FROM call_told WHERE ${reached} GROUP BY session_id, call_id
     `)
     .all(param);
   if (calls.length === 0) return;
   // What is only kept out can still be cleared, and then the owner's words go too.
-  if (why === "cleared") database.query(`DELETE FROM call_told WHERE ${where}`).run(param);
+  if (why === "cleared") database.query(`DELETE FROM call_told WHERE ${reached}`).run(param);
   for (const call of calls) limitCallThatKnows(database, call, why);
 }
 

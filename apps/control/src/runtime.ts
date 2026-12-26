@@ -2137,6 +2137,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? callIdForUsage(connection)
       : undefined;
   };
+  /** The call that nobody hung up, also if it lost its media long ago. It can still go on. */
+  const unendedCallId = (sessionId: string) => {
+    const connection = openAiConnections.get(sessionId);
+    const isUnended =
+      connection && (connection.state !== "closed" || connection.pendingMediaReplacement);
+    return isUnended ? callIdForUsage(connection) : undefined;
+  };
   // A task that asks for the transcript gets what the call that is up said, and no other one's.
   ledger.liveCallId = liveCallId;
   /** A hang-up that the provider has yet to confirm is no call that anyone is in. */
@@ -2153,12 +2160,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const sources = joinSources(tasks.map((id) => recordedSources(ledger.database, sessionId, id)));
     // "unknown" is from before sources were recorded, which only memory has to leave out.
     const unnamed = sources === "kept-out" ? "context" : "unrecorded";
-    const connection = openAiConnections.get(sessionId);
-    const isUp =
-      connection && (connection.state !== "closed" || connection.pendingMediaReplacement);
     recordLateResult(
       ledger.database,
-      { sessionId, callId: isUp ? callIdForUsage(connection) : undefined },
+      { sessionId, callId: unendedCallId(sessionId) },
       tasks,
       areNamed(sources) ? undefined : unnamed,
     );
@@ -2268,7 +2272,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** Unless the daemon stops first or the call goes on, no brief comes by itself any more. */
   const noBriefToCome = (sessionId: string, callId: string) => {
-    if (closing || liveCallId(sessionId) === callId || callState(sessionId).writing(callId)) return;
+    if (closing || unendedCallId(sessionId) === callId || callState(sessionId).writing(callId))
+      return;
     try {
       callRecords.briefSettled(sessionId, callId);
     } catch (error) {
@@ -2896,7 +2901,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const [key, { sessionId, callId }] of cutShort) {
       if (goesOn?.sessionId === sessionId && goesOn.callId === callId) continue;
       // Until its new connection is up, nobody knows whether a call goes on.
-      if (creatingOpenAiCalls.has(sessionId)) continue;
+      const creating = creatingOpenAiCalls.get(sessionId);
+      if (creating && !creating.retryHangup) continue;
       cutShort.delete(key);
       try {
         const call = sessionCall(sessionId, callId);
@@ -2916,8 +2922,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           privateStartup: pointer?.trust !== "owner_memory",
         };
         callRecords.briefTried(sessionId, callId);
-        // It is over, as after a hang-up, so a Reset of what it was told no longer reaches it.
-        forgetCallTold(ledger.database, { sessionId, callId });
         if (saved?.source !== "synthesized") {
           recordClosedCallEpisode(sessionId, ended, saved?.registerArc);
           continue;
