@@ -219,7 +219,7 @@ describe("what the operator leaves for the voice", () => {
     }
   });
 
-  test("reaches her when the work then fails", async () => {
+  test("reaches her when the work then fails, with that of the attempt before it", async () => {
     const run = await task();
     try {
       // The first failure is tried again quietly; the second one is final.
@@ -231,9 +231,7 @@ describe("what the operator leaves for the voice", () => {
       await until(() => run.types().includes("TaskFailed"));
       await until(() => run.given().includes('"status":"failed"'));
       const { output } = run.openAiRealtime.outputs.at(-1) as { output: { message: string } };
-      expect(output.message).toEndWith(`\n\n${note}`);
-      // A retry answers the whole request again, so what the failed try wrote is not said.
-      expect(output.message).not.toContain("first try");
+      expect(output.message).toEndWith(`\n\nA note of the first try.\n\n${note}`);
     } finally {
       await run.close();
     }

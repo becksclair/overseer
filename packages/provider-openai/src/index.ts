@@ -9300,6 +9300,8 @@ export class OpenAiLiveGateway {
     request?: string;
     /** For a question: whether it still waits for its answer. */
     isPending?: () => boolean;
+    /** Gives what has to come right before it, once nothing holds it back any more. */
+    beforeTold?: () => void;
   }): Promise<"held_back" | "dropped" | void> {
     const call = this.reportedCall(input);
     const resets = this.resets.get(call.voiceSessionId);
@@ -9416,6 +9418,7 @@ export class OpenAiLiveGateway {
       )
         return "held_back";
     }
+    input.beforeTold?.();
     if (asked && isAnswered) {
       if (output.status === "completed") this.endWork(call, id);
       // Hers to add to what she said. It does not make her speak. They can have talked over what
