@@ -70,6 +70,8 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_input",
   "spawn_agent",
   "wait_agent",
+  // Coding threads, which hold nothing of the owner's to look up.
+  "list_t3_threads",
   // They act.
   "add_standing_instruction",
   "apparition_host",
@@ -89,6 +91,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "mark_owner_correction",
   "memory_retain",
   "open_link",
+  "open_map",
   "place_outbound_phone_errand",
   "remove_watch_rule",
   "run_android_intent",
@@ -96,12 +99,14 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_dtmf",
   "send_walking_directions_to_phone",
   "session_plan_update",
+  "stop_watching_t3_thread",
   "show_in_conversation",
   "subscribe_connector_event",
   "unsubscribe_connector_event",
   "update_connector_event_subscription",
   "update_standing_instruction",
   "walk_to_place",
+  "watch_t3_thread",
 ]);
 
 /** The place that a tool of Overseer's own searches, if any. */
@@ -149,11 +154,11 @@ export type TurnSources = {
   usablePlugins: readonly string[];
   /** What the voice assistant of the call that is under way was given. */
   voiceHas: readonly AmbientSource[];
-  /** The call shares the device's calendar, which the device context already explains. */
+  /** The voice was given the calendar for this call, which the device context already explains. */
   voiceAnswersCalendar: boolean;
   /**
-   * Where the tools it lacks are bound: to a request typed in the desktop app, or to this chat once
-   * its own desktop app is back. Undefined if this already is such a request.
+   * Where the tools it lacks are bound: to a request typed in an app, for mail only in the desktop
+   * app, or to this chat once its own desktop app is back. Undefined if it was typed on the desktop.
    */
   desktopApp?: "elsewhere" | "away";
 };
@@ -205,6 +210,9 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
   return { ways, seen, hasUnknown };
 }
 
+/** The owner's calendar and notes answer what they type on any device. Their mail does not. */
+const ONLY_ON_DESKTOP: ReadonlySet<OwnerSource> = new Set(["mail"]);
+
 const and = new Intl.ListFormat("en", { type: "conjunction" });
 const or = new Intl.ListFormat("en", { type: "disjunction" });
 
@@ -216,9 +224,8 @@ const or = new Intl.ListFormat("en", { type: "disjunction" });
 export function sourceFacts(turn: TurnSources): string | undefined {
   const { tools, connected } = turn;
   const { ways, seen, hasUnknown } = withinReach(turn);
-  const unseen = OWNER_SOURCES.filter(
-    (source) => !seen.has(source) && !(source === "calendar" && turn.voiceAnswersCalendar),
-  );
+  const lacking = OWNER_SOURCES.filter((source) => !seen.has(source));
+  const unseen = lacking.filter((source) => source !== "calendar" || !turn.voiceAnswersCalendar);
   const facts: string[] = [];
 
   if (ways.length) facts.push(`Owner data in reach (no order): ${ways.join(", ")}.`);
@@ -242,13 +249,23 @@ export function sourceFacts(turn: TurnSources): string | undefined {
       `The voice assistant on this call was given some of the owner's ${and.format(heard)}.`,
     );
 
-  const onDesktop = unseen.filter((source) => connected[source]);
-  if (onDesktop.length && turn.desktopApp)
+  if (!connected.calendar && unseen.includes("calendar"))
     facts.push(
-      turn.desktopApp === "away"
-        ? `The Overseer desktop app, where this chat gets tools for the ${and.format(onDesktop)}, is not connected now.`
-        : `A request typed in the Overseer desktop app gets tools for the ${and.format(onDesktop)}.`,
+      'No Google Calendar is connected to Overseer. A phone or tablet shares its own calendar only during a private call, while "Share calendar in private OpenAI calls" is on in its app.',
     );
+  // The voice knows only the days around the call, so where the rest can be read still counts.
+  const elsewhere = lacking.filter((source) => connected[source]);
+  if (elsewhere.length && turn.desktopApp === "away")
+    facts.push(
+      `The Overseer desktop app, where this chat gets tools for the ${and.format(elsewhere)}, is not connected now.`,
+    );
+  else if (turn.desktopApp)
+    for (const [app, sources] of [
+      ["an Overseer app", elsewhere.filter((source) => !ONLY_ON_DESKTOP.has(source))],
+      ["the Overseer desktop app", elsewhere.filter((source) => ONLY_ON_DESKTOP.has(source))],
+    ] as const)
+      if (sources.length)
+        facts.push(`A request typed in ${app} gets tools for the ${and.format(sources)}.`);
 
   return facts.length ? facts.join(" ") : undefined;
 }

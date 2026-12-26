@@ -7,9 +7,12 @@ import {
   BRAIN_PROVIDER,
   FIREWORKS_PROVIDER,
 } from "../../packages/brain-operator/src/index";
+import { AndroidHandoffs } from "../../apps/control/src/android-handoffs";
 import { CallRecords } from "../../apps/control/src/call-records";
 import { chooseLeg } from "../../apps/control/src/conversation-leg";
 import { ConversationReader } from "../../apps/control/src/conversation-reader";
+import { JobAlerts } from "../../apps/control/src/job-alerts";
+import { PhoneLineControlBridge } from "../../apps/control/src/phone-line-control";
 import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
 import type { CommandEnvelope } from "../../packages/protocol/src/index";
 import { type EventDraft, Ledger } from "../../apps/control/src/ledger";
@@ -84,6 +87,10 @@ if (codingWorkers) await codingWorkers.start();
 /** One conversation of a phone and this computer. The daemon can be stopped and started again. */
 const conversation = process.argv.includes("--conversation");
 const isRestart = ledger.database.query("SELECT 1 FROM sessions WHERE session_id = ?").get(marker);
+/** What is typed is only done at the signal, and its result alerts the owner. */
+const hasResults = process.argv.includes("--results");
+let typed: CommandEnvelope | undefined;
+const report = (entry: object) => console.log(JSON.stringify({ ...entry, at: Date.now() }));
 const hasPhoneCard = process.argv.includes("--phone-card") && !isRestart;
 /** A part of this computer from before the one that it goes on with. */
 const earlierEpoch =
@@ -319,9 +326,33 @@ const callRecords = new CallRecords(ledger.database);
 const noBriefs = { writing: () => false, canWrite: false };
 let isOnCall = false;
 const hasLiveCall = (sessionId: string) => isOnCall && sessionId === marker;
+const jobAlerts = new JobAlerts({
+  ledger,
+  callActive: () => false,
+  mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
+  workers: () => ({ running: false, finished: [] }),
+  leftForCall: (_sessionId, note) => note,
+  onSaved(sessionId, dedupeKey) {
+    report({ saved: dedupeKey });
+    service.resultSaved(sessionId, dedupeKey);
+  },
+  onError: (error) => console.error(error),
+  // An app that shows the result says so at once.
+  seenWaitMs: 3_000,
+});
+function finishTyped() {
+  const { sessionId, commandId, taskId = commandId, payload } = typed!;
+  const { instruction } = payload as { instruction: string };
+  const [, answer, end] = answered(taskId, instruction, `Done: ${instruction}`);
+  ledger.appendTaskEvent(commandId, answer!, undefined, service.publish);
+  ledger.appendTaskEvent(commandId, end!, "completed", service.publish);
+  jobAlerts.changed(sessionId, taskId);
+}
+if (hasResults) new AndroidHandoffs(ledger.database).register("qa-phone", "synthetic-token");
 process.on("SIGUSR2", () => {
+  if (hasResults) finishTyped();
   // Another computer starts or ends a call.
-  if (conversation) isOnCall = !isOnCall;
+  else if (conversation) isOnCall = !isOnCall;
   // The daemon loses its Claude key while the settings page is open.
   else workerModels.pop();
 });
@@ -329,9 +360,19 @@ const service = createControlService({
   hasLiveCall,
   // As the runtime does, so that a part which begins gets all that belongs to one.
   prepareSession: async () => ({ commit() {}, rollback() {} }),
-  onSeen: (sessionId) => {
+  onSeen: (sessionId, throughSequence) => {
     if (conversation) console.log(JSON.stringify({ seen: sessionId }));
+    if (!hasResults) return;
+    report({ read: throughSequence });
+    jobAlerts.seen(sessionId, throughSequence);
+    service.cardsSeen(sessionId, throughSequence);
   },
+  phoneLineControl: hasResults
+    ? new PhoneLineControlBridge({ outboundCompanionDeviceId: "qa-phone" })
+    : undefined,
+  phoneInboxPush: hasResults
+    ? async (_token, _wakeId, { urgent }) => report({ push: urgent })
+    : undefined,
   conversation: new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
@@ -465,7 +506,11 @@ const service = createControlService({
         ]
       : undefined,
   async afterCommit(command, result, scope) {
-    if (conversation && command.type === "TaskSteer" && !result.duplicate)
+    if (hasResults && command.type === "TaskSteer" && !result.duplicate) {
+      typed = command;
+      jobAlerts.track(command.sessionId, command.taskId ?? command.commandId);
+      report({ typed: true });
+    } else if (conversation && command.type === "TaskSteer" && !result.duplicate)
       ledger.transitionTaskDispatch(command.commandId, "pending", "completed");
     if (media && command.type === "TaskCancel")
       for (const queued of ledger.queuedTaskDispatches())
@@ -537,7 +582,7 @@ const service = createControlService({
             command.taskId ?? command.commandId,
             command.payload.instruction,
             `Noted: ${command.payload.instruction}`,
-          )
+          ).slice(0, hasResults ? 1 : undefined)
         : command.type === "TaskSteer"
           ? [
               {
@@ -550,7 +595,14 @@ const service = createControlService({
               },
             ]
           : [],
-  authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,
+  authenticate(request) {
+    const { pathname, searchParams } = new URL(request.url);
+    if (hasResults && pathname === "/v1/alerts") {
+      searchParams.delete("desktop");
+      report({ asks: String(searchParams) });
+    }
+    return request.headers.get("authorization") === `Bearer ${token}`;
+  },
 });
 console.log(JSON.stringify({ port: service.port }));
 if (hasPhoneCard) {
@@ -576,6 +628,7 @@ if (hasPhoneCard) {
 }
 process.once("SIGTERM", async () => {
   codingWorkers?.[Symbol.dispose]();
+  jobAlerts.close();
   await service.close();
   ledger.close();
   process.exit(0);

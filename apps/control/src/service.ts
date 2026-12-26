@@ -8,7 +8,9 @@ import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
+  pageAddress,
   type PublicWebBinding,
+  WebAddresses,
 } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
@@ -17,6 +19,7 @@ import {
   assistantSceneRequest,
   sceneHostTool,
   authorizeSceneTools,
+  SCENE_PLUGIN,
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
@@ -87,6 +90,7 @@ import {
   type selectWindow,
 } from "./sky-cua-observation.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
+import { haveWorkersWritten } from "./work-on-record.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -176,6 +180,7 @@ import type {
 } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
   operatorAvailabilitySchema,
   type OperatorAvailability,
@@ -188,6 +193,7 @@ import {
   brainSubagentToolNames,
   REQUEST_OVER,
   SEND_INPUT_TOOL_NAME,
+  LIST_PLUGINS_TOOL_NAME,
   SPAWN_AGENT_TOOL_NAME,
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
@@ -535,6 +541,23 @@ export type OpenAiCallEndRequest = {
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
 
+/** The tools that open an address that she gives. */
+const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
+/** Tools that only tell of the owner's own setup, or that they did their job. */
+const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
+/**
+ * What these give back is as somebody wrote it, so she did not put together an address in it. A
+ * script or a worker, also one that read a mail or a chat, writes its answer itself.
+ */
+const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
+/**
+ * How many of those addresses one request opens without a card. Which ones she picks says something
+ * too, and with an address for every word they could spell out what she read.
+ */
+const MAX_READ_ADDRESSES = 3;
+const DECLINED_ADDRESS =
+  "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
+
 function isUntrustedToolResult(value: unknown): boolean {
   return (
     value !== null &&
@@ -543,7 +566,7 @@ function isUntrustedToolResult(value: unknown): boolean {
   );
 }
 
-function isDeniedToolResult(value: unknown): boolean {
+export function isDeniedToolResult(value: unknown): boolean {
   return (
     value !== null && typeof value === "object" && (value as { kind?: unknown }).kind === "denied"
   );
@@ -730,8 +753,11 @@ export type ControlServiceOptions = {
   stateDirectory?: string;
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
-  /** A fresh reader per direct owner request, including all its continuations. */
-  ownerWeb?: (voiceSessionId?: string) => PublicWebBinding;
+  /**
+   * A fresh reader per direct owner request, including all its continuations. It keeps the addresses
+   * that the public web gave for the requests after it.
+   */
+  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => PublicWebBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -2685,6 +2711,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const holders = new Map<string, string>();
   /** What the app of each device has said that it can do. Unknown after a restart. */
   const deviceSupport = new Map<string, "none" | "actions" | "intents">();
+  /** What the public web gave in the current thread of each session. Unknown after a restart. */
+  const webAddressesBySession = new Map<string, { generation: number; addresses: WebAddresses }>();
+  function webAddressesOf(sessionId: string, generation: number): WebAddresses {
+    const known = webAddressesBySession.get(sessionId);
+    if (known?.generation === generation) return known.addresses;
+    const addresses = new WebAddresses();
+    webAddressesBySession.set(sessionId, { generation, addresses });
+    return addresses;
+  }
   /** Refuses a connection that would take a session from an app that is still using it. */
   function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
     if (socket.data.principal.kind !== "admin") return;
@@ -3727,11 +3762,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "T3 thread awareness is unavailable", 503);
         try {
           const limit = Number(url.searchParams.get("limit") ?? 20);
-          return json({
-            threads: await options.t3Watcher.listAvailableThreads(
-              Number.isFinite(limit) ? limit : 20,
-            ),
-          });
+          return json(
+            await options.t3Watcher.listAvailableThreads(Number.isFinite(limit) ? limit : 20),
+          );
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
@@ -4260,6 +4293,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("invalid_request", "Invalid handoff token");
           if (!handoffs.register(deviceId, token, walkingDirections))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
+          cardAlerts.phonesChanged();
           inboxDelivery.wake();
           return new Response(null, { status: 204 });
         }
@@ -4312,6 +4346,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           cardAlerts.asked(recipientId, {
             showsCards: url.searchParams.get("cards") === "1",
             idleMs: idle.data && idle.data * 1_000,
+            isLocked: url.searchParams.get("locked") === "1",
           });
           return json({
             ...inboxDelivery.fetch(recipientId),
@@ -4872,8 +4907,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               }
             }
-            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId)
+            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId) {
+              cardAlerts.phonesChanged();
               inboxDelivery.wake();
+            }
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,
@@ -5996,7 +6033,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
-                ...(data.callCalendar && { callCalendar: 1 }),
+                ...(data.callCalendar && {
+                  callCalendar: 1,
+                  // Only then does the device send the owner's answers and what they declined.
+                  ...(value.callCalendarAnswers === 1 && { callCalendarAnswers: 1 }),
+                }),
                 provider: init.provider,
                 recipientId: data.clientId,
                 owner: init.owner,
@@ -6961,6 +7002,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.clientId,
             held && { queued: true, needsOwner: true },
           );
+          if (command.type === "TaskSteer") {
+            const { threadGeneration = 1 } = ledger.operatorGeneration(command.sessionId) ?? {};
+            webAddressesOf(command.sessionId, threadGeneration).typed(command.payload.instruction);
+          }
           socket.send(
             JSON.stringify({
               type: "command",
@@ -7143,6 +7188,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         onBound?: (tools: ReadonlySet<string>, rights: () => RequestRights) => void;
         /** How far the request has come, for what must not be done for it a second time. */
         progress?: () => RequestProgress;
+        /** Whether it was given someone else's text with its prompt, such as a file. */
+        holdsOthersText?: () => boolean;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
         /**
@@ -7353,17 +7400,41 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const reachesItsEnd = () => requestLives() || jobRuns();
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
       let turnTainted = false;
+      let hasReceipt = false;
+      const isTainted = () => turnTainted || hasReceipt;
+      const noteRead = (tool: string) => {
+        if (RECEIPTS.has(tool)) hasReceipt = true;
+        else turnTainted = true;
+      };
       const ownerToolsAllowed =
         !lookup &&
         !ephemeralReplay &&
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
+      /** Whether the request holds text that is not the owner's. Its follow-ups keep these tools. */
+      const hasReadOthers = () => turnTainted || bindOptions?.holdsOthersText?.() === true;
+      /**
+       * The pages that the owner chose not to open in this request, and how often they had added to
+       * it by then. What they add may be that they want one after all.
+       */
+      const declinedPages = new Map<string, number>();
+      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
+      const openedAsRead = new Set<string>();
+      /** Whether this address is free because she read it in the owner's notes, calendar or mail. */
+      const opensAsRead = (url: string) => {
+        if (!webAddresses.isRead(url)) return false;
+        if (openedAsRead.size < MAX_READ_ADDRESSES) openedAsRead.add(url);
+        return openedAsRead.has(url);
+      };
+      /** The request as the owner typed it. A call passes on their words in its own. */
+      const typedWords = () =>
+        (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
       const mayChangeStanding = ({
         untrustedSources = [],
       }: Parameters<OperatorToolBinding["invoke"]>[2]) =>
-        !turnTainted &&
+        !isTainted() &&
         untrustedSources.every(
           (source) => source === "transcript" || source === "standing-instructions",
         );
@@ -7427,7 +7498,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify([sessionId, expected.threadGeneration]),
           );
           if (!active()) return denied;
-          turnTainted = true;
+          noteRead(name);
           const { candidates = [] } = result.structuredContent as Pick<PhoneResult, "candidates">;
           for (const candidate of candidates) foundIntents.set(candidate.id, candidate);
           return { kind: "untrusted", source: "device", data: result.structuredContent };
@@ -7550,14 +7621,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
               progress,
             )
           : undefined;
-      const desktopBrainTools = desktopBrain
+      /**
+       * The owner's calendar and notes also answer what they type on an enrolled phone or tablet.
+       * Their mail does not. Others may be speaking to a public persona, so it reads neither.
+       */
+      const speaksPrivately = () => mayUsePrivateMemory(ledger, sessionId, false);
+      const mayReadOnDevice = () =>
+        !!ledger.actionSession(sessionId)?.deviceId &&
+        ledger.operatorGeneration(sessionId)?.driver === "brain" &&
+        speaksPrivately();
+      const readsOnDevice = ownerToolsAllowed && trigger === "user" && mayReadOnDevice();
+      const readsCurrent = readsOnDevice
+        ? () => isOwnerCurrent() && mayReadOnDevice()
+        : desktopBrainCurrent;
+      const bindDayReads = () =>
+        speaksPrivately()
+          ? [
+              options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
+              options.googleCalendarRead?.bind(readsCurrent),
+            ]
+          : [];
+      const ownerTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
             daemonTools.bindSessionVoiceRead(sessionId),
-            options.obsidianRead?.()?.bind(desktopBrainCurrent),
+            ...bindDayReads(),
             options.fastmailRead?.bind(desktopBrainCurrent),
-            options.googleCalendarRead?.bind(desktopBrainCurrent),
             lookup?.kind === "drive"
               ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
               : lookup?.kind === "contact"
@@ -7588,7 +7678,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : [];
+        : readsOnDevice
+          ? bindDayReads()
+          : [];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -7608,6 +7700,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === createReminderTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
+          t3WatchTools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7720,6 +7813,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
               progress,
+              onDecision({ plugin, mayChange, approved }) {
+                if (approved && mayChange && plugin !== SCENE_PLUGIN)
+                  webAddresses.hasPluginWritten = true;
+              },
             },
           )
         : undefined;
@@ -7765,7 +7862,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ledger.plugins.getInstallation(plugin)?.permissionTier ?? "ask",
               isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
               isCurrent: isOwnerCurrent,
-              isTurnTainted: () => turnTainted,
+              isTurnTainted: isTainted,
               isOwnerSilent: () => progress?.().isOwnerSilent === true,
               authorizePluginCall,
             })
@@ -7840,7 +7937,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !phoneCallSession &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins)
-          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
+          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
       const saveTool = ownCall ? saveReminderTool : undefined;
@@ -7908,10 +8005,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const answeredDrafts = new RequestRecord<string>(progress);
       const answeredCreates = new RequestRecord<string>(progress);
       // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
-      const changeTools =
-        ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
-          ? reminderChangeTools
-          : [];
+      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      const changeTools = isOwnerAlone ? reminderChangeTools : [];
+      const threadWatches =
+        isOwnerAlone && options.t3Watcher
+          ? bindT3WatchTools(options.t3Watcher, jobContinues)
+          : undefined;
       const callReminders =
         ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
@@ -7919,15 +8018,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
         jobContinues() &&
         (name === saveTool?.name ||
           changeTools.some((tool) => tool.name === name) ||
-          [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
-            group?.tools.some((tool) => tool.name === name),
-          ));
+          [
+            callReminders,
+            threadWatches,
+            ownerWeb,
+            memory,
+            subagentBinding,
+            pointers,
+            portable,
+          ].some((group) => group?.tools.some((tool) => tool.name === name)));
       /** How each tool call under way ends, for the card it may show first. */
       const outcomes = new WeakMap<object, Promise<AllowedCallOutcome>>();
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
-          for (const group of desktopBrainTools) {
+          for (const group of ownerTools) {
             if (
               group &&
               "getSkillOverride" in group &&
@@ -7947,6 +8052,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
+          ...(threadWatches?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -7954,7 +8060,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerVisuals ? [voicePlaces] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(memory?.tools ?? []),
-          ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
+          ...ownerTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
           ...(connectorEventBinding?.tools ?? []),
           ...(phoneCallBinding?.tools ?? []),
@@ -7970,11 +8076,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const isSilent = progress?.().isOwnerSilent;
-          const needsNoCard =
-            isSilent &&
-            name === PUBLIC_WEB_FETCH_TOOL_NAME &&
-            (await ownerWeb?.needsNoCard?.(args));
-          const rule = isSilent && !needsNoCard ? ruleOf(name) : "free";
+          // What was read may ask her to put the owner's own things into an address.
+          const url = OPENS_ADDRESS.has(name)
+            ? String((args as { url?: unknown })?.url)
+            : undefined;
+          const isAfterReading = !isSilent && url !== undefined && hasReadOthers();
+          const page = url && (pageAddress(url) ?? url);
+          const { additions } = progress?.() ?? { additions: 0 };
+          if (page && declinedPages.get(page) === additions)
+            return { kind: "denied", reason: DECLINED_ADDRESS };
+          const isGiven =
+            name === PUBLIC_WEB_FETCH_TOOL_NAME
+              ? (isSilent || isAfterReading) &&
+                (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined))
+              : !!url && isAfterReading && webAddresses.isGivenLink(url, typedWords());
+          const needsNoCard = isGiven || (isAfterReading && opensAsRead(url));
+          const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // A change that is refused in any case is not worth a question.
@@ -7984,11 +8101,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reason = await refusedOnCard(approve, {
               tool: name,
               args,
+              isAfterReading,
               details: cardDetails(name, args),
               signal: call.signal,
               outcome: outcomes.get(call),
+              onDeclined: () => page && declinedPages.set(page, additions),
             });
             if (reason) return { kind: "denied", reason };
+            if (url) webAddresses.approved(url);
             if (call.signal?.aborted || !runs()) return denied;
           }
           if (saveTool && name === saveTool.name) {
@@ -8015,9 +8135,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
             return standing.invoke(name, args, call);
-          if (ownerWeb?.tools.some((tool) => tool.name === name)) {
+          const reader = [ownerWeb, threadWatches].find((group) =>
+            group?.tools.some((tool) => tool.name === name),
+          );
+          if (reader) {
             if (!jobContinues()) return denied;
-            const result = await ownerWeb.invoke(name, args, call);
+            const result = await reader.invoke(name, args, call);
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
@@ -8149,15 +8272,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result.kind === "retain" ? denied : result;
           }
-          const desktopTool = desktopBrainTools.find((group) =>
+          const ownerTool = ownerTools.find((group) =>
             group?.tools.some((tool) => tool.name === name),
           );
-          if (desktopTool) {
+          if (ownerTool) {
             // What the owner approved on another device was started, whether or not a desktop is here.
-            const mayRun = desktopTool === coding ? cardsContinue : desktopBrainCurrent;
+            const mayRun = ownerTool === coding ? cardsContinue : readsCurrent;
             if (!mayRun()) return denied;
-            const result = await desktopTool.invoke(name, args, call);
+            const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
+            const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
+            if (
+              isUntrustedToolResult(result) &&
+              OWNERS_READING.has(source ?? "") &&
+              !webAddresses.hasPluginWritten &&
+              !haveWorkersWritten(ledger.database, sessionId, expected.threadGeneration)
+            )
+              webAddresses.read(data);
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -8167,7 +8298,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!(startsWork ? stillBound() : reachesItsEnd())) return denied;
             const result = await subagentBinding.invoke(name, args, call);
             if (call.signal?.aborted || !reachesItsEnd()) return denied;
-            if (!isDeniedToolResult(result)) turnTainted = true;
+            if (!isDeniedToolResult(result)) noteRead(name);
             return result;
           }
           if (connectorEventBinding?.tools.some((tool) => tool.name === name)) {
@@ -8366,8 +8497,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
         async invoke(name, args, call) {
+          if (hasReadOthers()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) turnTainted = true;
+          if (isUntrustedToolResult(result)) noteRead(name);
           return result;
         },
       };

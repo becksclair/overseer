@@ -618,7 +618,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(createdCalls[0]!.startup?.sources).toEqual([]);
-      expect(createdCalls[0]!.ownerBriefingCovers).toEqual(["memory"]);
+      expect(createdCalls[0]!.ownerBriefingCovers).toEqual(["memory", "calendar"]);
 
       // Mid-call recall uses fixture only (never calls live hindsight.recallBackground) and
       // does NOT attach owner_memory to delegated Brain UNTRUSTED BACKGROUND.
@@ -704,7 +704,7 @@ describe("GPT-Live owner context integration", () => {
       expect(exitRes.status).toBe(200);
       expect(createdCalls[2]!.startup?.sources).toBe("unknown");
       expect(createdCalls[2]!.instructions).toContain("Bex loves dry humor.");
-      expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory"]);
+      expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory", "calendar"]);
 
       // Hang up after swap -> episode preserves pre-swap turns AND omits the excluded desktop task!
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -1324,7 +1324,7 @@ test("a provider context-window drop restores current ambient facts and hot and 
         calls: Map<string, { ackDueUntil: number; ownerBriefingCovers?: string[] }>;
       }
     ).calls.get(sessionId)!;
-    expect(leg.ownerBriefingCovers).toEqual(["memory", "reminders"]);
+    expect(leg.ownerBriefingCovers).toEqual(["memory", "calendar", "reminders"]);
     const blocked = pointer("PENDING_CANARY", true, 0);
     reminders[0]!.title = "REVOKED_REMINDER";
     await onOwnClock(async () => {

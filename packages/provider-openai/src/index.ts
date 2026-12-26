@@ -102,6 +102,8 @@ export {
   createRegisterJudge,
   createHangupJudge,
   type HangupJudge,
+  createCallEndJudge,
+  type CallEndJudge,
   createReplyJudge,
   createScreenJudge,
   type ScreenJudge,
@@ -238,6 +240,20 @@ export class HeldByApproval extends Error {
     super(`Operator is waiting for an approval of task ${taskId}`);
   }
 }
+
+const PHONE_HANDOFF =
+  "Phone call handoff from live voice assistant. Inspect the call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
+const PHONE_DIALOGUE = "\n\nCall dialogue so far:\n";
+
+/** The request that hands over what was said on a phone call. */
+export const phoneHandoff = (dialogue: readonly string[]): string =>
+  PHONE_HANDOFF + (dialogue.length > 0 ? PHONE_DIALOGUE + dialogue.join("\n") : "");
+
+/** What was said, line by line, if this is such a request. */
+export const phoneHandoffDialogue = (instruction: string): string | undefined =>
+  instruction.startsWith(PHONE_HANDOFF)
+    ? instruction.slice(PHONE_HANDOFF.length + PHONE_DIALOGUE.length)
+    : undefined;
 
 export type FunctionCall = {
   voiceSessionId: string;
@@ -862,6 +878,10 @@ const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
   unsettled === "screen" || unsettled === "desktop";
 const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
   !visual && !withheld;
+const phoneLinesOf = (dialogue: readonly DialogueTurn[]): string[] =>
+  dialogue
+    .filter((entry) => isKept(entry) && entry.text.trim().length > 0)
+    .map((entry) => `${entry.role === "user" ? "Caller" : "Assistant"}: ${entry.text.trim()}`);
 type WatchFact = {
   brief: string;
   sources: Sources;
@@ -1228,7 +1248,12 @@ type ActiveCall = {
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
-  idleNudges: Array<{ key?: string; text: () => string | undefined; sources: Sources }>;
+  idleNudges: Array<{
+    key?: string;
+    text: () => string | undefined;
+    sources: Sources;
+    onSent?: () => void;
+  }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
@@ -7215,9 +7240,11 @@ export class OpenAiLiveGateway {
 
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
   private buildPhoneCallDelegationInstruction(call: ActiveCall, latestCallerText?: string): string {
-    const spoken = call.dialogue
-      .filter((entry) => isKept(entry) && entry.text.trim().length > 0)
-      .map((entry) => `${entry.role === "user" ? "Caller" : "Assistant"}: ${entry.text.trim()}`);
+    return phoneHandoff(this.phoneLines(call, latestCallerText));
+  }
+
+  private phoneLines(call: ActiveCall, latestCallerText?: string): string[] {
+    const spoken = phoneLinesOf(call.dialogue);
     const trimmedLatest = latestCallerText?.trim();
     if (
       trimmedLatest &&
@@ -7232,9 +7259,7 @@ export class OpenAiLiveGateway {
     if (openAssistant && spoken.at(-1) !== `Assistant: ${openAssistant}`) {
       spoken.push(`Assistant: ${openAssistant}`);
     }
-    const header =
-      "Phone call handoff from live voice assistant. Inspect the call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
-    return spoken.length > 0 ? `${header}\n\nCall dialogue so far:\n${spoken.join("\n")}` : header;
+    return spoken;
   }
 
   /**
@@ -8766,11 +8791,13 @@ export class OpenAiLiveGateway {
     key?: string;
     /** Where it comes from. */
     sources?: Sources;
+    /** Called once she was given it to say. */
+    onSent?: () => void;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const { content } = input;
+    const { content, onSent } = input;
     const { watchIdleNudgeHeader: header, watchFooter: footer } = openAiPrompts(call.locale);
     const text = () => {
       const latest = trimmed(typeof content === "string" ? content : content()).slice(0, 800);
@@ -8782,7 +8809,7 @@ export class OpenAiLiveGateway {
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
     while (call.idleNudges.length >= 8) call.idleNudges.shift();
-    call.idleNudges.push({ key, text, sources: input.sources ?? "unknown" });
+    call.idleNudges.push({ key, text, sources: input.sources ?? "unknown", onSent });
     this.scheduleIdleNudge(call);
     return true;
   }
@@ -8848,8 +8875,9 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;
     }
-    call.idleNudges.shift();
+    const { onSent } = call.idleNudges.shift()!;
     call.lastTranscriptAt = Date.now();
+    onSent?.();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 
@@ -9181,6 +9209,8 @@ export class OpenAiLiveGateway {
   async finishPhoneSpeech(target: {
     voiceSessionId: string;
     providerSessionId: string;
+    /** Whoever still speaks when the wait is over has not finished either. */
+    isIncoming?: boolean;
   }): Promise<string[] | undefined> {
     const call = this.calls.get(target.voiceSessionId);
     if (
@@ -9207,13 +9237,37 @@ export class OpenAiLiveGateway {
       const { voiceSessionId, providerSessionId } = call;
       const waiting = await this.opts.judgeHangup(last, { voiceSessionId, providerSessionId });
       // Somebody spoke while it was being judged, so there is more to hear.
-      const spoke = call.lastPhoneWords !== judgedAt || call.userSpeechStopped === false;
+      const isSpeaking = !call.closed && call.userSpeechStopped === false;
+      const spoke = call.lastPhoneWords !== judgedAt || isSpeaking;
       if (spoke && !call.closed && Date.now() < deadline) continue;
-      if (!waiting) return;
+      if (!waiting && !(target.isIncoming && isSpeaking)) return;
       return last
         .slice(-3)
         .map(({ role, text }) => `${role === "user" ? "Caller" : "Assistant"}: ${text}`);
     }
+  }
+
+  /**
+   * Hands over a phone call as it stands when it is asked, with the words still being transcribed.
+   * After the call it still gives all that was said on it. A Reset meanwhile takes the words from
+   * the conversation, but not from a request that was already being made.
+   */
+  phoneRequest(target: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }): (() => string) | undefined {
+    const call = this.calls.get(target.voiceSessionId);
+    if (
+      call?.sessionChannel !== "phone_call" ||
+      call.providerSessionId !== target.providerSessionId
+    )
+      return;
+    const { dialogue } = call;
+    return () => {
+      const lines = this.phoneLines(call, call.open.user?.text);
+      const isReset = call.dialogue !== dialogue;
+      return phoneHandoff(isReset ? [...phoneLinesOf(dialogue), ...lines] : lines);
+    };
   }
 
   private async drainPhoneSpeech(call: ActiveCall, deadline: number): Promise<void> {

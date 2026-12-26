@@ -1,22 +1,35 @@
 import { z } from "zod";
 import type { VoiceLocale } from "@overseer/protocol";
 import type { AmbientItem } from "./ambient-context.ts";
+import { wallClock } from "./reminders.ts";
 
 const dayNumber = (s: string) => Date.parse(s) / 86_400_000;
 const day = z.iso.date();
 const timestamp = z.iso.datetime({ offset: true });
 const title = z.string().trim();
+/** What the owner answered to the invitation, and whether the event takes their time. */
+const answers = {
+  responseStatus: z.enum(["needsAction", "declined", "tentative", "accepted"]).optional(),
+  availability: z.enum(["busy", "free"]).optional(),
+};
 export const deviceCalendar = z
   .object({
     events: z.array(
       z
         .discriminatedUnion("allDay", [
-          z.strictObject({ title, start: day, endExclusive: day, allDay: z.literal(true) }),
+          z.strictObject({
+            title,
+            start: day,
+            endExclusive: day,
+            allDay: z.literal(true),
+            ...answers,
+          }),
           z.strictObject({
             title,
             start: timestamp,
             endExclusive: timestamp,
             allDay: z.literal(false),
+            ...answers,
           }),
         ])
         .refine((e) => Date.parse(e.start) < Date.parse(e.endExclusive)),
@@ -44,9 +57,24 @@ export function eventVersion(event: {
   return ["event", at(event.start), at(event.endExclusive), foldTitle(event.title)].join("\n");
 }
 
+type Answered = { status?: string; responseStatus?: string; availability?: string };
+
+/** What sets an event apart from one that the owner goes to, as far as it is known. */
+function marksOf({ status, responseStatus, availability }: Answered, locale: VoiceLocale) {
+  const isEs = locale === "es-ES";
+  return [
+    status === "tentative" ? (isEs ? "tentativo" : "tentative") : [],
+    responseStatus === "declined" ? (isEs ? "invitación rechazada" : "invitation declined") : [],
+    availability === "free" ? (isEs ? "marcado como libre" : "marked as free") : [],
+  ].flat();
+}
+const inBrackets = (marks: string[]) => (marks.length ? ` (${marks.join("; ")})` : "");
+export const eventMarks = (event: Answered, locale: VoiceLocale) =>
+  inBrackets(marksOf(event, locale));
+
 export type TimeUntil = { at: string; hours: number; minutes: number };
 
-/** How long it is until each plan that still starts today. */
+/** How long it is until each plan that still starts today, without those that are no plan. */
 export function timeUntilPlans(
   events: DeviceCalendar["events"],
   timeZone: string,
@@ -55,7 +83,10 @@ export function timeUntilPlans(
   const date = new Intl.DateTimeFormat("sv-SE", { timeZone });
   const clock = new Intl.DateTimeFormat("en-GB", { timeZone, timeStyle: "short" });
   const starts = events
-    .filter((event) => !event.allDay)
+    .filter(
+      ({ allDay, responseStatus, availability }) =>
+        !allDay && responseStatus !== "declined" && availability !== "free",
+    )
     .map((event) => Date.parse(event.start))
     .filter((start) => start > now && date.format(start) === date.format(now));
   return [...new Set(starts)]
@@ -66,13 +97,55 @@ export function timeUntilPlans(
     });
 }
 
+/**
+ * Told with the plans, so that it is known what a gap between them means. A locked phone holds
+ * changes back, so this says only what was sent, and when.
+ */
+const REACH: Record<VoiceLocale, (when: string) => string> = {
+  en: (when) =>
+    `This device sent its shared calendars on ${when}. From two days before that to three days after it, they showed nothing besides the plans you have been told. A later change can be missing. Their other days are unknown here, and nothing on this call can look them up.`,
+  "es-ES": (when) =>
+    `Este dispositivo envió los calendarios que comparte el ${when}. Desde dos días antes hasta tres días después no mostraban nada aparte de los planes que ya te han dicho. Puede faltar un cambio posterior. Sus otros días no se saben aquí, y en esta llamada no hay nada con que consultarlos.`,
+};
+/**
+ * How far a calendar was read, or why nobody knows. It is no plan, so it is never told as new, moved
+ * or cancelled, and only once while it stays the same.
+ */
+export const reachItem = (
+  source: "calendar" | "deviceCalendar",
+  how: "read" | "cut" | "unread",
+  text: string,
+): AmbientItem => ({
+  key: "reach",
+  version: `${source} ${how}`,
+  text,
+  isOwn: true,
+  ...(how === "read" && { isReach: true }),
+  // That a read failed says nothing of what is held, so it does not go stale with it.
+  ...(how === "unread" && { freshUntilMs: Infinity }),
+  sinceMs: Infinity,
+  untilMs: 0,
+});
+
+/** When a date without a time begins where the owner is. */
+export function startOfDay(date: string, timeZone?: string): number {
+  const utc = Date.parse(date.slice(0, 10));
+  if (Number.isNaN(utc)) return utc;
+  const zone = timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const offsetAt = (instant: number) => Date.parse(`${wallClock(instant, zone)}Z`) - instant;
+  // The clocks can change between that instant in UTC and the one in the zone.
+  return utc - offsetAt(utc - offsetAt(utc));
+}
+
 /** Keep all-day dates in the device calendar's date domain, including across DST. */
 export function deviceCalendarItems(
   snapshot: DeviceCalendar,
   locale: VoiceLocale,
   timeZone?: string,
   now = Date.now(),
+  sentAtMs = now,
 ): AmbientItem[] {
+  if (snapshot.overflow) return [];
   const es = locale === "es-ES";
   if (timeZone) {
     try {
@@ -98,11 +171,12 @@ export function deviceCalendarItems(
   const format = (s: string) => date.format(Date.parse(s)) + " " + clock.format(Date.parse(s));
   const rows = snapshot.events
     .flatMap((event) => {
-      const start = Date.parse(event.start),
-        end = Date.parse(event.endExclusive);
+      const instant = (at: string) => (event.allDay ? startOfDay(at, timeZone) : Date.parse(at));
+      const start = instant(event.start),
+        end = instant(event.endExclusive);
       const first = event.allDay ? event.start : date.format(start);
       const last = event.allDay
-        ? new Date(end - 1).toISOString().slice(0, 10)
+        ? new Date(Date.parse(event.endExclusive) - 1).toISOString().slice(0, 10)
         : date.format(end - 1);
       if (dayNumber(first) > center + 3 || dayNumber(last) < center - 2) return [];
       const past = event.allDay ? last < today : end <= now;
@@ -117,23 +191,42 @@ export function deviceCalendarItems(
       a.past === b.past ? (a.past ? b.start - a.start : a.start - b.start) : a.past ? 1 : -1,
     );
 
+  // Two calendars of the device can show one event, and the owner may have answered in only one.
+  const copies = new Map<string, DeviceCalendar["events"]>();
+  for (const { event } of rows) {
+    const fact = eventVersion(event);
+    copies.set(fact, [...(copies.get(fact) ?? []), event]);
+  }
   const items = new Map<string, AmbientItem>();
-  const versions = new Set<string>();
   for (const { past, start, end, first, when, event } of rows) {
-    const version = eventVersion(event);
-    if (versions.has(version)) continue;
-    versions.add(version);
+    const fact = eventVersion(event);
+    const same = copies.get(fact);
+    if (!same) continue;
+    copies.delete(fact);
+    // Whoever accepted in one of them goes.
+    const isAccepted = same.some(({ responseStatus }) => responseStatus === "accepted");
+    const found = same.map((copy) =>
+      marksOf(isAccepted ? { ...copy, responseStatus: undefined } : copy, locale),
+    );
+    const all = [...new Set(found.flat())].toSorted();
+    const partly = all.filter((mark) => !found.every((marks) => marks.includes(mark)));
+    const marked =
+      inBrackets(all.filter((mark) => !partly.includes(mark))) +
+      inBrackets(partly) +
+      (partly.length ? (es ? " (no en todos los calendarios)" : " (not in every calendar)") : "");
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = first + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + start : name;
     const label = cleanTitle(event.title) || (es ? "Sin título" : "Untitled");
     items.set(key, {
       key,
-      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label,
-      version,
+      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label + marked,
+      version: fact + marked,
+      ...(marked && { fact }),
       sinceMs: start - 3 * 86_400_000,
       untilMs: end,
     });
   }
-  return [...items.values()];
+  const sentAt = format(new Date(sentAtMs).toISOString());
+  return [...items.values(), reachItem("deviceCalendar", "read", REACH[locale](sentAt))];
 }

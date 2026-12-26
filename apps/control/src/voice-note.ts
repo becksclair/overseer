@@ -53,6 +53,13 @@ export const addsNothing = (reply: string) => reply !== "" && !withoutMark(reply
 export const wholeReply = (text: string | undefined, forVoice: string | undefined) =>
   [text, forVoice].filter(Boolean).join("\n\n");
 
+/** The same for the voice, which hears from `lead` that the note is its own to answer. */
+export const replyForVoice = (
+  text: string | undefined,
+  forVoice: string | undefined,
+  lead: string,
+) => wholeReply(text, forVoice && `${lead}\n${forVoice}`);
+
 /** The reply as words, for whoever reads all of it. */
 export const withoutVoiceTags = (reply: string, sessionId: string) =>
   reply.replace(new RegExp(`</?${voiceNoteTag(sessionId)}>`, "g"), "");

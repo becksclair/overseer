@@ -29,6 +29,7 @@ const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
   "google-drive": ["files"],
   "local-files": ["files"],
   "coding-worker": ["coding"],
+  "t3-code": ["coding"],
   hindsight: ["memory"],
   phone_call: ["phone"],
   outbound_errand: ["phone"],

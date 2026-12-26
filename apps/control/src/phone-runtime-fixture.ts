@@ -168,6 +168,8 @@ export class FakePhoneRealtime implements Realtime {
   readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
 
   readonly active = new Set<string>();
+  finishPhoneSpeech?: Realtime["finishPhoneSpeech"];
+  phoneRequest?: Realtime["phoneRequest"];
   analysisModeCalls = 0;
 
   setAnalysisMode(): boolean {
@@ -196,6 +198,20 @@ export class FakePhoneRealtime implements Realtime {
 
   closeCall(voiceSessionId: string): void {
     this.active.delete(voiceSessionId);
+  }
+
+  #callClosed: Parameters<NonNullable<Realtime["setCallClosedObserver"]>>[0];
+
+  setCallClosedObserver(
+    observer: Parameters<NonNullable<Realtime["setCallClosedObserver"]>>[0],
+  ): void {
+    this.#callClosed = observer;
+  }
+
+  /** The provider ends the call, and nobody hangs up. */
+  endLine(voiceSessionId: string): void {
+    this.active.delete(voiceSessionId);
+    this.#callClosed?.(voiceSessionId, `rtc_${voiceSessionId}`);
   }
 
   closeAll(): void {

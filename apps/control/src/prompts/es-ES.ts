@@ -37,7 +37,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   directionsDefault:
     "Para indicaciones, usa el dispositivo actual cuando admita la acción solicitada.",
   nearbyPlaces:
-    " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId.",
+    " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId. Para ir de otra forma, o para enseñar un sitio en el mapa, llama a open_map.",
   androidIntents:
     " Para otra app de Android, pide al operador que descubra sus acciones con find_android_intents y use run_android_intent con una candidata que encaje.",
   desktopOpenConfirm: " Informa de una apertura solo cuando el dispositivo la confirme.",
@@ -96,6 +96,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Mensajes de WhatsApp sin leer (revisado ${isoTimestamp}):\n${summary}`,
   terminalResultResponseInstructions:
     "La entrada es estado estructurado fiable, no una petición de la usuaria. Cuéntale qué ha salido como lo harías en conversación: en español peninsular natural, breve, en primera persona y empezando por la respuesta en sí. No anuncies etiquetas de estado como «tarea completada» o «verificación superada», y menciona comprobaciones solo cuando la entrada las incluya. No menciones ni lo atribuyas a un backend, operador, traspaso, delegación, herramienta, componente, agente ni rol interno. No añadas ningún dato que no venga en la entrada.",
+  leftToVoice:
+    "Lo demás se te ha dejado solo a ti, porque depende de un calendario que en esta llamada solo tienes tú. No hay nada que comprobar antes: lo que te han dicho de ese calendario, y de cuándo es, es todo lo que esta llamada puede ver de él. Responde ahora a partir de ahí, con tu propia voz. Si ya no se comparte o deja algo sin resolver, di abiertamente lo que no puedes ver.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
@@ -195,6 +197,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Esto se ha detenido porque se ha eliminado algo que estaba usando. Puede que una parte ya esté hecha. Puedes volver a pedirlo.",
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
+  leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
   additionUnconfirmed:
     "Puede que algo de lo que has añadido no se haya tenido en cuenta. Puedes volver a pedir lo que falte.",
   failureWithoutReason: "Se ha detenido sin indicar el motivo",

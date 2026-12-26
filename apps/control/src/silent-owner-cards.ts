@@ -54,6 +54,11 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { showInConversation } from "./show-files.ts";
+import {
+  listT3ThreadsTool,
+  stopWatchingT3ThreadTool,
+  watchT3ThreadTool,
+} from "./t3-watch-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
@@ -78,7 +83,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   // A link, an app or a script can carry anything out, and nothing here can tell what it does.
   ["open_link", "card"],
   // Asking a page for its text can also press a button, such as the one of a mail that cancels a
-  // booking. What the public web itself offered in this request needs no card (see service.ts).
+  // booking. What the public web itself offered in this conversation needs no card. For this and for
+  // links, service.ts also asks for an address that was put together after the request had read
+  // someone's text.
   [PUBLIC_WEB_FETCH_TOOL_NAME, "card"],
   ["run_android_intent", "card"],
   [NODE_REPL_JS_TOOL_NAME, "destroys"],
@@ -97,6 +104,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
 
   [learnFromPreviousToolName, "refused"],
   [markCorrectionToolName, "refused"],
+  [watchT3ThreadTool.name, "refused"],
+  [stopWatchingT3ThreadTool.name, "refused"],
 
   // The owner decided that a reminder changes without a card. It can be changed back.
   [changeReminderTool.name, "free"],
@@ -110,6 +119,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [showInConversation.name, "free"],
   [sceneHostTool.name, "free"],
   ["walk_to_place", "free"],
+  ["open_map", "free"],
   ["send_walking_directions_to_phone", "free"],
   ["cancel_after_call_playback", "free"],
   [SESSION_PLAN_UPDATE_TOOL_NAME, "free"],
@@ -135,6 +145,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ["find_nearby_place", "free"],
   [voicePlaces.name, "free"],
   ["coding_status", "free"],
+  [listT3ThreadsTool.name, "free"],
   [LIST_PLUGINS_TOOL_NAME, "free"],
   [LIST_AGENTS_TOOL_NAME, "free"],
   [READ_AGENT_TOOL_NAME, "free"],
@@ -191,11 +202,15 @@ export async function refusedOnCard(
   call: {
     tool: string;
     args: unknown;
+    /** The owner has spoken, and it asks because the request has read text that is not theirs. */
+    isAfterReading?: boolean | undefined;
     /** What the call is about, when its arguments alone do not say. */
     details?: ActionDetails | undefined;
     signal?: AbortSignal | undefined;
     /** How the call ended, once it was approved. */
     outcome?: Promise<AllowedCallOutcome> | undefined;
+    /** The owner saw the card and said no. */
+    onDeclined?: (() => void) | undefined;
   },
 ): Promise<string | undefined> {
   let reason = "No approval card can be shown for it.";
@@ -214,16 +229,19 @@ export async function refusedOnCard(
     isOwnTool: true,
     permissionTier: "ask",
     decision: "require_approval",
+    ...(call.isAfterReading && { tainted: true }),
     ...(call.details && { details: call.details }),
     ...(call.signal && { signal: call.signal }),
     ...(call.outcome && { ownOutcome: call.outcome }),
-    refuse(why) {
+    refuse(why, isDeclined) {
       reason = why;
+      if (isDeclined) call.onDeclined?.();
     },
   });
-  return isApproved
-    ? undefined
-    : `Nothing was done. The owner had said nothing since the last reply, so this needed their approval. ${reason}`;
+  const why = call.isAfterReading
+    ? "This request has read text that is not the owner's, so an address that no search, opened page or word of the owner gave needed their approval."
+    : "The owner had said nothing since the last reply, so this needed their approval.";
+  return isApproved ? undefined : `Nothing was done. ${why} ${reason}`;
 }
 
 type ToolAnswer = { kind?: unknown; isError?: unknown; status?: unknown };

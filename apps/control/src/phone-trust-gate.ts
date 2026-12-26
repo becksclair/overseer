@@ -588,9 +588,16 @@ export class PhoneTrustGate {
     });
   }
 
-  /** Evaluates a spoken caller utterance against the active auth state and returns scrubbed text. */
-  handleCallerUtterance(utterance: string): Promise<PhoneUtteranceAuthResult> {
-    const run = this.#serial.then(() => this.#processUtterance(utterance));
+  /**
+   * Evaluates a spoken caller utterance against the active auth state and returns scrubbed text.
+   * The passphrase only unlocks while `isCurrent`: a check can outlast the call that it was said on,
+   * and the next call may keep this gate. A wrong guess counts either way.
+   */
+  handleCallerUtterance(
+    utterance: string,
+    isCurrent?: () => boolean,
+  ): Promise<PhoneUtteranceAuthResult> {
+    const run = this.#serial.then(() => this.#processUtterance(utterance, isCurrent));
     this.#serial = run.catch(() => undefined);
     return run;
   }
@@ -657,7 +664,10 @@ export class PhoneTrustGate {
     };
   }
 
-  async #processUtterance(utterance: string): Promise<PhoneUtteranceAuthResult> {
+  async #processUtterance(
+    utterance: string,
+    isCurrent?: () => boolean,
+  ): Promise<PhoneUtteranceAuthResult> {
     if (this.#authState === "owner_unlocked") {
       const sanitizedText = await sanitizePhoneTranscriptText(
         utterance,
@@ -906,6 +916,19 @@ export class PhoneTrustGate {
             lockedOut: true,
             attemptsUsed: this.#attemptsUsed,
             remainingAttempts: 0,
+            sanitizedText: REDACTED_PASSPHRASE_MARKER,
+            excludeFromHindsight: true,
+          };
+        }
+
+        if (isCurrent && !isCurrent()) {
+          return {
+            outcome: "failed",
+            authState: "owner_locked",
+            trustTier: "external_phone",
+            lockedOut: false,
+            attemptsUsed: this.#attemptsUsed,
+            remainingAttempts: this.remainingAttempts,
             sanitizedText: REDACTED_PASSPHRASE_MARKER,
             excludeFromHindsight: true,
           };

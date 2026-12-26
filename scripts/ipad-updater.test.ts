@@ -11,6 +11,7 @@ import {
   computeIosBuildNumber,
   DAY_SEC,
   decideIpadSyncAction,
+  devicectlResult,
   evaluateDeviceIdle,
   fingerprintArcoreKey,
   formatXcodebuildFailure,
@@ -1276,4 +1277,37 @@ test("a report goes to the daemon on this Mac, and only its yes counts as told",
   expect(seen).toEqual([["/v1/phone-inbox/device-health", "Bearer test-token", report]]);
   status = 404;
   await expect(reportToDaemon(url, report, home)).rejects.toThrow("404");
+});
+
+test("a devicectl result is read from its own file, whatever else is printed", async () => {
+  const directory = await temporaryDirectory("overseer-devicectl-test-");
+  const tool = join(directory, "devicectl.ts");
+  await writeFile(
+    tool,
+    `const args = Bun.argv.slice(2);
+    console.log("Installing: 40% complete");
+    if (args[0] === "fail") {
+      console.error("The device is locked");
+      process.exit(1);
+    }
+    if (args[0] === "wait") process.exit(0);
+    const path = args[args.indexOf("--json-output") + 1]!;
+    await Bun.write(path, JSON.stringify({ result: { path, args: args.slice(0, 2) } }));`,
+  );
+  const command = [process.execPath, tool];
+
+  const result = await devicectlResult<{ path: string; args: string[] }>(
+    ["install", "app"],
+    60,
+    command,
+  );
+  expect(result.args).toEqual(["install", "app"]);
+  await expect(stat(result.path)).rejects.toThrow("ENOENT");
+
+  await expect(devicectlResult(["fail"], 60, command)).rejects.toThrow(
+    "devicectl fail failed (1): The device is locked\nInstalling: 40% complete",
+  );
+  await expect(devicectlResult(["wait"], 60, command)).rejects.toThrow(
+    "devicectl wait gave no result: Installing: 40% complete",
+  );
 });

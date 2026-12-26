@@ -70,10 +70,8 @@ const MOST_ITEMS = 120;
 const ITEMS_AHEAD = 40;
 /** A view that has not moved for this long is still, also after a flick. */
 const STILL_MS = 120;
-/** Unlike a scroll, these come only from the owner. */
-const TOUCHES = ["wheel", "touchmove"] as const;
-/** For how long after moving the chat somebody is still reading it. */
-const READING_MS = 10_000;
+/** About a line of text. With less of a message in view nobody has seen it. */
+const LINE_PX = 24;
 const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
 const LONG_PRESS_CLICK_SUPPRESS_MS = 400;
@@ -858,14 +856,9 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   const onScroll = () => {
     movedAt = performance.now();
     fill();
+    options.onMoved?.();
   };
   container.addEventListener("scroll", onScroll, { passive: true });
-  let touchedAt = Number.NEGATIVE_INFINITY;
-  const onTouched = () => {
-    touchedAt = performance.now();
-    options.onTouched?.();
-  };
-  for (const type of TOUCHES) container.addEventListener(type, onTouched, { passive: true });
   /**
    * Moving the view stops a flick in WebKit, so older items wait until it is still. They cannot
    * wait once the reader is about to reach the top.
@@ -930,6 +923,15 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   function atLatest() {
     const reader = reading();
     return !searching && shown().pinned() && !(reader && findCall(reader.callId)?.endedAt);
+  }
+  /** Whether they can read some of the newest message, such as the beginning of a long one. */
+  function showsNewest() {
+    const newest = range.reachesEnd() && laidOut().at(-1)?.getBoundingClientRect();
+    if (!newest) return false;
+    const view = container.getBoundingClientRect();
+    const covered = Number.parseFloat(getComputedStyle(container).scrollPaddingBottom) || 0;
+    const visible = Math.min(newest.bottom, view.bottom - covered) - Math.max(newest.top, view.top);
+    return visible >= Math.min(LINE_PX, newest.height);
   }
   /** Also reports going back to the chat from the end of a transcript, which was pinned as well. */
   function reportPinned() {
@@ -1393,11 +1395,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       render();
     },
     /**
-     * Whether the owner has the newest messages in front of them. Somebody who has just moved the
-     * chat with their hand is reading it, and sees that something came at its end.
+     * Whether the newest message is in view. Of a long one that is also its beginning, away from
+     * the end of the chat.
      */
-    isRead: () =>
-      atLatest() || (!searching && !reading() && performance.now() - touchedAt < READING_MS),
+    isRead: () => atLatest() || (!searching && !reading() && showsNewest()),
     search: openSearch,
     jumpToLatest: () => (reading() ? shown().jump() : jump()),
     destroy() {
@@ -1406,7 +1407,6 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       clearTimeout(filling);
       if (nextFill !== undefined) cancelAnimationFrame(nextFill);
       container.removeEventListener("scroll", onScroll);
-      for (const type of TOUCHES) container.removeEventListener(type, onTouched);
       chat.dispose();
       removeCallView();
       searching?.remove();

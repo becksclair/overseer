@@ -1210,7 +1210,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     $("#jump-latest").hidden = pinned;
     if (pinned) seenReporter.check();
   },
-  onTouched: () => seenReporter.check(),
+  onMoved: () => seenReporter.check(),
   onSubmitEditableTable: submitEditedTable,
   onLostTable(markdown, because) {
     putBackIntoComposer({ text: markdown, files: [] });

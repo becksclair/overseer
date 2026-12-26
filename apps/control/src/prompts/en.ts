@@ -51,6 +51,8 @@ export interface ControlPrompts {
   readonly whatsappUnreadPrompt: string;
   readonly whatsappUnreadBrief: (isoTimestamp: string, summary: string) => string;
   readonly terminalResultResponseInstructions: string;
+  /** Before what the operator left for the voice alone. */
+  readonly leftToVoice: string;
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /**
    * State of an approval card, for a voice model that cannot see it. Every device of the owner with
@@ -87,6 +89,8 @@ export interface ControlPrompts {
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
   readonly firstPartWithdrawn: string;
+  /** Shows the owner what an operator left for the voice, once no call is there to be told. */
+  readonly leftForCall: (note: string) => string;
   /** Said with a request's result: something that was added to it got lost on the way. */
   readonly additionUnconfirmed: string;
   readonly visualUnavailable: string;
@@ -162,7 +166,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   directionsDefault:
     "For directions, use the current device when it supports the requested action.",
   nearbyPlaces:
-    " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId.",
+    " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId. For another way of travelling, or to show a place on the map, call open_map.",
   androidIntents:
     " For another Android app, ask the operator to discover its actions with find_android_intents and use run_android_intent with a matching candidate.",
   desktopOpenConfirm: " Report an open only when the device confirms it.",
@@ -221,6 +225,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     `Unread WhatsApp messages (checked ${isoTimestamp}):\n${summary}`,
   terminalResultResponseInstructions:
     "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
+  leftToVoice:
+    "The rest was left to you alone, because it rests on a calendar that only you hold on this call. There is nothing to check first: what you were told of that calendar, and as of when, is all that this call can see of it. Answer from it now, in your own voice. If it is no longer shared, or leaves something open, say openly what you cannot see.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
     withQuotedTitle(to ?? "", (quoted) => {
@@ -319,6 +325,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "This stopped because something it was using was removed. Part of it may already be done. You can ask again.",
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
+  leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   additionUnconfirmed:
     "Something you added may not have been taken up. You can ask again for anything that is missing.",
   failureWithoutReason: "It stopped without saying why",
