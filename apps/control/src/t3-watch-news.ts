@@ -1,11 +1,18 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
 import { newestOwnerSession } from "./caller-messages.ts";
-import { saveJobItem } from "./job-items.ts";
+import { type JobStatus, saveJobItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import type { WatchEventRecord, WatchRulesBroker } from "./watch-rules.ts";
 
 const REQUESTS: ReadonlySet<string> = new Set(["waiting_approval", "waiting_question"]);
-const FAILURES: ReadonlySet<string> = new Set(["failed", "stopped"]);
+/** Nothing was finished when a watch ends because its thread is elsewhere or gone. */
+const STATUSES: Readonly<Record<string, JobStatus>> = {
+  waiting_approval: "needs_decision",
+  waiting_question: "needs_decision",
+  completed: "finished",
+  failed: "failed",
+  stopped: "failed",
+};
 const KEY = "t3:";
 /** The ID of an event holds that of its thread, which can be longer than a key may be. */
 const keyOf = (eventId: string) =>
@@ -79,7 +86,7 @@ export class T3WatchNews {
       dedupeKey,
       title: event.title || "A thread in T3 Code",
       text: event.summary,
-      status: isRequest ? "needs_decision" : FAILURES.has(event.kind) ? "failed" : "finished",
+      status: STATUSES[event.kind],
     });
     if (isRequest && isFromWatch(event)) this.#asking.set(dedupeKey, itemId);
     this.options.onSaved(sessionId, dedupeKey);

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
+import { T3McpError } from "@overseer/t3-operator";
 import { conversation } from "./spoken-conversation-fixture.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
@@ -17,6 +18,8 @@ type Look = {
   status?: string;
   run?: string;
   moved?: boolean;
+  archived?: boolean;
+  deleted?: boolean;
 };
 
 type Conversation = Awaited<ReturnType<typeof conversation>>;
@@ -36,7 +39,8 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
         listThreads: async () => ({ threads: [] }),
         readThreadActivity: async (threadId) => {
           const { questions = [], approvals = [], counted = 0, status = "running" } = look;
-          const { run = "run", moved } = look;
+          const { run = "run", moved, archived = false } = look;
+          if (look.deleted) throw new T3McpError("Not found", "definite", "thread_not_found");
           return {
             thread: {
               threadId,
@@ -44,6 +48,7 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
               status,
               latestRunId: run,
               pendingRequestCount: questions.length + approvals.length + counted,
+              archived,
               ...(moved && {
                 movedTo: { environmentId: "asgard", label: "Asgard", threadId: "continued" },
               }),
@@ -163,6 +168,26 @@ test("a question that outlives its run is told together with the end", async () 
   await call.shows({ questions: ["branch"] }, { talking: true });
   await call.shows({ questions: ["branch"], status: "interrupted" }, { talking: true });
   expect(await call.heard()).toEqual(["Which branch", "interrupted"]);
+});
+
+test.each<[string, Look]>([
+  ["moved", { moved: true }],
+  ["was archived", { archived: true }],
+  ["was deleted", { deleted: true }],
+])("no device says that a job is finished when the thread %s", async (_, look) => {
+  await using call = await watchedCall();
+  await call.hangUp();
+  await call.shows(look);
+  const [item, ...others] = call.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+  expect(others).toEqual([]);
+  expect(item).toMatchObject({
+    title: "Harbour map",
+    priority: "high",
+    state: "unread",
+    lockScreenSummary: "Open Overseer to review this update.",
+  });
+  // The apps choose their words by how the job stands, and have general ones without it.
+  expect(item!.job).toBeUndefined();
 });
 
 const FINISHED = ["finished", "unread", "finished its run in T3 Code."];
