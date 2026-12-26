@@ -319,6 +319,27 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     expect(cards()).toBe(0);
   });
 
+  test("a declined address is not asked about again in the request", async () => {
+    const { chat, opened, cards } = await day(from);
+    const calls = [
+      READ,
+      open(SHOP),
+      open("http://www.boilers.example"),
+      SEARCH,
+      open(SHOP),
+      link(SHOP),
+    ];
+    const turn = chat.say("ask", "Who repairs the boiler?", [], calls);
+    chat.approve(await chat.card(), "deny");
+    expect((await turn).at(-1)!.text).toContain("was asked about this address earlier");
+    expect(opened).toEqual([]);
+    expect(cards()).toBe(1);
+    // The search still found it, and this is another request.
+    await chat.say("later", "Then open it", [], [READ, open(SHOP)]);
+    expect(opened).toEqual([SHOP]);
+    expect(cards()).toBe(1);
+  });
+
   test("a calendar that could not be read is unknown, not empty", async () => {
     const { chat } = await day(from, {
       calendar: async () => {

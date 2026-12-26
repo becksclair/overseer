@@ -8,6 +8,7 @@ import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
+  pageAddress,
   type PublicWebBinding,
   WebAddresses,
 } from "./public-web-verify.ts";
@@ -541,6 +542,8 @@ class SnapshotBindingRefused extends Error {}
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
 const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link"]);
+const DECLINED_ADDRESS =
+  "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
 
 function isUntrustedToolResult(value: unknown): boolean {
   return (
@@ -7388,6 +7391,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins);
       /** Whether the request holds text that is not the owner's. Its follow-ups keep these tools. */
       const hasReadOthers = () => turnTainted || bindOptions?.holdsOthersText?.() === true;
+      /**
+       * The pages that the owner chose not to open in this request, and how often they had added to
+       * it by then. What they add may be that they want one after all.
+       */
+      const declinedPages = new Map<string, number>();
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
         (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
@@ -8029,6 +8037,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? String((args as { url?: unknown })?.url)
             : undefined;
           const isAfterReading = !isSilent && url !== undefined && hasReadOthers();
+          const page = url && (pageAddress(url) ?? url);
+          const { additions } = progress?.() ?? { additions: 0 };
+          if (page && declinedPages.get(page) === additions)
+            return { kind: "denied", reason: DECLINED_ADDRESS };
           const needsNoCard =
             name === PUBLIC_WEB_FETCH_TOOL_NAME
               ? (isSilent || isAfterReading) &&
@@ -8048,6 +8060,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               details: cardDetails(name, args),
               signal: call.signal,
               outcome: outcomes.get(call),
+              onDeclined: () => page && declinedPages.set(page, additions),
             });
             if (reason) return { kind: "denied", reason };
             if (url) webAddresses.approved(url);

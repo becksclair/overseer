@@ -1345,7 +1345,7 @@ function hasCssClass(classValue: string | undefined, target: string): boolean {
 }
 
 /** One page has one address, by either scheme, with or without `www.` and a final slash. */
-function pageAddress(raw: string): string | undefined {
+export function pageAddress(raw: string): string | undefined {
   const url = URL.parse(raw);
   if (!url || !/^https?:$/u.test(url.protocol)) return;
   url.protocol = "https:";

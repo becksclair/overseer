@@ -200,6 +200,8 @@ export async function refusedOnCard(
     signal?: AbortSignal | undefined;
     /** How the call ended, once it was approved. */
     outcome?: Promise<AllowedCallOutcome> | undefined;
+    /** The owner saw the card and said no. */
+    onDeclined?: (() => void) | undefined;
   },
 ): Promise<string | undefined> {
   let reason = "No approval card can be shown for it.";
@@ -222,8 +224,9 @@ export async function refusedOnCard(
     ...(call.details && { details: call.details }),
     ...(call.signal && { signal: call.signal }),
     ...(call.outcome && { ownOutcome: call.outcome }),
-    refuse(why) {
+    refuse(why, isDeclined) {
       reason = why;
+      if (isDeclined) call.onDeclined?.();
     },
   });
   const why = call.isAfterReading
