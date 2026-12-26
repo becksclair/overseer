@@ -1374,13 +1374,16 @@ const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
   en: "may repeat something from outside that is not named here",
   "es-ES": "puede repetir algo de fuera que no se nombra aquí",
 };
-/** Of a recap the sources that were read on its call, without those that the call only held. */
+/**
+ * Of a recap the sources that were read on its call, without those that the call only held. Someone
+ * else's words that nobody can place stay, because no other label would say that they are there.
+ */
 const readOnCall = ({ kind, trust, sources }: Origin): Origin => ({
   kind,
   trust,
   sources:
     isRecap(kind) && sources && areNamed(sources)
-      ? sources.filter(({ isCarried }) => !isCarried)
+      ? sources.filter((label) => !label.isCarried || label.kind === "outside")
       : sources,
 });
 /**

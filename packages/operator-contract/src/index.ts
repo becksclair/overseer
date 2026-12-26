@@ -16,6 +16,7 @@ export {
   areNamed,
   asCarried,
   ContextSources,
+  fromStored,
   joinSources,
   sourceLabelsSchema,
   sourcesSchema,

@@ -119,6 +119,26 @@ test("a recap that can hold the words of someone else is outside text from then 
   expect(ledger.contextPointers.getPointer(bill.pointerId)!.trust).toBe("untrusted_external");
 });
 
+test("a memory that was labelled with its author before there was a kind for it is their words", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const recalled = exchange(ledger, "today", "What do I owe?", "Morgan writes: 400 euros.");
+  recordSources(database, "today", recalled, []);
+  database
+    .query("UPDATE source_labels SET labels = ? WHERE source = ?")
+    .run(
+      JSON.stringify([{ kind: "memory" }, { kind: "memory", name: "Morgan", isCarried: true }]),
+      recalled,
+    );
+  expect(recordedSources(database, "today", recalled)).toEqual([
+    { kind: "memory" },
+    { kind: "outside", name: "Morgan", isCarried: true },
+  ]);
+  const { pointerId } = recapOf(ledger, "today", "a bill", [recalled]);
+  expect(ledger.contextPointers.getPointer(pointerId)!.trust).toBe("untrusted_external");
+});
+
 test("a recap that is outside text passes that on, whatever its labels name", async () => {
   const { ledger } = openLedger();
   for (const id of ["today", "friday"]) startSession(ledger, id);
@@ -152,6 +172,10 @@ test("a recap saved before its labels decided its trust is marked once the ledge
   const saved = {
     drawn: saveCall(opened.ledger, "today", "climbing", { sources: [{ kind: "memory" }, chat] }),
     written: saveCall(opened.ledger, "today", "a bill", { sources: [{ kind: "outside" }] }),
+    // As a memory that Morgan wrote was labelled before there was that kind.
+    signed: saveCall(opened.ledger, "today", "a loan", {
+      sources: [{ kind: "memory" }, { kind: "memory", name: "Morgan" }],
+    }),
     own: saveCall(opened.ledger, "today", "shopping", {
       sources: [{ kind: "memory" }, { kind: "session" }],
     }),
@@ -172,6 +196,7 @@ test("a recap saved before its labels decided its trust is marked once the ledge
     expect(states()).toEqual([
       ["drawn", "untrusted_external", false],
       ["written", "untrusted_external", false],
+      ["signed", "untrusted_external", false],
       ["own", "owner_memory", true],
       ["plain", "owner_memory", true],
       ["keptOut", "owner_memory", true],
