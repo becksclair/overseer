@@ -10,9 +10,9 @@ type KeptMessage = MessageIds & {
   text: string;
   sessionId?: string;
   command?: MessageCommand;
-  /** Names of files that are not in here. */
+  /** Names of all its files, so that an older app also misses those it cannot read. */
   files: string[];
-  /** All that there is of files that are only references. */
+  /** All that there is of files that are only references. They are the last of the names. */
   references?: Pick<File, "name" | "type">[];
 };
 type Kept = MessageIds & {
@@ -78,7 +78,7 @@ export function createDraft(options: {
           ({ files, references = [], ...message }): UnsentMessage =>
             Object.assign(message, {
               files: references.map(({ name, type }) => new File([], name, { type })),
-              lostFiles: files,
+              lostFiles: files.slice(0, files.length - references.length),
             }),
         ),
         dropped: kept?.dropped ?? [],
@@ -102,12 +102,10 @@ export function createDraft(options: {
             messages: messages.map(({ files, lostFiles = [], ...message }) =>
               Object.assign(
                 message,
-                options.filesAreReferences
-                  ? {
-                      files: lostFiles,
-                      references: files.map(({ name, type }) => ({ name, type })),
-                    }
-                  : { files: [...lostFiles, ...files.map(({ name }) => name)] },
+                { files: [...lostFiles, ...files.map(({ name }) => name)] },
+                options.filesAreReferences && {
+                  references: files.map(({ name, type }) => ({ name, type })),
+                },
               ),
             ),
             dropped,

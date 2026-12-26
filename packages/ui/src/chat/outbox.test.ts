@@ -684,6 +684,15 @@ test("a reference to a file is not lost if the window opens again before it is s
   expect(outbox.isEmpty()).toBe(true);
 });
 
+test("an app that cannot read references still knows from the draft which files a message had", async () => {
+  const texts = new Texts();
+  const { phone, outbox } = await started(memory(), texts, true);
+  phone.isConnected = false;
+  outbox.add("Is this the pier?", [new File([], "map.txt", { type: "picked-1" })]);
+  const { messages } = JSON.parse(texts.getItem("draft")!);
+  expect(messages).toMatchObject([{ text: "Is this the pier?", files: ["map.txt"] }]);
+});
+
 test("a file itself does not fit in the draft, and the message says that it is missing", async () => {
   const { phone } = await reopenedWhileStoring(new File(["x"], "map.txt"), false);
   expect(phone.arrived).toEqual([]);
