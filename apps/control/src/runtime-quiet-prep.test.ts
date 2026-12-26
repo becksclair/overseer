@@ -849,30 +849,37 @@ describe("background notes and a Reset", () => {
 });
 
 /** Work for words that were held and then handed over again would tell her the same thing twice. */
-test("work for words that she hands over again ends the look that was started for them", async () => {
+test.each([
+  ["is running", "look-1", { requests: 2, cancelled: 1 }],
+  ["still waits", "look-2", { requests: 1, cancelled: 0 }],
+])("work ends the look for its words that %s, and no other", async (_, endsLook, expected) => {
   // It does not stop by running out of time.
   const call = await quietPrepCall({ timeoutMs: 24 * 60 * 60_000 });
   call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
   call.fixture.pause();
   try {
     const started = call.fixture.nextRequest();
-    await call.prepare();
+    await call.prepare(CONVERSATION, "look-1");
     await started;
-    await call.prepare("Her: And book the table.");
+    // Its words can be quoted too.
+    await call.prepare(`${CONVERSATION}\nHer: And book the table.`, "look-2");
     await call.runtime.handleOpenAiFunctionCall({
       voiceSessionId: "voice-1",
       providerSessionId: "rtc_voice_1",
       providerCallId: "again",
       name: "delegate_to_operator",
       instruction: "And book the table.",
-      handedOverAgain: true,
+      endsLook,
     });
-    await until(() => call.fixture.cancelled === 1);
+    await until(() => call.fixture.cancelled === expected.cancelled);
     call.fixture.resume();
+    await until(() => call.openAiRealtime.backgrounds.length === 1);
     await Bun.sleep(100);
-    // The one that waited never starts, and nothing of either is added.
-    expect(call.fixture.requests).toHaveLength(1);
-    expect(call.openAiRealtime.backgrounds).toEqual([]);
+    expect([call.fixture.requests.length, call.fixture.cancelled]).toEqual([
+      expected.requests,
+      expected.cancelled,
+    ]);
+    expect(call.openAiRealtime.backgrounds).toHaveLength(1);
   } finally {
     await call.close();
   }

@@ -13427,11 +13427,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       void prepareContext(call, connection.connectionEpoch);
       return;
     }
-    // Work has these words now, so a look that was started while they were held ends.
-    const looking = call.handedOverAgain ? quietLanes.get(call.voiceSessionId) : undefined;
+    // Work has these words now, so the look that was started for them ends.
+    const looking = call.endsLook ? quietLanes.get(call.voiceSessionId) : undefined;
     if (looking) {
-      delete looking.talk.pendingContext;
-      if (looking.work?.kind === "context") looking.abort?.abort();
+      if (looking.talk.pendingContext?.callId === call.endsLook) delete looking.talk.pendingContext;
+      if (looking.work?.kind === "context" && looking.work.callId === call.endsLook)
+        looking.abort?.abort();
     }
     if (call.name === endVoiceCallToolName) {
       if (externalPhoneSession) {
