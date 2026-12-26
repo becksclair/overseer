@@ -290,6 +290,29 @@ describe("a card that waits for what was asked for on the call", () => {
     expect(voice.cards).toHaveLength(2);
   });
 
+  test("is no longer followed once they tapped it, although the plugin has not answered", async () => {
+    const at = await onCall();
+    const { work, desk, voice, asks, results } = at;
+    const release = work.holdAnswers();
+    await asks([MESSAGE, { says: "Nora has her answer." }]);
+    const card = await desk.card();
+    await until(() => voice.cards.length === 1);
+    desk.approve(card);
+    await until(() => work.notes.length === 1);
+    const isWaiting = voice.cards[0]!.isPending!();
+    const notes = () => voice.noted.filter(({ key }) => key.startsWith("approval-card:"));
+    const underWay = notes().at(-1)!.brief;
+    release();
+    expect(isWaiting).toBe(false);
+    expect(underWay).toStartWith("The owner approved the card");
+
+    // What came of it reaches her as with any other card.
+    await until(() => results().length > 0);
+    expect(notes().at(-1)!.brief).toStartWith("The owner approved it and the plugin has answered");
+    expect(results()).toMatchObject([{ output: { summary: "Nora has her answer." } }]);
+    expect(voice.cards).toHaveLength(1);
+  });
+
   test("is left to the chat if they typed it, and to its own call", async () => {
     const typed = await onCall();
     typed.types([MESSAGE]);

@@ -3974,8 +3974,11 @@ describe("as they are leaving", () => {
         { ...result, about: card },
       );
       await exchange(c, 2, "I tapped Send. How is the drawing?", "It has nerve.");
-      if (isTapped) takeBack();
-      await exchange(c, 10, BYE, "Bye!");
+      if (isTapped) {
+        takeBack();
+        await longSilence();
+      }
+      await exchange(c, 30, BYE, "Bye!");
       const said = c.contents("commentary").filter((text) => text.includes(card));
       expect(said).toHaveLength(isTapped ? 0 : 1);
     }

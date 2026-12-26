@@ -8874,9 +8874,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources: cardSources(change, sessionId),
         request: requestOf(asked.commandId),
         states: heard,
+        // Once they have tapped it, it is still open until the plugin has answered.
         isPending: () =>
           ledger.isCurrentGeneration(sessionId, threadGeneration) &&
-          service.isCardOpen(change) &&
+          service
+            .cardsWaitingFor(sessionId, change.taskId)
+            .some((card) => card.approvalId === approvalId) &&
           isOwnersSession(sessionId),
         onHeard(states) {
           const noted = cardsNoted.get(noteKey);
