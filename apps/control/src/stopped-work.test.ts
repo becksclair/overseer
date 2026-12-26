@@ -506,6 +506,52 @@ test("the coding job that a request started is stopped with it", async () => {
   expect(jobs).toEqual(["Fix the parser", "stopped"]);
 });
 
+describe.each([true, false])("what a job would save itself, with a stop first: %s", (isStopped) => {
+  /** The answer in which she makes the last call is held until the owner has stopped it, or not. */
+  async function saves(...calls: Call[]) {
+    const all = await owner();
+    const last = calls.pop()!;
+    const asked = Promise.withResolvers<() => void>();
+    const saving: Step = () => {
+      asked.resolve(all.keepBusy());
+      return last;
+    };
+    const { id } = await all.delegate("Remember it", ...calls, saving);
+    const release = await asked.promise;
+    if (isStopped) {
+      all.desk.cancel("button", id);
+      await until(() => all.jobs()[0]!.state === "cancelled");
+    }
+    release();
+    await until(() => ["cancelled", "completed"].includes(all.jobs()[0]!.state));
+    return all.ledger;
+  }
+
+  test("a reminder", async () => {
+    const reminder = {
+      title: "Call the baker",
+      dueAt: new Date(Date.now() + 86_400_000).toISOString(),
+      timezone: "UTC",
+      settledBy: "tomorrow",
+      asksFor: "new",
+    };
+    const { reminders } = await saves(["save_reminder", reminder]);
+    expect(reminders.scheduled().map(({ title }) => title)).toEqual(
+      isStopped ? [] : ["Call the baker"],
+    );
+  });
+
+  test("something to keep in mind", async () => {
+    const { standingInstructions } = await saves(
+      ["list_standing_instructions"],
+      ["add_standing_instruction", { text: "Use the metric system" }],
+    );
+    expect(standingInstructions.list().map(({ text }) => text)).toEqual(
+      isStopped ? [] : ["Use the metric system"],
+    );
+  });
+});
+
 test("the stand-in for a worker, which other tests use, makes no call after a stop either", async () => {
   const called: string[] = [];
   const goesOn = Promise.withResolvers<void>();
