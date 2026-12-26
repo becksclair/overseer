@@ -10964,7 +10964,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (isPrivateConversation(command.sessionId))
             jobAlerts.track(command.sessionId, pending.taskId);
           if (pending.state === "queued") {
-            await makeWay();
+            await makeWay(command.sessionId);
             return drainSoon();
           }
           await dispatchPending(pending, {
@@ -11506,8 +11506,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * the check had begun, except that a message they have approved is still sent. The next task waits
    * until the run is over, so it knows what came of that.
    */
-  async function makeWay(): Promise<void> {
-    await ownPosts.stop();
+  async function makeWay(writtenIn?: string): Promise<void> {
+    await ownPosts.stop(writtenIn);
     const task = slot.task;
     if (!task || !isOwnCheck(task)) return;
     const operator = await resolveOperator(task);

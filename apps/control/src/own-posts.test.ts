@@ -1212,6 +1212,26 @@ describe("during a call on another device", () => {
 });
 
 describe("the owner comes first while she writes", () => {
+  test("after the owner interrupts, the new writing request still gives the full report", async () => {
+    const { work, desk, finish, turns, posts, open } = await asked();
+    fileReport(work.ledger);
+    const goOn = work.keepBusy();
+    work.follow([writes("Too late.")]);
+    finish();
+    await until(() => turns().length === 1);
+    expect(lastBlock(turns()[0]!.text)).not.toContain("the owner wrote");
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "What is 18 times 7?"));
+    await until(() => work.state("next") !== undefined);
+    work.follow([{ says: "126" }, writes("The bakery opens at nine.")]);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    const resumed = lastBlock(turns()[1]!.text);
+    expect(resumed).toContain("The bakery opens at nine.");
+    expect(resumed).toContain("Menu Q77K23");
+    expect(resumed).toContain("the owner wrote");
+  });
+
   test("when she resumes she knows that the chat was given the report meanwhile", async () => {
     const { work, desk, finish, turns, posts, open } = await asked({}, [NOTE], true);
     using clock = stoppedClock();
@@ -1259,7 +1279,7 @@ describe("the owner comes first while she writes", () => {
       done.sequence,
     );
     const latest = turns().at(-1)!.text;
-    expect(latest.split("] Look it up. Finished")).toHaveLength(2);
+    expect(lastBlock(latest)).toContain("] Look it up. Finished");
     const written = work.ledger.database
       .query(`
         SELECT DISTINCT thread_generation FROM brain_transcript_entries

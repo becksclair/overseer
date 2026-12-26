@@ -39,8 +39,8 @@ export type EndedWork = {
   sources?: Sources;
   /** Whether the owner still has to be told exactly this. Asked again right before it is recorded. */
   isUntold: () => boolean;
-  /** The report as this thread needs it now, and what it knows once it takes the turn. */
-  forThread?: () => { outcome: string; heardBefore?: string; given: () => void };
+  /** What another thread may have received, and what this thread learns on admission. */
+  forThread?: () => { heardBefore?: string; given: () => void };
   /**
    * The owner was told, or it is theirs to read as it is: in their inbox, with an alert or without.
    * Part of the transaction that posts, if there is one.
@@ -156,6 +156,7 @@ export class OwnPosts {
   readonly #since = new Map<string, number>();
   /** The outcomes that she was given to say on a call. */
   readonly #given = new Map<string, string>();
+  readonly #interrupted = new Map<string, string>();
   readonly #patienceMs: number;
   #impatience: ReturnType<typeof setTimeout> | undefined;
   #turn: Turn | undefined;
@@ -246,11 +247,13 @@ export class OwnPosts {
   }
 
   /** The owner writes, calls or takes this away from her, which comes first. */
-  async stop(): Promise<void> {
+  async stop(writtenIn?: string): Promise<void> {
     const turn = this.#turn;
     if (!turn) return;
     if (!turn.isStopped && !turn.failure) {
       turn.isStopped = true;
+      if (turn.sessionId === writtenIn)
+        for (const { id, outcome } of turn.works ?? []) this.#interrupted.set(id, outcome);
       note("own_post.stopped", { session: turn.sessionId, task: turn.commandId });
       this.#abort(turn);
       this.heldUp();
@@ -312,6 +315,7 @@ export class OwnPosts {
     this.#ready.delete(work.id);
     this.#since.delete(work.id);
     this.#given.delete(work.id);
+    this.#interrupted.delete(work.id);
   }
 
   #readyIn = (sessionId: string) =>
@@ -389,10 +393,16 @@ export class OwnPosts {
         id,
         about,
         status,
-        outcome: report?.outcome ?? outcome,
+        outcome,
         stillOpen,
         heardBefore:
-          [this.#given.get(id) === outcome ? GIVEN_ON_CALL : heardBefore, report?.heardBefore]
+          [
+            this.#given.get(id) === outcome ? GIVEN_ON_CALL : heardBefore,
+            this.#interrupted.get(id) === outcome
+              ? "You received this report before, but the owner wrote before you could post it."
+              : undefined,
+            report?.heardBefore,
+          ]
             .filter(Boolean)
             .join(" ") || undefined,
       });
