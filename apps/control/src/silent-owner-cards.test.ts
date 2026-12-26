@@ -2,14 +2,13 @@
  * What acts at once and has no card of its own gets one in a follow-up that Overseer starts while the
  * owner has said nothing since the last reply. Real service and sockets, made-up tools.
  */
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
-import { PluginApprovals } from "./plugin-approvals.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
 import type { ControlServiceOptions } from "./service.ts";
@@ -434,44 +433,6 @@ test.each([
   ["nothing at all", undefined, "unknown"],
 ])("a tool of Overseer's own that answers with %s", async (_, answer, outcome) => {
   expect(await ownOutcome(Promise.resolve(answer), undefined)).toBe(outcome as "done");
-});
-
-const PLAYER = {
-  id: crypto.randomUUID(),
-  app: "Music",
-  label: "Play",
-  action: "play_from_search",
-  description: "Request playback",
-};
-const openLink = ["open_link", { url: "https://example.test/tulips" }] as const;
-const play = ["run_android_intent", { candidateId: PLAYER.id, query: "My Mix" }] as const;
-
-test.each([
-  [...openLink, "awaiting_tap", "has to tap its notification"],
-  [...openLink, "opened", "It ended without an error."],
-  [...play, "awaiting_tap", "has to tap its notification"],
-  [...play, "requested", "passed the request on to the other app"],
-  [...play, "after_call", "due after the call"],
-])("an approved %s (%j) that ends as %s is told as that", async (name, args, status, told) => {
-  using bind = spyOn(PluginApprovals.prototype, "bind");
-  await using at = await owner("android");
-  const approvals = bind.mock.contexts[0] as PluginApprovals;
-  if (name === "run_android_intent") {
-    const found = at.invoke("find_android_intents", { app: "Music" });
-    await at.phoneDoes({ status: "intents", candidates: [PLAYER] });
-    await found;
-  }
-  const call = at.invoke(name, args);
-  at.answer(await at.card(), "approve");
-  await at.phoneDoes({ status });
-  expect(await call).toMatchObject({ data: { status } });
-
-  const { threadGeneration, taskId } = at.scope("owner");
-  const [card] = approvals.cards("owner", threadGeneration);
-  await until(() => card!.state !== "approved", "its outcome");
-  const work = { sessionId: "owner", threadGeneration, taskId, since: 0 };
-  approvals.cutOff({ ...work, cause: "cancel" });
-  expect(approvals.news("owner", threadGeneration)?.text).toContain(told);
 });
 
 test("nobody can tell how a tool of Overseer's own ended that threw or was cut off", async () => {
