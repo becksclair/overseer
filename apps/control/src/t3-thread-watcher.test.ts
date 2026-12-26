@@ -4,9 +4,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWatchTriage } from "@overseer/provider-openai";
-import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
+import { T3McpError, type T3MovedTo, type T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { Ledger } from "./ledger.ts";
 import { T3ThreadWatcher, type T3WatchEvent } from "./t3-thread-watcher.ts";
+import { createT3Watches, T3WatchStore } from "./t3-watch-store.ts";
 import { migrateWatchRules, WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 
@@ -589,12 +590,44 @@ type Look = {
   /** The questions cannot be listed. */
   unlistable?: boolean;
   movedTo?: T3MovedTo;
+  archived?: boolean;
+  /** T3 has no such thread, or cannot say, as while its machine sleeps. */
+  missing?: "deleted" | "asleep";
+  /** The ledger cannot be written. */
+  busy?: boolean;
 };
 
+const threadActivity = (threadId: string, look: Look) => ({
+  thread: {
+    threadId,
+    title: "Test",
+    status: look.status ?? "running",
+    latestRunId: look.queued ?? look.run ?? "run",
+    activeRunId: look.status ? null : (look.run ?? "run"),
+    pendingRequestCount: look.counted ?? 0,
+    ...(look.movedTo && { movedTo: look.movedTo }),
+    archived: look.archived ?? false,
+  },
+  items: [
+    ...(look.approvals ?? []).map((itemId) => ({
+      itemId,
+      type: "approval_request",
+      status: "in_progress",
+      runId: look.run ?? "run",
+    })),
+    ...(look.helperApprovals ?? []).map((itemId) => ({
+      itemId,
+      type: "approval_request",
+      status: "in_progress",
+      runId: null,
+    })),
+    ...(look.lastItem ? [{ itemId: look.lastItem, type: "command_execution" }] : []),
+  ],
+});
+
 /** Watches one thread as the daemon does, looking every five seconds, and returns what is told. */
-function watchThread(database: Database) {
+function watchThread(database: Database, { once, now = 0 }: { once?: boolean; now?: number } = {}) {
   let look: Look = {};
-  let now = 0;
   const told: string[] = [];
   const errors: unknown[] = [];
   const broker = new WatchRulesBroker({
@@ -610,37 +643,20 @@ function watchThread(database: Database) {
     now: () => now,
     onError: (error) => errors.push(error),
     onEvent: (event) => {
+      if (look.busy)
+        throw Object.assign(new Error("Locked"), { name: "SQLiteError", code: "SQLITE_BUSY" });
       subjects.add(event.subjectId);
       return broker.ingest({ ...event, source: "t3" });
     },
+    store: new T3WatchStore(database),
     inspector: {
       listThreads: async () => ({ threads: [] }),
-      readThreadActivity: async (threadId) => ({
-        thread: {
-          threadId,
-          title: "Test",
-          status: look.status ?? "running",
-          latestRunId: look.queued ?? look.run ?? "run",
-          activeRunId: look.status ? null : (look.run ?? "run"),
-          pendingRequestCount: look.counted ?? 0,
-          ...(look.movedTo && { movedTo: look.movedTo }),
-        },
-        items: [
-          ...(look.approvals ?? []).map((itemId) => ({
-            itemId,
-            type: "approval_request",
-            status: "in_progress",
-            runId: look.run ?? "run",
-          })),
-          ...(look.helperApprovals ?? []).map((itemId) => ({
-            itemId,
-            type: "approval_request",
-            status: "in_progress",
-            runId: null,
-          })),
-          ...(look.lastItem ? [{ itemId: look.lastItem, type: "command_execution" }] : []),
-        ],
-      }),
+      readThreadActivity: async (threadId) => {
+        if (look.missing === "deleted")
+          throw new T3McpError("Thread not found", "definite", "thread_not_found");
+        if (look.missing) throw new T3McpError("Asleep", "definite", "unreachable");
+        return threadActivity(threadId, look);
+      },
       listPendingQuestions: async () => {
         if (look.unlistable) throw new Error("T3 unavailable");
         return { requestIds: look.questions ?? [] };
@@ -651,7 +667,7 @@ function watchThread(database: Database) {
       },
     },
   });
-  watcher.watch("thread");
+  if (!watcher.listWatches().length) watcher.watch("thread", undefined, { once });
   return {
     broker,
     watcher,
@@ -673,6 +689,7 @@ function watchThread(database: Database) {
 function watchDatabase() {
   const database = new Database(":memory:", { strict: true });
   migrateWatchRules(database);
+  createT3Watches(database);
   return database;
 }
 
@@ -984,5 +1001,106 @@ describe("what a watched thread needs always reaches the owner", () => {
     expect(watcher.isOpen(eventId)).toBe(true);
     await see({ lastItem: "command" });
     expect(watcher.isOpen(eventId)).toBe(false);
+  });
+});
+
+describe("a watch goes on after a restart of the daemon", () => {
+  test("an end meanwhile is told once, and nothing twice", async () => {
+    using database = watchDatabase();
+    const waits = { counted: 2, questions: ["branch"], approvals: ["push"] };
+    expect(await watchThread(database).see({}, waits)).toEqual([
+      [],
+      ["waiting_question", "waiting_approval"],
+    ]);
+    const second = watchThread(database);
+    // They are open from the start, before T3 is looked at.
+    expect(second.watcher.openRequests()).toHaveLength(2);
+    expect(await second.see(waits, {})).toEqual([[], []]);
+    expect(await watchThread(database).see({ status: "completed" })).toEqual([["completed"]]);
+    expect(await watchThread(database).see({ status: "completed" })).toEqual([[]]);
+  });
+
+  test("a question whose text could not be read yet is still told", async () => {
+    using database = watchDatabase();
+    const waits = { counted: 1, questions: ["branch"] };
+    expect(await watchThread(database).see({}, { ...waits, unreadable: "branch" })).toEqual([
+      [],
+      [],
+    ]);
+    expect(await watchThread(database).see(waits)).toEqual([["waiting_question"]]);
+  });
+
+  test("an end that could not be recorded is told afterwards", async () => {
+    using database = watchDatabase();
+    const over = { status: "failed", busy: true };
+    // One try for each look, and then it is given up here.
+    expect(await watchThread(database).see({}, over, over, over)).toEqual([[], [], [], []]);
+    expect(await watchThread(database).see({ status: "failed" })).toEqual([["failed"]]);
+  });
+
+  test("a thread that the owner no longer watches stays that way", async () => {
+    using database = watchDatabase();
+    const { watcher, see } = watchThread(database);
+    await see({});
+    watcher.unwatch("thread");
+    expect(new T3WatchStore(database).list()).toEqual([]);
+  });
+
+  test("a state that cannot be read starts the watch anew", async () => {
+    using database = watchDatabase();
+    await watchThread(database).see({});
+    database.run("UPDATE t3_watches SET state_json = '{}'");
+    const { see, errors } = watchThread(database);
+    expect(await see({}, { status: "completed" })).toEqual([[], ["completed"]]);
+    expect(errors).toHaveLength(1);
+  });
+});
+
+describe("a watch ends when there is nothing left to watch", () => {
+  const movedTo = { environmentId: "asgard", label: "Asgard", threadId: "continued" };
+  test.each<[string, Look]>([
+    ["moved", { movedTo }],
+    ["archived", { archived: true }],
+    ["deleted", { missing: "deleted" }],
+  ])("once its thread was %s, and the owner is told", async (kind, look) => {
+    using database = watchDatabase();
+    const { watcher, see } = watchThread(database);
+    // Until it is recorded, the watch goes on.
+    expect(await see({}, { ...look, busy: true })).toEqual([[], []]);
+    expect(watcher.listWatches()).toHaveLength(1);
+    expect(await see(look)).toEqual([[kind]]);
+    expect(watcher.listWatches()).toEqual([]);
+    expect(new T3WatchStore(database).list()).toEqual([]);
+    expect(watcher.recentEvents().at(-1)?.summary).toStartWith("Test ");
+
+    // The thread came back, and the owner watches it again.
+    expect(await watchThread(database, { now: 60_000 }).see({}, look)).toEqual([[], [kind]]);
+  });
+
+  test("not while T3 or the machine of the thread is asleep", async () => {
+    using database = watchDatabase();
+    const asleep = { missing: "asleep" } as const;
+    const { watcher, see, errors } = watchThread(database);
+    expect(await see({}, asleep, asleep, asleep)).toEqual([[], [], [], []]);
+    expect(errors).toHaveLength(1);
+    expect(watcher.listWatches()).toMatchObject([{ unreachableSince: expect.any(String) }]);
+    const later = watchThread(database);
+    expect(await later.see(asleep, { status: "completed" })).toEqual([[], ["completed"]]);
+    expect(later.watcher.listWatches()[0]).not.toHaveProperty("unreachableSince");
+  });
+
+  test.each<[string, Look]>([
+    ["completed", { status: "completed", archived: true }],
+    ["failed", { status: "failed" }],
+    ["stopped", { status: "interrupted" }],
+  ])("with the next run, if the owner asked for that and it %s", async (kind, look) => {
+    using database = watchDatabase();
+    const waits = { counted: 1, questions: ["branch"] };
+    await watchThread(database, { once: true }).see({}, waits, {});
+    const { watcher, see } = watchThread(database);
+    expect(await see(waits)).toEqual([[]]);
+    expect(watcher.listWatches()).toHaveLength(1);
+    expect(await see(look)).toEqual([[kind]]);
+    expect(watcher.listWatches()).toEqual([]);
   });
 });

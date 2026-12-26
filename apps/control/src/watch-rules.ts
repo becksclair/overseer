@@ -65,8 +65,11 @@ export interface WatchRulesBrokerOptions {
   triageAmbiguous?: AmbiguousEventTriager;
   /** True only when a verified read-only background lane is configured; connectors fail closed otherwise. */
   readOnlyConnectorLaneAvailable?: boolean;
-  /** True when a live call accepted the nudge. Otherwise it remains unread. */
-  deliverNudge?: (event: WatchEventRecord) => boolean;
+  /**
+   * True if the owner has the nudge. Otherwise it remains unread until `heard` is called, as when it
+   * waits for a pause on a call.
+   */
+  deliverNudge?: (event: WatchEventRecord, heard: () => void) => boolean;
   onDeliver?: (event: WatchEventRecord) => void;
   onError?: (error: unknown) => void;
   now?: () => number;
@@ -78,7 +81,8 @@ function cleanText(value: string, max: number): string {
   return value
     .replace(/[\r\n\0]+/gu, " ")
     .trim()
-    .slice(0, max);
+    .slice(0, max)
+    .replace(/\p{Surrogate}$/u, "");
 }
 
 /**
@@ -92,7 +96,7 @@ export class WatchRulesBroker {
   private owner?: RoutineOwner;
   private readonly triageAmbiguous?: AmbiguousEventTriager;
   private readonly readOnlyConnectorLaneAvailable: boolean;
-  private readonly deliverNudge?: (event: WatchEventRecord) => boolean;
+  private readonly deliverNudge?: WatchRulesBrokerOptions["deliverNudge"];
   private readonly onDeliver?: (event: WatchEventRecord) => void;
   private readonly onError?: (error: unknown) => void;
   private readonly now: () => number;
@@ -163,6 +167,14 @@ export class WatchRulesBroker {
 
   recordUnread(record: WatchEventRecord): void {
     this.store.recordUnread(record, this.maxUnread);
+  }
+
+  unheardOfThreads(since: number): WatchEventRecord[] {
+    return this.store.unheardOfThreads(since);
+  }
+
+  acknowledgeUnread(eventId: string): void {
+    this.store.acknowledgeUnread(eventId);
   }
 
   clearUnread(): void {
@@ -241,8 +253,8 @@ export class WatchRulesBroker {
       this.pendingCommits.delete(eventId);
     }
     if (!record) return;
-    if (record.delivery === "nudge" && this.deliverNudge?.(record))
-      this.store.acknowledgeUnread(eventId);
+    const heard = () => this.acknowledgeUnread(eventId);
+    if (record.delivery === "nudge" && this.deliverNudge?.(record, heard)) heard();
     this.onDeliver?.(record);
     return record;
   }

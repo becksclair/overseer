@@ -223,6 +223,12 @@ The adapter subscribes only to the active voice session's recorded operator thre
 
 Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden reasoning, credentials, and raw tool payloads do not enter the ledger. A control client may submit commands only with the source established during its authenticated desktop/Android bootstrap. Steering, cancellation, approval, and question-response commands require a task ID and must match both the session and task identity of the active task.
 
+## Watched T3 threads
+
+`T3ThreadWatcher` looks at each watched thread every five seconds and only ever reads. The table `t3_watches` keeps the watches over a restart, each with what its last look saw. That state is written only once everything that the look had to tell is recorded, so what happens while the daemon is down is told once, afterwards. The table came without a new ledger version, and an older daemon leaves it alone.
+
+A watch ends when its thread has moved to another machine, was archived or is gone, and the owner is told so. One that was made for the next result also ends with the next run. While T3 or the machine of a thread cannot be reached, the watch stays: the failure is reported once, and the list says since when. A run that ends and is followed by another one between two looks is not told.
+
 ## Retrying a watch event
 
 Admin clients send `POST /v1/watch-events`. Give each occurrence its own nonblank `eventId`, unique across sources in the same ledger. Save the original JSON until the daemon responds. After a timeout, disconnect or `503`, back off and resend the same body, including the original `observedAt` if supplied. If you omitted the timestamp, keep omitting it. Without a stable ID the daemon treats each attempt as a new event.
@@ -239,13 +245,13 @@ Admin clients send `POST /v1/watch-events`. Give each occurrence its own nonblan
 
 | Response                      | What the sender should do                                                                                                               |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `201` with `duplicate: false` | Stop. The daemon recorded a delivery decision. A nudge can remain unread if no call accepts it.                                         |
+| `201` with `duplicate: false` | Stop. The daemon recorded a delivery decision. A nudge remains unread until a call has said it.                                         |
 | `200` with `duplicate: true`  | Stop. The daemon already recorded the ID or combined the alert with another for the same source and `subjectId` in the last 60 seconds. |
 | `503`                         | Retry later. Another daemon may still be classifying the event, the ledger may be busy or the pending queue may be full.                |
 | `400`                         | Check the input. If the ID is pending with different content, retry the original event unchanged. A new occurrence needs a new ID.      |
 | `403`                         | Check admin access. Connector events also require a verified read-only background lane.                                                 |
 
-Rules run first. Unmatched T3 events of kind `waiting_approval`, `waiting_question`, `completed`, `failed`, `stopped` or `moved` request a nudge locally. T3 events of these kinds are never combined with another alert. On a call, an update that waits for a pause is replaced by a newer one about the same thread. Open requests each keep their place, and one that was answered meanwhile is not told. Other unmatched events can send their source, kind, title and summary to OpenAI Decisions. A failed request falls back to a badge. An uncertain verdict stays silent.
+Rules run first. Unmatched T3 events of kind `waiting_approval`, `waiting_question`, `completed`, `failed`, `stopped`, `moved`, `archived` or `deleted` request a nudge locally. T3 events of these kinds are never combined with another alert. On a call, an update that waits for a pause is replaced by a newer one about the same thread. Open requests each keep their place, and one that was answered meanwhile is not told. A T3 nudge that no call has said goes to the phone inbox as a job result once no call of the owner is up, and alerts their devices from there. An item for a request in a watched thread is marked as acted on once the request is answered. Other unmatched events can send their source, kind, title and summary to OpenAI Decisions. A failed request falls back to a badge. An uncertain verdict stays silent.
 
 Before calling Decisions for a stable ID, the daemon saves a pending claim with a digest of the normalized input. A matching retry can recover a badge when the daemon detects the original process has exited or the claim is at least 30 seconds old. Recovery needs the sender's retry and does not call Decisions again. Alert coalescing happens **after** classification, so different IDs for the same subject can still incur separate charges.
 

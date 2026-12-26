@@ -103,11 +103,12 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
           watches.push({ voiceSessionId, key, brief });
           return true;
         },
-        enqueueIdleNudge: ({ voiceSessionId, content }) => {
+        enqueueIdleNudge: ({ voiceSessionId, content, onSent }) => {
           nudges.push({
             voiceSessionId,
             content: typeof content === "string" ? content : content(),
           });
+          onSent?.();
           return true;
         },
       },
