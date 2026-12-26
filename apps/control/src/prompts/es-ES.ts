@@ -156,17 +156,17 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           done_and_unknown: "el plugin respondió sin error, y de otra no se sabe",
         }[earlier];
       const before = became
-        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? ", así que esta puede ser una repetición" : ""}.`
+        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? `, así que esta puede ser una repetición${state === "waiting" ? ": avísale" : ""}` : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " Ahora hay otra tarjeta, sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
+        ? `${toSay === "new card" ? " Ahora hay otra tarjeta, sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, le sirve saberlo ya, con lo que se podría hacer y su riesgo, en tus palabras.`
         : "";
       const rest = (more: string) => say || `${unseen} ${more}`;
       const repeats = ` Solo otra tarjeta podría ${sendsMessage ? "enviarlo" : "hacerlo"} ${canBeRepeat(change) ? "otra vez" : "dos veces"}, no otro toque en esta.`;
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? ", así que si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${sendsMessage ? "enviado" : "hecho"} nada, ${saysTapped}`}.`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? "; si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${sendsMessage ? "enviado" : "hecho"} nada, ${saysTapped}`}.`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":

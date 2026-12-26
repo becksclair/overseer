@@ -506,7 +506,7 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     await until(() => notes("pocket").length === 2);
     const [open, moved] = notes("pocket");
     expect(open!.brief).toContain("is open wherever they have Overseer open.");
-    expect(moved!.brief).toContain("is open only on the device that asked, because of a secret.");
+    expect(moved!.brief).toContain("is open only on the device that asked, due to a secret.");
     expect([moved!.key, moved!.isCurrent!()]).toEqual([open!.key, true]);
     desk.approve(card, "deny");
     await until(() => work.state("send") === "completed");
@@ -559,7 +559,7 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     work.ledger.conversation.withhold("mac");
     recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
     await until(() => voice.noted.length === 2);
-    expect(voice.noted[1]!.brief).toContain("is open only on this device, because of a secret.");
+    expect(voice.noted[1]!.brief).toContain("is open only on this device, due to a secret.");
   });
 
   test("is not left as waiting if a Reset of the Mac takes its card away", async () => {

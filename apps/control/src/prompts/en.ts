@@ -403,10 +403,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         }[earlier];
       // The one place that says what the cards before this one came to, whatever became of this one.
       const before = became
-        ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? ", so this one can be a repeat" : ""}.`
+        ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? `, so this one can be a repeat${state === "waiting" ? ", worth hearing first" : ""}` : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
+        ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless you told them, it helps them now, with what could be done and its risk, in your own words.`
         : "";
       // What she is to say comes after the same note without it, which has all of this.
       const rest = (more: string) => say || `${unseen} ${more}`;
@@ -416,7 +416,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, because of a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before} You hear at once of an answer to this one${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${sendsMessage ? "sent" : "done"}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${before} You hear of an answer at once${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${sendsMessage ? "sent" : "done"}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
