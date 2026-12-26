@@ -156,3 +156,38 @@ test("a Reset takes back what nobody has brought up yet", async () => {
   const [next] = await phone.say("next", "Anything new?", [], []);
   expect(next!.text).not.toContain("lemon");
 });
+
+test("what the owner writes while somebody else is on the phone waits, and stays theirs", async () => {
+  const { owner, requests, state, voice, runtime } = await call();
+  const mac = await owner("study");
+  await mac.leave("during", "Is the gate locked?", []);
+  expect(requests).toHaveLength(1);
+  const ended = { sessionId: "study", connectionEpoch: mac.socket.epoch };
+  expect((await openAiCall(runtime, "DELETE", ended)).ok).toBe(true);
+  await until(() => state("during") === "completed");
+  expect(requests).toHaveLength(2);
+  expect(requests[1]!.text).toContain(`"text":"Is the gate locked?"`);
+  expect(requests[1]!.text).not.toContain("phone_caller");
+  expect(requests[1]!.tools).not.toEqual([]);
+  expect(JSON.stringify([voice.outputs, voice.backgrounds, voice.delivered])).not.toContain("gate");
+});
+
+test("a line that went dead gives the conversation back to the owner", async () => {
+  const { owner, runtime, voice, requests } = await call();
+  const mac = await owner("study");
+  voice.endLine("study");
+  // The phone may still connect the caller again.
+  expect(runtime.sessionTrustTier("study")).toBe("external_phone");
+  const [next] = await mac.say("next", "Is the gate locked?", [], []);
+  expect(next!.text).not.toContain("phone_caller");
+  expect(next!.tools).not.toEqual([]);
+  expect(requests).toHaveLength(2);
+  expect(runtime.sessionTrustTier("study")).toBe("owner");
+});
+
+test("the owner who comes back after a dead line has the conversation again", async () => {
+  const { owner, runtime, voice } = await call();
+  voice.endLine("study");
+  await owner("study");
+  expect(runtime.sessionTrustTier("study")).toBe("owner");
+});

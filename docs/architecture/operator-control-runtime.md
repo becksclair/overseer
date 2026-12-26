@@ -90,6 +90,8 @@ The scope of a request names the owner's side of it apart from the connection. T
 
 A caller's request never goes to a thread that was made for the owner. If somebody calls in a conversation that has one, the request ends as passed on, and the owner gets it as a message: in the part of the conversation that was used last, or in that session if there is no other. It gives the number that the line showed and says that nobody checked who it was. The next request or call of the owner brings it up once. A thread that was told has the ID of the request in its records, so this holds after a restart too. Calls that the owner had made report on themselves.
 
+What the owner writes in a conversation while somebody else is on the phone in it waits until that call ends. If the provider ended the call and nobody hung up, it is over once the owner writes or connects again.
+
 ### Desktop conversation
 
 The Electron main process owns authenticated HTTP and WebSocket access. The sandboxed renderer receives only parsed pages, updates and results, and never a credential. It opens at the newest page and connects to the session in `leg`. The renderer keeps the last event of each session that the app has acted on and asks the control connection for what follows, so reading the chat never hides an event from the rest of the app.

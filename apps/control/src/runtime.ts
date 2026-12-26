@@ -4678,15 +4678,28 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * A phone call that the provider ended and nobody hung up. Once the owner is back in the
+   * conversation it is over, and the conversation is theirs again.
+   */
+  const endDeadLine = (sessionId: string, connectionEpoch?: number) => {
+    const connection = openAiConnections.get(sessionId);
+    if (connection?.isLineDead && connection.state !== "closed")
+      closeOpenAiConnection(sessionId, connection, false, connectionEpoch);
+  };
+
+  /**
    * A request the owner types to the Brain while the operator is busy waits its turn, behind what
-   * they already have waiting in the same conversation.
+   * they already have waiting in the same conversation. While somebody else is on the phone in it, it
+   * waits for the end of that call, so that it stays the owner's and the caller hears nothing of it.
    */
   const holdTask = (command: CommandEnvelope): EventDraft[] | undefined => {
-    if (command.type !== "TaskSteer" || sessionTrustTier(command.sessionId) !== "owner") return;
+    if (command.type !== "TaskSteer") return;
+    endDeadLine(command.sessionId);
+    const isCallersNow = sessionTrustTier(command.sessionId) !== "owner";
     if (ledger.operatorGeneration(command.sessionId)?.driver !== "brain") return;
     const waits = ({ sessionId, needsOwner }: TaskDispatch) =>
       needsOwner && sessionId === command.sessionId;
-    if (slot.free && !ledger.queuedTaskDispatches().some(waits)) return;
+    if (!isCallersNow && slot.free && !ledger.queuedTaskDispatches().some(waits)) return;
     return [
       taskAccepted(command, true),
       {
@@ -4696,8 +4709,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         taskId: taskId(command),
         type: "TaskProgress",
         payload: {
-          message:
-            heldByApproval() && !isOwnCheck(slot.task)
+          message: isCallersNow
+            ? "Waiting for the phone call to end"
+            : heldByApproval() && !isOwnCheck(slot.task)
               ? "Waiting for its turn. Earlier work needs your approval."
               : "Waiting for its turn",
         },
@@ -9194,6 +9208,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onSession: (session) => {
         // A request may be waiting for this owner.
         drainSoon();
+        if (session.sessionChannel !== "phone_call")
+          endDeadLine(session.sessionId, session.connectionEpoch);
         if (session.sessionChannel === "phone_call") {
           markPhoneCall(session.sessionId);
           const bridge = options.phoneLineControl ?? service?.phoneLineControl;
