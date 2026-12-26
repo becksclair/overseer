@@ -12,19 +12,26 @@ export type Claim = {
   parts?: number;
   sourceRole?: "user" | "assistant";
   sourceAuthor?: string;
+  /** `sourceAuthor` wrote some of what it was made from, and not all of it or nobody knows. */
+  othersWrotePart?: true;
   eventTime?: string;
   timeKind?: string;
+  /** The memory service wrote it from what was said. Its time is that of the newest source. */
+  derived?: true;
   /** Said on a call and written down by speech recognition. */
   heard?: true;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
-type Dated = Pick<Claim, "sourceRole" | "eventTime" | "heard">;
+/** In characters. A call is always told a memory of this length whole, and may be told part of a longer one. */
+export const WHOLE_MEMORY_CHARS = 190;
+
+type Dated = Pick<Claim, "sourceRole" | "eventTime">;
 const saidAt = ({ eventTime = "" }: Dated) => Date.parse(eventTime);
 
-/** Whether this is what the owner said later, which can correct a name that was only heard. */
-export const mayCorrect = (later: Dated, heard: Dated) =>
-  heard.heard === true && later.sourceRole === "user" && saidAt(later) > saidAt(heard);
+/** Whether the owner said this after something else, which it can then correct. */
+export const saidLater = (later: Dated, than: Dated) =>
+  later.sourceRole === "user" && saidAt(later) > saidAt(than);
 
 type Snapshot = {
   results: Claim[];
@@ -164,7 +171,9 @@ export class RecallPages {
     if (index < claims.length) {
       this.#pending.set(next, { query, snapshot, index, offset });
       const left = claims.slice(index);
-      const isCorrectable = results.some((heard) => left.some((later) => mayCorrect(later, heard)));
+      const isCorrectable = results.some(
+        (claim) => claim.heard && left.some((later) => saidLater(later, claim)),
+      );
       value.page = { ...page, ...(isCorrectable && { ownerSaidLater: true }) };
     } else {
       const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);

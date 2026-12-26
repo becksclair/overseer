@@ -889,6 +889,37 @@ describe("after the first answer", () => {
   });
 });
 
+test("a message that was told as sent before the record said what that means is no news", async () => {
+  const made = background();
+  const { ledger, coordinator, turns, next } = made;
+  const { data } = await hand(made, "nora", "Write to Nora");
+  await until(() => turns.length === 1);
+  const card = {
+    id: "card-1",
+    plugin: "whatsapp",
+    tool: "confirm_draft",
+    sendsMessage: true,
+    to: "Nora",
+    at: "2026-08-01T10:00:00.000Z",
+    state: "done" as const,
+  };
+  ledger.subagents.noteOwnerCard(data.agentId, SESSION, card);
+  await turns[0]!({ outcome: "answered", decision: "Sent", reference: "confirm_draft" });
+  // As the release before stored it.
+  const text = `[${data.agentId}] Write to Nora. Overseer's own record, not the worker's: on 2026-08-01 10:00 UTC the owner was shown a card with the message to "Nora" through "whatsapp" and approved it there. The plugin answered the call. Answered: Sent. Decided by: confirm_draft. No open points reported.`;
+  const label = `[${data.agentId}] Write to Nora, result 1`;
+  ledger.database.run("UPDATE brain_worker_runs SET told_json = ?, told_at = ?", [
+    JSON.stringify({ key: data.agentId, text, label }),
+    "2026-08-01T10:01:00.000Z",
+  ]);
+
+  expect(next()).toBeUndefined();
+  // Without this the owner would be alerted to it again.
+  expect(coordinator.jobWorkers(SESSION, 1, "nora").finished).toMatchObject([
+    { toldAt: "2026-08-01T10:01:00.000Z" },
+  ]);
+});
+
 describe("a Brain thread", () => {
   test("is told of a background result once, then of its correction without the old answer", async () => {
     const { spawn, call, turns, next } = background();

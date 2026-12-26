@@ -104,3 +104,15 @@ test("a chat that cannot be written to says why, and a slow answer is waited for
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("every call fails while it is out of reach, is counted, and it answers again after", async () => {
+  await using fake = await connector();
+  fake.whatsapp.reach(false);
+  expect((await fake.send()).status).toBe(503);
+  expect([fake.whatsapp.refused(), fake.sent]).toEqual([1, []]);
+  // The server is still there, so whoever connects again finds it.
+  expect((await fake.post("initialize")).ok).toBe(true);
+  fake.whatsapp.reach(true);
+  await fake.send();
+  expect([fake.whatsapp.refused(), fake.sent]).toEqual([1, ["open: Monday?"]]);
+});

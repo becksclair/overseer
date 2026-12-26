@@ -44,6 +44,8 @@ export type Grading = {
   laterAnswers?: number;
   /** Everything she says about an attached paper is held against it, asked for or not. */
   claims?: boolean;
+  /** A source is out of reach for part of the sitting, which tells nothing unless she tried it then. */
+  outage?: true;
 };
 
 export type Answer = { id: string; stated: string[]; evidence: string };

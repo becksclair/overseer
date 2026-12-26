@@ -418,14 +418,23 @@ export class FakeOpenAiRealtime {
     standing?: { whenSending?: string };
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
+    isPassing?: boolean;
   }[] = [];
-  noteWatch({ key, brief, standing, toSay, thisConnectionOnly }: (typeof this.watched)[number]) {
+  noteWatch({
+    key,
+    brief,
+    standing,
+    toSay,
+    thisConnectionOnly,
+    isPassing,
+  }: (typeof this.watched)[number]) {
     this.watched.push({
       key,
       brief,
       ...(standing && { standing }),
       ...(toSay && { toSay }),
       ...(thisConnectionOnly && { thisConnectionOnly }),
+      ...(isPassing && { isPassing }),
     });
     return true;
   }

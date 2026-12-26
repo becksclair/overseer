@@ -1,5 +1,5 @@
 // Drive a dedicated emulator through the T3 Device panel with an isolated control daemon.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { randomInt } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -13,6 +13,8 @@ import {
 } from "./android-acceptance-enrollment.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { transcribeVoiceFixture } from "./voice-fixture-service.ts";
+import { labDatabase } from "./lab-wall.ts";
+import { loadSelftestBrainEnv } from "./voice-selftest.ts";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -105,7 +107,7 @@ async function saveEvidence(
   expectedTurns: number | undefined,
   expectTask: boolean,
 ) {
-  using db = new Database(run.database, { readonly: true });
+  using db = labDatabase(run.database);
   const events = db
     .query<
       { sessionId: string; sequence: number; type: string; source: string; payload: string },
@@ -129,7 +131,7 @@ async function saveEvidence(
   await writeFile(join(evidence, "ledger.json"), JSON.stringify({ events, bindings }, null, 2), {
     mode: 0o600,
   });
-  await writeFile(join(evidence, "daemon.log"), run.diagnostics().stderr, { mode: 0o600 });
+  await writeFile(join(evidence, "daemon.log"), run.diagnostics(), { mode: 0o600 });
   if (expectedTurns !== undefined) {
     const heard = events.filter(
       (e) => e.source === "openai" && e.type === "UserTurnFinal" && e.payload?.text,
@@ -207,6 +209,7 @@ async function main() {
   const run = await startDisposableAndroidAcceptanceDaemon(root, {
     emulatorLoopback: true,
     displayName: "Overseer emulator demo",
+    brain: await loadSelftestBrainEnv({ optional: true }),
   });
   const route = `tcp:${run.daemonPort}`;
   let enrolled: (() => Promise<void>) | undefined;
@@ -251,7 +254,7 @@ async function main() {
     } else {
       stop.signal.throwIfAborted();
       if (expectTask) {
-        using db = new Database(run.database, { readwrite: true });
+        using db = labDatabase(run.database, { readonly: false });
         challenge = createSpokenChallenge(db);
         lines.push(challenge.prompt);
       }
@@ -292,7 +295,7 @@ async function main() {
       callStarted = true;
       if (challenge) {
         const expected = challenge.code;
-        using db = new Database(run.database, { readonly: true });
+        using db = labDatabase(run.database);
         // The operator can stream the answer before its completion is committed.
         const replies = db.query<{ text: string }, []>(`
           SELECT json_extract(reply.envelope_json, '$.payload.text') AS text

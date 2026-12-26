@@ -324,7 +324,7 @@ async function mailbox(
         data: {
           ok: boolean;
           error?: { kind: string; message: string };
-          ownerApprovals?: { tool: string; at: string; answer: string }[];
+          ownerApprovals?: { tool: string; at: string; answer: string; cameTo?: string }[];
         };
       };
       return reply.data;
@@ -457,6 +457,8 @@ test("the worker reads what the owner was shown and answered, whatever its scrip
   expect(approval).toMatchObject({
     tool: "send_draft",
     answer: 'The owner was shown a card with this exact message to "Mara" and approved it there.',
+    // What "sent" in the plugin's own answer does not say.
+    cameTo: expect.stringMatching(/accepted for sending\. .* does not say whether it arrived/u),
   });
   expect(Date.parse(approval!.at)).toBeGreaterThanOrEqual(before);
 
@@ -476,9 +478,10 @@ test("the worker reads what the owner was shown and answered, whatever its scrip
 
   const deleting = mail.run('await tools.mail.delete_email({ id: "D-1" });');
   mail.answer((await mail.card()).approvalId, "approve");
-  expect((await deleting).ownerApprovals).toMatchObject([
+  expect((await deleting).ownerApprovals).toEqual([
     {
       tool: "delete_email",
+      at: expect.any(String),
       answer: "The owner was shown a card for this call and approved it there.",
     },
   ]);
@@ -535,6 +538,7 @@ test("a draft that changes after approval is not sent", async () => {
   const { error, ownerApprovals } = await sending;
   expect(error?.message).toContain("changed since it was reviewed");
   expect(ownerApprovals).toMatchObject([{ answer: expect.stringContaining("approved it there") }]);
+  expect(ownerApprovals![0]).not.toHaveProperty("cameTo");
   expect(mail.state.sent).toEqual([]);
 });
 
@@ -814,8 +818,8 @@ test.each([
   {
     what: "was approved and sent",
     decision: "approve",
-    says: "and approved it there. The plugin answered the call.",
-    dice: "y la aprobó ahí. El plugin respondió a la llamada.",
+    says: "and approved it there. The plugin answered the call. If it says that the message was sent, that means accepted for sending. That answer does not say whether it arrived or was read.",
+    dice: "y la aprobó ahí. El plugin respondió a la llamada. Si dice que el mensaje se envió, eso significa que se aceptó para enviarlo. Esa respuesta no dice si llegó o se leyó.",
   },
   {
     what: "was approved and came to nothing",

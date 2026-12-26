@@ -211,6 +211,56 @@ test("the state of a card from before a Reset is not told again after a compacti
   expect(restated).not.toContain("water the plants");
 });
 
+test("updates restated before a Reset are replaced after it, although none is left", async () => {
+  const live = await call();
+  const compact = () => {
+    for (const usage_ratio of [0.92, 0.31])
+      live.emit("session.usage.updated", { context_window: { usage_ratio } });
+  };
+  const blocks = () =>
+    live.sent.flatMap(({ type, content }) =>
+      type === "session.instructions.append" && String(content).includes("<<<updates")
+        ? [String(content)]
+        : [],
+    );
+  const brief = "The card to water the plants is done.";
+  live.gateway.noteWatch({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    key: "reminder-card:1",
+    brief,
+    bare: true,
+  });
+  compact();
+  expect(blocks()).toEqual([expect.stringContaining(brief)]);
+  live.gateway.forgetConversation("session");
+  compact();
+  expect(blocks()).toHaveLength(2);
+  expect(blocks()[1]).toContain("replacing any earlier block of updates");
+  expect(blocks()[1]).not.toContain("water the plants");
+});
+
+test("nothing is sent for updates that a Reset takes back while she still speaks", async () => {
+  const live = await call();
+  live.gateway.noteWatch({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    key: "reminder-card:1",
+    brief: "The card to water the plants is done.",
+    bare: true,
+  });
+  live.emit("session.output_transcript.delta", { delta: "Let me see", start_ms: 0, end_ms: 400 });
+  for (const usage_ratio of [0.92, 0.31])
+    live.emit("session.usage.updated", { context_window: { usage_ratio } });
+  const instructions = () => live.sent.filter(({ type }) => type === "session.instructions.append");
+  expect(instructions()).toEqual([]);
+  live.gateway.forgetConversation("session");
+  await until(() => instructions().length > 0);
+  expect(instructions().map(({ content }) => String(content).includes("just compacted"))).toEqual([
+    true,
+  ]);
+});
+
 test.each([
   ["work", false, "delegate"],
   ["work, where it may be about the screen", true, "delegate"],

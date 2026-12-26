@@ -896,6 +896,7 @@ describe("sending work back to the operator", () => {
               brief: expect.stringContaining("written before its author knew"),
               // It is about a result this connection is handed.
               thisConnectionOnly: true,
+              isPassing: true,
             });
             return;
           }
