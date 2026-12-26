@@ -363,7 +363,7 @@ profile>>>`,
 # Personal Reference
 ## Profile
 - Name: Bex, principal engineer working on Brave and Overseer.
-- Partner: Inma.
+- Partner: Irma.
 ## Banking
 - IBAN: ES9121000418450200051332
 ## Vaultwarden

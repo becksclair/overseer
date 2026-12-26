@@ -392,7 +392,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { type WorkDone, watchForDone } from "./done-so-far.ts";
+import { stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
@@ -855,6 +855,8 @@ export type ControlServiceOptions = {
   beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
+  /** A device has taken what it was given until now, such as a late result to tell. */
+  onDeliveriesTaken?: (sessionId: string) => void;
   executeDeletion?: (
     command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
     actorId: string,
@@ -6848,6 +6850,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (value as { type?: unknown }).type === "client.late_outcome.retrieve")
           ) {
             handleClientDeliveryMessage(ledger, socket, data, value);
+            if (value.type === "client.delivery.ack") options.onDeliveriesTaken?.(data.sessionId!);
             return;
           }
           // A resumed client can look up the original envelope without dispatching it again.
@@ -8325,11 +8328,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       registry.invoke = (name, args, call) => {
         const ended = Promise.withResolvers<OwnCallOutcome>();
         outcomes.set(call, ended.promise);
-        const whatWasDone = watchForDone(
-          { reminders, rules: ledger.standingInstructions, watcher: options.t3Watcher },
-          name,
-          args,
-        );
+        const records = {
+          reminders,
+          rules: ledger.standingInstructions,
+          watcher: options.t3Watcher,
+        };
+        const whatWasDone = watchForDone(records, name, args);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
         if (!whatWasDone || !options.onWorkDone) return result;
@@ -8337,7 +8341,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           try {
             const what = whatWasDone(outcome);
             const { taskId } = expected;
-            if (what) options.onWorkDone!({ sessionId, taskId, commandId: dispatchId, what });
+            if (what)
+              options.onWorkDone!({
+                sessionId,
+                taskId,
+                commandId: dispatchId,
+                what,
+                stillHolds: () => stillHolds(records, what),
+              });
           } catch (error) {
             // It is done all the same, and the request still gets its outcome.
             options.onError?.(error);

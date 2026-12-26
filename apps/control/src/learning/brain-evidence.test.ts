@@ -175,6 +175,29 @@ test("a Brain-marked owner correction counts only when the record grounds it", a
   ).toEqual([{ tool: model }, { tool: `${mark}:${voice}` }]);
 });
 
+test("a refused correction neither blocks the one that is recorded nor counts as one", async () => {
+  const { db, run } = setup();
+  const refused = { kind: "denied", reason: "Nothing was learned or recorded" };
+  const args = [marked(health), marked(voice)];
+  await run("Check the session voice", [voice]);
+  const corrected = await run("Not that. The other thing.", [mark, mark, model], {
+    sequence: [refused, correctionRecorded, results[model]],
+    args,
+  });
+  expect(await nextBrainEvidence(db, { dispatchId: corrected })).toMatchObject({
+    correction: { earlier: { tool: voice }, verified: { tool: model } },
+  });
+
+  await run("Check the session voice", [voice]);
+  const plain = await run("And the model", [mark, model], {
+    sequence: [refused, results[model]],
+    args,
+  });
+  const packet = await nextBrainEvidence(db, { dispatchId: plain });
+  expect(packet).toMatchObject({ requestedTools: [model], recovered: false });
+  expect(packet).not.toHaveProperty("correction");
+});
+
 test("a typed request is on record also if what was said on a call was stored with it", async () => {
   const { db, run, ledger } = setup();
   await run("Check the session voice", [voice], { isAfterPrivate: true });

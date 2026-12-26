@@ -432,8 +432,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       `Te dijeron esto y, por lo que consta en esta llamada, no han tenido respuesta, o no completa: «${asked}»`,
     overtaken: (change) =>
       `El resultado que sigue se escribió antes de esto: ${change} Si dice otra cosa, vale esto.`,
-    severalOpen: (count) =>
-      `Las próximas ${count} notas son sobre cosas que quizá todavía le falten. Son para que elijas, no para leerlas en voz alta. Qué importa ahora y cómo lo dices es cosa tuya.`,
+    severalOpen:
+      "Las notas que siguen son sobre varias cosas que quizá todavía le falten. Son para que elijas, no para leerlas en voz alta. Qué importa ahora y cómo lo dices es cosa tuya.",
     saidOtherwise: (said) =>
       `Antes, en esta llamada, le dijiste: «${said}». Lo que ha llegado parece indicar otra cosa. Va a continuación.`,
     shortened: (text) => `${text} (Esto está abreviado. Ya lo has leído entero.)`,

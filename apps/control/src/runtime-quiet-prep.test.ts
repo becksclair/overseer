@@ -104,7 +104,7 @@ const QUIET_MODEL = {
   options: [{ id: "reasoningEffort", value: "low" }],
 };
 const CONVERSATION = [
-  "Her: Inma's birthday is on Saturday the 29th.",
+  "Her: Irma's birthday is on Saturday the 29th.",
   "Kate: Anything planned?",
   "Her: Dinner at Casa Lumbre at 8.",
 ].join("\n");
@@ -360,9 +360,9 @@ describe("the opt-in quietPrep child", () => {
     call.fixture.answer((text) =>
       text.includes("<conversation_excerpt_")
         ? [
-            '"Inma\'s birthday is on Saturday the 29th."',
+            '"Irma\'s birthday is on Saturday the 29th."',
             "Her calendar says dinner is booked (calendar)",
-            '"Inma turns 30"',
+            '"Irma turns 30"',
           ].join("\n")
         : undefined,
     );
@@ -372,7 +372,7 @@ describe("the opt-in quietPrep child", () => {
       expect(call.openAiRealtime.backgrounds[0]).toEqual({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
-        brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        brief: 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
         sources: [],
         isCurrent: expect.any(Function),
         onSent: expect.any(Function),
@@ -410,7 +410,7 @@ describe("the opt-in quietPrep child", () => {
       const delegated = operator.actions.find((action) => action.kind === "prompt");
       if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
       expect(delegated.text).toContain(
-        `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Inma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
+        `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Irma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
       );
       expect(delegated.text).not.toContain("use them as facts");
     } finally {
@@ -444,7 +444,7 @@ describe("the opt-in quietPrep child", () => {
 
   test("a child that finishes after the call changed owner adds nothing", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
@@ -478,7 +478,7 @@ describe("the opt-in quietPrep child", () => {
 
   test("a child that finishes after its call was replaced adds nothing", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
@@ -512,7 +512,7 @@ describe("the opt-in quietPrep child", () => {
 
   test("a check on the next call does not count the late words of the call before as its own", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     const { openAiRealtime, runtime } = call;
     const settled = Promise.withResolvers<void>();
     const closeCall = openAiRealtime.closeCall.bind(openAiRealtime);
@@ -529,7 +529,7 @@ describe("the opt-in quietPrep child", () => {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         role: "user" as const,
-        text: "And tell Inma that.",
+        text: "And tell Irma that.",
         startMs: 900,
       };
       runtime.recordVoiceTurn(late);
@@ -551,7 +551,7 @@ describe("the opt-in quietPrep child", () => {
 
   test("shutting down while a child runs aborts it and adds nothing", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
@@ -567,7 +567,7 @@ describe("the opt-in quietPrep child", () => {
 
   test("once shutdown begins, a running child's answer is dropped and no new child starts", async () => {
     const call = await quietPrepCall();
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     call.fixture.pause();
     call.manager.holdClose();
     try {
@@ -602,8 +602,8 @@ describe("the opt-in quietPrep child", () => {
     for (let at = 1; at <= reads; at++)
       test(`an owner change released at ${route}'s credential read ${at} of ${reads} sends nothing`, async () => {
         const call = await quietPrepCall(callOptions);
-        call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-        call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+        call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
+        call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
         const sends = () =>
           call.fixture.requests.length +
           call.messages.requests.length +
@@ -855,7 +855,7 @@ test.each([
 ])("work ends the look for its words that %s, and no other", async (_, endsLook, expected) => {
   // It does not stop by running out of time.
   const call = await quietPrepCall({ timeoutMs: 24 * 60 * 60_000 });
-  call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+  call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
   call.fixture.pause();
   try {
     const started = call.fixture.nextRequest();
@@ -890,14 +890,14 @@ describe("a quietPrep child on Ollama Cloud", () => {
     const call = await quietPrepCall({ ollama: { withKey: true } });
     call.completions.answer((text) =>
       text.includes("<conversation_excerpt_")
-        ? '"Inma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
+        ? '"Irma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
         : undefined,
     );
     try {
       await call.prepare();
       await until(() => call.openAiRealtime.backgrounds.length === 1);
       expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       expect(call.completions.requests).toHaveLength(1);
       const [request] = call.completions.requests;
@@ -935,7 +935,7 @@ describe("a quietPrep child on Ollama Cloud", () => {
 
   test("a hang-up while the child streams aborts it and adds nothing", async () => {
     const call = await quietPrepCall({ ollama: { withKey: true } });
-    call.completions.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.completions.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     call.completions.pause();
     try {
       const started = call.completions.nextRequest();
@@ -957,14 +957,14 @@ describe("a quietPrep child on Anthropic", () => {
     const call = await quietPrepCall({ anthropic: true });
     call.messages.answer((text) =>
       text.includes("<conversation_excerpt_")
-        ? '"Inma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
+        ? '"Irma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
         : undefined,
     );
     try {
       await call.prepare();
       await until(() => call.openAiRealtime.backgrounds.length === 1);
       expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       expect(call.messages.requests).toHaveLength(1);
       const [request] = call.messages.requests;
@@ -1016,7 +1016,7 @@ describe("a quietPrep child on Anthropic", () => {
 
   test("a hang-up while the child streams aborts it, once, and adds nothing", async () => {
     const call = await quietPrepCall({ anthropic: true });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     call.messages.pause();
     try {
       const started = call.messages.nextRequest();
@@ -1037,12 +1037,12 @@ describe("a quietPrep child on Anthropic", () => {
 describe("a quietPrep child with a static fallback", () => {
   test("a brain without a credential sends nothing; Anthropic answers once; the redelivered emission runs nowhere", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare(CONVERSATION, "overseer_emission-1");
       await until(() => call.openAiRealtime.backgrounds.length === 1);
       expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       // The same emission delivered again: already claimed, so neither provider is asked.
       await call.prepare(CONVERSATION, "overseer_emission-1");
@@ -1078,7 +1078,7 @@ describe("a quietPrep child with a static fallback", () => {
 
   test("redelivered or policy-held requests do not block subsequent distinct checks past five", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     const claimed = () =>
       call.runtime.ledger.database
         .query<{ id: string; outcome: string | null }, []>(
@@ -1135,7 +1135,7 @@ describe("a quietPrep child with a static fallback", () => {
 
   test("an owner change released at the fallback's last key read sends nothing to either provider", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     const anthropic = call.anthropic!;
     const discard = anthropic.discard.bind(anthropic);
     const settled = Promise.withResolvers<void>();
@@ -1178,7 +1178,7 @@ describe("a quietPrep child with a static fallback", () => {
 
   test("a malformed brain credential is invalid, not missing: neither provider is sent anything", async () => {
     const call = await quietPrepCall({ fallback: true });
-    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await Bun.write(call.credentialsFile, JSON.stringify({ "openai-codex": {} }));
       await call.prepare(CONVERSATION, "overseer_emission-malformed");
@@ -1219,12 +1219,12 @@ describe("a quietPrep child with a static fallback", () => {
 });
 
 describe("adaptive quietPrep selection on a call", () => {
-  const BRIEF = 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)';
+  const BRIEF = 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)';
 
   test("each admitted child is picked once, and its tandem runs it", async () => {
     const answer = Promise.withResolvers<string>();
     const call = await quietPrepCall({ pick: () => answer.promise });
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare();
       // A second check while the first is picking joins it rather than starting another child.
@@ -1286,7 +1286,7 @@ describe("adaptive quietPrep selection on a call", () => {
 
   test("an owner change after the child's request began drops its answer", async () => {
     const call = await quietPrepCall({ pick: async () => "quiet-deep" });
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
@@ -1457,7 +1457,7 @@ describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
     const call = await quietPrepCall({
       decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
     });
-    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare();
       await until(() => call.openAiRealtime.backgrounds.length === 1);

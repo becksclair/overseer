@@ -1,4 +1,4 @@
-import { afterEach, expect } from "bun:test";
+import { afterEach, expect, onTestFinished } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,21 +28,22 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import type { HeardState, FactReach } from "@overseer/provider-openai";
+import type { FactReach, HeardState, StillUnheard } from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
+/** Other folders that a test file makes. It calls `cleanUpRuntimeDatabases` once to remove them. */
 export const runtimeTemporaryDirectories: string[] = [];
-/** Call once in each test file that uses `runtimeDatabasePath`. */
 export const cleanUpRuntimeDatabases = () =>
   afterEach(() => {
     for (const path of runtimeTemporaryDirectories.splice(0))
       rmSync(path, { recursive: true, force: true });
   });
 
+/** In a folder of its own, which goes with the test that asked for it, whether it passed or not. */
 export function runtimeDatabasePath(): string {
   const directory = mkdtempSync(join(tmpdir(), "overseer-runtime-"));
-  runtimeTemporaryDirectories.push(directory);
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   return join(directory, "overseer.sqlite");
 }
 
@@ -487,8 +488,17 @@ export class FakeOpenAiRealtime {
     request?: string;
     isPending?: () => boolean;
   }> = [];
+  /** What the device of the call gives her itself. */
+  readonly late: StillUnheard["answers"][number][] = [];
+  followLateResult(_call: object, result: (typeof this.late)[number]) {
+    this.late.push(result);
+  }
   /** By output, what learns whether the owner has heard it. */
   readonly heard: (Heard | undefined)[] = [];
+  /** Nothing from before a Reset is open any more, and whoever keeps it learns that. */
+  forgetConversation(_voiceSessionId: string) {
+    for (const learns of this.heard) learns?.(["settled"]);
+  }
   connected = true;
   closed = false;
   providerSessionId = "rtc_voice_1";

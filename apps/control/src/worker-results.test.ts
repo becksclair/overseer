@@ -23,7 +23,6 @@ import {
   FakeOpenAiRealtime,
   FakeOperator,
   openAiCall,
-  cleanUpRuntimeDatabases,
   operatorFail,
   operatorFinish,
   operatorReply,
@@ -42,8 +41,6 @@ import {
   type WorkerReport,
   type WorkerResult,
 } from "./worker-results.ts";
-
-cleanUpRuntimeDatabases();
 
 const SESSION = "voice-1";
 type Tools = OperatorDispatchContext["tools"];

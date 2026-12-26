@@ -3,16 +3,18 @@
  * one from another device that ends during the call. Real
  * sockets against the real daemon, with scripted models, a real worker and a made-up plugin.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import { type DoneThing, watchForDone } from "./done-so-far.ts";
+import { type DoneThing, stillHolds, watchForDone } from "./done-so-far.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import { recordedSources } from "./source-labels.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import * as typedElsewhere from "./said-elsewhere.ts";
 import { type Call, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -42,6 +44,15 @@ class Voice extends FakePhoneRealtime {
   noteWatch(input: Voice["noted"][number]) {
     this.noted.push(input);
     return true;
+  }
+  /** Keys whose notes still wait to go out. */
+  readonly waiting = new Set<string>();
+  /** Every other note has reached her. */
+  reachOf(_voiceSessionId: string, key: string) {
+    if (!this.noted.some((note) => note.key === key)) return;
+    return this.waiting.has(key)
+      ? ({ state: "waiting" } as const)
+      : ({ state: "given", at: 1 } as const);
   }
 }
 
@@ -169,6 +180,82 @@ describe("a job that goes on after one part of it is done", () => {
     expect(done()).toHaveLength(2);
   });
 
+  test("is not told to a later call if the owner has undone it in the app since", async () => {
+    const { work, desk, starts, asks, done, hangUp } = await onCall();
+    await asks([SAVE, MESSAGE]);
+    await desk.card();
+    await hangUp();
+    expect(done()[0]!.isCurrent!()).toBe(true);
+    work.ledger.reminders.cancel(work.ledger.reminders.scheduled()[0]!.id, Date.now());
+    // Nor does a note go out that still waited.
+    expect(done()[0]!.isCurrent!()).toBe(false);
+    await starts();
+    expect(done()).toHaveLength(1);
+  });
+
+  test.each([
+    ["is told that it no longer holds, without a name", false, 2],
+    ["is not told of it if the first note never reached her", true, 1],
+  ])("a private step after a note: she %s", async (_what, isWaiting, times) => {
+    const { work, desk, voice, saveTulips, types, done } = await onCall();
+    const listed = saveTulips();
+    types([
+      ["change_reminder", { ...listed, dueAt: "2099-01-03T19:00:00+01:00" }],
+      () => {
+        if (isWaiting) voice.waiting.add(done()[0]!.key);
+        recordTaskSources(work.ledger.database, "mac", "task-typed", "kept-out");
+        return ["delete_reminder", { ...listed, revision: 2 }];
+      },
+      MESSAGE,
+    ]);
+    await desk.card();
+    expect(done()).toHaveLength(times);
+    expect(done()[0]!.brief).toContain("Water the tulips");
+    expect(done()[0]!.isCurrent!()).toBe(false);
+    if (isWaiting) return;
+    expect(done()[1]).toMatchObject({
+      key: done()[0]!.key,
+      brief: controlPrompts("en").doneNoLongerHolds,
+      sources: [],
+    });
+  });
+
+  test("a true note that has become private since is left as it is when a call starts", async () => {
+    const { work, desk, saveTulips, types, done, hangUp, starts } = await onCall();
+    types([
+      ["change_reminder", { ...saveTulips(), dueAt: "2099-01-03T19:00:00+01:00" }],
+      () => {
+        recordTaskSources(work.ledger.database, "mac", "task-typed", "kept-out");
+        return MESSAGE;
+      },
+    ]);
+    await desk.card();
+    await hangUp();
+    await starts();
+    expect(done()).toHaveLength(1);
+  });
+
+  test("every change of a rule is told, however private the request has become", async () => {
+    const { work, desk, types, done } = await onCall();
+    types([
+      ["add_standing_instruction", { text: "Always ask before sending" }],
+      ["add_standing_instruction", { text: "Use the metric system" }],
+      MESSAGE,
+    ]);
+    await desk.card();
+    expect(work.ledger.standingInstructions.list()).toHaveLength(2);
+    // The rules themselves are private to their request.
+    expect(recordedSources(work.ledger.database, "mac", "task-typed")).toBe("kept-out");
+    expect(done().map(({ brief }) => /"(Always|Use)[^"]*" was saved/u.test(brief))).toEqual([
+      true,
+      true,
+    ]);
+    for (const note of done()) {
+      expect(note.sources).toEqual([]);
+      expect(note.isCurrent!()).toBe(true);
+    }
+  });
+
   test("keeps to itself what was typed about something private", async () => {
     const { work, desk, saveTulips, types, done } = await onCall();
     const listed = saveTulips();
@@ -255,6 +342,12 @@ const doing = (
   now = after;
   return read?.(result);
 };
+const recordsOf = (paused: object[], rules: object[], watches: object[]) =>
+  ({
+    reminders: { list: () => ({ reminders: [], pausedReminders: paused, items: [] }) },
+    rules: { list: () => rules },
+    watcher: { listWatches: () => watches },
+  }) as unknown as Parameters<typeof stillHolds>[0];
 const saved = (action: string) => ({ action, saved: true });
 const has = { rules: [RULE], watches: [THREAD] };
 const thread = (isWatched: boolean) => ({ kind: "untrusted", data: { isWatched } });
@@ -304,6 +397,10 @@ describe("a request from another device that ends during a call", () => {
     );
     expect(toSay).toBeUndefined();
     expect(voice.outputs).toEqual([]);
+    // The chat can be withheld while the note waits to go out.
+    expect(told()[0]!.isCurrent!()).toBe(true);
+    recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
+    expect(told()[0]!.isCurrent!()).toBe(false);
   });
 
   /** It is asked for on a call there, which is over when it ends. */
@@ -347,6 +444,7 @@ describe("a request from another device that ends during a call", () => {
     typesThere();
     await over();
     expect(told()).toMatchObject([{ sources: [] }]);
+    expect(told()[0]!.isCurrent!()).toBe(true);
     expect(told()[0]!.brief).toEndWith(
       'A request, typed by the owner on "Fixture", about something private, has been answered there, where they can read it.',
     );
@@ -366,6 +464,8 @@ describe("a request from another device that ends during a call", () => {
   test.each([
     ["and she has it once", "after its context was read"],
     ["and is in what the call starts with", "before its context is read again"],
+    ["and she has it once if the chats cannot be read", "before, but that fails"],
+    ["and she has it once if that chat is left out for a secret", "before, but it is withheld"],
   ])("can end while the call is starting, %s", async (_how, when) => {
     const { work, voice, starts, typesThere, over, told, hangUp } = await withPhone();
     await hangUp();
@@ -373,9 +473,15 @@ describe("a request from another device that ends during a call", () => {
     const createCall = voice.createCall.bind(voice);
     let isStarting = false;
     let read: string | undefined;
+    const isUnread = when.includes("but");
+    if (when.endsWith("withheld")) work.ledger.conversation.withhold("pocket");
     voice.createCall = async (input) => {
       isStarting = true;
       await connected.promise;
+      if (when.endsWith("fails"))
+        spyOn(typedElsewhere, "readTypedElsewhere").mockImplementationOnce(() => {
+          throw new Error("Unreadable");
+        });
       if (when.startsWith("before")) read = JSON.stringify(input.current?.());
       return createCall(input);
     };
@@ -389,8 +495,10 @@ describe("a request from another device that ends during a call", () => {
     expect(told()).toEqual([]);
     connected.resolve();
     await started;
-    if (read) expect(read).toContain(ANSWER);
-    expect(told().map(({ brief }) => brief.includes(ANSWER))).toEqual(read ? [] : [true]);
+    const isInStart = read !== undefined && !isUnread;
+    if (read) expect(read.includes(ANSWER)).toBe(isInStart);
+    else expect(when).toStartWith("after");
+    expect(told().map(({ brief }) => brief.includes(ANSWER))).toEqual(isInStart ? [] : [true]);
   });
 
   test.each([
@@ -488,6 +596,32 @@ describe("what a tool has done", () => {
   ] as const)("names a repeating reminder in %s", (locale, words) => {
     const { workDoneBrief } = controlPrompts(locale);
     expect(workDoneBrief({ kind: "reminder", did: "saved", reminder })).toContain(words);
+  });
+
+  test("goes by the records on whether something still holds", () => {
+    const there = recordsOf([reminder], [RULE], [THREAD]);
+    const gone = recordsOf([], [], []);
+    const changed = recordsOf([{ ...reminder, cron: "0 9 * * 2" }], [{ ...RULE, text: "Go" }], []);
+    const { id, text } = RULE;
+    const things: [now: DoneThing, over: DoneThing][] = [
+      [
+        { kind: "reminder", did: "saved", reminder },
+        { kind: "reminder", did: "deleted", reminder },
+      ],
+      [
+        { kind: "rule", did: "changed", id, text },
+        { kind: "rule", did: "deleted", id, text },
+      ],
+      [
+        { kind: "thread", did: "watched", id: THREAD.threadId },
+        { kind: "thread", did: "unwatched", id: THREAD.threadId },
+      ],
+    ];
+    for (const [now, over] of things) {
+      expect([there, changed, gone].map((at) => stillHolds(at, now))).toEqual([true, false, false]);
+      expect(stillHolds(there, over)).toBe(false);
+      expect(stillHolds(gone, over)).toBe(true);
+    }
   });
 
   test("names a thread without a title by its ID", () => {

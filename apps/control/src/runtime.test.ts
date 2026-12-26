@@ -859,7 +859,7 @@ describe("local context at call startup", () => {
           worker,
           "unread-result",
           [
-            "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+            "Irma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
             "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
           ].join("\n"),
         );
@@ -867,7 +867,7 @@ describe("local context at call startup", () => {
         await until(() => gateway.backgrounds.length === 1);
         expect(gateway.backgrounds[0]!.brief).toContain("Unread WhatsApp messages (checked ");
         expect(gateway.backgrounds[0]!.brief).toContain(
-          "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+          "Irma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
         );
         expect(gateway.backgrounds[0]!.brief).toContain(
           "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
@@ -879,7 +879,7 @@ describe("local context at call startup", () => {
           providerSessionId: "rtc_voice_1",
           providerCallId: "delegate-after-unread",
           name: "delegate_to_operator",
-          instruction: "Draft a reply to Inma",
+          instruction: "Draft a reply to Irma",
         });
         await until(() => operator.actions.length > 0);
         const delegated = operator.actions[0];
@@ -888,15 +888,15 @@ describe("local context at call startup", () => {
         // T3 reads the background after her words; the brain gets it as separate host metadata,
         // so memory can keep her words without it. The saved task is her words either way.
         const background = driver === "brain" ? delegated.background! : delegated.text;
-        expect(delegated.text.startsWith("Draft a reply to Inma")).toBeTrue();
+        expect(delegated.text.startsWith("Draft a reply to Irma")).toBeTrue();
         if (driver === "brain") {
-          expect(delegated.text).toBe("Draft a reply to Inma");
+          expect(delegated.text).toBe("Draft a reply to Irma");
           expect(background.startsWith("--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ")).toBeTrue();
         } else {
           expect(delegated.background).toBeUndefined();
           expect(
             delegated.text.startsWith(
-              "Draft a reply to Inma\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ",
+              "Draft a reply to Irma\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ",
             ),
           ).toBeTrue();
         }
@@ -906,7 +906,7 @@ describe("local context at call startup", () => {
         expect(background).toContain("Mom (1 missed voice call, 14:35) (WhatsApp missed call)");
         expect(delegated.ingestionPolicy).toBe("eligible");
         expect(fixture.ledger.taskDispatchForCommand(delegated.commandId)?.instruction).toBe(
-          "Draft a reply to Inma",
+          "Draft a reply to Irma",
         );
       } finally {
         await fixture.close();
@@ -1572,11 +1572,11 @@ describe("local context at call startup", () => {
       // The recovered call must still run its startup unread check and subsequent caller checks.
       expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
       await until(() => worker.actions.filter((action) => action.kind === "prompt").length === 2);
-      operatorReply(worker, "unread-recovered", "Inma (1 unread, 15:10): on my way (WhatsApp)");
+      operatorReply(worker, "unread-recovered", "Irma (1 unread, 15:10): on my way (WhatsApp)");
       operatorFinish(worker, "unread-recovered-done");
       await until(() => gateway.backgrounds.length === 1);
       expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_2");
-      expect(gateway.backgrounds[0]!.brief).toContain("Inma (1 unread, 15:10)");
+      expect(gateway.backgrounds[0]!.brief).toContain("Irma (1 unread, 15:10)");
       inbox.socket.close();
     } finally {
       releaseAbort.resolve();

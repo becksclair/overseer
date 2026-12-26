@@ -122,8 +122,8 @@ describe("call episode summaries", () => {
         deviceKind: "phone",
         registerArc: "friendly",
         summary: "Quick morning coffee walk chat about Madrid trip.",
-        openLoops: ["Pick dinner spot with Inma"],
-        topics: ["madrid", "inma"],
+        openLoops: ["Pick dinner spot with Irma"],
+        topics: ["madrid", "irma"],
         turnCount: 6,
         source: "deterministic",
       });
@@ -133,7 +133,7 @@ describe("call episode summaries", () => {
 
       const lines = formatEpisodesForBriefing(recent, nowMs);
       expect(lines[0]).toContain("80m ago, phone");
-      expect(lines[0]).toContain("Open loops: Pick dinner spot with Inma.");
+      expect(lines[0]).toContain("Open loops: Pick dinner spot with Irma.");
       expect(lines[1]).toContain("10h ago, desktop, tone: upset");
       expect(lines[1]).toContain("Decide whether to delete the legacy retry shim");
 

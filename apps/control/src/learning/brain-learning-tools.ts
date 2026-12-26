@@ -102,6 +102,8 @@ export function bindBrainLearningTools(
         if (marked) return denied("A correction was already named in this request");
         marked = true;
         const isCorrectable = await previous.isCorrectable(input.data.previousRead);
+        // A refusal names nothing, so another read can still be named.
+        marked = isCorrectable;
         if (!current()) return stale;
         return isCorrectable
           ? correctionRecorded

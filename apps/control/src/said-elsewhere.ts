@@ -128,6 +128,7 @@ type Leg = {
 type Entry = {
   sessionId: string;
   sequence: number;
+  taskId?: string | null;
   at: string;
   /** Where it was said, as a heading. */
   place: string;
@@ -527,6 +528,7 @@ function toEntries(
     const entry = {
       sessionId,
       sequence,
+      taskId,
       at: message.createdAt,
       ...placeOf(event),
       sources: [] as Sources,
@@ -1067,6 +1069,8 @@ export type TypedElsewhere = {
   sources: Sources;
   /** The words in it, by session. */
   given: ReturnType<typeof givenIn>;
+  /** Whether a request or its answer is in it, which then says how it stands. */
+  tellsOf: (sessionId: string, taskId: string) => boolean;
 };
 
 /**
@@ -1129,6 +1133,8 @@ export function readTypedElsewhere(
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
     sources: asCarried(joinSources(entries.map(({ sources }) => sources))),
     given: givenIn(entries),
+    tellsOf: (sessionId, taskId) =>
+      entries.some((entry) => entry.sessionId === sessionId && entry.taskId === taskId),
   };
 }
 

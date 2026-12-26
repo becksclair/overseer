@@ -3133,20 +3133,20 @@ describe("OpenAiLiveGateway", () => {
   test("something she mentions without asking is looked into quietly, and the brief is silent", async () => {
     const live = harness({ background: true });
     await live.start();
-    live.say("Inma's birthday is coming up soon.");
+    live.say("Irma's birthday is coming up soon.");
     await Bun.sleep(120);
     expect(live.calls.map((call) => [call.name, call.instruction])).toEqual([
-      ["prepare_context", "Her: Inma's birthday is coming up soon."],
+      ["prepare_context", "Her: Irma's birthday is coming up soon."],
     ]);
     live.gateway.addBackground({
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",
-      brief: "Inma's birthday is Saturday (calendar)",
+      brief: "Irma's birthday is Saturday (calendar)",
     });
     expect(live.appends("commentary")).toEqual([]);
     expect(live.appends("instructions").at(-1)).toMatchObject({
       delegation_id: null,
-      content: expect.stringContaining("Inma's birthday is Saturday (calendar)"),
+      content: expect.stringContaining("Irma's birthday is Saturday (calendar)"),
     });
   });
 
@@ -3262,7 +3262,7 @@ describe("OpenAiLiveGateway", () => {
       const live = harness({ intent, background: true });
       await live.start();
       live.state.activeTask = "Book the restaurant";
-      live.say("Make it for Inma's birthday on Saturday.");
+      live.say("Make it for Irma's birthday on Saturday.");
       await Bun.sleep(80);
       expect(live.calls.map((call) => call.name)).toEqual([expected]);
     }
