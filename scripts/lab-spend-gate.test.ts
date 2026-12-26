@@ -143,6 +143,17 @@ test("the desk looks at what is left and books a request in one go", async () =>
   expect(booked.at(-1)).toBe(true);
 });
 
+test("an answer nobody reads is booked as it ends and gives up its room", async () => {
+  // Room for one request at its most, and not for a second beside it.
+  const { sent, ask } = lab(MOST * 1.5, () => answered({ prompt_tokens: 3, completion_tokens: 1 }));
+
+  await ask("https://api.fireworks.ai/inference/v1/chat/completions", chat());
+  const second = await ask("https://api.fireworks.ai/inference/v1/chat/completions", chat());
+
+  expect(second.status).toBe(200);
+  expect(sent).toHaveLength(2);
+});
+
 test("what the run asks for itself does not go out when it cannot be booked", async () => {
   let broken = false;
   const { desk, refused } = lab(

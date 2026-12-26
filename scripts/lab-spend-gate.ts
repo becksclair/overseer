@@ -97,7 +97,10 @@ function usageIn(text: string): Used {
   return usage;
 }
 
-/** The response as it was, its usage told once it has been read, cancelled or given up. */
+/**
+ * The response as it was, its usage told once it has ended, or been cancelled or given up. It is read
+ * as it comes: an answer that nobody reads would otherwise keep its room for good.
+ */
 function metered(
   response: Response,
   done: (used: Used) => Promise<void>,
@@ -109,27 +112,30 @@ function metered(
   let told: Promise<void> | undefined;
   const tell = () => (told ??= done(usageIn(text)));
   signal?.addEventListener("abort", () => void tell(), { once: true });
-  const body = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const chunk = await reader.read();
-        if (chunk.done) {
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          const chunk = await reader.read();
+          if (chunk.done) {
+            await tell();
+            controller.close();
+            return;
+          }
+          text += decoder.decode(chunk.value, { stream: true });
+          controller.enqueue(chunk.value);
+        } catch (error) {
           await tell();
-          controller.close();
-          return;
+          controller.error(error);
         }
-        text += decoder.decode(chunk.value, { stream: true });
-        controller.enqueue(chunk.value);
-      } catch (error) {
+      },
+      async cancel(reason) {
         await tell();
-        controller.error(error);
-      }
+        await reader.cancel(reason);
+      },
     },
-    async cancel(reason) {
-      await tell();
-      await reader.cancel(reason);
-    },
-  });
+    { highWaterMark: Infinity },
+  );
   const { status, statusText, headers } = response;
   return new Response(body, { status, statusText, headers });
 }
