@@ -2,6 +2,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
+/** Where the lab's display server listens on this computer. */
+export const APPARITION_PORT = 49294;
+
 export async function setupApparitionLab(home: string, directory: string) {
   const plugin = join(home, ".overseer", "plugins", "apparition");
   const bearer = (await readFile(join(directory, "apparition.jwt"), "utf8")).trim();
@@ -24,7 +27,7 @@ export async function setupApparitionLab(home: string, directory: string) {
       mcpServers: {
         apparition: {
           type: "streamable-http",
-          url: "http://127.0.0.1:49294/mcp",
+          url: `http://127.0.0.1:${APPARITION_PORT}/mcp`,
           headers: { Authorization: "Bearer " + bearer },
         },
       },

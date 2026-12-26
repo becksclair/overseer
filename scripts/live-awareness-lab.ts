@@ -1,7 +1,8 @@
 /**
  * An isolated Overseer for calls in which the owner's day changes while she talks.
  *
- * It runs the real daemon on its production paths, in a home, ledger, port and token of its own:
+ * It runs the real daemon on its production paths, in a home, ledger, port and token of its own,
+ * behind the wall of `lab-wall.ts`:
  *
  * - `OVERSEER_AMBIENT_VAULT_ROOT` is a synthetic vault. Notes change by an atomic replace, as a sync
  *   tool does it.
@@ -20,7 +21,7 @@
 import { Database } from "bun:sqlite";
 import { cp, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
@@ -30,6 +31,7 @@ import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
+import { assertWall, spawnWalled } from "./lab-wall.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -45,8 +47,6 @@ import {
   startPartner,
   until,
 } from "./voice-selftest.ts";
-
-const projectRoot = resolve(import.meta.dir, "..");
 
 export const NOTES = {
   home: "Home.md",
@@ -254,6 +254,7 @@ async function collective(home: string, memories: readonly LabMemory[]) {
   });
   return {
     queries,
+    port: server.port!,
     stop: () => server.stop(true),
     env: {
       NODE_EXTRA_CA_CERTS: cert,
@@ -308,6 +309,7 @@ export async function openLab(options: {
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness } = options;
   const { connectors = [], clockOffsetMs } = options;
+  assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
@@ -329,7 +331,7 @@ export async function openLab(options: {
 
   try {
     await mkdir(home, { recursive: true, mode: 0o700 });
-    await mkdir(evidence, { recursive: true });
+    await mkdir(evidence, { recursive: true, mode: 0o700 });
     closers.push(() => rm(home, { recursive: true, force: true }));
 
     const written = {} as Record<Note, string>;
@@ -405,16 +407,21 @@ export async function openLab(options: {
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
       "apps/control/src/main.ts",
     ];
-    const daemon = Bun.spawn(command, {
-      cwd: projectRoot,
+    const daemon = await spawnWalled({
+      command,
+      home,
+      write: [evidence],
+      calls: [
+        whatsapp.plugin.port,
+        memory.port,
+        ...connectors.map((connector) => connector.port),
+        ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
+      ],
+      serves: [port],
+      output: log.fd,
       env: {
         ...environment,
         ...memory.env,
-        HOME: home,
-        TMPDIR: home,
-        // The daemon borrows its image library from Sky CUA under the owner's home, which the lab
-        // hides. Without it she can be sent a picture and cannot look at it.
-        SKY_CUA_ROOT: process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua"),
         TZ: zone,
         OVERSEER_PORT: String(port),
         OVERSEER_DATABASE: database,
@@ -434,8 +441,6 @@ export async function openLab(options: {
         OVERSEER_FCM_PROJECT_ID: "overseer-lab",
         GOOGLE_APPLICATION_CREDENTIALS: join(home, "no-credentials.json"),
       },
-      stdout: log.fd,
-      stderr: log.fd,
     });
     closers.push(async () => {
       daemon.kill("SIGTERM");

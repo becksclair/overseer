@@ -51,6 +51,7 @@ export function syntheticConnector(
   });
   return {
     name,
+    port: server.port!,
     stop: () => server.stop(true),
     async setup(home: string) {
       const dir = join(home, ".overseer", "plugins", name);

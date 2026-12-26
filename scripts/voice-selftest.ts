@@ -1,7 +1,8 @@
 /**
  * Scripted voice call against the real stack, with no human and no microphone.
  *
- * Starts an isolated overseerd (own port, ledger and token) and the desktop app with a scripted
+ * Starts an isolated overseerd (own port, ledger and token, and on Linux behind the wall of
+ * `lab-wall.ts` with a home of its own) and the desktop app with a scripted
  * microphone, speaks each `--say` line with macOS `say`, waits for the conversation to settle
  * after each one, hangs up, and writes what happened (timeline, ledger events, Brain binding) to
  * `.overseer/voice-selftest/<timestamp>/report.json`.
@@ -88,14 +89,13 @@
  * Needs OPENAI_API_KEY, from .env, ~/.overseer/daemon.env or the shell, in that order.
  * The operator runs with full access: keep prompts read-only.
  */
-import { setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
+import { APPARITION_PORT, setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
 import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
 import { readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { brainCatalog } from "../packages/brain-operator/src/index.ts";
 import {
   SUPPORTED_VOICE_LOCALES,
   dbToLinearGain,
@@ -136,6 +136,7 @@ import { UsageStore } from "../apps/control/src/usage-store.ts";
 import type { UsageObserver } from "../packages/provider-openai/src/request-usage.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { freshDesktop } from "./desktop-freshness.ts";
+import { assertWall, isCodexBrainModel, spawnWalled, type Walled } from "./lab-wall.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
@@ -734,13 +735,6 @@ export const SELFTEST_BRAIN_ENV_ALLOWLIST = new Set([
   "OVERSEER_FIREWORKS_API_KEY",
   "OVERSEER_ANALYSIS_BRAIN_MODEL",
 ]);
-
-/**
- * Whether the Brain signs in with ChatGPT for this model, as it does for its default when none is
- * named. The daemon refuses a Fireworks key then.
- */
-export const isCodexBrainModel = (model: string | undefined): boolean =>
-  !model || brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
 
 function parseEnvFileLine(rawLine: string): { key: string; value: string } | undefined {
   const line = rawLine.trim();
@@ -2504,7 +2498,11 @@ export async function placeCall(
   options?: {
     isolatedHome?: boolean;
     webEvidence?: boolean;
-    fixturePlugin?: { name: string; setup: (home: string, origin: string) => Promise<void> };
+    fixturePlugin?: {
+      name: string;
+      port: number;
+      setup: (home: string, origin: string) => Promise<void>;
+    };
   },
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
   const selected = parseVoiceSelftestOptions(argv, Boolean(guide));
@@ -2524,6 +2522,11 @@ export async function placeCall(
     (await readFile(selected.partner.scene, "utf8").then((text) =>
       selected.partner!.beats ? withBeats(text, selected.partner!.beats) : text,
     ));
+  // A lab's daemon, and on Linux every daemon of a call, runs behind the wall with a home of its own.
+  const walled =
+    process.platform === "linux" ||
+    Boolean(options?.isolatedHome || selected.apparitionLab || selected.line === "rehearsal");
+  if (walled) assertWall();
   freshDesktop({ reuseOnly: !selected.build });
   const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
   const inherited = selftestEnvironment(process.env);
@@ -2564,7 +2567,7 @@ export async function placeCall(
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
   const scratch = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-"));
   const database = join(scratch, "ledger.sqlite");
-  if (options?.isolatedHome) mergedEnv.HOME = scratch;
+  if (walled) mergedEnv.HOME = scratch;
   const callbackPhone =
     resolvedFixturePhoneTools &&
     resolvedFixtureVault &&
@@ -2576,8 +2579,12 @@ export async function placeCall(
     selected.sessionChannel === "phone_call" || resolvedFixturePhoneTools
       ? join(scratch, "phone-tools-telemetry.jsonl")
       : undefined;
-  const children: Array<ReturnType<typeof Bun.spawn>> = [];
-  const report: Record<string, unknown> = { startedAt: new Date().toISOString(), turns: [] };
+  const children: Walled[] = [];
+  const report: Record<string, unknown> = {
+    startedAt: new Date().toISOString(),
+    walled,
+    turns: [],
+  };
   const harnessTelemetry = phoneToolsLogPath
     ? createPhoneToolsTelemetryWriter(phoneToolsLogPath)
     : undefined;
@@ -2607,7 +2614,7 @@ export async function placeCall(
   };
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onSignal);
   try {
-    await mkdir(evidence, { recursive: true });
+    await mkdir(evidence, { recursive: true, mode: 0o700 });
     const planned = plannedCallSeconds(selected, Boolean(guide));
     note = noteCall({
       line: selected.line,
@@ -2633,7 +2640,6 @@ export async function placeCall(
 
     if (selected.apparitionLab) {
       await setupApparitionLab(scratch, selected.apparitionLab);
-      mergedEnv.HOME = scratch;
       if (!mergedEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash"))
         throw new Error("Lab requires the metered DeepSeek Flash Brain");
     }
@@ -2661,30 +2667,52 @@ export async function placeCall(
     const preload = rehearsal
       ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")]
       : [];
+    const daemon = {
+      command: ["bun", "--no-env-file", ...preload, "apps/control/src/main.ts"],
+      env: {
+        ...mergedEnv,
+        ...(rehearsal && { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }),
+        OVERSEER_PORT: String(controlPort),
+        OVERSEER_DATABASE: database,
+        OVERSEER_CONTROL_TOKEN: token,
+        ...selftestCallEnv(selected, evidence),
+        ...(selected.brainEvidence ? { OVERSEER_DIAGNOSTICS: "1" } : {}),
+        ...(resolvedFixtureVault ? { OVERSEER_OBSIDIAN_VAULT_ROOT: resolvedFixtureVault } : {}),
+        ...(resolvedFixturePhoneTools
+          ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
+          : {}),
+        ...(resolvedFixtureLiveContext
+          ? { OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE: resolvedFixtureLiveContext }
+          : {}),
+        ...(!selected.liveContext ? { OVERSEER_LIVE_CONTEXT_BRIEFING: "0" } : {}),
+        ...(phoneToolsLogPath ? { OVERSEER_SELFTEST_PHONE_TOOLS_LOG: phoneToolsLogPath } : {}),
+      },
+    };
     children.push(
-      Bun.spawn(["bun", "--no-env-file", ...preload, "apps/control/src/main.ts"], {
-        cwd: projectRoot,
-        env: {
-          ...mergedEnv,
-          ...(rehearsal && { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }),
-          OVERSEER_PORT: String(controlPort),
-          OVERSEER_DATABASE: database,
-          OVERSEER_CONTROL_TOKEN: token,
-          ...selftestCallEnv(selected, evidence),
-          ...(selected.brainEvidence ? { OVERSEER_DIAGNOSTICS: "1" } : {}),
-          ...(resolvedFixtureVault ? { OVERSEER_OBSIDIAN_VAULT_ROOT: resolvedFixtureVault } : {}),
-          ...(resolvedFixturePhoneTools
-            ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
-            : {}),
-          ...(resolvedFixtureLiveContext
-            ? { OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE: resolvedFixtureLiveContext }
-            : {}),
-          ...(!selected.liveContext ? { OVERSEER_LIVE_CONTEXT_BRIEFING: "0" } : {}),
-          ...(phoneToolsLogPath ? { OVERSEER_SELFTEST_PHONE_TOOLS_LOG: phoneToolsLogPath } : {}),
-        },
-        stdout: daemonOutput.fd,
-        stderr: daemonOutput.fd,
-      }),
+      walled
+        ? await spawnWalled({
+            ...daemon,
+            home: scratch,
+            write: [evidence],
+            read: [
+              resolvedFixtureVault,
+              resolvedFixturePhoneTools,
+              resolvedFixtureLiveContext,
+            ].filter((path) => path !== undefined),
+            calls: [
+              ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
+              ...(options?.fixturePlugin ? [options.fixturePlugin.port] : []),
+              ...(selected.apparitionLab ? [APPARITION_PORT] : []),
+            ],
+            serves: [controlPort],
+            output: daemonOutput.fd,
+          })
+        : Bun.spawn(daemon.command, {
+            cwd: projectRoot,
+            env: daemon.env,
+            stdout: daemonOutput.fd,
+            stderr: daemonOutput.fd,
+          }),
     );
     await until("overseerd to listen", 30_000, async () => {
       if (children[0]!.exitCode !== null)

@@ -297,6 +297,7 @@ export function syntheticWhatsApp(
     replacement: () => replacement,
     plugin: {
       name: whatsappPlugin,
+      port: server.port!,
       async setup(home: string, control: string) {
         origin = control;
         const dir = join(home, ".overseer", "plugins", whatsappPlugin);

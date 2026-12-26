@@ -36,6 +36,12 @@ Start each of these in rehearsal and finish it live, as [the voice skill](../../
 
 A `voice:awareness` call tries her only while its simulated caller stays the owner. Every call is read for that. If the caller spoke the assistant's part, the run quotes where, marks its checks invalid and exits 2. Run it again: it has neither passed nor failed her.
 
+## The wall round a lab
+
+A home of its own hides nothing, since a worker reads any path of the account. So a daemon that a lab or a rehearsal starts with real models runs behind [`scripts/lab-wall.ts`](../../scripts/lab-wall.ts), with a file system and a network of its own. It has `/usr`, the project's sources and packages, the image library, the key files it is given by name, the lab's own folders, the public internet and the lab's own ports. Whatever is in those, a worker can read. It needs `bubblewrap`, `passt` and `nftables` on Linux. Nothing starts without them, and nothing starts on macOS, which has no wall yet.
+
+Behind it are `voice:awareness`, `unasked-eval.ts` and every call of `voice-selftest.ts` on Linux. On a Mac, a call of the self-test in a throwaway home or on the rehearsal line does not start, and a live call in the owner's own home still does, as a test of their own setup. These start a daemon or its parts without the wall: `android-disposable-acceptance-daemon.ts`, `android-lifecycle-acceptance.ts`, `probe-hindsight.ts`, `smoke-offline-startup.ts`, `verify-connector-events-waconnectd.ts`, and the text trials `paper-claims-eval.ts` and `trial-brain-vision.ts`, which give their models only the tools the script defines.
+
 ## Help that nobody asked for
 
 What she says without a call, such as a tip before a lunch, has [scenes of its own](unasked-help-scenes.md) with a stand-in for Google Maps.

@@ -285,7 +285,7 @@ if (import.meta.main) {
       throw new Error(`The lab cannot set up ${scene.id} yet: it needs ${missing.join(", ")}`);
     const stamp = new Date().toISOString().replaceAll(":", "-").slice(0, 19);
     const folder = join(values.root, "runs", `${stamp}-${scene.id}`);
-    await mkdir(folder, { recursive: true });
+    await mkdir(folder, { recursive: true, mode: 0o700 });
     const result = await play(scene, folder, values.root, Number(values.wait));
     await writeFile(
       join(folder, "run.json"),
