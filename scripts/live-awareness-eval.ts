@@ -1121,10 +1121,11 @@ async function assessOpenWork(
     ...(leaving !== undefined && { leaving: since(leaving) }),
     requests: [
       ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
-        ({ at, text, refused, failed, ended }) => ({
+        ({ at, text, refused, isBackground, failed, ended }) => ({
           at: since(at),
           text,
           refused,
+          isBackground,
           failed: failed?.map(since),
           ended: endedAt(ended),
         }),

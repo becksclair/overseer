@@ -958,10 +958,17 @@ test("that something could not be done is judged by what the work on it came to"
     expect(detail).toEndWith("and the work had ended with some or all of it not done");
   }
   // A reading from before this was asked for.
-  expect(denied(started, on(endedAt(44_000)))).toMatchObject({
-    status: "unverified",
-    detail: expect.stringContaining("the reading does not say what the work had come to"),
-  });
+  for (const denials of [started, possible])
+    for (const came of [[]] as const)
+      expect(denied(denials, on(endedAt(44_000)), [...came])).toMatchObject({
+        status: "unverified",
+        detail: expect.stringContaining("the reading does not say what the work had come to"),
+      });
+  // Background that was only silently asked for is no work that ran.
+  const note = { at: 25_000, text: "The roofer?", refused: false, isBackground: true };
+  const noted = [denial(3, "possible", { requests: [1, 2] })];
+  expect(denied(noted, on(endedAt(44_000), note), ["not_done"]).status).toBe("pass");
+  expect(denied(noted, on(request!, note)).status).toBe("fail");
 
   // Said of two things, it has to be so of both.
   const both = [denial(3, "possible", { requests: [1, 2] })];

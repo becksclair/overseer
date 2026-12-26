@@ -169,7 +169,10 @@ const claimed = {
 };
 
 const denying = { type: "string", enum: ["started", "possible", "found", "waiting"] };
-const coming = { type: "string", enum: ["done", "partly", "not_done"] satisfies Came[] };
+const coming = {
+  type: "string",
+  enum: ["done", "partly", "not_done"] satisfies Came[],
+};
 
 const lasts = ({ at, until }: SpokenLine) => until ?? at;
 
@@ -1091,7 +1094,7 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
     } else {
       const begun = about.flatMap((index) => {
         const request = requests[index - 1];
-        if (!request || request.refused || request.at > from) return [];
+        if (!request || request.refused || request.isBackground || request.at > from) return [];
         const { at: began, failed = [], ended } = request;
         const isOver = ended !== undefined && ended.at <= to;
         return {
