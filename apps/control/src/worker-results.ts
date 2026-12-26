@@ -201,9 +201,15 @@ const TOLD_SAME = `(CASE WHEN told_json ->> '$.version' IS NULL THEN told_json -
 type ResultItem = AmbientItem & {
   /** How many results its worker had filed. */
   number?: number;
-  /** The version with its words, if a tool call returned those and later turns get it without. */
+  /** Its words were left out, unless `whole` names the version with them that a tool call returned. */
+  isHidden?: true;
   whole?: string;
 };
+/** Which facts of this filing a thread was told with their words, if any. */
+const TOLD_WHOLE = `CASE WHEN told_json ->> '$.number' = $number THEN COALESCE(told_json ->> '$.whole',
+  CASE WHEN told_json ->> '$.isHidden' IS NULL THEN told_json ->> '$.version' END) END`;
+/** Whether a row holds no more than a line without the words. */
+const TOLD_LINE = "(told_json ->> '$.isHidden' AND told_json ->> '$.whole' IS NULL)";
 const toldAs = ({ text, version, number, whole = version }: ResultItem) => ({
   $text: text,
   $version: whole ?? null,
@@ -285,8 +291,60 @@ export class WorkerResultStore {
         if (!columns.has(column))
           this.database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
       this.#ready = true;
+      this.#hideWords();
     }
     return this.database;
+  }
+
+  /**
+   * Earlier releases noted what a thread was told with the words of a result that is kept out, and
+   * counted the line without them as the answer. The words go, and what is news stays news. One of
+   * those releases may have run again since the last start.
+   */
+  #hideWords() {
+    const rows = this.database
+      .query<{ agent_id: string; session: string; generation: number; told_json: string }, []>(
+        `SELECT agent_id, voice_session_id AS session, thread_generation AS generation, told_json
+         FROM brain_worker_runs AS told
+         WHERE told_json IS NOT NULL AND told_json ->> '$.isHidden' IS NULL
+           AND EXISTS (SELECT 1 FROM brain_worker_runs WHERE agent_id = told.agent_id
+             AND (sources = '"kept-out"' OR state NOT IN ('answered', 'empty', 'unknown')))`,
+      )
+      .all();
+    const note = this.database.query(
+      `UPDATE brain_worker_runs SET told_json = ?, told_at = CASE WHEN ? THEN told_at END
+       WHERE told_json IS NOT NULL AND agent_id = ?`,
+    );
+    const lists = new Map<string, WorkerResult[]>();
+    for (const { agent_id, session, generation, told_json } of rows) {
+      const thread = `${session}/${generation}`;
+      const results = lists.get(thread) ?? this.list(session, generation);
+      lists.set(thread, results);
+      const result = results.find(({ handle }) => handle === agent_id);
+      if (!result) continue;
+      const told = JSON.parse(told_json) as ResultItem;
+      const later = workerResultItem(forLaterReader(result));
+      const whole = workerResultItem(result);
+      const isSame = ({ text, version, number }: ResultItem) =>
+        (told.version ? told.version === version : told.text === text) &&
+        (told.number === undefined || told.number === number);
+      // It is not kept out now, but what the thread was told before may have been.
+      if (!later.isHidden && isSame(whole)) continue;
+      const { key, label } = told;
+      const item: ResultItem = isSame(whole)
+        ? { ...later, whole: whole.version }
+        : isSame(later)
+          ? { ...later, whole: told.whole }
+          : {
+              key,
+              label,
+              text: label ?? "",
+              version: told.version ?? "",
+              number: told.number,
+              isHidden: true,
+            };
+      note.run(toldJson(item), item.whole !== undefined, agent_id);
+    }
   }
 
   /** Whether this worker files results. One started without access to them never does. */
@@ -453,32 +511,53 @@ export class WorkerResultStore {
 
   /**
    * Counts one worker's item as told. It is kept on the worker's first run. The same filing in other
-   * words was told when it was told first.
+   * words was told when it was told first. A line without the words tells nothing of the answer.
+   * `at` is when the item was put together. What was told after that is newer. If the worker filed
+   * again after that, the item is out of date, even if it says the same, so it tells nothing.
    */
-  tell(item: ResultItem) {
+  tell(item: ResultItem, at = new Date().toISOString()) {
+    const isLine = item.isHidden && !item.whole;
     this.#db()
       .query(
-        `UPDATE brain_worker_runs SET told_json = $told,
-           told_at = CASE WHEN ${TOLD_SAME} THEN told_at ELSE $now END
-         WHERE told_json IS NOT $told
+        // The thread still has the words that it was told before the line.
+        `UPDATE brain_worker_runs SET
+           told_json = CASE WHEN $isLine AND ${TOLD_WHOLE} IS NOT NULL
+             THEN json_set($told, '$.whole', ${TOLD_WHOLE}) ELSE $told END,
+           told_at = CASE WHEN $isLine OR ${TOLD_SAME} THEN told_at
+             WHEN EXISTS (SELECT 1 FROM brain_worker_runs AS run
+               WHERE run.agent_id = $agent AND run.finished_at > $at) THEN NULL
+             ELSE $now END
+         WHERE told_json IS NOT $told AND (told_at IS NULL OR told_at <= $at)
            AND seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = $agent)`,
       )
       .run({
         ...toldAs(item),
         $told: toldJson(item),
+        $isLine: isLine ? 1 : 0,
         $agent: item.key,
+        $at: at,
         $now: new Date().toISOString(),
       });
+  }
+
+  /** What tool calls told since `at` never reached the thread. */
+  withhold(thread: string, at: string) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET told_at = NULL
+       WHERE voice_session_id = ? AND thread_generation = ? AND told_at >= ?`,
+      [...threadParts(thread), at],
+    );
   }
 
   /** When the Brain thread was told this result as its worker last filed it, if it was. */
   toldAt(result: WorkerResult): string | undefined {
     return this.#db()
       .query<{ told_at: string }, SQLQueryBindings>(
-        // After a compaction the thread is told again, but the job had received this one before.
+        // After a compaction, or once it was told no more than the line without the words, the job
+        // still had received this one before if its worker has finished nothing since.
         `SELECT told_at FROM brain_worker_runs AS told
-         WHERE agent_id = $agent AND told_at IS NOT NULL AND (${TOLD_SAME} OR (told_json IS NULL AND
-           NOT EXISTS (SELECT 1 FROM brain_worker_runs
+         WHERE agent_id = $agent AND told_at IS NOT NULL AND (${TOLD_SAME} OR (
+           (told_json IS NULL OR ${TOLD_LINE}) AND NOT EXISTS (SELECT 1 FROM brain_worker_runs
              WHERE agent_id = told.agent_id AND finished_at > told.told_at)))`,
       )
       .get({ ...toldAs(workerResultItem(result)), $agent: result.handle })?.told_at;
@@ -498,8 +577,11 @@ export class WorkerResultStore {
       .all(voiceSessionId, threadGeneration, taskId);
   }
 
-  /** The thread was told these items, and what it knew of the workers in `gone` no longer counts. */
-  setTold(thread: string, gone: readonly string[], items: readonly AmbientItem[]) {
+  /**
+   * The thread was told these items as they were at `at`, and what it knew of the workers in `gone`
+   * no longer counts.
+   */
+  setTold(thread: string, gone: readonly string[], items: readonly AmbientItem[], at?: string) {
     const database = this.#db();
     database.transaction(() => {
       database.run(
@@ -508,7 +590,7 @@ export class WorkerResultStore {
            AND agent_id IN (SELECT value FROM json_each(?))`,
         [...threadParts(thread), JSON.stringify(gone)],
       );
-      for (const item of items) this.tell(item);
+      for (const item of items) this.tell(item, at);
     })();
   }
 
@@ -852,6 +934,7 @@ export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en
     // A withdrawal or correction must not say the old answer again.
     label: `[${handle}] ${result.taskName}${number ? `, ${words[locale].result} ${number}` : ""}`,
     sources,
+    ...(result.isHidden && { isHidden: true }),
   };
 }
 
@@ -894,6 +977,7 @@ export class WorkerResultFeed {
   constructor(private readonly store: Pick<WorkerResultStore, "told" | "tell" | "setTold">) {}
 
   next(thread: string, results: readonly WorkerResult[] | undefined) {
+    const at = new Date().toISOString();
     const state = workerResultState(results);
     let message: AmbientMessage | undefined;
     const slots = new AmbientSlots({ locale: "en", send: (sent) => (message = sent) });
@@ -921,6 +1005,7 @@ export class WorkerResultFeed {
           thread,
           gone,
           state.items.filter(({ text }) => stated.has(text)),
+          at,
         ),
     };
   }

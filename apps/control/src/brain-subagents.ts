@@ -1556,10 +1556,15 @@ export class BrainSubagentCoordinator {
     return {
       tools,
       invoke: async (name, rawArgs, call) => {
+        const began = new Date().toISOString();
         const reply = await binding.invoke(name, rawArgs, call);
         if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME) return reply;
         // The session changed hands while a worker ran, so this reply is not for whoever has it now.
-        if (!ephemeralReplay) this.forgetTold(`${sessionId}/${threadGeneration}`);
+        if (!ephemeralReplay) {
+          const thread = `${sessionId}/${threadGeneration}`;
+          this.forgetTold(thread);
+          this.results.withhold(thread, began);
+        }
         return REQUEST_OVER;
       },
     };
