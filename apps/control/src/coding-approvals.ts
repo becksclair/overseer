@@ -8,7 +8,7 @@ import {
   type DaemonApprovalCommand,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
-import type { Ledger } from "./ledger.ts";
+import type { Ledger, TaskDispatch } from "./ledger.ts";
 
 export const codingApprovalPrefix = "daemon:coding:";
 
@@ -55,6 +55,27 @@ const knownSources = new Set([
   "weather",
 ]);
 
+/** What layer 3 may be told of what the request had read. */
+export const sourceLabels = (sources: Iterable<string>) => [
+  ...new Set([...sources].map((source) => (knownSources.has(source) ? source : "unknown"))),
+];
+
+/** The dispatch of a request that layer 3 may be shown, if it is no more than the owner's words. */
+export function judgedDispatch(
+  ledger: Ledger,
+  { sessionId, taskId, dispatchId }: DaemonToolScope,
+): TaskDispatch | undefined {
+  const dispatch = ledger.taskDispatchForCommand(dispatchId);
+  if (
+    dispatch?.ingestionPolicy === "eligible" &&
+    !dispatch.requiredLookup &&
+    dispatch.sessionId === sessionId &&
+    dispatch.taskId === taskId &&
+    !ledger.taskAttachmentRecords(dispatchId).length
+  )
+    return dispatch;
+}
+
 type Pending = {
   scopeKey: string;
   card: CodingApproval;
@@ -92,17 +113,12 @@ export class CodingApprovals {
     signal: AbortSignal,
   ) {
     if (!this.judge || signal.aborted) return false;
-    const dispatch = this.ledger.taskDispatchForCommand(scope.dispatchId);
+    const dispatch = judgedDispatch(this.ledger, scope);
     if (
       !dispatch ||
-      dispatch.ingestionPolicy !== "eligible" ||
-      dispatch.requiredLookup ||
       this.ledger.isFromCall(dispatch) ||
-      dispatch.sessionId !== scope.sessionId ||
-      dispatch.taskId !== scope.taskId ||
       dispatch.connectionEpoch !== scope.connectionEpoch ||
-      dispatch.instruction.length > TOOL_INTENT_LIMITS.instructionChars ||
-      this.ledger.taskAttachmentRecords(scope.dispatchId).length
+      dispatch.instruction.length > TOOL_INTENT_LIMITS.instructionChars
     )
       return false;
     const instruction = dispatch.instruction.trim();
@@ -111,14 +127,11 @@ export class CodingApprovals {
     const exactText = (tool === "delegate_coding" ? args.task : args.message) === instruction;
     const exactJob = tool === "delegate_coding" || instruction.includes(args.jobId);
     if (!exactText || !exactJob) return false;
-    const labels = new Set(
-      sources.map((source) => (knownSources.has(source) ? source : "unknown")),
-    );
     const verdict = await this.judge({
       instruction,
       tool,
       signal,
-      sources: [...labels],
+      sources: sourceLabels(sources),
       arguments: JSON.stringify({
         access: "full-access",
         destination: "owner-configured coding project",
