@@ -543,7 +543,7 @@ function isUntrustedToolResult(value: unknown): boolean {
   );
 }
 
-function isDeniedToolResult(value: unknown): boolean {
+export function isDeniedToolResult(value: unknown): boolean {
   return (
     value !== null && typeof value === "object" && (value as { kind?: unknown }).kind === "denied"
   );

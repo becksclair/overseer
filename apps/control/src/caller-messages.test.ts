@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { conversationPageSchema } from "@overseer/protocol";
+import { describe, expect, test } from "bun:test";
+import { conversationPageSchema, type Sources } from "@overseer/protocol";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { rmSync } from "node:fs";
@@ -13,10 +13,13 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { callClock } from "./call-clock.ts";
+import { describeCallerMessages } from "./caller-messages.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import { recordedSources } from "./source-labels.ts";
 import { deleteHistory, send, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -188,7 +191,7 @@ test("many or long messages of callers take little room, and the owner hears tha
   const { owner, leaveMessage, hangUp, notices, requests } = await call();
   for (let n = 1; n <= 12; n += 1)
     await leaveMessage(`Request ${n}. ${"All about lemons. ".repeat(50)}`);
-  await leaveMessage(`The last one. ${"lemon ".repeat(15_000)}`);
+  await leaveMessage(`The last one. ${"lemon ".repeat(15_000)}Before Friday, please.`);
   // The chat has all of it.
   expect(notices()).toHaveLength(13);
   expect(notices().at(-1)!.length).toBeGreaterThan(90_000);
@@ -199,7 +202,8 @@ test("many or long messages of callers take little room, and the owner hears tha
   const [next] = await mac.say("next", "Anything new?", [], []);
   expect(next!.text.length - before).toBeLessThan(15_000);
   expect(next!.text).toContain("The last one.");
-  expect(next!.text).toMatch(/\d+ more characters, in the chat/);
+  expect(next!.text).toMatch(/\d+ characters, in the chat/);
+  expect(next!.text).toContain("Before Friday, please.");
   expect(next!.text).toContain("Request 12.");
   expect(next!.text).not.toContain("Request 1.");
   expect(next!.text).toMatch(/The chat has \d+ older messages of this kind/);
@@ -214,7 +218,7 @@ test("a message that grows where it is escaped leaves room for the others", asyn
   await hangUp();
   const [next] = await (await owner("study")).say("next", "Anything new?", [], []);
   expect(next!.text).toContain(MESSAGE);
-  expect(next!.text).toMatch(/\d+ more characters, in the chat/);
+  expect(next!.text).toMatch(/\d+ characters, in the chat/);
   expect(next!.text).not.toContain("older messages of this kind");
 });
 
@@ -392,9 +396,9 @@ test("the owner who comes back after a dead line has the conversation again", as
 });
 
 /** Strangers call the phone line, which opens a session of its own for each call. */
-async function phoneLine() {
+async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
   const voice = new FakePhoneRealtime();
-  const work = await startTypedWork({ openAiRealtime: voice });
+  const work = await startTypedWork({ openAiRealtime: voice, ...options });
   enrollPhone(work.ledger, "phone");
   const mac = await work.owner("mac");
   return Object.assign(work, {
@@ -411,17 +415,20 @@ async function phoneLine() {
       onCleanup(() => line.close());
       await openCall(work.runtime, sessionId, line.epoch, { sessionChannel: "phone_call" });
       const said: string[] = [];
+      const hand = (name: "delegate_to_operator" | "steer_operator", words: string[]) => {
+        said.push(...words);
+        return work.runtime.handleOpenAiFunctionCall({
+          voiceSessionId: sessionId,
+          providerSessionId: `rtc_${sessionId}`,
+          providerCallId: crypto.randomUUID(),
+          name,
+          instruction: phoneHandoff(said),
+        });
+      };
       return {
-        ask(...words: string[]) {
-          said.push(...words);
-          return work.runtime.handleOpenAiFunctionCall({
-            voiceSessionId: sessionId,
-            providerSessionId: `rtc_${sessionId}`,
-            providerCallId: crypto.randomUUID(),
-            name: "delegate_to_operator",
-            instruction: phoneHandoff(said),
-          });
-        },
+        ask: (...words: string[]) => hand("delegate_to_operator", words),
+        /** What they say while their request is worked on. */
+        add: (...words: string[]) => hand("steer_operator", words),
         async hangUp() {
           const ended = { sessionId, connectionEpoch: line.epoch };
           expect((await openAiCall(work.runtime, "DELETE", ended)).ok).toBe(true);
@@ -594,3 +601,131 @@ test.each(["another caller", "the owner", "the owner that waits for an approval"
     expect(await line.chat()).toHaveLength(1);
   },
 );
+
+test("the owner hears what a caller added while the work ran, and later only what is new", async () => {
+  const line = await phoneLine();
+  const caller = await line.ring("caller");
+  const free = line.keepBusy();
+  await caller.ask(...CALLER);
+  await until(() => line.requests.length === 1);
+  await caller.add("Caller: My number ends in five");
+  await caller.add("Caller: five five.");
+  line.follow(["fails", "fails", "fails"]);
+  free();
+  await caller.ended();
+  const [message, ...others] = await line.chat();
+  expect(others).toEqual([]);
+  expect(message).toContain(
+    `> Caller: ${MESSAGE}\n> Caller: My number ends in five\n> Caller: five five.`,
+  );
+
+  // The same request once more brings nothing new, and the caller still hears that the owner has it.
+  rmSync(line.keyFile);
+  await caller.ask();
+  await caller.ended(2);
+  expect(await line.chat()).toEqual([message!]);
+  await caller.ask("Caller: Before Friday, please.");
+  await caller.ended(3);
+  const later = (await line.chat()).find((text) => text !== message)!;
+  expect(later.split("\n\n").at(-1)).toBe("> Caller: Before Friday, please.");
+});
+
+/** The kinds of sources that something names. */
+const named = (sources?: Sources) =>
+  (sources as readonly { kind: string }[]).map(({ kind }) => kind).toSorted();
+
+test.each([
+  ["its first words", []],
+  ["what the assistant may have told them", ["calendar", "mail", "notes", "web", "whatsapp"]],
+])("a message with %s names what it can draw on, and so does the news of it", async (_, kinds) => {
+  const line = await phoneLine();
+  const { database } = line.ledger;
+  const caller = await line.ring("caller");
+  if (kinds.length) {
+    await caller.ask("Caller: Is the owner free on Friday?");
+    await caller.ended();
+  }
+  rmSync(line.keyFile);
+  await caller.ask("Caller: Ask for a call back.");
+  await caller.ended(kinds.length ? 2 : 1);
+  const { eventId } = line.ledger
+    .replay("mac", 0)
+    .events.find(({ type }) => type === "AssistantTurnFinal")!;
+  const all = [...kinds, "outside"].toSorted();
+  expect(named(recordedSources(database, "mac", eventId))).toEqual(all);
+  expect(named(describeCallerMessages(database, { sessionId: "mac" })?.sources)).toEqual(all);
+});
+
+/** Somebody calls while work of the owner runs. */
+async function busyLine(judgeCallEnd: OperatorRuntimeOptions["judgeCallEnd"], endCall = () => {}) {
+  const ended: string[] = [];
+  const line = await phoneLine({
+    judgeCallEnd,
+    phoneCallControl: {
+      endCall({ sessionId }) {
+        endCall();
+        ended.push(sessionId);
+      },
+      sendDtmf() {},
+    },
+  });
+  const { mac } = line;
+  const free = line.keepBusy();
+  mac.socket.send(task("mac", mac.socket.epoch, "own", "Any news?"));
+  await until(() => line.requests.length === 1);
+  return { ...line, ended, free, caller: await line.ring("caller") };
+}
+
+describe("a call that its assistant wants to end while other work runs", () => {
+  const GOODBYE = ["Caller: You have won a boat.", "Assistant: No, thank you. Goodbye."];
+
+  test("ends at once, and the owner gets no message", async () => {
+    const judged: string[] = [];
+    const line = await busyLine(async (dialogue) => judged.push(dialogue) > 0);
+    await line.caller.ask(...GOODBYE);
+    expect(judged).toEqual([GOODBYE.join("\n")]);
+    expect(line.ended).toEqual(["caller"]);
+    expect(await line.chat()).toEqual([]);
+    expect(line.caller.heard()).not.toContain("passed on");
+  });
+
+  test("goes on if that is not all, and its assistant hears that it has not ended", async () => {
+    const line = await busyLine(async () => false);
+    await line.caller.ask(...CALLER);
+    await line.caller.ended();
+    expect(line.ended).toEqual([]);
+    expect(await line.chat()).toHaveLength(1);
+    expect(line.caller.heard()).toContain("the call has not ended");
+  });
+
+  test("is not taken for ended if hanging up fails", async () => {
+    const line = await busyLine(
+      async () => true,
+      () => {
+        throw new Error("The line does not answer");
+      },
+    );
+    await expect(line.caller.ask(...GOODBYE)).rejects.toThrow("could not be ended");
+    expect(await line.chat()).toEqual([]);
+  });
+
+  test("leaves its message even if the caller hangs up meanwhile", async () => {
+    const line = await busyLine(async () => {
+      await line.caller.hangUp();
+      return false;
+    });
+    await line.caller.ask(...CALLER);
+    expect((await line.chat()).map((text) => text.includes(MESSAGE))).toEqual([true]);
+  });
+
+  test("is left to the operator once it is free", async () => {
+    const judged: string[] = [];
+    const line = await busyLine(async (dialogue) => judged.push(dialogue) > 0);
+    line.free();
+    await until(() => line.state("own") === "completed");
+    await line.caller.ask(...GOODBYE);
+    await line.caller.ended();
+    expect(judged).toEqual([]);
+    expect(line.requests.at(-1)!.text).toContain("You have won a boat.");
+  });
+});

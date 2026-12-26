@@ -197,6 +197,7 @@ import {
   HeldByApproval,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
+  phoneHandoffDialogue,
 } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import type {
@@ -386,6 +387,7 @@ import {
   type CallDevice,
   type CallLocalContext,
   type DesktopLookup,
+  isDeniedToolResult,
   type OpenAiCallRequest,
   type PreparedSession,
   type RequestRights,
@@ -1131,6 +1133,8 @@ export type OperatorRuntimeOptions = Omit<
   judgeWhatsAppReply?: import("@overseer/provider-openai").WhatsAppReplyJudge;
   judgeCallback?: import("@overseer/provider-openai").ErrandJudge;
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
+  /** Whether a request on a phone call is only to end that call. */
+  judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
@@ -1292,11 +1296,11 @@ function decision(
   }
 }
 
-/** What a caller hears of a request that went to the owner instead. */
+const LINE_OPEN = "If it was to end this call: the call has not ended.";
+/** What the assistant on a call hears of a request that went to the owner instead. */
 const PASSED_ON: Record<CallerWork, string> = {
-  untouched:
-    "This was passed on to the owner as a message. Nobody has worked on it or answered it.",
-  unfinished: "This could not be finished. It was passed on to the owner as a message.",
+  untouched: `This was passed on to the owner as a message. Nobody has worked on it or answered it. ${LINE_OPEN}`,
+  unfinished: `This could not be finished. It was passed on to the owner as a message. ${LINE_OPEN}`,
 };
 
 function controlAction(command: CommandEnvelope): OperatorAction | undefined {
@@ -5457,7 +5461,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(checks?.sources ?? []),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
-        ...(callers ? [OUTSIDE] : []),
+        ...(callers ? [callers.sources] : []),
       ]),
       /** `by` is the command of the prompt that carried it. */
       accepted(by: string) {
@@ -5983,7 +5987,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const deviceSources = (sessionId: string): Sources =>
     joinSources(surroundingSources(currentVoice(sessionId)?.surroundings));
 
-  const OUTSIDE: Sources = [{ kind: "outside" }];
   /** What callers wanted that no conversation of the owner has brought up yet. */
   const newsOfCallers = (sessionId: string, callId?: string) => {
     if (!isPrivateConversation(sessionId)) return;
@@ -8634,7 +8637,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ambientSources(ledger.database, sessionId, about, items),
                   ),
                   typed?.sources ?? [],
-                  callers ? OUTSIDE : [],
+                  callers?.sources ?? [],
                 ];
                 isUnrecorded = parts.includes("unknown");
                 return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
@@ -12956,6 +12959,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : actOnFunctionCall(call, assertOpenAiCall(call));
   };
 
+  /**
+   * Ends a phone call if its assistant wants nothing else, and only while the operator, who else does
+   * that, is busy. Returns whether there is nothing left to do for the request.
+   */
+  const endsCall = async (
+    { voiceSessionId, providerSessionId, providerCallId }: FunctionCall,
+    connection: OpenAiConnection,
+    instruction: string,
+  ): Promise<boolean> => {
+    const dialogue = phoneHandoffDialogue(instruction);
+    const usage = usageForLeg(voiceSessionId, providerSessionId);
+    if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return false;
+    if (openAiConnections.get(voiceSessionId) !== connection || connection.state !== "ready")
+      return true;
+    // Whoever called may still wait for something. The assistant decided against that.
+    const args = { reason: "The assistant ended the call", evenIfWaiting: true };
+    const result = await invokePhoneCallToolFor(
+      voiceSessionId,
+      connection,
+      endPhoneCallToolName,
+      args,
+      providerCallId,
+    );
+    if (isDeniedToolResult(result)) throw new Error("The phone call could not be ended");
+    return true;
+  };
+
   const actOnFunctionCall = async (
     call: FunctionCall,
     connection: OpenAiConnection,
@@ -13260,7 +13290,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
-    const isInbound = connection.callerNumber !== undefined;
+    // There is one operator for everybody. A caller does not wait for other work, which may need the
+    // owner first, and hears nothing of it: their request goes to the owner as a message.
+    const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
+    if (isCaller && !slot.free && (await endsCall(call, connection, sanitizedDelegateInstruction)))
+      return;
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
@@ -13289,9 +13323,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.isWithheldTask(holder.sessionId, holder.taskId);
       throw new HeldByApproval(holder.taskId, isElsewhere);
     }
-    // There is one operator for everybody. A caller does not wait for other work, which may need the
-    // owner first, and hears nothing of it: their request goes to the owner as a message.
-    const isPassedOn = externalPhoneSession && isInbound && !slot.free;
+    const isPassedOn = isCaller && !slot.free;
     ledger.commitCommand(
       command,
       isPassedOn ? () => [taskAccepted(command)] : decide,
@@ -13311,7 +13343,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       succeeds(() =>
         recordCallerRequest(ledger.database, commandId, {
           number: connection.callerNumber ?? null,
-          isOutbound: !isInbound,
+          isOutbound: !isCaller,
         }),
       );
     // The caller can have hung up by now, and the session then no longer says that it was theirs.

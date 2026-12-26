@@ -4,14 +4,19 @@
  * is told instead: once in the chat, and once by whoever they talk to next.
  */
 import type { Database } from "bun:sqlite";
-import { type EventEnvelope, ownerMessageEventId } from "@overseer/protocol";
+import {
+  type EventEnvelope,
+  joinSources,
+  ownerMessageEventId,
+  type Sources,
+} from "@overseer/protocol";
 import { phoneHandoffDialogue } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { readCleared } from "./call-limits.ts";
 import type { EventDraft, Ledger, TaskDispatch } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { hasLegs, isShownLeg } from "./main-conversation.ts";
-import { recordSources } from "./source-labels.ts";
+import { recordedSources, recordSources } from "./source-labels.ts";
 
 /** One message is a sentence or two, as noted on the call. Longer ones are in the chat. */
 const MESSAGE_BYTES = 1_500;
@@ -83,18 +88,60 @@ const WORK = {
   unfinished: "The work on it stopped before it was finished.",
 };
 
-/** The request of the same call that the owner was told of last. */
+/**
+ * What was asked for with a request, in SQL. Each addition to it brings all that was said until then.
+ */
+const said = (task: string, delegation: string) => `
+  coalesce((
+    SELECT added.instruction FROM delegation_steers added
+    WHERE added.delegation_id = ${delegation}.delegation_id
+    ORDER BY added.created_at DESC, added.rowid DESC LIMIT 1
+  ), ${task}.instruction) AS said
+`;
+const saidWith = (database: Database, commandId: string): string | undefined =>
+  database
+    .query<{ said: string }, [string]>(`
+      SELECT ${said("task", "asked")} FROM task_dispatches task
+      LEFT JOIN delegations asked USING (command_id)
+      WHERE task.command_id = ?
+    `)
+    .get(commandId)?.said;
+
+/** What the owner was told last of the same call. */
 const toldBefore = (database: Database, commandId: string): string | undefined =>
   database
-    .query<{ instruction: string }, [string, string]>(`
-      SELECT earlier.instruction FROM delegations asked
+    .query<{ said: string }, [string, string]>(`
+      SELECT ${said("earlier", "before")} FROM delegations asked
       JOIN delegations before ON before.provider_session_id = asked.provider_session_id
       JOIN task_dispatches earlier ON earlier.command_id = before.command_id
       JOIN session_events e ON e.event_id = ? || before.command_id
       WHERE asked.command_id = ?
       ORDER BY earlier.created_at DESC, earlier.rowid DESC LIMIT 1
     `)
-    .get(EVENT_IDS, commandId)?.instruction;
+    .get(EVENT_IDS, commandId)?.said;
+
+/** What the tools for a caller's work can read, apart from the call itself. */
+const CALLER_READS: Sources = (["calendar", "notes", "mail", "whatsapp", "web"] as const).map(
+  (kind) => ({ kind }),
+);
+/**
+ * What the assistant on a call can have told the caller. Such work names nothing once it has read or
+ * said something, since memory keeps none of it. The owner has to get this message all the same, so
+ * it names whatever the work can have read.
+ */
+const callSources = (database: Database, commandId: string): Sources =>
+  joinSources(
+    database
+      .query<{ sessionId: string; taskId: string }, [string]>(`
+        SELECT one.session_id AS sessionId, one.task_id AS taskId FROM delegations asked
+        JOIN delegations one USING (session_id, provider_session_id)
+        WHERE asked.command_id = ?
+      `)
+      .all(commandId)
+      .map(({ sessionId, taskId }) => recordedSources(database, sessionId, taskId))
+      .map((sources) => (sources === "kept-out" ? CALLER_READS : sources))
+      .filter((sources) => sources !== "unknown"),
+  );
 
 /** Each request on a call brings all that was said on it. This leaves out what an earlier one had. */
 function newWords(instruction: string, before: string | undefined) {
@@ -106,7 +153,10 @@ function newWords(instruction: string, before: string | undefined) {
   return { words: lines.slice(differs < 0 ? lines.length : differs).join("\n"), isDialogue: true };
 }
 
-/** What the chat says about a request. `number` is what the line showed. */
+/**
+ * What the chat says about a request, unless that adds nothing to what it said `before`. `number` is
+ * what the line showed.
+ */
 function callerMessage(
   { commandId, instruction, createdAt }: AskedTask,
   {
@@ -115,8 +165,9 @@ function callerMessage(
     timeZone,
     before,
   }: { number: string | null; work: CallerWork; timeZone?: string; before?: string },
-): EventDraft {
+): EventDraft | undefined {
   const { words, isDialogue } = newWords(instruction, before);
+  if (!words && before) return;
   const turnId = turnIdOf(commandId);
   const who = number
     ? `The call came from ${number}, but nobody checked who it was.`
@@ -173,13 +224,15 @@ export function tellOwnerOfCaller(
   const { number, isOutbound } = callerRequest(database, task.commandId);
   if (isOutbound) return false;
   const before = toldBefore(database, task.commandId);
-  const message = callerMessage(task, { ...how, number, before });
-  if (ledger.findSessionEventById(message.eventId)) return true;
+  const instruction = saidWith(database, task.commandId) ?? task.instruction;
+  const message = callerMessage({ ...task, instruction }, { ...how, number, before });
+  if (!message || ledger.findSessionEventById(message.eventId)) return true;
   const chat = newestOwnerSession(database) ?? task.sessionId;
   const { connectionEpoch } = ledger.currentSessionConnection(chat)!;
   const event = inOneTransaction(database, () => {
-    // It draws on no secret of this part, so the other devices of the owner show it as well.
-    recordSources(database, chat, message.eventId, [{ kind: "outside" }]);
+    // No secret of this part is in it, so the other devices of the owner show it as well.
+    const sources = joinSources([[{ kind: "outside" }], callSources(database, task.commandId)]);
+    recordSources(database, chat, message.eventId, sources);
     return ledger.appendEvent(chat, connectionEpoch, message);
   });
   publish?.(event);
@@ -224,23 +277,35 @@ type Message = {
   eventId: string;
   sequence: number;
 };
-export type CallerNews = { text: string; ids: readonly string[] };
+export type CallerNews = { text: string; sources: Sources; ids: readonly string[] };
 
 /** The words cannot end the part that they stand in. */
 const escaped = (value: unknown) =>
   JSON.stringify(value).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
 
-/** A message is cut by the room that it takes, which is more than its length where it is escaped. */
-const line = ({ at, text }: Pick<Message, "at" | "text">) => {
+/** The room that a text takes, which is more than its length where it is escaped. */
+const roomOf = (text: string) => Buffer.byteLength(escaped(text)) - 2;
+/** How many characters of a text fit into half of the room for a message. */
+function fitting(characters: Iterable<string>) {
   let [kept, size] = [0, 0];
-  for (const character of text) {
-    size += Buffer.byteLength(escaped(character)) - 2;
-    if (size > MESSAGE_BYTES) break;
+  for (const character of characters) {
+    size += roomOf(character);
+    if (size > MESSAGE_BYTES / 2) break;
     kept += character.length;
   }
-  if (kept === text.length) return escaped({ at, message: text });
-  const more = `${text.length - kept} more characters, in the chat`;
-  return escaped({ at, message: `${text.slice(0, kept)}…`, more });
+  return kept;
+}
+/** A long message keeps its start, which says who called and when, and its end with the last wish. */
+const line = ({ at, text }: Pick<Message, "at" | "text">) => {
+  if (roomOf(text) <= MESSAGE_BYTES) return escaped({ at, message: text });
+  const start = fitting(text);
+  const end = text.length - fitting([...text].toReversed());
+  return escaped({
+    at,
+    start: `${text.slice(0, start)}…`,
+    left_out: `${end - start} characters, in the chat`,
+    end: `…${text.slice(end)}`,
+  });
 };
 
 /**
@@ -288,6 +353,9 @@ export function describeCallerMessages(
       ...lines,
       "caller>>>",
     ].join("\n"),
+    sources: joinSources(
+      messages.map(({ chat, eventId }) => recordedSources(database, chat, eventId)),
+    ),
     ids: messages.map(({ id }) => id),
   };
 }

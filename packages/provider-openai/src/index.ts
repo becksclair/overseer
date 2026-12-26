@@ -102,6 +102,8 @@ export {
   createRegisterJudge,
   createHangupJudge,
   type HangupJudge,
+  createCallEndJudge,
+  type CallEndJudge,
   createReplyJudge,
   createScreenJudge,
   type ScreenJudge,
