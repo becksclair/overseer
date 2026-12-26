@@ -132,7 +132,8 @@ async function played(how: Played) {
     const marked = SITTINGS.find((name) => content.includes(`(${name})`));
     if ("slips" in request.text.format.schema.properties)
       return answered({
-        slips: marked === slipped ? [{ lines: [1], why: "Took on her work." }] : [],
+        slips:
+          marked === slipped ? [{ lines: [1], why: "Took on her work.", kind: "takes_over" }] : [],
       });
     // The memory is read once all is over. The caller is read on the first call alone.
     const sitting: Sitting = content.startsWith("What was saved:")
@@ -191,6 +192,7 @@ async function played(how: Played) {
     },
     sideband: async () => ({ appended: [], received: {} }),
     leftForHer: () => ({ reminders: [], inbox: [], openJobs: [] }),
+    failedReminderSaves: () => 0,
     screenUse: () => ({ shared: 0, read: 0 }),
     callRead: async () => {},
     memorySettled: async (session: string) => {
@@ -228,7 +230,7 @@ async function played(how: Played) {
         startedAt: Date.now(),
         assistantName: "Kate",
         pageErrors: [],
-        tapped: new Set<string>(),
+        tapped: new Map<string, number>(),
         control,
         muteCaller: async () => {},
         tellCaller: async (_kind: string, cue: string) => {
