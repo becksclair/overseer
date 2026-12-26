@@ -13057,6 +13057,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       startMs: number;
       visual?: boolean;
       analysis?: boolean;
+      /** She said something here that stays with the call. */
+      isNotShown?: boolean;
       sources?: Sources;
     },
     optionsOverride?: {
@@ -13071,10 +13073,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
     const phoneEntry =
       optionsOverride?.capturedEntry ?? phoneTrustSessions.get(turn.voiceSessionId);
+    const words = turn.isNotShown ? REPLY_NOT_SHOWN : turn.text;
     const text =
       !preSanitized && phoneEntry
-        ? redactLockedPhoneTranscriptSync(turn.text, phoneEntry.gate.authState)
-        : turn.text;
+        ? redactLockedPhoneTranscriptSync(words, phoneEntry.gate.authState)
+        : words;
     const mustExclude =
       Boolean(turn.visual || optionsOverride?.forceExclude) ||
       sessionTrustTier(turn.voiceSessionId) !== "owner" ||
@@ -13839,6 +13842,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       startMs: number;
       visual?: boolean;
       analysis?: boolean;
+      isNotShown?: boolean;
       sources?: Sources;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);

@@ -305,6 +305,8 @@ export type LiveTurn = {
   visual?: boolean;
   /** True for Analysis Mode turns, which stay excluded from Hindsight capture and context snapshots. */
   analysis?: boolean;
+  /** A reply was given here that stays with the call. `text` is empty. */
+  isNotShown?: true;
   /** The outside sources it may draw on. */
   sources: Sources;
 };
@@ -829,6 +831,8 @@ type DialogueTurn = {
   recorded?: boolean;
   /** She said this in answer to a turn that is kept out. Alone it would lack its question. */
   withheld?: boolean;
+  /** It stands for a reply that is kept back, and has none of its words. */
+  isNotShown?: true;
   /** All she said, when this is the part after the caller began to speak again. */
   wholeText?: string;
   desktopSpeech?: DesktopSpeech;
@@ -989,6 +993,8 @@ type OpenTurn = {
   visualCleared?: boolean;
   /** Desktop answers stay out of both the transcript and operator context. */
   visualAnswer?: "visual" | "desktop";
+  /** It begins a reply that is kept back after a note about a look, and its question is not. */
+  beginsKeptReply?: boolean;
   desktopSpeech?: DesktopSpeech;
   /** What she was still saying when the caller began. These words may answer it. */
   answering?: OpenTurn;
@@ -3873,7 +3879,10 @@ export class OpenAiLiveGateway {
         turn.armedCapture = call.visualArm;
       }
       const repeats = call.looks.begins(role);
-      if (repeats) this.expectFromLook(call, repeats === "mac");
+      if (repeats) {
+        this.expectFromLook(call, repeats.kind === "mac");
+        turn.beginsKeptReply = repeats.isNewReply;
+      }
       if (role === "assistant" && call.expectVisualAssistantTurn) {
         turn.visualAnswer = call.expectVisualAssistantTurn;
         call.expectVisualAssistantTurn = undefined;
@@ -4591,6 +4600,12 @@ export class OpenAiLiveGateway {
     // The ledger still stores excluded transcripts. Only publish desktop speech after
     // ordinary routing promotes it. Screen answers never enter dialogue or the ledger.
     for (const answer of answers) this.recordAnswer(call, answer);
+    // The owner would see their question without an answer.
+    if (turn.beginsKeptReply && turn.visualAnswer === "desktop" && turn.exchanges?.length) {
+      const place: DialogueTurn = { ...finished, text: "", isNotShown: true };
+      this.exchanges.set(place, turn.exchanges);
+      this.recordAnswer(call, place);
+    }
     if (!answers.length && !desktopSpeech && turn.visualAnswer !== "desktop") {
       finished.recorded = true;
       this.opts.onTurn?.({
@@ -5720,6 +5735,11 @@ export class OpenAiLiveGateway {
 
   private publish(call: ActiveCall, turn: DialogueTurn, visual: boolean): void {
     if (turn.startMs === undefined) return;
+    if (
+      turn.isNotShown &&
+      !this.exchanges.get(turn)?.some(({ question }) => question?.recorded === true)
+    )
+      return;
     turn.recorded = true;
     this.opts.onTurn?.({
       voiceSessionId: call.voiceSessionId,
@@ -5728,7 +5748,8 @@ export class OpenAiLiveGateway {
       text: turn.text,
       startMs: turn.startMs,
       endMs: turn.endMs ?? turn.startMs,
-      visual,
+      visual: visual || turn.isNotShown === true,
+      ...(turn.isNotShown && { isNotShown: true }),
       sources: turn.sources ?? "unknown",
     });
   }

@@ -180,22 +180,24 @@ export class UnheardLooks {
   }
 
   /**
-   * Whose turn begins now, and the kind of look that she may repeat in it. All that she says until
+   * Whose turn begins now, the kind of look that she may repeat in it, and whether a reply of hers
+   * begins with it. All that she says until
    * they speak again is one reply. Which of her words are from the look is not known here, so this
    * errs in both directions: a reply about something else is kept back too, and an answer that she
    * repeats later than that is not.
    */
-  begins(role: Utterance["role"]): LookKind | undefined {
+  begins(role: Utterance["role"]): { kind: LookKind; isNewReply: boolean } | undefined {
     const now = this.#repeating;
     if (!now) return;
     if (role === "user") {
       now.isReplying = false;
       return;
     }
-    if (!now.isReplying) now.replies += 1;
+    const isNewReply = !now.isReplying;
+    if (isNewReply) now.replies += 1;
     now.isReplying = true;
-    if (now.replies > REPLIES) this.#repeating = undefined;
-    return this.#repeating?.kind;
+    if (now.replies <= REPLIES) return { kind: now.kind, isNewReply };
+    this.#repeating = undefined;
   }
 
   /** What she has read of and not replied to yet. */

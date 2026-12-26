@@ -152,8 +152,11 @@ async function call(
     },
     /** They ask about a second capture. */
     asksAgain(startMs: number, endMs: number, question: string) {
-      isLook = true;
       arm();
+      c.wantsLook(startMs, endMs, question);
+    },
+    wantsLook(startMs: number, endMs: number, question: string) {
+      isLook = true;
       owner(startMs, endMs, question);
     },
     answer: (which = 0, summary = SEEN) =>
@@ -527,6 +530,49 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
       expect(JSON.stringify(c.judged)).not.toContain("4711");
     });
 
+    test("each reply that the app does not get leaves one empty turn in its place", async () => {
+      const c = await noted(kind);
+      const places = () => c.turns.filter(({ isNotShown }) => isNotShown);
+      const expected = (count: number) => (isMac(kind) ? count : 0);
+      c.she(35_500, 37_000, "Those are the worst.");
+      await turnEnds();
+      c.she(38_500, 40_000, REPEATED);
+      await turnEnds();
+      expect(places()).toHaveLength(expected(1));
+      c.owner(41_000, 42_000, "They are.");
+      await turnEnds();
+      c.she(43_000, 45_000, REPEATED);
+      await turnEnds();
+      expect(places()).toHaveLength(expected(2));
+      c.owner(50_000, 51_000, "When is the dentist?");
+      await turnEnds();
+      c.she(52_000, 53_000, "At half past nine.");
+      await turnEnds();
+      expect(places()).toHaveLength(expected(2));
+      for (const place of places())
+        expect(place).toMatchObject({ role: "assistant", text: "", visual: true });
+      // Each comes after the words that it answers, and no judge reads it as hers.
+      if (isMac(kind))
+        expect(c.turns.map(({ text }) => text).slice(-6)).toEqual([
+          "What a day.",
+          "",
+          "They are.",
+          "",
+          "When is the dentist?",
+          "At half past nine.",
+        ]);
+      expect(JSON.stringify(c.judged)).not.toMatch(/not shown|""/u);
+    });
+
+    test("no such turn answers words that the app does not get either", async () => {
+      const c = await noted(kind);
+      c.wantsLook(34_000, 34_900, "And the line below?");
+      await turnEnds();
+      c.she(38_500, 40_000, "Let me look.");
+      await turnEnds();
+      expect(c.turns.filter(({ isNotShown }) => isNotShown)).toEqual([]);
+    });
+
     test("a clear does not publish what she still knows", async () => {
       const c = await noted(kind);
       c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION });
@@ -713,7 +759,7 @@ test("a missed look at a room does not publish what she may repeat of the Mac", 
   const looks = new UnheardLooks();
   looks.noted("mac");
   looks.noted("look");
-  expect(looks.begins("assistant")).toBe("mac");
+  expect(looks.begins("assistant")).toEqual({ kind: "mac", isNewReply: true });
 });
 
 test.each([...KINDS])("is still noted if a newer capture is uploaded (%s)", async (kind) => {
