@@ -305,15 +305,17 @@ const WATCHED = `${WATCHED_TURNS} OR e.event_type = 'TaskAccepted' AND NOT EXIST
     AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")}))`;
 
 /**
- * The owner's turns that were told before and have been followed since, in these parts of the leg, by
- * words that are not shown. They were told without a sign of that.
+ * The owner's turns that this thread knows, without a sign that words which are not shown have
+ * followed them since, in these parts of the leg. For its own session with `withTyped`, these are the
+ * requests that it was sent.
  */
 function toldBeforeHidden(
   database: Database,
   { sessionId, archived }: Leg,
   gaps: readonly Span[],
-  isOwn: boolean,
+  { isOwn, withTyped }: { isOwn: boolean; withTyped: boolean },
 ) {
+  const isOwnRequest = isOwn && withTyped;
   const isNew = (sequence: number) => gaps.some(([from, to]) => sequence > from && sequence <= to);
   const hidden = new Set(
     database
@@ -330,12 +332,19 @@ function toldBeforeHidden(
   if (hidden.size === 0) return found;
   const turns = shownTurns(database, sessionId, {
     cleared: readCleared(database, sessionId),
-    // The thread has what was typed in its own session, as it was typed.
-    withTyped: !isOwn,
+    withTyped,
   });
+  const sentRequest = database.query(`
+    SELECT 1 FROM session_events e
+    WHERE e.session_id = ? AND e.sequence = ? AND e.event_type = 'TaskAccepted'
+      AND NOT EXISTS (SELECT 1 FROM task_dispatches d
+        WHERE d.session_id = e.session_id AND d.task_id = ${EVENT_TASK("e")}
+          AND d.state IN ('queued', 'pending', 'dispatching'))
+  `);
   for (const { sequence, hiddenAfter } of turns) {
-    const isNews = hiddenAfter.length > 0 && hiddenAfter.every(isNew) && !isNew(sequence);
-    if (isNews && sequence > archived) found.push(sequence);
+    const isNews = hiddenAfter.length > 0 && hiddenAfter.every(isNew);
+    const isKnown = isOwnRequest ? sentRequest.get(sessionId, sequence) !== null : !isNew(sequence);
+    if (isNews && isKnown && sequence > archived) found.push(sequence);
     for (const known of hiddenAfter) hidden.delete(known);
     if (hidden.size === 0) break;
   }
@@ -407,6 +416,9 @@ function shorten(entry: Entry, limit: number, more: (left: number, handle: strin
   const left = entry.text.length - start.length;
   return { ...entry, text: `${start}… (${more(left, handleOf(entry.at, entry.at))})` };
 }
+/** The thread has the whole message, so its beginning tells which one is meant. */
+const REMINDER_BYTES = 300;
+const moreHere = (left: number) => `${left} more characters, which you have`;
 const moreByPeek = (left: number, handle: string) =>
   `${left} more characters. peek_context opens the whole message: ${handle}`;
 
@@ -652,16 +664,24 @@ export function readSaidElsewhere(
         ),
       );
     // They can lie far apart, and reading several takes everything between them.
-    const again = new Set([...watched.told, ...toldBeforeHidden(database, leg, gaps, isOwn)]);
-    for (const sequence of again)
+    const signed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
+    const again = new Map([...watched.told, ...signed].map((sequence) => [sequence, !isOwn]));
+    if (isOwn)
+      for (const sequence of toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }))
+        if (!again.has(sequence)) again.set(sequence, true);
+    for (const [sequence, withTyped] of again)
       for (const turn of readSharedTurns(database, sessionId, {
         sequences: [sequence],
-        spoken: isOwn || undefined,
+        spoken: withTyped ? undefined : true,
       }).turns) {
         const [entry] = read([turn]);
         // The answer to a request is a message of its own, so only another end of it is news.
         if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
-        late.push(entry);
+        late.push(
+          isOwn && !entry.isSpoken
+            ? shorten({ ...entry, place: "Typed in this thread" }, REMINDER_BYTES, moreHere)
+            : entry,
+        );
         // The prompt that covered it before may never have arrived, and then it is not told twice.
         spans.push([sequence - 1, sequence]);
       }

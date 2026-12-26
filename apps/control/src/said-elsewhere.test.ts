@@ -277,10 +277,33 @@ describe("words of the owner that are not shown leave a sign", () => {
     expect(mac.lines().filter((line) => line.includes("Owner"))).toEqual([
       `15:00 Owner: The paint is in locker lilac. ${SIGN}`,
       `15:01 Owner: The ladder is in the shed. ${SIGN}`,
+      // Typed in the thread after that, and also followed by the hidden words.
+      `15:01 Owner: Thanks ${SIGN}`,
     ]);
     minutes(1);
     sayHidden(PHONE, "first", "Locker nine, I said.");
     expect(mac.ask()).toBeUndefined();
+  });
+
+  test("once, behind what was typed in the thread itself before a call there", () => {
+    connect(MAC, "own");
+    const mac = threadOf(MAC);
+    exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+    sayHidden(MAC, "own", "No, it is in locker nine.");
+    minutes(1);
+    expect(mac.ask()!.text.split("\n").slice(2, -1)).toEqual([
+      "[Typed in this thread, Fri, 20 Nov 2026]",
+      `15:00 Owner: The paint is in locker lilac. ${SIGN}`,
+    ]);
+    expect(mac.ask()).toBeUndefined();
+
+    // A long one is in the thread, so its beginning is enough.
+    exchange(MAC, long("The ladder is in the shed.", 3_000), "Noted.");
+    sayHidden(MAC, "own", "In the garage, I mean.");
+    const [, line] = mac.lines();
+    expect(line).toMatch(/^15:01 Owner: The ladder is in the shed\. .{100,400}…/u);
+    expect(line).toEndWith(SIGN);
+    expect(line!.length).toBeLessThan(600);
   });
 });
 
