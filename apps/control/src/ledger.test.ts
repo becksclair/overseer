@@ -886,6 +886,13 @@ describe("SQLite ledger", () => {
     for (let turn = 0; turn < 13; turn += 1) said("assistant", `Later ${turn}.`);
     expect(lines(commit("plain").transcriptTail)).toHaveLength(12);
     expect(lines(ledger.transcriptTailNow("plain", true))).toEqual([]);
+    // If that was before all that fits, everything that fits was said since.
+    said("user", "So?", true, 2);
+    commit("since-long");
+    expect(lines(ledger.transcriptTailNow("since-long", true))).toEqual([
+      ...Array.from({ length: 11 }, (_, turn) => `assistant: Later ${turn + 2}.`),
+      "user: So?",
+    ]);
     ledger.close();
   });
 

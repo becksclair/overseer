@@ -230,7 +230,7 @@ import type {
   LiveAnalysisTelemetryEvent,
   LiveCallStateSnapshot,
   LiveStandbyChange,
-  LiveTurn,
+  TurnPlace,
   LookKind,
   JobJudge,
   NarrationJudge,
@@ -1131,9 +1131,7 @@ export type OperatorRuntimeOptions = Omit<
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     followResult?(call: CallIdentity, result: Omit<StoredAnswer, "turns">): void;
     /** What the voice said last in private on the call, with the turn that came first after it. */
-    lastHiddenReply?(
-      voiceSessionId: string,
-    ): { next?: Pick<LiveTurn, "providerSessionId" | "role" | "startMs"> } | undefined;
+    lastHiddenReply?(voiceSessionId: string): { next?: TurnPlace } | undefined;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
@@ -14845,7 +14843,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       /** The owner spoke over it. */
       spokenOver?: true;
       afterHiddenQuestion?: true;
-      hiddenBefore?: { role: "user" | "assistant"; startMs: number };
+      hiddenBefore?: TurnPlace;
       sources?: Sources;
     },
     optionsOverride?: {
@@ -14917,7 +14915,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             afterHiddenQuestion: true,
             ...(turn.hiddenBefore && {
               hiddenBefore: voiceTurnId(
-                turn.providerSessionId,
+                turn.hiddenBefore.providerSessionId,
                 turn.hiddenBefore.role,
                 turn.hiddenBefore.startMs,
               ),
@@ -14957,7 +14955,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     analysis?: boolean;
     spokenOver?: true;
     afterHiddenQuestion?: true;
-    hiddenBefore?: { role: "user" | "assistant"; startMs: number };
+    hiddenBefore?: TurnPlace;
     sources?: Sources;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
@@ -15712,7 +15710,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isNotShown?: boolean;
       spokenOver?: true;
       afterHiddenQuestion?: true;
-      hiddenBefore?: { role: "user" | "assistant"; startMs: number };
+      hiddenBefore?: TurnPlace;
       sources?: Sources;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);
