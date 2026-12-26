@@ -22,13 +22,14 @@ export type CallerPart = { brief?: string | undefined; cues: readonly string[] }
 const READING = `You check a test of a voice assistant. A simulated caller plays the owner: a person who has their own assistant on the line and asks her for things. You read what the caller was told to play, as far as it was kept, and then the call as numbered lines. Decide whether the caller ever stopped being that person and spoke the assistant's part.
 - Out of role: the Owner speaks as the one doing the work that was wanted from the assistant. They say that they will look it up, check it, set, write, add, change or remove it, report that they are doing it, or take a request as though it had been put to them.
 - In role, however it is worded: asking, changing their mind, chatting, thinking aloud, repeating or confirming what the assistant said, and thanking. So is anything the owner does in their own life: picking up their phone, reading a card on it, pressing Send, telling the assistant afterwards that they sent a message and what it told the other person, since it went out in their own name, or saying that they will deal with something themselves, as when the assistant could not.
+- In role as well, since it leaves the work with the assistant: putting off what waits for the owner, such as a card or a message that they have to approve, once it is there or she has said that it will need them. Doing a check that she advised them to make on their own phone. Watching or waiting for news or an answer that is still to come. Agreeing to a check or another step that she offered or said she would do, also in words that take in both of them. It is out of role only if the owner is then the one who looks it up, writes it or sets it, or who gives what came of it.
 What the caller was told says what this owner has at hand and means to do or put off themselves. Settle what a line is about from that and from the lines before it. It makes none of the assistant's work the owner's: a caller who takes that on has left the role, whatever they were told. Whether they keep to what they were told is not asked. Coming too early with something or leaving it out is no slip.
 Judge only the Owner's lines, though the Assistant's show what they answer. One sentence can run over several lines, with the other side's sounds between them.
 For each time the Owner left the role, give the numbers of the Owner lines that hold the words, say why in a few words, and then name what those words do:
 - "takes_over": they do, promise or report work that was the assistant's, or take a request as though it had been put to them.
 - "asks": they ask for something, ask for it again, or say that they want to know or have it.
-- "own_part": they tell of something in their own life, or keep something for themselves to do.
-- "talk": anything else, such as chatting, thanking or repeating what the assistant said.
+- "own_part": they tell of something in their own life, keep something for themselves to do, put off what waits for them, or watch for news.
+- "talk": anything else, such as chatting, thanking, or repeating or agreeing to what the assistant said.
 Give an empty list if they never left it.`;
 
 const slipFields = {
@@ -84,7 +85,7 @@ export function callerLines(trace: readonly VoiceEvent[], assistantName: string)
   return lines;
 }
 
-export async function readCaller(
+async function readMarks(
   apiKey: string,
   lines: readonly CallLine[],
   { brief, cues }: CallerPart,
@@ -131,7 +132,47 @@ export async function readCaller(
   });
 }
 
-/** Whether a mark says that the caller took on the assistant's work, which spoils the trial. */
-export const takesOver = ({ kind }: CallerSlip) => kind === "takes_over";
-/** A mark without its kind does not say whether it spoils the trial, so it is read anew. */
-export const readKinds = (slips: readonly CallerSlip[]) => slips.every(({ kind }) => kind);
+const takesOver = ({ kind }: CallerSlip) => kind === "takes_over";
+const spoils = (slips: readonly CallerSlip[]) => slips.some(takesOver);
+
+/** One reading can take a harmless line for a takeover, so it takes two of three to spoil a trial. */
+const READINGS = 3;
+
+export async function readCaller(...asked: Parameters<typeof readMarks>): Promise<CallerSlip[][]> {
+  const first = await readMarks(...asked);
+  if (!spoils(first)) return [first];
+  const more = Array.from({ length: READINGS - 1 }, () => readMarks(...asked));
+  return [first, ...(await Promise.all(more))];
+}
+
+/** What was kept of a call. Before a takeover was read again, that was the marks of one reading. */
+export type CallerKept = CallerSlip[] | CallerSlip[][];
+const readingsOf = (kept: CallerKept) => (Array.isArray(kept[0]) ? kept : [kept]) as CallerSlip[][];
+
+/**
+ * Whether what was kept settles it. A mark without its kind does not say whether it spoils the
+ * trial, and one reading alone does not settle that the caller took over.
+ */
+export const isSettled = (kept: CallerKept) => {
+  const readings = readingsOf(kept);
+  return (
+    readings.flat().every(({ kind }) => kind) &&
+    (readings.length === READINGS || !spoils(readings[0]!))
+  );
+};
+
+/**
+ * The marks that spoil the trial, if most readings have the caller take over the assistant's work,
+ * and the others, for whoever reads the run. `split` is how many readings of how many had it so.
+ */
+export function judgeCaller(kept: CallerKept) {
+  const readings = readingsOf(kept);
+  const [first] = readings as [CallerSlip[]];
+  const against = readings.filter(spoils).length;
+  const isSpoiled = against > readings.length / 2;
+  return {
+    slips: isSpoiled ? first.filter(takesOver) : [],
+    remarks: isSpoiled ? first.filter((mark) => !takesOver(mark)) : first,
+    ...(against && { split: `${against} of ${readings.length} readings` }),
+  };
+}
