@@ -1099,6 +1099,67 @@ test.each([
   },
 );
 
+const lunchCancelled = /Cancelled or taken off the calendar: .*Lunch with Nora/u;
+/** She was told of the day, lost it to a compaction, and no read has brought it back. */
+const lostDay = async () => {
+  const day = await startDay({ calendarShared: false });
+  const plans = day.world.google;
+  // The call before knew of none of them.
+  day.world.google = [];
+  await day.call();
+  await day.settled();
+  await day.hangUp();
+  day.world.google = plans;
+  setSystemTime(morning + 10 * 60_000);
+  await day.call();
+  await day.settled();
+  day.world.isGoogleAway = true;
+  setSystemTime(morning + 22 * 60_000);
+  await day.speak();
+  day.take();
+  day.compact();
+  await day.settled();
+  // That it cannot be read now does not take anything off it.
+  expect(words(day.take())).not.toContain("Lunch with Nora");
+  return day;
+};
+
+describe("a compaction during an outage", () => {
+  test("does not swallow a plan that is cancelled meanwhile", async () => {
+    const day = await lostDay();
+    day.world.isGoogleAway = false;
+    day.world.google = [];
+    setSystemTime(morning + 28 * 60_000);
+    await day.speak();
+    await day.settled();
+    const found = words(day.take());
+    expect(found).toMatch(lunchCancelled);
+    expect(found).toContain(
+      "Changed since you were last told of it in this call: Bex may not know",
+    );
+    // It is said once.
+    setSystemTime(morning + 34 * 60_000);
+    await day.speak();
+    await day.settled();
+    expect(words(day.take())).not.toContain("Lunch with Nora");
+  });
+
+  test.each([
+    ["is no news to the next call", true],
+    ["is told to the next call if it was cancelled meanwhile", false],
+  ])("and a hang-up: what she knew %s", async (_, stands) => {
+    const day = await lostDay();
+    await day.hangUp();
+    day.world.isGoogleAway = false;
+    if (!stands) day.world.google = [];
+    await day.call();
+    await day.settled();
+    if (stands) expect(day.given()).toContain("Lunch with Nora");
+    else expect(day.given()).toMatch(lunchCancelled);
+    expect(day.given()).not.toContain("New:");
+  });
+});
+
 test("a last look on an earlier day is told with its date", async () => {
   const day = await startDay({ calendarShared: false });
   await day.call();

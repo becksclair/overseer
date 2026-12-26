@@ -186,6 +186,7 @@ import { SessionPlanStore } from "./session-plan-store.ts";
 import {
   type CallerNews,
   type CallerWork,
+  isHelping,
   passedOnEventId,
   createCallerRequests,
   describeCallerMessages,
@@ -473,6 +474,7 @@ import {
   applyPhonePersonaSurname,
   buildExternalPublicPhoneInstructions,
   buildOwnerFailedAttemptPrompt,
+  buildOwnerUncheckedAttemptPrompt,
   buildOwnerLockedVerificationPrompt,
   buildOwnerLockoutPrompt,
   buildOwnerUnlockedHotSwapPrompt,
@@ -778,11 +780,6 @@ type CallSurroundings = {
 const LAST_WORDS_WAIT_MS = 1_000;
 /** How long a daemon that stops waits for the verdict on words that nobody could judge later. */
 const STOP_LAST_WORDS_WAIT_MS = 5_000;
-/**
- * How long a check of what was said on the phone keeps the session from another call. After that,
- * the words are lost if another call takes it.
- */
-const PHONE_CHECK_LIMIT_MS = 30_000;
 /** A lookup beside a worker is mostly done by then. A card or a phone errand is not. */
 const SLOW_TOOL_CALL_MS = 3_000;
 const WAITS_FOR_WORKERS: ReadonlySet<string> = new Set([
@@ -1445,23 +1442,29 @@ function decision(
   }
 }
 
-const FOR_OWNER =
-  "This was passed on to the owner as a message. Nobody has worked on it or answered it.";
+/** `isHelped`: an earlier request of the same call still runs, and this one repeats its words. */
+const forOwnerOnly = (isHelped: boolean) =>
+  `This was passed on to the owner as a message. ${
+    isHelped
+      ? "An earlier request of this call is still being worked on, and its answer comes by itself. Nobody has worked on the rest or answered it."
+      : "Nobody has worked on it or answered it."
+  }`;
 const LINE_OPEN = "If it was to end this call: the call has not ended.";
 /** What the assistant on a call hears of a request that went to the owner instead. */
-const PASSED_ON: Record<CallerWork, string> = {
-  untouched: `${FOR_OWNER} ${LINE_OPEN}`,
-  unfinished: `This could not be finished. It was passed on to the owner as a message. ${LINE_OPEN}`,
-  call_ended: "The call has ended.",
-};
+const passedOn = (work: CallerWork, isHelped = false): string =>
+  ({
+    untouched: `${forOwnerOnly(isHelped)} ${LINE_OPEN}`,
+    unfinished: `This could not be finished. It was passed on to the owner as a message. ${LINE_OPEN}`,
+    call_ended: "The call has ended.",
+  })[work];
 /** How long a caller who asks something at the goodbye can go on, if nobody can work on it. */
 const LEAVE_MS = 3 * 60_000;
 /** What the assistant hears if they do, so that she can tell them how long there is. */
-const stillOnLine = (left: number) => {
+const stillOnLine = (left: number, isHelped: boolean) => {
   const minutes = Math.round(left / 60_000);
   const time =
     minutes > 1 ? `about ${minutes} minutes` : minutes === 1 ? "about a minute" : "a few seconds";
-  return `${FOR_OWNER} The call has not ended, because the caller still wanted something. You can take that down for the owner as well. In ${time}, your goodbye ends the call even if they ask something more, so tell them how long there is.`;
+  return `${forOwnerOnly(isHelped)} The call has not ended, because the caller still wanted something. You can take that down for the owner as well. In ${time}, your goodbye ends the call even if they ask something more, so tell them how long there is.`;
 };
 
 function controlAction(command: CommandEnvelope): OperatorAction | undefined {
@@ -3850,8 +3853,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Outbound calls always reach third-party callees and never authenticate the remote party as owner.
     const effectiveCallerId =
       meta?.callDirection === "outbound" ? null : (meta?.callerNumber ?? null);
+    const callId = `phone-call:${sessionId}:${crypto.randomUUID()}`;
     return await createPhoneTrustGate({
-      callId: `phone-call:${sessionId}:${crypto.randomUUID()}`,
+      callId,
       callerId: effectiveCallerId,
       throttle: phoneAuthThrottle,
       enrolledDeviceUnlock: new PhoneEnrolledDeviceUnlockCoordinator(),
@@ -3871,6 +3875,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (entry && entry.gate.callId === event.callId) {
           handlePhoneLockout(sessionId, entry, event);
         }
+      },
+      onCheckFailed: (cause) => {
+        options.onError?.(
+          new Error(`The owner passphrase could not be checked on ${callId}`, { cause }),
+        );
       },
     });
   };
@@ -4911,12 +4920,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!passOn(task, work, message)) return event;
       return {
         ...event,
-        payload: { ...event.payload, message: PASSED_ON[work], retryable: false },
+        payload: { ...event.payload, message: passedOn(work), retryable: false },
       };
     }
     if (event.type !== "TaskCancelled" || !event.payload.reason) return event;
     if (!passOn(task, "unfinished", event.payload.reason)) return event;
-    return { ...event, payload: { ...event.payload, reason: PASSED_ON.unfinished } };
+    return { ...event, payload: { ...event.payload, reason: passedOn("unfinished") } };
   };
 
   /** Ends a caller's request that no Brain has begun on as passed on, if the owner can be told. */
@@ -4924,7 +4933,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task: ActiveTask,
     reason: string,
     work: CallerWork = "untouched",
-    summary = PASSED_ON[work],
+    summary = passedOn(work),
   ): boolean => {
     if (!passOn(task, work, reason)) return false;
     append(
@@ -5024,9 +5033,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.endTask(task, settle);
   };
 
-  /** Nobody is on the call any more, whether it hung up or its line died. */
-  const isOver = ({ state, isLineDead }: OpenAiConnection) => state === "closed" || isLineDead;
-
   /**
    * The phone line names a session for each call. If an app call and a phone call ever shared one,
    * what is still to come of the words of the first would be taken for words of the second: the gate
@@ -5035,7 +5041,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const assertNoOtherCall = (sessionId: string, channel: SessionChannel) => {
     const connection = openAiConnections.get(sessionId);
     if (!connection || connection.isPhoneCall === (channel === "phone_call")) return;
-    if (isOver(connection) && !lastWords.has(sessionId)) return;
+    const isOver = connection.state === "closed" || connection.isLineDead;
+    if (isOver && !lastWords.has(sessionId)) return;
     throw new Error(
       `${connection.isPhoneCall ? "A phone" : "An app"} call on this session is not over yet`,
     );
@@ -14533,7 +14540,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
     // If the model was wrong about the wish to hang up, the owner still has what the caller said.
     const became = goodbye?.hasEnded ? "call_ended" : "untouched";
-    const heard = goodbye?.leaveBy ? stillOnLine(goodbye.leaveBy - Date.now()) : undefined;
+    const isHelped = !!isPassedOn && isHelping(ledger.database, commandId);
+    const heard = goodbye?.leaveBy
+      ? stillOnLine(goodbye.leaveBy - Date.now(), isHelped)
+      : passedOn(became, isHelped);
     const why = slot.free ? "The caller has hung up" : "Other work holds the operator";
     if (isPassedOn && endPassedOn(pending, why, became, heard)) return;
     // The background goes only to the operator: the task stays her words, which the turn and
@@ -14705,13 +14715,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const prior = phoneTurnQueues.get(turn.voiceSessionId) ?? Promise.resolve();
     const next = prior.then(async () => {
       const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
-      // The passphrase opens the call it was said on, never the next one on this session.
+      // The passphrase opens the call it was said on, never the next one on this session. A call
+      // whose line died can still get new media. If another one comes instead, that takes away what
+      // the passphrase opened as soon as it is set up, so from then on nothing may be opened here.
       const isCallOn = () => {
         const connection = openAiConnections.get(turn.voiceSessionId);
-        return (
-          connection?.providerSessionIds?.has(turn.providerSessionId) === true &&
-          (!isOver(connection) || connection.pendingMediaReplacement === true)
-        );
+        if (!connection?.providerSessionIds?.has(turn.providerSessionId)) return false;
+        if (connection.pendingMediaReplacement) return true;
+        const isReplaced = connection.isLineDead && creatingOpenAiCalls.has(turn.voiceSessionId);
+        return connection.state !== "closed" && !isReplaced;
       };
       const isSameLiveCall = () =>
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
@@ -14768,6 +14780,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               remainingAttempts: authResult.remainingAttempts,
             }),
           );
+        } else if (authResult.outcome === "unchecked") {
+          options.openAiRealtime?.updateSessionInstructions?.(
+            turn.voiceSessionId,
+            buildOwnerUncheckedAttemptPrompt(resolveSessionLocale(turn.voiceSessionId)),
+          );
         }
         return;
       } else if (lockedAtEnqueue || !capturedEntry) {
@@ -14796,19 +14813,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
     });
     phoneTurnQueues.set(turn.voiceSessionId, tracked);
-    const limit = Promise.withResolvers<void>();
-    const timer = setTimeout(() => {
-      options.onError?.(
-        new Error("What was said on a phone call is still being checked for the passphrase"),
-      );
-      limit.resolve();
-    }, PHONE_CHECK_LIMIT_MS);
-    void tracked.then(() => clearTimeout(timer));
-    awaitLastWords(
-      turn.voiceSessionId,
-      turn.providerSessionId,
-      Promise.race([tracked, limit.promise]),
-    );
+    awaitLastWords(turn.voiceSessionId, turn.providerSessionId, tracked);
     return next;
   };
 

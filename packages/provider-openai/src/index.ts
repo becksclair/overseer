@@ -2107,7 +2107,9 @@ export class OpenAiLiveGateway {
     }
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
-    call.dialogue = [];
+    const dialogue: DialogueTurn[] = [];
+    this.dialogueAfterReset.set(call.dialogue, dialogue);
+    call.dialogue = dialogue;
     call.results = [];
     call.unheard.clear();
     call.looks.clear();
@@ -2248,6 +2250,8 @@ export class OpenAiLiveGateway {
   private readonly closeDrains = new Map<Socket, Timer>();
   /** How many Resets each session had. It outlives a call, whose last words may still be judged. */
   private readonly resets = new Map<string, number>();
+  /** What followed a dialogue that a Reset ended. Only a request that still holds that one asks. */
+  private readonly dialogueAfterReset = new WeakMap<DialogueTurn[], DialogueTurn[]>();
   /**
    * What a closed call had to tell about what she watches, and what was noted since, for a new
    * connection that takes its place.
@@ -11004,9 +11008,11 @@ export class OpenAiLiveGateway {
       return;
     const { dialogue } = call;
     return () => {
-      const lines = this.phoneLines(call, call.open.user?.text);
-      const isReset = call.dialogue !== dialogue;
-      return phoneHandoff(isReset ? [...phoneLinesOf(dialogue), ...lines] : lines);
+      const lines: string[] = [];
+      let part = dialogue;
+      for (let next; (next = this.dialogueAfterReset.get(part)); part = next)
+        lines.push(...phoneLinesOf(part));
+      return phoneHandoff([...lines, ...this.phoneLines(call, call.open.user?.text)]);
     };
   }
 

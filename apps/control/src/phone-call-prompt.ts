@@ -324,6 +324,13 @@ export function buildOwnerFailedAttemptPrompt(input: {
   return `[VERIFICATION UPDATE] That attempt did not match. The session remains locked (${input.remainingAttempts} attempt(s) remaining). Politely ask for the owner passphrase again without revealing any personal data or repeating what the caller said.`;
 }
 
+/** Brief silent hint sent when what the caller said could not be compared with the passphrase. */
+export function buildOwnerUncheckedAttemptPrompt(locale: VoiceLocale): string {
+  return resolveVoiceLocale(locale) === "es-ES"
+    ? "[ACTUALIZACIÓN DE VERIFICACIÓN] No se ha podido comprobar lo que se acaba de decir, así que no cuenta como intento. La sesión sigue bloqueada. Quien llama puede decir la frase de seguridad otra vez. No reveles ningún dato personal ni repitas lo que dijo."
+    : "[VERIFICATION UPDATE] What was just said could not be checked, so it does not count as an attempt. The session remains locked. The caller can say the owner passphrase again. Do not reveal any personal data or repeat what the caller said.";
+}
+
 /** Silent standing update sent once when `PhoneTrustGate` permanently locks out the call. */
 export function buildOwnerLockoutPrompt(input: {
   locale: VoiceLocale;

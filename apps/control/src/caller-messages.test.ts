@@ -540,6 +540,87 @@ test.each([
   expect(await line.chat()).toEqual(messages);
 });
 
+describe("a caller who asks something else while the operator is at their first request", () => {
+  const LATER = "Caller: And is the shop open on Friday?";
+  const NOBODY = "Nobody has worked on it";
+  const UNDERWAY = "still working on an earlier part of this call then";
+
+  test("neither they nor the owner are told that nobody works for them", async () => {
+    const line = await phoneLine();
+    const caller = await line.ring("caller");
+    const free = line.keepBusy();
+    await caller.ask(...CALLER);
+    await until(() => line.requests.length === 1);
+    await caller.ask(LATER);
+    await caller.ended();
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(UNDERWAY);
+    expect(messages[0]).not.toContain(NOBODY);
+    expect(messages[0]).toEndWith(`> ${LATER}`);
+    expect(caller.heard()).toContain("An earlier request of this call is still being worked on");
+    expect(caller.heard()).not.toContain(NOBODY);
+
+    // What they say after that is not part of what runs, until they add it there.
+    await caller.ask("Caller: And on Sunday?");
+    await caller.ended(2);
+    await caller.add("Caller: The green ones, I mean.");
+    await caller.ask("Caller: And on Monday?");
+    await caller.ended(3);
+    const about = async (words: string) =>
+      (await line.chat()).find((text) => text.endsWith(`> ${words}`));
+    expect(await about("Caller: And on Sunday?")).toContain(NOBODY);
+    expect(await about("Caller: And on Monday?")).toContain(UNDERWAY);
+    free();
+    await caller.ended(4);
+  });
+
+  test("words that the running work did not take do not count as worked on", async () => {
+    const line = await phoneLine();
+    const caller = await line.ring("caller");
+    const free = line.keepBusy();
+    await caller.ask(...CALLER);
+    await until(() => line.requests.length === 1);
+    await caller.ask(LATER);
+    await caller.add("Caller: The green ones, I mean.");
+    line.ledger.database.run("UPDATE delegation_steers SET state = 'failed'");
+    await caller.ask("Caller: And on Monday?");
+    await caller.ended(2);
+    const last = (await line.chat()).find((text) => text.endsWith("Monday?"));
+    expect(last).toContain(NOBODY);
+    free();
+    await caller.ended(3);
+  });
+
+  test.each(["fails", "fails after they hung up", "is cut short by a restart"])(
+    "the owner hears once if that then %s, with what they had asked",
+    async (end) => {
+      const line = await phoneLine();
+      const caller = await line.ring("caller");
+      line.follow(["fails", "fails"]);
+      const free = line.keepBusy();
+      await caller.ask(...CALLER);
+      await until(() => line.requests.length === 1);
+      await caller.ask(LATER);
+      await caller.ended();
+      const [first] = await line.chat();
+      expect(first).toContain(UNDERWAY);
+
+      if (end.endsWith("hung up")) await caller.hangUp();
+      if (end.endsWith("restart")) await line.restart(free);
+      else free();
+      await caller.ended(2);
+      const messages = await line.chat();
+      expect(messages).toHaveLength(2);
+      const stopped = messages.find((text) => text !== first)!;
+      // Nobody takes it for another caller.
+      expect(stopped).toStartWith("This belongs to a call that was already reported.");
+      expect(stopped).toContain("That work stopped before it was finished");
+      expect(stopped.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
+    },
+  );
+});
+
 test("a caller whose request fails hears that the owner has it, and not why", async () => {
   const line = await phoneLine();
   const caller = await line.ring("caller");

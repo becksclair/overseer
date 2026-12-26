@@ -246,8 +246,11 @@ type Slot = {
   composed?: AmbientState;
   /** Read since the last hold or compaction. */
   confirmed: boolean;
-  /** What the previous call ended with, until this one has been told what changed since. */
-  earlier?: AmbientMemory;
+  /**
+   * What the model held once and no longer does, until it has been told what changed since: what the
+   * previous call ended with, or what this one was told before a compaction (`inThisCall`).
+   */
+  earlier?: AmbientMemory & { inThisCall?: true };
   /** Calendar changes told in this call, and those of earlier calls that were told again. */
   changes: ToldChange[];
   /** `news` holds the versions it tells: current, gone, or changed between the two calls. */
@@ -357,6 +360,7 @@ const wording = {
     changed: "Changed since you were last told. The rest still holds.",
     changedInPart: "Changed since you were last told. Not everything else was checked again.",
     since: "Changed since Bex's last call:",
+    sinceTold: "Changed since you were last told of it in this call:",
     earlier: "Moved or cancelled earlier today, before this call:",
     replaces: "This replaces everything earlier from this source.",
     shared: "Everything it lists is already stated by another source.",
@@ -380,6 +384,7 @@ const wording = {
     changed: "Ha cambiado desde la última vez. Lo demás sigue igual.",
     changedInPart: "Ha cambiado desde la última vez. No se ha vuelto a comprobar todo lo demás.",
     since: "Cambios desde la última llamada con Bex:",
+    sinceTold: "Cambios desde la última vez que lo supiste en esta llamada:",
     earlier: "Movido o cancelado hoy, antes de esta llamada:",
     replaces: "Sustituye a todo lo anterior de esta fuente.",
     shared: "Todo lo que incluye ya lo ha dado otra fuente.",
@@ -618,6 +623,8 @@ export class AmbientSlots implements AmbientContext {
     // First forget everything, so that no source counts on another's copy that is also gone.
     for (const slot of this.#slots.values()) {
       this.#abandon(slot);
+      const known = remembered.has(slot.source) && this.#known(slot);
+      if (known) slot.earlier = { ...known, inThisCall: true };
       slot.delivered = new Map();
       slot.stated = new Set();
       slot.knownEmpty = false;
@@ -628,6 +635,7 @@ export class AmbientSlots implements AmbientContext {
       slot.metrics.itemsDelivered = 0;
     }
     this.#gone.clear();
+    this.#since.clear();
     for (const slot of this.#slots.values()) this.#flush(slot);
     this.#reported = this.#coverages();
   }
@@ -703,26 +711,42 @@ export class AmbientSlots implements AmbientContext {
   memory() {
     const memory = new Map<AmbientSource, AmbientMemory | undefined>();
     const listed = new Set<string>();
-    for (const { source, delivered } of this.#slots.values())
-      if (calendars.has(source))
-        for (const value of statedBy(delivered.values())) listed.add(value);
+    for (const slot of this.#slots.values())
+      if (calendars.has(slot.source))
+        for (const value of statedBy(this.#known(slot)?.contents.values() ?? [])) listed.add(value);
     for (const slot of this.#slots.values()) {
-      const { source, state, delivered, confirmedAtMs, scope, earlier } = slot;
+      const { source, state, earlier } = slot;
       if (!remembered.has(source)) continue;
+      const known = this.#known(slot);
       if (state && withdrawn.has(state.outcome)) memory.set(source, undefined);
-      else if (confirmedAtMs !== undefined)
+      else if (known)
         memory.set(source, {
-          contents: delivered,
-          confirmedAtMs,
-          scope,
+          ...known,
           changes: [
             // Those this call has not been told again yet.
-            ...((earlier?.scope === scope && earlier?.changes) || []),
+            ...((earlier?.scope === known.scope && earlier?.changes) || []),
             ...slot.changes,
           ].filter(({ gone }) => !listed.has(gone)),
         });
     }
     return memory;
+  }
+
+  /** What she knew last, also if a compaction dropped it and no read has confirmed it since. */
+  #known({ delivered, confirmedAtMs, scope, earlier }: Slot): AmbientMemory | undefined {
+    const before = earlier?.inThisCall ? earlier : undefined;
+    if (confirmedAtMs === undefined)
+      return (
+        before && {
+          contents: before.contents,
+          confirmedAtMs: before.confirmedAtMs,
+          scope: before.scope,
+        }
+      );
+    // Some of it can still wait to be told again.
+    const contents =
+      before?.scope === scope ? new Map([...(before?.contents ?? []), ...delivered]) : delivered;
+    return { contents, confirmedAtMs, scope };
   }
 
   /** The session cannot take context now, as in Analysis. */
@@ -943,7 +967,9 @@ export class AmbientSlots implements AmbientContext {
           ? []
           : items,
     );
-    const since = this.#sinceLastCall(slot, state, contents);
+    // Some of what it lists is too old to be told again, but not known to be gone.
+    const isPart = contents.size < state.items.length && !overflow && !withdrawn.has(state.outcome);
+    const since = this.#sinceEarlier(slot, state, contents);
     const hidden = scope !== slot.scope && missing(slot.delivered, contents) > 0;
     const restate =
       slot.partial ||
@@ -970,7 +996,15 @@ export class AmbientSlots implements AmbientContext {
         slot.partial = false;
         slot.unsupported = false;
         slot.lost = false;
-        if (!isUnread) slot.earlier = undefined;
+        if (!isUnread) {
+          const { earlier } = slot;
+          // Only what was not told of now still waits.
+          const rest = [...(earlier?.contents ?? [])].filter(
+            ([key, item]) => !contents.has(key) && !since.versions.has(version(item)),
+          );
+          slot.earlier =
+            isPart && earlier?.inThisCall ? { ...earlier, contents: new Map(rest) } : undefined;
+        }
         slot.delivered = contents;
         // Nothing of another selection of calendars, or of one that was withdrawn, is told again.
         if (scope !== slot.scope || withdrawn.has(state.outcome)) slot.changes = [];
@@ -1118,19 +1152,22 @@ export class AmbientSlots implements AmbientContext {
     return { changed, removed };
   }
 
-  /** What moved on between the previous call and this one, unless another source has said it. */
-  #sinceLastCall({ source, earlier }: Slot, state: AmbientState, contents: Contents) {
+  /** What moved on since the previous call or a compaction, unless another source has said it. */
+  #sinceEarlier({ source, earlier, delivered }: Slot, state: AmbientState, contents: Contents) {
     const lines: string[] = [];
     const changes: Change[] = [];
     const since = new Set<string>();
     const { outcome, scope } = state;
     const isSilent = outcome === "overflow" || withdrawn.has(outcome) || inconclusive.has(outcome);
+    const inThisCall = earlier?.inThisCall;
     if (!earlier || earlier.scope !== scope || isSilent)
       return { lines, changes, earlier: [], versions: since, quoted: [] };
     const { changed, removed } = this.#difference(source, earlier, contents, scope);
     const quoted: AmbientItem[] = [];
     for (const { item, before, line } of changed) {
       if (item.isOwn) continue;
+      // What was told again since the compaction is compared with that.
+      if (inThisCall && delivered.size && !before) continue;
       const news = before ? [item, before] : [item];
       if (news.some((one) => this.#since.has(version(one)))) continue;
       lines.push(line);
@@ -1140,9 +1177,12 @@ export class AmbientSlots implements AmbientContext {
     }
     const vouched = this.#vouched(this.#slot(source));
     const listed = statedBy(contents.values());
+    const held = inThisCall ? state.items : [];
+    const [heldFacts, heldKeys] = [statedBy(held), byKey(held)];
     for (const { item, line } of removed) {
       const value = fact(item);
       if (this.#since.has(value) || vouched.has(value) || unread(state, item)) continue;
+      if (heldFacts.has(value) || heldKeys.has(item.key)) continue;
       lines.push(line);
       changes.push({ line, gone: value, quotes: [item] });
       quoted.push(item);
@@ -1152,7 +1192,7 @@ export class AmbientSlots implements AmbientContext {
       ({ gone }) => !listed.has(gone) && !vouched.has(gone),
     );
     quoted.push(...told.flatMap(({ quotes }) => quotes));
-    return { lines, changes, earlier: told, versions: since, quoted };
+    return { lines, changes, earlier: told, versions: since, quoted, inThisCall };
   }
 
   #render(
@@ -1166,6 +1206,7 @@ export class AmbientSlots implements AmbientContext {
         lines: readonly string[];
         earlier: readonly ToldChange[];
         quoted: readonly AmbientItem[];
+        inThisCall?: true | undefined;
       };
     },
   ): Rendered {
@@ -1186,9 +1227,11 @@ export class AmbientSlots implements AmbientContext {
 
     const { delivered, confirmedAtMs = 0, scope } = slot;
     const { since } = how;
+    const untoldPlans = calendars.has(slot.source) ? ` ${words.untoldPlans}` : "";
+    const sinceWhen = since.inThisCall ? words.sinceTold + untoldPlans : words.since;
     const sinceLines = [
       ...(since.earlier.length ? [words.earlier, ...since.earlier.map(({ line }) => line)] : []),
-      ...(since.lines.length ? [words.since, ...since.lines] : []),
+      ...(since.lines.length ? [sinceWhen, ...since.lines] : []),
     ];
     const elsewhere = this.#elsewhere(slot);
     const vouched = this.#vouched(slot);
@@ -1235,7 +1278,7 @@ export class AmbientSlots implements AmbientContext {
     const lead = isFirst
       ? `${title}:`
       : `${title}. ${isEmpty ? words.empty : isChecked ? words.changed : words.changedInPart}`;
-    const untold = isNews && calendars.has(slot.source) ? ` ${words.untoldPlans}` : "";
+    const untold = isNews ? untoldPlans : "";
     const parts = [
       ...(lines.length ? [lead + untold, ...lines] : sinceLines.length ? [`${title}.`] : []),
       ...sinceLines,
