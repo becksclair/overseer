@@ -1,4 +1,10 @@
-import { quotedLabel, quotedNames, withQuotedTitle, type ControlPrompts } from "./en.ts";
+import {
+  canBeRepeat,
+  quotedLabel,
+  quotedNames,
+  withQuotedTitle,
+  type ControlPrompts,
+} from "./en.ts";
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -98,16 +104,18 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "La entrada es estado estructurado fiable, no una petición de la usuaria. Cuéntale qué ha salido como lo harías en conversación: en español peninsular natural, breve, en primera persona y empezando por la respuesta en sí. No anuncies etiquetas de estado como «tarea completada» o «verificación superada», y menciona comprobaciones solo cuando la entrada las incluya. No menciones ni lo atribuyas a un backend, operador, traspaso, delegación, herramienta, componente, agente ni rol interno. No añadas ningún dato que no venga en la entrada.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
-    withQuotedTitle(to ?? "", (quoted) => {
+  approvalCardBrief: (change, toSay) =>
+    withQuotedTitle(change.to ?? "", (quoted) => {
+      const { plugin, tool, sendsMessage, to, state, earlier, onlyHere } = change;
       const subject = sendsMessage
         ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
-      const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
-      const unseen = `Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez y no otro intento: la tarjeta no le mostró nada de esto.`;
-      const once = `Una tarjeta admite un solo toque y se cierra, así que otro toque en esta no hace nada. Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez.`;
+      const nothing = `Con esta tarjeta no se ha ${sendsMessage ? "enviado" : "hecho"} nada`;
+      const tapped = `si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez`;
+      const unseen = ` Esta tarjeta no le mostró nada de esto: ${tapped}.`;
+      const once = `Una tarjeta admite un solo toque y se cierra, así que otro toque en esta no hace nada: ${tapped}.`;
       const unsure = "no se sabe si llegó a hacerse";
-      const before =
+      const became =
         earlier &&
         {
           not_run: "se quedó en nada antes de llegar al plugin",
@@ -116,34 +124,34 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           unknown: unsure,
           done: "el plugin respondió sin error",
         }[earlier];
-      const isRepeat = earlier === "done" || earlier === "unreadable" || earlier === "unknown";
-      const second = before
-        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${before}${isRepeat ? ", así que esta puede ser la segunda vez" : ""}.`
+      const before = became
+        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? ", así que esta puede ser una repetición" : ""}.`
         : "";
       const say = toSay
         ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
         : "";
+      const rest = (more: string) => say || `${unseen} ${more}`;
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: una tarjeta de aprobación con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before ? ` Ya aprobó otra tarjeta para lo mismo, y ${before}${isRepeat ? ", así que esta podría hacerlo dos veces" : ""}. Esta es una pregunta nueva: si responde, lo sabrás al momento. Si dice que ya le dio, fue a la anterior.` : ""}`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before}${before && " Si responde a esta, lo sabrás al momento, así que si dice que ya le dio, fue a la anterior."}`;
         case "approved":
-          return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${second} ${once}`;
+          return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":
-          return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea.${second} ${once}`;
+          return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea.${before} ${once}`;
         case "not_run":
-          return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. No llegó al plugin. ${unseen} Esa aprobación ya está gastada. Si quiere otro intento, puedes hacer que le salga una tarjeta nueva.${say}`;
+          return `${nothing}, aunque lo había aprobado: ${subject}. No llegó al plugin.${before}${rest("Esa aprobación ya está gastada. Si quiere otro intento, puedes hacer que le salga una tarjeta nueva.")}`;
         case "refused":
-          return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}. ${unseen} Lo que dijo el plugin está en el resultado de la tarea.${say}`;
+          return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}.${before}${rest("Lo que dijo el plugin está en el resultado de la tarea.")}`;
         case "unreadable":
         case "unknown":
-          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "El plugin respondió, pero Overseer no pudo leer la respuesta."} ${unseen} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
+          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "El plugin respondió, pero Overseer no pudo leer la respuesta."}${before}${rest("No se vuelve a intentar solo: podría hacerse dos veces.")}`;
         case "declined":
-          return `Ha rechazado la tarjeta con ${subject}. ${undone}`;
+          return `Ha rechazado la tarjeta con ${subject}. ${nothing}.${before}`;
         case "unanswered":
-          return `La tarjeta con ${subject} se ha cerrado sin respuesta. ${undone}`;
+          return `La tarjeta con ${subject} se ha cerrado sin respuesta. ${nothing}.${before}`;
         default:
-          return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
+          return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}.${before}`;
       }
     }),
   olderThanCardBrief:
