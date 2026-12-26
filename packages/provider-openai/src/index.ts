@@ -215,6 +215,11 @@ export const MAX_OPENAI_SDP_CHARS = 1_000_000;
 const MAX_APPEND_CHARS = 1_600;
 /** What one full append can cost. A byte is a conservative token bound, so also a note's most bytes. */
 export const APPEND_TOKENS = 500;
+/**
+ * What one append has left for words that can be anything, in bytes. What stands around them is our
+ * own prose, and no token of that is shorter than two bytes on average.
+ */
+export const roomWithin = (around: string) => APPEND_TOKENS - Math.ceil(byteLength(around) / 2);
 const CONTEXT_TOKENS = 128_000;
 /** Live replaces its history with a short one past this share of the context. */
 const COMPACTION_RATIO = 0.9;
@@ -4709,7 +4714,7 @@ export class OpenAiLiveGateway {
       const worded = (part: string) =>
         isMarked ? fromOutside(wording(`<<<facts\n${part}\nfacts>>>`)) : wording(part);
       const plain = isMarked ? text.replace(/>{3,}/gu, ">") : text;
-      const parts = splitText(plain, APPEND_TOKENS - byteLength(worded("")));
+      const parts = splitText(plain, roomWithin(worded("")));
       const note = new Set(ahead);
       for (const [at, part] of parts.entries()) {
         const isLast = index === notes.length - 1 && at === parts.length - 1;

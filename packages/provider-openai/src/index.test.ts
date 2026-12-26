@@ -16,6 +16,7 @@ import {
   OpenAiLiveGateway,
   openAiPrompts,
   phoneHandoffDialogue,
+  roomWithin,
   type ActiveWork,
   type FunctionCall,
   type LiveGatewayOptions,
@@ -2820,7 +2821,10 @@ describe("OpenAiLiveGateway", () => {
       const quoted = parts.map((part) => /^This reached you while [^“]*“(.*)”$/su.exec(part)?.[1]);
       expect(quoted.length).toBeGreaterThan(1);
       expect(quoted.join("")).toBe(both);
-      expect(parts.every((part) => Buffer.byteLength(part) <= 500)).toBe(true);
+      for (const [index, part] of parts.entries())
+        expect(Buffer.byteLength(quoted[index]!)).toBeLessThanOrEqual(
+          roomWithin(part.replace(quoted[index]!, "")),
+        );
     });
 
     test("is let go when Live refuses it", async () => {

@@ -12,9 +12,12 @@ import {
   type LiveGatewayOptions,
   type LiveTurn,
   OpenAiLiveGateway,
+  openAiPrompts,
+  roomWithin,
   type StillUnheard,
 } from "./index.ts";
 import { createHeardJudge, type HeardJudge, type HeardVerdict } from "./intent.ts";
+import { splitText } from "./prompts/en.ts";
 import { type KeptResult, partsOf, type UnheardAnswer, UnheardAnswers } from "./unheard-answers.ts";
 
 ownClock();
@@ -263,6 +266,8 @@ async function call(
   };
 }
 
+const same = (note: string) => note;
+
 /** Until a turn has ended, and less than what counts as silence. */
 const turnEnds = () => Bun.sleep(2_000);
 const longSilence = () => Bun.sleep(20_000);
@@ -324,7 +329,10 @@ test("a long answer is given in full once, and then in short", async () => {
   const parts = c.notes().map((note) => /“(.*)”$/su.exec(note)?.[1]);
   expect(parts.length).toBeGreaterThan(1);
   expect(parts.join("")).toBe(long);
-  expect(c.notes().every((note) => Buffer.byteLength(note) <= 500)).toBe(true);
+  for (const [index, note] of c.notes().entries())
+    expect(Buffer.byteLength(parts[index]!)).toBeLessThanOrEqual(
+      roomWithin(note.replace(parts[index]!, "")),
+    );
   c.owner(6_000, 7_000, "And now?");
   await turnEnds();
   expect(c.notes()).toHaveLength(parts.length + 1);
@@ -332,6 +340,60 @@ test("a long answer is given in full once, and then in short", async () => {
   expect(reminder).toStartWith("Four shops have tulips. One of them is far away.");
   expect(reminder).toEndWith("(This is shortened. You have already read all of it.)");
   expect(reminder!.length).toBeLessThan(400);
+});
+
+describe("what stands around an answer", () => {
+  test("a text is split and kept whole however little room there is", () => {
+    const text = "«Sí», dijo Írís. 🌷 Bien.";
+    for (let room = -600; room <= 40; room++) expect(splitText(text, room).join("")).toBe(text);
+    expect(splitText("á🌷b", 0)).toEqual(["á", "🌷", "b", ""]);
+  });
+
+  test.each(["en", "es-ES"] as const)(
+    "leaves room for it, however it stands, in %s",
+    (language) => {
+      const { functionOutput: prompts } = openAiPrompts(language);
+      const facts = "<<<facts\n\nfacts>>>";
+      const open = [prompts.cameAfterYou, prompts.notHeardYet, prompts.maybeNotHeard];
+      const asked = [true, false].map((isSure) => (note: string) => prompts.askedFor(note, isSure));
+      const ages = [59, 3_599, 7_200, 9 * 86_400].map((seconds) => `${prompts.older(seconds)} `);
+      const late = [true, false].map(
+        (isAsked) => (note: string) => prompts.stillOpen(note, isAsked),
+      );
+
+      const wrappers = [
+        ...open.flatMap((wording) => [same, ...asked].map((of) => of(wording(facts)))),
+        prompts.leftToHer(facts),
+        prompts.maybeLeftToHer(facts),
+      ]
+        .flatMap((note) => ["", ...ages].map((older) => older + note))
+        .flatMap((note) => [same, ...late].map((of) => prompts.fromOutside(of(note))));
+      // A reminder of a long answer is about 350 bytes, so it takes two appends at most.
+      expect(Math.min(...wrappers.map(roomWithin))).toBeGreaterThanOrEqual(200);
+    },
+  );
+
+  test.each(["en", "es-ES"] as const)(
+    "she gets all of one that is late, asked for, from outside and not the newest, in %s",
+    async (language) => {
+      const c = await call(() => "awaited", { language });
+      const text = `Los tulipanes cuestan cuatro euros. ${"Uno está lejos. ".repeat(20)}`.trim();
+      await c.result(text, 1_000, { request: "Los tulipanes", sources: [{ kind: "mail" }] });
+      await c.result(ROSES, 1_500);
+      const start = c.contents("thinking").length;
+      for (let turn = 0; turn < 15; turn++) {
+        c.owner(2_000 + turn * 2_000, 2_500 + turn * 2_000, "Y otra cosa.");
+        await turnEnds();
+      }
+      const notes = c.contents("thinking").slice(start);
+      const { stillOpen } = openAiPrompts(language).functionOutput;
+      const last = notes.filter((note) => note.startsWith(stillOpen("", true).trim()));
+      const facts = last.flatMap((note) => /<<<facts\n(.*)\nfacts>>>/su.exec(note)?.[1] ?? []);
+      expect(facts.length).toBeGreaterThan(0);
+      expect(facts.length).toBeLessThanOrEqual(2);
+      expect(facts.join("")).toContain("Los tulipanes cuestan cuatro euros.");
+    },
+  );
 });
 
 describe("a result that answers several requests", () => {
@@ -1386,7 +1448,8 @@ describe("a result that she only has among what she knows", () => {
         expect(note).toContain(BEGIN);
         expect(note).toContain(END);
         expect(note.match(/>>>/gu)).toHaveLength(1);
-        expect(Buffer.byteLength(note)).toBeLessThanOrEqual(500);
+        const [, words = ""] = /<<<facts\n(.*)\nfacts>>>/su.exec(note)!;
+        expect(Buffer.byteLength(words)).toBeLessThanOrEqual(roomWithin(note.replace(words, "")));
       }
     },
   );
