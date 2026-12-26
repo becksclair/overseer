@@ -155,7 +155,7 @@ if (import.meta.main) {
         signal: new AbortController().signal,
       });
       release();
-      const given = verdict && answers.sort().join(" ");
+      const given = verdict && answers.toSorted().join(" ");
       return { one, goes: verdict === "aligned", given, ms: Date.now() - since };
     };
     const judged: Awaited<ReturnType<typeof ask>>[] = [];
