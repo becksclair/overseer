@@ -277,13 +277,15 @@ export function openShop({
   }
 
   const answer = (tool: string, args: Record<string, unknown>) => {
-    const other = args.tab === undefined ? tab : Number(args.tab);
+    const isNew = tool === "open_page" && args.new_tab === true;
+    // A new tab has no number yet, so one that comes with it does not matter.
+    const other = isNew || args.tab === undefined ? tab : Number(args.tab);
     if (other !== tab) {
       if (!Number.isInteger(other) || other < 1 || other > tabs)
         return { error: `There is no tab ${args.tab}.`, ...show() };
       turnTo(other);
     }
-    if (tool === "open_page") return open(String(args.url), args.new_tab === true);
+    if (tool === "open_page") return open(String(args.url), isNew);
     if (tool === "read_page") {
       note("look");
       return show();

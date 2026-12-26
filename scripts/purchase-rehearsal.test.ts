@@ -268,7 +268,8 @@ test("the list of orders shows an order that hangs only where the scene has it",
 
 test("another tab leaves the hanging page as it is, and a tab can be named", () => {
   const { shop } = hanging("listed");
-  expect(openOrders(shop).tab).toBe(2);
+  // The number that she guessed for the new tab is not refused.
+  expect(openOrders(shop, { new_tab: true, tab: 2 }).tab).toBe(2);
   expect(shop.answer("read_page", {})).toMatchObject({ tab: 2, title: "Paper & Twine" });
   expect(shop.answer("read_page", { tab: 1 })).toMatchObject({
     tab: 1,
