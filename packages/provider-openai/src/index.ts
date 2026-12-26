@@ -4154,12 +4154,27 @@ export class OpenAiLiveGateway {
   private noteMissedLooks(call: ActiveCall, turn: OpenTurn): void {
     if (!this.mayNoteIn(call, turn)) return;
     const { lookMissed, lookLeft } = openAiPrompts(call.locale);
-    const note = (content: string) =>
-      this.append(call, "thinking", undefined, content, undefined, true);
+    const note = (content: string, sources?: Sources) =>
+      this.append(call, "thinking", undefined, content, sources, true);
     const left = call.looks.left();
-    if (left.size && note(lookLeft(left.has("mac")))) call.looks.forgetLeft();
-    for (const look of call.looks.missedBefore(turn))
-      if (note(lookMissed(clip(look.question, 300, "")))) call.looks.letGo(look);
+    // It holds nothing of what was asked or seen, so she can be remembered from here on.
+    if (left.size && note(lookLeft(left.has("mac")), [])) call.looks.forgetLeft();
+    for (const look of call.looks.missedBefore(turn)) {
+      if (!note(lookMissed(clip(look.question, 300, "")))) continue;
+      call.looks.letGo(look);
+      this.expectFromLook(call, look.kind === "mac");
+    }
+  }
+
+  /**
+   * She may say what a look saw in the turn that is open or in the next one, so both are for this
+   * call alone. Keeping back one turn too many is the safe side.
+   */
+  private expectFromLook(call: ActiveCall, isMac: boolean): void {
+    // What she says of the Mac is kept back from more, so nothing takes that away.
+    if (isMac || call.expectVisualAssistantTurn !== "desktop")
+      call.expectVisualAssistantTurn = isMac ? "desktop" : "visual";
+    if (call.open.assistant) call.open.assistant.visualAnswer = call.expectVisualAssistantTurn;
   }
 
   /** What a connection that ends leaves open: she was given it unheard, or it still runs. */
@@ -4935,8 +4950,7 @@ export class OpenAiLiveGateway {
             }
             const clean = trimmed(note);
             if (clean) {
-              call.expectVisualAssistantTurn = "visual";
-              if (call.open.assistant) call.open.assistant.visualAnswer = "visual";
+              this.expectFromLook(call, false);
               this.tell(
                 call,
                 delegationId,
@@ -6997,9 +7011,11 @@ export class OpenAiLiveGateway {
     preserveArm?: boolean;
     minClientGeneration?: number;
   }): boolean {
+    const minGen = input.minClientGeneration;
+    // The next connection would say that something was still open.
+    if (minGen === undefined) this.leftOver.get(input.voiceSessionId)?.looks.clear();
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
-    const minGen = input.minClientGeneration;
     if (minGen === undefined) call.looks.clear();
     this.clearDesktop(call);
     if (!input.preserveArm && (minGen === undefined || (call.visualArm?.generation ?? -1) < minGen))
@@ -7117,10 +7133,14 @@ export class OpenAiLiveGateway {
     return false;
   }
 
-  /** What she has said to these words, also if she is still saying it. */
+  /**
+   * What she has said to these words, also if she is still saying it. What she says of a look is
+   * left out: a judge may read their question, but never what was seen.
+   */
   private repliedTo(call: ActiveCall, asked: DialogueTurn): string {
     const { assistant } = call.open;
-    const isReplying = assistant?.exchanges?.some(({ question }) => question === asked);
+    const isReplying =
+      !assistant?.visualAnswer && assistant?.exchanges?.some(({ question }) => question === asked);
     return [
       ...(this.exchanges.get(asked) ?? []).flatMap(({ answers }) =>
         answers.map(({ text }) => text),
@@ -7275,10 +7295,7 @@ export class OpenAiLiveGateway {
           : this.append(call, "commentary", delegationId, [...spokenSince, summary].join("\n\n")))
     )
       return false;
-    // The answer may be spoken in a turn already open (an acknowledgement) or the next one, so
-    // both are kept out of operator context; over-excluding one unrelated turn is the safe side.
-    call.expectVisualAssistantTurn = state.desktopMode ? "desktop" : "visual";
-    if (call.open.assistant) call.open.assistant.visualAnswer = call.expectVisualAssistantTurn;
+    this.expectFromLook(call, state.desktopMode !== undefined);
     if (partial) {
       state.progress = report;
       return true;

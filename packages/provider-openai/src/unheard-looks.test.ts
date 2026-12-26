@@ -275,6 +275,34 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.notes()).toHaveLength(1);
   });
 
+  test("stays for this call alone when she repeats it after the note", async () => {
+    const c = await call(kind);
+    c.talk(5_000, 7_000, [[5_600, 7_500, "Nora wrote about lunch."]]);
+    await turnEnds();
+    c.owner(30_000, 31_000, "What a day.");
+    expect(c.notes()).toHaveLength(1);
+    await turnEnds();
+    c.she(35_500, 37_000, "It is 4711 Rosenweg.");
+    await turnEnds();
+    const repeated = c.turns.filter(({ text }) => text.includes("4711"));
+    // The app never gets the words that go with a Mac task.
+    if (isMac(kind)) expect(repeated).toEqual([]);
+    else expect(repeated).toMatchObject([{ visual: true, sources: "kept-out" }]);
+  });
+
+  // With the camera on, what is said may be about what it shows.
+  test.if(kind !== "camera")("leaves the next connection its memory", async () => {
+    const c = await call(kind);
+    await c.replace();
+    c.owner(100, 900, "Can you hear me?");
+    expect(c.notes()).toHaveLength(1);
+    await turnEnds();
+    c.she(5_000, 6_000, "Loud and clear.");
+    await turnEnds();
+    const said = c.turns.find(({ text }) => text === "Loud and clear.")!;
+    expect(said.sources).not.toBe("kept-out");
+  });
+
   test("waits until they have finished speaking", async () => {
     const c = await call(kind, { answersLate: false });
     c.owner(5_000, 6_000, "And Nora wrote ");
@@ -332,6 +360,17 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     c.answer();
     c.place(5_000);
     c.owner(30_000, 31_000, "What a day.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
+  test.each<[string, (c: Awaited<ReturnType<typeof call>>) => unknown]>([
+    ["cleared", (c) => c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION })],
+    ["reset", (c) => c.gateway.forgetConversation(SESSION)],
+  ])("is not said to be open if it was %s between two connections", async (_how, act) => {
+    const c = await call(kind);
+    await c.replace(() => void act(c));
+    c.owner(100, 900, "Can you hear me?");
     await turnEnds();
     expect(c.notes()).toEqual([]);
   });
@@ -397,6 +436,20 @@ describe("what a look at the computer screen saw, once she has answered the ques
     await longSilence();
     expect(c.given()).toHaveLength(1);
     expect(c.silent()).toEqual([]);
+  });
+
+  test("is judged without what she says of an earlier look", async () => {
+    const c = await call("capture");
+    c.she(5_500, 7_000, "It says 4711 Rosenweg.");
+    c.asksAgain(6_000, 6_900, "And the line below?");
+    for (let at = 7_000; at < 12_000; at += 1_000) {
+      await Bun.sleep(1_000);
+      c.she(at, at + 1_000, " Rosenweg is a street.");
+    }
+    expect(c.answer(1, "A phone number.")).toBeDefined();
+    await turnEnds();
+    expect(JSON.stringify(c.judged)).not.toContain("4711");
+    expect(c.said()).toContainEqual(expect.stringContaining("A phone number."));
   });
 
   test("is not told after a clear that came while the judge read", async () => {
