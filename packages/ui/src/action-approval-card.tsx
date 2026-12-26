@@ -513,12 +513,12 @@ export function ActionApprovalCard({
         aria-label={heading}
       >
         <h2 aria-live="polite">{heading}</h2>
+        <p aria-live="polite">{approval.reason}</p>
         {"kind" in message ? (
           <ChatDetails message={message} loadFile={loadFile} />
         ) : (
           <EmailDetails message={message} loadFile={loadFile} />
         )}
-        <p>{approval.reason}</p>
         {actionsWith({ deny: "Don't send", approve: "Send" })}
       </section>
     );

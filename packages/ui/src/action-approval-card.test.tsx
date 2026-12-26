@@ -362,9 +362,11 @@ test("an attached picture, recording or video can be looked at or played on the 
 });
 
 test("the owner sees what Send remembers and why a repeated message needs attention", () => {
-  for (const approval of [chatApproval(), emailApproval()]) {
-    const reason =
-      "Send also remembers this address for Mum. This request has already tried to send it.";
-    expect(render({ ...approval, reason } as ActionApproval)).toContain(reason);
+  const text = "Message start" + " and more".repeat(900);
+  for (const approval of [chatApproval({ text }), emailApproval({ text })]) {
+    const reason = "Sending saves this address for Mum. This request has already tried to send it.";
+    const html = render({ ...approval, reason } as ActionApproval);
+    expect(html).toContain(reason);
+    expect(html.indexOf(reason)).toBeLessThan(html.indexOf("Message start"));
   }
 });
