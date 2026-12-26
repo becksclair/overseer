@@ -1100,21 +1100,28 @@ test("a promise counts only if the judge is sure of it, and a failure is not tak
 
 test("only a rule that the owner wants themselves is changed, and a failure is not taken for a no", async () => {
   const errors: unknown[] = [];
-  const ask = (answers: { choice: string; confidence: number }[]) =>
+  const ask = (answers: { choice: string; confidence: number }[], before?: string) =>
     createRuleChangeJudge({
       apiKey: "dummy-key",
       fetch: answering(answers).fetcher,
       onError: (error) => errors.push(error),
-    })({ dialogue: [{ role: "user", text: "The Marlin, I meant." }], after: "Order the Marlin." });
-  expect(await ask([{ choice: "new", confidence: 0.6 }])).toBe(true);
-  expect(await ask([{ choice: "old", confidence: 0.6 }])).toBe(false);
-  expect(await ask([{ choice: "other", confidence: 0.6 }])).toBe(false);
+    })({
+      dialogue: [{ role: "user", text: "The Marlin, I meant." }],
+      before,
+      after: "Order the Marlin.",
+    });
+  const HERON = "Order the Heron.";
+  expect(await ask([{ choice: "new", confidence: 0.6 }], HERON)).toBe(true);
+  expect(await ask([{ choice: "old", confidence: 0.6 }], HERON)).toBe(false);
+  expect(await ask([{ choice: "other", confidence: 0.6 }], HERON)).toBe(false);
+  expect(await ask([{ choice: "theirs", confidence: 0.6 }])).toBe(true);
+  expect(await ask([{ choice: "not_theirs", confidence: 0.6 }])).toBe(false);
   expect(await ask([])).toBeUndefined();
 });
 
 /** What the judge of a rule reads of a conversation. */
 const ruleQuestion = async (dialogue: readonly RuleChangeLine[]) => {
-  const mock = answering([{ choice: "old", confidence: 0.9 }]);
+  const mock = answering([{ choice: "not_theirs", confidence: 0.9 }]);
   await createRuleChangeJudge({ apiKey: "dummy-key", fetch: mock.fetcher })({
     dialogue,
     after: "Order the Heron.",
@@ -1123,7 +1130,7 @@ const ruleQuestion = async (dialogue: readonly RuleChangeLine[]) => {
 };
 test("the judge of a rule is told what changed outside the conversation, and only then what that is", async () => {
   const said = { role: "user", text: "The Heron from now on." } as const;
-  expect(await ruleQuestion([said])).not.toContain("settings");
+  expect(await ruleQuestion([said])).not.toContain("A line that begins with settings");
   const told = await ruleQuestion([
     said,
     { role: "settings", action: "update" },
