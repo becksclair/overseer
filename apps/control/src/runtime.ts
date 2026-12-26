@@ -2418,7 +2418,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Whether a new connection goes on with the call of one whose media is being replaced. It has to
    * name the same call. One that names none goes on only if nobody else took the session meanwhile,
-   * and never with a call that the passphrase opened: nothing shows who is on the line now.
+   * and never with a phone call: nothing shows who is on the line now.
    * Anything else is a new call, and so is one of the other kind, on the phone line or in an app.
    */
   const continuesCall = (
@@ -2431,7 +2431,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     previous.voiceCallId === next.voiceCallId &&
     previous.desktopAttemptId === next.desktopAttemptId &&
     ((next.voiceCallId ?? next.desktopAttemptId) !== undefined ||
-      (!(previous.isPhoneCall && sessionAuthState(sessionId) === "owner_unlocked") &&
+      (!previous.isPhoneCall &&
         ownsSessionSince(ledger.database, sessionId, previous.ownerEventId ?? null)));
 
   const registerCallLeg = (sessionId: string, connection: OpenAiConnection) => {

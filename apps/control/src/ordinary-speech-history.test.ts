@@ -492,8 +492,10 @@ describe("the passphrase that was said last on a phone call", () => {
       isRight = true,
       judged,
       answer,
+      named = { desktopAttemptId },
     }: Pick<Parameters<typeof conversation>[0], "answer"> & {
       isRight?: boolean;
+      named?: object;
       judged?: Promise<void>;
     } = {},
   ) => {
@@ -536,7 +538,7 @@ describe("the passphrase that was said last on a phone call", () => {
       expect((await timers.over(call("POST", { ...ownerCall, ...extra }))).ok).toBe(true);
       expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
     };
-    await start({ desktopAttemptId });
+    await start(named);
     say("input", "Blue lanterns at noon.", 100);
     await timers.until(() => (judged ? isJudged : asked.length === 1));
     return {
@@ -639,6 +641,24 @@ describe("the passphrase that was said last on a phone call", () => {
     await finish();
     expect(state()).toBe("owner_unlocked");
   });
+
+  test.each(["before", "during", "after"])(
+    "does not unlock the next one %s its setup if neither names its call",
+    async (when) => {
+      using timers = stoppedClock();
+      const { answer, isAsked, letAnswer } = secondHeld();
+      const { call, finish, state } = await lockedCall(timers, { answer, named: {} });
+      expect((await timers.through(call("DELETE", { reason: "media-recovery" }))).ok).toBe(true);
+      if (when === "before") await finish();
+      const next = call("POST", ownerCall);
+      await timers.over(isAsked);
+      if (when === "during") await finish();
+      letAnswer();
+      expect((await timers.through(next)).ok).toBe(true);
+      if (when === "after") await finish();
+      expect(state()).toBe("owner_locked");
+    },
+  );
 
   test("unlocks its own call if the app reports only later that the line died", async () => {
     using timers = stoppedClock();
