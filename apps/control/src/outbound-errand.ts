@@ -73,6 +73,7 @@ import {
   type StartupRecoveryResult,
 } from "./phone-errand-store.ts";
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
+import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
@@ -174,6 +175,17 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
   preferredTime: boundedText(160).optional(),
   policy: phoneErrandPolicySchema.optional(),
 });
+
+const ownerErrandArgsSchema = placeOutboundPhoneErrandArgsSchema
+  .required({ mandate: true })
+  .extend({
+    asksFor: z
+      .enum(["new", "another"])
+      .optional()
+      .describe(
+        "'another' only if the owner wants one more call to a number that this request already called.",
+      ),
+  });
 
 export type PlaceOutboundPhoneErrandInput = z.infer<typeof placeOutboundPhoneErrandArgsSchema>;
 
@@ -6149,11 +6161,12 @@ export class OutboundErrandOrchestrator {
     sessionId: string;
     isCurrent: () => boolean;
     getPolicyContext: () => ExternalPhonePolicyContext;
-    /** Whether Overseer asks for the rest of the request, which may repeat a call it placed. */
-    isFollowUp?: () => boolean;
+    /** How far the request has come. A follow-up of Overseer's own may repeat a call it placed. */
+    progress?: () => RequestProgress;
   }): OperatorToolBinding {
     /** The calls of this request that were placed or promised. */
-    let placed: { errandId: string; phoneNumber: string }[] = [];
+    const placed = new RequestRecord<{ errandId: string; phoneNumber: string }>(input.progress);
+    const cameToNothing = new Set<string>();
     const stale = { kind: "denied", reason: "Outbound errand tool is no longer active." } as const;
     const ownerOnlyDenied = {
       kind: "denied",
@@ -6182,7 +6195,7 @@ export class OutboundErrandOrchestrator {
             "+34 venues, `kate-public` for English / +44/+1 venues). Queries Hindsight, Obsidian, " +
             "Email (including Uber Eats / Glovo / Just Eat receipts), WhatsApp, and Places/Web " +
             "automatically and dials directly without an approval card when venue details are clear.",
-          inputSchema: placeOutboundPhoneErrandArgsSchema.required({ mandate: true }),
+          inputSchema: ownerErrandArgsSchema,
           validateRawArguments: true as const,
         },
       ],
@@ -6192,23 +6205,27 @@ export class OutboundErrandOrchestrator {
         if (!isOwnerAuthorized()) return ownerOnlyDenied;
         if (name !== placeOutboundPhoneErrandToolName) return invalid;
 
-        const parsed = placeOutboundPhoneErrandArgsSchema
-          .required({ mandate: true })
-          .safeParse(rawArgs);
+        const parsed = ownerErrandArgsSchema.safeParse(rawArgs);
         if (!parsed.success) return invalid;
+        const { asksFor, ...errand } = parsed.data;
 
-        const result = await this.executeOutboundErrand(input.sessionId, parsed.data, signal, {
+        const result = await this.executeOutboundErrand(input.sessionId, errand, signal, {
           canCommit: () => current() && isOwnerAuthorized(),
           claim({ errandId, phoneNumber }) {
-            const earlier = placed.find((one) => one.phoneNumber === phoneNumber);
-            if (earlier && input.isFollowUp?.())
-              return `No second call was placed. This request already has the errand ${earlier.errandId} for ${phoneNumber}.`;
-            placed.push({ errandId, phoneNumber });
+            // No card asks the owner, so this holds although they have said something since.
+            const before = placed
+              .earlier()
+              .find(
+                ({ what }) => what.phoneNumber === phoneNumber && !cameToNothing.has(what.errandId),
+              );
+            if (before && asksFor !== "another")
+              return `No second call was placed. This request already has the errand ${before.what.errandId} for ${phoneNumber}. If the owner asked for one more call to that number, place it with asksFor 'another'.`;
+            placed.add({ errandId, phoneNumber });
           },
         });
         // One that is still pending may have been dialed although the phone did not answer in time.
         if (result.status === "unavailable" && !this.#pendingByErrandId.has(result.errandId))
-          placed = placed.filter(({ errandId }) => errandId !== result.errandId);
+          cameToNothing.add(result.errandId);
         if (!current()) return stale;
         if (!isOwnerAuthorized()) return ownerOnlyDenied;
         if (result.status === "aborted") return stale;
@@ -8132,7 +8149,7 @@ export type OutboundErrandToolBindingFactory = (input: {
   sessionId: string;
   isCurrent: () => boolean;
   getPolicyContext: () => ExternalPhonePolicyContext;
-  isFollowUp?: () => boolean;
+  progress?: () => RequestProgress;
 }) => OperatorToolBinding;
 
 export function assertOutboundErrandOwnerTier(trustTier: TrustTier): boolean {

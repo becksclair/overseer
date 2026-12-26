@@ -16,7 +16,7 @@ export type CodingAction = {
   [K in CodingApproval["tool"]]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
 }[CodingApproval["tool"]];
 
-/** Whether the owner approved this on its card, or their own words already ask for exactly it. */
+/** What the owner answered on its card, or that their own words already ask for exactly it. */
 export type CodingConsent = (
   action: CodingAction,
   target: CodingWorkerTarget,
@@ -25,9 +25,11 @@ export type CodingConsent = (
     mayClassify: boolean;
     /** Its request already started a job, and nobody asked for another one. */
     isSecondJob?: boolean;
+    /** They declined exactly this for the same request, and have said something since. */
+    wasDeclined?: boolean;
     signal?: AbortSignal;
   },
-) => Promise<"approved" | "asked" | undefined>;
+) => Promise<"approved" | "asked" | "declined" | undefined>;
 
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
 const knownSources = new Set([
@@ -53,7 +55,7 @@ type Pending = {
   scopeKey: string;
   card: CodingApproval;
   current(): boolean;
-  finish(approved: boolean): void;
+  finish(answer: "approved" | "declined" | undefined): void;
 };
 
 /**
@@ -136,7 +138,7 @@ export class CodingApprovals {
     return async (
       action,
       { projectId, instanceId, model, reasoningEffort },
-      { sources, mayClassify, isSecondJob, signal: callSignal },
+      { sources, mayClassify, isSecondJob, wasDeclined, signal: callSignal },
     ) => {
       const session = scope.sessionId;
       const signal = callSignal
@@ -160,23 +162,29 @@ export class CodingApprovals {
         approvalId: codingApprovalPrefix + crypto.randomUUID(),
         expiresAt: Date.now() + cardLifetime(scope, APPROVAL_LIFETIME_MS),
         target: { projectId, instanceId, model, reasoningEffort },
-        reason: isSecondJob
-          ? "This request already started a coding job. Confirm that you want this one as well."
-          : sources.length === 1 && sources[0] === "batch"
-            ? "Kate proposed several actions together. Review this one separately."
-            : "Kate saw outside content. Confirm this exact action before it goes to T3.",
+        reason: [
+          isSecondJob
+            ? "This request already started a coding job. Confirm that you want this one as well."
+            : sources.length === 1 && sources[0] === "batch"
+              ? "Kate proposed several actions together. Review this one separately."
+              : sources.length > 0 &&
+                "Kate saw outside content. Confirm this exact action before it goes to T3.",
+          wasDeclined && "You declined exactly this before, in the same request.",
+        ]
+          .filter(Boolean)
+          .join(" "),
       };
       return new Promise((resolve) => {
         const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();
-        const cancel = () => finish(false);
+        const cancel = () => finish(undefined);
         const timer = setInterval(() => {
           if (!currentCard()) cancel();
         }, 100);
-        const finish = (approved: boolean) => {
+        const finish: Pending["finish"] = (answer) => {
           clearInterval(timer);
           signal.removeEventListener("abort", cancel);
           this.#pending.delete(session);
-          resolve(approved ? "approved" : undefined);
+          resolve(answer);
           if (!this.#shutdown.signal.aborted) refresh();
         };
         this.#pending.set(session, {
@@ -215,7 +223,7 @@ export class CodingApprovals {
         this.ledger.completeDaemonApprovalReceipt(command, outcome);
       })
       .immediate();
-    pending.finish(decision === "approve");
+    pending.finish(decision === "approve" ? "approved" : "declined");
     return { duplicate: false, outcome };
   }
 }

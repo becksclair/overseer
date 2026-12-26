@@ -464,8 +464,8 @@ type ActiveTask = TaskDispatch & {
   };
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
-  /** The run is a follow-up of Overseer's own, and the owner has added nothing to it. */
-  isSentBack?: boolean;
+  /** How often Overseer has sent it back, for the rest of it or for another try. */
+  sentBack?: number;
   /** The latest step the operator described, and when it began. */
   step?: { text: string; at: number };
   /** The operator's reply so far. */
@@ -5221,8 +5221,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         bound = names;
                         rights = left;
                       },
-                      voiceSteer: () => claimed.additions?.length ?? 0,
-                      isFollowUp: () => claimed.isSentBack === true,
+                      progress: () => ({
+                        run: claimed.sentBack ?? 0,
+                        additions: claimed.additions?.length ?? 0,
+                      }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -5842,7 +5844,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           news?.accepted(action.commandId);
           facts?.accepted();
           (task.acceptedFollowups ??= []).push(action.commandId);
-          task.isSentBack = !isSteer;
+          if (!isSteer) task.sentBack = (task.sentBack ?? 0) + 1;
           if (tools) task.foregroundToolsClosed = false;
         }
       }

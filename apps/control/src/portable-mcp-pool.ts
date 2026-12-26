@@ -383,11 +383,18 @@ export type PortableMcpCallAuthorization = ((invocation: {
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**
-   * Whether the request already acted with this tool, and Overseer rather than the owner now asks
-   * for the rest of it. Full access then does not cover what would need approval without it.
+   * For a follow-up in which Overseer asks for the rest of a request. `used`: an earlier run acted
+   * with this tool, so full access does not cover what would need approval without it. `ask`: it
+   * made exactly this call, and the owner has said something since, so only they know whether they
+   * want it again.
    */
-  mayRepeat?:
-    | ((call: { plugin: string; server: string; tool: CachedMcpTool }) => boolean)
+  repeats?:
+    | ((call: {
+        plugin: string;
+        server: string;
+        tool: CachedMcpTool;
+        arguments: Record<string, unknown>;
+      }) => "ask" | "used" | undefined)
     | undefined;
 };
 
@@ -1225,12 +1232,15 @@ export class PortableMcpPool {
       tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints
         ? "require_approval"
         : evaluatePluginToolPermission(tier, tool.annotations);
-    const mayRepeat = options.authorize?.mayRepeat?.({ ...id, tool });
-    const decision = permission(
-      mayRepeat && installation.permissionTier === "full_access"
-        ? "allow_low_risk"
-        : installation.permissionTier,
-    );
+    const repeats = options.authorize?.repeats?.({ ...id, tool, arguments: args.shown });
+    const decision =
+      repeats === "ask"
+        ? "require_approval"
+        : permission(
+            repeats === "used" && installation.permissionTier === "full_access"
+              ? "allow_low_risk"
+              : installation.permissionTier,
+          );
     const needsApproval = decision === "require_approval";
     /** What the plugin has for the owner to read before this call. */
     const readCard = async (over: PooledConnection) => {

@@ -196,13 +196,14 @@ export class DaemonDrafts {
   }
 
   /**
-   * Records revision 1 of a new draft, replacing any open draft from the same dispatch. In a
-   * follow-up, one that the dispatch already sent stays that one, also if the owner changed it.
+   * Records revision 1 of a new draft, replacing any open draft from the same dispatch. If the
+   * owner already sent or cancelled the same one among `standing`, also after changing it, their
+   * answer stands and that draft is returned.
    */
   propose(
     scope: DaemonToolScope,
     message: DraftMessage,
-    isFollowUp = false,
+    standing: readonly string[] = [],
   ): DraftRevision | "uncertain" {
     const transport = this.transport;
     if (!transport) throw new Error("No draft transport is configured");
@@ -219,16 +220,16 @@ export class DaemonDrafts {
           )
           .get(scope.dispatchId);
         if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
-        const sent =
-          isFollowUp &&
-          this.database
-            .query<DraftRow, [string, string]>(
-              `SELECT sent.* FROM daemon_drafts sent
-               JOIN daemon_drafts asked ON asked.draft_id = sent.draft_id
-               WHERE asked.dispatch_id = ? AND asked.revision_hash = ? AND sent.status = 'sent'`,
-            )
-            .get(scope.dispatchId, hash);
-        if (sent) return revisionOf(sent);
+        const answered = this.database
+          .query<DraftRow, [string, string]>(
+            `SELECT answered.* FROM daemon_drafts answered
+             JOIN daemon_drafts asked ON asked.draft_id = answered.draft_id
+             WHERE asked.draft_id IN (SELECT value FROM json_each(?)) AND asked.revision_hash = ?
+               AND answered.status IN ('sent', 'cancelled')
+             ORDER BY answered.seq DESC LIMIT 1`,
+          )
+          .get(JSON.stringify(standing), hash);
+        if (answered) return revisionOf(answered);
         const now = this.now();
         if (last?.status === "pending") {
           if (last.scope_key === key && last.revision_hash === hash && last.expires_at > now)

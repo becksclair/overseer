@@ -110,7 +110,7 @@ export function authorizeSceneTools(
     }
     return approve(call);
   };
-  return Object.assign(authorize, { mayRepeat: approve.mayRepeat });
+  return Object.assign(authorize, { repeats: approve.repeats });
 }
 
 export class VoiceScenes {
