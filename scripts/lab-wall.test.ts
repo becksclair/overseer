@@ -19,7 +19,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import type { Ask } from "./lab-wall-probe.ts";
@@ -265,6 +265,10 @@ test.skipIf(!canWall)(
       await Promise.all(homes.map(hasStarted));
       expect((await startedWith(asked)).length).toBeGreaterThan(1);
       expect((await startedWith(orphaned)).length).toBeGreaterThan(1);
+      // A killed lab leaves the wall's own folder, which its pasta names, so the test removes it.
+      for (const pid of await startedWith(orphaned))
+        for (const argument of (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0"))
+          if (argument.endsWith("/rules.nft")) made.push(dirname(argument));
       walled.kill("SIGTERM");
       lab.kill("SIGKILL");
       await lab.exited;
@@ -298,6 +302,8 @@ test.skipIf(!canWall)(
     // A folder the daemon shut against this side, which cleaning cannot look into.
     const shut =
       'const fs = require("node:fs"); fs.mkdirSync(process.env.HOME + "/shut/in", { recursive: true }); fs.chmodSync(process.env.HOME + "/shut", 0)';
+    // A wall that could not clean up keeps its own folder, so the test removes it.
+    using spawn = spyOn(Bun, "spawn");
     const walled = await spawnWalled({
       command: ["bun", "--no-env-file", "-e", shut],
       home,
@@ -308,6 +314,9 @@ test.skipIf(!canWall)(
       output: 2,
     });
     made.push(`${home}.unclean`);
+    for (const [command] of spawn.mock.calls)
+      for (const argument of command as unknown as string[])
+        if (argument.endsWith("/rules.nft")) made.push(dirname(argument));
     try {
       await expect(walled.exited).rejects.toThrow("nothing in its folders is to be read");
       // Who only asks whether it still runs is told that it does not.
