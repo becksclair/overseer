@@ -11147,7 +11147,7 @@ export class OpenAiLiveGateway {
         onTold,
       };
       const { answeredMeanwhile } = outputPrompts;
-      if (!this.noteAnswers(call, "thinking", [answer], () => answeredMeanwhile))
+      if (!this.noteAnswers(call, "thinking", [answer], () => answeredMeanwhile).length)
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
       call.unheard.sent(appendId("thinking", call.appends), answer);
       told(summary);
