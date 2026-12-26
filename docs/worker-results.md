@@ -183,13 +183,16 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     more words came after that. If something keeps them from listening, or the judge is unsure or
     late, the third note is silent as well. So it is if the words may be for the camera or, with
     Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
-    that. If several are open, only the last of them is the cue, and a line ahead says that they are
-    there to choose from, not to read out.
+    that. If several are open, only the last result is the cue, and a line ahead says that they are
+    there to choose from, not to read out. The cue is on all that is open of that result, in its
+    order and not shortened. If that takes more than one append, they are all silent, and the cue
+    after them says how many there are and on which request. Otherwise she would take the last piece
+    for all of it.
   - If they end the call with these words, there is no later reply. So all that is open is given to
     her to say then, however few notes she has read of it, with one cue. To hear something twice costs
     them less than never to hear it. So that goes also for what she has perhaps or probably told, if
     they would miss it (`missed` of at least a half) and it was not brought up before. She reads that
-    they may not have heard it, ahead of what is surely open. What is surely open is hers to say then
+    they may not have heard it, ahead of other results that are surely open. What is surely open is hers to say then
     also if she passed it over when it was brought up, except word that something was done. It is hers
     to say at a goodbye once. Whether they leave is also asked in the
     pause that ends each of their turns while such a part is open, and changes nothing if they stay.

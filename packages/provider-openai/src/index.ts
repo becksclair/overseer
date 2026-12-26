@@ -1786,21 +1786,21 @@ const requestOfAll = (parts: readonly UnheardAnswer[]) =>
   parts.every(({ answers }) => answers)
     ? [...new Set(parts.map(({ answers }) => answers))].join("\n")
     : parts[0]?.request;
-const rankOf = (answer: UnheardAnswer) =>
-  answer.isDone ? -1 : Number(Boolean(wrongWords(answer) || answer.isForHer));
 /**
- * By what a note says of them. Those left for her to deal with, and those that prove the same words
- * of hers wrong, come after the others. What only confirms that something was done comes first.
+ * What may be told already comes before what is surely open, and what proves her wrong or was left
+ * for her to deal with after it. Word that something was done is first.
  */
-const apart = (answers: readonly UnheardAnswer[]): UnheardAnswer[][] => {
-  const byNote = new Map<string, UnheardAnswer[]>();
-  for (const answer of answers) {
-    const { isForHer, isFresh, wanted, request, isDone } = answer;
-    const key = JSON.stringify([wrongWords(answer), isForHer, isFresh, request && wanted, isDone]);
-    byNote.set(key, [...(byNote.get(key) ?? []), answer]);
-  }
-  return [...byNote.values()].toSorted(([one], [other]) => rankOf(one!) - rankOf(other!));
+const rankOf = (answer: UnheardAnswer) => {
+  if (answer.isDone) return 0;
+  const isSure = !answer.isLikelyTold && !isHedged(answer);
+  return 1 + 2 * Number(isSure) + Number(Boolean(wrongWords(answer) || answer.isForHer));
 };
+/** The parts of a result stay together in their order, and it stands where the last of them would. */
+const inOrder = (answers: readonly UnheardAnswer[]): UnheardAnswer[] =>
+  byResult(answers)
+    .map((parts) => ({ parts, place: Math.max(...parts.map(rankOf)) }))
+    .toSorted((one, other) => one.place - other.place)
+    .flatMap(({ parts }) => parts);
 
 const isOnlyDone = ({ answers }: { answers: readonly UnheardAnswer[] }) =>
   answers.every(({ isDone }) => isDone);
@@ -4760,7 +4760,9 @@ export class OpenAiLiveGateway {
    * a long one that she has in short. Each has a note of its own, with what was asked for, as far as
    * that is known. Every append says what it is, because a silent text without that reads like
    * background, and marks what can hold the words of others. What proves her wrong comes after what
-   * she had said. `answers` are some that go `apart` from others. Returns those that were sent.
+   * she had said. As a cue she gets the last result, with all that is open of it. If that takes more
+   * than one append, the cue comes after them and says so: their last piece would pass for all of it.
+   * Returns those that were sent.
    */
   private noteAnswers(
     call: ActiveCall,
@@ -4770,59 +4772,81 @@ export class OpenAiLiveGateway {
     hasRead = ({ isNoted, isKnown }: UnheardAnswer) => isNoted === true || isKnown?.() === true,
   ): UnheardAnswer[] {
     const prompts = openAiPrompts(call.locale);
-    const { shortened, forRequest, forTask, fromOutside, saidOtherwise, overtaken } =
+    const { shortened, forRequest, forTask, fromOutside, saidOtherwise, overtaken, piecesBefore } =
       prompts.functionOutput;
+    const results = byResult(answers);
+    const cued = kind === "commentary" ? results.at(-1)! : [];
     const about = (answer: UnheardAnswer, isRestOfIt: boolean) => {
       const { task, about: text } = answer;
-      const isShort = hasRead(answer) && text.length > REMINDER_CHARS;
+      const isShort = !cued.includes(answer) && hasRead(answer) && text.length > REMINDER_CHARS;
       const asked = requestsIn(requestOf(answer), REQUEST_CHARS);
       let of = "";
       if (task) of = forTask(clip(task, 150, ""), asked);
       else if (isRestOfIt || isShort || answer.wanted) of = forRequest(asked);
       return `${of}${isShort ? shortened(inShort(text, REMINDER_CHARS, { more: prompts.andMore })) : text}`;
     };
-    const notes = byResult(answers).flatMap((parts) =>
-      parts.map((answer) => ({ answer, text: about(answer, isRest(parts)) })),
+    const notes = results.flatMap((parts) =>
+      parts.map((answer) => {
+        const text = about(answer, isRest(parts));
+        const wording = wordingOf(answer);
+        // What a worker found is always marked, as it is where she has it first.
+        const isMarked = holdsOutsideText(answer.sources) || answer.id !== undefined;
+        const worded = (piece: string) =>
+          isMarked ? fromOutside(wording(`<<<facts\n${piece}\nfacts>>>`)) : wording(piece);
+        const plain = isMarked ? text.replace(/>{3,}/gu, ">") : text;
+        return { answer, pieces: splitText(plain, roomWithin(worded(""))).map(worded) };
+      }),
     );
-    const ahead = new Set<string>();
-    const [{ corrects } = {}] = answers;
-    const wrong = wrongWords(answers[0]!);
-    // All of it, because nobody knows which of these words were the wrong ones.
-    const quotes = wrong ? splitText(wrong, APPEND_TOKENS - byteLength(saidOtherwise(""))) : [];
-    const ofAll = joinSources(answers.map(({ sources }) => sources));
-    for (const quote of quotes) {
-      if (!this.append(call, "thinking", undefined, saidOtherwise(quote), ofAll)) return [];
-      ahead.add(appendId("thinking", call.appends));
-    }
+    const isInPieces =
+      notes.flatMap(({ answer, pieces }) => (cued.includes(answer) ? pieces : [])).length > 1;
+    /** By what they correct, the appends that quote it. */
+    const quotes = new Map<object, string[]>();
+    let sentBefore = 0;
     const sent: UnheardAnswer[] = [];
-    for (const [index, { answer, text }] of notes.entries()) {
-      const { sources, id, whole = answer } = answer;
+    for (const [index, { answer, pieces }] of notes.entries()) {
+      const { sources, corrects, whole = answer } = answer;
+      const wrong = wrongWords(answer);
+      if (corrects && wrong) {
+        const ofAll = joinSources(
+          answers.flatMap((one) => (one.corrects === corrects ? [one.sources] : [])),
+        );
+        const ids: string[] = [];
+        // All of it, because nobody knows which of these words were the wrong ones.
+        for (const quote of splitText(wrong, APPEND_TOKENS - byteLength(saidOtherwise("")))) {
+          if (!this.append(call, "thinking", undefined, saidOtherwise(quote), ofAll)) return sent;
+          ids.push(appendId("thinking", call.appends));
+        }
+        quotes.set(corrects, ids);
+      }
       const before = notes[index - 1]?.answer;
       const isNext = whole !== (before?.whole ?? before);
-      const note = new Set(ahead);
+      const note = new Set(corrects && quotes.get(corrects));
       // Only the owner may learn of their cards.
       const change = isNext && this.isOwnersCall(call) ? answer.changedSince?.() : undefined;
       if (change) {
         if (!this.append(call, "thinking", undefined, overtaken(change), [])) return sent;
         note.add(appendId("thinking", call.appends));
       }
-      const wording = wordingOf(answer);
-      // What a worker found is always marked, as it is where she has it first.
-      const isMarked = holdsOutsideText(sources) || id !== undefined;
-      const worded = (part: string) =>
-        isMarked ? fromOutside(wording(`<<<facts\n${part}\nfacts>>>`)) : wording(part);
-      const plain = isMarked ? text.replace(/>{3,}/gu, ">") : text;
-      const parts = splitText(plain, roomWithin(worded("")));
-      for (const [at, part] of parts.entries()) {
-        const isLast = index === notes.length - 1 && at === parts.length - 1;
-        const as = isLast ? kind : "thinking";
-        if (!this.append(call, as, undefined, worded(part), sources)) return sent;
+      const isCued = cued.includes(answer);
+      if (isNext) sentBefore = call.appends;
+      const as = isCued && !isInPieces ? "commentary" : "thinking";
+      for (const piece of pieces) {
+        if (!this.append(call, as, undefined, piece, sources)) return sent;
         note.add(appendId(as, call.appends));
       }
       Object.assign(answer, { note, isNoted: true });
       sent.push(answer);
       if (corrects) corrects.isQuoted = true;
     }
+    if (!isInPieces) return sent;
+    const count = call.appends - sentBefore;
+    const requests = requestsIn(requestOfAll(cued), REQUEST_CHARS);
+    const named = piecesBefore(count, requests);
+    const cue = byteLength(named) <= APPEND_TOKENS ? named : piecesBefore(count, []);
+    const ofCued = joinSources(cued.map(({ sources }) => sources));
+    if (this.append(call, "commentary", undefined, cue, ofCued))
+      for (const answer of cued)
+        answer.note = new Set(answer.note).add(appendId("commentary", call.appends));
     return sent;
   }
 
@@ -4985,9 +5009,8 @@ export class OpenAiLiveGateway {
     if (!ready.length) return;
     const wording = ({ isForHer, sentAt }: UnheardAnswer) =>
       this.openWording(call, { isForHer, isUnclear: true, sentAt });
-    for (const together of apart(ready))
-      for (const answer of this.noteAnswers(call, "thinking", together, wording, isRead))
-        call.unheard.notedLast(answer, turn.startMs);
+    for (const answer of this.noteAnswers(call, "thinking", inOrder(ready), wording, isRead))
+      call.unheard.notedLast(answer, turn.startMs);
     call.unheard.report();
   }
 
@@ -5196,12 +5219,8 @@ export class OpenAiLiveGateway {
         !isSettled(answer),
     );
     for (const kind of ["thinking", "commentary"] as const) {
-      // The last one is the cue. So among those that rank the same, what is surely open comes last.
-      const those = answers
-        .filter((answer) => free.includes(answer) === (kind === "commentary"))
-        .toSorted((one, other) => Number(isPerhapsTold(other)) - Number(isPerhapsTold(one)));
-      const groups = apart(those).map((together) => ({ answers: together }));
-      this.noteGroups(call, groups, kind, (answer) => {
+      const those = answers.filter((answer) => free.includes(answer) === (kind === "commentary"));
+      this.noteOpen(call, kind, those, (answer) => {
         call.unheard.noted(answer, "soon");
         // One cue is enough, in a reply and in a silence.
         if (kind !== "commentary") return;
@@ -5214,26 +5233,27 @@ export class OpenAiLiveGateway {
     call.unheard.report();
   }
 
-  /** What is told apart from the others. One cue is enough for all of it, so only the last is one. */
-  private noteGroups(
+  /**
+   * That these are open, and how each of them stands. The `late` ones she has read before. One cue
+   * is enough for all of it, so only the last result is one.
+   */
+  private noteOpen(
     call: ActiveCall,
-    groups: readonly { answers: UnheardAnswer[]; isLate?: boolean }[],
     kind: "thinking" | "commentary",
-    onNoted: (answer: UnheardAnswer, isLate?: boolean) => void,
+    answers: readonly UnheardAnswer[],
+    onNoted: (answer: UnheardAnswer) => void,
+    late?: ReadonlySet<UnheardAnswer>,
   ): void {
+    if (!answers.length) return;
     const { stillOpen, severalOpen } = openAiPrompts(call.locale).functionOutput;
-    const count = groups.reduce((sum, { answers }) => sum + answers.length, 0);
-    if (kind === "commentary" && count > 1)
+    if (kind === "commentary" && answers.length > 1)
       this.append(call, "thinking", undefined, severalOpen, []);
-    for (const [index, { answers, isLate }] of groups.entries()) {
-      const as = index === groups.length - 1 ? kind : "thinking";
-      const wording = (answer: UnheardAnswer) => (about: string) => {
-        const note = this.openWording(call, answer)(about);
-        const isAsked = answer.request !== undefined && answer.wanted === "surely";
-        return isLate ? stillOpen(note, isAsked) : note;
-      };
-      for (const answer of this.noteAnswers(call, as, answers, wording)) onNoted(answer, isLate);
-    }
+    const wording = (answer: UnheardAnswer) => (about: string) => {
+      const note = this.openWording(call, answer)(about);
+      const isAsked = answer.request !== undefined && answer.wanted === "surely";
+      return late?.has(answer) ? stillOpen(note, isAsked) : note;
+    };
+    for (const answer of this.noteAnswers(call, kind, inOrder(answers), wording)) onNoted(answer);
   }
 
   /** What somebody waits for is told as `kind`. The rest is told silently, and once. */
@@ -5245,34 +5265,25 @@ export class OpenAiLiveGateway {
     const late = new Set(
       unheard.flatMap(({ answer, due }) => (kind === "thinking" && due === "late" ? [answer] : [])),
     );
-    const groups: { answers: UnheardAnswer[]; isLate: boolean }[] = [];
-    // What is not established is not told to her as a fact. The sure ones come last, so that one
-    // silence brings up both with one cue.
-    for (const isUnclear of [true, false]) {
-      const those = (wanted: HeardVerdict) =>
-        unheard
-          .filter(({ verdict }) => verdict === wanted)
-          .map(({ answer }) => answer)
-          .filter((answer) => isHedged(answer) === isUnclear);
-      const minor = those("minor");
-      const news = minor.filter(({ isNoted }) => !isNoted);
-      const wording = (answer: UnheardAnswer) => this.openWording(call, answer);
-      for (const together of apart(news))
-        for (const answer of this.noteAnswers(call, "thinking", together, wording))
-          call.unheard.noted(answer, "soon");
-      for (const answer of minor) if (answer.isNoted) answer.isLeftToHer = true;
-      const awaited = those("awaited");
-      for (const isLate of [true, false])
-        for (const answers of apart(awaited.filter((answer) => late.has(answer) === isLate)))
-          groups.push({ answers, isLate });
-    }
-    // The last one is the cue, and that something was done is no reason to break a silence.
-    groups.sort((one, other) => Number(isOnlyDone(other)) - Number(isOnlyDone(one)));
-    if (kind === "thinking" || !groups.every(isOnlyDone))
-      this.noteGroups(call, groups, kind, (answer, isLate) => {
-        if (kind === "commentary") answer.isRaised = true;
-        else call.unheard.noted(answer, isLate ? "late" : "soon");
-      });
+    const those = (wanted: HeardVerdict) =>
+      unheard.flatMap(({ answer, verdict }) => (verdict === wanted ? [answer] : []));
+    const minor = those("minor");
+    const news = minor.filter(({ isNoted }) => !isNoted);
+    this.noteOpen(call, "thinking", news, (answer) => call.unheard.noted(answer, "soon"));
+    for (const answer of minor) if (answer.isNoted) answer.isLeftToHer = true;
+    const awaited = those("awaited");
+    // That something was done is no reason to break a silence.
+    if (kind === "thinking" || !isOnlyDone({ answers: awaited }))
+      this.noteOpen(
+        call,
+        kind,
+        awaited,
+        (answer) => {
+          if (kind === "commentary") answer.isRaised = true;
+          else call.unheard.noted(answer, late.has(answer) ? "late" : "soon");
+        },
+        late,
+      );
     call.unheard.report();
   }
 
@@ -9301,8 +9312,7 @@ export class OpenAiLiveGateway {
           ...(isSame && { sameSince: secondsSince(cued.at) }),
           ...(alsoOpen.length && { isMoreOpen: true }),
         });
-    const groups = apart(alsoOpen).map((answers) => ({ answers }));
-    this.noteGroups(call, groups, "thinking", noop);
+    this.noteOpen(call, "thinking", alsoOpen, noop);
     const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
     if (isSent && !isSound)
       work.cued = {

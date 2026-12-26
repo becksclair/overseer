@@ -382,14 +382,13 @@ function withoutNotes(about: string, notes: readonly NoteToHer[] = []) {
 export const isRest = (parts: readonly UnheardAnswer[]) =>
   parts.length < (parts[0]?.whole?.parts.length ?? 1);
 
-/** Those of one result together, in the order they came in. */
+/** Those of one result together, in its order. */
 export function byResult(answers: readonly UnheardAnswer[]): UnheardAnswer[][] {
-  const results = new Map<UnheardAnswer, UnheardAnswer[]>();
-  for (const answer of answers) {
-    const result = answer.whole ?? answer;
-    results.set(result, [...(results.get(result) ?? []), answer]);
-  }
-  return [...results.values()];
+  const those = new Set(answers);
+  const results = new Map(
+    answers.map((answer) => [answer.whole ?? answer, answer.whole?.parts ?? [answer]]),
+  );
+  return [...results.values()].map((parts) => parts.filter((part) => those.has(part)));
 }
 
 /** Characters of a result that tell what it is about, from its start and its end. */
