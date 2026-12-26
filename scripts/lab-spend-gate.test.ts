@@ -1,0 +1,246 @@
+/** What a lab daemon may send under a limit. No model is called. */
+import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
+import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
+import { until } from "../packages/test-support/src/index.ts";
+import { gated, spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
+
+const BRAIN = "https://api.fireworks.ai/inference/v1/chat/completions";
+const MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+const price = (inputTokens: number, outputTokens: number, cachedInputTokens = 0) =>
+  priceLlmUsage({
+    provider: "fireworks",
+    model: MODEL,
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+  }).costUsd;
+
+const chat = (changes: object = {}) => ({
+  method: "POST",
+  body: JSON.stringify({
+    model: MODEL,
+    max_tokens: 8192,
+    stream: true,
+    messages: [{ role: "user", content: "An invented question" }],
+    ...changes,
+  }),
+});
+/** The most `chat()` can cost: every byte a token, and the answer run to its cap. */
+const MOST = price(Buffer.byteLength(chat().body), 8192);
+
+const piece = (data: object) => `data: ${JSON.stringify(data)}\n\n`;
+const answered = (usage: object) =>
+  new Response(
+    piece({ choices: [{ delta: { content: "Hi" } }] }) +
+      piece({ choices: [], usage }) +
+      "data: [DONE]\n\n",
+    { headers: { "content-type": "text/event-stream" } },
+  );
+/** An answer that says its usage only when told to end. */
+function answering() {
+  let out!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      out = controller;
+      controller.enqueue(new TextEncoder().encode(piece({ choices: [{ delta: {} }] })));
+    },
+  });
+  const end = (usage: object) => {
+    out.enqueue(new TextEncoder().encode(piece({ choices: [], usage })));
+    out.close();
+  };
+  return { response: new Response(body), end };
+}
+
+const desks: SpendDesk[] = [];
+afterEach(() => desks.splice(0).forEach((desk) => desk.close()));
+
+/** A gate before a stand-in provider, and a desk with this much to spend. */
+function lab(
+  limit: number,
+  provider: (url: string) => Response | Promise<Response>,
+  changed = () => {},
+) {
+  const refused: string[] = [];
+  const sent: string[] = [];
+  let looked = 0;
+  const desk: SpendDesk = spendDesk({
+    left: () => {
+      looked++;
+      const { openaiUsd, otherUsd } = desk.held();
+      return limit - desk.spent.openaiUsd - desk.spent.otherUsd - openaiUsd - otherUsd;
+    },
+    changed,
+    refused: (why) => refused.push(why),
+  });
+  desks.push(desk);
+  const inner = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith(desk.url)) return fetch(input, init);
+    sent.push(url);
+    return provider(url);
+  }) as typeof fetch;
+  return { desk, refused, sent, ask: gated(inner, desk.url), looked: () => looked };
+}
+
+test("an answer is booked at what the provider says it used", async () => {
+  const { desk, ask } = lab(1, () =>
+    answered({
+      prompt_tokens: 100_000,
+      completion_tokens: 1_000,
+      prompt_tokens_details: { cached_tokens: 40_000 },
+    }),
+  );
+
+  const response = await ask(BRAIN, chat());
+
+  expect(await response.text()).toContain("[DONE]");
+  expect(desk.spent.otherUsd).toBeCloseTo(price(60_000, 1_000, 40_000), 8);
+  expect(desk.held().otherUsd).toBe(0);
+});
+
+test("a request that can cost more than is left does not go out", async () => {
+  const { desk, refused, sent, ask } = lab(MOST / 2, () => answered({}));
+
+  const response = await ask(BRAIN, chat());
+
+  expect(response.status).toBe(402);
+  expect(sent).toEqual([]);
+  expect(refused).toEqual([expect.stringContaining("more than the limit leaves")]);
+  expect(desk.spent.otherUsd).toBe(0);
+});
+
+test("a request waits for one under way, and goes out once that one's real cost is known", async () => {
+  const first = answering();
+  let calls = 0;
+  const { desk, sent, ask, looked } = lab(MOST * 1.5, () =>
+    calls++ ? answered({ prompt_tokens: 10, completion_tokens: 10 }) : first.response,
+  );
+
+  const one = await ask(BRAIN, chat());
+  const two = ask(BRAIN, chat());
+  await until(() => looked() > 1, "the second request to wait at the desk");
+  expect(sent).toHaveLength(1);
+  expect(desk.held().otherUsd).toBeCloseTo(MOST, 8);
+
+  first.end({ prompt_tokens: 10, completion_tokens: 10 });
+  await one.text();
+  await (await two).text();
+
+  expect(sent).toHaveLength(2);
+  expect(desk.spent.otherUsd).toBeCloseTo(2 * price(10, 10), 8);
+});
+
+test("an answer broken off stands at the most it could cost", async () => {
+  const { desk, ask } = lab(1, () => answering().response);
+
+  const response = await ask(BRAIN, chat());
+  const reader = response.body!.getReader();
+  await reader.read();
+  await reader.cancel();
+
+  expect(desk.spent.otherUsd).toBeCloseTo(MOST, 8);
+});
+
+test("a request the provider refuses costs nothing, one that got lost the most it could", async () => {
+  let calls = 0;
+  const { desk, ask } = lab(1, () => {
+    if (calls++) throw new Error("The connection dropped");
+    return new Response("Busy", { status: 503 });
+  });
+
+  expect((await ask(BRAIN, chat())).status).toBe(503);
+  expect(desk.spent.otherUsd).toBe(0);
+  await expect(ask(BRAIN, chat())).rejects.toThrow("The connection dropped");
+  expect(desk.spent.otherUsd).toBeCloseTo(MOST, 8);
+});
+
+test("what has no price or no cap does not go out", async () => {
+  const { refused, sent, ask } = lab(1, () => answered({}));
+  const searching = {
+    method: "POST",
+    body: JSON.stringify({
+      model: "gpt-5.4-mini",
+      max_output_tokens: 500,
+      tools: [{ type: "web_search" }],
+    }),
+  };
+
+  for (const [url, request] of [
+    [BRAIN, chat({ max_tokens: undefined })],
+    [BRAIN, chat({ model: "a-model-nobody-priced" })],
+    ["https://models.invalid/v1/chat/completions", chat()],
+    ["https://api.openai.com/v1/responses", searching],
+  ] as const)
+    expect((await ask(url, request)).status).toBe(402);
+
+  expect(sent).toEqual([]);
+  expect(refused).toEqual([
+    expect.stringContaining("no cap on its answer"),
+    expect.stringContaining("No price"),
+    expect.stringContaining("No price for a model at models.invalid"),
+    expect.stringContaining("no cap on its searches"),
+  ]);
+});
+
+test("what costs nothing by the token is not asked about", async () => {
+  const { refused, sent, ask, looked } = lab(0, () => new Response("fine"));
+  const free = [
+    ["http://127.0.0.1:1/anything", chat()],
+    ["https://api.openai.com/v1/live/sessions", chat()],
+    ["https://api.openai.com/v1/models", { method: "GET" }],
+    ["https://hooks.invalid/event", { method: "POST", body: "{}" }],
+  ] as const;
+
+  for (const [url, request] of free) expect((await ask(url, request)).status).toBe(200);
+
+  expect(sent).toHaveLength(free.length);
+  expect([looked(), refused.length]).toEqual([0, 0]);
+});
+
+test("once shut, the desk lets nothing more go out", async () => {
+  const { desk, sent, ask } = lab(1, () => answered({}));
+  desk.shut("The run was cut short");
+
+  const response = await ask(BRAIN, chat());
+
+  expect(response.status).toBe(402);
+  expect(await response.text()).toContain("The run was cut short");
+  expect(sent).toEqual([]);
+});
+
+test("a desk that cannot keep its books lets nothing go out", async () => {
+  const { refused, sent, ask } = lab(
+    1,
+    () => answered({}),
+    () => {
+      throw new Error("The record is locked");
+    },
+  );
+
+  expect((await ask(BRAIN, chat())).status).toBe(402);
+  expect(sent).toEqual([]);
+  expect(refused).toEqual([expect.stringContaining("The record is locked")]);
+});
+
+test("a daemon started with a desk's address asks there before it sends", async () => {
+  const { desk, refused } = lab(0, () => answered({}));
+  // A host that resolves nowhere, so that a gate that is not there reaches no service.
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--preload",
+      join(import.meta.dir, "lab-spend-gate.ts"),
+      "--eval",
+      `const response = await fetch("https://models.invalid/v1/responses", {
+         method: "POST", body: JSON.stringify({ model: "invented", max_output_tokens: 1 }) });
+       console.log(response.status);`,
+    ],
+    { env: { PATH: process.env.PATH, OVERSEER_LAB_SPEND_URL: desk.url }, stdout: "pipe" },
+  );
+
+  expect(await new Response(child.stdout).text()).toBe("402\n");
+  expect(refused).toEqual([expect.stringContaining("models.invalid")]);
+});
