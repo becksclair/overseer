@@ -326,9 +326,14 @@ export type OperatorSkillExecutionOverride = Readonly<{
 export type VoiceRecall = {
   isCurrent: () => boolean;
   turns: readonly VoiceQuote[];
+  /** Reads them again, for when they are no longer current. */
+  again: () => Promise<VoiceRecall | undefined>;
 };
 export type VoiceQuote = {
-  pointerId: string;
+  /** The call it is from, unless that is the one that asks. */
+  pointerId?: string;
+  /** Said in the call that asks, after everything from the earlier one. */
+  fromThisCall?: true;
   createdAt: string;
   text: string;
   /** The owner said something after this that is kept out of memory, and it may correct it. */

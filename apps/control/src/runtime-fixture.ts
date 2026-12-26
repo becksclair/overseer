@@ -550,6 +550,7 @@ export class FakeOpenAiRealtime {
     brief: string;
     sources?: Sources;
     isCurrent?: () => boolean;
+    onSent?: () => void;
   }> = [];
 
   addBackground(input: { voiceSessionId: string; providerSessionId: string; brief: string }) {

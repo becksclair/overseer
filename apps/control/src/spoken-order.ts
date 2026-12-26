@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { voiceTurnLeg, type EventEnvelope } from "@overseer/protocol";
+import type { Cleared } from "./call-limits.ts";
 import { tableExists } from "./main-conversation.ts";
 
 type Recorded = Pick<EventEnvelope, "eventId" | "sequence" | "createdAt">;
@@ -54,6 +55,42 @@ function readLeg(database: Database, sessionId: string, id: string): Leg | null 
     ...turns.map(({ eventId, createdAt }) => Date.parse(createdAt) - startOf(eventId)),
   );
   return { ...times, firstLater, zeroMs };
+}
+
+/**
+ * Which of these turns are the last of the owner's words before some that no model is shown. Whoever
+ * reads such a turn has to know, as what is missing can correct it.
+ */
+export function ownerTurnsBeforeHidden(
+  database: Database,
+  sessionId: string,
+  turnIds: Iterable<string>,
+  cleared?: Pick<Cleared, "hides">,
+): ReadonlySet<string> {
+  const rows = database
+    .query<Recorded & { type: string; isHidden: number }, [string]>(`
+      SELECT event_id AS eventId, sequence, created_at AS createdAt, event_type AS type,
+        json_extract(envelope_json, '$.ingestionPolicy') IS 'exclude' AS isHidden
+      FROM session_events
+      WHERE session_id = ? AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+      ORDER BY sequence DESC
+    `)
+    .iterate(sessionId);
+  const found = new Set<string>();
+  const waiting = new Set(turnIds);
+  let isLaterHidden = false;
+  for (const row of inSpokenOrder(database, sessionId, rows)) {
+    if (waiting.size === 0) break;
+    const { eventId } = row;
+    const isAsked = waiting.delete(eventId);
+    if (row.type !== "UserTurnFinal" || cleared?.hides(row)) continue;
+    if (row.isHidden) isLaterHidden ||= voiceTurnLeg(eventId) !== undefined;
+    else {
+      if (isAsked && isLaterHidden) found.add(eventId);
+      isLaterHidden = false;
+    }
+  }
+  return found;
 }
 
 /**

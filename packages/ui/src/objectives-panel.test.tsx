@@ -11,7 +11,7 @@ import {
   SHOWN_AT,
 } from "./objectives-panel-fixture.ts";
 import type { ObjectivesPanelApi } from "./objectives-api.ts";
-import { everyText, nextCheckText, when } from "./objective-words.ts";
+import { everyText, nextCheckText, sourcesText, when } from "./objective-words.ts";
 import { ObjectivesPanel } from "./objectives-panel.tsx";
 import { SelectField } from "./select-field.tsx";
 
@@ -31,6 +31,14 @@ type View = ReturnType<typeof mount>;
 const scene = (name: keyof typeof objectiveScenes) =>
   mount({}, { initialDetail: objectiveScenes[name] });
 const plain = (view: View) => view.markup().replaceAll("<!-- -->", "");
+
+test("evidence from a memory that someone else wrote is not called the owner's memory", () => {
+  // As it is stored, so that an older version can read it.
+  const sources = [{ kind: "memory" as const }, { kind: "memory" as const, name: "Morgan" }];
+  expect(sourcesText({ sources })).toBe("Memory, Someone else: Morgan");
+  // Nobody recorded who it was.
+  expect(sourcesText({ sources: [{ kind: "memory", name: "someone else" }] })).toBe("Someone else");
+});
 
 /** Presses the button with this text and waits for the answer. */
 async function press(view: View, text: string) {

@@ -1,4 +1,4 @@
-import { inSpokenOrder } from "./spoken-order.ts";
+import { inSpokenOrder, ownerTurnsBeforeHidden } from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
 import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
 import { Database } from "bun:sqlite";
@@ -574,7 +574,7 @@ function fitTranscriptTail(
   const fitted: TaskSteerTranscriptTail["items"] = [];
   let includedUtf8Bytes = 0;
   let truncatedItems = older;
-  for (const [index, { role, text: said }] of newestFirst.entries()) {
+  for (const [index, { text: said, ...item }] of newestFirst.entries()) {
     const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
     if (remaining <= 0) {
       truncatedItems += newestFirst.length - index;
@@ -583,7 +583,7 @@ function fitTranscriptTail(
     const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
     const text = truncateUtf8(said, limit);
     if (text !== said) truncatedItems += 1;
-    fitted.push({ role, text });
+    fitted.push({ ...item, text });
     includedUtf8Bytes += utf8Bytes(text);
     if (
       includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
@@ -7864,6 +7864,8 @@ export class Ledger {
     sessionId: string,
     turns: readonly Turn[],
     { older, callId }: TailPick,
+    /** Turns of the owner with later words that are not shown. */
+    marked?: ReadonlySet<string>,
   ): TaskSteerTranscriptTail {
     const hidden = new Set(
       turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
@@ -7872,6 +7874,7 @@ export class Ledger {
       turns.map((event) => ({
         role: event.type === "UserTurnFinal" ? "user" : "assistant",
         text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
+        ...(marked?.has(event.eventId) && { laterWordsNotShown: true as const }),
       })),
       older,
     );
@@ -7929,7 +7932,8 @@ export class Ledger {
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
-    return this.readTailInside(task.sessionId, turns, from);
+    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, cleared);
+    return this.readTailInside(task.sessionId, turns, from, marked);
   }
 
   /**

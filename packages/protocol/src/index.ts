@@ -904,6 +904,11 @@ const taskSteerTranscriptTailItemSchema = z
   .object({
     role: z.enum(["user", "assistant"]),
     text: z.string(),
+    /**
+     * The owner said something after this that is kept out of memory, and it may correct it. Never
+     * stored, because an older version could not read that.
+     */
+    laterWordsNotShown: z.literal(true).optional(),
   })
   .strict();
 

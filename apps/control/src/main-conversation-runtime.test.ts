@@ -61,8 +61,9 @@ let operators: ReturnType<typeof managerFor>;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
 let memories: HindsightBackgroundItem[];
+let grant = 0;
 /** Runs while the briefing of a call waits for what she recalls. */
-let onRecall: () => void;
+let onRecall: (query: string) => void;
 const sockets: Inbox[] = [];
 
 beforeEach(async () => {
@@ -71,6 +72,7 @@ beforeEach(async () => {
   realtime = Object.assign(new FakeOpenAiRealtime(), { recordCallsEnabled: true });
   tools = undefined;
   memories = [];
+  grant = 0;
   onRecall = () => {};
   const excluded = new Set<string>();
   operator = new (class extends FakeOperator {
@@ -90,9 +92,12 @@ beforeEach(async () => {
     hindsight: {
       bind: () => undefined,
       spoke() {},
-      recallBackground: async () => {
-        onRecall();
+      recallBackground: async (query: string) => {
+        onRecall(query);
         return memories;
+      },
+      get recallGrant() {
+        return grant;
       },
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
@@ -831,6 +836,44 @@ test("what she said from a camera stays in the owner's history and reaches no la
   expect(JSON.stringify(action)).not.toContain("submarine");
 });
 
+test("a request and a look at the call say where words of the owner are not shown", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  startSession(ledger, "friday");
+  await say("user", "The mural paint is in locker lilac.", 1_000, []);
+  await say("assistant", "Lilac, noted.", 1_500, []);
+  const hidden = { ...call, role: "user" as const, visual: true, sources: [] };
+  await runtime.recordVoiceTurn({ ...hidden, text: "Look, it is in nine.", startMs: 2_000 });
+  await runtime.recordVoiceTurn({ ...hidden, text: "And the brush too.", startMs: 2_500 });
+  await say("user", "Thank you.", 3_000, []);
+
+  typeRequest(connectionEpoch);
+  await until(() => operator.actions.length > 0);
+  const [action] = operator.actions;
+  expect(action!.kind === "prompt" && action!.transcriptTail?.items).toEqual([
+    { role: "user", text: "The mural paint is in locker lilac.", laterWordsNotShown: true },
+    { role: "assistant", text: "Lilac, noted." },
+    { role: "user", text: "Thank you." },
+  ]);
+  // An older version could not read a stored request that says so.
+  const stored = ledger.database
+    .query<{ tail: string }, []>("SELECT transcript_tail_json AS tail FROM task_dispatches")
+    .get()!;
+  expect(stored.tail).not.toContain("laterWordsNotShown");
+
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  const { pointerId } = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  for (const reader of ["voice-1", "friday"]) {
+    const opened = JSON.stringify(await pointerTools(ledger, reader).peek(pointerId));
+    expect(opened).toContain(
+      "user: The mural paint is in locker lilac. (The owner said something after this that is not shown here.)",
+    );
+    expect(opened).not.toMatch(/nine|brush/u);
+    // Nothing tells how much it was, or marks what has nothing after it.
+    expect(opened.match(/not shown here/gu)).toHaveLength(1);
+  }
+});
+
 /** Hangs up after the look, and connects the next call. */
 async function callAgain(start: Record<string, unknown> = {}) {
   await openAiCall(runtime, "DELETE", { connectionEpoch: await lookAtTheCamera() });
@@ -1496,3 +1539,41 @@ test("what a call looked up stays with it through a compaction, so a long memory
   expect(told[2]).toContain("On page 199 she wrote");
   for (const brief of told.slice(3)) expect(brief).not.toContain("she wrote");
 });
+
+test.each(["a Reset", "a change of what may be recalled"])(
+  "a memory that %s kept from a call can still be told, and one that is on its way is told once",
+  async (dropped) => {
+    const connectionEpoch = await connect("voice-1");
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    const ferry = { text: "The ferry to Cadiz leaves at seven.", domain: "private:kate" };
+    /** What a look-up brings. Something in it is always new. */
+    const lookUp = async (index: number) => {
+      const before = realtime.backgrounds.length;
+      const letter = { text: `Letter ${index} has come.`, domain: "private:kate" };
+      // Not for the briefing, which a Reset has read again.
+      onRecall = (query) => (memories = query.includes("ferry") ? [ferry, letter] : []);
+      hear(`When does the ferry leave, and what is in letter ${index}?`);
+      const found = () =>
+        realtime.backgrounds
+          .slice(before)
+          .find(({ brief }) => brief.startsWith("Recalled memories"));
+      await until(() => found() !== undefined);
+      return found()!;
+    };
+
+    const first = await lookUp(1);
+    expect(first.brief).toContain("The ferry");
+    // It waits while she speaks, and is not found a second time meanwhile.
+    expect((await lookUp(2)).brief).not.toContain("The ferry");
+
+    if (dropped === "a Reset") {
+      sockets.at(-1)!.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+      await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+    } else grant += 1;
+    expect(first.isCurrent!()).toBe(false);
+    const again = await lookUp(3);
+    expect(again.brief).toContain("The ferry");
+    again.onSent!();
+    expect((await lookUp(4)).brief).not.toContain("The ferry");
+  },
+);
