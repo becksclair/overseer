@@ -37,6 +37,12 @@ export type UnheardAnswer = {
   isRefused?: true;
   /** The turn of theirs in which the judge was asked a last time whether she told it. */
   askedIn?: object;
+  /**
+   * On one reading of the call she had more likely told it than not. The same words are judged with
+   * less certainty as other talk follows them, but what was said once stays said: no later reading
+   * makes it unheard. It can still turn out to be told.
+   */
+  isLikelyTold?: true;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
   /** How often she was told that it is open. */
@@ -205,7 +211,7 @@ export class UnheardAnswers {
         (answer.turns ?? 0) <= visible &&
         (at === "turn"
           ? (answer.notes ?? 0) < maxNotes(answer)
-          : !answer.isRaised && answer.sources !== "kept-out") &&
+          : !answer.isRaised && !answer.isLikelyTold && answer.sources !== "kept-out") &&
         !answer.isLeftToHer &&
         !answer.isPassing &&
         !isAnswered(answer),
@@ -218,6 +224,12 @@ export class UnheardAnswers {
    */
   has(answer: UnheardAnswer): boolean {
     return [...this.#answers.values()].includes(answer) && !isAnswered(answer) && !answer.isRefused;
+  }
+
+  /** They have probably heard it. It stays open, and nothing calls it unheard any more. */
+  leansTold(answer: UnheardAnswer): void {
+    answer.isLikelyTold = true;
+    if (answer.result) answer.result.isUnheard = false;
   }
 
   /** They have heard it, or need no word of it. */

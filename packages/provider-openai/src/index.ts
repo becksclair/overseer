@@ -1402,7 +1402,7 @@ const clip = (text: string, limit: number, more: string) =>
 
 /** What came of asking which answers the owner has not heard. */
 type Judged = {
-  unheard: ReadonlyArray<{ answer: UnheardAnswer; verdict: HeardVerdict }>;
+  unheard: ReadonlyArray<{ answer: UnheardAnswer; verdict: HeardVerdict; isUnclear: boolean }>;
   /** In a silence, whether they would not mind her beginning to speak. */
   mayBegin: boolean;
 };
@@ -4120,18 +4120,29 @@ export class OpenAiLiveGateway {
     { unheard }: Judged,
     kind: "thinking" | "commentary",
   ): void {
-    const { notHeardYet } = openAiPrompts(call.locale).functionOutput;
-    const those = (wanted: HeardVerdict) =>
-      unheard.filter(({ verdict }) => verdict === wanted).map(({ answer }) => answer);
-    const minor = those("minor");
-    const news = minor.filter(({ isNoted }) => !isNoted);
-    if (!news.length || this.noteAnswers(call, "thinking", news, notHeardYet))
-      for (const answer of minor) answer.isLeftToHer = true;
-    const awaited = those("awaited");
-    if (!awaited.length || !this.noteAnswers(call, kind, awaited, notHeardYet)) return;
-    for (const answer of awaited) {
-      if (kind === "commentary") answer.isRaised = true;
-      else answer.notes = (answer.notes ?? 0) + 1;
+    const { notHeardYet, maybeNotHeard } = openAiPrompts(call.locale).functionOutput;
+    const isSureOfOne = unheard.some(
+      ({ verdict, isUnclear }) => verdict === "awaited" && !isUnclear,
+    );
+    // What is not established is not told to her as a fact. The sure ones come last, so that one
+    // silence brings up both with one cue.
+    for (const isUnclear of [true, false]) {
+      const wording = isUnclear ? maybeNotHeard : notHeardYet;
+      const those = (wanted: HeardVerdict) =>
+        unheard
+          .filter((judged) => judged.verdict === wanted && judged.isUnclear === isUnclear)
+          .map(({ answer }) => answer);
+      const minor = those("minor");
+      const news = minor.filter(({ isNoted }) => !isNoted);
+      if (!news.length || this.noteAnswers(call, "thinking", news, wording))
+        for (const answer of minor) answer.isLeftToHer = true;
+      const awaited = those("awaited");
+      const as = isUnclear && isSureOfOne ? "thinking" : kind;
+      if (!awaited.length || !this.noteAnswers(call, as, awaited, wording)) continue;
+      for (const answer of awaited) {
+        if (kind === "commentary") answer.isRaised = true;
+        else answer.notes = (answer.notes ?? 0) + 1;
+      }
     }
   }
 
@@ -4159,7 +4170,7 @@ export class OpenAiLiveGateway {
     if (!this.opts.judgeHeard || !asked.length) return NOTHING_JUDGED;
     const started = Date.now();
     try {
-      const { verdicts, mayBegin } = await this.opts.judgeHeard(
+      const { verdicts, isUnclear, mayBegin } = await this.opts.judgeHeard(
         {
           dialogue: recent.filter(isKept).map(({ role, text }) => ({ role, text })),
           results: asked.map(({ result }) => result),
@@ -4170,6 +4181,7 @@ export class OpenAiLiveGateway {
       this.diagnose(call, "unheard", {
         at,
         verdicts,
+        isUnclear,
         mayBegin,
         notAsked: answers.length - asked.length,
         latencyMs: Date.now() - started,
@@ -4177,8 +4189,10 @@ export class OpenAiLiveGateway {
       const unheard = asked.flatMap(({ answer }, index) => {
         const verdict = verdicts[index];
         if (!verdict || !call.unheard.has(answer)) return [];
-        if (verdict !== "told") return [{ answer, verdict }];
-        call.unheard.settle(answer);
+        if (verdict === "told") call.unheard.settle(answer);
+        else if (verdict === "likely_told") call.unheard.leansTold(answer);
+        else if (!answer.isLikelyTold)
+          return [{ answer, verdict, isUnclear: isUnclear?.[index] === true }];
         return [];
       });
       return { unheard, mayBegin };

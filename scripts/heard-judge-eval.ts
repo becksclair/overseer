@@ -24,7 +24,19 @@
  * Of the silences, she would have broken none of 12 and then 1 of 9 that she should not have, and
  * kept 1 of 40 and then 0 of 18 that she could have broken.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen] [--limit 0.01] [--price]
+ * The `later` part was asked when she had been told that they had not heard a result which she had
+ * told in full. The judge had read her words each time, with 0.78, 0.78, 0.69 and 0.39 for closed
+ * as the talk went on. A result that was more likely told than not on one reading is no longer
+ * called unheard on a later one, and what is unclear is not told to her as a fact. One run:
+ *
+ *                      closed          right   unsure   perhaps repeated   lost
+ *   told (6)           0.43 to 0.88    2       2        2                  0
+ *   not all told (4)   0.11 to 0.38    4       0        -                  0
+ *
+ * One of the two is the last of four readings of the same words, at 0.50. The first had 0.77, so on
+ * a call nothing is said of it. The other is a result that only told her where the answer was.
+ *
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later] [--limit 0.01] [--price]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
@@ -96,12 +108,13 @@ if (import.meta.main) {
       if (!release) throw new Error(meter.refusal());
       given = [];
       const started = performance.now();
-      const { verdicts, mayBegin } = await judge({
+      const { verdicts, isUnclear, mayBegin } = await judge({
         dialogue,
         results: results.map(({ text, request }) =>
           forJudge({ about: text, sources: request ? "kept-out" : [], request })!,
         ),
-        isSilent: true,
+        // The readings of the recorded calls came after a turn of theirs.
+        isSilent: group !== "later",
       });
       took.push(performance.now() - started);
       release();
@@ -120,14 +133,18 @@ if (import.meta.main) {
       results.forEach(({ stands }, index) => {
         const verdict = verdicts[index];
         const effect =
-          verdict === undefined
+          verdict === undefined || verdict === "likely_told"
             ? "unsure"
             : verdict === stands
-              ? "right"
+              ? stands !== "told" && isUnclear?.[index]
+                ? "right, but unclear"
+                : "right"
               : verdict === "told"
                 ? "LOST"
                 : stands === "told"
-                  ? "REPEATED"
+                  ? isUnclear?.[index]
+                    ? "perhaps repeated"
+                    : "REPEATED"
                   : "open, but as the other kind";
         judged.push({ group, stands, effect });
         console.log(
@@ -137,7 +154,15 @@ if (import.meta.main) {
     }
     count(
       judged.map(({ group, stands, effect }) => [`${group} ${stands}`, effect]),
-      ["right", "unsure", "LOST", "REPEATED", "open, but as the other kind"],
+      [
+        "right",
+        "right, but unclear",
+        "unsure",
+        "LOST",
+        "perhaps repeated",
+        "REPEATED",
+        "open, but as the other kind",
+      ],
     );
     count(
       moments.map(({ group, moment, effect }) => [`${group} ${moment}`, effect]),
