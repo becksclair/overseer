@@ -27,7 +27,7 @@ useBrainDaemon();
 
 const NOT_EMPTY = "What is there is unknown here, not empty.";
 const NOTES_BY_WORKER =
-  "The owner's notes are files on the computer Overseer runs on, and any grocery or shopping list is among them. This turn has no tool that searches them, but a general worker started with spawn_agent can.";
+  "The owner's notes are files on the computer Overseer runs on. This turn has no tool that searches them, but a general worker started with spawn_agent can. A grocery or shopping list kept for Overseer is Groceries.md or Shopping.md there.";
 
 const reading = (name: string) => ({
   bind: () => ({
@@ -106,6 +106,9 @@ function workers(ledger: Ledger, directory: string, notesFolder?: string) {
   });
 }
 
+const BACK = "This turn has tools, loaded or deferred, for the owner's calendar, mail, and notes.";
+const factsOf = (deviceContext: string) => deviceContext.split("\n\n").slice(1).join("\n\n");
+
 /** Types one request and returns what the Brain was told about the turn it runs in. */
 async function typed(
   asker: "phone" | "desktop",
@@ -127,7 +130,7 @@ async function typed(
     await until(() => outcomes(ledger, "chat").length === 1);
     const { deviceContext, tools, userTexts } = fixture.requests[0]!;
     expect(userTexts).toEqual(["Am I free this afternoon?"]);
-    return { tools, facts: deviceContext.split("\n\n").slice(1).join("\n\n") };
+    return { tools, facts: factsOf(deviceContext) };
   } finally {
     control.close();
     await runtime.close();
@@ -157,6 +160,12 @@ describe("what a turn knows about the sources it has", () => {
     const { facts } = await typed("phone", { without: ["workers"] });
     expect(facts).toContain("for the owner's calendar, mail, or notes.");
     expect(facts).not.toContain("spawn_agent");
+  });
+
+  test("without a notes folder it is not sent to a worker for notes", async () => {
+    const { facts } = await typed("phone", { without: ["notes"] });
+    expect(facts).toContain("for the owner's calendar, mail, or notes.");
+    expect(facts).not.toMatch(/files on the computer|Groceries/u);
   });
 
   test("an enabled plugin that reads a source is named with it", async () => {
@@ -203,6 +212,44 @@ describe("what a turn knows about the sources it has", () => {
         ].join(" "),
       );
     } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a source that is back is mentioned once, also after a restart", async () => {
+    const { fixture, ledger, open } = await daemon("desktop");
+    const first = await open();
+    const before = await connect(first.runtime.port!, "chat", { type: "start", owner: "desktop" });
+    before.close();
+    await first.runtime.close();
+    ledger.commitCommand(task("chat", before.epoch, "away", "Am I free this afternoon?"));
+
+    // The first turn runs without the app, so it lacks everything.
+    const second = await open();
+    await until(() => outcomes(ledger, "chat").length === 1);
+    let { runtime } = second;
+    let control = await connect(runtime.port!, "chat");
+    const ask = async (id: string) => {
+      const count = outcomes(ledger, "chat").length;
+      control.send(task("chat", control.epoch, id, `Question ${id}`));
+      await until(() => outcomes(ledger, "chat").length === count + 1);
+      return factsOf(fixture.requests.at(-1)!.deviceContext);
+    };
+    try {
+      expect(factsOf(fixture.requests[0]!.deviceContext)).toContain("This turn has no tools");
+      expect(await ask("back")).toBe(BACK);
+      expect(await ask("still")).toBe("");
+
+      // A new daemon does not know what the turns before it were told.
+      control.close();
+      await runtime.close();
+      ({ runtime } = await open());
+      control = await connect(runtime.port!, "chat");
+      expect(await ask("restarted")).toBe(BACK);
+      expect(await ask("later")).toBe("");
+    } finally {
+      control.close();
       await runtime.close();
       ledger.close();
     }

@@ -739,6 +739,9 @@ function errandLines(source: AmbientSource, items: readonly AmbientItem[]): Brie
   }));
 }
 
+/** The notes that hold the owner's errands. */
+export const errandNotes = { groceries: "Groceries.md", shopping: "Shopping.md" } as const;
+
 const localNotes = {
   reference: {
     path: "",
@@ -752,12 +755,12 @@ const localNotes = {
     fixture: "homeText",
   },
   groceries: {
-    path: "Groceries.md",
+    path: errandNotes.groceries,
     summarize: (text: string) => openErrands(text, "Groceries"),
     fixture: "groceriesText",
   },
   shopping: {
-    path: "Shopping.md",
+    path: errandNotes.shopping,
     summarize: (text: string) => openErrands(text, "Shopping"),
     fixture: "shoppingText",
   },

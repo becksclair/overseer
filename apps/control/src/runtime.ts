@@ -284,7 +284,7 @@ import {
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-import { sourceFacts } from "./source-facts.ts";
+import { missingSources, OWNER_SOURCES, sourceFacts, type OwnerSource } from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -3590,6 +3590,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
+  /** By session, what the last turn of its Brain thread had no tool for. Lost with the daemon. */
+  const lackedSources = new Map<string, { generation: number; sources: readonly OwnerSource[] }>();
   /** What a turn of the owner's own conversation can look at with the tools it was given. */
   const turnSourceFacts = (
     sessionId: string,
@@ -3602,8 +3604,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isDesktopChat =
       trigger !== "read-only" && latestSessionOwner(ledger.database, sessionId) === "desktop";
     const isAway = !service.currentDaemonToolContext(sessionId);
-    return sourceFacts({
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!generation) return;
+    const last = lackedSources.get(sessionId);
+    const scope = { voiceSessionId: sessionId, threadGeneration: generation };
+    const text = sourceFacts({
       tools,
+      lackedBefore:
+        last?.generation === generation
+          ? last.sources
+          : ledger.brainTranscripts.hasTurns(scope)
+            ? OWNER_SOURCES
+            : [],
       connected: {
         calendar: !!options.googleCalendarRead,
         mail: !!options.fastmailRead,
@@ -3618,6 +3630,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceAnswersCalendar: complete.includes("deviceCalendar"),
       ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
     });
+    return {
+      text,
+      accepted: () =>
+        void lackedSources.set(sessionId, { generation, sources: missingSources(tools) }),
+    };
   };
 
   const assertOpenAiCall = (call: FunctionCall) => {
@@ -4217,6 +4234,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const event of committed.events) service.publish(event);
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
+      lackedSources.delete(sessionId);
       openAiConnections.get(sessionId)?.ambient?.slots.close();
       lastCall.day.clear();
       openAiConnections.delete(sessionId);
@@ -5208,10 +5226,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? turnSourceFacts(claimed.sessionId, bound, effectiveTrigger)
                   : undefined;
               const action =
-                facts && cued.kind === "prompt"
+                facts?.text && cued.kind === "prompt"
                   ? {
                       ...cued,
-                      deviceContext: [cued.deviceContext, facts].filter(Boolean).join("\n\n"),
+                      deviceContext: [cued.deviceContext, facts.text].filter(Boolean).join("\n\n"),
                     }
                   : cued;
               const sent = action.kind === "prompt" ? action : undefined;
@@ -5240,7 +5258,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   },
                 }),
               });
-              if (result.kind === "accepted") news?.accepted(cued.commandId);
+              if (result.kind === "accepted") {
+                news?.accepted(cued.commandId);
+                facts?.accepted();
+              }
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });

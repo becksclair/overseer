@@ -3,6 +3,7 @@ import type { AmbientSource } from "./ambient-context.ts";
 import { SPAWN_AGENT_TOOL_NAME } from "./brain-subagents.ts";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import { ambientKinds, pluginSources } from "./source-labels.ts";
 
@@ -12,8 +13,12 @@ const READERS = {
   mail: fastmailReadToolName,
   notes: obsidianFindNotesToolName,
 } as const satisfies Partial<Record<SourceKind, string>>;
-type OwnerSource = keyof typeof READERS;
-const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
+export type OwnerSource = keyof typeof READERS;
+export const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
+
+/** The sources that a turn has no tool of its own for. */
+export const missingSources = (tools: ReadonlySet<string>) =>
+  OWNER_SOURCES.filter((source) => !tools.has(READERS[source]));
 
 export type TurnSources = {
   /** Every tool bound to the turn, also those that wait behind a search. */
@@ -22,7 +27,12 @@ export type TurnSources = {
   connected: Readonly<Record<OwnerSource, boolean>>;
   /** Whether a general worker that the turn starts can read the owner's notes. */
   workerReadsNotes: boolean;
-  /** Whether the owner's errand lists are read from the notes. */
+  /**
+   * What the last turn of this thread lacked. It said so, and that stays in the history. All of
+   * them if nobody knows.
+   */
+  lackedBefore: readonly OwnerSource[];
+  /** Whether Overseer reads the owner's errand lists from the notes. */
   listsInNotes: boolean;
   enabledPlugins: readonly string[];
   /** What the voice assistant of the call that is under way was given. */
@@ -41,18 +51,19 @@ const or = new Intl.ListFormat("en", { type: "disjunction" });
 
 /**
  * What a turn can and cannot look at, so that a source out of its reach is not taken for an empty
- * one. Facts only. Undefined if it can look at all of them.
+ * one. Facts only. Undefined if it can look at all of them and the turn before could too.
  */
 export function sourceFacts(turn: TurnSources): string | undefined {
   const { tools, connected } = turn;
   const mayStartWorker = tools.has(SPAWN_AGENT_TOOL_NAME);
-  const missing = OWNER_SOURCES.filter((source) => !tools.has(READERS[source]));
+  const missing = missingSources(tools);
   const notesByWorker = missing.includes("notes") && mayStartWorker && turn.workerReadsNotes;
   const unseen = missing.filter(
     (source) =>
       !(source === "notes" && notesByWorker) &&
       !(source === "calendar" && turn.voiceAnswersCalendar),
   );
+  const back = turn.lackedBefore.filter((source) => !missing.includes(source));
   const facts: string[] = [];
 
   if (unseen.length)
@@ -62,6 +73,9 @@ export function sourceFacts(turn: TurnSources): string | undefined {
         : `This turn has no tools, so it cannot look at the owner's ${or.format(unseen)}.`,
       "What is there is unknown here, not empty.",
     );
+
+  if (back.length)
+    facts.push(`This turn has tools, loaded or deferred, for the owner's ${and.format(back)}.`);
 
   const told = new Set(turn.voiceHas.flatMap(ambientKinds));
   const heard = unseen.filter((source) => told.has(source));
@@ -89,7 +103,12 @@ export function sourceFacts(turn: TurnSources): string | undefined {
 
   if (notesByWorker)
     facts.push(
-      `The owner's notes are files on the computer Overseer runs on${turn.listsInNotes ? ", and any grocery or shopping list is among them" : ""}. This turn has no tool that searches them, but a general worker started with ${SPAWN_AGENT_TOOL_NAME} can.`,
+      `The owner's notes are files on the computer Overseer runs on. This turn has no tool that searches them, but a general worker started with ${SPAWN_AGENT_TOOL_NAME} can.`,
+      ...(turn.listsInNotes
+        ? [
+            `A grocery or shopping list kept for Overseer is ${errandNotes.groceries} or ${errandNotes.shopping} there.`,
+          ]
+        : []),
     );
 
   return facts.length ? facts.join(" ") : undefined;
