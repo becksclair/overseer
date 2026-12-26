@@ -10865,7 +10865,9 @@ export class OpenAiLiveGateway {
     const deliverResult = (summary: string, ending?: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation. The silent
-      // ones look like background, so the last part says that they are the same result.
+      // ones look like background, so the last part says that they are the same result. If it is on
+      // several requests, the last part answers one of them and would hide the others, so then all
+      // are silent, and what makes her speak names the requests.
       const whole = ending ? `${summary}\n\n${ending}` : summary;
       const room =
         byteLength(whole) > APPEND_TOKENS
@@ -10875,7 +10877,10 @@ export class OpenAiLiveGateway {
         ending && byteLength(whole) > room
           ? [...splitText(summary, room), ...splitText(ending, room)]
           : splitText(whole, room);
-      const final = parts.pop()!;
+      const asked = ending || parts.length === 1 ? [] : requestsIn(request, REQUEST_CHARS);
+      const ofAll = asked.length > 1 && outputPrompts.partsBefore(parts.length, asked);
+      const isNamed = ofAll && byteLength(ofAll) <= APPEND_TOKENS;
+      const final = isNamed ? ofAll : parts.pop()!;
       const unread = new Set<string>();
       for (const part of parts) {
         send("thinking", undefined, part, sources);
@@ -10884,7 +10889,7 @@ export class OpenAiLiveGateway {
       send(
         "commentary",
         id,
-        parts.length ? outputPrompts.lastPart(parts.length + 1, final) : final,
+        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final),
         sources,
       );
       const last = appendId("commentary", call.appends);

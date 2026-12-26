@@ -390,6 +390,45 @@ describe("a result that answers several requests", () => {
     );
   });
 
+  describe("too long for one append", () => {
+    const REQUESTS = ["Set a reminder", "Where is the key?", "Write to Nora"];
+    const LONG = `${ALL} ${"Nora likes it short. ".repeat(20)}`.trim();
+    const told = async (input: Parameters<Awaited<ReturnType<typeof call>>["result"]>[2]) => {
+      const c = await call(() => "awaited");
+      await c.result(LONG, 1_000, input);
+      const silent = c.contents("thinking").filter((text) => LONG.includes(text));
+      return { silent, said: c.contents("commentary").at(-1)! };
+    };
+
+    test("is given silently as a whole, and what makes her speak names the requests", async () => {
+      const { silent, said } = await told({ request: REQUESTS.join("\n") });
+      expect(silent.length).toBeGreaterThan(1);
+      expect(silent.join("")).toBe(LONG);
+      expect(said).toContain("(“Set a reminder”; “Where is the key?”; “Write to Nora”)");
+      expect(said).toContain(`It came in ${silent.length} parts`);
+      expect(LONG).not.toContain(said);
+    });
+
+    test.each([
+      ["it is on one request", { request: REQUESTS[0]! }],
+      [
+        "the requests leave no room",
+        { request: "写信给诺拉，请她星期四来。".repeat(8).concat("\n").repeat(3).trim() },
+      ],
+      [
+        "it failed after that",
+        {
+          request: REQUESTS.join("\n"),
+          output: { status: "failed", message: "Offline.", finishedParts: LONG },
+        },
+      ],
+    ])("ends with its last part if %s", async (_, input) => {
+      const { said } = await told(input);
+      expect(said).toContain("are its beginning, not background. Its last part: ");
+      expect(Buffer.byteLength(said)).toBeLessThanOrEqual(500);
+    });
+  });
+
   /** They hear of the plants, and of the key nothing. Of the draft they need no word. */
   async function heardOnce(options: Parameters<typeof call>[1] = {}) {
     const stands = new Map<string, HeardVerdict>([[DRAFT, "minor"]]);

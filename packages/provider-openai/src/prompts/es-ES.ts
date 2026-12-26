@@ -404,6 +404,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     completedRest: (summary) => `El resto del resultado ya está: ${summary}`,
     lastPart: (parts, text) =>
       `Este resultado ha llegado en ${parts} partes, y las notas silenciosas justo anteriores son su comienzo, no contexto aparte. Última parte: ${text}`,
+    partsBefore: (parts, requests) =>
+      `Ha llegado un resultado sobre una o varias de sus peticiones (${each(requests)}). Son ${parts} partes, y son las notas silenciosas justo anteriores. Ninguna es contexto aparte.`,
     cameWhileTalking: (about) => `Esto te ha llegado mientras todavía estaban hablando: «${about}»`,
     notHeardYet: (about) =>
       `Por lo que consta en esta llamada, todavía no te han oído decir esto: «${about}»`,
