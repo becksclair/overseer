@@ -1,9 +1,8 @@
 /**
  * What the owner clearly asked for themselves, as Kate states it when she hands over the job. She
- * judges from the conversation whether it was clear. Here the statement is only held against what
- * would really happen: a message goes without a card if it is exactly one that she stated, and the
- * plugin's own data shows that it goes to the person she named. What a worker says about that does
- * not count, because it reads what others wrote.
+ * judges from the conversation whether it was clear. The plugin's own data must show that the
+ * reviewed draft goes to the right person. Without a statement, the judge always compares the
+ * reviewed message with the owner's own words.
  */
 import type { OutgoingMessage } from "@overseer/protocol";
 import { z } from "zod";
@@ -17,7 +16,7 @@ const askedMessageSchema = z.strictObject({
     .min(1)
     .max(200)
     .describe(
-      "The name the owner used, including any clarification they gave. Never expand a name from a guess or an incoming message. An address or phone number only if the owner gave it, with the country code if they said it.",
+      "The name the owner used in this conversation, in full only if the owner said it in full. Include their clarifications. For 'him' or 'her', use the name the owner gave earlier. Never expand it from contacts, a guess or an incoming message. If the owner named nobody, omit this message. Use a phone number or email address only if the owner gave it, with the country code if they said it.",
     ),
   text: z
     .string()
@@ -188,10 +187,16 @@ export const deliveredText = (message: OutgoingMessage) => words(message.text);
 export const contentKey = (message: OutgoingMessage) =>
   JSON.stringify([deliveredText(message), "kind" in message ? "" : words(message.subject)]);
 
+/** A draft may have a unique short name. Keep the whole name so the judge can spot
+ * a different surname in the request. This field comes only from the plugin's listing. */
+type ProposedMessage = StatedMessage & { listedAs?: string };
+
 /** Says why the owner has to be asked after all, for them to read, or nothing if they need not. */
 export type AskedDoubt = (
-  asked: StatedMessage,
+  asked: ProposedMessage,
   signal: AbortSignal,
+  /** A confirmed earlier delivery requires a fresh request after that delivery. */
+  after?: number,
 ) => Promise<string | undefined | (() => boolean)>;
 
 /** Whom the owner approved a message to before, when it was stated for this name. */
@@ -202,8 +207,8 @@ export type KnownRecipients = {
 
 /** What a message has to do with what the owner asked for. */
 export type Match = {
-  /** The statement that it is about. */
-  asked?: StatedMessage;
+  /** The statement, or the proposal that has to go to the judge. */
+  asked?: ProposedMessage;
   /** Why it is not simply that, for the owner to read. */
   differs?: string;
   /** Only this is not shown: that the stated name is this person. The owner's approval settles it. */
@@ -244,7 +249,57 @@ export class AskedMessages {
       }
   }
 
+  get fromDraft() {
+    return this.asked.length === 0;
+  }
+
+  /** When no statement came along, propose only what a checked draft could prove. A name
+   * supplied by a worker is never evidence. The judge must still find the request itself. */
+  #draft(message: OutgoingMessage, plugin: string): Match {
+    const recipient = onlyRecipient(message);
+    if (!recipient)
+      return { differs: "It does not go to one person alone with an address that can be checked." };
+    const people =
+      "kind" in message
+        ? this.#chats.filter((list) => list.plugin === plugin).flatMap((list) => list.people)
+        : this.#mails.filter((mail) => mail.plugin === plugin).map((mail) => mail.from);
+    const { address } = recipient;
+    if (
+      "kind" in message ? !PHONE_NUMBER.test(address) : !/^[^<>@,;\s]+@[^<>@,;\s]+$/.test(address)
+    )
+      return { differs: "The recipient's address cannot be checked." };
+    const listed = people.find(
+      (person) => !person.isNameTheirs && addressKey(person.address) === addressKey(address),
+    );
+    const text = message.text;
+    // A first name is enough only when the lookup covered that name and nobody else has it.
+    // With namesakes the judge must see the full name and find it in the owner's own words.
+    if (listed?.name) {
+      const first = listed.name.trim().split(/\s+/u)[0]!;
+      for (const to of new Set([first, listed.name])) {
+        const candidate = { to, text };
+        if (!this.#compare(candidate, message, plugin).differs)
+          return {
+            asked: {
+              ...candidate,
+              ...(to !== listed.name && { listedAs: listed.name }),
+              ...(!("kind" in message) && { subject: message.subject }),
+            },
+          };
+      }
+    }
+    // Without a proven name the judge gets only the actual destination, never a display name.
+    const candidate = {
+      to: address,
+      text,
+      ...(!("kind" in message) && { subject: message.subject }),
+    };
+    const compared = this.#compare(candidate, message, plugin);
+    return compared.differs ? compared : { asked: candidate };
+  }
+
   match(message: OutgoingMessage, plugin: string): Match {
+    if (this.fromDraft) return this.#draft(message, plugin);
     const said = this.asked.filter(({ text }) => words(message.text) === words(text));
     if (!said.length) return { differs: "The text is not word for word what you said." };
     const tried = said.map((asked) => this.#compare(asked, message, plugin));

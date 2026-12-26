@@ -81,6 +81,11 @@ const takers = new WeakMap<Database, Takers>();
 export const onWithdrawn = (database: Database, take: Takers): void =>
   void takers.set(database, take);
 
+/** What transactions failed with, each of which left nothing behind. */
+const undone = new WeakSet<object>();
+/** Whether this comes from a transaction that was taken back whole. */
+export const wasUndone = (error: unknown) => error instanceof Error && undone.has(error);
+
 /** One commit for everything a withdrawal changes. Running threads hear of it only afterwards. */
 export function inOneTransaction<T>(database: Database, work: () => T): T {
   if (database.inTransaction) return database.transaction(work)();
@@ -89,6 +94,7 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
     result = database.transaction(work).immediate();
   } catch (error) {
     untold.delete(database);
+    if (error instanceof Error) undone.add(error);
     throw error;
   }
   const withdrawn = untold.get(database);

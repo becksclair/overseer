@@ -126,3 +126,20 @@
   --t3-user-quote-bg: light-dark(rgb(0 0 0 / 7%), rgb(0 0 0 / 26%));
   accent-color: var(--halo-accent);
 }
+
+.plugin-scope-dialog {
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.plugin-scope-dialog .ui-alert-dialog-footer {
+  flex-wrap: wrap;
+}
+
+.plugin-scope-list {
+  max-height: 35vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--t3-foreground);
+}

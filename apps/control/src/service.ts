@@ -405,6 +405,7 @@ import { changeReminder, deleteReminderTool, reminderChangeTools } from "./remin
 import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
   aboutCall,
+  brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
   refusedOnCard,
@@ -7893,24 +7894,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const surfaceSignal = sceneHost?.surfaceSignal;
       // Others may be speaking to a public persona.
       const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
-      /**
-       * The owner's own words in this request, as they typed or said them, if they may be judged. What
-       * they have `added` to one is only known on a call, where each of their turns is kept.
-       */
-      const speechPending = () => allowVoicePlugins && options.ownerSpeechPending?.(sessionId);
-      const wordsToJudge = () => {
+      const speechPending = () => options.ownerSpeechPending?.(sessionId);
+      const wordsToJudge = (after?: number) => {
         const dispatch = judgedDispatch(ledger, expected);
         if (!dispatch) return;
-        const additions = progress?.().additions;
-        const words = !allowVoicePlugins
-          ? {
-              instruction: dispatch.instruction,
-              revision: dispatch.instruction,
-              hasNewSpeech: false,
-            }
-          : ledger.messageRequest(dispatchId, TOOL_INTENT_LIMITS.instructionChars);
+        const words = ledger.messageRequest(
+          dispatchId,
+          TOOL_INTENT_LIMITS.instructionChars,
+          allowVoicePlugins ? undefined : dispatch,
+          after,
+        );
         if (!words) return;
-        return { ...words, additions };
+        return { ...words, additions: progress?.().additions };
       };
       /**
        * What she said that the owner asked for before she had the words of anyone else, and how often
@@ -7919,13 +7914,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const statedFirst = new Map<string, number | undefined>();
       const ownerAsks = ({ messages }: OwnerAsked): AskedDoubt => {
         const { additions } = progress?.() ?? {};
-        if (!mayQuoteOthers())
+        const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
+        if (!mayQuoteOthers() && areOnly(carried, OWNERS_OWN))
           for (const message of messages) statedFirst.set(statementKey(message), additions);
         const clean = new Set(
           [...statedFirst].flatMap(([key, then]) => (then === additions ? [key] : [])),
         );
-        return async (message, signal) => {
-          const { to, text, subject } = message;
+        return async (message, signal, after) => {
+          const { to, text, subject, listedAs } = message;
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
@@ -7935,27 +7931,41 @@ export function createControlService(options: ControlServiceOptions = {}) {
               if (!cardsLive()) return "That request is over.";
               await Bun.sleep(50);
             }
-            const words = wordsToJudge();
+            const words = wordsToJudge(after);
             if (!words) return "Nobody could check that you asked for it.";
             const stillCurrent = () => {
               if (speechPending()) return false;
-              const now = wordsToJudge();
+              const now = wordsToJudge(after);
               return now?.revision === words.revision && now.additions === words.additions;
             };
             const hasAdded = words.additions !== additions || words.hasNewSpeech;
-            if (!allowVoicePlugins && words.additions) return changed;
-            if (!attempt && !hasAdded && !needsNameCheck(to) && clean.has(statementKey(message)))
+            if (!allowVoicePlugins && words.additions && !words.hasNewSpeech) return changed;
+            if (
+              messages.length &&
+              after === undefined &&
+              !attempt &&
+              !hasAdded &&
+              !needsNameCheck(to) &&
+              clean.has(statementKey(message))
+            )
               return stillCurrent;
             const verdict = await options.judgeAskedMessage?.({
               instruction: words.instruction,
               tool: "send_message",
-              arguments: JSON.stringify({ recipient: to, text, ...(subject && { subject }) }),
+              arguments: JSON.stringify({
+                recipient: to,
+                ...(listedAs && { listedAs }),
+                text,
+                ...(subject && { subject }),
+              }),
               sources: sourceLabels(readFrom),
               signal,
             });
             if (!stillCurrent()) continue;
             if (verdict === "aligned") return stillCurrent;
             if (hasAdded || attempt) return changed;
+            if (!messages.length || after !== undefined)
+              return "I couldn't confirm this message from your own words.";
             if (needsNameCheck(to)) return "I couldn't confirm the full name from your request.";
             return "Kate had read something before that is not from you.";
           }
@@ -8503,8 +8513,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const whatWasDone = watchForDone(records, name, args);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
-        if (!whatWasDone || !options.onWorkDone) return result;
-        return result.then((outcome) => {
+        const told = result.catch((error: unknown) => {
+          throw isPortable(name) ? error : brokenOff(name, error);
+        });
+        if (!whatWasDone || !options.onWorkDone) return told;
+        return told.then((outcome) => {
           try {
             const what = whatWasDone(outcome);
             const { taskId } = expected;

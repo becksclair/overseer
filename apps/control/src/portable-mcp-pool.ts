@@ -418,6 +418,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   answered?: (answer: OwnerAnswer) => void;
   /** Says that no card was shown, because this is exactly what the owner had asked for. */
   goesAsAsked?: (stillCurrent?: () => boolean) => void;
+  /** A change after the last check invalidated permission to send without a card. */
+  requestChanged?: boolean;
   /** Called when there is an actual card for the owner to answer. */
   onCard?: () => void;
   /** Settles when the call is over, and never rejects. */
@@ -1218,6 +1220,7 @@ export class PortableMcpPool {
     input: unknown,
     options: NonNullable<Parameters<PortableMcpPool["callTool"]>[3]>,
     again = false,
+    requestChanged = false,
   ): Promise<PortableMcpCallOutcome> {
     const parsedArgs = argsSchema.safeParse(input ?? {});
     if (!parsedArgs.success) throw new PortableMcpError("MCP arguments must be a JSON object.");
@@ -1288,7 +1291,7 @@ export class PortableMcpPool {
         : evaluatePluginToolPermission(tier, tool.annotations);
     const limit = options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
     const decision =
-      limit === "ask" || (limit === "harmless" && !isHarmless(tool.annotations))
+      requestChanged || limit === "ask" || (limit === "harmless" && !isHarmless(tool.annotations))
         ? "require_approval"
         : permission(
             limit && installation.permissionTier === "full_access"
@@ -1331,6 +1334,7 @@ export class PortableMcpPool {
             permissionTier: installation.permissionTier,
             decision,
             ...(isCardForFollowUp && { isCardForFollowUp }),
+            ...(requestChanged && { requestChanged }),
             ...card.reviewed,
             ...(card.details && { details: card.details }),
             ...(card.subject && { subject: card.subject }),
@@ -1454,8 +1458,13 @@ export class PortableMcpPool {
     }
 
     // A reconnect or a slow check of the connection can outlast the owner's instruction.
-    if (stillAsked && !stillAsked())
+    if (requestChanged && (isAsked || !card.reviewed))
       throw new PortableMcpError(notRun("The owner's request changed before sending."));
+    if (stillAsked && !stillAsked()) {
+      // The old permission cannot be used. Read the draft again and ask on a card, once.
+      ended.resolve("not_run");
+      return this.#callTool(id, toolName, input, options, true, true);
+    }
 
     // Once the owner has approved a message, stopping halfway would only hide whether it went out.
     const signal = card.reviewed ? undefined : options.signal;

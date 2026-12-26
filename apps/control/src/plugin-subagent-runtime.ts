@@ -876,11 +876,13 @@ export async function createPluginSubagentRuntime(
                       ...(answer?.doubt && { doubt: answer.doubt }),
                       ...(invocation.message && {
                         messageDecision: answer?.isAsked
-                          ? "No card because the message matches the owner's request."
+                          ? asked?.fromDraft
+                            ? "No card because the reviewed draft matched the owner's words without an owner_asked field."
+                            : "No card because the message matches the owner's request."
                           : !answer?.approvalId
                             ? "Send blocked before approval."
-                            : !options.authorize?.askedMessages?.()
-                              ? "Card because the worker received no owner_asked field."
+                            : asked?.fromDraft
+                              ? `Card because the draft without an owner_asked field could not be confirmed. ${answer.doubt ?? ""}`.trim()
                               : `Card because ${answer.doubt ?? "the request needs another approval."}`,
                       }),
                       ...(answer && invocation.isCardForFollowUp && { isCardForFollowUp: true }),

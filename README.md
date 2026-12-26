@@ -1455,8 +1455,10 @@ sender of a mail you answer. A first name is enough if nobody else in your chats
 else, such as "Mum", the card tells you when sending will also save that address for the name in
 that plugin. Older apps that cannot show the notice approve only the one send.
 
-If the same text went to the same address earlier in this conversation, or might have gone,
-you get a card before it goes again. This holds across calls, typed requests and restarts.
+If a message might already have gone out, even when the plugin returned an error, you get a
+card before it goes again. This holds across calls, typed requests and restarts. After confirmed
+delivery, you can ask for the same message again in a new request. Overseer checks that you
+asked for it again using only your words since delivery.
 
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
@@ -1465,19 +1467,21 @@ that mail, your answer to Ilse goes to them without a card.
 
 If Kate has already seen outside text, such as unread messages at the start of a call, Overseer checks
 the proposed message against your own words. It also checks when Kate gives a multi-part name,
-since a search by full name can hide someone with the same first name, and when you speak again
-before sending. New speech during the check triggers one more check with your latest words. If the result is still
-unsettled, you get a card. On speakerphone, Overseer cannot tell who spoke into the microphone.
+since a search by full name can hide someone with the same first name. If Kate left the recipient
+and text out of the handoff, the check uses the reviewed draft. Anything you say or type in the
+conversation before sending counts, even on another device or while your request is queued.
+If you add something during the check, Overseer checks once more. If the result is still unsettled,
+you get a card. On speakerphone, Overseer cannot tell who spoke into the microphone.
 
 This check is on by default and uses OpenAI's metered Responses API with `gpt-6-luna` and
-`store: false`. It sends your typed request or the latest whole turns you spoke on this call
-(up to 1,000 characters), plus the proposed recipient, text and subject. It omits the kinds of
+`store: false`. It sends your typed request or the latest whole turns you spoke on this call,
+including later words from the same conversation (up to 1,000 characters in total), plus the
+proposed recipient, text and subject. It omits the kinds of
 sources Kate read and their contents, except for anything included in those words or the message.
 
 If the check says no, is unsure, fails or takes longer than four seconds, the card appears. Some
 requests skip the check and show the card: a typed one or a message of more than about 1,000
-characters, one with a file, one about what your screen or camera shows, and a typed one that you
-added to. Set `OVERSEER_MESSAGE_CHECK=0` to turn the check off. The card then appears in all these cases. The rules are in
+characters, one with a file, or one about what your screen or camera shows. Set `OVERSEER_MESSAGE_CHECK=0` to turn the check off. The card then appears in all these cases. The rules are in
 [ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
 ### Offer portable status reads

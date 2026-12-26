@@ -8641,12 +8641,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const change of service.cardOutcomesSince(sessionId, since, callId))
       noteApprovalCard(change);
   };
+  const speechPending = (id: string) => options.openAiRealtime?.ownerSpeechPending?.(id) === true;
   try {
     service = createControlService({
       ...options,
       hasLiveCall,
-      ownerSpeechPending: (sessionId) =>
-        options.openAiRealtime?.ownerSpeechPending?.(sessionId) === true,
+      ownerSpeechPending: (sessionId) => {
+        if (speechPending(sessionId)) return true;
+        return (
+          ledger.conversation.has(sessionId) &&
+          [...openAiConnections.keys()].some(
+            (id) => id !== sessionId && ledger.conversation.has(id) && speechPending(id),
+          )
+        );
+      },
       sessionCalls: listCalls,
       conversation: conversationReader,
       retryCallBrief,

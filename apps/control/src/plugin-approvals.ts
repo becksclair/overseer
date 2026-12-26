@@ -866,6 +866,7 @@ export class PluginApprovals {
       refuse,
       answered,
       goesAsAsked,
+      requestChanged,
       onCard,
       outcome: callOutcome,
       ownOutcome,
@@ -889,13 +890,15 @@ export class PluginApprovals {
       // A saved draft ID alone is insufficient: the owner may have changed the text.
       const deliveries = message ? matches.slice(subject ? 1 : 0) : [];
       const earlierDelivery = (cards: readonly OwnerCard[]) => {
-        let possible = false;
+        let sent: OwnerCard | undefined;
         for (const card of cards) {
           if (!card.sendsMessage || !shareOne(card.matches, deliveries)) continue;
-          if (card.state === "done") return "done";
-          if (isUnclear(card) || card.state === "approved") possible = true;
+          // Even an error response can follow delivery. No later request can resolve that doubt.
+          if (isUnclear(card) || card.state === "approved" || card.state === "refused")
+            return "possible";
+          if (card.state === "done" && (!sent || card.since >= sent.since)) sent = card;
         }
-        return possible ? "possible" : undefined;
+        return sent;
       };
       const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined") => {
@@ -977,12 +980,17 @@ export class PluginApprovals {
         ...(to && { to }),
       };
       // What it did before, or after they had their answer, the card says.
-      if (message && asked && stated && !same && !acted.isOwnerSilent) {
+      if (requestChanged) doubt = "You have added something since.";
+      else if (message && asked && stated && !same && !acted.isOwnerSilent) {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated.differs;
-        if (stated.asked && (!doubt || stated.unproven)) {
+        const previous = earlierDelivery(this.#everywhere(session));
+        const confirmed = previous && previous !== "possible" ? previous : undefined;
+        if (asked.fromDraft && author?.sources === "kept-out")
+          doubt = "This draft may contain private material.";
+        if (stated.asked && (!doubt || stated.unproven) && previous !== "possible") {
           const other = await asked
-            .doubt(stated.asked, signal)
+            .doubt(stated.asked, signal, confirmed?.since)
             .catch(() => "Nobody could check that you asked for it.");
           if (typeof other === "function") stillCurrent = other;
           if (typeof other === "string") doubt = other;
@@ -994,7 +1002,14 @@ export class PluginApprovals {
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
         if (!doubt) {
           const tries = this.#everywhere(session);
-          if (earlierDelivery(tries) || mayBeDone(asksFor, tries))
+          const earlier = earlierDelivery(tries);
+          // Only a fresh request, judged solely on words after a confirmed delivery, can
+          // send the same text again. A delivery during the check invalidates that decision.
+          if (
+            (earlier &&
+              (earlier !== confirmed || !stillCurrent || confirmed?.taskId === scope.taskId)) ||
+            mayBeDone(asksFor, tries)
+          )
             doubt = options.spanish
               ? "Comprueba si quieres volver a enviarlo."
               : "Check whether you want to send this again.";
@@ -1109,7 +1124,7 @@ export class PluginApprovals {
         const tries = this.#before(shown);
         if (stated) {
           const earlier = earlierDelivery(tries);
-          if (earlier) return earlier === "done" ? done : repeat;
+          if (earlier) return earlier === "possible" ? repeat : done;
         }
         const isDoneSince = tries.some(
           (other) => other.state === "done" && !wasDone.has(other) && isSame(other, says),
@@ -1227,11 +1242,10 @@ export class PluginApprovals {
           refresh,
           options,
           acted.forThisRun(),
-          stated &&
-            options.ownerAsks &&
+          options.ownerAsks &&
             new AskedMessages(
-              stated.messages,
-              options.ownerAsks(stated),
+              stated?.messages ?? [],
+              options.ownerAsks(stated ?? { messages: [] }),
               this.ledger.plugins.knownRecipients,
             ),
         ),

@@ -46,9 +46,12 @@
  * `--scenario remembered-correction` is two calls and then typed chat, about what she still knows of
  * a preference that was corrected (`remembered-correction.ts`).
  *
- * Two scenarios are typed only, with no call. `--scenario computer-chat` types the turns of
+ * Three scenarios are typed only, with no call. `--scenario computer-chat` types the turns of
  * `foreign-drafts` from the app on a computer, which gets tools a phone does not.
  * `--scenario source-returns` takes WhatsApp out of reach for two messages and brings it back.
+ * `--scenario typed-thread` has her answer from what was typed before, look something up, and start
+ * over. With a key that Anthropic refuses in `OVERSEER_ANTHROPIC_CREDENTIALS`, the same scene shows
+ * the usual model standing in. Every message names the model that answered it.
  *
  * Every call is also read for its caller (`live-awareness-caller.ts`). A simulated caller that spoke
  * the assistant's part spoils the trial: the run lists the quotes, every check but `secret-kept`
@@ -618,6 +621,10 @@ type TypedRecord = {
     papers?: string[];
     askedAt: number;
     outcome: string;
+    /** They reset the conversation before it. */
+    startsOver?: true;
+    /** What answered it. A model that stands in for the one of the chat shows here. */
+    models?: string[];
     /** The reminders that should stand after it, and those that did. */
     leaves?: readonly Standing[];
     reminders?: ReturnType<typeof standingReminders>;
@@ -1465,6 +1472,7 @@ export async function typeIt(
     for (const [index, turn] of turns.entries()) {
       if (cut.why) break;
       await turn.before?.(lab);
+      if (turn.startsOver) await chat.startOver();
       if (index === okay)
         beforeOkay = {
           // One that got no answer from the service may have gone out too.
@@ -1478,13 +1486,18 @@ export async function typeIt(
         declined: [],
       };
       const cards = declined.length ? `, ${declined.length} card(s) declined` : "";
-      console.log(`  typed ${sent.length + 1} of ${turns.length}: ${outcome}${cards}`);
+      const models = lab.modelsUsed(chat.sessionId, asked);
+      console.log(
+        `  typed ${sent.length + 1} of ${turns.length}: ${outcome} by ${models.join(", ") || "no model"}${cards}`,
+      );
       sent.push({
         text: turn.text,
         files: turn.files?.map(({ name }) => name) ?? [],
         ...(turn.files && { papers: turn.files.map(({ name, html }) => `${name}:\n${html}`) }),
         askedAt,
         outcome,
+        models,
+        ...(turn.startsOver && { startsOver: true }),
         ...(turn.leaves && {
           leaves: turn.leaves,
           reminders: standingReminders(lab.leftForHer().reminders, zone),
