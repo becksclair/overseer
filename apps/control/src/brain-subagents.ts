@@ -24,7 +24,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
-import type { OwnerCardNews } from "./plugin-approvals.ts";
+import { callAsks, type OwnerCardNews } from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -220,6 +220,12 @@ const readAgentArgsSchema = z.strictObject({
 
 const closeAgentArgsSchema = z.strictObject({
   target: z.string().trim().min(1).max(128),
+  withdraw_card: z
+    .boolean()
+    .optional()
+    .describe(
+      "Only when the owner has called off what its open card asks. The card is taken away, and nothing is sent or done for it.",
+    ),
 });
 
 /** Both labels come from the request that started the workers, which was told to repeat it. */
@@ -405,7 +411,7 @@ type LiveSubagent = {
   pluginRuntime?: PluginSubagentRuntime;
   currentAuthorize?: PortableMcpCallAuthorization;
   /** Its calls that are waiting for the owner to answer an approval card. */
-  awaitingApproval: number;
+  awaitingApproval: Set<Parameters<PortableMcpCallAuthorization>[0]>;
   activeRun?: Promise<void>;
   activeAbort?: AbortController;
   /** Whether an instruction that has not reached it yet may still do so. */
@@ -504,6 +510,15 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
 const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
   authorize?.forThisRun?.() ?? authorize;
 
+/** What a worker's unanswered cards ask, for the model that would take them away. */
+function openCards(live: LiveSubagent | undefined) {
+  if (!live?.awaitingApproval.size) return undefined;
+  const cards = [...live.awaitingApproval];
+  const asks = (isNamed: boolean) => cards.map((card) => callAsks(card, isNamed)).join(" and ");
+  // The worker chose the names. They go only where the result also says what it had read.
+  return { named: asks(true), unnamed: asks(false) };
+}
+
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
@@ -514,11 +529,11 @@ function authorizeWorker(
     const delegate = worker?.currentAuthorize ?? spawnedWith;
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
-    worker.awaitingApproval += 1;
+    worker.awaitingApproval.add(invocation);
     try {
       return await delegate(invocation);
     } finally {
-      worker.awaitingApproval -= 1;
+      worker.awaitingApproval.delete(invocation);
     }
   };
   return Object.assign(authorize, {
@@ -882,7 +897,7 @@ export class BrainSubagentCoordinator {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
-        approvalCard: this.#live.get(record.agentId)?.awaitingApproval
+        approvalCard: this.#live.get(record.agentId)?.awaitingApproval.size
           ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app."
           : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
@@ -924,7 +939,7 @@ export class BrainSubagentCoordinator {
 
   /** Whether a worker has an approval card out that the owner has not answered. */
   isAwaitingApproval(agentId: string): boolean {
-    return Boolean(this.#live.get(agentId)?.awaitingApproval);
+    return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
   /** The request does something else first, or is over. Returns whether it had waited for any. */
@@ -1432,7 +1447,7 @@ export class BrainSubagentCoordinator {
       {
         name: CLOSE_AGENT_TOOL_NAME,
         description:
-          "Close a subagent when it is no longer needed, releasing its sandbox and session resources. Before you answer, close those that your answer makes unnecessary. What still runs after your answer counts as open, and the owner is told what comes of it, also that it failed.",
+          "Close a subagent when it is no longer needed, releasing its sandbox and session resources. One with a card waiting for the owner is left open. Before you answer, close those that your answer makes unnecessary. What still runs after your answer counts as open, and the owner is told what comes of it, also that it failed.",
         inputSchema: closeAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -1566,6 +1581,13 @@ export class BrainSubagentCoordinator {
             return this.#phoneCallOnlyDenied(parsed.data.target);
           }
           const live = this.#live.get(parsed.data.target);
+          const open = openCards(live);
+          // Tidying up must not take away what the owner is about to answer.
+          if (open && !parsed.data.withdraw_card)
+            return {
+              kind: "denied",
+              reason: `Not closed. Subagent "${record.agentId}" is waiting for the owner to answer the card for ${open.unnamed}. Closing it would take the card away, and what it asks would not be done. Leave it open: it goes on by itself once they answer. Only if the owner has called this off, close it with withdraw_card: true.`,
+            };
           if (live) {
             await this.#closeLive(live);
           } else if (record.status !== "closed") {
@@ -1576,8 +1598,14 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
-            sourceLabels: [],
-            data: { agentId: record.agentId, status: "closed" },
+            sourceLabels: open ? this.#labels([record]) : [],
+            data: {
+              agentId: record.agentId,
+              status: "closed",
+              ...(open && {
+                card: `The card for ${open.named} was withdrawn before the owner answered. Nothing was sent or done for it.`,
+              }),
+            },
           };
         }
 
@@ -1879,7 +1907,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
-        awaitingApproval: 0,
+        awaitingApproval: new Set(),
         files: mayRead,
         turnLock: Promise.resolve(),
         closing: false,
@@ -2038,6 +2066,12 @@ export class BrainSubagentCoordinator {
     await previousLock;
 
     let runPromise: Promise<void>;
+    let open: ReturnType<typeof openCards>;
+    // It goes on after this call, and may put up a card like the one taken away.
+    const withdrawn = () =>
+      open && {
+        card: `This call took away the card for ${open.named} that was open when it was made, before the owner answered it. Nothing was sent or done on that earlier card. This says nothing about what the subagent has done since, a new card included.`,
+      };
     try {
       if (
         this.#closed ||
@@ -2055,7 +2089,7 @@ export class BrainSubagentCoordinator {
         if (!input.interrupt) {
           return {
             kind: "denied" as const,
-            reason: live.awaitingApproval
+            reason: live.awaitingApproval.size
               ? `Not delivered. Subagent "${input.target}" is waiting for the owner to answer the card on their screen, and waiting for it lasts until they do. To change what the card shows, send this again with interrupt: true. That takes the card away.`
               : `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
           };
@@ -2063,6 +2097,7 @@ export class BrainSubagentCoordinator {
         // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
         // #startTurn consumes its terminal cancelled/completed event cleanly before turn 2 starts.
         const run = live.activeRun;
+        open = openCards(live);
         await this.#abortTurn(live);
         await run.catch(() => undefined);
       }
@@ -2074,9 +2109,12 @@ export class BrainSubagentCoordinator {
         live.activeRun ||
         this.#live.get(live.agentId) !== live
       ) {
+        const gone = open
+          ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
+          : "";
         return {
           kind: "denied" as const,
-          reason: `Subagent "${input.target}" is no longer active.`,
+          reason: `Subagent "${input.target}" is no longer active.${gone}`,
         };
       }
 
@@ -2109,7 +2147,10 @@ export class BrainSubagentCoordinator {
         kind: "untrusted" as const,
         source: "portable-mcp",
         sourceLabels: this.#labels([record]),
-        data: this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+        data: {
+          ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+          ...withdrawn(),
+        },
       };
     }
 
@@ -2124,7 +2165,10 @@ export class BrainSubagentCoordinator {
       kind: "untrusted" as const,
       source: "portable-mcp",
       sourceLabels: this.#labels([record]),
-      data: this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+      data: {
+        ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+        ...withdrawn(),
+      },
     };
   }
 
@@ -2312,7 +2356,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
-        awaitingApproval: 0,
+        awaitingApproval: new Set(),
         files,
         turnLock: Promise.resolve(),
         closing: false,
@@ -2599,7 +2643,7 @@ export class BrainSubagentCoordinator {
     const timer = setInterval(
       () => {
         const now = performance.now();
-        if (!live.some((entry) => entry.awaitingApproval > 0)) left -= now - last;
+        if (!live.some((entry) => entry.awaitingApproval.size > 0)) left -= now - last;
         last = now;
         if (left <= 0 || ownerAdded()) resolve();
       },
