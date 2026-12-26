@@ -105,16 +105,26 @@ export const quotedLabel = (text: string) =>
   );
 
 /**
- * A note around a name from outside, quoted so that it stays a label in what she is told: a JSON
- * string, with the marks that look like its quotes escaped as well. A name that would not let the
- * note fit one append is cut and marked, so that nothing else in the note is what gets lost.
+ * A note around names from outside, quoted so that each stays a label in what she is told: a JSON
+ * string, with the marks that look like its quotes escaped as well. Names that would not let the
+ * note fit one append are cut and marked, so that nothing else in the note is what gets lost. The
+ * longest gives way first: a long plugin name does not cost her who a message is for.
  */
-export function withQuotedTitle(title: string, write: (quoted: string) => string) {
-  const kept = Array.from(title);
-  let note = write(quotedLabel(title));
-  while (kept.length && Buffer.byteLength(note) > APPEND_TOKENS) {
-    kept.pop();
-    note = write(quotedLabel(`${kept.join("")}…`));
+export function withQuotedNames(
+  names: readonly string[],
+  write: (...quoted: string[]) => string,
+): string {
+  const kept = names.map((name) => Array.from(name));
+  const quoted = names.map(quotedLabel);
+  let note = write(...quoted);
+  while (Buffer.byteLength(note) > APPEND_TOKENS && kept.some(({ length }) => length)) {
+    const sizes = quoted.map((label, index) =>
+      kept[index]!.length ? Buffer.byteLength(label) : 0,
+    );
+    const longest = sizes.indexOf(Math.max(...sizes));
+    kept[longest]!.pop();
+    quoted[longest] = quotedLabel(`${kept[longest]!.join("")}…`);
+    note = write(...quoted);
   }
   return note;
 }
@@ -129,6 +139,10 @@ const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
 /** Whether an earlier card may have done what this one can still do, or may have done as well. */
 export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "state" | "earlier">) =>
   MAYBE_DONE.has(earlier) && (state === "waiting" || state === "approved" || MAYBE_DONE.has(state));
+
+/** What names a card next to its plugin: who the message is for, or else the action. */
+export const namedOn = ({ sendsMessage, to, tool }: PluginApprovalChange) =>
+  sendsMessage ? (to ?? "") : tool;
 
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
@@ -227,11 +241,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
-    withQuotedTitle(change.to ?? "", (quoted) => {
-      const { plugin, tool, sendsMessage, to, state, earlier, onlyHere } = change;
+    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
+      const { sendsMessage, to, state, earlier, onlyHere } = change;
       const subject = sendsMessage
-        ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
-        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+        ? `the message ${to ? `to ${name} ` : ""}through ${plugin}`
+        : `the ${plugin} action ${name}`;
       const nothing = `Nothing was ${sendsMessage ? "sent" : "done"} through this card`;
       const tapped = `if they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap`;
       const unseen = ` This card showed them nothing of this: ${tapped}.`;

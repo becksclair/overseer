@@ -1,10 +1,4 @@
-import {
-  canBeRepeat,
-  quotedLabel,
-  quotedNames,
-  withQuotedTitle,
-  type ControlPrompts,
-} from "./en.ts";
+import { canBeRepeat, namedOn, quotedNames, withQuotedNames, type ControlPrompts } from "./en.ts";
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -105,11 +99,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
-    withQuotedTitle(change.to ?? "", (quoted) => {
-      const { plugin, tool, sendsMessage, to, state, earlier, onlyHere } = change;
+    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
+      const { sendsMessage, to, state, earlier, onlyHere } = change;
       const subject = sendsMessage
-        ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
-        : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
+        ? `el mensaje ${to ? `para ${name} ` : ""}por ${plugin}`
+        : `la acción ${name} de ${plugin}`;
       const nothing = `Con esta tarjeta no se ha ${sendsMessage ? "enviado" : "hecho"} nada`;
       const tapped = `si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez`;
       const unseen = ` Esta tarjeta no le mostró nada de esto: ${tapped}.`;

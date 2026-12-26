@@ -1424,6 +1424,22 @@ for (const locale of ["en", "es-ES"] as const) {
             expect(long.includes(TWICE[locale])).toBe(isUnsure);
             // Whatever became of this one, it says what the owner had approved before.
             expect(long.includes(EARLIER[locale])).toBe(earlier !== undefined);
+            // A plugin's name is what gives way before a shorter name of the owner's people.
+            const connector = told(
+              { ...about, plugin: "whatsapp-connector", to: "Nora Lind" },
+              toSay,
+            );
+            expect(connector).toContain('"Nora Lind"');
+            expect(connector).toContain('"whatsapp-');
+            expect(Buffer.byteLength(connector)).toBeLessThanOrEqual(500);
+            for (const sendsMessage of [true, false]) {
+              const plugin = "connector-".repeat(30);
+              const named = { plugin, tool: "send_".repeat(60), to: "Nora Lind", sendsMessage };
+              const cut = told({ ...about, ...named }, toSay);
+              expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(500);
+              expect(cut).toContain('"connector');
+              expect(cut).toContain(sendsMessage ? '"Nora Lind"' : '"send_');
+            }
           }
         }
       }
