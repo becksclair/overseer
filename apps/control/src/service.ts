@@ -190,6 +190,7 @@ import {
   SPAWN_AGENT_TOOL_NAME,
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import {
   NODE_REPL_JS_TOOL_NAME,
@@ -8323,6 +8324,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   database: ledger.database,
                   store: ledger.contextPointers,
                   sessionId,
+                  threadId: brainThreadId(sessionId, expected.threadGeneration),
                   instruction: request.instruction,
                   current: {
                     providerSessionId: call.providerSessionId,

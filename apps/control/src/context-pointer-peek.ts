@@ -43,12 +43,13 @@ import {
   type PointerSalienceTier,
 } from "./context-pointers.ts";
 import { readArchivedText } from "./conversation-archive.ts";
+import { recordLegReads, type Opened } from "./leg-reads.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT_OF_RECAPS } from "./main-conversation.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { objectiveText } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { isSaidHandle, openSaid } from "./said-elsewhere.ts";
+import { isSaidHandle, openSaid, readTypedSince } from "./said-elsewhere.ts";
 import {
   callOf,
   isHiddenReply,
@@ -725,7 +726,10 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   };
 }
 
-/** More than an owner says in a call. Beyond it no quote is given: a cut could hide a correction. */
+/**
+ * More than an owner says in a call. Beyond it no quote is given: a cut could hide a correction. What
+ * they typed since has its place in what is left of it, or else a sign that it is missing.
+ */
 const CURRENT_CALL_MAX_CHARS = 12_000;
 
 /** Look only for details missing from a directly matched call summary. Never fall back
@@ -734,16 +738,38 @@ const CURRENT_CALL_MAX_CHARS = 12_000;
  * memory leave only a mark on what was said before them.
  *
  * Anything said since can correct a quote. If the request, `current`, lacks any of what the owner
- * said on its call, all of that follows the quotes, so that the order is plain. */
-export function recallVoiceTurns(
+ * said on its call, all of that follows the quotes, so that the order is plain. What they typed since,
+ * in any session, is in between. */
+export const recallVoiceTurns = (...request: Parameters<typeof findQuotes>): VoiceQuote[] =>
+  findQuotes(...request).quotes;
+
+type Quotes = { quotes: VoiceQuote[]; given: readonly Opened[] };
+const NO_QUOTES: Quotes = { quotes: [], given: [] };
+
+/** Puts what the owner typed after the first of these quotes where it was typed. */
+function withTyped(database: Database, sessionId: string, quotes: VoiceQuote[]): Quotes {
+  const { typed, given } = readTypedSince(database, sessionId, quotes[0]!.createdAt);
+  if (typed.length === 0) return { quotes, given: [] };
+  const chars = [...quotes, ...typed].reduce((sum, { text }) => sum + text.length, 0);
+  if (chars <= CURRENT_CALL_MAX_CHARS) {
+    const marked = typed.map((words) => Object.assign(words, { typed: true as const }));
+    const all = [...quotes, ...marked];
+    return { quotes: all.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt)), given };
+  }
+  for (const { createdAt } of typed)
+    quotes.findLast((quote) => quote.createdAt < createdAt)!.laterWordsNotShown = true;
+  return { quotes, given: [] };
+}
+
+function findQuotes(
   database: Database,
   store: ContextPointerStore,
   sessionId: string,
   instruction: string,
   current?: { providerSessionId: string; userTurns: readonly string[] },
-): VoiceQuote[] {
+): Quotes {
   const query = tokenizePointerSearchText(instruction);
-  if (query.length < 3) return [];
+  if (query.length < 3) return NO_QUOTES;
   const pointer = store.getLatestCompletedEpisode(sessionId);
   const leg = pointer?.providerSessionId;
   if (
@@ -754,14 +780,14 @@ export function recallVoiceTurns(
     leg === current?.providerSessionId ||
     readCleared(database, sessionId).legs.has(leg)
   )
-    return [];
+    return NO_QUOTES;
   const known = new Set(
     tokenizePointerSearchText(
       [pointer.title, pointer.summary, ...pointer.topics, ...pointer.openLoops].join(" "),
     ),
   );
   const topic = query.filter((token) => known.has(token));
-  if (topic.length < 2 || topic.length === query.length) return [];
+  if (topic.length < 2 || topic.length === query.length) return NO_QUOTES;
 
   const missing = query.filter((token) => !known.has(token));
   const rows = database
@@ -815,7 +841,7 @@ export function recallVoiceTurns(
     if (!topic.some((token) => words.has(token))) break;
     if (query.filter((token) => words.has(token)).length < 2) break;
     chars += text.length;
-    if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
+    if (chars > DEFAULT_PEEK_MAX_CHARS) return NO_QUOTES;
     suffix.push({
       pointerId: pointer.pointerId,
       createdAt: (next = createdAt),
@@ -825,13 +851,13 @@ export function recallVoiceTurns(
     isLaterHidden = false;
     if (missing.some((token) => words.has(token))) through = suffix.length;
   }
-  if (through === 0) return [];
+  if (through === 0) return NO_QUOTES;
   const quotes = suffix.slice(0, through).toReversed();
-  if (isIncomplete)
-    return sinceChars > CURRENT_CALL_MAX_CHARS ? [] : [...quotes, ...sinceThen.toReversed()];
+  if (isIncomplete && sinceChars > CURRENT_CALL_MAX_CHARS) return NO_QUOTES;
+  if (isIncomplete) quotes.push(...sinceThen.toReversed());
   // The request has the rest of the call, but not that something in it is missing.
-  if (isAnyHidden) quotes.at(-1)!.laterWordsNotShown = true;
-  return quotes;
+  else if (isAnyHidden) quotes.at(-1)!.laterWordsNotShown = true;
+  return withTyped(database, sessionId, quotes);
 }
 
 /**
@@ -842,16 +868,18 @@ export async function readVoiceRecall(options: {
   database: Database;
   store: ContextPointerStore;
   sessionId: string;
+  threadId: string;
   instruction: string;
   current: { providerSessionId: string; userTurns: readonly string[] };
   canRecall: () => boolean;
   scrub: (text: string) => string | Promise<string>;
 }): Promise<VoiceRecall | undefined> {
-  const { database, store, sessionId, instruction, current, canRecall, scrub } = options;
+  const { database, store, sessionId, threadId, instruction, current, canRecall, scrub } = options;
   if (!canRecall()) return;
-  const read = () => recallVoiceTurns(database, store, sessionId, instruction, current);
-  const turns = read();
+  const { quotes: turns, given } = findQuotes(database, store, sessionId, instruction, current);
   if (!turns.length) return;
+  recordLegReads(database, { sessionId, threadId }, given);
+  const read = () => recallVoiceTurns(database, store, sessionId, instruction, current);
   // Words can also be kept out after they were read, or their call cleared.
   const asRead = JSON.stringify(turns);
   for (const turn of turns) turn.text = await scrub(turn.text);

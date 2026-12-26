@@ -138,7 +138,8 @@ type Entry = {
 };
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-const byTime = (a: Entry, b: Entry) =>
+type Said = Pick<Entry, "sessionId" | "sequence" | "at">;
+const byTime = (a: Said, b: Said) =>
   compare(a.at, b.at) || compare(a.sessionId, b.sessionId) || a.sequence - b.sequence;
 
 const bytes = (text: string) => Buffer.byteLength(text);
@@ -437,7 +438,7 @@ const sourcesFor = (entries: readonly Entry[], readerId: string) =>
   ]);
 
 /** The words that are given here, by the names that stand for them. */
-function givenIn(entries: readonly Entry[]) {
+function givenIn(entries: readonly Pick<Entry, "sessionId" | "sequence" | "isGiven">[]) {
   const given = new Map<string, number[]>();
   for (const { sessionId, sequence, isGiven } of entries)
     if (isGiven) given.set(sessionId, [...(given.get(sessionId) ?? []), sequence]);
@@ -841,6 +842,41 @@ export function readTypedElsewhere(
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
     sources: asCarried(joinSources(entries.map(({ sources }) => sources))),
     given: givenIn(entries),
+  };
+}
+
+/**
+ * What the owner typed after a time, in any session that this one may know, oldest first. `given` has
+ * what came from another one, for the record of what a thread was lent.
+ */
+export function readTypedSince(database: Database, readerId: string, since: string) {
+  const conversationId = conversationOf(database, readerId);
+  if (conversationId === undefined) return { typed: [], given: [] };
+  const legs = database
+    .query<{ sessionId: string; sequences: string }, [string, string]>(`
+      SELECT e.session_id AS sessionId, json_group_array(e.sequence) AS sequences
+      FROM session_events e INDEXED BY session_events_history
+      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.event_type = 'TaskAccepted'
+        AND e.created_at > ? AND leg.conversation_id = ? AND leg.kind <> 'objective'
+        AND ${isShared(database)}
+      GROUP BY e.session_id
+    `)
+    .all(since, conversationId);
+  const typed = legs.flatMap(({ sessionId, sequences }) =>
+    readSharedTurns(database, sessionId, { sequences: JSON.parse(sequences) }).turns.map(
+      ({ event: { sequence }, message: { createdAt, text } }) => ({
+        sessionId,
+        sequence,
+        at: createdAt,
+        text: scrubOwnerPointerText(text, { preserveNewlines: true }),
+        isGiven: sessionId !== readerId,
+      }),
+    ),
+  );
+  return {
+    typed: typed.toSorted(byTime).flatMap(({ at, text }) => (text ? { createdAt: at, text } : [])),
+    given: givenIn(typed),
   };
 }
 

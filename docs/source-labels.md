@@ -153,6 +153,7 @@ The owner has one conversation, and each session has a Brain thread of its own. 
 - **After a summary** the texts that it covers are not told again, and it can leave out any part of them. So one line stands beside it with a handle for all of them (`describeTold`). It is stored with the summary, and goes with it when the thread is cut.
 - **What it counts as.** It is `background` for `untrustedSources` only if something in it draws on outside sources, and `transcript` if something in it was spoken. What the owner typed and an answer from no source count as they do in the session where they were said.
 - **A call that starts** gets up to 4,000 bytes of what was last typed in the other sessions, read again right before each offer. Its own session and the recaps of other calls come as before. A call that was told something is no fork checkpoint.
+- **Quotes from the last call.** A request from a call can bring quotes of the owner from the call before. What they typed since can correct a quote. So all of it that the session may know, from any session, comes with the quotes in its place by time, marked `typed`, together up to 12,000 characters. If that is not enough room, the quote before it has the sign that something follows. What another session lent is recorded in `leg_reads` as above.
 - **Not told:** delegated work, which brings the words of its call, and an addition to a task that is running.
 
 ### Authority
