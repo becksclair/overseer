@@ -114,12 +114,18 @@ async function call(
       ),
     owner: speaks("input"),
     she: speaks("output"),
-    /** Without `atMs`, Live never says where it put it. */
+    refuse: (id: unknown) => push("error", { error: { client_event_id: id, message: "Refused" } }),
+    /**
+     * Without `atMs`, Live never says where it put it. Of an answer in several parts, `refused` is
+     * the one that Live does not take, and it may not say which one that was.
+     */
     async result(
       summary: string,
       atMs?: number,
       input: Partial<Parameters<typeof gateway.sendFunctionOutput>[0]> = {},
+      refused?: { part: number; isNamed: boolean },
     ) {
+      const before = socket.sent.length;
       await gateway.sendFunctionOutput({
         voiceSessionId: "session",
         providerSessionId: "provider",
@@ -131,6 +137,19 @@ async function call(
       const { event_id } = socket.sent.findLast(
         ({ type }) => type === "session.commentary.append",
       )!;
+      const silent = socket.sent
+        .slice(before)
+        .filter(
+          ({ type, content }) =>
+            type === "session.thinking.append" && summary.includes(String(content)),
+        );
+      for (const [part, { event_id: client_event_id }] of silent.entries())
+        if (part !== refused?.part)
+          push("session.thinking.appended", { client_event_id, start_ms: atMs });
+        else
+          push("error", {
+            error: { message: "Refused", ...(refused.isNamed && { client_event_id }) },
+          });
       if (atMs !== undefined)
         push("session.commentary.appended", { client_event_id: event_id, start_ms: atMs });
       return event_id;
@@ -480,16 +499,26 @@ test("the last word on long answers that she has read names each by its request 
   );
 });
 
-test("the last word gives an answer whole if she may not have it any more", async () => {
-  const c = await call(() => undefined);
-  const long = `${TULIPS} ${"They are red. ".repeat(100)}${ROSES}`;
-  await c.result(long, 1_000, { request: "Ask for tulips" });
-  c.compact();
-  await c.talk(13, 2_000);
-  c.owner(40_000, 41_000, "Well.");
-  await verdict();
-  expect(quoted(c.lastNotes())).toBe(long);
-});
+/** In several parts, the first of which has what the others lack. */
+const inParts = `${TULIPS} ${"They are red. ".repeat(100)}${ROSES}`;
+
+for (const [what, ratios] of [
+  ["a compaction", [0.95, 0.3]],
+  ["a smaller drop of her context", [0.6, 0.1]],
+] as const)
+  test(`the last word gives an answer whole after ${what}, also if Live confirms it only then`, async () => {
+    for (const isLate of [false, true]) {
+      const c = await call(() => undefined);
+      const id = await c.result(inParts, isLate ? undefined : 1_000);
+      for (const usage_ratio of ratios)
+        c.push("session.usage.updated", { context_window: { usage_ratio } });
+      if (isLate) c.push("session.commentary.appended", { client_event_id: id, start_ms: 1_000 });
+      await c.talk(13, 2_000);
+      c.owner(40_000, 41_000, "Well.");
+      await verdict();
+      expect(quoted(c.lastNotes())).toBe(inParts);
+    }
+  });
 
 for (const channel of [undefined, "phone_call"] as const)
   test(`once a turn since its arrival is out of sight, nothing is called unheard (${channel ?? "app"})`, async () => {
@@ -732,18 +761,15 @@ test("one that was answered while they were talking is not noted either", async 
 
 test("an answer that Live refused is given to her whole once, and is not called told", async () => {
   const c = await call(() => "told");
-  const long = `${TULIPS} ${"They are red. ".repeat(100)}${ROSES}`;
-  const refuse = (id: unknown) =>
-    c.push("error", { error: { client_event_id: id, message: "Refused" } });
-  refuse(await c.result(long, undefined, { request: "Ask for tulips" }));
+  c.refuse(await c.result(inParts, undefined, { request: "Ask for tulips" }));
   await longSilence();
   expect(c.lastNotes()).toEqual([]);
   c.owner(30_000, 31_000, "So?");
   await turnEnds();
-  expect(quoted(c.lastNotes())).toBe(long);
+  expect(quoted(c.lastNotes())).toBe(inParts);
   const { length } = c.lastNotes();
   // Live refuses that as well, and nothing more follows.
-  for (const id of c.ids("thinking")) refuse(id);
+  for (const id of c.ids("thinking")) c.refuse(id);
   c.owner(40_000, 41_000, "Well?");
   await longSilence();
   expect(c.lastNotes()).toHaveLength(length);
@@ -751,6 +777,73 @@ test("an answer that Live refused is given to her whole once, and is not called 
   expect(c.asked).toEqual([]);
   expect(c.cues()).toEqual([]);
   expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+});
+
+test("an answer that Live refuses only after a compaction is given to her at their next words", async () => {
+  const c = await call(() => "told");
+  const id = await c.result(TULIPS);
+  c.compact();
+  c.refuse(id);
+  c.owner(30_000, 31_000, "So?");
+  await turnEnds();
+  expect(quoted(c.lastNotes())).toBe(TULIPS);
+});
+
+test("an answer of which Live refused an earlier part is given to her whole once, whatever she said of the rest", async () => {
+  const c = await call(() => "told");
+  await c.result(inParts, 1_000, { request: "Ask for tulips" }, { part: 0, isNamed: true });
+  c.she(1_500, 2_500, "The roses are sold out.");
+  await longSilence();
+  expect(c.lastNotes()).toEqual([]);
+  c.owner(30_000, 31_000, "So?");
+  await turnEnds();
+  expect(quoted(c.lastNotes())).toBe(inParts);
+  const { length } = c.lastNotes();
+  for (const id of c.ids("thinking")) c.refuse(id);
+  c.owner(40_000, 41_000, "Well?");
+  await longSilence();
+  expect(c.lastNotes()).toHaveLength(length);
+  // The judge might take what she said of the rest for the whole answer.
+  expect(c.asked).toEqual([]);
+  expect([...c.cues(), ...c.notes()]).toEqual([]);
+  expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+});
+
+test("a part that is refused while the judge is asked still reaches her", async () => {
+  const { promise, resolve } = Promise.withResolvers<HeardVerdict>();
+  const c = await call(() => promise);
+  await c.result(inParts, 1_000, {}, { part: 0, isNamed: false });
+  const first = c.contents("thinking").findIndex((text) => text.startsWith(TULIPS));
+  c.owner(2_000, 3_000, "So?");
+  await verdict();
+  expect(c.asked).toHaveLength(1);
+  c.refuse(c.ids("thinking")[first]);
+  resolve("told");
+  await turnEnds();
+  c.owner(30_000, 31_000, "Well?");
+  await turnEnds();
+  expect(quoted(c.lastNotes())).toBe(inParts);
+});
+
+test("an answer that is refused in part over their words is given whole once", async () => {
+  const c = await call(() => "awaited");
+  c.owner(1_000, 1_400, "And while ");
+  await c.result(inParts, 1_500, {}, { part: 1, isNamed: true });
+  c.owner(1_600, 3_000, "you are there, look at the thyme.");
+  await turnEnds();
+  c.owner(30_000, 31_000, "So?");
+  await turnEnds();
+  expect(quoted(c.lastNotes())).toBe(inParts);
+  expect(c.contents("thinking").filter((text) => /still talking/u.test(text))).toEqual([]);
+});
+
+test("if Live does not say which part it refused, she is not told that she has read them all", async () => {
+  const c = await call(() => undefined);
+  await c.result(inParts, 1_000, { request: "Ask for tulips" }, { part: 1, isNamed: false });
+  await c.talk(13, 2_000);
+  c.owner(40_000, 41_000, "Well.");
+  await verdict();
+  expect(quoted(c.lastNotes())).toBe(inParts);
 });
 
 test("without a judge a compaction calls every result told, as nothing else is known", async () => {

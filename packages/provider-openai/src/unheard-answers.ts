@@ -31,9 +31,9 @@ export type UnheardAnswer = {
   atMs?: number;
   /** How many turns have ended since then. Endless once she may have told it out of sight. */
   turns?: number;
-  /** Live gave it a place, so she has read all of it. */
-  isRead?: true;
-  /** Live refused it, so she can neither have read nor told it. */
+  /** The appends with its parts that Live has not confirmed. Missing once she may have lost it. */
+  unread?: Set<string>;
+  /** Live refused some of it, so she can neither have read nor told all of it. */
   isRefused?: true;
   /** The turn of theirs in which the judge was asked a last time whether she told it. */
   askedIn?: object;
@@ -75,6 +75,9 @@ export function forJudge({
 /** It was a question that has been answered, on a card or by voice. */
 const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
 
+/** Live has confirmed every part of it. It may not say which one it refused. */
+export const isRead = ({ unread }: UnheardAnswer) => unread?.size === 0;
+
 /** She has read or been told that it is open, or it needs no word. */
 const isReminded = (answer: UnheardAnswer) =>
   Boolean(answer.notes || answer.isRaised || answer.isLeftToHer || answer.isPassing) ||
@@ -102,7 +105,7 @@ function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
  * own, or right before they speak is often passed over.
  */
 export class UnheardAnswers {
-  /** Oldest first, by the append that carried each. */
+  /** Oldest first, by the append that carried the last part of each. */
   readonly #answers = new Map<string, UnheardAnswer>();
   /** What was said while a result waited for its place among it. */
   #heard: Utterance[] = [];
@@ -111,13 +114,19 @@ export class UnheardAnswers {
     this.#answers.set(id, answer);
   }
 
-  /** Live refused it, so it never reached her. She can still be told of it once. */
+  /** Live took this append. */
+  confirmed(id: string): void {
+    for (const { unread } of this.#answers.values()) unread?.delete(id);
+  }
+
+  /** Live refused all or a part of it, which never reached her. She can still be given it once. */
   refused(id: string): void {
-    const answer = this.#answers.get(id);
-    if (!answer) return;
-    if (answer.result) answer.result.isUnheard = true;
-    answer.isRefused = true;
-    this.#giveUp(id, answer);
+    for (const [last, answer] of this.#answers) {
+      if (last !== id && !answer.unread?.has(id)) continue;
+      if (answer.result) answer.result.isUnheard = true;
+      answer.isRefused = true;
+      this.#giveUp(last, answer);
+    }
   }
 
   /** Nobody can tell any more whether they have heard it. If she knows that it is open, that is all. */
@@ -128,7 +137,7 @@ export class UnheardAnswers {
 
   placed(id: string, atMs: number): UnheardAnswer | undefined {
     const answer = this.#answers.get(id);
-    if (answer) Object.assign(answer, { atMs, isRead: true });
+    if (answer) answer.atMs = atMs;
     return answer;
   }
 
@@ -176,7 +185,7 @@ export class UnheardAnswers {
         continue;
       }
       if (answer.isPassing) this.settle(answer);
-      if (isAnswered(answer)) continue;
+      if (isAnswered(answer) || answer.isRefused) continue;
       if (atMs > turn.startMs && !saidInAGap(this.#heard, atMs, turn.endMs)) over.push(answer);
     }
     if (!only && !isWaiting) this.#heard = [];
@@ -203,9 +212,12 @@ export class UnheardAnswers {
     );
   }
 
-  /** Whether it still counts. A Reset, a verdict or a card may have taken it meanwhile. */
+  /**
+   * Whether a verdict on it still counts. A Reset, another verdict or a card may have taken it
+   * meanwhile, or Live has refused some of it.
+   */
   has(answer: UnheardAnswer): boolean {
-    return [...this.#answers.values()].includes(answer) && !isAnswered(answer);
+    return [...this.#answers.values()].includes(answer) && !isAnswered(answer) && !answer.isRefused;
   }
 
   /** They have heard it, or need no word of it. */
@@ -222,7 +234,7 @@ export class UnheardAnswers {
   /** The voice model may have lost what it read, so each is told in full again. */
   forgetNotes(): void {
     for (const answer of this.#answers.values()) {
-      delete answer.isRead;
+      delete answer.unread;
       delete answer.isNoted;
       delete answer.notes;
     }

@@ -67,6 +67,7 @@ import {
 } from "./intent.ts";
 import {
   forJudge,
+  isRead,
   type KeptResult,
   type UnheardAnswer,
   UnheardAnswers,
@@ -3067,7 +3068,10 @@ export class OpenAiLiveGateway {
           );
         }
       }
-    } else if (event.type === "session.commentary.appended") {
+    } else if (event.type === "session.thinking.appended")
+      call.unheard.confirmed(event.client_event_id);
+    else if (event.type === "session.commentary.appended") {
+      call.unheard.confirmed(event.client_event_id);
       const placed = Number.isFinite(event.start_ms)
         ? call.unheard.placed(event.client_event_id, event.start_ms)
         : undefined;
@@ -3134,10 +3138,10 @@ export class OpenAiLiveGateway {
       previousRatio - ratio >= 0.05;
     if (compaction || contextDropped) {
       call.lateRequest = undefined;
+      call.unheard.forgetNotes();
       if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     }
     if (!compaction) return;
-    call.unheard.forgetNotes();
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(() => {
@@ -4062,13 +4066,15 @@ export class OpenAiLiveGateway {
     );
     if (!ready.length) return;
     const { maybeNotHeard, startOfResult } = openAiPrompts(call.locale).functionOutput;
-    const named = ({ about, request, isRead, isNoted }: UnheardAnswer) =>
-      (isRead || isNoted) && about.length > LAST_NOTE_CHARS
+    const named = (answer: UnheardAnswer) => {
+      const { about, request } = answer;
+      return isRead(answer) && about.length > LAST_NOTE_CHARS
         ? startOfResult(
             about.slice(0, LAST_NOTE_CHARS).trimEnd(),
             request && clip(request, 150, ""),
           )
         : about;
+    };
     if (this.noteAnswers(call, "thinking", ready, maybeNotHeard, named))
       for (const answer of ready) call.unheard.letGo(answer);
   }
@@ -9158,22 +9164,28 @@ export class OpenAiLiveGateway {
       const parts = splitText(summary, room);
       const final = parts.pop()!;
       const { sources = "unknown" } = input;
-      for (const part of parts) send("thinking", undefined, part, sources);
+      const unread = new Set<string>();
+      for (const part of parts) {
+        send("thinking", undefined, part, sources);
+        unread.add(appendId("thinking", call.appends));
+      }
       send(
         "commentary",
         id,
         parts.length ? outputPrompts.lastPart(parts.length + 1, final) : final,
         sources,
       );
+      const last = appendId("commentary", call.appends);
       const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
       answer = {
         about: about || summary,
         sources,
         request: input.request,
         isPending: input.isPending,
+        unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
       };
-      call.unheard.sent(appendId("commentary", call.appends), answer);
+      call.unheard.sent(last, answer);
     };
     const told = (result: string) => {
       const kept: KeptResult = { text: clip(result, 300, prompts.cutShort) };
