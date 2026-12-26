@@ -5263,7 +5263,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
       return generation !== undefined && options.brainSubagents
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
-        : { running: false, finished: [] };
+        : { running: false, onCard: false, finished: [] };
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
@@ -7785,6 +7785,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           })),
       cardAlertTiming: options.jobAlertTiming,
       onPluginApproval: (change) => {
+        if (change.state === "waiting") jobAlerts.changed(change.sessionId, change.taskId);
         const connection = openAiConnections.get(change.sessionId);
         if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
         const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};

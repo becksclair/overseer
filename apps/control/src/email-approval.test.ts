@@ -781,6 +781,36 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
   }
 });
 
+test("a job only waits for the owner once none of its workers can go on without them", async () => {
+  await using mail = await mailbox();
+  const { promise: found, resolve: finds } = Promise.withResolvers<void>();
+  const coordinator = mail.coordinator(async (_id, prompt, _turn, tools) => {
+    if (prompt.includes("Look")) await found;
+    else await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
+    return "done";
+  });
+  const binding = coordinator.bind({ ...mail.binding, taskId: "job" });
+  const job = () => coordinator.jobWorkers(mail.binding.sessionId, 1, "job");
+  try {
+    for (const message of ["Look it up", "Send it"])
+      await binding.invoke(
+        "spawn_agent",
+        { agent_type: "plugin", task_name: "Mail", message, plugins: ["mail"], wait: false },
+        { toolCallId: message },
+      );
+    const card = await mail.card();
+    expect(job()).toMatchObject({ running: true, onCard: false });
+    finds();
+    await until(() => job().onCard);
+    expect(job().running).toBe(true);
+    mail.answer(card.approvalId, "approve");
+    await until(() => !job().running);
+    expect(job().onCard).toBe(false);
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test("a worker interrupted while an approved email goes out still learns that it was sent", async () => {
   await using mail = await mailbox();
   const started = Promise.withResolvers<void>();
