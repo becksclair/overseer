@@ -8402,13 +8402,16 @@ export class Ledger {
   }
 
   /**
-   * Says after which words of the owner some are missing, and what was typed. The stored snapshot
-   * does not, because an older version could not read it.
+   * Says after which words of the owner some are missing, what was typed and what they spoke over.
+   * The stored snapshot does not, because an older version could not read it.
    */
   private markTurns(snapshot: ContextSnapshot, cleared?: Cleared): ContextSnapshot {
     const turns = this.database
-      .query<{ eventId: string; sequence: number; isTyped: number }, [string, string]>(`
-        SELECT event_id AS eventId, sequence,
+      .query<
+        { eventId: string; sequence: number; isTyped: number; isSpokenOver: number | null },
+        [string, string]
+      >(`
+        SELECT event_id AS eventId, sequence, envelope_json ->> '$.payload.spokenOver' AS isSpokenOver,
           event_type = 'TaskAccepted' OR event_type = 'AssistantTurnFinal'
             AND event_id NOT GLOB 'voice:*' AND ${EVENT_TASK("session_events")} IS NOT NULL AS isTyped
         FROM json_each(?2) turn
@@ -8428,12 +8431,13 @@ export class Ledger {
     return {
       ...snapshot,
       dialogue: snapshot.dialogue.map((turn) => {
-        const { eventId, isTyped } = events.get(turn.sequence)!;
+        const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
         return Object.assign(
           {},
           turn,
           marked.has(eventId) && { laterWordsNotShown: true },
           isTyped && { typed: true },
+          isSpokenOver && { spokenOver: true },
         );
       }),
     };

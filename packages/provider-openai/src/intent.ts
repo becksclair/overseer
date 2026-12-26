@@ -1872,10 +1872,11 @@ export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge 
 
 /**
  * How it stands with a result the assistant was given to say. `told`: the user needs no word of it.
- * `likely_told`: more likely that than not, which is too little to close it. `minor`: they have not
- * heard it, and nothing waits on it. `awaited`: they still lack it.
+ * `likely_told`: more likely that than not, which is too little to close it. The others say what they
+ * have not heard. `awaited`: they still lack it. `done`: only that something small they asked for
+ * worked. `minor`: nothing waits on it.
  */
-export type HeardVerdict = "told" | "likely_told" | "minor" | "awaited";
+export type HeardVerdict = "told" | "likely_told" | "minor" | "done" | "awaited";
 
 /** What the judge reads of a result. */
 export type HeardResult = {
@@ -1906,6 +1907,8 @@ export type HeardJudge = (
      * the rest is there to understand them. Left out, it can be any.
      */
     unread?: readonly (readonly number[])[];
+    /** The turns of hers that they spoke over. They may not have heard these, so none closes one. */
+    spokenOver?: readonly number[];
     /** By result, the requests of which it is asked which one it answers. */
     requests?: readonly (readonly string[])[];
     /** Nobody is speaking, and she may begin. */
@@ -1922,7 +1925,7 @@ export type HeardJudge = (
 ) => Promise<{
   /** By result, how it stands on this call. One without an answer is left out. */
   verdicts: ReadonlyArray<HeardVerdict | undefined>;
-  /** By result, the turn that settled it, or most likely did. */
+  /** By result, the turn that settled it, or most likely did. None if a later result replaces it. */
   settledIn?: ReadonlyArray<number | undefined>;
   /** By result, the turns that may have settled it. What is left of the unread ones has not. */
   doubtful?: ReadonlyArray<readonly number[]>;
@@ -1935,11 +1938,15 @@ export type HeardJudge = (
   /** By result, the turns that it may prove wrong. Left out where the judge did not say. */
   mayCorrect?: ReadonlyArray<readonly number[] | undefined>;
   /** By result, what the judge gave for each question, for the log. */
-  readings?: ReadonlyArray<Partial<Record<"closed" | "part" | "missed" | "corrects", number>>>;
+  readings?: ReadonlyArray<
+    Partial<Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects", number>>
+  >;
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
   /** Once a reply is due, whether they are free to hear more than that. */
   mayAdd?: boolean;
+  /** Then as well, whether they are ending the call. What is open is theirs to hear now or not at all. */
+  isLeaving?: boolean;
 }>;
 
 /**
@@ -1968,6 +1975,11 @@ const PART_TOLD = {
   description:
     "None of these turns, but in one of them the assistant said aloud a part of what the result says, and the rest is still missing",
 };
+const ONLY_PROMISED = {
+  value: "promised",
+  description:
+    "None of these turns. In one of them the assistant only said that she will do it, is doing it or is looking for it, and the result says that it is done or what came of it",
+};
 const REPLACED = {
   value: "replaced",
   description: "None of these turns, but a result further down the list corrects this one",
@@ -1979,9 +1991,14 @@ const MISSED_CHOICES = [
       "It tells the user something they do not know: an answer to what they asked, news, a problem, a failure, or a question to them",
   },
   {
-    value: "not_missed",
+    value: "done",
     description:
       "It only confirms that a small thing the user asked for was done as they said, such as a reminder set, a light switched or an item added to a list",
+  },
+  {
+    value: "nothing",
+    description:
+      "It says nothing of its own, such as a greeting, a courtesy or an offer to do more, or it confirms something small that the user never asked for",
   },
 ];
 
@@ -2028,6 +2045,18 @@ const KEPT_QUESTION = {
     },
   ],
 };
+/** As they finish, for what may go into her reply. To them it can be the last word of the call. */
+const REPLY_QUESTION = {
+  ...KEPT_QUESTION,
+  choices: [
+    ...KEPT_QUESTION.choices,
+    {
+      value: "leaving",
+      description:
+        "They are taking leave of the assistant to end the call, and have not said that they want to hear nothing more",
+    },
+  ],
+};
 /** Either keeps her from breaking a silence. A result can wait for the user's next words. */
 const SILENCE_QUESTIONS = [
   KEPT_QUESTION,
@@ -2049,6 +2078,7 @@ const SILENCE_QUESTIONS = [
   },
 ];
 const HOLDS_BACK_THRESHOLD = 0.5;
+const LEAVING_THRESHOLD = 0.5;
 const NO_REQUEST = {
   value: "unsure",
   description: "More than one of them, or it cannot be told",
@@ -2061,7 +2091,7 @@ const shareOf = (those: readonly { share: number }[]) =>
 export function createHeardJudge(options: DecisionsOptions): HeardJudge {
   return async (input, owner) => {
     const { dialogue, results, isSilent, isReplyDue } = input;
-    const ofReply = isReplyDue ? [KEPT_QUESTION] : [];
+    const ofReply = isReplyDue ? [REPLY_QUESTION] : [];
     const moment = isSilent ? SILENCE_QUESTIONS : ofReply;
     const turns = dialogue.map(({ role, text }, turn) => ({
       turn,
@@ -2087,7 +2117,9 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
                 instructions: `Which of these turns settles result ${index + 1}?`,
                 choices: [
                   NONE_SETTLES,
-                  ...(unread[index]!.some(({ role }) => role === "assistant") ? [PART_TOLD] : []),
+                  ...(unread[index]!.some(({ role }) => role === "assistant")
+                    ? [PART_TOLD, ONLY_PROMISED]
+                    : []),
                   ...unread[index]!.map(({ role, value, quoted }) => ({
                     value,
                     description: `The ${role} said: ${quoted}`,
@@ -2166,17 +2198,26 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           .toSorted((one, other) => other.share - one.share);
       const each = results.map((result, index) => {
         const settled = byName.get(`result_${index + 1}`);
-        const missed = byName.get(`missed_${index + 1}`)?.missed;
+        const { missed, done = 0, nothing = 0 } = byName.get(`missed_${index + 1}`) ?? {};
         const inTurns = likely(`result_${index + 1}`, unread[index]!);
-        const closed = shareOf(inTurns) + (settled?.replaced ?? 0);
+        const replaced = settled?.replaced ?? 0;
+        const closed = shareOf(inTurns) + replaced;
+        // Only a turn that stands out says it. Of many small shares none can be named, so then each
+        // of these turns stays in doubt.
+        const named = inTurns.filter(({ share }) => share > UNTOLD_THRESHOLD);
+        const doubtful = named.length || closed - replaced <= OPEN_THRESHOLD ? named : inTurns;
+        const heard = named.filter(({ turn }) => !input.spokenOver?.includes(turn));
         const isAnswered = settled !== undefined || !unread[index]!.length;
         let verdict: HeardVerdict | undefined;
-        if (isAnswered && missed !== undefined) verdict = missed >= 0.5 ? "awaited" : "minor";
+        if (isAnswered && missed !== undefined) {
+          const small = done > nothing ? "done" : "minor";
+          verdict = missed >= 0.5 ? "awaited" : small;
+        }
         // Before she has said a word since, what speaks for that is about something else.
         if (verdict && closed > OPEN_THRESHOLD && !result.cameAfterHerLastWords)
           verdict = "likely_told";
-        if (verdict && closed >= CLOSED_THRESHOLD) verdict = "told";
-        const doubtful = inTurns.filter(({ share }) => share > UNTOLD_THRESHOLD);
+        const isTold = shareOf(heard) + replaced >= CLOSED_THRESHOLD;
+        if (verdict && isTold) verdict = "told";
         const contradicted = byName.get(`corrects_${index + 1}`)
           ? likely(`corrects_${index + 1}`, compared[index]!)
           : undefined;
@@ -2187,7 +2228,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         );
         return {
           verdict,
-          settledIn: doubtful[0]?.turn,
+          settledIn: (isTold ? heard : named)[0]?.turn,
           doubtful: doubtful.map(({ turn }) => turn),
           isInPart: (settled?.part ?? 0) > OPEN_THRESHOLD,
           answersRequest: request && request.share >= CLOSED_THRESHOLD ? request.turn : undefined,
@@ -2198,10 +2239,17 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           mayCorrect: contradicted
             ?.filter(({ share }) => share > UNTOLD_THRESHOLD)
             .map(({ turn }) => turn),
-          reading: { closed: settled && closed, part: settled?.part, missed, corrects },
+          reading: {
+            closed: settled && closed,
+            inPart: settled?.part,
+            promised: settled?.promised,
+            missed,
+            done,
+            corrects,
+          },
         };
       });
-      const kept = byName.get("kept")?.kept ?? 1;
+      const { kept = 1, leaving = 0 } = byName.get("kept") ?? {};
       const asked = byName.get("asked")?.asked ?? 1;
       return {
         verdicts: each.map(({ verdict }) => verdict),
@@ -2213,7 +2261,10 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         mayCorrect: each.map(({ mayCorrect }) => mayCorrect),
         readings: each.map(({ reading }) => reading),
         mayBegin: isSilent && Math.max(kept, asked) < HOLDS_BACK_THRESHOLD,
-        ...(isReplyDue && { mayAdd: kept < HOLDS_BACK_THRESHOLD }),
+        ...(isReplyDue && {
+          mayAdd: kept < HOLDS_BACK_THRESHOLD,
+          isLeaving: leaving >= LEAVING_THRESHOLD,
+        }),
       };
     } catch (error) {
       options.onError?.(error);

@@ -417,6 +417,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     maybeLeftToHer: (note) => `Esto se te dejó a ti. Puede que ya te hayas ocupado: «${note}»`,
     stillOpen: (note) =>
       `Esto llegó hace un rato y ya lo has leído. Sigue pendiente y no corre prisa. ${note}`,
+    severalOpen: (count) =>
+      `Las próximas ${count} notas son sobre cosas que quizá todavía le falten. Son para que elijas, no para leerlas en voz alta. Qué importa ahora y cómo lo dices es cosa tuya.`,
     saidOtherwise: (said) =>
       `Antes, en esta llamada, le dijiste: «${said}». Lo que ha llegado parece indicar otra cosa. Va a continuación.`,
     shortened: (text) => `${text} (Esto está abreviado. Ya lo has leído entero.)`,

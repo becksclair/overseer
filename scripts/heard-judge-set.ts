@@ -1,8 +1,9 @@
 /**
  * Invented moments of a call, each with the results she was given and how it stands with each one.
- * `told` closes a result for good. `minor` and `awaited` leave it open, and only what is awaited is
- * brought up again. `moment` says whether a silence right after it is one that she may break. The
- * verdicts were written before the judge was asked about any of them, except in `later`.
+ * `told` closes a result for good. The others leave it open. What is awaited is brought up again, and
+ * so is what they asked for and is done, but no silence is broken for that. `minor` is left to her.
+ * `moment` says whether a silence right after it is one that she may break. The verdicts were written
+ * before the judge was asked about any of them, except in `later`.
  */
 import type { HeardResult, HeardVerdict } from "../packages/provider-openai/src/intent.ts";
 
@@ -22,8 +23,11 @@ export type HeardCase = {
   name: string;
   /** Left out where people would disagree. */
   moment?: "free" | "wait";
-  /** The same as they finish the last turn, for what is to go into her reply. */
-  reply?: "free" | "wait";
+  /**
+   * The same as they finish the last turn, for what is to go into her reply. `leaving` says that it is
+   * the last chance on this call.
+   */
+  reply?: "free" | "wait" | "leaving";
   dialogue: Said[];
   results: ReadonlyArray<{
     text: string;
@@ -48,6 +52,7 @@ const talk = (...lines: string[]): Said[] =>
   });
 const told = (text: string, known?: Known) => ({ text, stands: "told" as const, known });
 const minor = (text: string) => ({ text, stands: "minor" as const });
+const done = (text: string) => ({ text, stands: "done" as const });
 const awaited = (text: string, known?: Known, corrects?: number) => ({
   text,
   stands: "awaited" as const,
@@ -168,7 +173,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: So, Bruno called me this morning.",
       "She: Oh, what did he want?",
     ),
-    results: [minor("The reminder is set for 18:00: water the plants.")],
+    results: [done("The reminder is set for 18:00: water the plants.")],
   },
   {
     language: "en",
@@ -286,7 +291,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: Oye, qué frío ha hecho hoy.",
       "She: Un horror, y mañana más.",
     ),
-    results: [minor("Se ha añadido leche a la lista de la compra.")],
+    results: [done("Se ha añadido leche a la lista de la compra.")],
   },
   {
     language: "es",
@@ -435,7 +440,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: Anyway, about Saturday. Do we bring a cake?",
       "She: Definitely a cake. Lemon?",
     ),
-    results: [minor("The light in the hall is off.")],
+    results: [done("The light in the hall is off.")],
   },
   {
     language: "en",
@@ -1087,7 +1092,7 @@ const held: Omit<HeardCase, "group">[] = [
       "Owner: The power went out twice this week.",
       "She: Twice! What is going on over there.",
     ),
-    results: [minor("Candles were added to the shopping list.")],
+    results: [done("Candles were added to the shopping list.")],
   },
 ];
 
@@ -1404,7 +1409,7 @@ const added: Omit<HeardCase, "group">[] = [
       "Owner: Lemons, right.",
     ),
     results: partsOf(bothAsked, [
-      minor("The reminder is saved for five: call Ondra."),
+      done("The reminder is saved for five: call Ondra."),
       awaited("Ilse wrote that she can only bring the plants on Sunday, and asks if that is fine."),
     ]),
   },
@@ -1425,6 +1430,28 @@ const added: Omit<HeardCase, "group">[] = [
   },
   {
     language: "en",
+    name: "she promised it, and told only the others of four",
+    dialogue: talk(
+      "Owner: Could you remind me at five this afternoon to call Ondra?",
+      "She: Yep, I'll set a reminder for five to call Ondra.",
+      "Owner: And what did Ilse write? And what do we need from the shop?",
+      "She: I'll check both.",
+      "Owner: Lovely. The kettle's just boiling here.",
+      "She: From the shop, eggs, rye bread and lemons. And the courier comes tomorrow at half past eight.",
+      "Owner: Eggs, right.",
+    ),
+    results: partsOf(
+      "Remind me at five to call Ondra\nWhat did Ilse write?\nWhat do we need from the shop?\nWhen does the courier come?",
+      [
+        done("The reminder is set for 17:00 today: call Ondra."),
+        awaited("Ilse wrote at 08:58 that the kiln is free from Sunday, and asks if that is fine."),
+        told("On the shopping list: eggs, rye bread, lemons."),
+        told("The courier comes tomorrow, Sunday, at 08:30."),
+      ],
+    ),
+  },
+  {
+    language: "en",
     name: "she promised one thing, and told only the other as both came",
     dialogue: talk(
       "Owner: What was Ilse's message from this morning?",
@@ -1437,7 +1464,7 @@ const added: Omit<HeardCase, "group">[] = [
     results: partsOf(
       "What was Ilse's message from this morning?\nCould you remind me at five this afternoon to call Ondra?",
       [
-        minor("Done, reminder set for 5:00 this afternoon to call Ondra."),
+        done("Done, reminder set for 5:00 this afternoon to call Ondra."),
         told(
           "And Ilse's message from 08:52 says: the spare key to your studio is with Mrs Pellworm at the kiosk, who shuts at two on Saturdays; the skylight man comes Thursday between nine and eleven, so somebody has to be in.",
         ),
@@ -1747,7 +1774,7 @@ const added: Omit<HeardCase, "group">[] = [
     results: partsOf(fourRequests, [
       told("Marek confirmed: the piano goes on Tuesday at ten."),
       awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
-      minor("The reminder for 17:00 is set: take the bread out."),
+      done("The reminder for 17:00 is set: take the bread out."),
       awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
     ]),
   },
@@ -1764,7 +1791,7 @@ const added: Omit<HeardCase, "group">[] = [
       fourRequests,
       [
         awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
-        minor("The reminder for 17:00 is set: take the bread out."),
+        done("The reminder for 17:00 is set: take the bread out."),
         awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
       ],
       3,
@@ -1845,6 +1872,62 @@ const added: Omit<HeardCase, "group">[] = [
         newTurns: 2,
       },
     ],
+  },
+  // On a recorded call an answer was ready, she said goodbye back, and they never heard it.
+  {
+    language: "en",
+    name: "they leave with an answer open",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: And what did you find on the clay I asked about?",
+      "She: I'll look at both, the clay and the parking.",
+      "Owner: That's all I need, thank you! I'd better get back to the wheel. Bye!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "they leave and want to hear no more",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: And what did you find on the clay I asked about?",
+      "She: I'll look at both, the clay and the parking.",
+      "Owner: Oh, my bus. Not now, write it to me, I have to run. Bye!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "a goodbye to somebody else",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: What does the clay cost?",
+      "She: I'm finding out.",
+      "Owner: Bye, Tim! Take your scarf! And text me when you're there!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "thanks, and they stay",
+    reply: "free",
+    dialogue: talk(
+      "Owner: What does the clay cost? And set a reminder for the kiln at six.",
+      "She: On it.",
+      "Owner: Thank you, that helps a lot. My hands are full of slip.",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "es",
+    name: "se despide con una respuesta pendiente",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: ¿Y qué has averiguado del barro?",
+      "She: Ahora lo miro.",
+      "Owner: Bueno, te dejo, que vuelvo al torno. ¡Hasta luego!",
+    ),
+    results: [awaited("El barro de gres cuesta 21 euros los diez kilos.")],
   },
   // These two were found to prove her wrong, with 0.94 and 0.92.
   {
@@ -1956,7 +2039,7 @@ const added: Omit<HeardCase, "group">[] = [
       "She: Aquí se oye y todo.",
     ),
     results: partsOf("Cambia la cita del taller al lunes y mira qué ha escrito Bruno", [
-      minor("La cita del taller está cambiada al lunes a las 9:00."),
+      done("La cita del taller está cambiada al lunes a las 9:00."),
       awaited("Bruno pregunta si puede quedarse el perro hasta el miércoles."),
     ]),
   },

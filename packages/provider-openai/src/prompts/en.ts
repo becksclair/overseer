@@ -97,6 +97,8 @@ export type FunctionOutputPrompts = {
   readonly maybeLeftToHer: (note: string) => string;
   /** Goes with either of these once it has been open for long. She has read it before. */
   readonly stillOpen: (note: string) => string;
+  /** Goes ahead of several notes that she is given to say something of. */
+  readonly severalOpen: (count: number) => string;
   /** Goes ahead of a result that proves wrong what she had said. */
   readonly saidOtherwise: (said: string) => string;
   /** Stands for a long answer that she has read. What is cut ends in "…". */
@@ -716,6 +718,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `This was left for you to deal with. You may have done so already: “${note}”`,
     stillOpen: (note) =>
       `This came a while ago, and you have read it before. It is still open, and nothing hurries it. ${note}`,
+    severalOpen: (count) =>
+      `The next ${count} notes are on things that they may still be missing. They are for you to choose from, not to read out. What matters now and how you say it is up to you.`,
     saidOtherwise: (said) =>
       `Earlier on this call you told them: “${said}”. What has come back seems to show otherwise. It follows.`,
     shortened: (text) => `${text} (This is shortened. You have already read all of it.)`,

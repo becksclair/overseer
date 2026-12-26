@@ -483,7 +483,7 @@ test("of one in several parts, what she did not tell stays open", async () => {
   now = "awaited";
   c.owner(20_000, 21_000, "Good.");
   await turnEnds();
-  expect(c.judged.at(-1)!.results).toHaveLength(2);
+  expect(c.judged.findLast(({ isReplyDue }) => !isReplyDue)!.results).toHaveLength(2);
 });
 
 for (const which of ["first", "last"] as const)
