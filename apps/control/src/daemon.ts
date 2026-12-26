@@ -26,6 +26,7 @@ import {
   createJobJudge,
   createNarrationJudge,
   createHangupJudge,
+  createHeardJudge,
   createRegisterJudge,
   createReplyJudge,
   createWatchTriage,
@@ -1225,6 +1226,7 @@ async function startDaemon(
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     judgeHangup: createHangupJudge(decisions),
+    judgeHeard: createHeardJudge(decisions),
     // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
     ...(process.env.OVERSEER_REGISTER_ROUTING === "0"
       ? {}

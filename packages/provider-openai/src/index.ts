@@ -51,6 +51,8 @@ import {
   createScreenJudge,
   type BackgroundJudge,
   type HangupJudge,
+  type HeardJudge,
+  type HeardVerdict,
   type LastWordsJudge,
   type OwnerBriefingArea,
   type Register,
@@ -63,6 +65,7 @@ import {
   type TurnIntentRequest,
   type WaitingTask,
 } from "./intent.ts";
+import { type UnheardAnswer, UnheardAnswers } from "./unheard-answers.ts";
 
 import {
   openAiPrompts,
@@ -95,6 +98,7 @@ export {
   createBackgroundJudge,
   type BackgroundJudge,
   createDecisionsClassifier,
+  createHeardJudge,
   createLastWordsJudge,
   type LastWordsJudge,
   createNarrationJudge,
@@ -102,6 +106,7 @@ export {
   createRegisterJudge,
   createHangupJudge,
   type HangupJudge,
+  type HeardJudge,
   createReplyJudge,
   createScreenJudge,
   type ScreenJudge,
@@ -511,6 +516,11 @@ export const DEFAULT_TIMING = {
   orphanDelegationMs: 3_000,
   /** Quiet on the line before each "still working" sound while work runs; none after the last. */
   workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
+  /**
+   * Silence before an answer that the owner has not heard is brought up. She begins to say one up to
+   * five seconds after it is there, and Live goes to standby after about twelve seconds of silence.
+   */
+  unheardQuietMs: 8_000,
   /** Minimum silence before speaking an unsolicited idle-beat watch nudge. */
   idleNudgeQuietMs: 2_500,
   /** Without a new word for this long, she may have paused. */
@@ -659,6 +669,11 @@ export type LiveGatewayOptions = {
    * model gets one standing line saying how to pitch itself. Off when not given.
    */
   judgeRegister?: RegisterJudge;
+  /**
+   * Whether the owner has heard the answers she was given to say, asked while one of them may still
+   * be unheard. Without it, only an arrival over their words is noted.
+   */
+  judgeHeard?: HeardJudge;
   /** Whether someone on an outbound phone call would be cut off while still waiting. */
   judgeHangup?: HangupJudge;
   /**
@@ -1179,13 +1194,11 @@ type ActiveCall = {
   work?: { callId: string; folded: string[]; nudges: number; startedAt: number; timer?: Timer };
   workEndedAt?: number;
   appends: number;
-  /**
-   * Results sent to be said, by append id. Kept until a user turn shows whether one arrived over
-   * their words, or Live refuses it. `atMs` is where Live put it on the session clock.
-   */
-  sentResults: Map<string, { about: string; sources: Sources; atMs?: number }>;
-  /** What each side was heard to say while a result waited for that, as Live timed it. */
-  heardMeanwhile: Utterance[];
+  /** The answers she was given to say that the owner may not have heard. */
+  unheard: UnheardAnswers;
+  /** The turn of theirs in which these were last judged, which is done once a turn. */
+  unheardJudgedIn?: OpenTurn;
+  unheardTimer?: Timer;
   lastUserTurn?: { startMs: number; endMs: number };
   /** The register in force, the last verdict, and a register line waiting for her to finish. */
   register: {
@@ -1377,24 +1390,6 @@ function endProviderSession(socket: Socket) {
 
 const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
-
-type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
-
-/** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
-function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
-  const hers = heard.filter(
-    ({ role, startMs }) => role === "assistant" && startMs >= fromMs && startMs < toMs,
-  );
-  return (
-    hers.length > 0 &&
-    !hers.some((said) =>
-      heard.some(
-        ({ role, startMs, endMs }) =>
-          role === "user" && startMs < said.endMs && said.startMs < endMs,
-      ),
-    )
-  );
-}
 
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
@@ -1724,13 +1719,15 @@ export class OpenAiLiveGateway {
   forgetConversation(voiceSessionId: string): void {
     this.resets.set(voiceSessionId, (this.resets.get(voiceSessionId) ?? 0) + 1);
     const left = this.leftOver.get(voiceSessionId);
-    if (left) this.forgetBareFacts(left);
+    if (left) {
+      this.forgetBareFacts(left);
+      left.unheard.clear();
+    }
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     call.dialogue = [];
     call.results = [];
-    call.sentResults.clear();
-    call.heardMeanwhile = [];
+    call.unheard.clear();
     call.lastUserTurn = undefined;
     this.forgetBareFacts(call);
     call.initialTasks = undefined;
@@ -1865,7 +1862,7 @@ export class OpenAiLiveGateway {
    */
   private readonly leftOver = new Map<
     string,
-    Pick<ActiveCall, "providerSessionId" | "watchFacts" | "watchPending" | "idleNudges">
+    Pick<ActiveCall, "providerSessionId" | "watchFacts" | "watchPending" | "idleNudges" | "unheard">
   >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
   private readonly lastWords = new Map<
@@ -2370,8 +2367,7 @@ export class OpenAiLiveGateway {
         visualTurns: new WeakMap(),
         visualTurnsById: new Map(),
         appends: 0,
-        sentResults: new Map(),
-        heardMeanwhile: [],
+        unheard: new UnheardAnswers(),
         register: { current: restoredRegister, userTurns: 0, applied: 0 },
         background: [],
         meter: new LiveContextMeter(),
@@ -2460,6 +2456,7 @@ export class OpenAiLiveGateway {
         call.results = swapFrom.analysis
           ? [...swapFrom.results]
           : [...(preSnapshot?.results ?? swapFrom.results)];
+        call.unheard = swapFrom.unheard.carried();
         call.background = [...swapFrom.background];
         call.watchFacts = new Map(swapFrom.watchFacts);
         call.watchPending = new Set(swapFrom.watchPending);
@@ -3049,11 +3046,13 @@ export class OpenAiLiveGateway {
         }
       }
     } else if (event.type === "session.commentary.appended") {
-      const sent = call.sentResults.get(event.client_event_id);
-      if (sent && Number.isFinite(event.start_ms)) {
-        sent.atMs = event.start_ms;
+      const placed = Number.isFinite(event.start_ms)
+        ? call.unheard.placed(event.client_event_id, event.start_ms)
+        : undefined;
+      if (placed) {
         // The turn it arrived in can have closed before Live answered.
-        if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn);
+        if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn, placed);
+        this.awaitSilence(call);
       }
     } else if (event.type === "session.started") {
       if (typeof event.session?.speech_eagerness === "string")
@@ -3075,7 +3074,7 @@ export class OpenAiLiveGateway {
         }
       }
       // A result Live refused never reached her.
-      call.sentResults.delete(event.error?.client_event_id);
+      call.unheard.refused(event.error?.client_event_id);
       const message = String(event.error?.message ?? event.error?.code ?? "unknown");
       if (this.isPendingSwapActive(call) && /session closed/iu.test(message)) return;
       this.opts.onError?.(
@@ -3116,6 +3115,7 @@ export class OpenAiLiveGateway {
       if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     }
     if (!compaction) return;
+    call.unheard.forgetNotes();
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(() => {
@@ -3139,7 +3139,11 @@ export class OpenAiLiveGateway {
                       }
                     : undefined,
                 ),
-          ...results.map((result, index) => prompts.compactionResultTold(index, result)),
+          ...results.map((result, index) =>
+            call.unheard.hasResult(call.results[index]!)
+              ? prompts.compactionResultUnheard(index, result)
+              : prompts.compactionResultTold(index, result),
+          ),
           ...[...call.watchFacts.values()]
             .filter(({ standing }) => !standing)
             .slice(-2)
@@ -3172,6 +3176,7 @@ export class OpenAiLiveGateway {
       eventId: typeof eventId === "string" ? eventId : crypto.randomUUID(),
       standby,
     });
+    this.awaitSilence(call);
     if (standby) return;
     this.flushPendingCameraSync(call);
     if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
@@ -3542,12 +3547,11 @@ export class OpenAiLiveGateway {
   private heard(call: ActiveCall, role: "user" | "assistant", event: Record<string, any>): void {
     if (typeof event.delta !== "string" || !event.delta) return;
     if (role === "user" && this.awaitingDesktopOnset(call)) return;
-    if (call.sentResults.size)
-      call.heardMeanwhile.push({
-        role,
-        startMs: Number(event.start_ms),
-        endMs: Number(event.end_ms),
-      });
+    call.unheard.heard({
+      role,
+      startMs: Number(event.start_ms),
+      endMs: Number(event.end_ms),
+    });
     const startsTurn = role === "user" && event.delta.trim() && !call.open.user?.text.trim();
     // Take the hold before waking Live can flush a pending desktop result.
     const speech = startsTurn ? this.beginDesktopSpeech(call) : undefined;
@@ -3613,6 +3617,7 @@ export class OpenAiLiveGateway {
       return;
     }
     this.appendTranscript(call, role, event, speech);
+    if (startsTurn) this.judgeInTurn(call);
   }
 
   /** Never in Analysis or before the owner is verified, when nothing she says may leave the call. */
@@ -3920,23 +3925,173 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * A result that arrives while they are still talking is easy to lose, so say that it did. Only
-   * an arrival strictly between their first and last word counts, and not one she then said in a
-   * gap of theirs: two phrases with a short pause between them are one turn.
+   * A result that arrives while they are still talking is easy to lose, so say that it did.
+   * `only` is one that Live placed after the turn had closed.
    */
-  private noteResultsOverSpeech(call: ActiveCall, turn: { startMs: number; endMs: number }): void {
-    const prompts = openAiPrompts(call.locale);
-    for (const [id, { about, sources, atMs }] of call.sentResults) {
-      if (atMs === undefined || atMs >= turn.endMs) continue;
-      call.sentResults.delete(id);
-      if (atMs <= turn.startMs || saidInAGap(call.heardMeanwhile, atMs, turn.endMs)) continue;
-      // In full, since one result can hold the answers to several requests. Every part says what it
-      // is, because a silent text without that reads like background.
-      const { cameWhileTalking } = prompts.functionOutput;
-      for (const part of splitText(about, APPEND_TOKENS - byteLength(cameWhileTalking(""))))
-        this.append(call, "thinking", undefined, cameWhileTalking(part), sources);
+  private noteResultsOverSpeech(
+    call: ActiveCall,
+    turn: { startMs: number; endMs: number },
+    only?: UnheardAnswer,
+  ): void {
+    const { cameWhileTalking } = openAiPrompts(call.locale).functionOutput;
+    for (const answer of call.unheard.arrivedOver(turn, only))
+      this.noteAnswers(call, "thinking", [answer], cameWhileTalking);
+  }
+
+  /**
+   * Gives her answers again, with what there is to know about them: in full the first time, since
+   * one result can hold the answers to several requests, and then in short. Every part says what it
+   * is, because a silent text without that reads like background.
+   */
+  private noteAnswers(
+    call: ActiveCall,
+    kind: "thinking" | "commentary",
+    answers: readonly UnheardAnswer[],
+    wording: (about: string) => string,
+  ): boolean {
+    const { cutShort } = openAiPrompts(call.locale);
+    const abouts = answers.map(({ about, isNoted }) =>
+      isNoted ? clip(about, 150, cutShort) : about,
+    );
+    const sources = joinSources(answers.map((answer) => answer.sources));
+    const parts = splitText(abouts.join("\n"), APPEND_TOKENS - byteLength(wording("")));
+    const last = parts.length - 1;
+    const isSent = parts.every((part, index) =>
+      this.append(call, index === last ? kind : "thinking", undefined, wording(part), sources),
+    );
+    if (isSent) for (const answer of answers) answer.isNoted = true;
+    return isSent;
+  }
+
+  /** The owner is on the line, and what is said may be judged for what they have heard. */
+  private isOwnersCall(call: ActiveCall): boolean {
+    return (
+      !call.analysis &&
+      !call.privateExit &&
+      !this.isExternalPhone(call) &&
+      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) !== true
+    );
+  }
+
+  private mayJudgeHeard(call: ActiveCall): boolean {
+    return !call.closed && !call.standby && this.isOwnersCall(call);
+  }
+
+  /** Nobody is speaking or about to, so she may. */
+  private isSilent(call: ActiveCall): boolean {
+    return (
+      call.connected &&
+      !call.open.user &&
+      !call.open.assistant &&
+      call.userSpeechStopped !== false &&
+      !call.desktopSpeech &&
+      !call.pendingEnd &&
+      this.mayJudgeHeard(call)
+    );
+  }
+
+  /**
+   * They speak and she does not: before she answers, she reads what they have not heard from her.
+   * She decides whether and how to say it. Nothing waits for the verdict, and one that comes too
+   * late for this turn is left to the next.
+   */
+  private judgeInTurn(call: ActiveCall): void {
+    const turn = call.open.user;
+    if (!turn || call.open.assistant || call.unheardJudgedIn === turn) return;
+    const answers = call.unheard.before(turn.startMs);
+    if (!answers.length || !this.mayJudgeHeard(call)) return;
+    call.unheardJudgedIn = turn;
+    void this.judgeUnheard(call, answers, "turn").then((unheard) => {
+      const isInTime =
+        call.open.user === turn &&
+        !call.open.assistant &&
+        // Anything added now would cancel what she is about to acknowledge.
+        (call.ackDueUntil ?? 0) <= Date.now() &&
+        this.mayJudgeHeard(call);
+      if (isInTime) this.tellUnheard(call, unheard, "thinking");
+    });
+  }
+
+  /**
+   * Nobody may speak again after an answer was passed over. Once the call has been silent for
+   * longer than she takes to begin one, what somebody still waits for is brought up, once.
+   */
+  private awaitSilence(call: ActiveCall): void {
+    clearTimeout(call.unheardTimer);
+    call.unheardTimer = undefined;
+    const waiting = () => call.unheard.before(Infinity).filter(({ isRaised }) => !isRaised);
+    if (!waiting().length || !this.mayJudgeHeard(call)) return;
+    const { unheardQuietMs } = this.timing;
+    const quietLeft = () => call.lastTranscriptAt + unheardQuietMs - Date.now();
+    call.unheardTimer = setTimeout(
+      () => {
+        if (!this.isSilent(call) || quietLeft() > 0) return this.awaitSilence(call);
+        const { lastTranscriptAt } = call;
+        void this.judgeUnheard(call, waiting(), "silence").then((unheard) => {
+          if (this.isSilent(call) && call.lastTranscriptAt === lastTranscriptAt)
+            this.tellUnheard(call, unheard, "commentary");
+          else this.awaitSilence(call);
+        });
+      },
+      // Something other than words holds it back if it has been quiet for long enough.
+      quietLeft() > 0 ? quietLeft() : unheardQuietMs,
+    );
+    call.unheardTimer.unref?.();
+  }
+
+  /** What somebody waits for is told as `kind`. The rest is told silently, and once. */
+  private tellUnheard(
+    call: ActiveCall,
+    unheard: ReadonlyArray<{ answer: UnheardAnswer; verdict: HeardVerdict }>,
+    kind: "thinking" | "commentary",
+  ): void {
+    const { notHeardYet } = openAiPrompts(call.locale).functionOutput;
+    const those = (wanted: HeardVerdict) =>
+      unheard.filter(({ verdict }) => verdict === wanted).map(({ answer }) => answer);
+    const minor = those("minor");
+    const news = minor.filter(({ isNoted }) => !isNoted);
+    if (!news.length || this.noteAnswers(call, "thinking", news, notHeardYet))
+      for (const answer of minor) answer.isLeftToHer = true;
+    const awaited = those("awaited");
+    if (!awaited.length || !this.noteAnswers(call, kind, awaited, notHeardYet)) return;
+    if (kind === "commentary") for (const answer of awaited) answer.isRaised = true;
+  }
+
+  /** Those that they have not heard. What they have heard is settled, and never told again. */
+  private async judgeUnheard(
+    call: ActiveCall,
+    answers: readonly UnheardAnswer[],
+    at: "turn" | "silence",
+  ): Promise<Array<{ answer: UnheardAnswer; verdict: HeardVerdict }>> {
+    const { voiceSessionId, providerSessionId } = call;
+    const recent = call.dialogue.slice(-MAX_DIALOGUE_TURNS);
+    // She may have said it in a turn that no judge may read.
+    const hidden = recent.filter((turn) => turn.role === "assistant" && !isKept(turn));
+    const asked = answers.filter(
+      ({ atMs = 0 }) => !hidden.some(({ startMs = Infinity }) => startMs >= atMs),
+    );
+    if (!this.opts.judgeHeard || !asked.length) return [];
+    const started = Date.now();
+    try {
+      const verdicts = await this.opts.judgeHeard(
+        {
+          dialogue: recent.filter(isKept).map(({ role, text }) => ({ role, text })),
+          results: asked.map(({ about }) => about),
+        },
+        { voiceSessionId, providerSessionId },
+      );
+      this.diagnose(call, "unheard", { at, verdicts, latencyMs: Date.now() - started });
+      return asked.flatMap((answer, index) => {
+        const verdict = verdicts[index];
+        if (!verdict || !call.unheard.has(answer)) return [];
+        if (verdict !== "told") return [{ answer, verdict }];
+        call.unheard.settle(answer);
+        return [];
+      });
+    } catch (error) {
+      this.opts.onError?.(error);
+      return [];
     }
-    if (!call.sentResults.size) call.heardMeanwhile = [];
   }
 
   private discardOverlap(call: ActiveCall, turn: OpenTurn) {
@@ -3994,6 +4149,7 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
+    if (route) this.awaitSilence(call);
     const text = role === "user" ? this.withWholeSoundNotes(call, turn) : turn.text.trim();
     if (!text || recall || turn.analysis || call.privateExit || turn.analysisForgotten)
       this.discardOverlap(call, turn);
@@ -4310,6 +4466,7 @@ export class OpenAiLiveGateway {
       this.flushBackground(call);
       this.flushCapabilities(call);
     }
+    if (role === "assistant" && route) this.judgeInTurn(call);
     if (route && !call.analysis && call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 
@@ -7327,6 +7484,7 @@ export class OpenAiLiveGateway {
       call.watchPending.add(key);
     }
     call.idleNudges.push(...left.idleNudges);
+    call.unheard = left.unheard;
     this.flushWatch(call);
     this.scheduleIdleNudge(call);
   }
@@ -8894,6 +9052,7 @@ export class OpenAiLiveGateway {
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
+    let answer: UnheardAnswer | undefined;
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation. The silent
@@ -8913,13 +9072,17 @@ export class OpenAiLiveGateway {
         sources,
       );
       const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
-      call.sentResults.set(appendId("commentary", call.appends), {
+      answer = {
         about: about || summary,
         sources,
-      });
+        isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
+      };
+      call.unheard.sent(appendId("commentary", call.appends), answer);
     };
     const told = (result: string) => {
-      call.results.push(clip(result, 300, prompts.cutShort));
+      const kept = clip(result, 300, prompts.cutShort);
+      if (answer) answer.result = kept;
+      call.results.push(kept);
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
     };
     if (output.status === "completed" && output.earlierPartsTold) {
@@ -9248,6 +9411,7 @@ export class OpenAiLiveGateway {
       call.idleNudgeTimer,
       call.backgroundTimer,
       call.watchTimer,
+      call.unheardTimer,
     ])
       if (timer) clearTimeout(timer);
     call.reconnectTimer = undefined;
@@ -9289,6 +9453,7 @@ export class OpenAiLiveGateway {
       call.idleNudgeTimer,
       call.backgroundTimer,
       call.watchTimer,
+      call.unheardTimer,
     ])
       if (timer) clearTimeout(timer);
     call.open = {};
@@ -9479,6 +9644,7 @@ export class OpenAiLiveGateway {
       call.idleNudgeTimer,
       call.backgroundTimer,
       call.watchTimer,
+      call.unheardTimer,
     ]) {
       if (timer) clearTimeout(timer);
     }
@@ -9517,6 +9683,7 @@ export class OpenAiLiveGateway {
       // The next connection has been told none of them, so it marks its own.
       watchPending: new Set(),
       idleNudges: [...call.idleNudges],
+      unheard: call.unheard.carried(),
     });
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId);
@@ -9572,6 +9739,7 @@ export class OpenAiLiveGateway {
       call.idleNudgeTimer,
       call.backgroundTimer,
       call.watchTimer,
+      call.unheardTimer,
     ])
       if (timer) clearTimeout(timer);
     call.idleNudges.length = 0;
