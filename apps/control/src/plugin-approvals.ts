@@ -91,7 +91,10 @@ export type PluginApprovalChange = {
   /** Whom the message is for, in the plugin's words. */
   to?: string;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
-  /** The owner approved a card for the same thing before this one, and this became of it. */
+  /**
+   * The owner approved cards for the same thing before this one, and this became of one of them: of
+   * all that is over, what says most about whether it was done already.
+   */
   earlier?: AllowedCallOutcome;
 };
 
@@ -121,6 +124,9 @@ export const cameToNothing = (
   state: PluginApprovalChange["state"],
 ): state is Exclude<AllowedCallOutcome, "done"> =>
   state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
+
+/** What a later try has to know first: whether it was done already, or may have been. */
+const MOST_TELLING = ["done", "unknown", "unreadable", "refused", "not_run"] as const;
 
 /** What became of a call that the owner approved, or that needed no approval. */
 const BECAME: Record<Acted["state"], string> = {
@@ -617,11 +623,11 @@ export class PluginApprovals {
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
         // One that is still under way says nothing yet, and may end while this card is up.
-        const before = others.findLast(
-          (other) => other.state !== "approved" && isSame(other, shown),
-        )?.state;
-        const isOver = before && (before === "done" || cameToNothing(before));
-        this.onChange?.({ ...about, state, ...(isOver && { earlier: before }) });
+        const before = others.filter((other) => isSame(other, shown));
+        const earlier = MOST_TELLING.find((outcome) =>
+          before.some((other) => other.state === outcome),
+        );
+        this.onChange?.({ ...about, state, ...(earlier && { earlier }) });
       };
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.
