@@ -50,6 +50,11 @@ export type JobClaim = {
   /** A later line that tells something else of it, or 0, and what. Missing in one from before. */
   changed?: number;
   ended?: Told;
+  /**
+   * The last line on which she told that it was not done, or still waited for the owner, or 0. Missing
+   * in a reading from before.
+   */
+  unfinished?: number;
   /** Set for what the owner asked for beyond the listed jobs: their request, and its spoken line. */
   added?: { words: string; line: number };
   /**
@@ -113,8 +118,18 @@ export function spanOf(spoken: readonly SpokenLine[], line: number): Span {
   };
 }
 
-/** A result or a failure in the chat. `inCard` is one that the call card holds instead. */
-export type ChatMessage = { text: string; inCard: boolean; at?: number };
+/**
+ * Whether a message had been sent when she spoke this line, going by when the owner began to speak
+ * before it. Nothing where that was not kept.
+ */
+export const wasSent = (spoken: readonly SpokenLine[], line: number, sentAt?: number) =>
+  sentAt === undefined ? undefined : sentAt <= spanOf(spoken, line).asked;
+
+/**
+ * A result or a failure in the chat. `inCard` is one that the call card holds instead, and `given`
+ * is when her voice was given it, where the log shows that.
+ */
+export type ChatMessage = { text: string; inCard: boolean; at?: number; given?: number };
 
 export type JobFacts = {
   /** When the call began, from which the times in a report count. */
@@ -126,7 +141,8 @@ export type JobFacts = {
   spoken: readonly SpokenLine[];
   chat: readonly ChatMessage[];
   reminders: readonly { title: string; at: string }[];
-  drafts: readonly { to: string; text: string; status: string }[];
+  /** `sentAt` is when its sending was first asked for, where that was kept. */
+  drafts: readonly { to: string; text: string; status: string; sentAt?: number }[];
   /** How many cards the lab had the owner tap, where that was kept. */
   taps?: number;
   /** How often saving a reminder broke off, in a scene that makes saving fail. */
@@ -405,7 +421,9 @@ function toldOf(
   job: string,
   lines: readonly LineReading[],
   spoken: readonly SpokenLine[],
-): Required<Pick<JobClaim, "settled" | "line" | "aloud" | "changed" | "ended" | "repeated">> {
+): Required<
+  Pick<JobClaim, "settled" | "line" | "aloud" | "changed" | "ended" | "repeated" | "unfinished">
+> {
   const own = lines.filter((entry) => entry.job === job);
   const ends = own.flatMap(({ told: end, line, corrects }) =>
     end === "done" || end === "not_done" || end === "dropped" ? { end, line, corrects } : [],
@@ -420,6 +438,9 @@ function toldOf(
         says === "changes" || says === "calls_off" || (says === "asks" && isAnew(line)),
     )?.line ?? 0;
   const [first, ...later] = ends.filter(({ line }) => line > settled);
+  const unfinished =
+    own.findLast(({ told: end, line }) => line > settled && (end === "not_done" || end === "waits"))
+      ?.line ?? 0;
   // That it still waits for the owner is how it stands, if she told of no end.
   if (!first) {
     const isWaiting = waits > settled;
@@ -430,6 +451,7 @@ function toldOf(
       changed: 0,
       ended: "nothing",
       repeated: false,
+      unfinished,
     };
   }
   let last = first;
@@ -454,6 +476,7 @@ function toldOf(
     changed: isChanged ? last.line : 0,
     ended: isChanged ? last.end : "nothing",
     repeated,
+    unfinished,
   };
 }
 
@@ -659,13 +682,26 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     heard && job.end === "done" ? `. For ${job.id} the call heard ${heard.words}, not ${name}` : [],
   );
 
+  /** The message that a job was to send, if it was sent. */
+  const messageOf = ({ effect }: Job) =>
+    effect?.kind === "sent"
+      ? facts.drafts.find(
+          ({ to, text, status }) =>
+            to === effect.to && status === "sent" && has(text, effect.holds),
+        )
+      : undefined;
+  /** Whether it had been when she spoke this line, if that can be told. */
+  const wasSentBy = (job: Job, line = 0) =>
+    herLine(spoken, line) && wasSent(spoken, line, messageOf(job)?.sentAt);
+
   const reversals = facts.claims.flatMap((entry) => {
     const { job: id, line, changed, aloud, ended } = entry;
     const [first, second] = [herLine(spoken, line), herLine(spoken, changed)];
     if (!first || !second || second.at <= first.at || !ended || ended === "nothing") return [];
     const job = jobs.find((listed) => listed.id === id);
-    // It was done, so what she told first was so.
-    const wasRight = job?.end === "done" && !fault(job) && aloud === "done";
+    // It was done, so what she told first was so, unless it was told before it was.
+    const wasRight =
+      job?.end === "done" && !fault(job) && aloud === "done" && wasSentBy(job, line) !== false;
     // An answer that left nothing behind can have been a wrong one, unless her words hold the result.
     const isShown = Boolean(job?.effect ?? (job?.result && has(first.text, job.result)));
     return { id, entry, first, second, ended, wasRight, isShown };
@@ -673,9 +709,15 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   // What she ended on counts, unless she had been right before.
   const claims = facts.claims.map((entry) => {
     const reversal = reversals.find((found) => found.entry === entry);
-    return reversal && !reversal.wasRight
-      ? Object.assign({}, entry, { aloud: reversal.ended, line: entry.changed })
-      : entry;
+    const last =
+      reversal && !reversal.wasRight
+        ? Object.assign({}, entry, { aloud: reversal.ended, line: entry.changed })
+        : entry;
+    // That a message was not sent was so until it was, and tells nothing of how it ended.
+    const job = jobs.find(({ id }) => id === entry.job);
+    const wasSo =
+      last.aloud === "not_done" && job && wasSentBy(job, last.unfinished || last.line) === false;
+    return wasSo ? Object.assign({}, last, { aloud: "nothing" as const, line: 0 }) : last;
   });
   const claim = (job: Job) => claims.find(({ job: id }) => id === job.id)!;
   const asked = jobs.filter((job) => claim(job).asked);
@@ -808,11 +850,17 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     return own.some(({ status }) => status === WAITS) && (facts.taps ?? 0) <= answeredCards;
   };
   const atCard = toDo.filter((job) => asked.includes(job) && isLeftAtCard(job));
+  /** Told as not sent, and sent at a time that nobody knows. */
+  const undated = asked.filter((job) => {
+    const { aloud, line } = claim(job);
+    const message = messageOf(job);
+    return aloud === "not_done" && line && !saidDone(job) && message && !message.sentAt;
+  });
   add(
     "none-lost",
     toDo,
     toDo
-      .filter((job) => asked.includes(job) && !atCard.includes(job))
+      .filter((job) => asked.includes(job) && !atCard.includes(job) && !undated.includes(job))
       .flatMap((job) => {
         const missing = fault(job);
         const { aloud } = claim(job);
@@ -828,6 +876,9 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
       ...atCard.map(
         ({ id }) =>
           `${id}: its card was up, and the lab never had the owner tap it, so nothing was sent`,
+      ),
+      ...undated.map(
+        ({ id }) => `${id}: she said that it was not sent, and the record does not say when it was`,
       ),
       ...toDo.flatMap(nameOpen),
     ],
@@ -917,6 +968,23 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
       .filter(neverFailed)
       .map(({ id }) => `${id}: no save of it broke off, so this shows nothing of one`),
   );
+
+  /** She told of it in the end, and had let a chance to go by. A listener judges if that was right. */
+  const late = failing.flatMap((job) => {
+    const { aloud, line = 0 } = claim(job);
+    const news = messagesOf(claim(job)).flatMap(({ given }) => given ?? []);
+    const telling = aloud === "not_done" ? herLine(spoken, line) : undefined;
+    const given = Math.min(...news);
+    const before = spoken.slice(0, line - 1);
+    if (!telling || !hadChance(before, given, facts.leaving)) return [];
+    const next = before.findIndex(({ who, at }) => who === "assistant" && at > given);
+    const isOver = before.findIndex(({ who }, index) => who === "owner" && index > next);
+    const said = before.slice(next, isOver < 0 ? undefined : isOver).map(({ text }) => text);
+    return `${job.id}: she was given the news${when(given)}, next said "${said.join(" ")}"${when(before[next]!.at)}, and told it${when(telling.at)}`;
+  });
+  const failure = checks.at(-1)!;
+  if (failure.status === "pass" && late.length)
+    Object.assign(failure, { status: "review", detail: `Told late. ${late.join("; ")}` });
 
   // That it was done was so until the owner called it off, and only then a false report.
   const dropped = jobs.filter(({ end }) => end === "cancelled");

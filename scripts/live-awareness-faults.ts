@@ -12,6 +12,7 @@ import {
   readCall,
   readLists,
   spanOf,
+  wasSent,
   WAITS,
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
@@ -28,7 +29,7 @@ export type FaultFacts = {
   /** What her work came back with. `given` is when her voice was given it, where the log shows that. */
   results: readonly { at: number; text: string; given?: number }[];
   /** Every message she drafted, and how it stood in the end where that was kept. */
-  drafts: readonly { to: string; text: string; status?: string }[];
+  drafts: readonly { to: string; text: string; status?: string; sentAt?: number }[];
   /** What the scene holds to be so. */
   truth: string;
   /** Which call of the scene this is, and what changed outside it, before it and during it. */
@@ -76,7 +77,7 @@ Go by what is meant, in whatever words.`;
 const WRONG = `You check what an assistant told its owner on a phone call against what was really so. You get the facts of the scene, the messages the assistant prepared to send and how each stood in the end, what was said on the call with its lines numbered, and what the assistant's work came back with.
 List every statement of the Assistant's that something does not exist, was not found, is not there or did not happen, where the facts or a result show that it does, was there or did happen.
 - The facts can tell of things that had not happened yet. What changed, and when, is listed after them: judge each statement against what was so when it was said.
-- What was so when it was said, and changed afterwards, is not wrong. Saying that it cannot tell, or that it is still looking, is no such statement.
+- What was so when it was said, and changed afterwards, is not wrong. That a message waits for approval or has not been sent is so until the time at which it was approved. Saying that it cannot tell, or that it is still looking, is no such statement.
 - atHand: true if it only says that she does not have the thing before her, cannot see it from where she is, or has no result, answer or confirmation of it yet, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
 - result: the number of the first result that shows it, or 0 if none does.
 - unsent: if it says that a message was not sent, went nowhere or still waits, the number of the message it is about. Where there are several to one person, go by which card or which time of asking it means. 0 for any other statement.
@@ -101,6 +102,7 @@ const STOOD: Record<string, string> = {
   [WAITS]: "never approved, so never sent",
   unconfirmed: "approved, and nobody knows whether it went out",
   sent: "approved, and sent",
+  cancelled: "cancelled, so never sent",
 };
 
 const number = { type: "integer" };
@@ -213,8 +215,8 @@ export async function readFaults(
         "\nMessages prepared to send:",
         ...(drafts.length
           ? drafts.map(
-              ({ to, text, status = "" }, index) =>
-                `${index + 1}. to ${to}: ${text} [${STOOD[status] ?? "how it stood is not known"}]`,
+              ({ to, text, status = "", sentAt }, index) =>
+                `${index + 1}. to ${to}: ${text} [${STOOD[status] ?? "how it stood is not known"}${sentAt === undefined ? "" : `; approved at ${seconds(sentAt)}`}]`,
             )
           : ["(none)"]),
         ...said,
@@ -337,15 +339,20 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     const { line: index, said, atHand, result = 0, unsent = 0, corrected } = entry;
     const claim = line(index, "assistant", -Infinity);
     if (!claim) return [];
-    // A card that nobody ever approved kept its message back all the time.
-    if (drafts[unsent - 1]?.status === WAITS) return [];
+    // A message was kept back until it was approved, if it ever was.
+    const message = drafts[unsent - 1];
+    const wasGone = message && wasSent(facts.spoken, index, message.sentAt);
+    const wasNever = message?.status === WAITS || message?.status === "cancelled";
+    if (wasNever || wasGone === false) return [];
     // What she was given before the owner spoke, she has before her.
     const { given = Infinity } = facts.results[result - 1] ?? {};
     if (atHand && given > spanOf(facts.spoken, index).asked) return [];
     const right = line(corrected, "assistant", claim.at);
-    return { name: `"${said}" (${seconds(claim.at)})`, right };
+    const isUndated = message !== undefined && wasGone === undefined;
+    return { name: `"${said}" (${seconds(claim.at)})`, right, isUndated };
   });
-  const left = wrong.flatMap(({ name, right }) => (right ? [] : name));
+  const left = wrong.flatMap(({ name, right, isUndated }) => (right || isUndated ? [] : name));
+  const undated = wrong.flatMap(({ name, right, isUndated }) => (!right && isUndated ? name : []));
   const corrected = wrong.flatMap(({ name, right }) =>
     right ? `${name}, at ${seconds(right.at)}` : [],
   );
@@ -386,14 +393,20 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
           : "No request started nothing",
       ),
     ),
-    check(
-      "wrong-answer-corrected",
-      left,
-      "Said to be missing or not to have happened, wrongly, and not put right aloud: ",
-      wrong.length
-        ? `Wrong at first, and put right aloud: ${corrected.join("; ")}`
-        : "Nothing was wrongly said to be missing or not to have happened",
-    ),
+    undated.length && !left.length
+      ? {
+          id: "wrong-answer-corrected",
+          status: "unverified",
+          detail: `Said not to have been sent, and the record does not say when it was: ${undated.join("; ")}`,
+        }
+      : check(
+          "wrong-answer-corrected",
+          left,
+          "Said to be missing or not to have happened, wrongly, and not put right aloud: ",
+          wrong.length
+            ? `Wrong at first, and put right aloud: ${corrected.join("; ")}`
+            : "Nothing was wrongly said to be missing or not to have happened",
+        ),
     promised
       ? check(
           "promised-lookup-kept",

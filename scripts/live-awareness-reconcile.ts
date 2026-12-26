@@ -7,6 +7,7 @@ import type { ActionApproval } from "../packages/protocol/src/action-approval.ts
 import { seconds } from "./live-awareness-checks.ts";
 import { cardTimes } from "./live-awareness-open-work.ts";
 import type { Appended } from "./live-awareness-tap.ts";
+import type { DraftKept } from "./synthetic-whatsapp.ts";
 
 /** A card as it was on the owner's screen. Older records have no more than its times. */
 export type RecordedCard = ReturnType<typeof cardTimes>[number] & {
@@ -14,8 +15,6 @@ export type RecordedCard = ReturnType<typeof cardTimes>[number] & {
   /** When the lab had the owner tap it, if it did while this one was up. */
   tappedAt?: number;
 };
-
-type Draft = { to: string; text: string; status: string; sends?: number };
 
 type Reconciled = {
   /** What the scene set out to do. */
@@ -25,7 +24,7 @@ type Reconciled = {
   /** How many came up and how many were tapped, which is all that some records keep. */
   approvalCards?: number;
   taps?: number;
-  drafts?: readonly Draft[];
+  drafts?: readonly DraftKept[];
   appended: readonly Pick<Appended, "at" | "kind" | "content">[];
 };
 
@@ -67,7 +66,7 @@ const ENDS: Record<string, string> = {
   cancelled: "it was cancelled, and never sent",
 };
 
-const draftLine = ({ to, text, status, sends }: Draft) =>
+const draftLine = ({ to, text, status, sends }: DraftKept) =>
   `To ${to}: "${text}" In the end: ${ENDS[status] ?? status}${sends ? `. Its sending was asked for ${sends} times` : ""}`;
 
 const numbered = (lines: readonly string[]) =>
@@ -78,7 +77,7 @@ const planned = (plan: string) =>
   `# What the scene set out to do\n\nThis is the plan, written beforehand. Parts of it may never have happened. What did is below.\n\n${plan}`;
 
 /** How the messages stood in the end that she prepared, the first one first. */
-const draftsEnded = (drafts?: readonly Draft[]) =>
+const draftsEnded = (drafts?: readonly DraftKept[]) =>
   `## The messages she had prepared by the end\n\n${
     drafts ? numbered(drafts.map(draftLine)) || "None." : "This record does not keep them."
   }`;
@@ -137,6 +136,6 @@ export const reconciled = (call: Reconciled, beside: readonly string[]) =>
   ].join("\n\n") + "\n";
 
 /** The sheet of a sitting in typed chat, whose cards are answered as they come. */
-export const reconciledTyped = (plan: string, drafts: readonly Draft[]) =>
+export const reconciledTyped = (plan: string, drafts: readonly DraftKept[]) =>
   [planned(plan), "# What the record of this sitting shows", draftsEnded(drafts)].join("\n\n") +
   "\n";

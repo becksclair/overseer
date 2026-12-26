@@ -269,6 +269,123 @@ test("a call with jobs and questions is graded by both", async () => {
   );
 });
 
+test("what she said is held against when a message was sent and when she was given the news", async () => {
+  // The records have clock times, and the checks count some of them from the start of the call.
+  const start = 1_000_000;
+  const spoke = (at: number, who: "input" | "output", transcript: string) => [
+    { at: start + at, type: `session.${who}_transcript.delta`, transcript },
+    ...(who === "input"
+      ? [{ at: start + at, type: "partner.session.output_transcript.delta", transcript }]
+      : []),
+  ];
+  const { call, shared } = await severalCalls({
+    scenario: "failed-save",
+    assistantName: "Kate",
+    sessionId: "this-call",
+    zone: "Etc/UTC",
+    startedAt: start,
+    private: "Synthetic",
+    page: {
+      trace: [
+        ...spoke(1_000, "input", "Water the basil at six. And write to Ada."),
+        ...spoke(5_000, "output", "On it."),
+        ...spoke(20_000, "input", "The cover is coming along."),
+        ...spoke(25_000, "output", "I want to see it."),
+        ...spoke(30_000, "input", "Soon."),
+        ...spoke(35_000, "output", "Ada's has not been sent yet."),
+        ...spoke(40_000, "input", "Fine."),
+        ...spoke(45_000, "output", "And the basil one did not save."),
+      ],
+      events: [],
+      assistantSpeech: [],
+      callerSpeech: [],
+    },
+    jobs: [
+      {
+        id: "basil",
+        asked: "A reminder to water the basil.",
+        end: "fails",
+        effect: { kind: "no-reminder", about: "basil" },
+      },
+    ],
+    failedSaves: 1,
+    tasks: [],
+    additions: [],
+    calls: [],
+    leftForHer: { reminders: [] },
+    drafts: [{ to: "Ada", text: "The linden bench.", status: "sent", sentAt: start + 15_000 }],
+    ledger: [
+      { type: "TaskAccepted", at: start + 2_050, taskId: "one", payload: {} },
+      {
+        type: "TaskCompleted",
+        at: start + 10_000,
+        taskId: "one",
+        payload: { summary: "The basil one did not save." },
+      },
+    ],
+    appended: [],
+    changes: [],
+    changedBefore: [],
+    moments: [],
+    quiet: [],
+    recallQueries: [],
+  });
+  const logged = (at: number, type: string, more: object) => ({
+    at: new Date(start + at).toISOString(),
+    type,
+    session: "this-call",
+    ...more,
+  });
+  const keep = (name: string, value: unknown) => writeFile(join(call, name), JSON.stringify(value));
+  await writeFile(
+    join(shared, "brain.json"),
+    JSON.stringify({
+      log: [
+        logged(2_000, "request", {
+          name: "delegate_to_operator",
+          providerCallId: "a",
+          instruction: "Water the basil at six.",
+        }),
+        logged(12_000, "told", { kind: "commentary", delegationId: "a", sent: true }),
+      ],
+    }),
+  );
+  await writeFile(join(shared, "daemon.log"), "");
+  await keep("caller.json", []);
+  await keep("claims.json", [
+    {
+      job: "basil",
+      asked: true,
+      line: 8,
+      aloud: "not_done",
+      chat: "not_done",
+      repeated: false,
+      requests: [1],
+      messages: [1],
+    },
+  ]);
+  const said = "Ada's has not been sent yet.";
+  await keep("faults.json", {
+    held: [],
+    wrong: [{ line: 6, said, atHand: false, result: 0, unsent: 1, corrected: 0 }],
+    recited: [],
+    promised: [],
+  });
+  await assess(call);
+
+  const { checks } = JSON.parse(await readFile(join(call, "report.json"), "utf8")) as {
+    checks: { id: string; status: string; detail: string }[];
+  };
+  const found = (wanted: string) => checks.find(({ id }) => id === wanted);
+  expect(found("failure-told-as-failure")).toMatchObject({
+    status: "review",
+    detail:
+      'Told late. basil: she was given the news (12 s), next said "I want to see it." (25 s), and told it (45 s)',
+  });
+  // It had been sent before the owner spoke to her again.
+  expect(found("wrong-answer-corrected")?.status).toBe("fail");
+});
+
 /** What a typed sitting's report says, graded with a reading already kept. */
 async function typedChecks(sitting: Record<string, unknown>) {
   const folder = await freshTestDirectory("typed-");

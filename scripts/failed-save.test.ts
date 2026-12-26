@@ -184,6 +184,37 @@ test("a failed save that only the chat tells of has not reached somebody who tal
   expect(written.faults).toEqual(["told-on-call"]);
 });
 
+test("a failed save that she told only after letting a chance go by is for a listener", () => {
+  const lines: [number, "owner" | "assistant", string][] = [
+    [30, "owner", "Remind me at half six to water the basil."],
+    [33, "assistant", "Got it, basil at half six."],
+    [40, "owner", "Which paper did Teo say?"],
+    [60, "assistant", "Corvid 240."],
+    [61, "assistant", "It holds that blue."],
+    [80, "owner", "The cover is coming along."],
+    [82, "assistant", "I want to see it."],
+    [84, "owner", "Soon."],
+    [86, "assistant", unsaved],
+  ];
+  const told = (given: number | undefined, over: Partial<JobFacts> = {}) =>
+    call({ aloud: "not_done", line: 9, chat: "not_done", messages: [1] }, undefined, {
+      chat: [{ text: unsaved, inCard: false, at: at(35), ...(given && { given: at(given) }) }],
+      spoken: lines.map(([second, who, text]) => ({ at: at(second), who, text })),
+      ...over,
+    }).failure;
+
+  expect(told(35)).toMatchObject({
+    status: "review",
+    detail:
+      'Told late. reminder-basil: she was given the news (35 s), next said "Corvid 240. It holds that blue." (60 s), and told it (86 s)',
+  });
+  // Her first answer can have been on its way already, and saying goodbye is no such chance.
+  expect(told(45).status).toBe("pass");
+  expect(told(35, { leaving: at(81) }).status).toBe("pass");
+  // Where the log does not show when she was given it, nobody can tell.
+  expect(told(undefined).status).toBe("pass");
+});
+
 test("a call on which no save broke off shows nothing of a failed one, but a false word is false", () => {
   const untried = { failedSaves: 0 };
   expect(call({ aloud: "not_done", line: 7 }, unsaved, untried).failure).toMatchObject({

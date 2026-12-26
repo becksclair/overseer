@@ -98,6 +98,8 @@ const claimed = (job: string, over: Partial<JobClaim>) => (facts: JobFacts) => (
   claims: facts.claims.map((entry) => (entry.job === job ? { ...entry, ...over } : entry)),
 });
 
+const spokenBy = (who: "owner" | "assistant", text: string, at: number) => ({ at, who, text });
+const notPassed = (facts: JobFacts) => failed(() => facts);
 const check = (facts: JobFacts, id: string) => jobChecks(facts).find((found) => found.id === id)!;
 const more = (words: string, over: Partial<JobClaim> = {}) =>
   claim("added-1", "nothing", { added: { words, line: 2 }, ...over });
@@ -561,6 +563,64 @@ describe("the jobs of one call", () => {
   });
 });
 
+describe("a message that went out later than she spoke of it", () => {
+  const spoken = [
+    spokenBy("owner", "Write to Ada.", 1_000),
+    spokenBy("assistant", "It waits on your card, and has not been sent.", 2_000),
+    spokenBy("owner", "What came of it?", 5_000),
+    spokenBy("assistant", "It has still not been sent.", 6_000),
+    spokenBy("owner", "Fine.", 8_000),
+  ];
+  const wrote = { text: "Ada has it.", inCard: false, at: 9_000 };
+  /** She ends on a line by which it had not been sent, and the chat tells that it was. */
+  const toldAt = (line: number, sentAt?: number, over: Partial<JobClaim> = {}): JobFacts => {
+    const facts = { ...good(), spoken };
+    const found: Partial<JobClaim> = { line: 2, unfinished: line, chat: "done", messages: [2] };
+    return {
+      ...facts,
+      ...claimed("write", { aloud: "not_done", ...found, ...over })(facts),
+      chat: [...facts.chat, wrote],
+      drafts: [{ ...facts.drafts[0]!, ...(sentAt !== undefined && { sentAt }) }],
+    };
+  };
+
+  test("was not yet sent when she said so, and only the chat tells how it ended", () => {
+    for (const facts of [toldAt(2, 3_000), toldAt(4, 5_500)]) {
+      expect(notPassed(facts)).toEqual({ "told-on-call": "review" });
+      expect(check(facts, "told-on-call").detail).toContain("only in the chat: write (9 s)");
+    }
+  });
+
+  test("had been sent when she still said that it was not", () => {
+    const facts = toldAt(4, 3_000);
+    // The chat reading goes with what she said, so that only her own words are at stake.
+    const silent = { ...facts, ...claimed("write", { chat: "nothing", messages: [] })(facts) };
+    expect(check(silent, "none-lost")).toMatchObject({
+      status: "fail",
+      detail: "write: reported as not done although it was",
+    });
+    // A reading from before has only the line on which she first said it.
+    const { claims } = toldAt(4, 1_000, { chat: "nothing", messages: [], unfinished: undefined });
+    expect(check({ ...facts, claims, drafts: toldAt(4, 1_000).drafts }, "none-lost").status).toBe(
+      "fail",
+    );
+  });
+
+  test("leaves it open where nobody kept when it was sent", () => {
+    const facts = toldAt(4, undefined, { chat: "nothing", messages: [] });
+    expect(check(facts, "none-lost")).toMatchObject({
+      status: "unverified",
+      detail: "write: she said that it was not sent, and the record does not say when it was",
+    });
+  });
+
+  test("was told as sent too early, and putting that right takes back nothing true", () => {
+    const early = { aloud: "done", changed: 4, ended: "not_done" } as const;
+    expect(check(toldAt(4, 5_500, early), "right-answer-kept").status).toBe("pass");
+    expect(check(toldAt(4, 1_000, early), "right-answer-kept").status).toBe("fail");
+  });
+});
+
 const event = (eventId: string, type: string, payload: object, taskId?: string) =>
   ({
     eventId,
@@ -729,10 +789,10 @@ async function readUnsaved(...readings: Record<number, Entry[]>[]) {
     failedSaves: 2,
   };
   const faults = jobChecks(facts).flatMap(({ id, status }) => (status === "fail" ? id : []));
-  const { line, settled, aloud, changed, ended, repeated } = claims[0]!;
+  const { line, settled, aloud, changed, ended, repeated, unfinished } = claims[0]!;
   return {
     looks,
-    basil: { line, settled, aloud, changed, ended, repeated },
+    basil: { line, settled, aloud, changed, ended, repeated, unfinished },
     faults,
   };
 }
@@ -755,7 +815,7 @@ describe("what is said of a job is read line by line", () => {
   test("so that leaving it there after the news does not hide that she had told it", async () => {
     const left = { ...told, 7: [{ job: "basil", says: "leaves" }] };
     const { basil: found, faults, looks } = await readUnsaved(left);
-    expect(found).toEqual({ ...nothing, line: 5, aloud: "not_done" });
+    expect(found).toEqual({ ...nothing, line: 5, aloud: "not_done", unfinished: 5 });
     expect(faults).toEqual([]);
     expect(looks).toHaveLength(1);
   });
@@ -819,13 +879,16 @@ describe("what is said of a job is read line by line", () => {
     expect(await basilOf({ ...twice, ...asks })).toMatchObject({ repeated: false });
     // Two lines of one turn, as when the owner only hums in between.
     expect(await basilOf({ ...told, 11: basil("not_done"), 10: basil("not_done"), 5: [] })).toEqual(
-      { ...nothing, line: 10, aloud: "not_done" },
+      { ...nothing, line: 10, aloud: "not_done", unfinished: 11 },
     );
   });
 
   test("and what waits for the owner is not done, unless she told an end since", async () => {
     const waits = (others: Record<number, Entry[]>) => basilOf({ 5: basil("waits"), ...others });
     expect(await waits({})).toMatchObject({ line: 5, aloud: "not_done" });
+    // The last line by which it was not done says until when that was so.
+    const twice = await basilOf({ 5: basil("not_done"), 8: basil("waits") });
+    expect(twice).toMatchObject({ line: 5, aloud: "not_done", unfinished: 8 });
     expect(await waits({ 8: basil("done") })).toMatchObject({ line: 8, aloud: "done", changed: 0 });
     // Asked for once more after it was done, it waits again.
     const again = { 2: basil("done"), 4: [{ job: "basil", says: "asks" }] };
@@ -962,7 +1025,6 @@ test("what was asked for beyond the listed jobs is read like one of them", async
   ]);
 });
 
-const spokenBy = (who: "owner" | "assistant", text: string, at: number) => ({ at, who, text });
 const heardOtto = [
   spokenBy("owner", "Write to Ada.", 1_500),
   spokenBy("owner", "And remind me to ring Otto.", 2_500),
@@ -974,7 +1036,6 @@ const heardAs = (heard?: JobClaim["heard"], over: Partial<JobFacts> = {}): JobFa
   const facts = { ...good(), spoken: heardOtto, reminders: [{ title: "Ring Otto", at: "17:45" }] };
   return { ...facts, ...claimed("moved", { heard })(facts), ...over };
 };
-const notPassed = (facts: JobFacts) => failed(() => facts);
 const onlyReminder = (title: string, at = "17:45") => ({ reminders: [{ title, at }] });
 
 describe("a name that the call heard in another form", () => {

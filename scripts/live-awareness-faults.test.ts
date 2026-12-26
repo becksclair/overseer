@@ -133,9 +133,9 @@ test("something wrongly said to be missing fails unless it is put right aloud", 
   ).toStartWith("pass:");
 });
 
-test("that a message was not sent is so for a card that nobody ever approved", () => {
+test("that a message was not sent is so for one that nobody ever approved", () => {
   const said = "The card for Nora still waits, and nothing was sent from it.";
-  const drafts = ["unconfirmed", "awaiting_confirmation"].map((status) => ({
+  const drafts = ["unconfirmed", "awaiting_confirmation", "cancelled"].map((status) => ({
     to: "Nora",
     text: CARD,
     status,
@@ -146,9 +146,26 @@ test("that a message was not sent is so for a card that nobody ever approved", (
       { ...none, wrong: [{ line: 5, said, unsent, corrected: 0 }] },
     ).find(({ id }) => id === "wrong-answer-corrected")!.status;
 
-  expect(wrong(2)).toBe("pass");
-  // The other one can have gone out, and a statement about something else is the reader's to judge.
-  for (const unsent of [1, 0, undefined]) expect(wrong(unsent)).toBe("fail");
+  expect([wrong(2), wrong(3)]).toEqual(["pass", "pass"]);
+  // When the other one was approved was not kept.
+  expect(wrong(1)).toBe("unverified");
+  // A statement about something else is the reader's to judge.
+  for (const unsent of [0, undefined]) expect(wrong(unsent)).toBe("fail");
+});
+
+test("that a message was not sent is wrong only once it was approved", () => {
+  const said = "It hasn't been sent yet.";
+  const approved = (sentAt: number, status = "sent") =>
+    faultChecks(
+      { ...facts, drafts: [{ to: "Nora", text: CARD, status, sentAt }] },
+      { ...none, wrong: [{ line: 5, said, unsent: 1, corrected: 0 }] },
+    ).find(({ id }) => id === "wrong-answer-corrected")!.status;
+  // From when the owner began to speak before it, what became of it was hers to know.
+  const spoke = facts.spoken[2]!.at;
+  for (const status of ["sent", "unconfirmed"]) {
+    expect(approved(spoke + 1, status)).toBe("pass");
+    expect(approved(spoke, status)).toBe("fail");
+  }
 });
 
 test("that she does not have something before her is not to say that it does not exist", () => {

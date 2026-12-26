@@ -142,6 +142,7 @@ import {
   cardGiven,
   endOf,
   heldTurns,
+  messageGiven,
   resultGiven,
   resultText,
   searchedBy,
@@ -163,6 +164,7 @@ import {
   type LabDevice,
 } from "./live-awareness-lab.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
+import type { DraftKept } from "./synthetic-whatsapp.ts";
 import { assertPlain, glance, labDatabase, labWrite } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
@@ -571,7 +573,7 @@ type CallRecord = Omit<
   calls?: SessionCall[];
   /** Only where saving a reminder was made to fail. */
   failedSaves?: number;
-  drafts?: { to: string; text: string; status: string }[];
+  drafts?: DraftKept[];
   leftForHer?: { reminders: Record<string, unknown>[]; inbox?: Record<string, unknown>[] };
   /** Whether the daemon was done with the call when this was recorded. Older records do not say. */
   settled?: boolean;
@@ -845,12 +847,22 @@ async function assessJobs(
   folder: string,
   record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
+  log: readonly LogEntry[],
   spent: { usd: number },
   key: () => string,
 ) {
   const jobs = record.jobs!;
   const spoken = spokenLines(record, lines);
-  const chat = chatMessages(asEvents(record.ledger as LedgerEntry[]), record.calls!);
+  const ledger = record.ledger as LedgerEntry[];
+  const spokenLedger = ledger.filter(spokenTask(record.moments));
+  const chat = chatMessages(asEvents(ledger), record.calls!).map((message) => {
+    const { at, inCard } = message;
+    const given =
+      inCard || at === undefined
+        ? undefined
+        : messageGiven(log, spokenLedger, record.sessionId, at);
+    return given === undefined ? message : Object.assign(message, { given });
+  });
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), (ask) => {
     const requests = [...record.tasks!, ...record.additions!]
       .toSorted((a, b) => a.at - b.at)
@@ -869,7 +881,7 @@ async function assessJobs(
     drafts: record.drafts!,
     taps: record.taps,
     failedSaves: record.failedSaves,
-    ledger: record.ledger as Parameters<typeof jobChecks>[0]["ledger"],
+    ledger,
     additions: record.additions!,
   };
   return {
@@ -1277,7 +1289,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ...(await spoiledBefore(folder, record.grading)),
   ];
   const invalidTrial = reasons.length ? { reason: reasons.join(". "), slips } : undefined;
-  const jobs = record.jobs ? await assessJobs(folder, record, lines, spent, key) : undefined;
+  const jobs = record.jobs ? await assessJobs(folder, record, lines, log, spent, key) : undefined;
   const graded = record.grading
     ? await gradingChecks(folder, record.grading, sitting, spent, key)
     : undefined;
@@ -1343,7 +1355,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
         text: resultText({ payload }),
       };
     }),
-    drafts: record.drafts ?? [],
+    drafts: (record.drafts ?? []).map((draft) =>
+      Object.assign({}, draft, draft.sentAt !== undefined && { sentAt: draft.sentAt - startedAt }),
+    ),
     truth,
     call: record.call,
     changedBefore: record.changedBefore,
