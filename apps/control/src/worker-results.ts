@@ -74,12 +74,16 @@ export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain se
 
 /** A source that a worker's tools go to. The notes are files too, but the owner's own. */
 export type WorkerPlace = "files" | "notes" | { plugin: string };
+/** What came of a call to a source. A closed place is one that no worker can open. */
+export type UseOutcome = "worked" | "failed" | "closed";
 const workerUsesSchema = z.array(
   z.strictObject({
     place: z.union([z.enum(["files", "notes"]), z.strictObject({ plugin: z.string() })]),
     /** Whether a call to it brought an answer, and whether one was refused or failed. */
     worked: z.boolean(),
     failed: z.boolean(),
+    /** Whether one of those that failed asked for a place that is closed to workers. */
+    closed: z.boolean().optional(),
   }),
 );
 type WorkerUse = z.infer<typeof workerUsesSchema>[number];
@@ -169,6 +173,7 @@ function usesOf(run: RunRow, runs: readonly RunRow[]): WorkerResult["used"] {
       else {
         known.worked ||= use.worked;
         known.failed ||= use.failed;
+        known.closed ||= use.closed;
       }
     }
   }
@@ -319,7 +324,7 @@ export class WorkerResultStore {
    * Notes what came of a call to a source. It is kept apart from the labels of what the worker drew
    * on, because those have to count a call that failed: its error can repeat what is there.
    */
-  noteUse(seq: number, place: WorkerPlace, worked: boolean): void {
+  noteUse(seq: number, place: WorkerPlace, came: UseOutcome): void {
     const row = this.#db()
       .query<Pick<RunRow, "used">, [number]>("SELECT used FROM brain_worker_runs WHERE seq = ?")
       .get(seq);
@@ -327,8 +332,9 @@ export class WorkerResultStore {
     const uses = parseUses(row.used) ?? [];
     let use = findUse(uses, place);
     if (!use) uses.push((use = { place, worked: false, failed: false }));
-    if (worked ? use.worked : use.failed) return;
-    use[worked ? "worked" : "failed"] = true;
+    if (use[came]) return;
+    use[came] = true;
+    if (came === "closed") use.failed = true;
     this.#db().run("UPDATE brain_worker_runs SET used = ? WHERE seq = ?", [
       JSON.stringify(uses),
       seq,
@@ -629,7 +635,8 @@ const words = {
     certain: "No open points reported.",
     files: "files on Overseer's computer",
     notes: "notes",
-    mixed: (source: string) => `${source} (some calls failed)`,
+    someFailed: "some calls failed",
+    closed: "a place there is closed to workers",
     used: (sources: string) => `Sources it used: ${sources || "none"}.`,
     before: (sources: string) => `Before its last instruction: ${sources}.`,
     tried: (sources: string) => `Tried without success: ${sources}.`,
@@ -687,7 +694,8 @@ const words = {
     certain: "No indica dudas.",
     files: "archivos del ordenador de Overseer",
     notes: "notas",
-    mixed: (source: string) => `${source} (algunas consultas han fallado)`,
+    someFailed: "algunas consultas han fallado",
+    closed: "ahí hay un sitio cerrado para los trabajos",
     used: (sources: string) => `Fuentes que ha consultado: ${sources || "ninguna"}.`,
     before: (sources: string) => `Antes de su última instrucción: ${sources}.`,
     tried: (sources: string) => `Ha intentado sin éxito: ${sources}.`,
@@ -730,9 +738,10 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
       const { now, tried, before } = result.used;
       const list = (uses: readonly WorkerUse[]) =>
         uses
-          .map(({ place, worked, failed }) => {
+          .map(({ place, worked, failed, closed }) => {
             const name = typeof place === "string" ? w[place] : place.plugin;
-            return worked && failed ? w.mixed(name) : name;
+            const why = [worked && failed && w.someFailed, closed && w.closed].filter(Boolean);
+            return why.length ? `${name} (${why.join(", ")})` : name;
           })
           .join(", ");
       body.push(w.used(list(now)));

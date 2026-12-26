@@ -34,7 +34,8 @@ can correct it.
 When a worker found nothing, or could not settle it, the line also says which sources answered its
 tools, such as `Sources it used: whatsapp-mcp.` That comes from its tool calls and not from its own
 account, so Kate can tell a place that was searched from one that was not. A source whose calls were all
-refused or failed follows as `Tried without success`, and one where only some did is marked. What the
+refused or failed follows as `Tried without success`, and one where only some did is marked. If one of
+them asked for a place that is closed to workers, the line says so. What the
 worker used only before its last instruction is named apart: that can be an earlier job, or the same one
 if the instruction came in the middle of it. A source that answered then and only failed since is named
 as both. The owner's notes are named as notes if the file or folder
@@ -100,9 +101,23 @@ A general worker of the owner's private session finds and reads files itself, wi
 is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, or
 `OVERSEER_OBSIDIAN_VAULT_ROOT`).
 
-- **Everything the daemon's user can open,** including text, exports in the old Windows character
-  set and PDFs that hold text. There is no list of allowed folders and no filter for private files.
-  What a worker reads goes to the provider of its model.
+- **What the daemon's user can open,** including text, exports in the old Windows character set and
+  PDFs that hold text. There is no list of allowed folders and no filter for private files. What a
+  worker reads goes to the provider of its model.
+- **Some places are closed** (`closed-places.ts`), also to `spawn_agent({ files })` and
+  `show_in_conversation`: `~/.overseer`, the app's data folders, the ledger in use with Overseer's own files beside it,
+  the files that the daemon's settings name for keys, sign-ins and configuration, `/proc` and `/dev`,
+  the profiles of common browsers, and stores that exist to hold keys or sign-ins, such as `~/.ssh`,
+  keychains, password managers and the credential files of cloud and command-line tools. The refusal
+  says that the place is closed, and a search from above names it under `closedToWorkers`. A link or
+  another spelling leads to the same answer, and the check is made on the file that is open. Nothing is
+  guessed from a file's name: a key that the owner keeps among their documents, or a project's own
+  `.env`, stays readable. If `OVERSEER_DATABASE` puts the ledger elsewhere, only the ledger, the files
+  Overseer keeps beside it and the `*.token` files below that folder are closed, not the folder, unless
+  it is a project's `.overseer`. A local plugin's data folder
+  (`PLUGIN_DATA`) lies beside the ledger too and can hold its sign-in, so it is closed: what such a
+  plugin saves for the owner belongs in a folder of theirs, such as Downloads. This does not cover `js`
+  (`node_repl`), which runs with the rights of the daemon's user.
 - **Read only.** It has no tool that changes, sends or runs anything.
 - **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
   `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It

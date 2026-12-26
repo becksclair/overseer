@@ -65,6 +65,7 @@ import {
   withoutWords,
   workerResultText,
   workerSourceSchema,
+  type UseOutcome,
   type WorkerPlace,
   type WorkerResult,
 } from "./worker-results.ts";
@@ -646,16 +647,21 @@ export class BrainSubagentCoordinator {
     if (live.pluginRuntime) return live.pluginRuntime.binding;
     return workerFiles(
       () => !live.closing && this.#options.allowResults?.(live.voiceSessionId) === true,
+      this.#closedPlaces,
       this.#options.notesFolder,
       this.#noteUse(live),
     );
   }
 
+  get #closedPlaces() {
+    return { ledger: this.#options.store.database.filename };
+  }
+
   /** Records what comes of a call for the run that made it, however late that is known. */
   #noteUse(live: LiveSubagent | undefined) {
     const runId = live?.runId;
-    return (place: WorkerPlace, worked: boolean) => {
-      if (runId !== undefined) this.results.noteUse(runId, place, worked);
+    return (place: WorkerPlace, came: UseOutcome) => {
+      if (runId !== undefined) this.results.noteUse(runId, place, came);
     };
   }
 
@@ -663,7 +669,7 @@ export class BrainSubagentCoordinator {
   #notePluginUse(live: () => LiveSubagent | undefined) {
     return () => {
       const noteUse = this.#noteUse(live());
-      return (plugin: string, worked: boolean) => noteUse({ plugin }, worked);
+      return (plugin: string, worked: boolean) => noteUse({ plugin }, worked ? "worked" : "failed");
     };
   }
 
@@ -1677,7 +1683,7 @@ export class BrainSubagentCoordinator {
 
       let handed: HandedFile[] = [];
       if (input.files?.length) {
-        const result = await handFiles(input.files, parentSignal, async (id) =>
+        const result = await handFiles(input.files, this.#closedPlaces, parentSignal, async (id) =>
           this.#options.readUpload?.(sessionId, id),
         );
         if ("files" in result) handed = await withPhotoCopies(result.files);

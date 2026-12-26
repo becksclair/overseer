@@ -9633,7 +9633,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : undefined;
     const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
     if (!current()) return over;
-    const handed = await handFiles(names, signal, (id) =>
+    const handed = await handFiles(names, { ledger: ledger.database.filename }, signal, (id) =>
       service.attachments.submitted(sessionId, id),
     );
     if ("refused" in handed) return notShown(handed.refused);

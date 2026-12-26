@@ -4,7 +4,7 @@ import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { until } from "@overseer/test-support";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
@@ -411,6 +411,42 @@ describe("what a worker delivers", () => {
       );
       expect((await made.spawn(`${findIn(notes)}\nanswer`)).data.result).not.toContain(
         "Sources it used",
+      );
+    });
+
+    test("says that a place it asked for is closed", async () => {
+      const { folder, notes } = ownerFiles();
+      const path = ledgerPath();
+      const token = join(path, "../my-account.token");
+      writeFileSync(token, "invented-token");
+      const made = session(looks, { notesFolder: notes, path });
+      const said = saidBy(made);
+      const CLOSED = "a place there is closed to workers";
+      expect(await said(readFile(token))).toBe(
+        `Sources it used: none. Tried without success: ${FILES} (${CLOSED}).`,
+      );
+      // Whichever way the calls came out before and after it.
+      const [bill, gone] = ["bill.txt", "gone.txt"].map((name) => readFile(join(folder, name)));
+      for (const looked of [
+        [bill!, readFile(token)],
+        [bill!, gone!, readFile(token)],
+        [readFile(token), gone!, bill!],
+      ])
+        expect(await said(...looked)).toBe(
+          `Sources it used: ${FILES} (some calls failed, ${CLOSED}).`,
+        );
+
+      const { data } = await made.spawn(gone!);
+      for (const message of [readFile(token), findIn(notes)]) {
+        await made.call("send_input", { target: data.agentId, message });
+        await made.call("wait_agent", { targets: [data.agentId] });
+      }
+      const last = made.results()!.find(({ handle }) => handle === data.agentId)!;
+      expect(workerResultText(last)).toEndWith(
+        `Sources it used: notes. Tried without success: ${FILES} (${CLOSED}).`,
+      );
+      expect(workerResultText(last, "es-ES")).toContain(
+        "(ahí hay un sitio cerrado para los trabajos)",
       );
     });
 
@@ -1002,6 +1038,29 @@ describe("reading files", () => {
     const second = workers(handler, { path: ledger });
     await second.call("send_input", { target: data!.agentId, message: "Read it again" });
     expect(second.results()?.[0]?.decision).toBe("Deposit €360");
+  });
+
+  test("a worker does not read what lies beside the ledger in use", async () => {
+    const ledger = ledgerPath();
+    const path = join(ledger, "../control.token");
+    writeFileSync(path, "invented-token");
+    const replies: unknown[] = [];
+    const { spawn } = session(
+      async (_id, _prompt, _turn, tools) => {
+        const options = { toolCallId: "read" };
+        replies.push(
+          await tools!.invoke("read_file", { path }, options),
+          await tools!.invoke("find_files", { folder: join(path, "..") }, options),
+        );
+        return "done";
+      },
+      { path: ledger },
+    );
+    await spawn("Look");
+    expect(replies).toMatchObject([
+      { kind: "unavailable", reason: expect.stringContaining("closed to workers") },
+      { data: { closedToWorkers: { names: expect.arrayContaining([basename(path)]) } } },
+    ]);
   });
 
   test("a plugin worker keeps to its plugins, and a session without results gets no files", async () => {
