@@ -3,6 +3,7 @@ import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
+import { recordedSources } from "./source-labels.ts";
 import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { T3WatchStore } from "./t3-watch-store.ts";
 import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
@@ -280,6 +281,7 @@ test("the owner asks for a watch in the chat, and she finds the tools and the th
   expect(requests[1]!.tools).toEqual(expect.arrayContaining(names));
   expect(requests[2]!.text).toContain("Harbour map");
   expect(requests[3]!.text).toContain("the next run ends");
+  expect(recordedSources(ledger.database, "chat", "task-watch")).toEqual([{ kind: "coding" }]);
   expect(new T3WatchStore(ledger.database).list()).toMatchObject([
     { threadId: "harbour", once: true, state: expect.any(String) },
   ]);

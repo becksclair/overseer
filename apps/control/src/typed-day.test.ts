@@ -2,6 +2,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorEvent } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,15 @@ const page = {
       },
     ],
   },
+};
+
+/** T3 Code with one thread, which asks the owner something. */
+const harbour = { threadId: "harbour", title: "Harbour map", status: "running" };
+const t3Inspector: T3ReadOnlyInspector = {
+  listThreads: async () => ({ threads: [harbour] }),
+  readThreadActivity: async () => ({ thread: { ...harbour, pendingRequestCount: 1 }, items: [] }),
+  listPendingQuestions: async () => ({ requestIds: ["question"] }),
+  readPendingQuestion: async () => ({ prompt: HOSTILE }),
 };
 
 type Setup = {
@@ -217,8 +227,10 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     ["a note", READ],
     ["the calendar", CALENDAR],
     ["a web page", open(SHOP)],
+    ["the list of coding threads", ["list_t3_threads"] satisfies Call],
+    ["the question of a thread", ["watch_t3_thread", { threadId: "harbour" }] satisfies Call],
   ])("after %s was read, an address that she made up needs a card", async (_, read) => {
-    const { chat, opened } = await day(from);
+    const { chat, opened } = await day(from, { runtime: { t3Inspector } });
     const turn = chat.say("ask", "What about the boiler?", [], [read, open(CARRIES_WORDS)]);
     const card = await chat.card();
     expect(JSON.stringify(card)).toContain(CARRIES_WORDS);
