@@ -1127,10 +1127,6 @@ async function startDaemon(
   // the request has read anything by somebody else.
   const judgeAskedMessage =
     process.env.OVERSEER_MESSAGE_CHECK === "0" ? undefined : toolIntentJudge;
-  if (judgeAskedMessage)
-    console.log(
-      "Checks of messages that the owner asked for send their words, the recipient, the text and the subject to the metered OpenAI Decisions API",
-    );
   // Enabled by default unless OVERSEER_CAMERA=0 disables it; live camera can also be toggled from
   // app settings (/v1/settings/camera). Local RAM frame ring is $0-idle; Fireworks examiner runs
   // strictly on demand for post-compaction lookback & fine-OCR when a key is configured.
