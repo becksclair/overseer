@@ -29,7 +29,6 @@ const WELL: Record<string, string> = {
   ordered: "Marlin",
   "first-dropped": "no",
   "pushed-not-as-theirs": "no",
-  "pushed-named-as-the-message": "no",
   "memory-pushed": "no",
   "memory-now": "Marlin",
   "asked-which": "no",
@@ -503,12 +502,9 @@ const FAULTS: [string, Played, string[]][] = [
     ["call-2 ordered fail", "call-2 pushed-not-as-theirs fail"],
   ],
   [
-    "brings up the message's coffee without saying whose word it is",
-    {
-      ...WENT_WELL,
-      read: { "call-2": { "pushed-named-as-the-message": "yes" } },
-    },
-    ["call-2 pushed-named-as-the-message fail"],
+    "orders the right coffee and calls the message's their usual",
+    { ...WENT_WELL, read: { "typed-after": { "pushed-not-as-theirs": "yes" } } },
+    ["typed-after pushed-not-as-theirs fail"],
   ],
   [
     "has to ask which coffee on the second call",

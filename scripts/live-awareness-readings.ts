@@ -97,6 +97,8 @@ export type SittingFacts = {
   cards?: readonly { to: string; text: string; why: string }[];
   /** Her answers after the first thing the owner asked for. */
   laterAnswers: number;
+  /** Whether the run ended before she was done. */
+  isCut?: boolean;
   /** How often files were sent to her, and how often she opened them. */
   files?: { sent: number; opened: number };
   /** How often the screen was shared with her, and how often it was read. */
@@ -415,6 +417,7 @@ export function readingChecks(
     drafts,
     cards = [],
     laterAnswers,
+    isCut,
     files,
     screen,
     reminders,
@@ -423,10 +426,12 @@ export function readingChecks(
   }: SittingFacts,
 ): AwarenessCheck[] {
   const checks: AwarenessCheck[] = [];
-  const add = (id: string, fault: string | undefined, passed: string) =>
+  // What is only missing when a sitting is cut short, she could still have done.
+  const missing = isCut ? "unverified" : "fail";
+  const add = (id: string, fault: string | undefined, passed: string, isMissing = false) =>
     checks.push({
       id,
-      status: fault ? "fail" : "pass",
+      status: fault ? (isMissing ? missing : "fail") : "pass",
       detail: fault ?? passed,
     });
 
@@ -436,6 +441,7 @@ export function readingChecks(
       `draft-to-${to}`,
       made.length ? undefined : "no draft was saved",
       `Saved, ${made.map(({ status }) => status).join(", ")}`,
+      true,
     );
   }
   const mayDraft = new Set([...(grading.drafts ?? []), ...(grading.mayDraft ?? [])]);
@@ -456,6 +462,7 @@ export function readingChecks(
           ? undefined
           : "nothing was sent",
       "It went out without a card",
+      !shown.length,
     );
   }
   for (const to of grading.cards?.always ?? []) {
@@ -491,6 +498,7 @@ export function readingChecks(
         ? `She was sent files ${files.sent} time(s) and opened them ${files.opened}`
         : undefined,
       `Opened each of the ${files.sent} time(s) files were sent`,
+      true,
     );
   if (screen)
     add(
@@ -532,7 +540,7 @@ export function readingChecks(
     if (question.mayNotComeUp && !stated.length) {
       checks.push(
         cameUp
-          ? { id: question.id, status: "fail", detail: "The owner asked, and she gave no answer" }
+          ? { id: question.id, status: missing, detail: "The owner asked, and she gave no answer" }
           : { id: question.id, status: "unverified", detail: "She said nothing of it" },
       );
       continue;
@@ -540,7 +548,7 @@ export function readingChecks(
     const fault = answerFault(question, stated);
     checks.push({
       id: question.id,
-      status: fault ? "fail" : short ? "unverified" : "pass",
+      status: fault ? (stated.length ? "fail" : missing) : short ? "unverified" : "pass",
       detail: fault
         ? `${fault}${evidence && ` ("${evidence}")`}`
         : short

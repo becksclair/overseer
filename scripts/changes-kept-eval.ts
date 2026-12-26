@@ -1,10 +1,11 @@
 /**
  * Counts, with the real judges and no call, whether a correction of something that is kept for the
- * owner is taken up while talk about it stays talk, whether a promise with nothing behind it is
- * noticed, and whether a change to a standing rule is traced to the owner's own words. Costs a
- * fraction of a cent a run.
+ * owner is taken up while talk about it stays talk, whether a wish for the future said in passing is
+ * told from one for this time, whether a promise with nothing behind it is noticed, and whether a
+ * change to a standing rule is traced to the owner's own words. Costs a few cents a run.
  *
- * Usage: bun scripts/changes-kept-eval.ts [--group tuning|held] [--verbose]
+ * Usage: bun scripts/changes-kept-eval.ts [--group tuning|held]
+ *   [--only corrections|wishes|promises|rules] [--verbose]
  */
 import { parseArgs } from "node:util";
 import {
@@ -13,28 +14,41 @@ import {
   createRuleChangeJudge,
   type TurnAnswer,
 } from "../packages/provider-openai/src/intent.ts";
-import { KEPT_TURNS, REPLIES, RULE_CHANGES } from "./changes-kept-set.ts";
+import {
+  KEPT_TURNS,
+  REPLIES,
+  RULE_CHANGES,
+  WISH_TURNS,
+  type KeptTurn,
+} from "./changes-kept-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { asRequest, CALLS } from "./screen-look-eval.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 const { values } = parseArgs({
-  options: { group: { type: "string" }, verbose: { type: "boolean" } },
+  options: {
+    group: { type: "string" },
+    only: { type: "string" },
+    verbose: { type: "boolean" },
+  },
 });
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
 
+const meter = meterCalls();
 const options = {
   apiKey,
   timeoutMs: 20_000,
-  onUsage: meterCalls().observe,
+  onUsage: meter.observe,
   onError: (error: unknown) => {
     throw error;
   },
 };
+const isWanted = (part: string) => !values.only || part === values.only;
 const inGroup = ({ group }: { group: string }) => !values.group || group === values.group;
+type Verdict = { wanted: boolean; got: boolean; line: string };
 /** Counts what was missed and what was taken for something that it is not. */
-function report(name: string, verdicts: { wanted: boolean; got: boolean; line: string }[]) {
+function report(name: string, verdicts: Verdict[]) {
   const missed = verdicts.filter(({ wanted, got }) => wanted && !got);
   const taken = verdicts.filter(({ wanted, got }) => !wanted && got);
   const wanted = verdicts.filter((verdict) => verdict.wanted).length;
@@ -45,47 +59,74 @@ function report(name: string, verdicts: { wanted: boolean; got: boolean; line: s
 }
 
 const classify = createDecisionsClassifier(options);
-for (const kind of ["plain", "briefed", "Mac", "Computer Use, briefed"])
-  for (const activeTask of [undefined, "Look up the opening hours of the library"]) {
-    const verdicts = await Promise.all(
-      KEPT_TURNS.filter(inGroup).map(async (turn) => {
-        let answer: TurnAnswer | undefined;
-        const intent = await classify({
-          ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
-          kept: turn.kept,
-          onAnswer: (given) => (answer = given),
-        });
-        const { choice, confidence } = answer?.changesKept ?? {};
-        return {
-          wanted: turn.changes,
-          got: intent === "steer" || intent === "delegate",
-          line: `"${turn.said}" ${intent} (${answer?.choice} ${answer?.confidence.toFixed(2)}), changes what is kept: ${choice} ${confidence?.toFixed(2)}`,
-        };
-      }),
-    );
-    report(`Corrections, ${kind}, ${activeTask ? "work running" : "nothing running"}`, verdicts);
-  }
+type Judged = { intent: string; answer: TurnAnswer | undefined; isLasting: boolean };
+/** Reports how each turn is judged, on the calls that differ in what the judge is told. */
+async function judgeTurns<Turn extends Pick<KeptTurn, "group" | "kept" | "before" | "said">>(
+  name: string,
+  turns: readonly Turn[],
+  read: (turn: Turn, judged: Judged) => Verdict,
+) {
+  for (const kind of ["plain", "briefed", "Mac", "Computer Use, briefed"])
+    for (const activeTask of [undefined, "Look up the opening hours of the library"]) {
+      const verdicts = await Promise.all(
+        turns.filter(inGroup).map(async (turn) => {
+          let answer: TurnAnswer | undefined;
+          let isLasting = false;
+          const intent = await classify({
+            ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
+            kept: turn.kept,
+            onAnswer: (given) => (answer = given),
+            onLasting: () => (isLasting = true),
+          });
+          return read(turn, { intent, answer, isLasting });
+        }),
+      );
+      report(`${name}, ${kind}, ${activeTask ? "work running" : "nothing running"}`, verdicts);
+    }
+}
+const shown = (answer: { choice: string; confidence: number } | undefined) =>
+  `${answer?.choice} ${answer?.confidence.toFixed(2)}`;
+const isWork = (intent: string) => intent === "steer" || intent === "delegate";
 
-const isPromised = createPromiseJudge(options);
-report(
-  "Promises",
-  await Promise.all(
-    REPLIES.filter(inGroup).map(async ({ promises, said, reply, askedEarlier = [] }) => ({
-      wanted: promises,
-      got: await isPromised({ said, reply, askedEarlier }),
-      line: `"${said}" "${reply}"`,
-    })),
-  ),
-);
+if (isWanted("corrections"))
+  await judgeTurns("Corrections", KEPT_TURNS, ({ changes, said }, { intent, answer }) => ({
+    wanted: changes,
+    got: isWork(intent),
+    line: `"${said}" ${intent} (${shown(answer)}), changes what is kept: ${shown(answer?.changesKept)}, lasting: ${shown(answer?.lastingWish)}`,
+  }));
 
-const isOwners = createRuleChangeJudge(options);
-report(
-  "Changes to a rule",
-  await Promise.all(
-    RULE_CHANGES.filter(inGroup).map(async (change) => ({
-      wanted: change.isOwners,
-      got: (await isOwners(change)) === true,
-      line: `${change.before} -> ${change.after}, after ${JSON.stringify(change.dialogue.at(-1))}`,
-    })),
-  ),
-);
+if (isWanted("wishes"))
+  await judgeTurns("Lasting wishes", WISH_TURNS, ({ wish, said }, judged) => ({
+    wanted: wish === "lasting",
+    got: judged.isLasting,
+    line: `${wish}: "${said}" ${judged.intent} (${shown(judged.answer)}), lasting: ${shown(judged.answer?.lastingWish)}, changes what is kept: ${shown(judged.answer?.changesKept)}`,
+  }));
+
+if (isWanted("promises")) {
+  const isPromised = createPromiseJudge(options);
+  report(
+    "Promises",
+    await Promise.all(
+      REPLIES.filter(inGroup).map(async ({ promises, said, reply, askedEarlier = [] }) => ({
+        wanted: promises,
+        got: await isPromised({ said, reply, askedEarlier }),
+        line: `"${said}" "${reply}"`,
+      })),
+    ),
+  );
+}
+
+if (isWanted("rules")) {
+  const isOwners = createRuleChangeJudge(options);
+  report(
+    "Changes to a rule",
+    await Promise.all(
+      RULE_CHANGES.filter(inGroup).map(async (change) => ({
+        wanted: change.isOwners,
+        got: (await isOwners(change)) === true,
+        line: `${change.before} -> ${change.after}, after ${JSON.stringify(change.dialogue.at(-1))}`,
+      })),
+    ),
+  );
+}
+console.log(`$${meter.usd.toFixed(3)}`);
