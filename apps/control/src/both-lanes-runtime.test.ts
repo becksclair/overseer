@@ -17,6 +17,7 @@ import {
   openCall,
   toolDefinition,
 } from "./phone-runtime-fixture.ts";
+import { createPhoneTrustGate } from "./phone-trust-gate.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import { write } from "./typed-work-fixture.ts";
@@ -867,6 +868,53 @@ describe("on a later call, while the work of an earlier one goes on", () => {
     expect(c.ends().at(-1)).toBe("TaskCompleted");
     expect(c.work.requests.at(-1)!.text).toContain(BOTH);
   });
+
+  test.each(["gets no line", "is let go"])(
+    "it starts by itself once a phone call that has the session %s",
+    async (ending) => {
+      const c = await later();
+      await c.says();
+      await c.hangUp();
+      const { socket } = await c.owner();
+      const { runtime } = c.work;
+      const taken = Promise.withResolvers<void>();
+      const fails = Promise.withResolvers<never>();
+      let failed: Promise<void> | undefined;
+      if (ending === "is let go")
+        runtime.registerPhoneTrustGate(
+          MAC,
+          await createPhoneTrustGate({
+            callId: "call",
+            callerId: "+34600111222",
+            ownerPhoneNumbers: ["+34600000000"],
+            verifier: {
+              hasPassphrase: async () => true,
+              verifySpokenUtterance: async () => false,
+              scrubPassphrase: async (text) => text,
+            },
+          }),
+        );
+      else {
+        c.realtime.createCall = () => {
+          taken.resolve();
+          return fails.promise;
+        };
+        failed = expect(c.work.phoneCall(MAC, socket.epoch)).rejects.toThrow();
+        await taken.promise;
+      }
+      c.release();
+      await until(() => c.ends().length === 2);
+      await Bun.sleep(50);
+      expect(c.open()).toEqual({ work: "queued" });
+
+      if (ending === "is let go") runtime.unregisterPhoneTrustGate(MAC);
+      else fails.reject(new Error("No line"));
+      await failed;
+      await until(() => c.ends().length > 2);
+      expect(c.ends().at(-1)).toBe("TaskCompleted");
+      expect(c.work.requests.at(-1)!.text).toContain(BOTH);
+    },
+  );
 
   test("it waits for that too if the phone call begins as it is about to be sent", async () => {
     const c = await later();

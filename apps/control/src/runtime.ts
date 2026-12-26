@@ -6450,16 +6450,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const stopWritingFor = (sessionId: string) =>
     ownPosts.stop({ sessionId, after: ledger.sessionEventSequence(sessionId) });
 
-  /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
-  const settleOnHangup = (sessionId: string) => {
-    closeQuietLane(sessionId);
+  /**
+   * No call has this session any more, also after one that never got a line. What ended meanwhile,
+   * and what the owner asked for, has waited for that.
+   */
+  const goOnAfterCall = (sessionId: string) =>
     // The caller finishes closing first, so the call no longer counts as up.
     queueMicrotask(() => {
       jobAlerts.changed(sessionId);
-      service.callEnded(sessionId);
-      // What ended elsewhere meanwhile has waited for this.
       drainSoon();
     });
+
+  /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
+  const settleOnHangup = (sessionId: string) => {
+    closeQuietLane(sessionId);
+    goOnAfterCall(sessionId);
+    queueMicrotask(() => service.callEnded(sessionId));
     const connection = openAiConnections.get(sessionId);
     if (connection) delete connection.surroundings;
     try {
@@ -7645,7 +7651,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     // An operator with durable receipts needs none here: its abort stops whatever was sent before.
     let result: OperatorResult;
-    if (!operator || !canStillReach(task, operator))
+    if (!operator || !canStillReach(task, operator) || (!abort && !mayTellThread(task)))
       result = { ...NOT_SENT, commandId: claimed.commandId };
     // Committed before the runtime's IDs were reserved, it could be answered with other work's
     // receipt, so it is refused unsent.
@@ -10946,11 +10952,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   (retry ??= closeProviderCall()
                     .then(() => {
                       creatingOpenAiCalls.delete(sessionId);
+                      goOnAfterCall(sessionId);
                     })
                     .finally(() => {
                       retry = undefined;
                     }));
               }
+              if (!analysisSwap && !creation.retryHangup) goOnAfterCall(sessionId);
               throw error;
             } finally {
               if (!creation.retryHangup) creatingOpenAiCalls.delete(sessionId);
@@ -11230,8 +11238,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             connection.sessionChannel = "standard";
           } else {
             clearAutoPhoneTrustGate(session.sessionId);
-            // A phone call that never got a line has held up what ended here meanwhile.
-            jobAlerts.changed(session.sessionId);
+            goOnAfterCall(session.sessionId);
           }
         }
         if (session.provider === "openai") {
@@ -16632,6 +16639,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       phoneTrustSessions.delete(sessionId);
       phoneCallMeta.delete(sessionId);
       phoneTurnQueues.delete(sessionId);
+      goOnAfterCall(sessionId);
     },
     sessionTrustTier,
     sessionAuthState,

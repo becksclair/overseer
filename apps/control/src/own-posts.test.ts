@@ -1262,6 +1262,41 @@ describe("during a call on another device", () => {
     expect(line.pause()).toContain("When does the bakery open?");
   });
 
+  test.each([
+    ["she writes what ended meanwhile", "pocket", true],
+    ["she writes what ended meanwhile", "mac", true],
+    ["what ended meanwhile alerts the owner", "mac", false],
+  ])(
+    "if the line does not come up, %s (call on %s, writing on: %s)",
+    async (_, device, mayWrite) => {
+      const line = new Speaking();
+      const at = await asked({ openAiRealtime: line });
+      const { work, desk, finish, posts, items, open } = at;
+      if (!mayWrite) await turnOff(work);
+      const pocket = await work.owner("pocket", "phone");
+      const starts = Promise.withResolvers<void>();
+      const fails = Promise.withResolvers<never>();
+      line.createCall = () => {
+        starts.resolve();
+        return fails.promise;
+      };
+      const { epoch } = (device === "mac" ? desk : pocket).socket;
+      const failed = expect(openCall(work.runtime, device, epoch)).rejects.toThrow();
+      await starts.promise;
+      finish();
+      await until(() => ended(work) === 1);
+      await quiet();
+      expect([posts(), items(), open().length]).toEqual([[], [], 1]);
+
+      work.follow([writes("The bakery opens at nine.")]);
+      fails.reject(new Error("No line"));
+      await failed;
+      await until(() => open().length === 0);
+      expect(posts()).toEqual(mayWrite ? ["The bakery opens at nine."] : []);
+      expect(items()).toHaveLength(1);
+    },
+  );
+
   test("an outside caller is told nothing", async () => {
     const line = new Speaking();
     const { work, leaves, finish, open } = await asked({
