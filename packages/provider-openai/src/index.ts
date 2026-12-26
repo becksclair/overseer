@@ -743,8 +743,11 @@ export type LiveGatewayOptions = {
   workingNudges?: "commentary" | "thinking" | "off";
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
-  /** How it stands with that work, as far as the operator has said. */
-  activeWork?: (voiceSessionId: string) => ActiveWork | undefined;
+  /**
+   * How it stands with the work that the request `callId` started, as far as the operator has said.
+   * Undefined if that is not what is running.
+   */
+  activeWork?: (voiceSessionId: string, callId: string) => ActiveWork | undefined;
   /** All that the owner asked for and that is not over for them. Undefined if that is not known. */
   openWork?: (voiceSessionId: string) => readonly OpenWork[] | undefined;
   /** What is saved for the owner now, such as their standing rules and reminders. */
@@ -9533,20 +9536,20 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     alsoOpen: readonly UnheardAnswer[] = [],
   ): void {
-    const { busySound, stillWorking } = openAiPrompts(call.locale);
+    const { busySound, stillWorking, cutShort } = openAiPrompts(call.locale);
     const isSound = !work.nudges && !alsoOpen.length;
-    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId);
+    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId, work.callId);
     const { step, waitsFor, helpers } = active ?? {};
     const { cued } = work;
     const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
     const isSame = cued?.said && cued.about === about;
     const running = helpers?.running ?? [];
     /** Names the first `count` of what still runs. The others are counted. */
-    const worded = (count: number) =>
+    const worded = (count: number, text = "") =>
       stillWorking({
         seconds: secondsSince(work.startedAt),
         ...(waitsFor && { waitsFor }),
-        ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
+        ...(step && { step: { text, seconds: secondsSince(step.at) } }),
         ...(helpers && {
           helpers: {
             running: running.slice(0, count),
@@ -9556,12 +9559,18 @@ export class OpenAiLiveGateway {
         ...(isSame && { sameSince: secondsSince(cued.at) }),
         ...(alsoOpen.length && { isMoreOpen: true }),
       });
-    let named = running.length;
     // The step and the names can be any words. For all else a token has two bytes or more.
+    // First the count, then the step, then as many names as still fit.
+    const room = roomWithin(worded(0));
+    const [start = "", more] = splitText(step?.text ?? "", room);
+    const text = more
+      ? `${splitText(start, room - byteLength(`… ${cutShort}`))[0]!.trimEnd()}… ${cutShort}`
+      : start;
+    let named = running.length;
     const tokens = () =>
-      byteLength(worded(named) + [step?.text, ...running.slice(0, named)].join("")) / 2;
+      byteLength(worded(named, text) + text + running.slice(0, named).join("")) / 2;
     while (named && tokens() > APPEND_TOKENS) named -= 1;
-    const cue = isSound ? busySound : worded(named);
+    const cue = isSound ? busySound : worded(named, text);
     this.noteOpen(call, "thinking", alsoOpen, noop);
     const sources = active ? joinSources([active.sources, helpers?.sources ?? []]) : [];
     const isSent = this.append(call, kind, work.callId, cue, sources);

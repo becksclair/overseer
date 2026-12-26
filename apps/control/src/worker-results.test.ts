@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { until } from "@overseer/test-support";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -2495,6 +2496,8 @@ describe("a result that the call is about to be given to say", () => {
 
     test("is told again if only a later request was given it, although that one is answered", async () => {
       const { call, files, use, operator, places, last, line, answer } = await searching();
+      const isUnderWay = (id: string) => call.runtime.activeWork(SESSION, id) !== undefined;
+      expect(isUnderWay(call.voiceCall.providerCallId)).toBe(true);
       answer("Nothing so far.");
       await until(() => line() >= 0);
       expect(last(NOTHING)).toContain("Interim");
@@ -2506,6 +2509,8 @@ describe("a result that the call is about to be given to say", () => {
         instruction: "Which day is the framer open?",
       });
       await until(() => operator.actions.length === 2);
+      // How the later one stands is nothing on the earlier one.
+      expect([call.voiceCall.providerCallId, "later"].map(isUnderWay)).toEqual([false, true]);
       // Its thread learns of the first search only now.
       await use("list_agents", {});
       files[1]!(SHED);
@@ -2537,6 +2542,26 @@ describe("a result that the call is about to be given to say", () => {
       const { helpers } = call.runtime.activeWork(SESSION)!;
       expect(helpers).toMatchObject({ running: ["Key in the chats"], unnamed: 1 });
       expect(helpers!.sources).not.toBe("kept-out");
+    });
+  });
+
+  test("counts those named after someone else's words was read, and names those from before", async () => {
+    const { call, ledger, use, files } = await delegated();
+    const search = (task_name: string) =>
+      use("spawn_agent", { task_name, message: "Where is the spare key?", wait: false });
+    const { taskId } = ledger
+      .replay(SESSION, 0)
+      .events.find(({ type }) => type === "TaskAccepted")!;
+    const reads = (kind: "notes" | "outside") =>
+      recordTaskSources(ledger.database, SESSION, taskId!, [{ kind }]);
+    reads("notes");
+    await search("Key in the notes");
+    reads("outside");
+    await search("Key, says the letter");
+    await until(() => files.length === 2);
+    expect(call.runtime.activeWork(SESSION)!.helpers).toMatchObject({
+      running: ["Key in the notes"],
+      unnamed: 1,
     });
   });
 

@@ -167,7 +167,11 @@ function harness(
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
-    activeWork: () => state.activeWork && { ...state.activeWork, sources: [] },
+    // Only what the latest request started is running.
+    activeWork: (_session, callId) =>
+      callId === calls.at(-1)?.providerCallId && state.activeWork
+        ? { ...state.activeWork, sources: [] }
+        : undefined,
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
     onDecisionUsage: options.onDecisionUsage,
@@ -3896,6 +3900,37 @@ describe("OpenAiLiveGateway", () => {
         call.gateway.closeAll();
       }
     });
+
+    test.each([
+      ["a", "en"],
+      ["é", "es-ES"],
+    ] as const)(
+      "a long step made of %s leaves room for the count in %s",
+      async (letter, language) => {
+        const call = await waitingCall({ language });
+        const step = `${letter.repeat(20)} `.repeat(80);
+        try {
+          call.state.activeWork = {
+            ...atStep(step),
+            helpers: {
+              running: ["Paper", "Glue"].map((it) => it.repeat(9)),
+              unnamed: 1,
+              sources: [],
+            },
+          };
+          await call.cueSaid();
+          const cue = await call.cueSaid();
+          expect(cue).toMatch(/(?:3 other|3 otros)\. /);
+          expect(cue).toMatch(/(?:that is up to you|tú decides)\.$/);
+          const [, told] = /"([^"]*)… \((?:cut short|cortado)[^)]*\)"/u.exec(cue)!;
+          expect(step).toStartWith(told!);
+          expect(told!.length).toBeGreaterThan(60);
+          expect(Buffer.byteLength(told!)).toBeLessThanOrEqual(roomWithin(cue.replace(told!, "")));
+        } finally {
+          call.gateway.closeAll();
+        }
+      },
+    );
 
     test("no time is negative once the clock was set back", async () => {
       const call = await waitingCall();

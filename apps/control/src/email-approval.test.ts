@@ -15,6 +15,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { recordLegReads, withdrawPointer } from "./leg-reads.ts";
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
 import {
   PluginApprovals,
@@ -814,6 +815,7 @@ test("a job only waits for the owner once none of its workers can go on without 
     return "done";
   });
   const binding = coordinator.bind({ ...mail.binding, taskId: "job" });
+  recordTaskSources(mail.ledger.database, mail.binding.sessionId, "job", []);
   const job = () => coordinator.jobWorkers(mail.binding.sessionId, 1, "job");
   try {
     for (const message of ["Look it up", "Send it"])

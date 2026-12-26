@@ -15749,11 +15749,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return next;
   };
 
-  /** How it stands with the session's running task, as far as the operator has said. */
-  function activeWork(sessionId: string): ActiveWork | undefined {
+  /**
+   * How it stands with the session's running task, as far as the operator has said. With `callId`
+   * only if that is the request it was started by: while the result of one is still checked, the
+   * next can be running.
+   */
+  function activeWork(sessionId: string, callId?: string): ActiveWork | undefined {
     const task = slot.task;
     if (task?.state !== "active" || task.sessionId !== sessionId) return undefined;
     if (!isKnownToCall(task)) return undefined;
+    if (
+      callId !== undefined &&
+      ledger.delegationForTask(sessionId, task.taskId)?.providerCallId !== callId
+    )
+      return undefined;
     const { step, awaitsApproval } = task;
     const waitsFor = openQuestion(task)
       ? "answer"

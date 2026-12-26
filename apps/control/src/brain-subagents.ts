@@ -59,10 +59,12 @@ import {
 } from "./session-channel.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import {
+  areOnly,
   contributedSources,
   helperWorkSources,
   isHelperOfCall,
   type LaterCall,
+  OWNERS_RECORDS,
 } from "./source-labels.ts";
 import {
   modelUnavailable,
@@ -465,6 +467,8 @@ type LiveSubagent = {
   activeAbort?: AbortController;
   /** Whether an instruction that has not reached it yet may still do so. */
   isDeliverable?: boolean;
+  /** What its name can draw on, unless it was named before this daemon started. */
+  namedFrom?: Sources;
   /** Its results go through `report_result`. */
   files: boolean;
   /** The row of its last run, if it files results. */
@@ -884,7 +888,9 @@ export class BrainSubagentCoordinator {
 
   /**
    * The workers that can still find something for a request: neither those that have filed their
-   * result nor those that wait for an answer on a card.
+   * result nor those that wait for an answer on a card. This is not told as outside text, so a name
+   * that can hold the words of someone else is only counted. What was read after it was given
+   * does not matter to that.
    */
   stillRunning(
     taskId: string,
@@ -895,8 +901,18 @@ export class BrainSubagentCoordinator {
     const running = this.#runningFor(taskId, voiceSessionId, generations);
     return this.#namesOf(
       running.filter(({ isOnCard, hasFiled }) => !isOnCard && !hasFiled),
-      nameSources,
+      (agentId) => {
+        const from =
+          this.#live.get(agentId)?.namedFrom ?? this.#instructedBy(agentId, voiceSessionId);
+        return areOnly(from, OWNERS_RECORDS) ? nameSources(agentId) : undefined;
+      },
     );
+  }
+
+  /** What those drew on until now that gave it its instructions. */
+  #instructedBy(agentId: string, voiceSessionId: string): Sources {
+    const { database } = this.#options.store;
+    return joinSources(contributedSources(database, voiceSessionId, "subagent", agentId));
   }
 
   #runningFor(taskId: string, voiceSessionId: string, generations: Generations) {
@@ -2098,6 +2114,7 @@ export class BrainSubagentCoordinator {
         model,
         taskId,
       });
+      const namedFrom = this.#instructedBy(agentId, sessionId);
       this.#notifyChanged(sessionId);
 
       let systemPrompt = GENERAL_SUBAGENT_SYSTEM_PROMPT;
@@ -2163,6 +2180,7 @@ export class BrainSubagentCoordinator {
         currentAuthorize: authorizePluginCall,
         checking: 0,
         awaitingApproval: new Set(),
+        namedFrom,
         files: mayRead,
         turnLock: Promise.resolve(),
         closing: false,
