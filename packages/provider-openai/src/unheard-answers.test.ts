@@ -2,7 +2,7 @@
  * An answer she was given stays with her until the owner has heard it. A judge reads the
  * conversation for that, and here its verdicts are given. Whether she then says it is hers.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot } from "@overseer/protocol";
@@ -3972,6 +3972,68 @@ describe("while they wait for other work", () => {
     reading.resolve("awaited");
     await verdict();
     expect((await c.next(0)).cues).toEqual([]);
+  });
+
+  test.each([
+    ["the timer for the work comes first", [6_000, 20_000]],
+    ["the timer for the work comes second", [9_000, 20_000]],
+  ])("the answer is asked about once and said, if the judge is slow and %s", async (_, times) => {
+    const c = await waiting(
+      (_text, { isSilent }) =>
+        isSilent ? Bun.sleep(3_000).then(() => "awaited" as const) : "awaited",
+      { timing: { workingNudgeMs: times } },
+    );
+    const { cues } = await c.next(12_500);
+    expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+    expect(c.asked.filter(({ isSilent }) => isSilent)).toHaveLength(1);
+  });
+
+  test.each(["the call", "the work"])(
+    "no timer is left if %s ends while the judge reads for a silence, however many wait for it",
+    async (what) => {
+      const reading = Promise.withResolvers<HeardVerdict>();
+      const requests: string[] = [];
+      const c = await waiting((_, { isSilent }) => (isSilent ? reading.promise : "awaited"), {
+        onFunctionCall: ({ providerCallId }) => void requests.push(providerCallId),
+        timing: { workingNudgeMs: [9_000] },
+      });
+      await Bun.sleep(9_100);
+      expect(c.asked.at(-1)!.isSilent).toBe(true);
+      if (what === "the call") void c.gateway.closeCall("session");
+      else await c.result(ROSES, 11_000, { providerCallId: requests[0]! });
+      await verdict();
+      const before = jest.getTimerCount();
+      reading.resolve("awaited");
+      // The clock stands still for as long as nothing waits for a timer.
+      for (let step = 0; step < 50; step++) await Promise.resolve();
+      expect(jest.getTimerCount()).toBeLessThanOrEqual(before);
+    },
+  );
+
+  test("nothing is said of work that other work has replaced while the judge reads", async () => {
+    const reading = Promise.withResolvers<HeardVerdict>();
+    const routed = Promise.withResolvers<"delegate">();
+    let isFirst = true;
+    const c = await call((_, { isSilent }) => (isSilent ? reading.promise : "awaited"), {
+      classify: async () => {
+        if (!isFirst) return routed.promise;
+        isFirst = false;
+        return "delegate";
+      },
+      mayBegin: () => false,
+    });
+    await c.result(TULIPS, 1_000);
+    await exchange(c, 2, "And which paper did Teo want?", "I'll find out.");
+    await exchange(c, 6, "And who has the key?", "I'll look.");
+    await Bun.sleep(6_100);
+    expect(c.asked.at(-1)!.isSilent).toBe(true);
+    routed.resolve("delegate");
+    await verdict();
+    reading.resolve("awaited");
+    await verdict();
+    expect(c.contents("commentary").join()).not.toContain(HUM);
+    await Bun.sleep(8_000);
+    expect(c.contents("commentary").at(-1)).toContain(HUM);
   });
 
   test("nothing is said of work that has ended while the judge reads", async () => {

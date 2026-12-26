@@ -1476,6 +1476,8 @@ type ActiveCall = {
   lastSpokeMs?: number;
   /** The turn of theirs in which these were last judged, which is done once a turn. */
   unheardJudgedIn?: OpenTurn;
+  /** What is open is being read for a silence, and then acted on. */
+  silence?: Promise<void> | undefined;
   /** How many judgements there were of what they have heard. */
   judgements?: number;
   unheardTimer?: Timer;
@@ -4933,9 +4935,9 @@ export class OpenAiLiveGateway {
       () => {
         if (!this.isSilent(call) || quietLeft() > 0) return this.awaitSilence(call);
         const { lastTranscriptAt } = call;
-        void this.judgeUnheard(call, waiting(), "silence").then((judged) => {
-          if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
-            this.awaitSilence(call);
+        const again = () => this.awaitSilence(call);
+        this.readInSilence(call, waiting(), again, (judged) => {
+          if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt) again();
           else if (judged.mayBegin) this.tellUnheard(call, judged, "commentary");
         });
       },
@@ -4943,6 +4945,23 @@ export class OpenAiLiveGateway {
       quietLeft() > 0 ? quietLeft() : unheardQuietMs,
     );
     call.unheardTimer.unref?.();
+  }
+
+  /**
+   * Two timers read what is open in a silence: this one, and the one for running work. Read twice at
+   * once, the answers would count for the later reading alone, and to the earlier it would look as if
+   * nothing were open. So whoever comes second looks `again` once the first has acted.
+   */
+  private readInSilence(
+    call: ActiveCall,
+    answers: readonly UnheardAnswer[],
+    again: () => void,
+    act: (judged: Judged) => void,
+  ): void {
+    if (call.silence) return void call.silence.then(again);
+    call.silence = this.judgeUnheard(call, answers, "silence")
+      .then(act)
+      .finally(() => (call.silence = undefined));
   }
 
   /**
@@ -9093,15 +9112,19 @@ export class OpenAiLiveGateway {
     work: NonNullable<ActiveCall["work"]>,
     from = Date.now(),
   ): void {
-    if (this.isExternalPhone(call)) return;
+    // The work or the call can have ended while an answer was read.
+    const isOver = () => call.work !== work || call.closed || call.standby;
+    if (this.isExternalPhone(call) || isOver()) return;
     const kind = this.opts.workingNudges ?? "commentary";
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
     const quietLeft = () =>
       Math.max(from, call.lastTranscriptAt, call.outputPlayoutUntil ?? 0) + delay - Date.now();
+    const inMs = Math.max(0, quietLeft());
     work.timer = setTimeout(() => {
-      if (call.work !== work || call.closed || call.standby) return;
-      if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
+      if (isOver()) return;
+      const again = () => this.scheduleNudge(call, work, from);
+      if (quietLeft() > 0) return again();
       const open = this.isSilent(call) ? this.openAnswers(call, Infinity, "wait") : [];
       if (isOnlyDone({ answers: open })) {
         if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false)
@@ -9109,9 +9132,9 @@ export class OpenAiLiveGateway {
         return this.scheduleNudge(call, work);
       }
       const { lastTranscriptAt } = call;
-      void this.judgeUnheard(call, open, "silence").then((judged) => {
-        if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
-          return this.scheduleNudge(call, work, from);
+      this.readInSilence(call, open, again, (judged) => {
+        if (isOver() || !this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
+          return again();
         const awaited = judged.unheard.filter(
           ({ answer, verdict }) => judged.mayBegin && verdict === "awaited" && !answer.isDone,
         );
@@ -9126,7 +9149,8 @@ export class OpenAiLiveGateway {
         }
         this.scheduleNudge(call, work);
       });
-    }, quietLeft());
+    }, inMs);
+    work.timer.unref?.();
   }
 
   /** A sound at first, and then how the work stands. That comes after what is open besides it. */
