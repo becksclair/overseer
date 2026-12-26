@@ -1360,23 +1360,71 @@ const MAX_WRITTEN_URL_CHARS = 4096;
 const OPENS = new Set("('[{“‘«*");
 const CLOSES = new Set(")'’]}”»*.,;:!?…");
 
-/** Every address that stands in a text. People leave out the scheme, and the space before one. */
-function addressesIn(text: string): string[] {
-  return text.split(/[\s<>"`]+/u).flatMap((word) => {
-    if (!word.includes(".") || word.length > MAX_WRITTEN_URL_CHARS) return [];
+/** Whether an address ends before this character. */
+const isBreak = (code: number) =>
+  code <= 0x20 ||
+  code === 0x22 || // "
+  code === 0x3c || // <
+  code === 0x3e || // >
+  code === 0x60 || // `
+  (code >= 0x80 && /\s/u.test(String.fromCharCode(code)));
+/** What an address cannot do without. Ordinary words are passed over quickly. */
+const ADDRESS_MARK = /https?:\/\/|\.\p{L}{2}/giu;
+/** Without a scheme, a number, a mail address or the end of a sentence would pass for a host. */
+const HOST = /^[^/?#:@\\]+\.(?:\p{L}{2,}|xn--[a-z\d-]+)(?::\d+)?(?:[/?#]|$)/iu;
+/**
+ * How many addresses of one text are looked at, so that a huge one cannot hold up a call. One after
+ * that counts as made up, so opening it needs a card.
+ */
+export const MAX_ADDRESSES = 5_000;
+
+/**
+ * The addresses that stand in a text, each as it is opened. People leave out the scheme, and the
+ * space before one.
+ */
+function addressesIn(text: string, limit = MAX_ADDRESSES): string[] {
+  const found: string[] = [];
+  let next = 0;
+  for (let looked = 0; looked < limit;) {
+    ADDRESS_MARK.lastIndex = next;
+    const mark = ADDRESS_MARK.exec(text);
+    if (!mark) break;
+    let from = mark.index;
+    while (from > next && !isBreak(text.charCodeAt(from - 1))) from--;
+    next = mark.index;
+    while (next < text.length && !isBreak(text.charCodeAt(next))) next++;
+    if (next - from > MAX_WRITTEN_URL_CHARS) continue;
+
+    const word = text.slice(from, next);
     const scheme = word.search(/https?:\/\//iu);
     let start = Math.max(scheme, 0);
     let end = word.length;
     if (scheme < 0) while (OPENS.has(word[start]!)) start++;
     while (end > start && CLOSES.has(word[end - 1]!)) end--;
     const bare = word.slice(start, end);
-    return [word.slice(start), bare, bare.replace(/['’]s$/u, "")].flatMap((written) => {
-      const address = pageAddress(scheme < 0 ? `https://${written}` : written);
-      // Without a scheme, a number or the end of a sentence would pass for a host.
-      const isHost = /^https:\/\/[^/?]+\.(?:[a-z]{2,}|xn--[a-z\d-]+)(?::\d+)?[/?]/u;
-      return address && (scheme >= 0 || isHost.test(address)) ? [address] : [];
-    });
-  });
+    const written = new Set([word.slice(start), bare, bare.replace(/['’]s$/u, "")]);
+    const likely = [...written].filter((one) => scheme >= 0 || HOST.test(one));
+    if (likely.length) looked++;
+    for (const one of likely) {
+      const url = URL.parse(scheme < 0 ? `https://${one}` : one);
+      if (url) found.push(url.href);
+    }
+  }
+  return found;
+}
+
+/** Every text in what a tool was given or gave back. Some tools send JSON as a text. */
+function* textsIn(value: unknown): Generator<string> {
+  if (typeof value === "string") {
+    yield value;
+    if (!/^\s*[[{]/u.test(value)) return;
+    try {
+      yield* textsIn(JSON.parse(value));
+    } catch {
+      // It only looks like JSON.
+    }
+  } else if (value && typeof value === "object")
+    for (const one of Object.values(value)) yield* textsIn(one);
 }
 
 /** Text without the differences that an address can have between a query and a result. */
@@ -1399,53 +1447,109 @@ function isRepeated(address: string, foldedQueries: string[]): boolean {
     .some((part) => part && foldedQueries.some((query) => query.includes(part)));
 }
 
+/** Behind the `#` stands what a page's own scripts can read, though the request leaves it out. */
+const hashOf = (address: string) => URL.parse(address)?.hash ?? "";
+const pageOf = (address: string) => pageAddress(address) ?? address;
+
 /**
- * The addresses that the public web gave in one conversation. She may reuse what an earlier request
- * found, so they are kept as long as the conversation has the same thread.
+ * The addresses that somebody gave in one conversation, so she did not put them together. She may
+ * reuse what an earlier request found, so they are kept as long as it has the same thread.
  */
 export class WebAddresses {
   /** What a search found, and the addresses on pages that were reached from there. */
   readonly #offered = new Set<string>();
-  /** Every page that was opened, and the addresses on it. */
+  /** Every page that was opened, the addresses on it, and those that the owner typed or approved. */
   readonly #linked = new Set<string>();
+  /** Those that came with something behind the `#`. */
+  readonly #sections = new Set<string>();
+  /** The addresses in what she read of the owner's, letter by letter. */
+  readonly #read = new Set<string>();
+  /** The addresses that she gave a tool herself. A tool that repeats one does not give it. */
+  readonly #written = new Set<string>();
   readonly #queries: string[] = [];
+
+  #give(address: string) {
+    this.#linked.add(pageOf(address));
+    if (hashOf(address)) this.#sections.add(pageOf(address) + hashOf(address));
+  }
 
   searched(query: string) {
     this.#queries.push(foldAddress(query));
   }
 
   found(results: PublicWebSearchResultItem[]) {
-    for (const { url } of results)
-      if (!isRepeated(url, this.#queries)) this.#offered.add(pageAddress(url) ?? url);
+    for (const { url } of results) {
+      if (isRepeated(url, this.#queries)) continue;
+      this.#offered.add(pageOf(url));
+      const section = foldAddress(hashOf(url));
+      if (section && !this.#queries.some((query) => query.includes(section))) this.#give(url);
+    }
   }
 
   /** A page from elsewhere, such as one that a mail names, offers nothing. */
   opened(asked: string, page: string, links: readonly string[], text: string) {
     const isOffered = this.isOffered(asked);
-    for (const url of [page, ...links, ...addressesIn(text)]) {
-      const address = pageAddress(url) ?? url;
-      this.#linked.add(address);
-      if (isOffered) this.#offered.add(address);
+    const linked = links.slice(0, MAX_ADDRESSES);
+    for (const address of [
+      // Behind the `#` of the page itself is only what she asked for.
+      pageOf(page),
+      ...linked,
+      ...addressesIn(text, MAX_ADDRESSES - linked.length),
+    ]) {
+      this.#give(address);
+      if (isOffered) this.#offered.add(pageOf(address));
     }
   }
 
   /** The owner let her open it. */
   approved(url: string) {
-    this.#linked.add(pageAddress(url) ?? url);
+    this.#give(url);
+  }
+
+  /** The owner typed this. */
+  typed(words: string) {
+    for (const address of addressesIn(words)) this.#give(address);
+  }
+
+  /** She gave this to a tool. */
+  wrote(input: unknown) {
+    for (const text of textsIn(input))
+      for (const address of addressesIn(text))
+        if (!this.#read.has(address)) this.#written.add(pageOf(address));
+  }
+
+  /** She read this in the owner's notes, calendar, mail or messages. */
+  read(data: unknown) {
+    for (const text of textsIn(data))
+      for (const address of addressesIn(text))
+        if (!this.#written.has(pageOf(address))) this.#read.add(address);
   }
 
   isOffered(url: string) {
-    return this.#offered.has(pageAddress(url) ?? url);
+    return this.#offered.has(pageOf(url));
   }
 
-  /** Whether the public web or these words of the owner gave it, so nobody put it together. */
+  /** Whether nobody put the address of this page together. `ownerWords` is what they just said. */
   isGiven(url: string, ownerWords: string) {
     const address = pageAddress(url);
     return (
       address !== undefined &&
       (this.#offered.has(address) ||
         this.#linked.has(address) ||
-        addressesIn(ownerWords).includes(address))
+        this.#read.has(URL.parse(url)!.href) ||
+        addressesIn(ownerWords).map(pageOf).includes(address))
+    );
+  }
+
+  /** The same for a link, which takes along what stands behind the `#`. */
+  isGivenLink(url: string, ownerWords: string) {
+    const hash = hashOf(url);
+    return (
+      this.isGiven(url, ownerWords) &&
+      (!hash ||
+        this.#sections.has(pageOf(url) + hash) ||
+        this.#read.has(URL.parse(url)!.href) ||
+        [hash, decodeValidPercentEscapes(hash).decoded].some((part) => ownerWords.includes(part)))
     );
   }
 }

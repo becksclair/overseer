@@ -66,6 +66,8 @@ type Setup = {
   persona?: string;
   /** What each web page has. The others have a link to the prices. */
   pages?: Record<string, string>;
+  /** What stands in the owner's note besides. */
+  noted?: string;
   /** What a search finds. */
   results?: string[];
   runtime?: Partial<OperatorRuntimeOptions>;
@@ -74,11 +76,18 @@ type Setup = {
 /** The owner types on their phone or their computer, with a calendar, notes and mail connected. */
 async function day(
   from: "phone" | "desktop",
-  { calendar = async () => page, persona, pages = {}, results = [SHOP], runtime }: Setup = {},
+  {
+    calendar = async () => page,
+    persona,
+    pages = {},
+    results = [SHOP],
+    noted = "",
+    runtime,
+  }: Setup = {},
 ) {
   const vault = mkdtempSync(join(tmpdir(), "typed-day-"));
   onCleanup(() => rmSync(vault, { recursive: true }));
-  writeFileSync(join(vault, "House.md"), NOTE);
+  writeFileSync(join(vault, "House.md"), NOTE + noted);
   const notes = (await configureObsidianRead(vault, () => {}, {
     pathsJson: JSON.stringify(["House.md"]),
     onInvalid: () => {},
@@ -460,6 +469,68 @@ test.each([
     },
   };
   expect(await opensFreely("Who repairs it?", address, setup, [SEARCH, open(SHOP)])).toBe(isFree);
+});
+
+/** Whether this link opens without a card, once a note was read. */
+async function linksFreely(words: string, address: string, setup: Setup = {}, before: Call[] = []) {
+  const { chat, device, cards } = await day("phone", setup);
+  const turn = chat.say("ask", words, [], [READ, ...before, link(address)]);
+  const isAsked = () => chat.socket.messages.some(({ type }) => type === "phone.action");
+  await until(() => cards() > 0 || isAsked());
+  if (cards()) chat.approve(await chat.card(), "deny");
+  else expect(await device()).toEqual({ kind: "open_link", url: address });
+  await turn;
+  return !cards();
+}
+
+test.each([
+  ["added to a result", "Who repairs it?", `${SHOP}#boiler`, false],
+  ["added to an address that was typed", "Open boilers.example", `${SHOP}#boiler`, false],
+  ["in another typed address", "See a.example/#b and boilers.example", `${SHOP}#boiler`, false],
+  ["that came with a result", "Who repairs it?", "https://boilers.example/hours#winter", true],
+  ["of one result on another", "Who repairs it?", `${SHOP}#winter`, false],
+  ["that came with a typed address", "Open boilers.example/#gas", `${SHOP}#gas`, true],
+  ["that was typed by itself", "Open boilers.example at #año", `${SHOP}#a%C3%B1o`, true],
+])("behind the # of a link: %s", async (_, words, address, isFree) => {
+  const setup = { results: [SHOP, "https://www.boilers.example/hours#winter"] };
+  expect(await linksFreely(words, address, setup, [SEARCH])).toBe(isFree);
+});
+
+test("a page that was opened with words behind the # does not give them to a link", async () => {
+  const words = `${SHOP}#boiler`;
+  expect(await linksFreely("Who repairs it?", words, {}, [SEARCH, open(words)])).toBe(false);
+});
+
+test("words behind the # of an approved link need another card", async () => {
+  const { chat, device, cards } = await day("phone");
+  const calls = [link(CARRIES_WORDS), link(CARRIES_WORDS), link(`${CARRIES_WORDS}#boiler`)];
+  const turn = chat.say("ask", "What about the boiler?", [], [READ, ...calls]);
+  const card = await chat.card();
+  chat.approve(card);
+  await device();
+  await device();
+  chat.approve(await chat.card(card), "deny");
+  await turn;
+  expect(cards()).toBe(2);
+});
+
+test("an address that the owner typed earlier in the conversation opens without a card", async () => {
+  const { chat, opened, cards } = await day("phone");
+  await chat.say("tell", "My workshop's site is casa.example/menu", [], []);
+  await chat.say("ask", "Open it, and see my note", [], [READ, open("https://casa.example/menu")]);
+  expect(opened).toEqual(["https://casa.example/menu"]);
+  expect(cards()).toBe(0);
+});
+
+const VISIT = "https://meet.example/visit?room=4#door";
+test.each([
+  ["as it stands", VISIT, true],
+  ["without the end", "https://meet.example/visit?room=4", false],
+  ["with another end", "https://meet.example/visit?room=4#boiler", false],
+  ["with another part", "https://meet.example/visit?room=boiler#door", false],
+])("a link in the owner's note: %s", async (_, address, isFree) => {
+  const noted = `The plumber calls at [the door](${VISIT}).`;
+  expect(await linksFreely("Open the link from my note", address, { noted })).toBe(isFree);
 });
 
 test("what the camera saw, which comes with the device's context, counts as read", async () => {

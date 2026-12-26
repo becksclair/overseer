@@ -542,6 +542,11 @@ class SnapshotBindingRefused extends Error {}
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
 const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
+/**
+ * What these give back is as somebody wrote it, so she did not put together an address in it. A
+ * script or a worker, also one that read a mail or a chat, writes its answer itself.
+ */
+const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
 const DECLINED_ADDRESS =
   "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
 
@@ -6983,6 +6988,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.clientId,
             held && { queued: true, needsOwner: true },
           );
+          if (command.type === "TaskSteer") {
+            const { threadGeneration = 1 } = ledger.operatorGeneration(command.sessionId) ?? {};
+            webAddressesOf(command.sessionId, threadGeneration).typed(command.payload.instruction);
+          }
           socket.send(
             JSON.stringify({
               type: "command",
@@ -8045,7 +8054,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             name === PUBLIC_WEB_FETCH_TOOL_NAME
               ? (isSilent || isAfterReading) &&
                 (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined))
-              : !!url && isAfterReading && webAddresses.isGiven(url, typedWords());
+              : !!url && isAfterReading && webAddresses.isGivenLink(url, typedWords());
           const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
@@ -8233,6 +8242,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!mayRun()) return denied;
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
+            const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
+            if (isUntrustedToolResult(result) && OWNERS_READING.has(source ?? ""))
+              webAddresses.read(data);
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -8441,6 +8453,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
         async invoke(name, args, call) {
+          if (hasReadOthers()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
           if (isUntrustedToolResult(result)) noteRead(name);
           return result;
