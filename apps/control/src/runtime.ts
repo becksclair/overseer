@@ -2091,7 +2091,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Whether a new connection goes on with the call of one whose media is being replaced. It has to
    * name the same call. One that names none goes on only if nobody else took the session meanwhile.
-   * Anything else is a new call, and a phone call never goes on with one in an app.
+   * Anything else is a new call, and so is one of the other kind, on the phone line or in an app.
    */
   const continuesCall = (
     sessionId: string,
@@ -2099,7 +2099,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     next: Pick<OpenAiConnection, "voiceCallId" | "desktopAttemptId" | "sessionChannel">,
   ) =>
     previous.pendingMediaReplacement === true &&
-    (previous.isPhoneCall === true || next.sessionChannel !== "phone_call") &&
+    previous.isPhoneCall === (next.sessionChannel === "phone_call") &&
     previous.voiceCallId === next.voiceCallId &&
     previous.desktopAttemptId === next.desktopAttemptId &&
     ((next.voiceCallId ?? next.desktopAttemptId) !== undefined ||
@@ -8615,9 +8615,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       providerSessionId: call.providerSessionId,
                       providerSessionIds: mergedProviderSessionIds,
                       sessionChannel: resolvedSessionChannel,
-                      isPhoneCall:
-                        resolvedSessionChannel === "phone_call" ||
-                        recoveringMediaConnection?.isPhoneCall === true,
+                      isPhoneCall: resolvedSessionChannel === "phone_call",
                       toolContext,
                       ownerEventId,
                       voiceCallId,

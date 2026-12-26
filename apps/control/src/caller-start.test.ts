@@ -190,6 +190,25 @@ test("a caller does not go on with an app call that lost its connection", async 
   expect(callLegs(ledger.database, sessionId, providerSessionId)).toEqual([providerSessionId]);
 });
 
+test("an app call does not go on with a phone call that lost its connection", async () => {
+  await using talk = await owner();
+  const { timers, start, end, say, remember, ids, ledger, sessionId } = talk;
+  await start(phone);
+  await end({ reason: "media-recovery" });
+
+  await start();
+  say("input", "My sister lands on Friday.", 100);
+  const spoken = () =>
+    ledger.replay(sessionId, 0).events.filter(({ type }) => type === "UserTurnFinal");
+  await timers.until(() => spoken().length > 0);
+  // Taken for words from the phone line, they would be redacted and kept out of memory.
+  expect(spoken()).toMatchObject([{ payload: { text: "My sister lands on Friday." } }]);
+  const { providerSessionId } = ids();
+  expect(callLegs(ledger.database, sessionId, providerSessionId)).toEqual([providerSessionId]);
+  await end();
+  expect(remember()).toContain("My sister lands on Friday.");
+});
+
 /** The owner calls the phone line after an app call and gives the passphrase. */
 async function verified() {
   const talk = await owner();
