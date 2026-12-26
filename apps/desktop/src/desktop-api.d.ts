@@ -184,6 +184,10 @@ interface Window {
       learningStatus(): Promise<import("./learning-status.ts").LearningStatusResult>;
       camera(): Promise<SettingsResponse>;
       updateCamera(body: unknown): Promise<SettingsResponse>;
+      ownWriting(): Promise<SettingsResponse>;
+      updateOwnWriting(
+        body: import("@overseer/protocol").OwnWritingUpdate,
+      ): Promise<SettingsResponse>;
       standingInstructions(): Promise<SettingsResponse>;
       changeStandingInstruction(
         body: import("@overseer/protocol").StandingInstructionChange,

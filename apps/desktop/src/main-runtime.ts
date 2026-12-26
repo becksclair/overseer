@@ -1454,6 +1454,20 @@ function createWindow() {
         })
       : { available: false, reason: notFromDesktopCamera },
   );
+  window.webContents.ipc.handle("settings-own-writing-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/own-writing")
+      : { available: false, reason: "Open the chat settings from the desktop window." },
+  );
+  window.webContents.ipc.handle("settings-own-writing-put", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/own-writing", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : { available: false, reason: "Open the chat settings from the desktop window." },
+  );
   window.webContents.ipc.handle("settings-standing-get", (event) =>
     fromDesktopPage(event)
       ? controlHttpRequest("/v1/settings/standing-instructions")

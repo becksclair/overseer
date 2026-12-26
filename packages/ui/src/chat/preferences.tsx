@@ -1,6 +1,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { CopyButton } from "./copy-button.tsx";
+import { OwnWritingSetting, type OwnWritingApi } from "./own-writing.tsx";
 import { MessageTime, TimeDividerRow, WorkStatus } from "./parts.tsx";
 
 import {
@@ -87,8 +88,13 @@ function PreferencesForm() {
   );
 }
 
-export function mountChatPreferences(container: HTMLElement) {
+export function mountChatPreferences(container: HTMLElement, ownWriting: OwnWritingApi) {
   const root = createRoot(container);
-  root.render(<PreferencesForm />);
+  root.render(
+    <>
+      <PreferencesForm />
+      <OwnWritingSetting api={ownWriting} />
+    </>,
+  );
   return () => root.unmount();
 }
