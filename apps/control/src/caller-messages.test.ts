@@ -1,0 +1,158 @@
+import { expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { connect, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
+import { startTypedWork } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const MESSAGE = "Please ask for a call back about the lemon trees.";
+const QUESTION = "What grows in the garden of Aunt Imelda?";
+const NUMBER = "+34600111222";
+
+/** The owner wrote in a conversation, and then somebody calls in the same one. */
+async function call({ direction = "inbound", number = NUMBER as string | null } = {}) {
+  const voice = new FakePhoneRealtime();
+  const work = await startTypedWork({ openAiRealtime: voice });
+  const { ledger, owner } = work;
+  const mac = await owner("study");
+  await mac.say("before", QUESTION, [], []);
+  const line = await connect(
+    work.runtime.port!,
+    "study",
+    {
+      type: "resume",
+      owner: "desktop",
+      sessionChannel: "phone_call",
+      callerNumber: number,
+      callDirection: direction,
+    },
+    "client-study",
+  );
+  onCleanup(() => line.close());
+  await openCall(work.runtime, "study", line.epoch, { sessionChannel: "phone_call" });
+  return Object.assign(work, {
+    voice,
+    line,
+    async leaveMessage() {
+      const ended = outcomes(ledger, "study").length;
+      await work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "study",
+        providerSessionId: "rtc_study",
+        providerCallId: "message",
+        name: "delegate_to_operator",
+        instruction: MESSAGE,
+      });
+      await until(() => outcomes(ledger, "study").length > ended);
+    },
+    async hangUp() {
+      const ended = { sessionId: "study", connectionEpoch: line.epoch };
+      expect((await openAiCall(work.runtime, "DELETE", ended)).ok).toBe(true);
+    },
+    /** The messages in the chat that nobody typed or said. */
+    notices: (sessionId = "study") =>
+      ledger
+        .replay(sessionId, 0)
+        .events.flatMap((event) =>
+          event.type === "AssistantTurnFinal" && event.source === "system"
+            ? event.payload.text
+            : [],
+        ),
+  });
+}
+
+const callsThem = (text: string) => text.split("<<<caller").length - 1;
+
+test("the owner hears once what a caller wanted, in the chat and as they write next", async () => {
+  const { owner, requests, voice, leaveMessage, hangUp, notices, stored, restart } = await call();
+  await leaveMessage();
+  // Nothing went into the thread of the owner, and the caller heard nothing of what is in it.
+  expect(requests).toHaveLength(1);
+  expect(stored()).not.toContain("lemon");
+  const heard = JSON.stringify([voice.outputs, voice.backgrounds]);
+  expect(heard).toContain("passed on to the owner");
+  expect(heard).not.toContain("Imelda");
+
+  const [notice, ...others] = notices();
+  expect(others).toEqual([]);
+  expect(notice).toContain(`Somebody called. The call came from ${NUMBER}, but nobody checked`);
+  expect(notice).toContain(MESSAGE);
+
+  await hangUp();
+  await restart();
+  const mac = await owner("study");
+  const [next] = await mac.say("next", "Anything new?", [], []);
+  expect(next!.text).toContain("somebody else called");
+  expect(next!.text).toContain(NUMBER);
+  expect(callsThem(next!.text)).toBe(1);
+  // It stays in the thread and is not said again.
+  const [later] = await mac.say("later", "And the weather?", [], []);
+  expect(callsThem(later!.text)).toBe(1);
+  const [elsewhere] = await (await owner("kitchen")).say("other", "Good evening", [], []);
+  expect(callsThem(elsewhere!.text)).toBe(0);
+  expect(notices()).toHaveLength(1);
+});
+
+test("the owner's next call brings up what a caller wanted, and what they write then does not", async () => {
+  const { owner, runtime, voice, leaveMessage, hangUp } = await call();
+  await leaveMessage();
+  await hangUp();
+  const mac = await owner("study");
+  const own = {
+    sessionId: "study",
+    connectionEpoch: mac.socket.epoch,
+    // The fake provider gives both calls the same ID.
+    desktopAttemptId: crypto.randomUUID(),
+  };
+  expect((await openAiCall(runtime, "POST", own)).ok).toBe(true);
+  const started = JSON.stringify(voice.created.at(-1)!.persona);
+  expect(started).toContain("somebody else called");
+  expect(started).toContain(MESSAGE);
+  expect((await openAiCall(runtime, "DELETE", own)).ok).toBe(true);
+  const [next] = await mac.say("next", "Anything new?", [], []);
+  expect(callsThem(next!.text)).toBe(0);
+});
+
+test("what a caller wanted is in the conversation that the owner goes on with elsewhere", async () => {
+  const { owner, leaveMessage, notices } = await call();
+  const phone = await owner("kitchen");
+  await phone.say("first", "Good evening", [], []);
+  await leaveMessage();
+  expect(notices("study")).toEqual([]);
+  expect(notices("kitchen")).toEqual([expect.stringContaining(MESSAGE)]);
+  const [next] = await phone.say("next", "Anything new?", [], []);
+  expect(next!.text).toContain(MESSAGE);
+});
+
+test("the number is still told if the caller hangs up at once, and that there is none", async () => {
+  for (const [number, told] of [
+    [NUMBER, NUMBER],
+    [null, "the number is not known"],
+  ] as const) {
+    const { leaveMessage, hangUp, notices } = await call({ number });
+    const left = leaveMessage();
+    await hangUp();
+    await left;
+    expect(notices()).toEqual([expect.stringContaining(told)]);
+  }
+});
+
+test("a call that the owner had made reports on itself", async () => {
+  const { ledger, leaveMessage, notices } = await call({ direction: "outbound" });
+  await leaveMessage();
+  expect(notices()).toEqual([]);
+  expect(outcomes(ledger, "study").at(-1)?.type).toBe("TaskFailed");
+});
+
+test("a Reset takes back what nobody has brought up yet", async () => {
+  const { ledger, owner, leaveMessage, notices } = await call();
+  const phone = await owner("kitchen");
+  await phone.say("first", "Good evening", [], []);
+  await leaveMessage();
+  expect(notices("kitchen")).toHaveLength(1);
+  phone.socket.send(reset("kitchen", phone.socket.epoch, "reset", 1));
+  await until(() => ledger.operatorGeneration("kitchen")?.threadGeneration === 2);
+  const [next] = await phone.say("next", "Anything new?", [], []);
+  expect(next!.text).not.toContain("lemon");
+});

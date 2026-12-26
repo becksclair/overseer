@@ -175,6 +175,7 @@ import {
   readTypedElsewhere,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
+import { callerMessage, describeCallerMessages, newestOwnerSession } from "./caller-messages.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -2054,6 +2055,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
      * controls are off, but what the call still has to record stays the caller's.
      */
     readonly isPhoneCall: boolean;
+    /** The number that a phone call from outside came from, if the line showed one. */
+    readonly callerNumber?: string | null;
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
@@ -5298,7 +5301,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * What the operator has not heard yet: what its workers have finished and, for the owner, how it
-   * stands with the cards on their screen, which it cannot see.
+   * stands with the cards on their screen, which it cannot see, and who called.
    */
   const newsForOperator = (sessionId: string, forOwner: boolean) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
@@ -5306,8 +5309,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const results = options.brainSubagents?.nextResults(sessionId, generation);
     const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
     const checks = forOwner ? newsOfStoppedWork(sessionId) : undefined;
-    if (!results && !cards && !checks) return;
-    const kept = [checks?.text, cards?.text].filter(Boolean).join("\n") || undefined;
+    const callers = forOwner ? newsOfCallers(sessionId) : undefined;
+    if (!results && !cards && !checks && !callers) return;
+    const kept = [checks?.text, cards?.text, callers].filter(Boolean).join("\n") || undefined;
     return {
       text: [kept, results?.text].filter(Boolean).join("\n"),
       kept,
@@ -5315,6 +5319,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(checks?.sources ?? []),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
+        ...(callers ? [OUTSIDE] : []),
       ]),
       /** `by` is the command of the prompt that carried it. */
       accepted(by: string) {
@@ -5824,6 +5829,39 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const deviceSources = (sessionId: string): Sources =>
     joinSources(surroundingSources(currentVoice(sessionId)?.surroundings));
 
+  const OUTSIDE: Sources = [{ kind: "outside" }];
+  /** What callers wanted that no conversation of the owner has brought up yet. */
+  const newsOfCallers = (sessionId: string, callId?: string) => {
+    if (!isPrivateConversation(sessionId)) return;
+    try {
+      return describeCallerMessages(ledger.database, { sessionId, callId });
+    } catch (error) {
+      // The next request or call tells it.
+      options.onError?.(error);
+    }
+  };
+
+  /**
+   * Tells the owner what somebody who called wanted, where no Brain could take it up: a caller's words
+   * never go to a thread of the owner. Calls that the owner had made report on themselves.
+   */
+  const tellOwnerOfCaller = (task: TaskDispatch): boolean => {
+    if (!ledger.isAskedByCaller(task.commandId)) return false;
+    const { sessionId } = task;
+    const askedOn = ledger.delegationForTask(sessionId, task.taskId)?.providerSessionId;
+    const call = openAiConnections.get(sessionId);
+    const isSameCall = askedOn !== undefined && call?.providerSessionIds?.has(askedOn) === true;
+    if (isSameCall && call.callerNumber === undefined) return false;
+    const chat = newestOwnerSession(ledger.database) ?? sessionId;
+    ledger.appendEvent(
+      chat,
+      ledger.currentSessionConnection(chat)!.connectionEpoch,
+      callerMessage(task, isSameCall ? call.callerNumber : undefined),
+      service.publish,
+    );
+    return true;
+  };
+
   /** Records the operator's answer to the task's prompt. */
   const recordDispatch = (
     claimed: ActiveTask,
@@ -5887,6 +5925,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         payload: { message: safeFailure(result) },
       });
       return;
+    }
+    if (!unreached && tellOwnerOfCaller(claimed)) {
+      append(
+        claimed,
+        {
+          eventId: `passed-on:${claimed.commandId}`,
+          source: "operator",
+          ingestionPolicy: "exclude",
+          type: "TaskCompleted",
+          payload: {
+            summary:
+              "This was passed on to the owner as a message. Nobody has worked on it or answered it.",
+          },
+        },
+        "completed",
+      );
+      return slot.endTask(claimed);
     }
     append(
       claimed,
@@ -8343,6 +8398,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }
               };
               let typed = readTyped(true);
+              const callers =
+                ambient && !analysisSwap ? newsOfCallers(sessionId, later.callId) : undefined;
               // The gateway may wait before it sends, so `current` below takes this again right
               // then, with what is recorded for it.
               let captured = {
@@ -8371,6 +8428,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   holdsOutsideText,
                 ) ||
                 (typed && drawsOnOutside(typed.sources)) ||
+                callers ||
                 existingConnection?.privateStartup ||
                 recoveringMediaConnection?.privateStartup ||
                 analysisSwap !== undefined,
@@ -8434,7 +8492,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 return [base, ...startBriefing()].join("\n\n");
               };
               const startBriefing = () =>
-                [ownerBriefing?.instructionsBlock, typed?.text].filter(
+                [ownerBriefing?.instructionsBlock, typed?.text, callers].filter(
                   (part) => part !== undefined,
                 );
               /** An earlier connection of this call held what may not be named, or was Reset. */
@@ -8457,6 +8515,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ambientSources(ledger.database, sessionId, about, items),
                   ),
                   typed?.sources ?? [],
+                  callers ? OUTSIDE : [],
                 ];
                 isUnrecorded = parts.includes("unknown");
                 return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
@@ -8690,6 +8749,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       providerSessionIds: mergedProviderSessionIds,
                       sessionChannel: resolvedSessionChannel,
                       isPhoneCall: resolvedSessionChannel === "phone_call",
+                      ...(effectiveCallDirection === "inbound" && {
+                        callerNumber: callerNumber ?? currentPhoneMeta?.callerNumber ?? null,
+                      }),
                       toolContext,
                       ownerEventId,
                       voiceCallId,
