@@ -506,7 +506,7 @@ export class T3ThreadWatcher {
       ((thread.status === "completed" && (terminalChanged || prevBusy === true)) ||
         (thread.status === "idle" && (runChanged || prevBusy === true)));
     if (finished) {
-      await tell(`${entry.threadId}:${runId}:completed`, {
+      await tell(`${entry.threadId}:${runId}:completed:${entry.addedAt}`, {
         title: displayTitle,
         runId,
         kind: "completed",
@@ -517,7 +517,7 @@ export class T3ThreadWatcher {
       terminalChanged &&
       (thread.status === "interrupted" || thread.status === "cancelled")
     ) {
-      await tell(`${entry.threadId}:${runId}:stopped`, {
+      await tell(`${entry.threadId}:${runId}:stopped:${entry.addedAt}`, {
         title: displayTitle,
         runId,
         kind: "stopped",
@@ -534,7 +534,7 @@ export class T3ThreadWatcher {
           item.type === "error" && (item.runId == null || runId === "none" || item.runId === runId),
       );
       const detail = errorItem?.text?.trim().slice(0, 160);
-      await tell(`${entry.threadId}:${runId}:failed`, {
+      await tell(`${entry.threadId}:${runId}:failed:${entry.addedAt}`, {
         title: displayTitle,
         runId,
         kind: "failed",

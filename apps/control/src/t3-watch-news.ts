@@ -72,8 +72,8 @@ export class T3WatchNews {
       // As on a call, the newest of what a thread did stands for the rest.
       const isNews = isRequest
         ? open.has(keyOf(event.eventId)) || !isFromWatch(event)
-        : !subjects.has(event.subjectId ?? "");
-      if (!isRequest) subjects.add(event.subjectId ?? "");
+        : !event.subjectId || !subjects.has(event.subjectId);
+      if (!isRequest && event.subjectId) subjects.add(event.subjectId);
       if (isNews) this.#save(sessionId, event, isRequest);
       rules.acknowledgeUnread(event.eventId);
     }

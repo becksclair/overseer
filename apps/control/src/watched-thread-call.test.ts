@@ -225,6 +225,27 @@ test("what they did not hear because they hung up is in the inbox", async () => 
 });
 
 test.each([
+  ["it ended before", { talking: true }],
+  ["it ended meanwhile", {}],
+])("on a call that sleeps the inbox has it, and it is not told again: %s", async (when, how) => {
+  await using call = await watchedCall();
+  if (when === "it ended before") await call.shows({ status: "completed" }, how);
+  call.setStandby(true);
+  await call.shows({ status: "completed" });
+  expect(call.inbox()).toEqual([FINISHED]);
+  call.setStandby(false);
+  expect(await call.heard()).toEqual([]);
+});
+
+test("a call with a public persona hears nothing of it", async () => {
+  await using call = await watchedCall();
+  call.ledger.database.run("UPDATE session_persona_snapshots SET persona_id = 'kate-public'");
+  await call.shows({ status: "completed" });
+  expect(await call.heard()).toEqual([]);
+  expect(call.inbox()).toEqual([FINISHED]);
+});
+
+test.each([
   ["on a call", []],
   ["after it", [["failed", "unread", "was interrupted in T3 Code before it finished."]]],
 ])("only the newest of what a thread did is told, %s", async (when, inbox) => {

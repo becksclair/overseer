@@ -176,6 +176,10 @@ export class WatchRulesBroker {
     return this.store.unheardOfThreads(since);
   }
 
+  isUnread(eventId: string): boolean {
+    return this.store.isUnread(eventId);
+  }
+
   acknowledgeUnread(eventId: string): void {
     this.store.acknowledgeUnread(eventId);
   }

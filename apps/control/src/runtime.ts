@@ -7154,12 +7154,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const key = isRequest
           ? `t3:${Bun.hash(event.eventId)}`
           : `${event.source}:${event.subjectId || event.title || event.kind}`;
-        const told = isRequest ? () => (t3Watcher?.isOpen(event.eventId) ? content : "") : content;
+        const isNews = () =>
+          event.source !== "t3" ||
+          (watchRules.isUnread(event.eventId) &&
+            (!isRequest || t3Watcher?.isOpen(event.eventId) === true));
         const onSent = () => void succeeds(heard);
         for (const [voiceSessionId, conn] of openAiConnections) {
-          if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
+          if (conn.state !== "ready" || !mayHearOfWatches(voiceSessionId)) continue;
           nudgeOwner(voiceSessionId, conn, {
-            content: told,
+            // The inbox can have it by now, or a public persona can have taken over.
+            content: () => (mayHearOfWatches(voiceSessionId) && isNews() ? content : ""),
             key,
             sources: watchSources(event),
             onSent,
@@ -7191,12 +7195,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     });
   const { t3Inspector } = options;
+  /** Others may be speaking to a public persona. */
+  const mayHearOfWatches = (sessionId: string) =>
+    sessionTrustTier(sessionId) === "owner" && isPrivateConversation(sessionId);
   const t3WatchNews = new T3WatchNews({
     ledger,
     rules: watchRules,
     openRequests: () => t3Watcher?.openRequests() ?? [],
     isOwnerOnCall: () =>
-      callSessions().some((id) => isCallUp(id) && sessionTrustTier(id) === "owner"),
+      callSessions().some(
+        (id) =>
+          isCallUp(id) &&
+          mayHearOfWatches(id) &&
+          // She says nothing of it then, and that can take hours.
+          !(
+            options.openAiRealtime?.callStateSnapshot?.(id)?.standby ??
+            openAiConnections.get(id)?.standby
+          ) &&
+          !options.openAiRealtime?.isAnalysisMode?.(id),
+      ),
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
   });
   createT3Watches(ledger.database);

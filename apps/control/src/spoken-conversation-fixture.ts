@@ -173,6 +173,11 @@ export async function conversation({
     );
   /** The provider ends the call, before the app does. */
   const end = () => receive(JSON.stringify({ type: "session.closed", event_id: "end" }));
+  /** The provider lets the call sleep after some quiet, or wakes it. */
+  const setStandby = (on: boolean) =>
+    receive(
+      JSON.stringify({ type: on ? "session.paused" : "session.resumed", event_id: `sleep-${on}` }),
+    );
   /** The provider shortens what the call remembers, so it is told again what it must not lose. */
   const compact = () => {
     for (const usage_ratio of [0.92, 0.31])
@@ -224,6 +229,7 @@ export async function conversation({
     ledger.close();
   };
   return {
+    setStandby,
     call,
     reconnect,
     say,

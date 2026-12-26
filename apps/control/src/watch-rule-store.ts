@@ -238,6 +238,12 @@ export class WatchRuleStore {
       .map(({ event_json }) => JSON.parse(event_json) as WatchEventRecord);
   }
 
+  isUnread(eventId: string): boolean {
+    return !!this.database
+      .query("SELECT 1 FROM watch_events WHERE event_id = ? AND unread = 1")
+      .get(eventId);
+  }
+
   /** The owner has this event. What a T3 thread did stands for what it did before, unlike a request. */
   acknowledgeUnread(eventId: string): void {
     this.database
