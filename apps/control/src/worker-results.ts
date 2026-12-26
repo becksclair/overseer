@@ -205,6 +205,9 @@ type ResultItem = AmbientItem & {
   isHidden?: true;
   whole?: string;
 };
+/** Which facts of this filing a thread was told with their words, if any. */
+const TOLD_WHOLE = `CASE WHEN told_json ->> '$.number' = $number THEN COALESCE(told_json ->> '$.whole',
+  CASE WHEN told_json ->> '$.isHidden' IS NULL THEN told_json ->> '$.version' END) END`;
 /** Whether a row holds no more than a line without the words. */
 const TOLD_LINE = "(told_json ->> '$.isHidden' AND told_json ->> '$.whole' IS NULL)";
 const toldAs = ({ text, version, number, whole = version }: ResultItem) => ({
@@ -516,7 +519,10 @@ export class WorkerResultStore {
     const isLine = item.isHidden && !item.whole;
     this.#db()
       .query(
-        `UPDATE brain_worker_runs SET told_json = $told,
+        // The thread still has the words that it was told before the line.
+        `UPDATE brain_worker_runs SET
+           told_json = CASE WHEN $isLine AND ${TOLD_WHOLE} IS NOT NULL
+             THEN json_set($told, '$.whole', ${TOLD_WHOLE}) ELSE $told END,
            told_at = CASE WHEN $isLine OR ${TOLD_SAME} THEN told_at
              WHEN EXISTS (SELECT 1 FROM brain_worker_runs AS run
                WHERE run.agent_id = $agent AND run.finished_at > $at) THEN $at

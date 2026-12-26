@@ -1282,6 +1282,40 @@ describe("a result whose words are kept out of memory", () => {
     expect(next()).toBeUndefined();
   });
 
+  test("keeps to what a tool call returned when the line follows", async () => {
+    const { ledger, call, next, storedAsTold, toldAt } = await keptOut();
+    const change = (state: string) =>
+      ledger.database.run("UPDATE brain_worker_runs SET state = ?", [state]);
+    await call("list_agents", {});
+    const first = toldAt();
+    // Its facts change, although its worker files nothing.
+    change("unknown");
+    next()!.accepted();
+    expect(storedAsTold()).not.toContain("€342.60");
+    expect(toldAt()).toBeUndefined();
+    change("answered");
+    next()!.accepted();
+    expect(toldAt()).toBe(first);
+    await call("list_agents", {});
+    expect(toldAt()).toBe(first);
+  });
+
+  test("is not told to the job that asked to have it confirmed", async () => {
+    const { ledger, coordinator, call, next, target } = await keptOut();
+    await call("list_agents", {});
+    const again = { target, message: "Check it once more", wait: false };
+    await call("send_input", again, 1, "recheck");
+    await until(() => ledger.subagents.get(target)?.status !== "running");
+    const toldAt = () => coordinator.jobWorkers(SESSION, 1, "recheck").finished[0]!.toldAt;
+    expect(toldAt()).toBeUndefined();
+    // Whatever the thread was told of the worker before, it now gets the line of this filing.
+    ledger.database.run(
+      "UPDATE brain_worker_runs SET told_json = json_set(told_json, '$.text', 'Older words', '$.version', 'older') WHERE told_json IS NOT NULL",
+    );
+    next()!.accepted();
+    expect(toldAt()).toBeUndefined();
+  });
+
   test("is not told to its job once its worker has filed another answer", async () => {
     const { ledger, call, files, next, target, toldAt } = await keptOut();
     await call("list_agents", {});
