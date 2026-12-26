@@ -76,7 +76,15 @@
  * recording, `experience` in the report is "unverified".
  */
 import { createHash } from "node:crypto";
-import { appendFile, copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -384,9 +392,9 @@ export async function converse(
       await beforeEnd(Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now())));
     else {
       const card = step.tap ? await beforeEnd(lab.cardIfShown()) : undefined;
-      card?.approve();
+      const cardSeen = step.tap ? !!card && (step.tap === true || step.tap(card)) : lab.cardSeen();
+      if (step.tap === true) card?.approve();
       const asked = Date.now();
-      const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
       const { text, words } = cueTold(step, cues[cue++], cardSeen);
       Object.assign(moments.at(-1)!, {
         step: CUE + text,
@@ -1604,6 +1612,14 @@ const STAGE = {
   apiKey: projectOpenAiKey as () => string | undefined,
 };
 
+/** Concurrent runs must never reuse one another's cached readings. */
+export async function runFolder(root: string, persona: string, id: string) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const runs = join(root, "runs");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  return mkdtemp(join(runs, `${stamp}-${persona}-${id}-`));
+}
+
 export async function run(
   id: string,
   build: ScenarioBuilder,
@@ -1646,8 +1662,7 @@ export async function run(
     );
     await Bun.sleep(waitMs);
   }
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const evidence = join(root, "runs", `${stamp}-${personaId}-${id}`);
+  const evidence = await runFolder(root, personaId, id);
   const shared = join(evidence, "private");
   const kept = fresh ? [] : await keptTakes(personaId, id);
   const takes = scenario.calls.map((plan, index) => {

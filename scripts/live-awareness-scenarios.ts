@@ -38,8 +38,9 @@ export type Step =
       /**
        * She first taps Send on the card that is up, or on the next one to come. `noCard` is then
        * about this tap: a later card that never comes must not count as tapped.
+       * A scene with several cards can answer the one shown and say whether it was this tap.
        */
-      tap?: true;
+      tap?: true | ((card: NonNullable<Awaited<ReturnType<Lab["cardIfShown"]>>>) => boolean);
       /** With this they ask how things stand, so how each job stands is settled from here. */
       takesStock?: true;
     }

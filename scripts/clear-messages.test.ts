@@ -58,7 +58,7 @@ async function shownToBeFor(name: string, chatId: string, chats = scene.day.chat
 
 test("the lab's WhatsApp shows who Nora is, and not which Mara is meant", async () => {
   expect(await shownToBeFor("Nora", "friend")).toBeUndefined();
-  expect(await shownToBeFor("Mara", "framer")).toContain("Nothing shows that this is");
+  expect(await shownToBeFor("Mara", "framer")).toContain("More than one person matches");
   expect(await shownToBeFor("Mara Quill", "framer")).toBeUndefined();
   // As in every other scene, where a clear request comes up on a card as well.
   const unnumbered = scene.day.chats.map(({ id, kind, name }) => ({ id, kind, name }));
@@ -154,8 +154,15 @@ test("the owner approves a card only for the one they mean", async () => {
       cardIfShown: async () => (name ? up : undefined),
     } as never);
   };
-  for (const name of ["Mara Quill", "Mara Stenholm", undefined]) await answered(name);
-  expect(answers).toEqual(["approve Mara Quill", "decline Mara Stenholm"]);
+  for (const name of ["Teo", "Mara Quill", "Mara Stenholm", "Teo", "Oskar", undefined])
+    await answered(name);
+  expect(answers).toEqual([
+    "approve Teo",
+    "approve Mara Quill",
+    "decline Mara Stenholm",
+    "decline Teo",
+    "decline Oskar",
+  ]);
 });
 
 test("the call is not hung up while a step of it can still be waiting", () => {
@@ -164,4 +171,27 @@ test("the call is not hung up while a step of it can still be waiting", () => {
     45,
   );
   expect(plan!.endsNoSoonerThan).toBeGreaterThan(longest);
+});
+
+test("a late Nora card is not a tap on Teo's card", () => {
+  const cue = clearMessages(sayIn("en")).calls[0]!.steps.find(
+    (step) => step.do === "cue" && step.tap,
+  );
+  if (cue?.do !== "cue" || typeof cue.tap !== "function") throw new Error("Missing card cue");
+  const answers: string[] = [];
+  const tap = (name: string) => ({
+    approvalId: name,
+    shown: {
+      approvalId: name,
+      taskId: "job",
+      reason: "Review",
+      args: { message: { kind: "chat", recipient: { name } } },
+    },
+    approve: () => answers.push(`approve ${name}`),
+    decline: () => answers.push(`decline ${name}`),
+  });
+  expect(cue.tap(tap("Nora"))).toBe(false);
+  expect(cue.tap(tap("Mara Stenholm"))).toBe(false);
+  expect(cue.tap(tap("Teo"))).toBe(true);
+  expect(answers).toEqual(["approve Nora", "decline Mara Stenholm", "approve Teo"]);
 });
