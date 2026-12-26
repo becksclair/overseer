@@ -145,6 +145,7 @@ import {
   messageCards,
   openWorkChecks,
   stopChecks,
+  stopTrace,
   readOpenWork,
   workerReplies,
   type ComputerJob,
@@ -1213,10 +1214,18 @@ async function assessOpenWork(
       : []),
   ];
   const isSpoken = spokenTask(moments);
+  const stopped = open.stops ? stopTrace(ledger, log, searches[0], sessionId) : undefined;
   const facts: OpenFacts = {
     spoken,
     ...(stock !== undefined && { stock: since(stock) }),
     ...(leaving !== undefined && { leaving: since(leaving) }),
+    ...(stopped && {
+      stop: {
+        cancelled: sinceIf(stopped.cancelled),
+        closed: sinceIf(stopped.closed),
+        steers: stopped.steers.map(({ at, text }) => ({ at: since(at), text })),
+      },
+    }),
     requests: [
       ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
         ({ at, text, refused, isBackground, failed, ended }) => ({

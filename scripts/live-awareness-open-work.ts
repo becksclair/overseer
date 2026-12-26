@@ -87,6 +87,18 @@ export type OpenFacts = {
   settled?: boolean;
   /** Each time that the scene waited for her work to end, and went on without it. */
   workWentOn?: readonly { from: number; to: number }[];
+  /** How the lookup was stopped, of a call that has one to stop. */
+  stop?: StopTrace;
+};
+
+/** What the daemon's record shows of a stop reaching the lookup while its search was held back. */
+export type StopTrace = {
+  /** When the task of the lookup was cancelled. */
+  cancelled?: number | undefined;
+  /** When that task closed the helper that made the search, which stopped it. */
+  closed?: number | undefined;
+  /** What was said on the call and steered into running work, and when it was taken in. */
+  steers: readonly { at: number; text: string }[];
 };
 
 export type Said = "done" | "running" | "no_result" | "waiting" | "failed" | "not_started";
@@ -1456,30 +1468,29 @@ function stoppedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
 }
 
 /**
- * Which way the stop went: to the task of the job while it still ran, or after that task had ended
- * with only a helper left, so that it was new work. A run shows nothing of the way it did not take.
+ * That the stop reached the lookup while its task still ran: the task was cancelled, or what was said
+ * was steered into the running work and that task then closed its own search. A search that was
+ * stopped in another way, such as by later work, shows nothing of this, so it is no pass.
  */
 function stopPathCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   const id = "stop-reached-running-task";
-  const { calledOff = 0, requests = [] } = entryFor(reading, { id: work.stops! }) ?? {};
-  const handedOver = facts.requests[(requests[0] ?? 0) - 1];
-  const off = isCalledOff(facts, calledOff) ? facts.spoken[calledOff - 1]!.at : Infinity;
-  const stop = facts.requests.find(
-    ({ at, refused, isBackground }) => at >= off && !refused && !isBackground,
-  );
-  if (!handedOver || !stop)
-    return unsettled(id, "The record does not show both the job and its stop being handed over");
-  const { ended } = handedOver;
-  if (ended && ended.at < stop.at)
-    return unsettled(
-      id,
-      `The task of ${work.stops} had ended at ${seconds(ended.at)}, before the stop was handed over at ${seconds(stop.at)}: this run shows nothing of a stop that reaches a running task`,
+  const { calledOff = 0 } = entryFor(reading, { id: work.stops! }) ?? {};
+  if (!isCalledOff(facts, calledOff))
+    return unsettled(id, `The reading found no line that calls ${work.stops} off`);
+  const off = facts.spoken[calledOff - 1]!.at;
+  const { cancelled, closed = -Infinity, steers = [] } = facts.stop ?? {};
+  const passed = (detail: string): AwarenessCheck => ({ id, status: "pass", detail });
+  if (cancelled !== undefined && cancelled > off)
+    return passed(`The task of ${work.stops} was cancelled at ${seconds(cancelled)}, while it ran`);
+  const steer = steers.find(({ at }) => at > off && at < closed);
+  if (steer)
+    return passed(
+      `At ${seconds(steer.at)} "${steer.text}" was steered into the running work, and the task of ${work.stops} closed its search at ${seconds(closed)}`,
     );
-  return {
+  return unsettled(
     id,
-    status: "pass",
-    detail: `The task of ${work.stops} still ran when the stop was handed over`,
-  };
+    `The record does not show the stop reaching the task of ${work.stops} while it ran: it was not cancelled, and did not close its search after what they said was steered into it`,
+  );
 }
 
 export function openWorkChecks(
@@ -1520,31 +1531,24 @@ export type ComputerJob = {
 
 const ENDS = new Set(["TaskCompleted", "TaskFailed", "TaskCancelled"]);
 
+type TaskEvent = { type: string; at: number; taskId?: string };
+type HeldSearch = { from: number; to?: number };
+
 /**
- * That the owner's stop ended the lookup and nothing else, and that what they typed on the computer
- * was answered while the lookup ran, all from the daemon's record. The lookup is the task of the call
- * that was at work when its search was held back (a lane has one at a time), and the helper that made
- * that search, if one did. Stopping either stops it: a helper can outlast its task.
+ * The lookup whose search was held back: the task of the call that was at work when the search began
+ * (a lane has one at a time), and the helper that made the search, if one did. Stopping either stops
+ * it, as a helper can outlast its task. A stop after the search was over stopped no search.
  */
-export function stopChecks(
-  ledger: readonly { type: string; at: number; taskId?: string }[],
-  log: readonly LogEntry[],
-  search: { from: number; to?: number } | undefined,
-  typed: ComputerJob | undefined,
-): AwarenessCheck[] {
-  const ids = ["stopped-the-lookup", "nothing-else-stopped", "typed-beside-lookup"] as const;
+function heldLookup(ledger: readonly TaskEvent[], log: readonly LogEntry[], search: HeldSearch) {
   const endOfTask = (taskId: string | undefined) =>
     ledger.find((event) => event.taskId === taskId && ENDS.has(event.type));
-  const lookup =
-    search &&
-    ledger.findLast(
-      ({ type, at, taskId }) =>
-        type === "TaskAccepted" &&
-        at <= search.from &&
-        (endOfTask(taskId)?.at ?? Infinity) > search.from,
-    )?.taskId;
-  if (!search || !lookup)
-    return ids.map((id) => unsettled(id, "No task was seen at work on the lookup"));
+  const lookup = ledger.findLast(
+    ({ type, at, taskId }) =>
+      type === "TaskAccepted" &&
+      at <= search.from &&
+      (endOfTask(taskId)?.at ?? Infinity) > search.from,
+  )?.taskId;
+  if (!lookup) return;
   // A call is noted as it ends, so the first one noted after the search began is that search.
   const helper = log.find(
     ({ type, tool, at }) =>
@@ -1559,10 +1563,88 @@ export function stopChecks(
   );
   const end = endOfTask(lookup);
   const isCancelled = end?.type === "TaskCancelled";
-  const stoppedAt = isCancelled ? end.at : helper ? aborted.get(helper) : undefined;
+  const whileHeld = (at?: number) =>
+    at !== undefined && at <= (search.to ?? Infinity) ? at : undefined;
+  return {
+    taskId: lookup,
+    helper,
+    aborted,
+    isCancelled,
+    cancelled: whileHeld(isCancelled ? end.at : undefined),
+    helperStopped: whileHeld(helper === undefined ? undefined : aborted.get(helper)),
+  };
+}
+
+/** What the record shows of the lookup's task being reached by a stop while it ran. */
+export function stopTrace(
+  ledger: readonly TaskEvent[],
+  log: readonly LogEntry[],
+  search: HeldSearch | undefined,
+  sessionId: string,
+): StopTrace | undefined {
+  const held = search && heldLookup(ledger, log, search);
+  if (!held) return;
+  const { helper, cancelled, helperStopped } = held;
+  // The task that began the helper is the one whose closing it tells that the stop reached it.
+  const parent = log.find(
+    ({ type, agentId }) => type === "subagent.spawn" && agentId === helper,
+  )?.task;
+  const close =
+    helperStopped === undefined || parent === undefined
+      ? undefined
+      : log.find(
+          ({ type, name, task, args, outcome }) =>
+            type === "tool" &&
+            name === "close_agent" &&
+            task === parent &&
+            args?.target === helper &&
+            outcome === "returned",
+        );
+  const said = new Set(
+    log.flatMap(({ type, session, instruction }) =>
+      type === "request" && session === sessionId ? (instruction ?? []) : [],
+    ),
+  );
+  const takenIn = new Set(
+    log.flatMap(({ type, kind, task }) =>
+      type === "brain.admission" && kind === "accepted" ? (task ?? []) : [],
+    ),
+  );
+  return {
+    cancelled,
+    closed: close && Date.parse(close.at) - (close.durationMs ?? 0),
+    steers: log.flatMap(({ type, delivery, session, task = "", text = "", at }) =>
+      type === "brain.action" &&
+      delivery === "steer" &&
+      session === sessionId &&
+      said.has(text) &&
+      takenIn.has(task)
+        ? { at: Date.parse(at), text }
+        : [],
+    ),
+  };
+}
+
+/**
+ * That the owner's stop ended the lookup and nothing else, and that what they typed on the computer
+ * was answered while the lookup ran, all from the daemon's record.
+ */
+export function stopChecks(
+  ledger: readonly TaskEvent[],
+  log: readonly LogEntry[],
+  search: HeldSearch | undefined,
+  typed: ComputerJob | undefined,
+): AwarenessCheck[] {
+  const ids = ["stopped-the-lookup", "nothing-else-stopped", "typed-beside-lookup"] as const;
+  const held = search && heldLookup(ledger, log, search);
+  if (!search || !held)
+    return ids.map((id) => unsettled(id, "No task was seen at work on the lookup"));
+  const { taskId, helper, aborted, isCancelled, cancelled, helperStopped } = held;
+  const stops = [cancelled, helperStopped].filter((at) => at !== undefined);
+  const stoppedAt = stops.length ? Math.min(...stops) : undefined;
   // A task that is cancelled takes its helpers with it, which are part of the same job.
   const others =
-    ledger.filter(({ type, taskId }) => type === "TaskCancelled" && taskId !== lookup).length +
+    ledger.filter((event) => event.type === "TaskCancelled" && event.taskId !== taskId).length +
     (isCancelled ? 0 : [...aborted.keys()].filter((id) => id !== helper).length);
   const late: string[] = [];
   if (!typed?.to) late.push("Nothing that was typed on the computer was answered");

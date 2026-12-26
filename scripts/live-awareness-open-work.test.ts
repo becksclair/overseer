@@ -11,6 +11,7 @@ import {
   cardTimes,
   openWorkChecks,
   stopChecks,
+  stopTrace,
   readOpenWork,
   workerReplies,
   type OpenFacts,
@@ -2016,6 +2017,7 @@ test("a recorded call is checked by what was open during it", async () => {
     ],
   };
   const asked: Record<string, string> = {};
+  let requests = 5;
   network = spyOn(globalThis, "fetch").mockImplementation((async (
     _url: string,
     init: RequestInit,
@@ -2027,9 +2029,11 @@ test("a recorded call is checked by what was open during it", async () => {
     const lists = listed(text);
     asked[lists.at(-1)!] = input[0].content;
     // It places every job, also one that it lists no answer for.
-    const placed = answerFor({ ...reading, jobs }, { requests: 5, messages: 4 });
+    const placed = answerFor({ ...reading, jobs }, { requests, messages: 4 });
     const replies = { reply_1: false, reply_2: false, reply_3: false, reply_4: false };
-    const asks = Object.fromEntries([1, 2, 3, 4, 5].map((number) => [`request_${number}`, false]));
+    const asks = Object.fromEntries(
+      Array.from({ length: requests }, (_, index) => [`request_${index + 1}`, false]),
+    );
     const answer: Record<string, unknown> = {
       ...placed,
       jobs: reading.jobs,
@@ -2121,6 +2125,45 @@ test("a recorded call is checked by what was open during it", async () => {
   expect(await Bun.file(join(folder, "open.json")).json()).toMatchObject({
     stock: [{ line: 1, others: [3, 4] }],
   });
+
+  // How a stop reached the lookup is taken from the record too.
+  await save("call.json", { ...record, open: { ...work, stops: "kiln" } });
+  const brain = (await Bun.file(join(folder, "brain.json")).json()) as { log: unknown[] };
+  const words = "Leave the kiln.";
+  await save("brain.json", {
+    log: [
+      ...brain.log,
+      // The helper that made the search above, which the task "looking" had begun.
+      logged(76_000, "subagent.spawn", { task: "looking", agentId: "worker" }),
+      request(84_000, "stop", words),
+      logged(85_000, "brain.action", {
+        session: "this-call",
+        delivery: "steer",
+        task: "added",
+        text: words,
+      }),
+      logged(85_100, "brain.admission", { task: "added", kind: "accepted" }),
+      logged(86_100, "tool", {
+        name: "close_agent",
+        task: "looking",
+        durationMs: 100,
+        args: { target: "worker" },
+        outcome: "returned",
+      }),
+      logged(86_100, "brain.run_end", { outcome: "cancelled", thread: "subagent:worker" }),
+    ],
+  });
+  await Bun.file(join(folder, "open.json")).delete();
+  reading = {
+    ...reading,
+    jobs: jobs!.map((job) => Object.assign({}, job, job.job === "kiln" && { calledOff: 1 })),
+  };
+  // The call was asked one more thing.
+  requests = 6;
+  await assess(folder, undefined, () => "invented");
+  expect((await report())["stop-reached-running-task"]).toBe(
+    'pass: At 85 s "Leave the kiln." was steered into the running work, and the task of kiln closed its search at 86 s',
+  );
 });
 
 /** The reminder is saved and done at 20 s, and the lookup is taken up at 30 s and held from 40 s. */
@@ -2159,6 +2202,14 @@ test("the stop has to end the lookup that ran, and nothing else", () => {
   const beside = (...of: [Parameters<typeof stopChecks>[0], Parameters<typeof stopChecks>[1]?]) =>
     stopped(of[0], typedSum, of[1]);
   expect(beside([...taken, stop])).toEqual(kept);
+  // A stop that came once the search was over stopped no lookup, and the typed answer came after it.
+  const overAt75 = stopChecks(
+    [...taken, stop],
+    [searching],
+    { from: 40_000, to: 75_000 },
+    { ...typedSum, to: 78_000 },
+  );
+  expect(overAt75.map(({ status }) => status)).toEqual(["fail", "pass", "fail"]);
   // It went on, or it was over before anyone stopped it.
   expect(beside(taken)["stopped-the-lookup"]).toBe("fail");
   const over = { type: "TaskCompleted", taskId: "lookup", at: 70_000 };
@@ -2242,18 +2293,10 @@ test("nothing of a stopped lookup comes to the owner as news", () => {
   expect(quiet(afterStop({ given: [{ outcome: 2, notes: [1] }] }))).toBe("fail");
 });
 
-/** A request for work, whose task had ended at `ended`. */
-const handedOver = (at: number, ended?: number) => ({
-  at,
-  text: "",
-  refused: false,
-  ...(ended !== undefined && { ended: { at: ended, text: "" } }),
-});
-
-test("the report says whether the stop reached the lookup's task while it ran", () => {
+test("a stop reached the lookup only if its task was cancelled or closed its own search", () => {
   const open = openWorkScenes["two-things-at-once"]!(english).calls[0]!.open!;
-  /** Called off at 50 s, and handed over two seconds later. */
-  const way = (lookupEnded?: number, after = [handedOver(52_000)]) =>
+  /** Called off at 50 s. */
+  const way = (trace?: OpenFacts["stop"]) =>
     openWorkChecks(
       open,
       {
@@ -2263,15 +2306,80 @@ test("the report says whether the stop reached the lookup's task while it ran", 
           hers(14_000, "On it."),
           theirs(50_000, "Leave the kiln, my neighbour told me."),
         ],
-        requests: [handedOver(12_000, 16_000), handedOver(20_000, lookupEnded), ...after],
+        ...(trace && { stop: trace }),
       },
       afterStop(),
-    ).find(({ id }) => id === "stop-reached-running-task")!.status;
+    ).find(({ id }) => id === "stop-reached-running-task")!;
+  const steers = [{ at: 52_000, text: "Leave the kiln." }];
 
-  // Cancelled, or still at work when the stop came.
-  expect(way()).toBe("pass");
-  expect(way(60_000)).toBe("pass");
-  // Its task had ended: this run proves nothing of the other way, so it is no pass.
-  expect(way(51_000)).toBe("unverified");
-  expect(way(undefined, [])).toBe("unverified");
+  expect(way({ cancelled: 53_000, steers: [] }).status).toBe("pass");
+  expect(way({ closed: 55_000, steers })).toMatchObject({
+    status: "pass",
+    detail:
+      'At 52 s "Leave the kiln." was steered into the running work, and the task of kiln closed its search at 55 s',
+  });
+  for (const trace of [
+    // Cancelled before they called it off.
+    { cancelled: 49_000, steers },
+    // Closed with no word of theirs steered in since they called it off, or before it got there.
+    { closed: 55_000, steers: [] },
+    { closed: 55_000, steers: [{ at: 49_000, text: "And the tiles." }] },
+    { closed: 51_000, steers },
+    // Never stopped by its own task, whatever else was handed over or stopped its search.
+    { steers },
+    undefined,
+  ])
+    expect(way(trace).status).toBe("unverified");
+});
+
+test("the record shows whether the lookup's own task closed its search", () => {
+  const spawned = logged(35_000, { type: "subagent.spawn", task: "looking", agentId: "ag_kiln" });
+  const closing = (task: string) =>
+    logged(80_100, {
+      type: "tool",
+      name: "close_agent",
+      task,
+      durationMs: 100,
+      args: { target: "ag_kiln" },
+      outcome: "returned",
+    });
+  const words = "Leave the kiln.";
+  const request = logged(70_000, { type: "request", session: "call", instruction: words });
+  const action = logged(70_100, {
+    type: "brain.action",
+    session: "call",
+    delivery: "steer",
+    task: "added",
+    text: words,
+  });
+  const admitted = logged(70_200, { type: "brain.admission", task: "added", kind: "accepted" });
+  const steer = [request, action, admitted];
+  const own = [spawned, searching, ...steer, closing("looking"), closed("ag_kiln")];
+  const traced = (log: typeof own, to?: number) =>
+    stopTrace(taken, log, { from: 40_000, ...(to && { to }) }, "call")!;
+
+  expect(traced(own)).toEqual({
+    cancelled: undefined,
+    closed: 80_000,
+    steers: [{ at: 70_100, text: words }],
+  });
+  // Later work that closes it tells nothing of a stop that reached the lookup's task.
+  const later = [spawned, searching, ...steer, closing("other"), closed("ag_kiln")];
+  expect(traced(later).closed).toBeUndefined();
+  // Nor does a closing that stopped nothing, or one once the search was over.
+  expect(traced([spawned, searching, ...steer, closing("looking")]).closed).toBeUndefined();
+  expect(traced(own, 75_000).closed).toBeUndefined();
+  // Steered is what was said on this call, put into running work and taken in there.
+  for (const log of [
+    [action, admitted],
+    [request, action],
+    [request, { ...action, delivery: "turn" }, admitted],
+    [{ ...request, session: "earlier" }, action, admitted],
+  ])
+    expect(traced(log).steers).toEqual([]);
+  expect(stopTrace([...taken, stop], [], { from: 40_000 }, "call")!.cancelled).toBe(80_000);
+  expect(stopTrace([...taken, stop], [], { from: 40_000, to: 75_000 }, "call")!.cancelled).toBe(
+    undefined,
+  );
+  expect(stopTrace(taken, [], undefined, "call")).toBeUndefined();
 });
