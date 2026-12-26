@@ -418,6 +418,9 @@ describe("a worker that finishes while the owner is away", () => {
     const reply = work.requests.find(({ text }) => text.includes("What did the bakery say?"))!;
     expect(reply.tools).not.toContain("write_to_owner");
     expect(reply.text).toContain("Q77K23");
+    expect(reply.text).toContain(
+      "The owner cannot see plain text you write on this background turn.",
+    );
     expect(reply.text).not.toContain("write_to_owner");
     expect(reply.text).not.toContain("This turn is only for telling them");
     expect(turns()[2]!.toolChoice).not.toBe("required");
@@ -561,6 +564,28 @@ describe("a worker that finishes while the owner is away", () => {
   });
 });
 
+/** Hold her typed answer until the background result has arrived. */
+async function answering(
+  { work, desk, open, posts, items }: Awaited<ReturnType<typeof asked>>,
+  answer: string,
+) {
+  const goOn = work.keepBusy();
+  work.follow([{ says: answer }]);
+  desk.socket.send(task("mac", desk.socket.epoch, "next", "Any news?"));
+  await until(() => work.requests.at(-1)?.text.includes("Any news?"));
+  return async (message: string) => {
+    using clock = stoppedClock();
+    await clock.pass(1);
+    work.follow([writes(message)]);
+    goOn();
+    await clock.until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual([message]);
+    const post = items().find(({ dedupeKey }) => dedupeKey.startsWith("post:"));
+    expect(post).toMatchObject({ priority: "high", state: "unread" });
+    return post!.job!.status;
+  };
+}
+
 describe("an errand that ends while the owner is away", () => {
   const GOAL = "Ask when the glasses are ready";
   /** The shop promised to call back and has not. */
@@ -606,6 +631,34 @@ describe("an errand that ends while the owner is away", () => {
           .map(({ payload }) => (payload as { text: string }).text),
     };
   }
+
+  test.each(["needs_decision", "failed"] as const)(
+    "a typed answer about a missed call cannot settle an errand that is %s",
+    async (status) => {
+      const judged: string[] = [];
+      const job = await missed({
+        judgeJob: async ({ said }) => {
+          judged.push(...said);
+          return { told: true, stands: "done" };
+        },
+      });
+      const resume = await answering(job, "They didn't call back.");
+      await job.ends();
+      if (status === "failed") {
+        const store = job.work.ledger.phoneErrands;
+        store.updateErrand("errand-glasses", { state: "failed", pendingQuestion: null });
+        store.upsertInboxItem({
+          ...job.item()!,
+          summary: "The shop closed before I could try again.",
+        });
+      }
+      const posted = await resume(
+        status === "failed" ? "The shop closed before I could try again." : "Should I try again?",
+      );
+      expect(judged).toEqual([]);
+      expect(posted).toBe(status);
+    },
+  );
 
   test("every commit with a waiting errand also tracks it for restart", async () => {
     const { work, leaves, ends } = await missed();
@@ -1213,6 +1266,103 @@ describe("during a call on another device", () => {
 });
 
 describe("the owner comes first while she writes", () => {
+  test.each(["told", "unsure", "error"] as const)(
+    "a typed answer while the worker's result waits, judged %s",
+    async (verdict) => {
+      const judged: { result: string; said: readonly string[] }[] = [];
+      const { work, desk, finish, turns, posts, items, open } = await asked({
+        judgeJob: async (input) => {
+          if (!input.said.length) return { told: false, stands: "done" };
+          judged.push(input);
+          if (verdict === "error") throw new Error("No decision");
+          return { told: verdict === "told", stands: "done" };
+        },
+      });
+      fileReport(work.ledger);
+      const goOn = work.keepBusy();
+      work.follow([writes("Too late.")]);
+      finish();
+      await until(() => turns().length === 1);
+      expect(judged).toEqual([]);
+      desk.socket.send(task("mac", desk.socket.epoch, "next", "What did the bakery say?"));
+      await until(() => work.state("next") !== undefined);
+      work.follow([{ says: "It opens at nine." }, writes("The bakery opens at nine.")]);
+      goOn();
+      await until(() => work.state("next") === "completed" && open().length === 0);
+      expect(judged).toMatchObject([
+        { result: "The bakery opens at nine.", said: ["It opens at nine."], asked: [] },
+      ]);
+      if (verdict === "told") {
+        expect(turns()).toHaveLength(1);
+        expect(posts()).toEqual([]);
+        expect(
+          items().find(({ dedupeKey }) => dedupeKey === "job:task-ask-0:workers"),
+        ).toMatchObject({
+          priority: "normal",
+          state: "unread",
+          summary: expect.stringContaining("The bakery opens at nine."),
+        });
+      } else {
+        expect(lastBlock(turns()[1]!.text)).toContain("It opens at nine.");
+        expect(posts()).toEqual(["The bakery opens at nine."]);
+      }
+    },
+  );
+
+  test.each(["pending question", "failed worker"] as const)(
+    "a typed answer about a late result cannot settle a job with a %s",
+    async (kind) => {
+      const judged: string[] = [];
+      const question = "Shall I reserve a loaf?";
+      const decision = kind === "pending question";
+      const results: string[] = [];
+      const job = await asked(
+        {
+          judgeJob: async ({ said, result }) => {
+            judged.push(...said);
+            if (said.length) return { told: true, stands: "done" };
+            results.push(result);
+            return { told: false, stands: decision ? "needs_decision" : "done" };
+          },
+        },
+        [],
+      );
+      await job.desk.say(
+        "ask",
+        "Check the bakery",
+        [],
+        [looksUp(decision ? NOTE : "Break off"), { says: decision ? question : "Checking." }],
+      );
+      if (decision) fileReport(job.work.ledger);
+      const resume = await answering(job, decision ? "It opens at nine." : "No luck.");
+      job.finish();
+      await until(() => ended(job.work) === 1);
+      const posted = await resume(
+        decision ? question : "The lookup failed because the worker broke off.",
+      );
+      expect(judged).toEqual([]);
+      if (decision) expect(results).toContain(question + "\n\nThe bakery opens at nine.");
+      expect(posted).toBe(decision ? "needs_decision" : "finished");
+    },
+  );
+
+  test("an earlier typed answer cannot settle a result that has not arrived yet", async () => {
+    const judged: string[] = [];
+    const { work, desk, finish, posts, open } = await asked({
+      judgeJob: async ({ said }) => {
+        judged.push(...said);
+        return { told: said.length > 0, stands: "done" };
+      },
+    });
+    await desk.say("early", "Any news?", [], [{ says: "No news yet." }]);
+    fileReport(work.ledger);
+    work.follow([writes("The bakery opens at nine.")]);
+    finish();
+    await until(() => open().length === 0);
+    expect(judged).toEqual([]);
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+  });
+
   test("after the owner interrupts, the new writing request still gives the full report", async () => {
     const { work, desk, finish, turns, posts, open } = await asked();
     fileReport(work.ledger);
@@ -1233,6 +1383,7 @@ describe("the owner comes first while she writes", () => {
     );
     const resumed = lastBlock(request);
     expect(resumed).toContain(String.raw`\"answersSince\":[\"126\"]`);
+    expect(resumed).toContain("They have seen your answers");
     expect(resumed).not.toContain("before you could tell them");
     expect(resumed).toContain("The bakery opens at nine.");
     expect(resumed).toContain("Menu Q77K23");
@@ -1269,7 +1420,16 @@ describe("the owner comes first while she writes", () => {
   });
 
   test("a private chat answer stays out of the resumed writing turn", async () => {
-    const { work, desk, goOn, open, turns } = await writing({}, true);
+    const judged: string[] = [];
+    const { work, desk, goOn, open, turns } = await writing(
+      {
+        judgeJob: async ({ said }) => {
+          judged.push(...said);
+          return { told: false, stands: "done" };
+        },
+      },
+      true,
+    );
     work.follow([{ says: "Marzipan submarine." }, writes("The bakery opens at nine.")]);
     desk.socket.send({
       ...task("mac", desk.socket.epoch, "next", "What did I ask you to remember?"),
@@ -1287,7 +1447,9 @@ describe("the owner comes first while she writes", () => {
     const resumed = lastBlock(turns()[1]!.text);
     expect(resumed).toContain("The owner cannot see these background blocks.");
     expect(resumed).not.toContain("answersSince");
+    expect(resumed).not.toContain("They have seen your answers");
     expect(resumed).not.toContain("Marzipan submarine.");
+    expect(judged).toEqual([]);
   });
 
   test("a typed request reaches its own lane while the writing thread is still waiting for a reply", async () => {
@@ -1606,10 +1768,11 @@ function alone(isHeld = false, opens = true) {
     turns: () => turns,
     onCall,
     /** Work ends, by default on the Mac. Another session has its own outcome in `settled`. */
-    ends(sessionId = "mac", outcome = "At nine.") {
+    ends(sessionId = "mac", outcome = "At nine.", toldInChat?: () => Promise<boolean>) {
       let isUntold = true;
       posts.offer({
         id: sessionId === "mac" ? "job" : sessionId,
+        ...(toldInChat && { toldInChat }),
         sessionId,
         about: "When does the bakery open?",
         status: "finished",
@@ -1653,6 +1816,22 @@ const endOf = (lastPromptId: string): OperatorEvent => ({
 });
 
 describe("one turn, without a daemon", () => {
+  test("a late verdict cannot settle a changed result or hold the operator", async () => {
+    const { ends, turn, settled, posts, turns } = alone();
+    const verdict = Promise.withResolvers<boolean>();
+    ends("mac", "At nine.", () => verdict.promise);
+    expect(turns()).toBe(0);
+    ends("mac", "At ten.");
+    await until(() => turn() !== undefined);
+    verdict.resolve(true);
+    await verdict.promise;
+    expect(settled).toEqual([]);
+    expect(turns()).toBe(1);
+    posts.takes(endOf(turn()!.commandId));
+    await until(() => settled.length > 0);
+    expect(settled).toEqual(["alert"]);
+  });
+
   test("goes on when earlier work of its thread reports its end", async () => {
     const { posts, posted, settled, commandId, writes: write } = await begunAlone();
     expect(posts.takes(endOf("earlier"))).toBeTrue();

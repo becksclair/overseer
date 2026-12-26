@@ -80,7 +80,10 @@ export interface ControlPrompts {
     /** What in the summary was left for her to deal with, and answers nothing for them. */
     leftToHer?: readonly string[];
   }) => string;
-  /** What a request has verifiably done, although it goes on. She is not to speak because of it. */
+  /**
+   * What a request has verifiably done or was refused, although it goes on. She is not to speak
+   * because of it.
+   */
   readonly workDoneBrief: (done: DoneThing) => string;
   /** The same once the request has ended, as something that they are to hear. */
   readonly doneFact: (done: DoneThing) => string;
@@ -294,13 +297,13 @@ export const nameOfDone = (done: DoneThing) => {
     case "reminder":
       return done.reminder.title;
     case "rule":
-      return done.text;
+      return done.text ?? "";
     case "thread":
       return done.title ?? done.id;
   }
 };
 
-function doneInWords(done: DoneThing, name: string) {
+function doneInWords(done: Exclude<DoneThing, { did: "refused" }>, name: string) {
   switch (done.kind) {
     case "reminder": {
       const { did, reminder } = done;
@@ -464,12 +467,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         const unshown = "They have not been shown this.";
         switch (state) {
           case "not_run":
-            return `Not sent: ${subject}. The owner had asked for exactly it, but it never reached the plugin. ${unshown} If they want another try, you can have a card put up for it.${say}`;
+            return `${sendsMessage ? "Not sent" : "Not done"}: ${subject}. The owner had asked for exactly it, but it never reached the plugin. ${unshown}${sendsMessage ? " If they want another try, you can have a card put up for it." : ""}${say}`;
           case "refused":
             return `The plugin answered with an error: ${subject}. ${why} ${unshown} What the plugin said is in the task's result.${say}`;
           case "unreadable":
           case "unknown":
-            return `Nobody knows whether it was sent: ${subject}. ${why} ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."} ${unshown} It is not tried again by itself, it could happen twice.${say}`;
+            return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}: ${subject}. ${why} ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."} ${unshown} It is not tried again by itself, it could happen twice.${say}`;
           default:
             return `The plugin has answered: ${subject}. ${why} What it said is in the task's result.`;
         }
@@ -532,10 +535,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     return `${forHer}${what} ${became}${left}`;
   },
   workDoneBrief: (done) =>
-    withQuotedNames(
-      ["", nameOfDone(done)],
-      (_, name) =>
-        `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
+    withQuotedNames(["", nameOfDone(done)], (_, name) =>
+      done.did === "refused"
+        ? `Refused for certain, while the request that it belongs to was still going on: ${done.text === undefined ? "a new standing rule, which is not saved" : `a change to the standing rule ${name}, which stays as it is`}. That is how it stands, even if the result of that request says otherwise. If it is saved after all, you are told here.`
+        : `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
     ),
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Done: ${doneInWords(done, name)}.`),
