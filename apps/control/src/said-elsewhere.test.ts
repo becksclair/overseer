@@ -28,6 +28,7 @@ import {
   SAID_BYTES,
 } from "./said-elsewhere.ts";
 import { clearTurn, recordSources } from "./source-labels.ts";
+import { WorkerResultStore } from "./worker-results.ts";
 
 const MAC = "mac";
 const PHONE = "phone";
@@ -229,6 +230,46 @@ test("a request without an answer says so, and how it ended follows", () => {
   recordTaskSources(ledger.database, PHONE, print, []);
   append(ledger, PHONE, { type: "TaskCompleted", payload: {}, taskId: print });
   expect(mac.lines().slice(1)).toEqual(["15:00 You: The map is printed."]);
+  expect(mac.ask()?.text ?? "").toBe("");
+  expect(mac.ask()).toBeUndefined();
+});
+
+test("a request whose worker goes on after it failed is told again only if there is news", () => {
+  const taskId = "task-ferry";
+  append(ledger, PHONE, {
+    type: "TaskAccepted",
+    payload: { title: "Ferry", submission: { text: "Book the ferry", attachments: [] } },
+    taskId,
+    source: "system",
+  });
+  const mac = threadOf(MAC);
+  expect(mac.ask()!.text).toContain("still being worked on");
+
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  const { agentId } = ledger.subagents.create({
+    agentId: "ag_ferry",
+    voiceSessionId: PHONE,
+    threadGeneration: 1,
+    agentType: "plugin",
+    taskName: "Book the ferry",
+    plugins: ["post"],
+    model: { instanceId: "fixture", model: "fixture", options: [] },
+  });
+  ledger.subagents.updateStatus(agentId, "running");
+  const runs = new WorkerResultStore(ledger.database);
+  const run = runs.begin(ledger.subagents.get(agentId)!, { taskId });
+  append(ledger, PHONE, {
+    type: "TaskFailed",
+    payload: { code: "operator_failed", message: "No answer", retryable: false },
+    taskId,
+  });
+  expect(mac.ask()!.text).toContain("This request failed.");
+  expect(mac.ask()).toBeUndefined();
+
+  const call = { plugin: "post", tool: "book", isError: false, mayChange: true };
+  ledger.subagents.appendEvent(agentId, PHONE, "mcp_call", call);
+  expect(mac.ask()!.text).toContain('the "post" action "book" (answered)');
+  runs.settle(run, "failed");
   expect(mac.ask()?.text ?? "").toBe("");
   expect(mac.ask()).toBeUndefined();
 });

@@ -824,19 +824,18 @@ describe("a request that ended after its worker had sent a file", () => {
   });
 
   test.each(["the card waits", "the call is under way"])(
-    "that failed while %s: elsewhere she hears what came of it later, once",
+    "that failed while %s: elsewhere she hears what became of it, each thing once",
     async (when) => {
       const { tell, ended, work, desk, table, card } = await failsWhile("Ana");
       const answer = work.holdAnswers();
-      if (when === "the call is under way") {
-        desk.approve(card);
-        await until(() => work.received.length > 0);
+      if (when === "the card waits") {
+        const told = await tell(table);
+        expect(told).toContain("The work ended before you had finished it.");
+        expect(told).not.toContain(" approved ");
       }
-      const early = await tell(table);
-      expect(early).toContain("The work ended before you had finished it.");
-      expect(early).not.toMatch(SENT);
-      if (when === "the call is under way") expect(early).toContain("The call is under way.");
-      else desk.approve(card);
+      desk.approve(card);
+      await until(() => work.received.length > 0);
+      expect(await tell(table, "And then?")).toContain("The call is under way.");
       expect(await tell(table, "And now?")).not.toContain("Send this file");
       answer();
       await ended();
@@ -844,6 +843,15 @@ describe("a request that ended after its worker had sent a file", () => {
       expect(await tell(table, "Thanks")).not.toContain("attach");
     },
   );
+
+  test("that failed while a card waits, which is then declined: elsewhere she hears it once", async () => {
+    const { tell, ended, desk, table, card } = await failsWhile("Ana");
+    expect(await tell(table)).toContain("Send this file");
+    desk.approve(card, "deny");
+    await ended();
+    expect(await tell(table, "And now?")).not.toContain("Send this file");
+    expect(await tell(table, "Thanks")).not.toContain("Send this file");
+  });
 });
 
 describe("a draft of another device", () => {

@@ -66,6 +66,8 @@ const heardSchema = z.object({
   spans: z.array(z.tuple([z.number().int().nonnegative(), sequenceSchema])),
   /** Events in them that may have to be told again: see `sortWatched`. */
   open: z.array(sequenceSchema).optional(),
+  /** What was told of the end of those among them that can end otherwise, as a hash. */
+  ends: z.record(z.string(), z.string()).optional(),
   /** Those of earlier prompts that this one told, or that nobody can be told any more. */
   settled: z.array(sequenceSchema).optional(),
 });
@@ -83,14 +85,18 @@ export type SaidMark = z.infer<typeof markSchema>;
  * it is missing here, whatever was told before and after it.
  */
 function readMarks(marks: readonly unknown[]) {
-  const heard = new Map<string, { spans: Span[]; open: Set<number> }>();
+  const heard = new Map<
+    string,
+    { spans: Span[]; open: Set<number>; ends: Record<string, string> }
+  >();
   const settled: [string, number[]][] = [];
   for (const mark of marks)
     for (const [sessionId, next] of Object.entries(markSchema.safeParse(mark).data?.said ?? {})) {
-      const known = heard.get(sessionId) ?? { spans: [], open: new Set() };
+      const known = heard.get(sessionId) ?? { spans: [], open: new Set(), ends: {} };
       heard.set(sessionId, known);
       known.spans.push(...next.spans);
       for (const sequence of next.open ?? []) known.open.add(sequence);
+      Object.assign(known.ends, next.ends);
       settled.push([sessionId, next.settled ?? []]);
     }
   for (const [sessionId, sequences] of settled)
@@ -382,10 +388,10 @@ type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "task
 };
 /**
  * What a thread may have to hear of again, however old it is by then. A request without an end may
- * still fail or be cancelled, and more can be done for one that failed while a worker is still at
- * it. A turn of a call that is kept out, or a reply that is not shown, may only be waiting for the
- * verdict that it was not about a screen. Those are `open`. The ones in `told` can be told now, and
- * all others never will be.
+ * still fail or be cancelled. A turn of a call that is kept out, or a reply that is not shown, may
+ * only be waiting for the verdict that it was not about a screen. Those are `open`. The ones in
+ * `told` can be told now, and all others never will be. A request that failed while a worker is still
+ * at it is both, because more can be done for it.
  */
 function sortWatched(
   database: Database,
@@ -414,10 +420,10 @@ function sortWatched(
     const isRequest = event.type === "TaskAccepted" && event.taskId;
     if (!event.isShared && (isRequest || !event.isPending)) continue;
     const state = isRequest && requestState(database, sessionId, event.taskId!);
-    const isOpen = state
-      ? state === "open" || (event.isWorkedOn && (state === "failed" || state === "stopped"))
-      : !event.isShared || isHidden(event);
-    sorted[isOpen ? "open" : "told"].push(event.sequence);
+    const isOpen = state ? state === "open" : !event.isShared || isHidden(event);
+    if (!isOpen) sorted.told.push(event.sequence);
+    if (isOpen || (event.isWorkedOn && (state === "failed" || state === "stopped")))
+      sorted.open.push(event.sequence);
   }
   return sorted;
 }
@@ -623,6 +629,7 @@ const spanning = (a: Stretch, b: Stretch): Stretch => ({
   to: a.to > b.to ? a.to : b.to,
 });
 
+const hashOf = (note: string) => Bun.hash(note).toString(36);
 const sizeOf = ({ text, note }: Entry) => bytes(text) + bytes(note);
 
 /** Collects messages and keeps the newest that fit. */
@@ -768,7 +775,7 @@ export function readSaidElsewhere(
     const { sessionId } = leg;
     const isOwn = sessionId === readerId;
     if (withoutOwnCalls && isOwn) continue;
-    const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
+    const { spans: known = [], open = new Set<number>(), ends } = heard.get(sessionId) ?? {};
     const gaps = gapsBetween(known, leg);
     const watched = sortWatched(
       database,
@@ -778,17 +785,13 @@ export function readSaidElsewhere(
     );
     for (const sequence of watched.open) open.delete(sequence);
     const settled = [...open];
-    if (gaps.length === 0 && settled.length === 0) continue;
+    if (gaps.length === 0 && settled.length === 0 && watched.told.length === 0) continue;
     const unsettled = gaps.flatMap(
       (gap) =>
         sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), gap).open,
     );
     const spans = [...gaps];
-    said[sessionId] = {
-      spans,
-      ...(unsettled.length > 0 && { open: unsettled }),
-      ...(settled.length > 0 && { settled }),
-    };
+    said[sessionId] = { spans, open: unsettled, ...(settled.length > 0 && { settled }) };
     if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
 
     const read = (turns: SharedTurn[]) => {
@@ -816,6 +819,9 @@ export function readSaidElsewhere(
         const [entry] = read([turn]);
         // The answer to a request is a message of its own, so only another end of it is news.
         if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
+        if (ends?.[sequence] === hashOf(entry.note)) continue;
+        // Should the prompt that told it before be cut, this one still says that it is open.
+        if (watched.open.includes(sequence)) unsettled.push(sequence);
         late.push(
           isOwn && !entry.isSpoken
             ? shorten({ ...entry, place: "Typed in this thread" }, REMINDER_BYTES, moreHere)
@@ -832,6 +838,10 @@ export function readSaidElsewhere(
     ...newest.entries,
     ...late.map((entry) => shorten(entry, limit, moreByPeek)),
   ].toSorted(byTime);
+  for (const { sessionId, sequence, note } of entries) {
+    const mark = said[sessionId]!;
+    if (note && mark.open!.includes(sequence)) (mark.ends ??= {})[sequence] = hashOf(note);
+  }
   if (entries.length === 0) {
     if (isIdle) return;
     return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [] };
