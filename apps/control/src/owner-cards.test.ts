@@ -1,0 +1,63 @@
+import { expect, test } from "bun:test";
+import type { ConversationCard } from "@overseer/protocol";
+import { Ledger } from "./ledger.ts";
+import { OwnerCards } from "./owner-cards.ts";
+
+test("an older app gets the card of a chat message without the warning that it would refuse", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    for (const session of ["mac", "newer", "older"])
+      ledger.startSessionConnection(session, "openai", "desktop");
+    const approvalId = `daemon:plugin:${crypto.randomUUID()}`;
+    const message = {
+      kind: "chat",
+      service: "Messenger",
+      recipient: { kind: "person", name: "Nora" },
+      text: "Thursday works.",
+      attachments: [],
+      hiddenCharacters: false,
+    };
+    const args = { plugin: "messenger", server: "messenger", mcpTool: "send" };
+    const waiting = {
+      sessionId: "mac",
+      connectionEpoch: 1,
+      cardId: approvalId,
+      taskId: "task-1",
+      kind: "action",
+      card: {
+        state: "pending",
+        taskId: "task-1",
+        approvalId,
+        expiresAt: 1,
+        reason: "Synthetic",
+        tool: "plugin_mcp_call",
+        args: {
+          ...args,
+          summary: "(shown as a message)",
+          destructive: true,
+          message: { ...message, mayAlreadyBeSent: true },
+        },
+      },
+    } as ConversationCard;
+    const shown: Record<string, unknown> = {};
+    const listener = (sessionId: string, showsRepeats: boolean) => ({
+      sessionId,
+      connection: {},
+      showsLongCards: true,
+      showsRepeats,
+      send: (sent: string) => void (shown[sessionId] = JSON.parse(sent).open[0].card.args.message),
+    });
+    const cards = new OwnerCards({
+      ledger,
+      conversation: { showsTask: () => true, isHolder: () => true, devices: () => [] } as never,
+      read: () => [waiting],
+      isConnected: () => true,
+      listeners: () => [listener("newer", true), listener("older", false)],
+      onChange() {},
+    });
+    cards.tell(new Set(["mac"]));
+    expect(shown).toEqual({ newer: { ...message, mayAlreadyBeSent: true }, older: message });
+  } finally {
+    ledger.close();
+  }
+});

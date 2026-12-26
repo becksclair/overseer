@@ -67,7 +67,7 @@ async function task(options: Partial<Parameters<typeof createOperatorRuntime>[0]
         .events.flatMap(({ type, payload }) =>
           type === "AssistantTurnFinal" || type === "TaskCompleted" ? [{ type, payload }] : [],
         ),
-    given: () => JSON.stringify(voice.openAiRealtime.outputs),
+    given: () => JSON.stringify(voice.openAiRealtime.outputs.map(({ output }) => output)),
     /** The owner cancels it in the app. */
     cancel() {
       const { events } = ledger.replay("voice-1", 0);
@@ -99,6 +99,7 @@ describe("what the operator leaves for the voice", () => {
       ]);
       expect(run.openAiRealtime.outputs[0]).toMatchObject({
         output: { status: "completed", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
+        notesToHer: [toAnswer],
       });
     } finally {
       await run.close();
@@ -114,6 +115,7 @@ describe("what the operator leaves for the voice", () => {
         output: { status: "partial", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
       });
       expect(run.given()).not.toContain(tag);
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({ notesToHer: [toAnswer] });
     } finally {
       await run.close();
     }
@@ -239,7 +241,7 @@ describe("what the operator leaves for the voice", () => {
     }
   });
 
-  test("reaches her when the work then fails", async () => {
+  test("reaches her when the work then fails, with that of the attempt before it", async () => {
     const run = await task();
     try {
       // The first failure is tried again quietly; the second one is final.
@@ -250,10 +252,47 @@ describe("what the operator leaves for the voice", () => {
       operatorFail(run.operator, "run-2:failed");
       await until(() => run.types().includes("TaskFailed"));
       await until(() => run.given().includes('"status":"failed"'));
-      const { output } = run.openAiRealtime.outputs.at(-1) as { output: { message: string } };
-      expect(output.message).toEndWith(`\n\n${toAnswer}`);
-      // A retry answers the whole request again, so what the failed try wrote is not said.
-      expect(output.message).not.toContain("first try");
+      const last = run.openAiRealtime.outputs.at(-1)!;
+      const { message } = last.output as { message: string };
+      const first = `${controlPrompts("en").leftToVoice}\nA note of the first try.`;
+      expect(message).toEndWith(`\n\n${first}\n\n${note}`);
+      // Only the first stands behind the lead, and the second is known as hers as well.
+      expect(last).toMatchObject({ notesToHer: expect.arrayContaining([first, note]) });
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her once if the failed attempt had told it and the retry fails too", async () => {
+    const run = await task({ partialReplyDelayMs: 0 });
+    try {
+      operatorReply(run.operator, "first", mixed);
+      await until(() => run.given().includes(note));
+      operatorFail(run.operator, "run-1:failed");
+      await until(() => run.operator.actions.length === 2);
+      operatorReply(run.operator, "second", marked(note));
+      operatorFail(run.operator, "run-2:failed");
+      await until(() => run.given().includes('"status":"failed"'));
+      expect(run.given().split(note)).toHaveLength(2);
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her with a reply that is still being judged when the work fails for good", async () => {
+    const verdict = Promise.withResolvers<boolean>();
+    const run = await task({ judgeNarration: () => verdict.promise });
+    try {
+      operatorFail(run.operator, "run-1:failed");
+      await until(() => run.operator.actions.length === 2);
+      operatorReply(run.operator, "second", mixed);
+      operatorFail(run.operator, "run-2:failed");
+      await until(() => run.types().includes("AssistantTurnFinal"));
+      await Bun.sleep(0);
+      verdict.resolve(false);
+      await until(() => run.given().includes('"status":"failed"'));
+      expect(run.given().split("Nora wrote about lunch.")).toHaveLength(2);
+      expect(run.given().split(note)).toHaveLength(2);
     } finally {
       await run.close();
     }

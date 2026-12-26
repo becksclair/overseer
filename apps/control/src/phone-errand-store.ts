@@ -649,14 +649,28 @@ export class PhoneErrandStore {
   listWorkItems(sessionId: string, generation: number) {
     return this.#database
       .query<
-        Pick<PhoneErrandRecord, "errandId" | "goal" | "state" | "createdAt" | "updatedAt">,
+        Pick<PhoneErrandRecord, "errandId" | "goal" | "state" | "createdAt" | "updatedAt"> & {
+          isRehearsal: number;
+        },
         [string, number]
       >(
-        `SELECT errand_id AS errandId, goal, state, created_at AS createdAt, updated_at AS updatedAt
+        `SELECT errand_id AS errandId, goal, state, created_at AS createdAt, updated_at AS updatedAt,
+         json_extract(brief_json, '$.rehearsal') IS NOT NULL AS isRehearsal
        FROM phone_errands WHERE originating_session_id = ?
          AND json_extract(brief_json, '$.originatingGeneration') = ?`,
       )
       .all(sessionId, generation);
+  }
+
+  /** The sessions that asked for an errand which is in one of these states. */
+  sessionsWith(states: readonly PhoneErrandState[]): string[] {
+    return this.#database
+      .query<{ sessionId: string }, [string]>(
+        `SELECT DISTINCT originating_session_id AS sessionId FROM phone_errands
+         WHERE state IN (SELECT value FROM json_each(?)) ORDER BY sessionId`,
+      )
+      .all(JSON.stringify(states))
+      .map(({ sessionId }) => sessionId);
   }
 
   readonly #inboxListeners = new Set<() => void>();

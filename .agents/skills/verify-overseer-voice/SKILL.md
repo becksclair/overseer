@@ -51,7 +51,8 @@ Most of a bill is the same call placed again. Before dialling, ask what changed 
 - **Send one call ahead.** `bun run voice:batch <calls.json> -- <shared options>` dials the rest only
   once both sides of the first call have been heard. The file holds
   `{ "<label>": ["--partner", "<scene>", ...] }`.
-- **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`.
+- **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`. A run
+  without it opens no key file and takes no key from the shell.
   `bun run voice:spend --by purpose` (or `thread`, `branch`, `harness`) shows where the money went.
   `openai` is transcription, text models and clips on top of the voices, `other` is the Brain.
 
@@ -295,6 +296,7 @@ recording for her.
    | What she is told when a hand-off is held back | `NOT_WORK` and `NOT_ASKED` in `packages/provider-openai/src/index.ts`                                                                                                                                                            |
    | Whether a background look-up fires            | `createBackgroundJudge` in `packages/provider-openai/src/intent.ts`                                                                                                                                                              |
    | What a look-up searches and reports           | `quietPrepPrompt` in `apps/control/src/runtime.ts`                                                                                                                                                                               |
+   | Whether they have heard an answer             | `createHeardJudge` in `packages/provider-openai/src/intent.ts` gives the verdict; `judgeInTurn` and `awaitSilence` in `packages/provider-openai/src/index.ts` say what she is told of it                                         |
    | How the facts are framed for her              | `addBackground` in `packages/provider-openai/src/index.ts`                                                                                                                                                                       |
    | The tester did not hit a beat                 | the scene file, not her                                                                                                                                                                                                          |
 

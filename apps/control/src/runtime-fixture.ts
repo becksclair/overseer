@@ -27,7 +27,8 @@ import {
   type VoiceSettings,
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import { createOperatorRuntime } from "./runtime.ts";
+import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
+import type { HeardState, FactReach } from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
@@ -411,6 +412,8 @@ export const openAiCall = (
     }),
   });
 
+type Heard = (states: readonly HeardState[]) => void;
+
 export class FakeOpenAiRealtime {
   waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
@@ -422,6 +425,11 @@ export class FakeOpenAiRealtime {
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
   }[] = [];
+  /** How far each of these has got, by its key. */
+  readonly reached = new Map<string, FactReach>();
+  reachOf(_voiceSessionId: string, key: string) {
+    return this.reached.get(key);
+  }
   noteWatch({
     key,
     brief,
@@ -477,7 +485,11 @@ export class FakeOpenAiRealtime {
     createResponse?: boolean;
     responseInstructions?: string;
     sources?: Sources;
+    request?: string;
+    isPending?: () => boolean;
   }> = [];
+  /** By output, what learns whether the owner has heard it. */
+  readonly heard: (Heard | undefined)[] = [];
   connected = true;
   closed = false;
   providerSessionId = "rtc_voice_1";
@@ -537,9 +549,26 @@ export class FakeOpenAiRealtime {
     output: unknown;
     createResponse?: boolean;
     responseInstructions?: string;
+    beforeTold?: () => void;
+    onHeard?: Heard;
+    onTold?: () => void;
   }): Promise<void> {
     if (!this.connected) throw new Error("unavailable before send");
-    this.outputs.push(input);
+    const { beforeTold, onHeard, onTold: _, ...output } = input;
+    beforeTold?.();
+    this.outputs.push(output);
+    // The gateway follows whatever has words, from the moment she was given it.
+    const { summary, message, reason } = output.output as Record<string, unknown>;
+    const isFollowed = Boolean(summary || message || reason);
+    this.heard.push(isFollowed ? onHeard : undefined);
+    if (isFollowed) onHeard?.([]);
+  }
+
+  looksObserver?: Parameters<
+    NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["setLooksObserver"]>
+  >[0];
+  setLooksObserver(observer: FakeOpenAiRealtime["looksObserver"]) {
+    this.looksObserver = observer;
   }
 
   closeAll(): void {
@@ -670,6 +699,7 @@ export function androidCallTransport(
     control,
     call,
     nextDelivery: () => socket!.type("client.delivery"),
+    send: (command: unknown) => socket!.socket.send(JSON.stringify(command)),
     async dropControl() {
       const live = socket!.socket;
       const closed = new Promise<void>((resolve) =>
@@ -870,6 +900,8 @@ export async function voiceTask(
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
   onRuntime?: (runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>>) => void,
   start: Record<string, unknown> = {},
+  /** Names the app that connects, for requests that have to come from the same one. */
+  clientId?: string,
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
   const operators = options.operators ?? managerFor(operator);
@@ -880,7 +912,10 @@ export async function voiceTask(
     ...options,
   });
   onRuntime?.(runtime);
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const inbox = await Inbox.open(
+    `ws://127.0.0.1:${runtime.port}/v1/control`,
+    clientId ? { "x-client-id": clientId } : undefined,
+  );
   inbox.socket.send(
     JSON.stringify({
       type: "start",

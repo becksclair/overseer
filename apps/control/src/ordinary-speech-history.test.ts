@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
+import { HIDDEN_QUESTION } from "@overseer/provider-openai";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { buildOwnerUncheckedAttemptPrompt } from "./phone-call-prompt.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
@@ -173,8 +174,10 @@ test("words recorded during the next call are read where they were said", async 
       type: "TaskSteer",
       payload: { instruction: "Book it", includeTranscriptTail: true },
     });
-    expect(texts(ledger.taskDispatchForCommand("book")!.transcriptTail!.items)).toEqual(said);
-    expect(texts(ledger.transcriptTailNow("book")!.items)).toEqual(said);
+    // Her "I will." was still kept back when they spoke on, and a request says so in that place.
+    const marked = said.toSpliced(3, 0, HIDDEN_QUESTION);
+    expect(texts(ledger.taskDispatchForCommand("book")!.transcriptTail!.items)).toEqual(marked);
+    expect(texts(ledger.transcriptTailNow("book")!.items)).toEqual(marked);
     expect(texts(readBtwContextSnapshot(ledger.database, sessionId))).toEqual(said);
 
     expect((await timers.through(call("DELETE"))).ok).toBe(true);
@@ -306,6 +309,8 @@ test.each(["and the line hangs up", "and no hang-up follows"])(
 
       lastWords.resolve();
       await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);
+      // Those of a phone call are written a moment after that, once they were checked for secrets.
+      await timers.until(() => spoken().length > 0);
       // They are the caller's, so they are never taken for the owner's own.
       expect(spoken().map(({ ingestionPolicy }) => ingestionPolicy)).toEqual(["exclude"]);
       expect(kept()).toEqual([]);

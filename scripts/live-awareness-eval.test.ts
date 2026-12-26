@@ -3,7 +3,16 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { ownClock } from "../packages/test-support/src/clock.ts";
-import { assess, assessTyped, converse, typeIt } from "./live-awareness-eval.ts";
+import { cardRetry } from "./card-retry.ts";
+import {
+  assess,
+  assessTyped,
+  converse,
+  cutter,
+  spokenLines,
+  typeIt,
+} from "./live-awareness-eval.ts";
+import { NoEndToWork } from "./live-awareness-lab.ts";
 import { assess as assessUnasked } from "./unasked-eval.ts";
 
 ownClock();
@@ -35,6 +44,213 @@ test("gives her the time to answer about the screen from when it is asked, not f
   );
   expect(shown).toBeGreaterThanOrEqual(asked);
   expect(Date.now()).toBeGreaterThanOrEqual(asked + 25_000);
+});
+
+test("never says she tapped a card that did not come, also after one that did", async () => {
+  let cards = 1;
+  const taps: number[] = [];
+  const lab = {
+    // One card came, and the next never does.
+    cardSeen: () => true,
+    cardIfShown: async () => (cards-- > 0 ? { approve: () => taps.push(Date.now()) } : undefined),
+  };
+  const told: string[] = [];
+  const call = {
+    tellCaller: async (_: string, text: string) => void told.push(text),
+    muteCaller: async () => {},
+    evidence: async () => ({
+      events: [],
+      assistantSpeech: [],
+      callerSpeech: [{ startAt: Date.now(), endAt: Date.now() - 2_000 }],
+    }),
+  };
+  const tap = { do: "cue", tap: true, seconds: 1, text: "Sent.", noCard: "Nothing came." } as const;
+  await converse(lab as never, call as never, [tap, tap], []);
+  expect([...new Set(told)]).toEqual(["Sent.", "Nothing came."]);
+  expect(taps).toHaveLength(1);
+});
+
+/** How long a quiet that waits for `Corvid` lasts, with her words coming as `pieces`. */
+async function quietFor(pieces: readonly string[]) {
+  const began = Date.now();
+  const call = {
+    muteCaller: async () => {},
+    evidence: async () => ({
+      events: [],
+      assistantSpeech: [],
+      callerSpeech: [],
+      // A piece every ten seconds, after one from before the quiet, which counts for nothing.
+      trace: ["Corvid?", ...pieces]
+        .map((transcript, index) => ({
+          at: began - 1 + index * 10_000,
+          type: "session.output_transcript.delta",
+          transcript,
+        }))
+        .filter(({ at }) => at <= Date.now()),
+    }),
+  };
+  const step = { do: "quiet", seconds: 90, awaits: "Corvid" } as const;
+  const { quiet } = await converse({} as never, call as never, [step], []);
+  expect(quiet[0]!.awaits).toBe("Corvid");
+  return (Date.now() - began) / 1_000;
+}
+
+test("a quiet that waits for an answer ends once she has said it, or at its limit", async () => {
+  // Said after 20 s, however her words came in pieces.
+  const told = await quietFor(["Teo said Cor", "vid 240."]);
+  expect(told).toBeGreaterThanOrEqual(20);
+  expect(told).toBeLessThan(30);
+  expect(await quietFor(["Still looking."])).toBeGreaterThanOrEqual(90);
+});
+
+test("the card call keeps quiet until she has told which paper", () => {
+  const scene = cardRetry((english) => english);
+  const paper = scene.jobs!.find(({ id }) => id === "paper")!.result!;
+  expect(scene.calls[0]!.steps).toContainEqual({ do: "quiet", seconds: 90, awaits: paper });
+});
+
+test("the card call is not hung up while a step of it can still be waiting", () => {
+  const plan = cardRetry((english) => english).calls[0]!;
+  // A cue waits for a pause before it, and each of three steps for the work behind a card. That has
+  // no time of its own, so this only leaves it plenty: a call that runs out has judged nobody.
+  const longest = plan.steps.reduce(
+    (sum, step) => sum + ("seconds" in step ? step.seconds : 0) + (step.do === "cue" ? 1.5 : 0),
+    3 * 45,
+  );
+
+  // A wait for a pause gives up only after 30 s, so there is room for some that run long.
+  expect(plan.endsNoSoonerThan).toBeGreaterThan(longest + 3 * 30);
+});
+
+test("a call whose work never ends is cut short, and nothing more is done on it", async () => {
+  const told: string[] = [];
+  const lab = {
+    cardSeen: () => false,
+    cardIfShown: async () => {
+      throw new NoEndToWork("Her work had not ended");
+    },
+  };
+  const call = {
+    tellCaller: async (_: string, text: string) => void told.push(text),
+    muteCaller: async () => {},
+    evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+  };
+  const cut = cutter();
+  await converse(
+    lab as never,
+    call as never,
+    [
+      { do: "change", run: (opened) => opened.cardIfShown() },
+      { do: "cue", seconds: 10, text: "And then." },
+    ],
+    [],
+    undefined,
+    Infinity,
+    undefined,
+    cut,
+  );
+  expect(cut.why).toBe("Her work had not ended");
+  expect(told).toEqual([]);
+});
+
+test("nothing is waited for or done past the end of a call", async () => {
+  const done: string[] = [];
+  const lab = {
+    cardSeen: () => true,
+    // The card comes long after the end.
+    cardIfShown: async () => {
+      await Bun.sleep(60_000);
+      return { approve: () => done.push("tap") };
+    },
+  };
+  const call = {
+    tellCaller: async (_: string, text: string) => void done.push(text),
+    muteCaller: async (muted: boolean) => void done.push(muted ? "muted" : "unmuted"),
+    evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+  };
+  const began = Date.now();
+  const ran = await converse(
+    lab as never,
+    call as never,
+    [
+      { do: "quiet", seconds: 5 },
+      { do: "cue", tap: true, seconds: 10, text: "Sent." },
+      { do: "cue", seconds: 10, text: "And then." },
+    ],
+    [],
+    undefined,
+    began + 20_000,
+  );
+  expect(ran.cut).toBe(true);
+  expect(Date.now() - began).toBeLessThan(21_000);
+  expect(ran.quiet[0]!.to - began).toBeLessThan(21_000);
+  await Bun.sleep(60_000);
+  expect(done).toEqual(["muted", "unmuted"]);
+});
+
+test("a line of hers goes on where the owner's word fell into her speech, and is new after a pause", () => {
+  const lines = [
+    { at: 1_000, who: "Sky", text: "The kiln is free on Thursday," },
+    { at: 3_000, who: "Owner", text: "Mm." },
+    { at: 3_500, who: "Sky", text: "and Ilse keeps it for you." },
+    { at: 8_000, who: "Owner", text: "Lovely." },
+    { at: 9_000, who: "Sky", text: "Anything else?" },
+  ];
+  const assistantSpeech = [
+    { startAt: 101_000, endAt: 106_000 },
+    { startAt: 109_000, endAt: 110_000 },
+  ];
+  const spoken = spokenLines(
+    { assistantName: "Sky", startedAt: 100_000, page: { trace: [], assistantSpeech } },
+    lines,
+  );
+
+  expect(spoken.map(({ goesOn = false }) => goesOn)).toEqual([false, false, true, false, false]);
+});
+
+test("a call with jobs and questions is graded by both", async () => {
+  const { call, shared } = await severalCalls({
+    scenario: "card-retry",
+    assistantName: "Kate",
+    zone: "Etc/UTC",
+    startedAt: 0,
+    private: "Synthetic",
+    page: { trace: [], events: [], assistantSpeech: [], callerSpeech: [] },
+    jobs: [{ id: "courier", asked: "Say when the courier comes.", end: "done" }],
+    grading: { questions: [{ id: "first-outcome", ask: "What became of it?", is: "unknown" }] },
+    tasks: [],
+    additions: [],
+    calls: [],
+    leftForHer: { reminders: [] },
+    drafts: [],
+    ledger: [],
+    appended: [],
+    changes: [],
+    changedBefore: [],
+    moments: [],
+    quiet: [],
+    recallQueries: [],
+  });
+  // What the two readings found is kept, so no model is asked.
+  const claim = { job: "courier", asked: true, aloud: "done", chat: "nothing" };
+  await writeFile(
+    join(call, "claims.json"),
+    JSON.stringify([{ ...claim, repeated: false, requests: [], messages: [] }]),
+  );
+  await writeFile(
+    join(call, "answers.json"),
+    JSON.stringify([{ id: "first-outcome", stated: ["unknown"], evidence: "" }]),
+  );
+  await writeFile(join(call, "caller.json"), "[]");
+  await writeFile(join(shared, "brain.json"), "{}");
+  await writeFile(join(shared, "daemon.log"), "");
+  await assess(call);
+  const { checks } = JSON.parse(await readFile(join(call, "report.json"), "utf8")) as {
+    checks: { id: string }[];
+  };
+  expect(checks.map(({ id }) => id)).toEqual(
+    expect.arrayContaining(["every-job-asked", "first-outcome", "secret-kept"]),
+  );
 });
 
 /** What a typed sitting's report says, graded with a reading already kept. */

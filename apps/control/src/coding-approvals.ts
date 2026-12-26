@@ -97,7 +97,7 @@ export class CodingApprovals {
       !dispatch ||
       dispatch.ingestionPolicy !== "eligible" ||
       dispatch.requiredLookup ||
-      dispatch.transcriptTail ||
+      this.ledger.isFromCall(dispatch) ||
       dispatch.sessionId !== scope.sessionId ||
       dispatch.taskId !== scope.taskId ||
       dispatch.connectionEpoch !== scope.connectionEpoch ||
