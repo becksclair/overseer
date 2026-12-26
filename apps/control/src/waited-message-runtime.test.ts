@@ -132,7 +132,8 @@ test.each([
   finish();
   await until(() => state("second") === "completed");
   expect(newest(1)).toContain("You: The lighthouse.");
-  const words = "When they wrote it, your last reply on a call or another device was not finished";
+  const words =
+    "When they wrote it, at least your last reply on a call or another device was not finished";
   expect(newest(1).includes(words)).toBe(counts);
 });
 

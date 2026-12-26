@@ -23,7 +23,8 @@ const answeredHere = (database: Database, sessionId: string, asked: number) => {
 /**
  * How many replies this thread is told of came since then, on calls and on other devices. The result
  * of a request from a call can be written and spoken, so of each call the larger number counts, and
- * of one here only what is more than the results that count here already.
+ * of one here only what is more than the results that count here already. Nothing says which words
+ * told which result, so a count with a call in it is not `isExact`.
  */
 function countElsewhere(
   database: Database,
@@ -32,7 +33,7 @@ function countElsewhere(
   here: ReadonlySet<string>,
 ) {
   const conversationId = conversationOf(database, readerId);
-  if (conversationId === undefined) return 0;
+  if (conversationId === undefined) return { count: 0, isExact: true };
   const replies = database
     .query<
       { sessionId: string; sequence: number; eventId: string; at: string; task: string | null },
@@ -84,7 +85,7 @@ function countElsewhere(
       count + (isHere ? Math.max(0, spoken - written.size) : Math.max(spoken, written.size)),
     0,
   );
-  return typed.size + onCalls;
+  return { count: typed.size + onCalls, isExact: onCalls === 0 };
 }
 
 /** The owner's words that no model is shown and that followed this request before other words did. */
@@ -98,7 +99,10 @@ function hiddenAfterTurn(database: Database, sessionId: string, asked: { sequenc
   return [];
 }
 
-const last = (count: number) => (count === 1 ? "your last reply" : `your last ${count} replies`);
+const last = (count: number, isExact = true) =>
+  count === 1
+    ? `${isExact ? "" : "at least "}your last reply`
+    : `${isExact ? "" : "about "}your last ${count} replies`;
 
 /**
  * For a message that the owner typed and that had to wait: when they wrote it, and which replies
@@ -122,13 +126,16 @@ export function describeWait(
   if (!asked) return;
   const answered = answeredHere(database, sessionId, asked.sequence);
   const here = answered.size;
-  const elsewhere = withElsewhere ? countElsewhere(database, sessionId, createdAt, answered) : 0;
+  const elsewhere = withElsewhere
+    ? countElsewhere(database, sessionId, createdAt, answered)
+    : { count: 0, isExact: true };
   const hidden = hiddenAfterTurn(database, sessionId, asked);
-  const count = here + elsewhere;
+  const count = here + elsewhere.count;
   if (count === 0 && hidden.length === 0) return;
   const replies = [
     here > 0 && `${last(here)} here`,
-    elsewhere > 0 && `${last(elsewhere)} on a call or another device`,
+    elsewhere.count > 0 &&
+      `${last(elsewhere.count, elsewhere.isExact)} on a call or another device`,
   ];
   const clock = clockIn(timeZone);
   const missing = `When they wrote it, ${replies.filter(Boolean).join(" and ")} ${count === 1 ? "was" : "were"} not finished yet.`;

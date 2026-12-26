@@ -92,13 +92,22 @@ test("one reply counts once: a job with two messages, and a result written and s
     payload: { turnId: "more", text: "And the green one." },
     taskId,
   });
-  expect(wait()).toContain("your last reply on a call or another device was");
+  expect(wait()).toContain("When they wrote it, your last reply on a call or another device was");
+  exchange(ledger, PHONE, "And the brushes?", "In the garage.");
+  expect(wait()).toContain("it, your last 2 replies on a call or another device were");
 
   delegated(PHONE, "there", "Where is the ladder?", "In the shed.");
   say(PHONE, "there", "It is in the shed.");
-  expect(wait()).toContain("your last 2 replies on a call or another device were");
+  expect(wait()).toContain("about your last 3 replies on a call or another device were");
   say(PHONE, "there", "Shall I write that down?");
-  expect(wait()).toContain("your last 3 replies on a call or another device were");
+  expect(wait()).toContain("about your last 4 replies on a call or another device were");
+});
+
+test("a single reply on a call is at least one, as nothing says which result it told", () => {
+  const wait = type();
+  at("14:05");
+  say(PHONE, "there", "It is in the shed.");
+  expect(wait()).toContain("at least your last reply on a call or another device was not finished");
 });
 
 test("a result of a call in the same session counts once as well", () => {
