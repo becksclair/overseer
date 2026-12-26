@@ -20,8 +20,11 @@ export const REHEARSAL_MODEL = "gpt-6-luna";
 const WORDS_PER_SECOND = 3;
 /** The breath before an answer. */
 const ANSWER_AFTER_MS = 600;
-/** GPT-Live goes on standby after this long, as the daemon asks it to. */
-const STANDBY_AFTER_MS = 12_000;
+/**
+ * GPT-Live goes on standby after this long, as the daemon asks it to, and never while a handoff is
+ * open (docs/spikes/live-standby-2026-12-14.md).
+ */
+export const STANDBY_AFTER_MS = 12_000;
 /** Two models can say goodbye forever. */
 const MAX_TURNS = 150;
 
@@ -226,6 +229,8 @@ class Session {
   private thinking = false;
   private due = false;
   private turns = 0;
+  /** The handoffs that nothing has concluded yet. */
+  private readonly handoffs = new Set<string>();
   private paused = false;
   private activeAt = Date.now();
   private standby: Timer;
@@ -244,7 +249,8 @@ class Session {
         });
     }
     this.standby = setInterval(() => {
-      if (!this.paused && !this.thinking && Date.now() - this.activeAt > STANDBY_AFTER_MS) {
+      if (this.paused || this.thinking || this.handoffs.size) return;
+      if (Date.now() - this.activeAt > STANDBY_AFTER_MS) {
         this.paused = true;
         this.emit({ type: "session.paused" });
       }
@@ -296,7 +302,11 @@ class Session {
   }
 
   receive(raw: string) {
-    const event = JSON.parse(raw) as Event & { content?: string; event_id?: string };
+    const event = JSON.parse(raw) as Event & {
+      content?: string;
+      event_id?: string;
+      delegation_id?: string | null;
+    };
     if (event.type === "session.close") return this.close();
     const kind = /^session\.(thinking|instructions|commentary)\.append$/u.exec(event.type)?.[1];
     if (!kind || typeof event.content !== "string") return;
@@ -315,6 +325,8 @@ class Session {
       end_ms: at + 200,
     });
     if (kind === "commentary") {
+      // Only what is said for a handoff concludes it. A note about it does not.
+      if (event.delegation_id) this.handoffs.delete(event.delegation_id);
       this.wake();
       void this.answer();
     }
@@ -360,6 +372,7 @@ class Session {
           continue;
         if (reply.hand_over && this.role === "assistant") {
           const id = `item_${crypto.randomUUID().replaceAll("-", "")}`;
+          this.handoffs.add(id);
           this.emit({
             type: "session.delegation.created",
             offset_ms: Date.now() - this.startedAt,

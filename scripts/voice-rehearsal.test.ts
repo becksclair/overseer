@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import {
   createReader,
@@ -8,7 +9,12 @@ import {
   type Role,
 } from "./voice-rehearsal.ts";
 
-type Event = { type: string; delta?: string; client_event_id?: string };
+type Event = {
+  type: string;
+  delta?: string;
+  client_event_id?: string;
+  delegation?: { id: string };
+};
 const closers: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const close of closers.splice(0).toReversed()) await close();
@@ -258,4 +264,36 @@ test("the page hears of what she was told before its channel opened", async () =
   const [started, appended] = emitted();
   expect(started).toContain("session.started");
   expect(appended).toContain("early");
+});
+
+test("the line stays awake while a handoff is open, and goes to standby once it is concluded", async () => {
+  using clock = stoppedClock();
+  const { line, connect } = await openLine(async (_, history) =>
+    history.at(-1)?.role === "user" ? says("", true) : says(""),
+  );
+  const assistant = await connect("assistant");
+  const count = (type: string) => assistant.events.filter((event) => event.type === type).length;
+  assistant.pickUp();
+  await clock.through(line.callerSays("Check the build"));
+  await clock.until(() => count("session.delegation.created"));
+  const { id } = assistant.events.find(({ delegation }) => delegation)!.delegation!;
+  await clock.pass(20_000);
+  expect(count("session.paused")).toBe(0);
+
+  // Neither a note about it nor something said meanwhile concludes it.
+  const append = async (kind: string, delegation_id: string | null) => {
+    const before = count(`session.${kind}.appended`);
+    assistant.send({ type: `session.${kind}.append`, delegation_id, content: "Still building" });
+    await clock.until(() => count(`session.${kind}.appended`) > before);
+  };
+  await append("thinking", id);
+  await append("commentary", null);
+  await clock.pass(20_000);
+  expect(count("session.paused")).toBe(0);
+
+  await append("commentary", id);
+  await clock.pass(11_000);
+  expect(count("session.paused")).toBe(0);
+  await clock.pass(3_000);
+  await clock.until(() => count("session.paused"));
 });
