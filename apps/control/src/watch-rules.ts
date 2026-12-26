@@ -323,7 +323,8 @@ export class WatchRulesBroker {
       this.store.recordEvent(
         record,
         this.now(),
-        this.coalesceWindowMs,
+        // Each of these is a request or an end of its own, and T3 is asked for it only once.
+        isFreeT3WatchEvent(record) ? 0 : this.coalesceWindowMs,
         unread,
         this.maxUnread,
         token,

@@ -1,4 +1,9 @@
-import { OpenAiLiveGateway, type LiveGatewayOptions } from "@overseer/provider-openai";
+import {
+  createWatchTriage,
+  OpenAiLiveGateway,
+  type LiveGatewayOptions,
+} from "@overseer/provider-openai";
+import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
@@ -8,6 +13,8 @@ import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { type FakeOperator, managerFor, resetCommand } from "./runtime-fixture.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
+
+const ADMIN_TOKEN = "admin-token";
 
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */
 export async function conversation({
@@ -21,6 +28,7 @@ export async function conversation({
   operator,
   isCoding = false,
   liveContext,
+  t3Inspector,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -39,6 +47,8 @@ export async function conversation({
   isCoding?: boolean;
   /** What the owner's own calls start with besides the conversation. */
   liveContext?: LiveContextFixture;
+  /** What T3 Code shows of the threads that `watch` names. */
+  t3Inspector?: T3ReadOnlyInspector;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -92,6 +102,11 @@ export async function conversation({
     operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
     ...(liveContext && { liveContextFixture: liveContext }),
+    ...(t3Inspector && {
+      t3Inspector,
+      triageWatchEvent: createWatchTriage({ apiKey: "synthetic" }),
+      adminToken: ADMIN_TOKEN,
+    }),
     // Her own hang-up ends the call at the provider, as in the daemon.
     phoneCallControl: {
       endCall: async ({ sessionId }) => void gateway.closeCall(sessionId),
@@ -136,6 +151,16 @@ export async function conversation({
         ...extra,
       }),
     });
+  /** The owner has a coding thread watched, or no longer. */
+  const watch = async (threadId: string, on = true) => {
+    const url = `http://127.0.0.1:${runtime.port}/v1/t3/watches`;
+    const response = await fetch(on ? url : `${url}/${encodeURIComponent(threadId)}`, {
+      method: on ? "POST" : "DELETE",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      ...(on && { body: JSON.stringify({ threadId }) }),
+    });
+    if (!response.ok) throw new Error(await response.text());
+  };
   const say = (role: "input" | "output", delta: string, start_ms: number) =>
     receive(
       JSON.stringify({
@@ -202,6 +227,7 @@ export async function conversation({
     call,
     reconnect,
     say,
+    watch,
     end,
     compact,
     kept,

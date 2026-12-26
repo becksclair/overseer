@@ -7088,11 +7088,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onError: (error) => options.onError?.(error),
       deliverNudge: (event) => {
         const content = event.title ? `${event.title}: ${event.summary}` : event.summary;
-        const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
+        // Requests of one thread wait side by side. One that was answered is no longer told.
+        const isRequest = event.source === "t3" && t3Watcher?.isOpen(event.eventId);
+        const key = isRequest
+          ? `t3:${Bun.hash(event.eventId)}`
+          : `${event.source}:${event.subjectId || event.title || event.kind}`;
+        const told = isRequest ? () => (t3Watcher?.isOpen(event.eventId) ? content : "") : content;
         let queuedOnCall = false;
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
-          if (nudgeOwner(voiceSessionId, conn, { content, key, sources: watchSources(event) }))
+          if (
+            nudgeOwner(voiceSessionId, conn, { content: told, key, sources: watchSources(event) })
+          )
             queuedOnCall = true;
         }
         return queuedOnCall;
@@ -7120,7 +7127,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     });
   const { t3Inspector } = options;
-  const t3Watcher =
+  const t3Watcher: T3ThreadWatcher | undefined =
     options.t3Watcher ??
     (t3Inspector
       ? new T3ThreadWatcher({
