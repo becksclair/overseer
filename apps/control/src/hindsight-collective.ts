@@ -49,7 +49,18 @@ const recalled = z.object({
   domains: z.array(z.string()),
   truncated: z.boolean().optional(),
   omitted: z.array(z.object({ count: z.number().int().nonnegative() })).optional(),
-  items: z.array(z.object({ text: z.string(), domain: z.string(), owner: z.string().nullable() })),
+  items: z.array(
+    z.object({
+      text: z.string(),
+      domain: z.string(),
+      owner: z.string().nullable(),
+      claim_id: z.string().nullish(),
+      derivation: z.string().nullish(),
+      /** When the newest of its sources was said. */
+      mentioned_at: z.string().nullish(),
+      source_fact_ids: z.array(z.string()).nullish(),
+    }),
+  ),
 });
 const accepted = z.object({
   bank_id: z.string(),
@@ -135,8 +146,16 @@ type Shown = {
 
 // Verbatim claims can include Collective's store._envelope. Its byline and
 // record are untrusted presentation data, never evidence of authority.
-function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: string): Shown {
-  if (!item.text.startsWith("SOURCE PROVENANCE\n")) return { claim: item };
+function displayClaim(found: z.infer<typeof recalled>["items"][number], peer: string): Shown {
+  const item = { text: found.text, domain: found.domain, owner: found.owner };
+  if (!item.text.startsWith("SOURCE PROVENANCE\n"))
+    return {
+      claim: {
+        ...item,
+        ...(found.derivation === "consolidated_observation" && { derived: true }),
+        ...(found.mentioned_at && { eventTime: found.mentioned_at }),
+      },
+    };
   const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
   if (!header) throw unavailable();
   let record: Record<string, unknown>;
@@ -378,33 +397,26 @@ export class CollectiveMemory {
     return (await this.#verify("companion", signal)).private_only;
   }
 
-  async recall(
-    input: unknown,
-    canDispatch?: () => boolean,
-    cancelled?: AbortSignal,
-    limit = recallLimit,
-  ) {
+  async recall(input: unknown, canDispatch?: () => boolean, cancelled?: AbortSignal) {
     const request = this.recallInput.safeParse(input).data;
-    if (!request || !Number.isInteger(limit) || limit < 1 || limit > recallLimit)
-      throw unavailable();
+    if (!request) throw unavailable();
     const signal = AbortSignal.any([
       this.#lifetime.signal,
       AbortSignal.timeout(70_000),
       ...(cancelled ? [cancelled] : []),
     ]);
     const active = () => !signal.aborted && (!canDispatch || canDispatch());
-    const read = (count: number) => {
+    const read = (limit: number) => {
       if (!active()) throw unavailable();
-      return this.#request("companion", "/recall", signal, { query: request.query, limit: count });
+      return this.#request("companion", "/recall", signal, { query: request.query, limit });
     };
     let reply: unknown;
     let reduced = false;
     try {
-      reply = await read(limit);
+      reply = await read(recallLimit);
     } catch (error) {
       // Only a measured overflow on the read can retry, within the original deadline.
-      if (!(error instanceof HindsightReplyTooLarge) || limit <= reducedRecallLimit || !active())
-        throw error;
+      if (!(error instanceof HindsightReplyTooLarge) || !active()) throw error;
       reduced = true;
       reply = await read(reducedRecallLimit);
     }
@@ -430,11 +442,22 @@ export class CollectiveMemory {
     const shown = result.items.map((item) => displayClaim(item, peer));
     const spoken = this.receipts?.spoken(shown.flatMap(({ saved }) => saved ?? []));
     for (const { claim, saved } of shown) if (saved && spoken?.has(saved.id)) claim.heard = true;
+    const claims = shown.map(({ claim }) => claim);
+    const byId = new Map(result.items.map(({ claim_id }, index) => [claim_id, claims[index]!]));
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
-      results: shown.map(({ claim }) => claim),
-      truncated: reduced || (result.truncated ?? result.items.length >= limit),
+      results: claims,
+      /** The same with each summary of a single result replaced by that result. */
+      distinct: [
+        ...new Set(
+          result.items.map(({ source_fact_ids: from }, index) => {
+            const only = from?.length === 1 ? byId.get(from[0]!) : undefined;
+            return only ?? claims[index]!;
+          }),
+        ),
+      ],
+      truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
       omitted: result.omitted?.reduce((total, entry) => total + entry.count, 0) ?? 0,
       privateOnly: !result.domains.includes("shared"),
     };

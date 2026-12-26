@@ -730,7 +730,10 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
     bank_id: bank,
     viewer: own.owner,
     domains: [own.domain],
-    items: texts.map((text) => ({ ...own, text })),
+    items: texts.map((text): typeof own & { text: string } & Record<string, unknown> => ({
+      ...own,
+      text,
+    })),
     truncated: false,
     omitted: [] as { count: number; code: string }[],
   };
@@ -761,13 +764,12 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
   return { memory, calls, response, hooks, requests };
 }
 
-test("background reads request only the needed results with a direct companion grant", async () => {
+test("background reads request everything with a direct companion grant", async () => {
   using source = setup();
   const { memory, requests, calls, response } = recallFixture(source, ["One", "Two", "Three"]);
-  expect(await memory.recallBackground(query, { limit: 2 })).toEqual([
-    { domain: own.domain, text: "One" },
-    { domain: own.domain, text: "Two" },
-  ]);
+  expect(await memory.recallBackground(query)).toEqual(
+    ["One", "Two", "Three"].map((text) => ({ domain: own.domain, text })),
+  );
   response.bank_id = "other";
   await expect(memory.recallBackground(query)).rejects.toThrow();
   response.bank_id = bank;
@@ -779,11 +781,7 @@ test("background reads request only the needed results with a direct companion g
       token: "Bearer synthetic-read",
     })),
   );
-  expect(calls).toEqual([
-    { query, limit: 2 },
-    { query, limit: 10 },
-    { query, limit: 10 },
-  ]);
+  expect(calls).toEqual(Array.from({ length: 3 }, () => ({ query, limit: 40 })));
   await memory.close();
 });
 
@@ -1036,6 +1034,65 @@ test("verbatim recall keeps dates and attribution without internal identifiers",
     },
   });
   expect(JSON.stringify(result)).not.toContain("synthetic-");
+  await memory.close();
+});
+
+const at = (day: number) => `2026-03-0${day}T10:00:00+00:00`;
+
+test("a correction that ranks low reaches a call, and summaries of a single result do not displace it", async () => {
+  using source = setup();
+  const { memory, response, calls } = recallFixture(source, []);
+  const said = (id: string, text: string, event_time: string) => ({
+    ...own,
+    claim_id: id,
+    derivation: "extracted_fact",
+    mentioned_at: event_time,
+    source_fact_ids: [],
+    text: envelope(text, { author: "bex", event_time }),
+  });
+  const summary = (id: string, text: string, mentioned_at: string, ...from: string[]) => ({
+    ...own,
+    claim_id: id,
+    derivation: "consolidated_observation",
+    mentioned_at,
+    source_fact_ids: from,
+    text,
+  });
+  response.items = [
+    summary("s1", "Bex's flight is on Tuesday.", at(1), "f1"),
+    summary("s2", "Bex packs a day before a flight.", at(2), "f4", "f5"),
+    ...["f4", "f5", "f6", "f7"].flatMap((id) => [
+      summary("s" + id, `Bex wrote note ${id}.`, at(2), id),
+      said(id, `Note ${id}`, at(2)),
+    ]),
+    said("f1", "My flight is on Tuesday", at(1)),
+    said("f8", "The flight moved to Thursday", at(3)),
+    // Its source was not found, so nothing else here says it.
+    summary("s9", "Bex likes window seats.", at(1), "f9"),
+  ];
+
+  const background = await memory.recallBackground(query);
+  expect(calls).toEqual([{ query, limit: 40 }]);
+  expect(formatHindsightMemories(background, { maxItems: 8, timeZone: "UTC" })).toMatchObject(
+    [
+      "(memory; 2026-03-01 10:00:00) My flight is on Tuesday",
+      "(memory; summary; 2026-03-02 10:00:00) Bex packs a day before a flight.",
+      ...["f4", "f5", "f6", "f7"].map((id) => `(memory; 2026-03-02 10:00:00) Note ${id}`),
+      "(memory; 2026-03-03 10:00:00) The flight moved to Thursday",
+      "(memory; summary; 2026-03-01 10:00:00) Bex likes window seats.",
+    ].map((text) => ({ text })),
+  );
+
+  // Typed chat has room for all of it, in the order of the search.
+  const result = await memory.bind(binding).invoke("memory_recall", { query });
+  if (result.kind !== "recall") throw new Error(result.kind);
+  expect(result.value.results).toHaveLength(response.items.length);
+  expect(result.value.results[0]).toEqual({
+    ...own,
+    text: "Bex's flight is on Tuesday.",
+    derived: true,
+    eventTime: at(1),
+  });
   await memory.close();
 });
 

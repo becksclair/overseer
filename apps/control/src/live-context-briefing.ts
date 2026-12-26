@@ -29,7 +29,7 @@ import {
   type AmbientState,
 } from "./ambient-context.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
-import { mayCorrect } from "./hindsight-recall.ts";
+import { saidLater } from "./hindsight-recall.ts";
 import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-tool.ts";
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import {
@@ -50,7 +50,7 @@ import type { WorkGraphSnapshot } from "./work-graph.ts";
 export const MAX_OWNER_BRIEFING_BYTES = 9_800;
 export const DEFAULT_PRECONNECT_BUDGET_MS = 750;
 /** Nothing waits for a slow source, so this only stops a read that will never finish. */
-const READ_TIMEOUT_MS = 20_000;
+export const READ_TIMEOUT_MS = 20_000;
 /** Lets the local notes, which take a few milliseconds, into the startup of a call that is ready. */
 const LOCAL_NOTES_GRACE_MS = 25;
 const FAST_CACHE_TTL_MS = 60_000;
@@ -427,7 +427,7 @@ export type OwnerBriefingSources = {
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
   recallHindsight?: (
     query: string,
-    options?: { limit?: number; signal?: AbortSignal },
+    options?: { signal?: AbortSignal },
   ) => Promise<readonly HindsightBackgroundItem[]>;
   /** Changes whenever this daemon saves a memory, so an earlier answer is not reused. */
   recallRevision?: () => number;
@@ -777,8 +777,10 @@ function domainPriority(domain?: string): number {
 export function formatHindsightMemories(
   items: readonly HindsightBackgroundItem[],
   options: {
+    /** How many of the best matches count, with those that `exclude` names. */
     maxItems?: number;
     maxBytes?: number;
+    /** What she was told already. */
     exclude?: ReadonlySet<string>;
     locale?: VoiceLocale;
     timeZone?: string;
@@ -787,17 +789,24 @@ export function formatHindsightMemories(
   const maxItems = options.maxItems ?? 10;
   const maxBytes = options.maxBytes ?? 1_800;
   const isEs = options.locale === "es-ES";
-  const ordered = items.toSorted((a, b) => domainPriority(a.domain) - domainPriority(b.domain));
-  const seen = new Set<string>(options.exclude);
-  const kept: (HindsightBackgroundItem & { body: string; domainTag: string })[] = [];
-  const left: HindsightBackgroundItem[] = [];
+  // A search always finds something, so being found says little and only the rank counts.
+  const close = new Map<string, HindsightBackgroundItem & { body: string }>();
+  for (const item of items) {
+    const body = clean(item.text, 190);
+    const fp = normalizeBriefFingerprint(body);
+    const same = close.get(fp);
+    // What the owner said again holds from the last time.
+    if (fp && (same ? saidLater(item, same) : close.size < maxItems))
+      close.set(fp, { ...item, body });
+  }
+  for (const told of options.exclude ?? []) close.delete(told);
+  const ordered = [...close.values()].toSorted(
+    (a, b) => domainPriority(a.domain) - domainPriority(b.domain),
+  );
+  const kept: ((typeof ordered)[number] & { domainTag: string })[] = [];
+  const left: typeof ordered = [];
   let bytes = 0;
   for (const item of ordered) {
-    const body = clean(item.text, 190);
-    if (!body) continue;
-    const fp = normalizeBriefFingerprint(body);
-    if (!fp || seen.has(fp)) continue;
-    seen.add(fp);
     const domainTag = item.domain?.startsWith("relationship:")
       ? isEs
         ? "relación"
@@ -808,13 +817,13 @@ export function formatHindsightMemories(
           : "memory"
         : item.domain || (isEs ? "recuerdo" : "memory");
     // The room is for memories. What a tag adds must not push one out.
-    const size = Buffer.byteLength(`- (${domainTag}) ${body}`) + (kept.length > 0 ? 1 : 0);
-    if (left.length || kept.length >= maxItems || bytes + size > maxBytes) {
+    const size = Buffer.byteLength(`- (${domainTag}) ${item.body}`) + (kept.length > 0 ? 1 : 0);
+    if (left.length || bytes + size > maxBytes) {
       left.push(item);
       continue;
     }
     bytes += size;
-    kept.push({ ...item, body, domainTag });
+    kept.push({ ...item, domainTag });
   }
   return kept.map((item) => {
     const { sources, body, domainTag, eventTime = "" } = item;
@@ -825,6 +834,7 @@ export function formatHindsightMemories(
     const held = kinds(true).filter((kind) => !read.includes(kind));
     const tags = [
       domainTag,
+      item.derived && (isEs ? "resumen" : "summary"),
       item.heard &&
         (isEs ? "oído en una llamada, escrito como sonó" : "heard on a call, spelled by ear"),
       read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,
@@ -841,7 +851,7 @@ export function formatHindsightMemories(
         // To the second, because a correction can follow at once.
         !Number.isNaN(said) &&
           new Date(said).toLocaleString("sv-SE", { timeZone: options.timeZone }),
-        left.some((later) => mayCorrect(later, item)) &&
+        left.some((later) => saidLater(later, item)) &&
           (isEs
             ? "algo que Bex dijo después no cabía aquí"
             : "something Bex said later did not fit here"),
@@ -1631,7 +1641,7 @@ export class LiveContextBriefingBuilder {
     }
     let value: readonly HindsightBackgroundItem[];
     try {
-      value = await recallHindsight(STARTUP_HINDSIGHT_DOSSIER_QUERY, { limit: 12, signal });
+      value = await recallHindsight(STARTUP_HINDSIGHT_DOSSIER_QUERY, { signal });
     } catch (error) {
       if (isCurrent()) throw error;
       return { outcome: "cleared", items: [] };

@@ -1018,6 +1018,77 @@ describe("GPT-Live owner context integration", () => {
   );
 });
 
+test("a memory that takes seconds to find still reaches the call", async () => {
+  const ledger = new Ledger(":memory:");
+  const limits = new Map<AbortSignal, { ms: number; abort: () => void }>();
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const controller = new AbortController();
+    limits.set(controller.signal, { ms, abort: () => controller.abort() });
+    return controller.signal;
+  });
+  const told = Promise.withResolvers<string>();
+  let recalls = 0;
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    openAiRealtime: {
+      createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId: "live_1" }),
+      async waitUntilConnected() {},
+      async sendFunctionOutput() {},
+      closeCall() {},
+      closeAll() {},
+      addBackground: ({ brief }: { brief: string }) => told.resolve(brief),
+    },
+    hindsight: {
+      bind: () => ({
+        tools: [],
+        invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+      }),
+      spoke() {},
+      recallBackground: async (_query, { signal } = {}) => {
+        if (++recalls === 1) return [];
+        // The slowest answer that was measured took 5.9 seconds.
+        const limit = limits.get(signal!)!;
+        if (limit.ms <= 6_000) limit.abort();
+        if (signal!.aborted) told.resolve("The search was given up");
+        signal!.throwIfAborted();
+        return [{ text: "Sara moved to Lisbon last autumn.", domain: "relationship:kate" }];
+      },
+    },
+  });
+  try {
+    const socket = await openSocket(runtime.port!, {
+      type: "start",
+      sessionId: "sess-slow",
+      provider: "openai",
+      owner: "desktop",
+    });
+    await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "sess-slow",
+        connectionEpoch: socket.epoch,
+        sdp: "v=0\r\n",
+      }),
+    });
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "sess-slow",
+      providerSessionId: "live_1",
+      providerCallId: "prepare",
+      name: "prepare_context",
+      instruction: "Her: Sara texted from Lisbon!",
+    });
+    expect(await told.promise).toContain("Sara moved to Lisbon");
+    socket.close();
+  } finally {
+    timeout.mockRestore();
+    await runtime.close();
+    ledger.close();
+  }
+});
+
 test.each(["failed", "empty", "found"] as const)(
   "Analysis records a recall during the call as %s",
   async (status) => {

@@ -14,17 +14,19 @@ export type Claim = {
   sourceAuthor?: string;
   eventTime?: string;
   timeKind?: string;
+  /** The memory service wrote it from what was said. Its time is that of the newest source. */
+  derived?: true;
   /** Said on a call and written down by speech recognition. */
   heard?: true;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
-type Dated = Pick<Claim, "sourceRole" | "eventTime" | "heard">;
+type Dated = Pick<Claim, "sourceRole" | "eventTime">;
 const saidAt = ({ eventTime = "" }: Dated) => Date.parse(eventTime);
 
-/** Whether this is what the owner said later, which can correct a name that was only heard. */
-export const mayCorrect = (later: Dated, heard: Dated) =>
-  heard.heard === true && later.sourceRole === "user" && saidAt(later) > saidAt(heard);
+/** Whether the owner said this after something else, which it can then correct. */
+export const saidLater = (later: Dated, than: Dated) =>
+  later.sourceRole === "user" && saidAt(later) > saidAt(than);
 
 type Snapshot = {
   results: Claim[];
@@ -164,7 +166,9 @@ export class RecallPages {
     if (index < claims.length) {
       this.#pending.set(next, { query, snapshot, index, offset });
       const left = claims.slice(index);
-      const isCorrectable = results.some((heard) => left.some((later) => mayCorrect(later, heard)));
+      const isCorrectable = results.some(
+        (claim) => claim.heard && left.some((later) => saidLater(later, claim)),
+      );
       value.page = { ...page, ...(isCorrectable && { ownerSaidLater: true }) };
     } else {
       const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);

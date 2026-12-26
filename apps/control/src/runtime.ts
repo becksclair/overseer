@@ -155,6 +155,7 @@ import {
   LiveContextBriefingBuilder,
   matchFixtureHindsightRecall,
   normalizeBriefFingerprint,
+  READ_TIMEOUT_MS,
   type LiveContextFixture,
   type OwnerBriefingArea,
   type OwnerBriefing,
@@ -11017,19 +11018,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .filter(Boolean);
     const query = (callerLines.slice(-1).join(" ") || conversation).trim().slice(0, 600);
     if (!query || !current()) return;
-    const signal = AbortSignal.timeout(3_000);
+    // She talks on meanwhile, so a slow answer is still worth having.
+    const signal = AbortSignal.timeout(READ_TIMEOUT_MS);
     const grant = recallGrant();
     const recalled: HindsightBackgroundItem[] = [];
     let failed = false;
     if (options.liveContextFixture) {
       recalled.push(...matchFixtureHindsightRecall(options.liveContextFixture, query, 6));
     } else if (options.hindsight?.recallBackground) {
-      const remote = await options.hindsight
-        .recallBackground(query, { limit: 6, signal })
-        .catch(() => {
-          failed = true;
-          return [];
-        });
+      const remote = await options.hindsight.recallBackground(query, { signal }).catch(() => {
+        failed = true;
+        return [];
+      });
       recalled.push(...remote);
     }
     if (!current()) return;
@@ -11047,8 +11047,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(call.voiceSessionId);
     const exclude = new Set<string>(connection?.briefedFingerprints);
     const formatted = formatHindsightMemories(recalled, {
-      maxItems: 4,
-      maxBytes: 700,
+      // A correction can rank a few places below what it corrects.
+      maxItems: 8,
       exclude,
       locale,
       timeZone: connection?.callDevice?.timeZone,
