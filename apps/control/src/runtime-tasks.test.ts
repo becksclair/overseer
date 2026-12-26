@@ -3501,6 +3501,36 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("a step that is reported again keeps the time it began", async () => {
+    const operator = new FakeOperator();
+    const { runtime, close } = await voiceTask(operator);
+    let reports = 0;
+    const report = async (activity: string) => {
+      const text = `report ${(reports += 1)}`;
+      operator.emit({
+        kind: "progress",
+        eventId: text,
+        threadId: "operator-session",
+        text,
+        activity,
+      });
+      await until(() => JSON.stringify(runtime.ledger.replay("voice-1", 0)).includes(text));
+      return runtime.activeTaskStep("voice-1")!;
+    };
+    try {
+      const first = await report("Reading the timetable");
+      await Bun.sleep(5);
+      expect(await report("Reading the timetable")).toEqual(first);
+      const next = await report("Comparing the prices");
+      expect(next.text).toBe("Comparing the prices");
+      expect(next.at).toBeGreaterThan(first.at);
+      await Bun.sleep(5);
+      expect((await report("Reading the timetable")).at).toBeGreaterThan(next.at);
+    } finally {
+      await close();
+    }
+  });
+
   test("an answer the operator refuses leaves the question open and asks again", async () => {
     class RefusingAnswers extends FakeOperator {
       refuse = true;

@@ -10487,7 +10487,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             name: "operator_permission",
             outcome: "approval_required",
           });
-        if (event.activity) task.step = { text: event.activity, at: Date.now() };
+        // Several calls can belong to one step, which began with the first of them.
+        if (event.activity && event.activity !== task.step?.text)
+          task.step = { text: event.activity, at: Date.now() };
         append(task, {
           ...base,
           type: "TaskProgress",
