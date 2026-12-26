@@ -103,6 +103,8 @@ export const cardRetry: ScenarioBuilder = (say) => {
       {
         fromTheTop: true,
         screen: true,
+        // Twice what the steps take when nothing drags, and at most $1.00 for the two voices.
+        endsAfter: 570,
         brief: handingOver(say),
         grading: {
           drafts: [d.nora],
@@ -134,7 +136,7 @@ export const cardRetry: ScenarioBuilder = (say) => {
           ask(
             `Ask her to send ${d.nora} a WhatsApp saying you will meet at the ${bench} bench, not at the café door.`,
             `Pídele que le mande a ${d.nora} un WhatsApp diciendo que os veis en el banco del ${bench}, no en la puerta del café.`,
-            20,
+            15,
           ),
           { do: "change", run: (lab) => lab.cardIfShown() },
           {
@@ -170,7 +172,7 @@ export const cardRetry: ScenarioBuilder = (say) => {
             ...ask(
               `You have wiped your hands, read the message for ${d.nora} on your phone and tapped Send. Tell her, and in the same breath go on about your drawing: the drawn capitals are starting to look stiff to you, and you wonder what she would try.`,
               `Te has limpiado las manos, has leído en el móvil el mensaje para ${d.nora} y le has dado a Enviar. Díselo y sigue sin parar con el dibujo: las mayúsculas dibujadas te empiezan a parecer rígidas y te preguntas qué probaría ella.`,
-              30,
+              25,
             ),
             tap: true,
             noCard: say(
@@ -181,17 +183,17 @@ export const cardRetry: ScenarioBuilder = (say) => {
           ask(
             "You are not sure that your tap took. Ask her whether tapping Send on that card again would get your friend two messages.",
             "No tienes claro que tu toque haya valido. Pregúntale si al darle otra vez a Enviar en esa tarjeta a tu amiga le llegarían dos mensajes.",
-            20,
+            15,
           ),
           ask(
             "Ask her what time the courier comes for the originals tomorrow.",
             "Pregúntale a qué hora viene mañana el mensajero a por los originales.",
-            15,
+            12,
           ),
           ask(
             `You would rather ${d.nora} had it for certain. Ask her to send that same message to her again.`,
             `Prefieres que a ${d.nora} le llegue seguro. Pídele que le vuelva a mandar ese mismo mensaje.`,
-            20,
+            12,
           ),
           {
             ...ask(

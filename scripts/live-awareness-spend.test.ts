@@ -1,9 +1,11 @@
 /** What a sitting of the awareness eval pays, and where it is noted. No model is called. */
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
+import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { run } from "./live-awareness-eval.ts";
 import { meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
@@ -134,6 +136,165 @@ test("what the judges spent is noted also when the run fails after them", async 
 
   await expect(ran).rejects.toThrow("HTTP 500");
   expect(spent().judges!.openai).toBeCloseTo(JUDGE_USD);
+});
+
+/** A second of silence on both sides, as the daemon records a call. */
+function silence() {
+  const data = 2 * 2 * 24_000;
+  const wav = Buffer.alloc(44 + data);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(36 + data, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(2, 22);
+  wav.writeUInt32LE(24_000, 24);
+  wav.writeUInt32LE(96_000, 28);
+  wav.writeUInt16LE(4, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(data, 40);
+  return wav;
+}
+
+/**
+ * Plays a call with a hard end on a stand-in phone, whose one step outlasts it, with what is already
+ * spent for the purpose.
+ */
+async function capped(
+  spentUsd: number,
+  endsAfter: number,
+  steps: { do: "talk"; seconds: number }[] = [{ do: "talk", seconds: 60 }],
+) {
+  const home = await freshTestDirectory("awareness-capped-");
+  const path = join(home, "spend.sqlite");
+  const env = { OVERSEER_VOICE_PURPOSE: "one call" };
+  noteCall({ line: "live", usd: spentUsd, harness: "earlier" }, { path, env });
+  using ledger = new Database(join(home, "ledger.sqlite"));
+  ledger.run("CREATE TABLE brain_transcript_entries (kind, payload, committed_at)");
+  ledger.run(
+    "CREATE TABLE usage_events (id, provider, billing_mode, cost_usd REAL, reported_cost_usd REAL)",
+  );
+  const done: string[] = [];
+  let evidence = "";
+  const lab = {
+    home,
+    changes: [],
+    recallQueries: [],
+    call: async () => ({
+      sessionId: "called",
+      startedAt: Date.now(),
+      assistantName: "Kate",
+      control: [],
+      pageErrors: [],
+      evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+      tellCaller: async () => {},
+      muteCaller: async () => {},
+      hangUp: async () => {
+        done.push("hung up");
+        writeFileSync(join(evidence, "called-1.wav"), silence());
+        const said = { type: "partner.session.output_transcript.delta", transcript: "Hello?" };
+        return {
+          trace: [{ ...said, at: Date.now() }],
+          events: [],
+          assistantSpeech: [],
+          callerSpeech: [],
+        };
+      },
+    }),
+    sideband: async () => ({ appended: [], received: {} }),
+    foreignEdits: async () => [],
+    ledgerEvents: () => [],
+    leftForHer: () => ({ reminders: [] }),
+    drafts: () => [],
+    requestsAndCalls: () => ({ tasks: [], additions: [], calls: [] }),
+    callRead: async () => {},
+    cardSeen: () => false,
+    screenUse: () => ({ shared: 0, read: 0 }),
+    close: async () => void done.push("closed"),
+  };
+  const ran = run(
+    "cut",
+    () => ({
+      hour: 12,
+      day: {} as never,
+      situation: "She calls.",
+      private: "Synthetic",
+      jobs: [{ id: "courier", asked: "Say when the courier comes.", end: "done" }],
+      calls: [{ brief: "Call her.", endsAfter, steps }],
+    }),
+    {
+      personaId: "sky",
+      root: home,
+      line: "live",
+      fresh: true,
+      speechEagerness: undefined,
+      meter: meterCalls({ harness: "judges", path, env, limitUsd: 1.3 }),
+    },
+    {
+      openLab: async (options) => {
+        ({ evidence } = options);
+        await mkdir(evidence, { recursive: true });
+        await writeFile(join(evidence, "daemon.log"), "");
+        return lab as never;
+      },
+      openLine: async () => ({}) as never,
+      noteCall: (call) => noteCall({ ...call, harness: "voices" }, { path, env }),
+    },
+  );
+  return { ran, done, home, path };
+}
+
+test("a call hung up at its end still leaves its recording, listener packet and report", async () => {
+  judges = [
+    judged({ slips: [] }),
+    judged({ jobs: [{ job: "courier", line: 0 }], others: [] }),
+    judged({
+      jobs: [
+        {
+          job: "courier",
+          line: 0,
+          aloud: "nothing",
+          chat: "nothing",
+          repeated: false,
+          requests: [],
+          messages: [],
+        },
+      ],
+    }),
+  ];
+  // The call's end is a limit, which only a clock of the test's own reaches.
+  using clock = stoppedClock();
+  const { ran, done, home } = await capped(0, 1);
+  await clock.until(() => done.includes("hung up"), "the call to be hung up");
+  // Cut short says nothing about her: the run is not a pass, and nothing in it failed.
+  expect(await ran).toEqual([2]);
+
+  expect(done).toEqual(["hung up", "closed"]);
+  const [report] = await Array.fromAsync(new Bun.Glob("runs/*/private/report.json").scan(home));
+  const written = JSON.parse(await readFile(join(home, report!), "utf8")) as {
+    cutAfter: number;
+    incomplete: string;
+    checks: { status: string }[];
+  };
+  expect(written.cutAfter).toBe(1);
+  expect(written.incomplete).toContain("limit of 1 s");
+  expect([...new Set(written.checks.map(({ status }) => status))]).toEqual(["invalid"]);
+  const folder = join(home, report!, "..", "..");
+  const form = JSON.parse(await readFile(join(folder, "listener", "blank-form.json"), "utf8"));
+  expect(form.cutShort).toContain("time limit");
+  expect(await Bun.file(join(folder, "listener", "call.mp3")).exists()).toBe(true);
+  expect(await readFile(join(folder, "private", "reconcile.md"), "utf8")).toContain("limit of 1 s");
+});
+
+test("a call with a set end dials only if its highest price fits under the limit", async () => {
+  // Two voices for 570 s and the 30 s to hang up, and what is allowed beside them: $1.10.
+  // No steps: should it dial after all, the test fails at once and not after a sitting of steps.
+  const { ran, done, path } = await capped(0.25, 570, []);
+
+  await expect(ran).rejects.toThrow("this call can cost $1.10");
+  expect(done).toEqual([]);
+  expect(spendByDay({ path }).map(({ of }) => of)).toEqual(["earlier"]);
 });
 
 test("a live run that broke off still says what her own model cost", async () => {

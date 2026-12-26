@@ -48,6 +48,11 @@ export type LabCallPlan = {
   /** She calls from an app that can show approval cards. */
   screen?: true;
   before?: (lab: Lab) => unknown;
+  /**
+   * It is hung up this many seconds after it began, whatever is left of its steps, which caps what it
+   * can cost. A call that this cut short is incomplete and neither passes nor fails.
+   */
+  endsAfter?: number;
   /** How she picks up is part of the scenario, so a take must not skip it. */
   fromTheTop?: true;
   steps: Step[];

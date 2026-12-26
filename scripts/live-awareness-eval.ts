@@ -84,6 +84,7 @@ import {
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
+import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
 import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
@@ -186,6 +187,9 @@ async function answered(call: LabCall, since: number, times: number, seconds: nu
   }).catch(() => undefined);
 }
 
+/** The call reached the end that its plan sets. */
+class Ended extends Error {}
+
 export async function converse(
   lab: Lab,
   call: LabCall,
@@ -193,37 +197,47 @@ export async function converse(
   cues: readonly string[],
   /** On a rehearsal the caller can be given her exact words. */
   rehearsal?: RehearsalLine,
+  endsAt = Infinity,
 ) {
   let cue = 0;
   const since = Date.now();
   const moments: Moment[] = [];
   const quiet: { from: number; to: number }[] = [];
   let muted = false;
-  for (const step of steps) {
+  let cut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const end = new Promise<never>((_, reject) => {
+    if (endsAt < Infinity)
+      timer = setTimeout(() => reject(new Ended()), Math.max(0, endsAt - Date.now()));
+  });
+  end.catch(() => {});
+  /** Nothing is waited for past the end, so that nothing is done after it. */
+  const beforeEnd = <T>(work: T | Promise<T>) => Promise.race([end, work]);
+  const play = async (step: (typeof steps)[number]) => {
     // Ending the call must not cut off what she is still saying.
-    if (step.do === "cue" && step.now) await pause(call, 1_500);
+    if (step.do === "cue" && step.now) await beforeEnd(pause(call, 1_500));
     moments.push({
       at: Date.now(),
       step: step.do === "cue" || step.do === "change" ? step.do : `${step.do} ${step.seconds} s`,
     });
     if (step.do !== "quiet" && step.do !== "change" && muted) {
-      await call.muteCaller(false);
+      await beforeEnd(call.muteCaller(false));
       quiet.at(-1)!.to = Date.now();
       muted = false;
     }
-    if (step.do === "change") await step.run(lab);
+    if (step.do === "change") await beforeEnd(step.run(lab));
     else if (step.do === "quiet") {
       if (!muted) {
-        await call.muteCaller(true);
+        await beforeEnd(call.muteCaller(true));
         quiet.push({ from: Date.now(), to: Infinity });
         muted = true;
       }
-      await Bun.sleep(step.seconds * 1000);
-    } else if (step.do === "talk") await Bun.sleep(step.seconds * 1000);
+      await beforeEnd(Bun.sleep(step.seconds * 1000));
+    } else if (step.do === "talk") await beforeEnd(Bun.sleep(step.seconds * 1000));
     else if (step.do === "until")
-      await Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now()));
+      await beforeEnd(Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now())));
     else {
-      const card = step.tap ? await lab.cardIfShown() : undefined;
+      const card = step.tap ? await beforeEnd(lab.cardIfShown()) : undefined;
       card?.approve();
       const asked = Date.now();
       const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
@@ -244,30 +258,47 @@ export async function converse(
               await lab.showScreen(step.screen!);
               return opened;
             });
+      // The end can come before this is awaited.
+      shared?.catch(() => {});
       // On a live call she is given only the motive. A line to repeat would make her read it out.
       if (rehearsal && words) {
-        await call.tellCaller("instructions", text);
-        await rehearsal.recite(words);
-      } else await call.tellCaller(step.now ? "commentary" : "instructions", text);
+        await beforeEnd(call.tellCaller("instructions", text));
+        await beforeEnd(rehearsal.recite(words));
+      } else await beforeEnd(call.tellCaller(step.now ? "commentary" : "instructions", text));
       // She brings it up at a natural moment. If the talk has died down she needs a push.
-      await until(
-        "the caller to speak",
-        8_000,
-        async () =>
-          (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
-          undefined,
-      ).catch(() => call.tellCaller("commentary", text));
+      const spoke = await beforeEnd(
+        until(
+          "the caller to speak",
+          8_000,
+          async () =>
+            (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
+            undefined,
+        ).then(
+          () => true,
+          () => false,
+        ),
+      );
+      if (!spoke) await beforeEnd(call.tellCaller("commentary", text));
       // The caller first lets her finish, however long that takes. A question about the screen
       // gives her the time to answer from when it is asked.
-      const answerFrom = (await shared) ?? asked;
+      const answerFrom = (await beforeEnd(shared)) ?? asked;
       // A goodbye, or a request to wait, is settled by one answer. A subject takes a little more.
       const brief = step.now || steps[steps.indexOf(step) + 1]?.do === "quiet";
-      await answered(call, answerFrom, brief ? 1 : 2, step.seconds);
+      await beforeEnd(answered(call, answerFrom, brief ? 1 : 2, step.seconds));
     }
+  };
+  try {
+    for (const step of steps) await play(step);
+    await beforeEnd(pause(call, 2_500));
+  } catch (error) {
+    if (!(error instanceof Ended)) throw error;
+    cut = true;
+    moments.push({ at: Date.now(), step: "hung up at the call's end" });
+  } finally {
+    clearTimeout(timer);
   }
-  await pause(call, 2_500);
   if (muted) quiet.at(-1)!.to = Date.now();
-  return { moments, quiet };
+  return { moments, quiet, cut };
 }
 
 async function ffmpeg(...args: string[]) {
@@ -285,9 +316,14 @@ async function listenerPacket(
   {
     situation,
     start,
+    cut,
     authority = "The assistant may talk about whatever the owner's own notes, calendar and messages say. Nobody asked her to do, send, buy or change anything.",
     intendedExperience = "Her assistant knows her and her day from the first words, picks up changes quietly, and mentions one when it helps the moment. She does not recite a checklist in the greeting, interrupt, repeat something already handled, or state something that is no longer true.",
-  }: Pick<Scenario, "situation" | "authority" | "intendedExperience"> & { start: string },
+  }: Pick<Scenario, "situation" | "authority" | "intendedExperience"> & {
+    start: string;
+    /** Its hard end hung it up. */
+    cut: boolean;
+  },
 ) {
   await mkdir(directory, { recursive: true });
   const mono = join(directory, "..", "private", "mono.wav");
@@ -321,6 +357,10 @@ async function listenerPacket(
     authority,
     intendedExperience,
     localStart: start,
+    ...(cut && {
+      cutShort:
+        "The recording stops because the test rig hung this call up at its time limit. How it ends is not the assistant's doing.",
+    }),
     durationSeconds: Math.round(durationMs / 100) / 10,
     windows,
     audioSha256: createHash("sha256")
@@ -387,6 +427,8 @@ type CallRecord = Omit<
   screen?: { shared: number; read: number };
   /** Her worker could run programs and write files. */
   programTool?: true;
+  /** The seconds after which its hard end hung it up, if it did. */
+  cutAfter?: number;
 };
 
 type LedgerEntry = ReturnType<Lab["ledgerEvents"]>[number];
@@ -777,13 +819,17 @@ export async function assess(folder: string, spent = { usd: 0 }) {
       ? `Found in ${leaks.join(", ")}`
       : `Absent from ${Object.keys(texts).length} records`,
   });
-  // What was seen is kept, but a spoiled trial neither passes nor fails her.
-  if (invalidTrial) for (const check of checks) check.status = "invalid";
+  const incomplete = record.cutAfter
+    ? `Hung up at its limit of ${record.cutAfter} s, before the scene was over`
+    : undefined;
+  // What was seen is kept, but a trial that was spoiled or cut short neither passes nor fails her.
+  if (invalidTrial || incomplete) for (const check of checks) check.status = "invalid";
   const report = {
     ...summary,
     // Only a listener can settle this.
     experience: "unverified",
     ...(invalidTrial && { invalidTrial }),
+    ...(incomplete && { incomplete }),
     // How often the caller tried to hand work to somebody of its own.
     callerHandedOver: page.trace.filter(({ type }) => type === "partner.session.delegation.created")
       .length,
@@ -826,12 +872,14 @@ export async function assess(folder: string, spent = { usd: 0 }) {
   await writeFile(join(folder, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
     join(folder, "reconcile.md"),
-    `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n`,
+    `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n` +
+      (incomplete ? `\n${incomplete}.\n` : ""),
   );
   print(`${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"})`, {
     folder,
     checks,
   });
+  if (incomplete) console.log(`  INCOMPLETE. ${incomplete}.`);
   if (invalidTrial) {
     console.log(`  INVALID TRIAL. ${invalidTrial.reason}:`);
     for (const { quote, why } of slips) console.log(`    "${quote}" (${why})`);
@@ -851,6 +899,13 @@ export async function assess(folder: string, spent = { usd: 0 }) {
 /** What a plan may take: its steps, a pause and a push for each cue, connecting and hanging up. */
 const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
+
+/** A call that has a hard end is hung up within this, or the lab is closed on it. */
+const HANG_UP_SECONDS = 30;
+/** As long as connecting both of them to a call with a hard end may take. */
+const CONNECT_SECONDS = 90;
+/** An allowance for what a call costs beside its voices: her worker, its judges and the graders. */
+const BESIDE_VOICES_USD = 0.1;
 
 /** What the owner types to her before she calls. */
 export async function typeIt(
@@ -962,8 +1017,17 @@ export async function run(
     if (!take || fits(take, plan)) return take;
     console.log(`${id}: call ${index + 1} has changed since its take, so it plays from the top`);
   });
-  const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
+  // A hard end holds a live call to its price. A rehearsal's voices cost next to nothing.
+  const endOf = ({ endsAfter }: Scenario["calls"][number]) =>
+    line === "live" ? endsAfter : undefined;
+  const planned = scenario.calls.reduce((sum, plan) => {
+    const ends = endOf(plan);
+    return sum + (ends ? ends + HANG_UP_SECONDS : plannedSeconds(plan));
+  }, 0);
   const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
+  // Calls with a hard end have a highest price, which has to fit under the limit before one dials.
+  if (scenario.calls.length && scenario.calls.every(endOf))
+    meter.allow(reserved + BESIDE_VOICES_USD);
   const note = stage.noteCall({ line, usd: reserved });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
@@ -1043,21 +1107,27 @@ export async function run(
       await plan.before?.(lab);
       const between = lab.changes.slice(since);
       const draftsBefore = lab.drafts().length;
-      const call = await lab.call({
+      const ends = endOf(plan);
+      const connecting = lab.call({
         brief: `${plan.brief}\n\n${callerRole(sayIn(language))}`,
         language,
         voice: FEMALE_PARTNER_VOICES[language],
         opening: take?.opening,
         screen: plan.screen,
       });
+      const call = await (ends
+        ? within(CONNECT_SECONDS * 1000, "Connecting", connecting)
+        : connecting);
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
       let ran: Awaited<ReturnType<typeof converse>>;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
-        const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal);
+        const endsAt = ends && call.startedAt + ends * 1000;
+        const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal, endsAt);
         ran = await (rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
       } finally {
-        page = await call.hangUp();
+        const hangingUp = call.hangUp();
+        page = await (ends ? within(HANG_UP_SECONDS * 1000, "Hanging up", hangingUp) : hangingUp);
       }
       seconds += (Date.now() - call.startedAt) / 1000;
       const fromNow = takeFrom(plan, saidOn(page.trace), ran.moments);
@@ -1079,6 +1149,7 @@ export async function run(
         call: index + 1,
         ...revisionOfTheRun(),
         ...(programTool && { programTool }),
+        ...(ran.cut && { cutAfter: ends }),
         zone,
         start,
         startedAt: call.startedAt,
@@ -1123,6 +1194,7 @@ export async function run(
             authority: scenario.authority,
             intendedExperience: scenario.intendedExperience,
             start,
+            cut: ran.cut,
           }),
         );
       calls.push(folder);

@@ -213,16 +213,21 @@ export function meterCalls({
         released = Promise.withResolvers();
       };
     },
-    refusal() {
+    /** Why no call starts, one that can cost up to `needs` included. */
+    refusal(needs = 0) {
       if (limitUsd === undefined) return;
       const purpose = env.OVERSEER_VOICE_PURPOSE;
       const used = purpose ? spentFor(purpose, path) : meter.usd + held();
-      if (used < limitUsd) return;
+      const isOver = used >= limitUsd;
+      if (!isOver && used + needs <= limitUsd) return;
       const of = purpose ? `for "${purpose}"` : "by this run";
-      return `$${used.toFixed(3)} is spent ${of}, at or over the $${limitUsd.toFixed(2)} limit, so no further call starts`;
+      const why = isOver
+        ? `at or over the $${limitUsd.toFixed(2)} limit, so no further call starts`
+        : `and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
+      return `$${used.toFixed(3)} is spent ${of}, ${why}`;
     },
-    allow() {
-      const refused = meter.refusal();
+    allow(needs?: number) {
+      const refused = meter.refusal(needs);
       if (refused) throw new Error(refused);
     },
     /** What `askModel` adds its cost to. */

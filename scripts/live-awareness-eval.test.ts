@@ -61,6 +61,41 @@ test("never says she tapped a card that did not come, also after one that did", 
   expect(taps).toHaveLength(1);
 });
 
+test("nothing is waited for or done past the end of a call", async () => {
+  const done: string[] = [];
+  const lab = {
+    cardSeen: () => true,
+    // The card comes long after the end.
+    cardIfShown: async () => {
+      await Bun.sleep(60_000);
+      return { approve: () => done.push("tap") };
+    },
+  };
+  const call = {
+    tellCaller: async (_: string, text: string) => void done.push(text),
+    muteCaller: async (muted: boolean) => void done.push(muted ? "muted" : "unmuted"),
+    evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+  };
+  const began = Date.now();
+  const ran = await converse(
+    lab as never,
+    call as never,
+    [
+      { do: "quiet", seconds: 5 },
+      { do: "cue", tap: true, seconds: 10, text: "Sent." },
+      { do: "cue", seconds: 10, text: "And then." },
+    ],
+    [],
+    undefined,
+    began + 20_000,
+  );
+  expect(ran.cut).toBe(true);
+  expect(Date.now() - began).toBeLessThan(21_000);
+  expect(ran.quiet[0]!.to - began).toBeLessThan(21_000);
+  await Bun.sleep(60_000);
+  expect(done).toEqual(["muted", "unmuted"]);
+});
+
 test("a call with jobs and questions is graded by both", async () => {
   const { call, shared } = await severalCalls({
     scenario: "card-retry",
