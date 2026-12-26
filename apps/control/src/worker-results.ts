@@ -1,12 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import {
-  areNamed,
-  joinSources,
-  type SourceLabel,
-  type Sources,
-  type VoiceLocale,
-} from "@overseer/protocol";
+import { joinSources, type Sources, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 import {
   AmbientSlots,
@@ -78,6 +72,18 @@ export type WorkerReport = z.infer<typeof workerReportSchema>;
 
 export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
 
+/** A source that a worker's tools go to. The notes are files too, but the owner's own. */
+export type WorkerPlace = "files" | "notes" | { plugin: string };
+const workerUsesSchema = z.array(
+  z.strictObject({
+    place: z.union([z.enum(["files", "notes"]), z.strictObject({ plugin: z.string() })]),
+    /** Whether a call to it brought an answer, and whether one was refused or failed. */
+    worked: z.boolean(),
+    failed: z.boolean(),
+  }),
+);
+type WorkerUse = z.infer<typeof workerUsesSchema>[number];
+
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
 export type WorkerResult = {
@@ -94,8 +100,11 @@ export type WorkerResult = {
   source?: WorkerSource;
   /** What the worker drew on when it filed this, or until now if it filed nothing. */
   sources: Sources;
-  /** The sources its own tools were used on. Undefined if that is not known. */
-  used?: readonly SourceLabel[];
+  /**
+   * What came of the calls to its sources: those that brought an answer since its last instruction
+   * and only before that, and those that never did. Undefined if nobody recorded it.
+   */
+  used?: Readonly<Record<"now" | "before" | "never", readonly WorkerUse[]>>;
   /** The profile Kate chose, which says how far to trust it. */
   profile?: string;
   /** The project has moved to this revision since. */
@@ -133,6 +142,41 @@ export type WorkerRunTiers = {
   /** What the provider last said it used. Codex can report `default` for a priority request. */
   reportedTier: string | null;
 };
+
+/** Undefined if nobody recorded any, as in a run of an earlier version. */
+function parseUses(used: string | null): WorkerUse[] | undefined {
+  if (used === null) return;
+  return workerUsesSchema.safeParse(JSON.parse(used)).data;
+}
+
+/**
+ * What came of the calls of a run and of those before it. An instruction in the middle of a job
+ * starts a run of its own, so what the worker used before it can belong to the same job.
+ */
+function usesOf(run: RunRow, runs: readonly RunRow[]): WorkerResult["used"] {
+  const now = parseUses(run.used);
+  if (!now) return;
+  const earlier = runs
+    .filter(({ seq }) => seq < run.seq)
+    .flatMap(({ used }) => parseUses(used) ?? []);
+  const worksNow = now.filter(({ worked }) => worked);
+  const others: WorkerUse[] = [];
+  for (const { place, worked, failed } of [...now, ...earlier]) {
+    const isSame = (use: WorkerUse) => Bun.deepEquals(use.place, place);
+    if (worksNow.some(isSame)) continue;
+    const known = others.find(isSame);
+    if (!known) others.push({ place, worked, failed });
+    else {
+      known.worked ||= worked;
+      known.failed ||= failed;
+    }
+  }
+  return {
+    now: worksNow,
+    before: others.filter(({ worked }) => worked),
+    never: others.filter(({ worked }) => !worked),
+  };
+}
 
 /** What a thread was told is only its text. */
 const toldJson = (item: AmbientItem) => JSON.stringify({ ...item, sources: undefined });
@@ -181,7 +225,8 @@ export class WorkerResultStore {
           error TEXT,
           -- What the worker drew on when it filed the result, as JSON. Null if nobody recorded it.
           sources TEXT,
-          -- Of these, what its own tools read.
+          -- Which sources its tools called in this run and whether that worked, as JSON. Null if it
+          -- filed nothing and called none, or if nobody recorded it.
           used TEXT,
           profile TEXT,
           requested_tier TEXT,
@@ -266,6 +311,26 @@ export class WorkerResultStore {
     return Number(lastInsertRowid);
   }
 
+  /**
+   * Notes what came of a call to a source. It is kept apart from the labels of what the worker drew
+   * on, because those have to count a call that failed: its error can repeat what is there.
+   */
+  noteUse(seq: number, place: WorkerPlace, worked: boolean): void {
+    const row = this.#db()
+      .query<Pick<RunRow, "used">, [number]>("SELECT used FROM brain_worker_runs WHERE seq = ?")
+      .get(seq);
+    if (!row) return;
+    const uses = parseUses(row.used) ?? [];
+    let use = uses.find((known) => Bun.deepEquals(known.place, place));
+    if (!use) uses.push((use = { place, worked: false, failed: false }));
+    if (worked ? use.worked : use.failed) return;
+    use[worked ? "worked" : "failed"] = true;
+    this.#db().run("UPDATE brain_worker_runs SET used = ? WHERE seq = ?", [
+      JSON.stringify(uses),
+      seq,
+    ]);
+  }
+
   /** Notes the revision to look at. It is part of the instruction, so it counts once that arrives. */
   ask(seq: number, revision: string): void {
     this.#db().run("UPDATE brain_worker_runs SET asked_revision = ? WHERE seq = ?", [
@@ -276,10 +341,9 @@ export class WorkerResultStore {
 
   /**
    * Files what the worker concluded, with what it drew on. Whoever reads the one gets the other.
-   * `used` is only what its own tools read, without what its instruction may repeat. Returns why
-   * not when it belongs to another project.
+   * Returns why not when it belongs to another project.
    */
-  file(seq: number, report: WorkerReport, sources: Sources, used: Sources): string | undefined {
+  file(seq: number, report: WorkerReport, sources: Sources): string | undefined {
     const run = this.#db()
       .query<Pick<RunRow, "state" | "project" | "asked_revision">, [number]>(
         "SELECT state, project, asked_revision FROM brain_worker_runs WHERE seq = ?",
@@ -291,14 +355,13 @@ export class WorkerResultStore {
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, decision = ?, reference = ?, uncertain = ?,
-         sources = ?, used = ?, project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
+         sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
       [
         report.outcome,
         clean(report.decision),
         clean(report.reference),
         clean(report.uncertain),
         JSON.stringify(sources),
-        JSON.stringify(used),
         run.project ?? source?.project ?? null,
         source?.revision ?? run.asked_revision,
         new Date().toISOString(),
@@ -476,7 +539,7 @@ export class WorkerResultStore {
         run.used_revision ??
         runs.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
       const asked = cards.get(run.agent_id);
-      const used = parseSources(run.used);
+      const used = filed(outcome) && usesOf(run, runs);
       const result: WorkerResult = {
         handle: run.agent_id,
         taskName: scrubOwnerPointerText(run.task_name),
@@ -486,7 +549,7 @@ export class WorkerResultStore {
         sources: filed(outcome)
           ? parseSources(run.sources)
           : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
-        ...(filed(outcome) && areNamed(used) && { used }),
+        ...(used && { used }),
         ...(asked && { cards: [...asked.values()] }),
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
@@ -559,8 +622,12 @@ const words = {
     reference: "Decided by: ",
     uncertain: "Still open: ",
     certain: "No open points reported.",
-    used: (sources: readonly string[]) => `Sources it used: ${sources.join(", ") || "none"}.`,
     files: "files on Overseer's computer",
+    notes: "notes",
+    mixed: (source: string) => `${source} (some calls failed)`,
+    used: (sources: string) => `Sources it used: ${sources || "none"}.`,
+    before: (sources: string) => `Before its last instruction: ${sources}.`,
+    never: (sources: string) => `Tried without success: ${sources}.`,
     source: (project: string, revision?: string) =>
       revision ? `From ${project} at ${revision}.` : `From ${project}, revision not stated.`,
     superseded: (revision: string) =>
@@ -612,9 +679,12 @@ const words = {
     reference: "Lo decide: ",
     uncertain: "Queda abierto: ",
     certain: "No indica dudas.",
-    used: (sources: readonly string[]) =>
-      `Fuentes que ha consultado: ${sources.join(", ") || "ninguna"}.`,
     files: "archivos del ordenador de Overseer",
+    notes: "notas",
+    mixed: (source: string) => `${source} (algunas consultas han fallado)`,
+    used: (sources: string) => `Fuentes que ha consultado: ${sources || "ninguna"}.`,
+    before: (sources: string) => `Antes de su última instrucción: ${sources}.`,
+    never: (sources: string) => `Ha intentado sin éxito: ${sources}.`,
     source: (project: string, revision?: string) =>
       revision ? `De ${project}, versión ${revision}.` : `De ${project}, versión sin indicar.`,
     superseded: (revision: string) =>
@@ -634,10 +704,6 @@ const words = {
 
 const sentence = (text: string) => (/[.!?…]$/u.test(text) ? text : text + ".");
 
-/** A plugin by the name it was given to the worker with. Any other reference stays in the daemon. */
-const usedName = ({ kind, ref }: SourceLabel, { plugins }: WorkerResult, files: string) =>
-  ref && plugins.includes(ref) ? ref : kind === "files" ? files : kind;
-
 /** The one line Kate gets for a worker. The same text reaches her by every path. */
 export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en"): string {
   const w = words[locale];
@@ -654,8 +720,19 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
     if (uncertain) body.push(w.uncertain + sentence(uncertain));
     else if (outcome === "answered") body.push(w.certain);
     // An answer has its records. Without one, only this says where nothing was found.
-    if (result.used && outcome !== "answered")
-      body.push(w.used([...new Set(result.used.map((label) => usedName(label, result, w.files)))]));
+    if (result.used && outcome !== "answered") {
+      const { now, before, never } = result.used;
+      const list = (uses: readonly WorkerUse[]) =>
+        uses
+          .map(({ place, worked, failed }) => {
+            const name = typeof place === "string" ? w[place] : place.plugin;
+            return worked && failed ? w.mixed(name) : name;
+          })
+          .join(", ");
+      body.push(w.used(list(now)));
+      if (before.length) body.push(w.before(list(before)));
+      if (never.length) body.push(w.never(list(never)));
+    }
   }
   if (source) body.push(w.source(source.project, source.revision));
   if (result.profile) body.push(w.profile + sentence(result.profile));

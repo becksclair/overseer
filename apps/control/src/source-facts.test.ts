@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  collidingPortable,
   connect,
   daemonParts,
   enrollPhone,
@@ -13,12 +14,48 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
-import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { brainSubagentToolNames, BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { connectorEventToolNames } from "./connector-event-tools.ts";
+import { contextPointerToolNames } from "./context-pointer-peek.ts";
+import { createReminderTool } from "./daemon-reminder-creates.ts";
+import { daemonPolicyToolNames } from "./daemon-tool-policy.ts";
+import { deviceTools } from "./device-tools.ts";
+import { gmailLabelReadToolName } from "./gmail-label-read.ts";
+import { googleContactsReadToolName } from "./google-contacts-read.ts";
+import { googleDriveReadToolName } from "./google-drive-read.ts";
+import { hindsightToolNames } from "./hindsight-capture.ts";
+import {
+  learnFromPreviousToolName,
+  markCorrectionToolName,
+} from "./learning/brain-learning-tools.ts";
+import { findProceduresToolName, readProcedureToolName } from "./learning/discovery.ts";
+import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { onePasswordToolNames } from "./onepassword-secrets.ts";
+import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
+import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
+import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
+import { reminderChangeTools } from "./reminder-changes.ts";
+import {
+  SESSION_PLAN_READ_TOOL_NAME,
+  SESSION_PLAN_UPDATE_TOOL_NAME,
+} from "./session-plan-store.ts";
+import { showInConversation } from "./show-files.ts";
+import { placeOf } from "./source-facts.ts";
+import { standingTools } from "./standing-instructions.ts";
+import { endVoiceCallToolName } from "./voice-call-tools.ts";
+import { voicePlaces } from "./voice-places.ts";
+import { saveReminderTool } from "./voice-reminders.ts";
+import { sceneHostTool } from "./voice-scenes.ts";
+import { workerLaneToolNames } from "./worker-lane.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { Ledger } from "./ledger.ts";
-import { configureObsidianRead } from "./obsidian-read.ts";
+import {
+  configureObsidianRead,
+  obsidianFindNotesToolName,
+  obsidianReadNoteToolName,
+} from "./obsidian-read.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { OverseerMcpOAuthProvider } from "./portable-mcp-oauth.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -29,23 +66,25 @@ import { z } from "zod";
 useBrainDaemon();
 
 const NOT_EMPTY = "What is there is unknown here, not empty.";
-const FILES = "files on Overseer's computer (general worker)";
-const reach = (...places: string[]) =>
-  `Within reach of this turn, listed alphabetically: ${places.join(", ")}.`;
-const beyond = (sources: string) => `Out of its reach: ${sources}. ${NOT_EMPTY}`;
+const FILES = "files on Overseer's computer";
+/** What a turn has of its own wherever it was asked, and by its workers and their plugins. */
+const reach = (own: string, files: string, ...plugins: string[]) =>
+  [
+    `Owner data in reach (no order): own tools (${own})`,
+    ...(files ? [`general worker (${files})`] : []),
+    ...(plugins.length ? [`plugin worker (${plugins.join(", ")})`] : []),
+  ].join(", ") + ".";
+const ANYWHERE = "past conversations, reminders";
+const beyond = (sources: string) => `Out of reach: ${sources}. ${NOT_EMPTY}`;
 const ON_DESKTOP =
   "A request typed in the Overseer desktop app gets tools for the calendar and mail.";
 const ON_DESKTOP_WITH_NOTES =
   "A request typed in the Overseer desktop app gets tools for the calendar, mail, and notes.";
-const LISTS = "Overseer's grocery and shopping lists are the notes Groceries.md and Shopping.md.";
+const NOTES = "notes with the lists Groceries.md and Shopping.md";
 /** With all the sources there, for a request that has them and one that has only workers. */
-const ALL = reach(
-  "calendar (own tool)",
-  FILES,
-  "mail (own tool)",
-  "notes (own tool or general worker)",
-);
-const BY_WORKER = [reach(FILES, "notes (general worker)"), beyond("calendar and mail")].join(" ");
+const ALL_OWN = "calendar, mail, notes, past conversations, reminders";
+const ALL = reach(ALL_OWN, `${FILES}, notes`);
+const BY_WORKER = [reach(ANYWHERE, `${FILES}, ${NOTES}`), beyond("calendar and mail")].join(" ");
 
 const reading = (name: string) => ({
   bind: () => ({
@@ -198,7 +237,11 @@ const factsOf = (deviceContext: string) => deviceContext.split("\n\n").slice(1).
 /** Asks one thing, typed or on a call, and returns what the Brain was told about its turn. */
 async function asked(
   from: "phone" | "desktop" | "call",
-  setup: Parameters<typeof daemon>[1] & { plugins?: Readonly<Record<string, SignIn>> } = {},
+  setup: Parameters<typeof daemon>[1] & {
+    plugins?: Readonly<Record<string, SignIn>>;
+    memory?: NonNullable<OperatorRuntimeOptions["hindsight"]>;
+    own?: NonNullable<OperatorRuntimeOptions["portableRead"]>;
+  } = {},
 ) {
   const asker = from === "phone" ? "phone" : "desktop";
   const parts = await daemon(asker, setup);
@@ -206,7 +249,11 @@ async function asked(
   for (const [plugin, signIn] of Object.entries(setup.plugins ?? {}))
     await installPlugin(parts, plugin, signIn);
   await brainSubagents?.listPlugins();
-  const { runtime } = await open({ openAiRealtime: new FakePhoneRealtime() });
+  const { runtime } = await open({
+    openAiRealtime: new FakePhoneRealtime(),
+    ...(setup.memory && { hindsight: setup.memory }),
+    ...(setup.own && { portableRead: setup.own }),
+  });
   const control = await connect(runtime.port!, "chat", {
     type: "start",
     owner: asker === "phone" ? "android" : "desktop",
@@ -255,17 +302,71 @@ async function inventory(signIn: SignIn | { expires_in: number }) {
   return { ...parts, clock, coordinator };
 }
 
+/** One that is new has to go to the places or to the rest, in source-facts.ts. */
+test("it is known of every tool whether it searches something of the owner's", () => {
+  const names = [
+    ...daemonPolicyToolNames,
+    ...standingTools.map(({ name }) => name),
+    ...hindsightToolNames,
+    ...workerLaneToolNames,
+    ...brainSubagentToolNames,
+    ...connectorEventToolNames,
+    ...contextPointerToolNames,
+    ...onePasswordToolNames,
+    ...nodeReplToolNames,
+    ...PUBLIC_WEB_TOOL_NAMES,
+    ...reminderChangeTools.map(({ name }) => name),
+    ...(["android", "desktop"] as const).flatMap((owner) =>
+      deviceTools(owner, true).map(({ name }) => name),
+    ),
+    createReminderTool.name,
+    saveReminderTool.name,
+    "draft_message",
+    showInConversation.name,
+    sceneHostTool.name,
+    voicePlaces.name,
+    fastmailReadToolName,
+    googleCalendarReadToolName,
+    googleContactsReadToolName,
+    googleDriveReadToolName,
+    gmailLabelReadToolName,
+    obsidianFindNotesToolName,
+    obsidianReadNoteToolName,
+    findProceduresToolName,
+    readProcedureToolName,
+    learnFromPreviousToolName,
+    markCorrectionToolName,
+    SESSION_PLAN_READ_TOOL_NAME,
+    SESSION_PLAN_UPDATE_TOOL_NAME,
+    endPhoneCallToolName,
+    sendDtmfToolName,
+    endVoiceCallToolName,
+    placeOutboundPhoneErrandToolName,
+  ];
+  expect(names.filter((name) => placeOf(name) === name)).toEqual([]);
+  expect(new Set(names.flatMap((name) => placeOf(name) ?? []))).toEqual(
+    new Set([
+      "calendar",
+      "contacts",
+      "long-term memory",
+      "mail",
+      "notes",
+      "past conversations",
+      "reminders",
+    ]),
+  );
+});
+
 describe("what a turn knows about the sources it has", () => {
   // One place left out made the ones it was told of look like all there are.
   describe.each([
     ["without WhatsApp", {}, []],
-    ["with WhatsApp", { "whatsapp-mcp": "connected" }, ["whatsapp-mcp (plugin worker)"]],
+    ["with WhatsApp", { "whatsapp-mcp": "connected" }, ["whatsapp-mcp"]],
   ] as const)("%s", (_, plugins, chats) => {
     const byWorker = [
-      reach(FILES, "notes (general worker)", ...chats),
+      reach(ANYWHERE, `${FILES}, ${NOTES}`, ...chats),
       beyond("calendar and mail"),
       ON_DESKTOP,
-      LISTS,
     ].join(" ");
 
     test("on a call, it hears of each place it can look in, and which it cannot", async () => {
@@ -281,8 +382,29 @@ describe("what a turn knows about the sources it has", () => {
       // They are bound but wait behind the search, so the offered list alone would mislead.
       expect(tools).toContain("tool_search");
       expect(tools).not.toContain(googleCalendarReadToolName);
-      expect(facts).toBe(ALL.replace(/\.$/u, [...chats.map((chat) => `, ${chat}`), "."].join("")));
+      expect(facts).toBe(reach(ALL_OWN, `${FILES}, notes`, ...chats));
     });
+  });
+
+  test("it hears of the long-term memory that it can recall", async () => {
+    const memory = {
+      bind: () => ({
+        tools: hindsightToolNames.map((name) => ({ name, inputSchema: z.strictObject({}) })),
+      }),
+      spoke() {},
+      recallBackground: async () => [],
+    } as unknown as NonNullable<OperatorRuntimeOptions["hindsight"]>;
+    const { facts } = await asked("call", { memory });
+    expect(facts).toStartWith(
+      "Owner data in reach (no order): own tools (long-term memory, past conversations, reminders), ",
+    );
+  });
+
+  test("a tool that nobody has placed yet is named as it is, not left out", async () => {
+    const own = collidingPortable("find_recipe").portableRead!;
+    expect((await asked("phone", { own })).facts).toStartWith(
+      "Owner data in reach (no order): own tools (find_recipe, past conversations, reminders), ",
+    );
   });
 
   test("a source that no app has is not offered elsewhere", async () => {
@@ -291,21 +413,25 @@ describe("what a turn knows about the sources it has", () => {
     expect(facts).not.toContain("desktop app");
   });
 
-  test("without workers, nothing is within reach of the phone", async () => {
+  test("without workers, the phone has only what it has everywhere", async () => {
     const { facts } = await asked("phone", { without: ["workers"] });
-    expect(facts).toBe([beyond("calendar, mail, and notes"), ON_DESKTOP_WITH_NOTES].join(" "));
+    expect(facts).toBe(
+      [reach(ANYWHERE, ""), beyond("calendar, mail, and notes"), ON_DESKTOP_WITH_NOTES].join(" "),
+    );
   });
 
   test("without a notes folder, a worker still reads files, but no notes", async () => {
     const { facts } = await asked("phone", { without: ["notes"] });
-    expect(facts).toBe([reach(FILES), beyond("calendar, mail, and notes"), ON_DESKTOP].join(" "));
+    expect(facts).toBe(
+      [reach(ANYWHERE, FILES), beyond("calendar, mail, and notes"), ON_DESKTOP].join(" "),
+    );
   });
 
   test("where notes open only by their path, it hears that they are out of reach", async () => {
     const without = ["note search", "workers"] as const;
     const { facts } = await asked("desktop", { without });
     expect(facts).toBe(
-      [reach("calendar (own tool)", "mail (own tool)"), beyond("notes")].join(" "),
+      [reach("calendar, mail, past conversations, reminders", ""), beyond("notes")].join(" "),
     );
     const phone = await asked("phone", { without });
     expect(phone.facts).toEndWith(ON_DESKTOP);
@@ -323,12 +449,9 @@ describe("what a turn knows about the sources it has", () => {
       },
     });
     expect(facts).toStartWith(
-      reach(
-        "calendar (plugin worker with google-calendar)",
-        FILES,
-        "notes (general worker)",
-        "pigeon-post (plugin worker)",
-      ) + ` ${beyond("mail")}`,
+      reach(ANYWHERE, `${FILES}, ${NOTES}`, "google-calendar for calendar", "pigeon-post") +
+        // For all that is known here, the second could hold mail.
+        ` Not known to be in reach: mail. ${NOT_EMPTY}`,
     );
     expect(facts).not.toMatch(/gmail|fastmail|cam-kontrol/u);
   });
@@ -363,7 +486,7 @@ describe("what a turn knows about the sources it has", () => {
     };
     try {
       const first = await ask("first");
-      expect(first).toContain("calendar (plugin worker with google-calendar)");
+      expect(first).toContain("google-calendar for calendar");
       expect(first).not.toContain("gmail");
 
       await Promise.all(looks);
@@ -372,7 +495,7 @@ describe("what a turn knows about the sources it has", () => {
       for (const changed of listeners) changed({ fingerprint: "" }, "");
       expect(looks).toHaveLength(before + 1);
       await looks.at(-1);
-      expect(await ask("installed")).toContain("mail (plugin worker with gmail)");
+      expect(await ask("installed")).toContain("gmail for mail");
 
       // No turn waits for a look.
       brainSubagents.lookAtPlugins = () => new Promise(() => {});
@@ -513,7 +636,7 @@ describe("what a follow-up knows about the sources", () => {
         await until(() => outcomes(ledger, "chat").length === 1);
         const [first, retry] = fixture.requests;
         expect(retry!.tools).toEqual(first!.tools);
-        expect(factsOf(first!.deviceContext)).toContain("Out of its reach: ");
+        expect(factsOf(first!.deviceContext)).toContain("Out of reach: ");
         expect(factsOf(retry!.deviceContext)).toBe(factsOf(first!.deviceContext));
       } finally {
         control.close();
@@ -579,7 +702,7 @@ describe("what a follow-up knows about the sources", () => {
       expect(retry.lastUserText).toContain("Your last attempt at this ended");
       expect(retry.tools).toEqual([]);
       expect(factsOf(retry.deviceContext)).toStartWith(`${NO_TOOLS} ${OUT_OF_REACH}`);
-      expect(factsOf(retry.deviceContext)).not.toContain("Within reach");
+      expect(factsOf(retry.deviceContext)).not.toContain("in reach");
       expect(recorded(ledger, "c1:retry")).toContain(NO_TOOLS);
 
       const control = await connect(runtime.port!, "chat", { type: "resume", owner: source });

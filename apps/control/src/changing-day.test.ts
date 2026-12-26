@@ -824,7 +824,7 @@ test("work she hands over knows what it cannot look at and what the voice was gi
   await day.told("Lunch with Nora");
   const told = await day.delegate("Am I free this afternoon?");
   expect(told).toContain(
-    "Out of its reach: calendar, mail, and notes. What is there is unknown here, not empty.",
+    "Out of reach: calendar, mail, and notes. What is there is unknown here, not empty.",
   );
   expect(told).toContain(
     "The voice assistant on this call was given some of the owner's calendar and notes.",
@@ -843,7 +843,7 @@ test("work she hands over leaves a calendar that the call shares to the voice", 
   const told = await day.delegate("Am I free this afternoon?");
   expect(told).toContain("already has the calendar that this device shares");
   // One of them says who has the answer. The other must not say that nobody here does.
-  expect(told).toContain("Out of its reach: mail and notes. What is there is unknown here");
+  expect(told).toContain("Out of reach: mail and notes. What is there is unknown here");
 });
 
 test("work from a public persona is not told where the owner's things are", async () => {

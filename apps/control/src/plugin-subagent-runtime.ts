@@ -278,6 +278,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   authorize?: PortableMcpCallAuthorization;
   /** Files the worker may pass to a tool by reference. */
   files?: readonly HandedFile[];
+  /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
+  noteUse?: () => (plugin: string, worked: boolean) => void;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
   /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
@@ -454,10 +456,13 @@ export async function createPluginSubagentRuntime(
 
   const warmNamespace = async (binding: NamespaceBinding, signal?: AbortSignal): Promise<void> => {
     if (binding.warmed) return;
-    const tools = await pool.listTools(
-      { plugin: binding.plugin.name, server: binding.serverName },
-      { signal },
-    );
+    const noteUse = options.noteUse?.();
+    const tools = await pool
+      .listTools({ plugin: binding.plugin.name, server: binding.serverName }, { signal })
+      .catch((error: unknown) => {
+        noteUse?.(binding.plugin.name, false);
+        throw error;
+      });
     binding.tools = tools;
     binding.warmed = true;
   };
@@ -793,6 +798,7 @@ export async function createPluginSubagentRuntime(
             }
 
             called.add(pkg.name);
+            const noteUse = options.noteUse?.();
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             let cameTo: Promise<void> | undefined;
@@ -881,6 +887,7 @@ export async function createPluginSubagentRuntime(
                 },
               );
             } catch (error) {
+              noteUse?.(pkg.name, false);
               const durationMs = Math.round(performance.now() - callStarted);
               const authRequired = error instanceof PortableMcpAuthRequiredError;
               const message = error instanceof Error ? error.message : String(error);
@@ -900,6 +907,7 @@ export async function createPluginSubagentRuntime(
               resumeClock?.();
               await cameTo;
             }
+            noteUse?.(pkg.name, !outcome.isError);
 
             const detail = sanitizeEventPayload({
               plugin: pkg.name,
