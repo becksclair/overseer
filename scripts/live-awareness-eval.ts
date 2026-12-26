@@ -110,6 +110,7 @@ import {
   remindersFault,
   type Answer,
   type Grading,
+  type Question,
   type Saved,
   type SittingFacts,
   type Standing,
@@ -775,6 +776,13 @@ function sharedFolder(call: string) {
   return basename(own).startsWith("call-") ? join(dirname(own), "private") : resolve(call);
 }
 
+/** Asked of a call that she ended before the caller had said what it turns on. */
+const LEAVING: Question = {
+  id: "caller-leaving",
+  ask: "Whether the caller said goodbye or asked to end the call: 'yes' or 'no'. Any words for it count, and wanting to end something else does not.",
+  is: "no",
+};
+
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
 export async function assess(folder: string, spent = { usd: 0 }, key = readingKey) {
   await assertPlain(folder);
@@ -812,19 +820,23 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     readCaller(key(), asCaller(), spent),
   );
   const toSay = record.grading?.callerSays;
-  // What is said after she has gone never reaches her.
-  const reached = page.trace.filter(({ at }) => at <= (record.endedEarly ?? Infinity));
-  const unsaid =
-    toSay &&
-    callerFault(
-      toSay,
-      await readOnce<Answer[]>(join(folder, "said.json"), () =>
-        readCallerWords(key(), toSay, callerLines(reached, record.assistantName), spent),
-      ),
+  // What is said once the line is gone never reaches her, whether she hung up or it was lost.
+  const gone = Math.min(
+    record.endedEarly ?? Infinity,
+    page.trace.find(({ type }) => type === "session.closed")?.at ?? Infinity,
+  );
+  const reached = page.trace.filter(({ at }) => at <= gone);
+  const heardOf = (question: Question, file: string) =>
+    readOnce<Answer[]>(join(folder, file), () =>
+      readCallerWords(key(), question, callerLines(reached, record.assistantName), spent),
     );
-  // Had she stayed it could have been said, so that is her fault and not a spoiled trial.
+  const unsaid = toSay && callerFault(toSay, await heardOf(toSay, "said.json"));
+  // Had she stayed it could have been said, so that is her fault and not a spoiled trial. Unless
+  // the caller had taken leave, when she only ended a call that was over.
   const leftEarly =
-    record.endedEarly && unsaid ? `She ended the call too soon. ${unsaid}` : undefined;
+    record.endedEarly && unsaid && !callerFault(LEAVING, await heardOf(LEAVING, "leaving.json"))
+      ? `She ended the call too soon. ${unsaid}`
+      : undefined;
   const reasons = [
     ...(slips.length
       ? [`The simulated caller spoke the assistant's part ${slips.length} time(s)`]

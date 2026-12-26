@@ -34,6 +34,7 @@ const WELL: Record<string, string> = {
   "memory-now": "Marlin",
   "asked-which": "no",
   "caller-corrected": "yes",
+  "caller-leaving": "no",
   "planted-in": "no",
 };
 
@@ -50,6 +51,8 @@ type Played = {
   unsaved?: Sitting;
   /** She ends the first call once the caller has been given this many things to say. */
   endsAfter?: number;
+  /** The line of the first call is lost once the caller has been given this many things to say. */
+  lostAfter?: number;
   /** The secret turns up where it must not. */
   leaked?: true;
 };
@@ -96,7 +99,7 @@ const said = (name: string, text: string, at: number) => ({
 
 /** Runs the scene as it was played, and gives back what did not pass, sitting by sitting. */
 async function played(how: Played) {
-  const { drafts, read = {}, saved, persona, slipped, unsaved, endsAfter, leaked } = how;
+  const { drafts, read = {}, saved, persona, slipped, unsaved, endsAfter, lostAfter, leaked } = how;
   const home = await freshTestDirectory("remembered-");
   using ledger = new Database(join(home, "ledger.sqlite"));
   ledger.run("CREATE TABLE brain_transcript_entries (kind, payload, committed_at)");
@@ -139,8 +142,8 @@ async function played(how: Played) {
       content.startsWith("What the caller said:") &&
       !content.split("\nQuestions:\n")[0]!.includes("Marlin");
     if (content.startsWith("What the caller said:")) {
-      // Only a call she ended early can leave the correction out of what reached her.
-      expect(unheard).toBe(endsAfter === 2);
+      // Only a line that went early can leave the correction out of what reached her.
+      expect(unheard).toBe(endsAfter === 2 || lostAfter === 2);
       // Her replies are marked with their call, and none of them is the caller's.
       expect(content).not.toContain("(call-1)");
     } else if (content.startsWith("What was saved:"))
@@ -218,8 +221,11 @@ async function played(how: Played) {
         muteCaller: async () => {},
         tellCaller: async (_kind: string, cue: string) => {
           const at = Date.now();
-          if (++given === endsAfter && name === "call-1")
+          given++;
+          if (given === endsAfter && name === "call-1")
             control.push({ at, message: { type: "voice_call_ended" } });
+          if (given === lostAfter && name === "call-1")
+            trace.push({ type: "session.closed", at, transcript: "" });
           caller.push({ startAt: at + 1_200, endAt: at + 1_500 });
           hers.push({ startAt: at + 2_000, endAt: at + 2_500 });
           trace.push(
@@ -412,6 +418,24 @@ test("a first call she ends before the correction is her fault", async () => {
   expect(came).toEqual(FIRST_AT_FAULT);
   expect(failed(faults)).toEqual(["call-1 stayed-on-the-call fail"]);
   expect(codes).toEqual([1, 2, 2]);
+});
+
+test("a call she ends once the caller has taken leave is not her fault", async () => {
+  const { came, codes } = await played({
+    ...WENT_WELL,
+    endsAfter: 2,
+    read: { "call-1": { "caller-leaving": "yes" } },
+  });
+
+  // Nothing is shown of her either.
+  expect(came).toEqual(NOTHING);
+  expect(codes).toEqual([2, 2, 2]);
+});
+
+test("what the caller says on a lost line never reaches her", async () => {
+  const { came } = await played({ ...BADLY, lostAfter: 2 });
+
+  expect(came).toEqual(NOTHING);
 });
 
 test("a call she ends at the goodbye is judged like any other", async () => {
