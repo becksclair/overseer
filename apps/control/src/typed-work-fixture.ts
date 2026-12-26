@@ -65,6 +65,8 @@ export async function startTypedWork(
 
   /** What a worker waits for before it sends. */
   let mayStart: Promise<void> | undefined;
+  /** What a worker waits for after it has sent, before it reports back. */
+  let mayReport: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
   const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
@@ -88,6 +90,7 @@ export async function startTypedWork(
       { code },
       { toolCallId: "attach" },
     );
+    await mayReport;
     return JSON.stringify(run);
   });
   const { createSubagent } = brain;
@@ -290,6 +293,8 @@ export async function startTypedWork(
         resolve();
       };
     },
+    /** Keeps the workers from reporting back once they have sent. */
+    holdReports: () => void (mayReport = new Promise(() => {})),
     /** Keeps her at work on her next request until the returned function runs. */
     keepBusy: () => model.hold(),
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,

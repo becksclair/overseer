@@ -219,12 +219,15 @@ export class CallRecords {
       .run(endedAt, Number(isPrivate), sessionId, callId);
   }
 
-  /** The calls whose brief a stop of the daemon cut short, oldest first. */
+  /**
+   * The calls whose recap or brief a stop of the daemon cut short, oldest first. One can have a brief
+   * already: the owner may ask for it while the call can still come back, before there is a recap.
+   */
   briefsDue(): { sessionId: string; callId: string }[] {
     return this.#database
       .query<{ sessionId: string; callId: string }, []>(`
         SELECT voice_session_id AS sessionId, call_id AS callId FROM call_records
-        WHERE brief_due > 0 AND brief IS NULL AND private = 0 ORDER BY started_at
+        WHERE brief_due > 0 AND private = 0 ORDER BY started_at
       `)
       .all();
   }

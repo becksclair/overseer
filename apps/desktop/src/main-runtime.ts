@@ -1624,15 +1624,25 @@ function createWindow() {
       displayMediaCoordinator.clearActiveSource();
     }
   });
+  window.webContents.ipc.handle("screen-presence", () => ({
+    idleSeconds: powerMonitor.getSystemIdleTime(),
+    isLocked: powerMonitor.getSystemIdleState(60) === "locked",
+    uptimeSeconds: process.uptime(),
+  }));
+  const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
+    tellLock(true);
     void cameraHost.stop("system");
     stopScreenShareForWindow("system");
   };
+  const unlocked = () => tellLock(false);
   powerMonitor.on("suspend", stopMediaForSleep);
   powerMonitor.on("lock-screen", stopMediaForSleep);
+  powerMonitor.on("unlock-screen", unlocked);
   window.once("closed", () => {
     powerMonitor.off("suspend", stopMediaForSleep);
     powerMonitor.off("lock-screen", stopMediaForSleep);
+    powerMonitor.off("unlock-screen", unlocked);
     cameraByWindow.delete(ownerWebContentsId);
   });
   bubbleController = installVoiceBubble({
