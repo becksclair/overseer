@@ -1083,3 +1083,63 @@ test("compaction does not turn calendars she no longer has into an empty day", (
   flush();
   expect(slots.knowledge().complete).toEqual(["deviceCalendar"]);
 });
+
+const until = (freshUntilMs: number, given: AmbientState): AmbientState => ({
+  ...given,
+  freshUntilMs,
+});
+
+describe("what she knew before a compaction", () => {
+  const review = "Cancelled or taken off the calendar: 16:00: Review";
+  test("shows that a plan went while the news of it still waited", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00"));
+    flush();
+    take();
+    slots.update(google("14:00", false));
+    slots.compacted();
+    flush();
+    expect(take()).toContain(review);
+  });
+
+  test("shows that a plan went again that was back since the last call", () => {
+    const first = call();
+    first.slots.update(google("14:00"));
+    first.flush();
+    const { slots, at, flush, take } = call({
+      earlier: new Map([["calendar", first.slots.memory().get("calendar")!]]),
+    });
+    slots.update(google("14:00", false));
+    flush();
+    expect(take()).toContain(review);
+    slots.update(until(100, google("14:00")));
+    flush();
+    take();
+    at(200);
+    slots.compacted();
+    slots.update(until(300, google("14:00", false)));
+    flush();
+    expect(take()).toContain(review);
+  });
+
+  test("stays known of a plan that is too old to be told again", () => {
+    const { slots, at, flush, take } = call();
+    const [lunch, later] = google("14:00").items;
+    slots.update(agenda("calendar", [lunch!, { ...later!, freshUntilMs: 100 }]));
+    flush();
+    take();
+    at(200);
+    slots.compacted();
+    flush();
+    const back = take();
+    expect(back).toContain("14:00: Lunch");
+    expect(back).not.toContain("Review");
+    expect([...slots.memory().get("calendar")!.contents.keys()].toSorted()).toEqual([
+      "lunch",
+      "review",
+    ]);
+    slots.update(google("14:00", false));
+    flush();
+    expect(take()).toContain(review);
+  });
+});
