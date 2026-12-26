@@ -2016,6 +2016,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
+    /**
+     * Whether it began on the phone line. `sessionChannel` goes back to standard once the phone
+     * controls are off, but what the call still has to record stays the caller's.
+     */
+    readonly isPhoneCall: boolean;
+    /** The provider ended this phone call, and the line has not hung up yet. */
+    isLineDead?: boolean;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
@@ -2258,6 +2265,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(sessionId);
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
+    if (connection.isPhoneCall) connection.isLineDead = true;
     // Keep the logical owner for recovery or final hangup, not a live media leg.
     if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
       connection.state = "provider-ended";
@@ -4149,14 +4157,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * The phone line names a session for each call. If one ever took the session of an app call, the
-   * gate of the caller would hear what is still to come of the owner's words there.
+   * The phone line names a session for each call. If an app call and a phone call ever shared one,
+   * what is still to come of the words of the first would be taken for words of the second: the gate
+   * of the caller would hear the owner's, or the caller's would be kept as the owner's own.
    */
-  const assertNoAppCall = (sessionId: string) => {
+  const assertNoOtherCall = (sessionId: string, channel: SessionChannel) => {
     const connection = openAiConnections.get(sessionId);
-    if (connection?.sessionChannel !== "standard" || phoneTrustSessions.has(sessionId)) return;
-    if (connection.state !== "closed" || lastWords.has(sessionId))
-      throw new Error("An app call on this session is not over yet");
+    if (!connection || connection.isPhoneCall === (channel === "phone_call")) return;
+    const isOver = connection.state === "closed" || connection.isLineDead;
+    if (isOver && !lastWords.has(sessionId)) return;
+    throw new Error(
+      `${connection.isPhoneCall ? "A phone" : "An app"} call on this session is not over yet`,
+    );
   };
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
@@ -4168,7 +4180,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
     }
     if (session.sessionChannel === "phone_call") {
-      assertNoAppCall(session.sessionId);
+      assertNoOtherCall(session.sessionId, "phone_call");
       const meta: PhoneCallBootstrapMeta = {
         ...(session.nativeCall && { nativeCall: session.nativeCall }),
         ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
@@ -7818,7 +7830,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : sessionChannel === "phone_call" || configuredPhoneCall
                 ? "phone_call"
                 : "standard";
-            if (resolvedSessionChannel === "phone_call") assertNoAppCall(sessionId);
+            if (!analysisSwap) assertNoOtherCall(sessionId, resolvedSessionChannel);
             const callDevice = existingConnection
               ? existingConnection.callDevice
               : voiceCallId
@@ -7845,8 +7857,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               continuesCall(sessionId, continued, { voiceCallId, desktopAttemptId })
                 ? continued
                 : undefined;
-            // The call that waited for new media is over once another one takes its place.
-            if (!analysisSwap && continued?.pendingMediaReplacement && !recoveringMediaConnection)
+            // The call that waited for new media is over once another one takes its place. So is a
+            // phone call that nobody hung up, and the gate of its caller goes with it.
+            const isAbandoned =
+              continued?.pendingMediaReplacement ||
+              (continued?.isLineDead &&
+                continued.state !== "closed" &&
+                resolvedSessionChannel !== "phone_call");
+            if (!analysisSwap && continued && isAbandoned && !recoveringMediaConnection)
               closeOpenAiConnection(sessionId, continued, false);
             // A call that goes on keeps what it said from a camera or screen. A new one does not get
             // it from earlier calls.
@@ -8453,6 +8471,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       providerSessionId: call.providerSessionId,
                       providerSessionIds: mergedProviderSessionIds,
                       sessionChannel: resolvedSessionChannel,
+                      isPhoneCall:
+                        resolvedSessionChannel === "phone_call" ||
+                        recoveringMediaConnection?.isPhoneCall === true,
                       toolContext,
                       ownerEventId,
                       voiceCallId,
@@ -13659,7 +13680,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (
         phoneTrustSessions.has(turn.voiceSessionId) ||
         isPhoneCallSessionId(turn.voiceSessionId) ||
-        openAiConnections.get(turn.voiceSessionId)?.sessionChannel === "phone_call"
+        openAiConnections.get(turn.voiceSessionId)?.isPhoneCall
       ) {
         await enqueueSanitizedPhoneTurn(turn);
         return;
@@ -13680,12 +13701,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (connection) connection.lastTurnAtMs = Date.now();
-      // Never write unscrubbed text for any phone session (registered gate or phone_call channel,
-      // including turns flushed synchronously while closing a phone_call connection).
+      // Never write unscrubbed text for any phone session (registered gate or a call that began on
+      // the phone line, including turns recorded while it closes or after it).
       if (
         phoneTrustSessions.has(turn.voiceSessionId) ||
         isPhoneCallSessionId(turn.voiceSessionId) ||
-        connection?.sessionChannel === "phone_call"
+        connection?.isPhoneCall
       ) {
         void enqueueSanitizedPhoneTurn(turn);
         return;

@@ -83,6 +83,11 @@ export async function conversation({
     openAiRealtime: gateway,
     operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
+    // Her own hang-up ends the call at the provider, as in the daemon.
+    phoneCallControl: {
+      endCall: async ({ sessionId }) => void gateway.closeCall(sessionId),
+      async sendDtmf() {},
+    },
     ...(onSpoke && {
       hindsight: { spoke: onSpoke } as unknown as HindsightIntegration,
     }),
