@@ -750,8 +750,10 @@ export class PluginApprovals {
     const closed = (this.#closed.get(sessionId) ?? []).filter(
       (card) => card.threadGeneration === threadGeneration && card.upAt <= writtenAt,
     );
+    // What went out on the owner's own words was never on a card.
     const answered = cards.filter(
-      (card) => card.state !== "waiting" && (this.#upAt.get(card) ?? 0) <= writtenAt,
+      (card) =>
+        card.state !== "waiting" && !card.isAsked && (this.#upAt.get(card) ?? 0) <= writtenAt,
     );
     const now = [...closed, ...answered]
       .filter(({ since }) => since > writtenAt)

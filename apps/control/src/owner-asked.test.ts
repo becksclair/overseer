@@ -1099,6 +1099,20 @@ test("a restart keeps that it went without a card, also in a ledger from before 
   ]);
 });
 
+test("one that went without a card is no card that has changed since", async () => {
+  const at = await owner();
+  const before = Date.now() - 1;
+  await at.goes(asked());
+  const approvals = new PluginApprovals(at.ledger);
+  cleanups.push(() => approvals.close());
+  const [sent] = approvals.outcomesSince("owner", 0, "a call");
+  const { threadGeneration } = sent!;
+  expect(approvals.cards("owner", threadGeneration)).toMatchObject([
+    { isAsked: true, state: "done" },
+  ]);
+  expect(approvals.changedSince("owner", threadGeneration, before)).toBeUndefined();
+});
+
 test("one that went out after a card does not go again without one", async () => {
   const at = await owner();
   at.state.verdict = "confirm";
