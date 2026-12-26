@@ -529,6 +529,7 @@ export type {
   OnePasswordTestResponse,
   OnePasswordTokenStatus,
 } from "./onepassword.ts";
+export { backendCostBasis, formatCallCost, formatCost } from "./call-cost.ts";
 export {
   billingModeSchema,
   callCostUpdatedControlMessageSchema,
