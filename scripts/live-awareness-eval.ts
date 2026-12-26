@@ -1071,6 +1071,9 @@ export async function run(
   const taken: CallTake[] = [];
   let seconds = 0;
   let closed = false;
+  // When the first call was dialled, and when closing the lab had ended whatever was still up.
+  let dialled: number | undefined;
+  let closedAt: number | undefined;
   // Set once a run that got through has said what its voices cost.
   let voicesNoted = false;
   // Her own model's calls, which neither voice's price covers.
@@ -1088,6 +1091,7 @@ export async function run(
     } finally {
       await lab.close();
     }
+    closedAt = Date.now();
     // Made now that the daemon has ended, when nothing can swap what they read and write.
     for (const make of packets.splice(0)) await make();
   };
@@ -1123,6 +1127,7 @@ export async function run(
       const between = lab.changes.slice(since);
       const draftsBefore = lab.drafts().length;
       const end = ends[index];
+      dialled ??= Date.now();
       const connecting = lab.call({
         brief: `${plan.brief}\n\n${callerRole(sayIn(language))}`,
         language,
@@ -1233,8 +1238,18 @@ export async function run(
     await rehearsal?.close();
     // A rehearsal's voices are counted as they answer, also in a run that broke off. How long a
     // broken-off live run was billed is unknown: it keeps the estimate, and her own model's calls.
+    // Calls with a hard end ran at most from the first dialling until the lab closed, and as long
+    // again as hanging up may take. Booking no more leaves room to play them again.
     if (reader) settle();
-    else if (!voicesNoted) settle(reserved);
+    else if (!voicesNoted)
+      settle(
+        capped && closedAt
+          ? Math.min(
+              reserved,
+              liveUsd(2, dialled ? (closedAt - dialled) / 1000 + HANG_UP_SECONDS : 0),
+            )
+          : reserved,
+      );
     console.log(
       `  ${line}: ${Math.round(seconds)} s on the line, $${cost(seconds).toFixed(3)} for both voices`,
     );

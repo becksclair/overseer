@@ -165,6 +165,8 @@ async function capped(
   spentUsd: number,
   ends: { endsAfter: number; endsNoSoonerThan?: number },
   steps: { do: "talk"; seconds: number }[] = [{ do: "talk", seconds: 60 }],
+  /** What goes wrong with the rig. */
+  fails?: "connecting" | "closing",
 ) {
   const home = await freshTestDirectory("awareness-capped-");
   const path = join(home, "spend.sqlite");
@@ -182,6 +184,7 @@ async function capped(
     changes: [],
     recallQueries: [],
     call: async () => {
+      if (fails === "connecting") throw new Error("No line");
       return {
         sessionId: "called",
         startedAt: Date.now(),
@@ -214,6 +217,7 @@ async function capped(
     cardSeen: () => false,
     screenUse: () => ({ shared: 0, read: 0 }),
     close: async () => {
+      if (fails === "closing") throw new Error("It would not close");
       done.push("closed");
     },
   };
@@ -328,6 +332,25 @@ test("a call that has less to spend is given a sooner end, and none below its sh
   await expect(short.ran).rejects.toThrow("this call can cost $0.80");
   expect(short.done).toEqual([]);
   said.mockRestore();
+});
+
+/** What the voices of a run are noted at. */
+const booked = (path: string) => spendByDay({ path }).find(({ of }) => of === "voices")!.usd;
+
+test("a call with a set end that broke off is booked at what it can at most have cost", async () => {
+  using clock = stoppedClock();
+  const plan = { endsAfter: 570, endsNoSoonerThan: 390 };
+
+  // No time passed, so it is the 30 s that hanging up may take, not the $1.00 of its end.
+  const short = await capped(0, plan, [], "connecting");
+  await expect(clock.through(short.ran)).rejects.toThrow("No line");
+  expect(booked(short.path)).toBeCloseTo(liveUsd(2, 30));
+
+  // With a lab that did not close, nothing says that the voices stopped.
+  judges = readings();
+  const open = await capped(0, plan, [], "closing");
+  await expect(clock.through(open.ran)).rejects.toThrow("It would not close");
+  expect(booked(open.path)).toBeCloseTo(liveUsd(2, 600));
 });
 
 test("a live run that broke off still says what her own model cost", async () => {
