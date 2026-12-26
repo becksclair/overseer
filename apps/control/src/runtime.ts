@@ -4241,9 +4241,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
-  /** What was left for her in these, in the words that the call is given. */
-  const notesToHer = (sessionId: string, replies: readonly object[]) =>
-    notesIn(replies as readonly Reply[]).map((words) => voiceSummary(ledger, sessionId, words));
+  /** With what in this output was left for her in these replies, if anything was. */
+  const withNotesToHer = <Output extends object>(
+    sessionId: string,
+    output: Output,
+    replies: readonly object[],
+  ): { output: Output; notesToHer?: string[] } => {
+    const words = Object.values(output).filter((value) => typeof value === "string");
+    const notes = notesIn(replies as readonly Reply[])
+      .map((left) => voiceSummary(ledger, sessionId, left))
+      .filter((left) => words.some((told) => told.includes(left)));
+    return { output, ...(notes.length && { notesToHer: notes }) };
+  };
 
   /** What the owner may not have heard on a call that goes on after a restart. */
   const stillUnheardOn = (sessionId: string, callId: string): StillUnheard => {
@@ -4256,15 +4265,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const isPartOnly = kind === "parts";
           const task = event.taskId ?? "";
           const told = isPartOnly ? [] : partsTold(ledger.database, sessionId, task, unheard);
-          return {
-            output:
-              event.type === "AssistantTurnFinal"
-                ? {
-                    status: "partial",
-                    summary: voiceSummary(ledger, sessionId, forSpeaking([event.payload])),
-                  }
-                : normalizedTerminalOutput(ledger, withoutParts(event, told)),
-            notesToHer: notesToHer(sessionId, [event.payload]),
+          const output =
+            event.type === "AssistantTurnFinal"
+              ? {
+                  status: "partial",
+                  summary: voiceSummary(ledger, sessionId, forSpeaking([event.payload])),
+                }
+              : normalizedTerminalOutput(ledger, withoutParts(event, told));
+          return Object.assign(withNotesToHer(sessionId, output, [event.payload]), {
             sources: recordedSources(ledger.database, sessionId, task),
             request: event.commandId && requestOf(event.commandId),
             turns,
@@ -4278,7 +4286,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (!isPartOnly) noteAnswerHeard(sessionId, task, next);
             },
             onTold: isPartOnly ? undefined : () => noteAnswerSaid(sessionId, task),
-          };
+          });
         },
       );
       return { answers, looks: unheard.looks };
@@ -4588,8 +4596,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         beforeTold: noteOlderThanCard,
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
-        output,
-        notesToHer: notesToHer(claimed.sessionId, [event.payload, ...repliesOf(task)]),
+        ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
           (openAi.owner === "android"
@@ -10619,23 +10626,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (isPending?.() === false) return "dropped";
         if (!mayAsk()) return "held_back";
       }
+      const spoken =
+        typeof summary === "string"
+          ? {
+              ...output,
+              summary: voiceSummary(
+                ledger,
+                task.sessionId,
+                connection.scenes?.forSpeech(summary) ?? summary,
+              ),
+            }
+          : output;
       const kept = await options.openAiRealtime.sendFunctionOutput({
         ...recipient,
         providerCallId: delegation.providerCallId,
-        output:
-          typeof summary === "string"
-            ? {
-                ...output,
-                summary: voiceSummary(
-                  ledger,
-                  task.sessionId,
-                  connection.scenes?.forSpeech(summary) ?? summary,
-                ),
-              }
-            : output,
+        ...withNotesToHer(task.sessionId, spoken, repliesOf(task)),
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
-        notesToHer: notesToHer(task.sessionId, repliesOf(task)),
         request: requestOf(task.commandId),
         isPending,
         onHeard: (states) => keepStates(delegation, "parts", parts, states),
