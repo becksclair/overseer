@@ -116,6 +116,7 @@ import { FileCredentialStore } from "./credential-store.ts";
 import { BrainTap, type BrainDiagnostic } from "./diagnostics.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
 import {
+  FIREWORKS_PROVIDER,
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
   fireworksRoute,
@@ -1527,6 +1528,7 @@ class BrainOperator implements OperatorContract {
   #ended = false;
   /** Whether the current run produced any assistant text. */
   #hasReply = false;
+  #finalToolRequest: string | undefined;
   /**
    * Set when a record of the current run could not be committed. Nothing uncommitted is reported
    * except the run's failure, and Pi's context is rebuilt from the committed records before the
@@ -2629,6 +2631,36 @@ class BrainOperator implements OperatorContract {
       ? this.#agent.state.messages.length
       : undefined;
     this.#agent.onPayload = tools?.onPayload;
+    const finalRequest = tools?.finalToolRequest;
+    if (finalRequest) {
+      // Continue this same run once. End after its tool results, without a narration request.
+      this.#agent.finishTurn = ({ message, toolResults }, signal) => {
+        if (this.#finalToolRequest) {
+          if (toolResults.length) this.#hasReply = true;
+          return { action: "end" };
+        }
+        if (
+          signal?.aborted ||
+          message.stopReason !== "stop" ||
+          toolResults.length ||
+          !this.#hasReply
+        )
+          return;
+        this.#finalToolRequest = finalRequest();
+        if (this.#finalToolRequest) return { action: "continue" };
+      };
+      this.#agent.onPayload = (body, model) => {
+        // Use the provider that actually receives this request, including a stand-in. Claude
+        // Sonnet and Opus 5.6 reject forced tool use, even with adaptive thinking.
+        if (
+          this.#finalToolRequest &&
+          (model.provider === FIREWORKS_PROVIDER || model.provider === BRAIN_PROVIDER) &&
+          isRecord(body)
+        )
+          return { ...body, tool_choice: "required" };
+        return tools.onPayload?.(body, model);
+      };
+    }
     this.#runEffort = effort;
     this.#runSkillOverride = skillOverride;
     this.#readToolSkillOverride = tools?.getSkillOverride;
@@ -2763,6 +2795,8 @@ class BrainOperator implements OperatorContract {
     this.#observation?.release();
     this.#observation = undefined;
     this.#agent.onPayload = undefined;
+    this.#agent.finishTurn = undefined;
+    this.#finalToolRequest = undefined;
     this.#transcript = undefined;
     this.#attachments = undefined;
     this.#agent.state.model = this.#defaultModel;
@@ -3596,6 +3630,15 @@ class BrainOperator implements OperatorContract {
             ? { role: "system", content: userText(message), timestamp: message.timestamp }
             : message,
         ),
+      };
+    // A final reminder belongs to this provider request alone, never to the owner's history.
+    if (this.#finalToolRequest)
+      context = {
+        ...context,
+        messages: [
+          ...context.messages,
+          { role: "user", content: this.#finalToolRequest, timestamp: Date.now() },
+        ],
       };
     const rules = this.#standingInstructions?.();
     const chatPrompt = this.#isChat && this.#deps.chatSystemPrompt?.();
@@ -4681,6 +4724,8 @@ function agentTools(
 ) {
   const desktop = binding.desktop;
   const names = binding.tools.map((tool) => tool.name);
+  if (binding.finalToolRequest && names.length !== 1)
+    throw new Error("A final tool request needs exactly one tool");
   const look = names.includes(OBSERVE);
   if (desktop) {
     if (
@@ -4849,6 +4894,7 @@ function agentTools(
   return {
     definitions,
     syncTools,
+    finalToolRequest: binding.finalToolRequest,
     onPayload,
     observation,
     getSkillOverride: binding.getSkillOverride,

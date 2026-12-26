@@ -357,6 +357,20 @@ test("a caller can withdraw an instruction after the thread read and before the 
   expect(calls).toEqual([check]);
 });
 
+test("a run that ended before speaking never repeats a previous run's answer", async () => {
+  const { host } = fakeT3([
+    {
+      thread: { ...thread, status: "failed", latestRunId: "run-2", runCount: 2 },
+      items: [
+        { type: "assistant_message", runId: "run-1", text: "The first job succeeded." },
+        { type: "user_message", runId: "run-2", text: "Now do another." },
+        { type: "error", runId: "run-2", text: "Failed before speaking." },
+      ],
+    },
+  ]);
+  expect((await host.read(threadId)).latest).toBeUndefined();
+});
+
 test("send and stop recheck the current thread and keep their own request ids", async () => {
   const running = {
     thread: {
@@ -368,7 +382,7 @@ test("send and stop recheck the current thread and keep their own request ids", 
     },
     items: [
       { type: "assistant_message", text: "Earlier reply" },
-      { type: "assistant_message", text: "Latest reply" },
+      { type: "assistant_message", runId: "run-1", text: "Latest reply" },
       { type: "user_message", text: "Run lint" },
     ],
   };
@@ -384,6 +398,7 @@ test("send and stop recheck the current thread and keep their own request ids", 
     status: "running",
     running: true,
     latest: "Latest reply",
+    runId: "run-1",
   });
   await host.interrupt(threadId, "cancel-id");
   expect(calls).toEqual([

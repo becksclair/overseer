@@ -8,6 +8,7 @@ import {
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
+import type { CodingWorkerState } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -207,15 +208,16 @@ export async function startTypedWork(
   });
 
   /** Every request the model got, and the tools it was offered, by name and as they were sent. */
-  const requests: { text: string; tools: string[]; sentTools: string }[] = [];
+  const requests: { text: string; tools: string[]; sentTools: string; toolChoice: unknown }[] = [];
   let script: Step[] = [];
   model.answer(() => "");
-  model.inspect((messages, tools) => {
+  model.inspect((messages, tools, toolChoice) => {
     const text = JSON.stringify(messages);
     requests.push({
       text,
       tools: tools.map((t) => t.function.name),
       sentTools: JSON.stringify(tools),
+      toolChoice,
     });
     const step = script.shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
@@ -435,9 +437,15 @@ export const write = (text: string): Call => [
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do. */
-export function codingLane(ledger: Ledger, jobs: string[]) {
+export function codingLane(
+  ledger: Ledger,
+  jobs: string[],
+  read = async (): Promise<CodingWorkerState> => ({ status: "idle", running: false }),
+  onEnded?: (sessionId: string) => void,
+) {
   const lane = createCodingWorkerLane({
     ledger,
+    ...(onEnded && { onEnded }),
     host: {
       binding: async () => ({
         instanceId: "claudeAgent",
@@ -452,7 +460,7 @@ export function codingLane(ledger: Ledger, jobs: string[]) {
         jobs.push(text);
       },
       interrupt: async () => {},
-      read: async () => ({ status: "idle", running: false }),
+      read,
     },
   });
   onCleanup(() => lane[Symbol.dispose]());
