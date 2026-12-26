@@ -575,9 +575,10 @@ test("a request of hers that does not fit cuts the run, and what then fails leav
     opening: (url) => (desk = url),
     labbed: {
       changes: [],
-      // The call does not come up, because she was not let ask for what it needs.
+      // The call does not come up, because she was not let ask for what it needs. That would have
+      // fit under the limit, but not beside what is kept for the voices.
       call: async () => {
-        expect((await atDesk(desk, "/hold", request(1))).status).toBe(402);
+        expect((await atDesk(desk, "/hold", request(0.04))).status).toBe(402);
         throw new Error("Her voice never arrived");
       },
     },
