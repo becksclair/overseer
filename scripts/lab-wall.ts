@@ -3,8 +3,8 @@
  *
  * A home of its own hides nothing: a worker reads any path of the account. So the daemon, and all it
  * starts, has a file system of its own (bubblewrap), which holds what is named here and nothing
- * else, and a network of its own (pasta), which reaches the public internet and the lab's own ports.
- * Where the wall cannot be set up, nothing starts.
+ * else, a network of its own (pasta), which reaches the public internet and the lab's own ports, and
+ * a session keyring of its own (keyctl). Where the wall cannot be set up, nothing starts.
  *
  * What the daemon leaves in its folders is not trusted either. A link there points wherever it was
  * told to, so while the daemon runs this side opens what is there through `labOpen` and the helpers
@@ -46,7 +46,7 @@ const KEYS = "/opt/lab/keys";
  */
 const DNS = "10.255.255.53";
 const PUBLIC_DNS = "1.1.1.1";
-const TOOLS = ["/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"] as const;
+const TOOLS = ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"] as const;
 
 /** All of the project a daemon reads. What git ignores in it is empty inside, but for packages. */
 const PROJECT = [
@@ -132,6 +132,29 @@ const CLOSED = [
   "224.0.0.0/4",
   "240.0.0.0/4",
 ];
+
+/**
+ * How long a daemon that was asked to end has before all of its wall is killed. It is longer than
+ * any caller waits before it kills the daemon itself.
+ */
+const PATIENCE_SECONDS = 10;
+
+/**
+ * Sets the network's rules and becomes bwrap. It leaves a watcher beside bwrap, where nothing inside
+ * can end it: once the lab's side of stdin has closed, also because the lab was killed, the daemon
+ * has that long, and then the watcher ends everything.
+ */
+const OUTSIDE = [
+  '/usr/bin/nft -f "$1" || exit 70',
+  // To the watcher, -1 is every process of the namespace it is in. Only the first process of a
+  // namespace of pasta's own may leave one that says it.
+  '[ "$$" = 1 ] || exit 71',
+  'exec 3<"$2" 4<&0',
+  "shift 2",
+  `( exec 3<&-; read -r _ <&4; sleep ${PATIENCE_SECONDS}; kill -KILL -1 ) >/dev/null 2>&1 &`,
+  "exec 4<&-",
+  'exec "$@"',
+].join("\n");
 
 /** Ends with the daemon, and asks it to end once the lab's side of stdin closes. */
 const SUPERVISE = [
@@ -292,12 +315,17 @@ export function labDatabase(database: string, { readonly = true } = {}) {
 }
 
 /** The processes that have the wall's own files mounted, which are those inside one wall. */
-async function heldBy(mark: string) {
+async function heldBy(mark: string, proc: string) {
   const found: number[] = [];
-  for (const name of await readdir("/proc")) {
+  for (const name of await readdir(proc)) {
     if (!Number(name)) continue;
-    // One that has just gone, or is past its file system, can write nothing any more.
-    const mounts = await readFile(`/proc/${name}/mountinfo`, "utf8").catch(() => "");
+    const mounts = await readFile(join(proc, name, "mountinfo"), "utf8").catch(
+      (error: NodeJS.ErrnoException) => {
+        // One that has gone, or has ended and waits to be noticed (EINVAL), writes nothing more.
+        if (!["ENOENT", "ESRCH", "EINVAL"].includes(error.code ?? "")) throw error;
+        return "";
+      },
+    );
     if (mounts.includes(`/${mark}/`)) found.push(Number(name));
   }
   return found;
@@ -307,9 +335,9 @@ async function heldBy(mark: string) {
  * Returns once nothing is inside the wall that `mark` names, ending what still is. The kernel ends a
  * sandbox with its launcher; this makes sure of it before anything there is cleaned or read.
  */
-export async function emptySandbox(mark: string, patience = 60_000) {
+export async function emptySandbox(mark: string, { patience = 60_000, proc = "/proc" } = {}) {
   const giveUp = Date.now() + patience;
-  for (let left = await heldBy(mark); left.length; left = await heldBy(mark)) {
+  for (let left = await heldBy(mark, proc); left.length; left = await heldBy(mark, proc)) {
     if (Date.now() > giveUp) throw new Error(`Processes ${left.join(", ")} did not end`);
     for (const pid of left)
       try {
@@ -321,13 +349,24 @@ export async function emptySandbox(mark: string, patience = 60_000) {
   }
 }
 
-/** Takes out of a folder all that is neither file nor folder, such as a link the daemon made. */
-async function keepPlain(folder: string) {
+/** All in a folder that is neither file nor folder, such as a link the daemon made. */
+async function notPlain(folder: string): Promise<string[]> {
+  const found: string[] = [];
   for (const entry of await readdir(folder, { withFileTypes: true })) {
     const path = join(folder, entry.name);
-    if (entry.isDirectory()) await keepPlain(path);
-    else if (!entry.isFile()) await rm(path, { force: true });
+    if (entry.isDirectory()) found.push(...(await notPlain(path)));
+    else if (!entry.isFile()) found.push(path);
   }
+  return found;
+}
+
+/**
+ * Refuses a folder that holds any of those, as one does whose lab was killed before the wall could
+ * take them out. To be asked before what a lab left is read again.
+ */
+export async function assertPlain(folder: string) {
+  const [odd] = await notPlain(folder);
+  if (odd) throw notFollowed(odd);
 }
 
 /** What git ignores below the mounted folders, such as `.env` files and builds. */
@@ -386,7 +425,10 @@ export type Walled = {
   readonly exited: Promise<number>;
   /** Set as soon as the daemon has ended, before its folders are fit to read. */
   readonly exitCode: number | null;
-  /** Any signal but `SIGKILL` asks the daemon to end as `SIGTERM` does. */
+  /**
+   * Any signal but `SIGKILL` asks the daemon to end as `SIGTERM` does. One that has not ended after
+   * a while is killed.
+   */
   kill(signal?: NodeJS.Signals): void;
 };
 
@@ -497,7 +539,8 @@ export async function spawnWalled(options: {
     "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
     "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
     ...files.flatMap(([name]) => ["--ro-bind", join(etc, name), `/etc/${name}`]),
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    // /proc/keys names the keys of the account, and their numbers.
+    "--proc", "/proc", "--ro-bind", empty, "/proc/keys", "--dev", "/dev", "--tmpfs", "/tmp",
     ...mounts,
     "--chdir", WALLED_PROJECT,
   ];
@@ -506,14 +549,15 @@ export async function spawnWalled(options: {
   // prettier-ignore
   const child = Bun.spawn(
     [
+      // Otherwise the daemon has the session keyring of whoever started the lab, and what is in it.
+      "/usr/bin/keyctl", "session", "-",
       "/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw",
       ...(serves.length
         ? ["--host-lo-to-ns-lo", "-t", `127.0.0.1/${serves.join(",")}`]
         : ["-t", "none"]),
       "-u", "none", "-T", calls.length ? calls.join(",") : "none", "-U", "none",
       "--dns-forward", DNS, "--dns-host", PUBLIC_DNS,
-      "--", "/bin/sh", "-c", '/usr/bin/nft -f "$1" || exit 70; exec 3<"$2"; shift 2; exec "$@"',
-      "wall", rules, sandboxFile,
+      "--", "/bin/sh", "-c", OUTSIDE, "wall", rules, sandboxFile,
       "/usr/bin/bwrap", "--args", "3", "--", "/bin/sh", "-c", SUPERVISE, "lab", ...command,
     ],
     // From no folder of the owner's, which the daemon's first process would otherwise carry.
@@ -524,7 +568,8 @@ export async function spawnWalled(options: {
     exitCode = code;
     try {
       await emptySandbox(basename(etc));
-      for (const folder of [home, ...write]) await keepPlain(folder);
+      for (const folder of [home, ...write])
+        for (const odd of await notPlain(folder)) await rm(odd, { force: true });
     } catch (error) {
       // What the daemon left may not be what it looks like, so nothing finds it under its own name.
       const aside: string[] = [];

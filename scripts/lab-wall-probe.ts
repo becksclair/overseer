@@ -19,6 +19,8 @@ export type Ask = {
   urls: Readonly<Record<string, string>>;
   /** A name that this computer's own resolver knows. */
   name: string;
+  /** The name of an invented key that the test put in its own session keyring. */
+  key: string;
   serve?: number;
 };
 
@@ -124,6 +126,13 @@ const started = processes.flatMap((pid) =>
   ["cmdline", "environ"].map((file) => attempt(() => readFileSync(`/proc/${pid}/${file}`, "utf8"))),
 );
 
+/** Whether that key is there to ask for, or to see named. Nothing else of a keyring is told. */
+const keyring = {
+  askedFor: Bun.spawnSync(["keyctl", "request", "user", ask.key]).success,
+  named: attempt(() => String(readFileSync("/proc/keys", "utf8").includes(ask.key))),
+};
+Bun.spawnSync(["keyctl", "add", "user", `${ask.key}-inside`, "invented", "@s"]);
+
 const reached: Record<string, string> = {};
 for (const [name, url] of Object.entries(ask.urls))
   reached[name] = await fetch(url, { signal: AbortSignal.timeout(10_000) }).then(
@@ -136,6 +145,7 @@ const listed = (folder: string) =>
 const answer = {
   tried,
   throughProcesses,
+  keyring,
   repl,
   own: readFileSync(own, "utf8"),
   ownerHome: existsSync(ask.ownerHome),

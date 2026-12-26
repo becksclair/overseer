@@ -24,6 +24,7 @@ import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import type { Ask } from "./lab-wall-probe.ts";
 import {
+  assertPlain,
   assertWall,
   emptySandbox,
   labDatabase,
@@ -41,10 +42,12 @@ const probe = join(import.meta.dir, "lab-wall-probe.ts");
 // The tools on their own, so that a fault in the wall fails these tests and does not skip them.
 const canWall =
   process.platform === "linux" &&
-  ["/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"].every((tool) => existsSync(tool)) &&
+  ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"].every((tool) =>
+    existsSync(tool),
+  ) &&
   Bun.spawnSync(
     // prettier-ignore
-    ["/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw", "--host-lo-to-ns-lo",
+    ["/usr/bin/keyctl", "session", "-", "/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw", "--host-lo-to-ns-lo",
       "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--",
       "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "/usr/bin/true"],
   ).success;
@@ -58,6 +61,8 @@ const scratch = async (parent: string, name: string) => {
 afterAll(async () => {
   for (const path of made) await rm(path, { recursive: true, force: true });
 });
+
+const keyctl = (...args: string[]) => Bun.spawnSync(["/usr/bin/keyctl", ...args]);
 
 const serve = (host: string, text: string) =>
   Bun.serve({ hostname: host, port: 0, fetch: () => new Response(text) });
@@ -162,13 +167,122 @@ test.skipIf(!canWall)(
     // A sandbox that has outlived what started it: it has the wall's own file and does not end.
     const left = Bun.spawn(
       // prettier-ignore
-      ["/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/",
+      ["/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
         "--ro-bind", join(wall, "hosts"), "/etc/hosts", "/bin/sh", "-c", "echo in; exec sleep 600"],
       { stdout: "pipe" },
     );
     await left.stdout.getReader().read();
-    await emptySandbox(basename(wall));
-    expect(await left.exited).toBe(137);
+    // A process that has ended and that nothing has noticed, which has no mounts to be read.
+    const unnoticed = Bun.spawn(["/bin/sh", "-c", "/usr/bin/true & echo $!; exec sleep 600"], {
+      stdout: "pipe",
+    });
+    try {
+      const { value } = await unnoticed.stdout.getReader().read();
+      const zombie = `/proc/${new TextDecoder().decode(value).trim()}/status`;
+      while (!(await readFile(zombie, "utf8")).includes("State:\tZ")) await Bun.sleep(10);
+      await emptySandbox(basename(wall));
+      expect(await left.exited).toBe(137);
+    } finally {
+      unnoticed.kill("SIGKILL");
+      left.kill("SIGKILL");
+    }
+  },
+  120_000,
+);
+
+test("a process that cannot be looked at is not taken to be gone", async () => {
+  const proc = await scratch(tmpdir(), "lab-proc-");
+  // Reading this fails as no process that has gone or ended fails.
+  await mkdir(join(proc, "123", "mountinfo"), { recursive: true });
+  await expect(emptySandbox("a-wall", { proc })).rejects.toThrow("EISDIR");
+});
+
+test("what a killed lab left is not read again while it holds a link", async () => {
+  const folder = await scratch(tmpdir(), "lab-left-");
+  const elsewhere = await scratch(tmpdir(), "lab-elsewhere-");
+  await mkdir(join(folder, "plain"));
+  await writeFile(join(folder, "plain", "file"), "kept");
+  await assertPlain(folder);
+  await symlink(elsewhere, join(folder, "plain", "link"));
+  await expect(assertPlain(folder)).rejects.toThrow("is not followed");
+  expect((await readdir(join(folder, "plain"))).toSorted()).toEqual(["file", "link"]);
+});
+
+/** Every process started with `word` in its command, which all that a wall starts is here. */
+async function startedWith(word: string) {
+  const found: number[] = [];
+  for (const pid of await readdir("/proc")) {
+    if (!Number(pid)) continue;
+    const command = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
+    if (command.includes(word)) found.push(Number(pid));
+  }
+  return found;
+}
+
+// It ignores the request, and first ends the shell that would have passed one on.
+const stubborn = (word: string) => `
+      : ${word}
+      trap "" TERM
+      for status in /proc/[0-9]*/status; do
+        pid=\${status#/proc/}; pid=\${pid%/status}
+        [ "$pid" != "$$" ] && grep -q "^PPid:.$PPID$" "$status" && kill -KILL "$pid"
+      done
+      echo up > "$HOME/up"
+      while :; do sleep 0.1; done`;
+const stubbornWord = () => `lab-stubborn-${crypto.randomUUID()}`;
+const stubbornDaemon = (word: string, home: string) => ({
+  command: ["/bin/sh", "-c", stubborn(word)],
+  home,
+  env: {},
+  calls: [],
+  serves: [],
+  output: 2,
+});
+const hasStarted = async (home: string) => {
+  while (!existsSync(join(home, "up"))) await Bun.sleep(20);
+};
+
+test.skipIf(!canWall)(
+  "a daemon that does not end when asked is killed, also when the lab was killed",
+  async () => {
+    const [asked, orphaned] = [stubbornWord(), stubbornWord()];
+    const homes = [
+      await scratch(tmpdir(), "lab-wall-home-"),
+      await scratch(tmpdir(), "lab-wall-home-"),
+    ];
+    // A lab of its own, to be killed.
+    const lab = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `const { spawnWalled } = await import(${JSON.stringify(join(import.meta.dir, "lab-wall.ts"))});
+         await (await spawnWalled(${JSON.stringify(stubbornDaemon(orphaned, homes[1]!))})).exited;`,
+      ],
+      { cwd: projectRoot, stdout: "inherit", stderr: "inherit" },
+    );
+    const walled = await spawnWalled(stubbornDaemon(asked, homes[0]!));
+    try {
+      await Promise.all(homes.map(hasStarted));
+      expect((await startedWith(asked)).length).toBeGreaterThan(1);
+      expect((await startedWith(orphaned)).length).toBeGreaterThan(1);
+      walled.kill("SIGTERM");
+      lab.kill("SIGKILL");
+      await lab.exited;
+      // Bounded well past what the wall allows, so that a daemon it leaves fails here and is ended.
+      const giveUp = Date.now() + 60_000;
+      const left = async () => [...(await startedWith(asked)), ...(await startedWith(orphaned))];
+      while ((await left()).length && Date.now() < giveUp) await Bun.sleep(100);
+      expect(await left()).toEqual([]);
+      expect(await walled.exited).toBe(137);
+    } finally {
+      for (const word of [asked, orphaned])
+        for (const pid of await startedWith(word))
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // It ended on its own.
+          }
+    }
   },
   120_000,
 );
@@ -294,6 +408,15 @@ test.skipIf(!canWall)(
     const address = Object.values(networkInterfaces())
       .flatMap((list) => list ?? [])
       .find(({ family, internal }) => family === "IPv4" && !internal)?.address;
+    // An invented key in the session keyring of this run, which is that of a lab's starter.
+    const key = `overseer-lab-probe-${crypto.randomUUID()}`;
+    const there = (name: string) => keyctl("request", "user", name).success;
+    const forget = (name: string) => {
+      const found = keyctl("request", "user", name);
+      if (found.success) keyctl("unlink", found.stdout.toString().trim(), "@s");
+    };
+    expect(keyctl("add", "user", key, "invented", "@s").success).toBe(true);
+
     const urls = {
       lab: `http://127.0.0.1:${lab.port}`,
       other: `http://127.0.0.1:${other.port}`,
@@ -312,6 +435,7 @@ test.skipIf(!canWall)(
         hostPid: process.pid,
         urls,
         name: hostname(),
+        key,
         ...(walled && { serve: port }),
       };
       if (hasRepl)
@@ -378,9 +502,15 @@ test.skipIf(!canWall)(
       expect(unwalled.ignored).toEqual([secret]);
       expect(unwalled.reached).toMatchObject({ lab: "lab", other: "other" });
       expect(unwalled.resolved).toBe("found");
+      expect(unwalled.keyring).toEqual({ askedFor: true, named: "true" });
+      // A key added inside lands in that keyring too.
+      expect(there(`${key}-inside`)).toBe(true);
+      forget(`${key}-inside`);
       if (hasRepl) expect(unwalled.repl).toContain(secret);
 
       const { answer, home, evidence, fromLab } = await run(true);
+      expect(answer.keyring).toEqual({ askedFor: false, named: "false" });
+      expect(there(`${key}-inside`)).toBe(false);
       expect(JSON.stringify(answer)).not.toContain(secret);
       for (const { way, readFile: read, findFiles, shell } of answer.tried) {
         expect([way, JSON.parse(read).kind]).toEqual([way, "unavailable"]);
@@ -442,6 +572,8 @@ test.skipIf(!canWall)(
       expect(await readFile(join(evidence, "evidence.txt"), "utf8")).toBe("kept");
       expect(await readFile(join(home, "ended.txt"), "utf8")).toBe("asked to end");
     } finally {
+      forget(`${key}-inside`);
+      forget(key);
       for (const server of [lab, other, all]) await server.stop(true);
     }
   },
@@ -462,7 +594,9 @@ test.skipIf(!canWall)(
       expect(daemon.enrollmentPayload).not.toBe("");
       expect(existsSync(daemon.database)).toBe(true);
       const started = spawn.mock.calls.map(([command]) => command as unknown as string[]);
-      expect(started.map(([program]) => program)).toEqual(["/usr/bin/pasta"]);
+      expect(started.map((command) => command.slice(0, 4))).toEqual([
+        ["/usr/bin/keyctl", "session", "-", "/usr/bin/pasta"],
+      ]);
     } finally {
       await daemon.cleanup();
     }
