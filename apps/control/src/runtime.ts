@@ -676,6 +676,11 @@ type CallSurroundings = {
 const LAST_WORDS_WAIT_MS = 1_000;
 /** How long a daemon that stops waits for the verdict on words that nobody could judge later. */
 const STOP_LAST_WORDS_WAIT_MS = 5_000;
+/**
+ * How long a check of what was said on the phone keeps the session from another call. After that,
+ * the words are lost if another call takes it.
+ */
+const PHONE_CHECK_LIMIT_MS = 30_000;
 /** A lookup beside a worker is mostly done by then. A card or a phone errand is not. */
 const SLOW_TOOL_CALL_MS = 3_000;
 const WAITS_FOR_WORKERS: ReadonlySet<string> = new Set([
@@ -4501,6 +4506,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.endTask(task, settle);
   };
 
+  /** Nobody is on the call any more, whether it hung up or its line died. */
+  const isOver = ({ state, isLineDead }: OpenAiConnection) => state === "closed" || isLineDead;
+
   /**
    * The phone line names a session for each call. If an app call and a phone call ever shared one,
    * what is still to come of the words of the first would be taken for words of the second: the gate
@@ -4509,8 +4517,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const assertNoOtherCall = (sessionId: string, channel: SessionChannel) => {
     const connection = openAiConnections.get(sessionId);
     if (!connection || connection.isPhoneCall === (channel === "phone_call")) return;
-    const isOver = connection.state === "closed" || connection.isLineDead;
-    if (isOver && !lastWords.has(sessionId)) return;
+    if (isOver(connection) && !lastWords.has(sessionId)) return;
     throw new Error(
       `${connection.isPhoneCall ? "A phone" : "An app"} call on this session is not over yet`,
     );
@@ -13663,6 +13670,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const prior = phoneTurnQueues.get(turn.voiceSessionId) ?? Promise.resolve();
     const next = prior.then(async () => {
       const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
+      // The passphrase opens the call it was said on, never the next one on this session.
+      const isCallOn = () => {
+        const connection = openAiConnections.get(turn.voiceSessionId);
+        return (
+          connection?.providerSessionIds?.has(turn.providerSessionId) === true &&
+          (!isOver(connection) || connection.pendingMediaReplacement === true)
+        );
+      };
       const isSameLiveCall = () =>
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
@@ -13676,7 +13691,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         capturedEntry.gate.authState === "owner_locked" &&
         !ledger.hasEvent(turnId)
       ) {
-        const authResult = await capturedEntry.gate.handleCallerUtterance(turn.text);
+        const authResult = await capturedEntry.gate.handleCallerUtterance(turn.text, isCallOn);
         // Any turn spoken while `owner_locked` MUST stay redacted even if an interleaved unlock
         // completed ahead of it in the gate's serial queue.
         sanitizedText = lockedAtEnqueue ? REDACTED_PASSPHRASE_MARKER : authResult.sanitizedText;
@@ -13746,7 +13761,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
     });
     phoneTurnQueues.set(turn.voiceSessionId, tracked);
-    awaitLastWords(turn.voiceSessionId, turn.providerSessionId, tracked);
+    const limit = Promise.withResolvers<void>();
+    const timer = setTimeout(() => {
+      options.onError?.(
+        new Error("What was said on a phone call is still being checked for the passphrase"),
+      );
+      limit.resolve();
+    }, PHONE_CHECK_LIMIT_MS);
+    void tracked.then(() => clearTimeout(timer));
+    awaitLastWords(
+      turn.voiceSessionId,
+      turn.providerSessionId,
+      Promise.race([tracked, limit.promise]),
+    );
     return next;
   };
 
