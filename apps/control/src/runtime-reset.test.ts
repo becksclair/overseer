@@ -312,32 +312,43 @@ test.each(["a Reset", "a hangup"])(
 
 test("the end of a memory that was cut at the start of a call is told when it is asked about", async () => {
   const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(20);
-  const long = ["Thursday", "Friday", "Monday"].map((day) => ({
-    text: `${day}. ${chat}The flight moved to ${day}.`,
+  const long = Array.from({ length: 12 }, (_, id) => ({
+    text: `Talk ${id}. ${chat}The flight of talk ${id} moved.`,
     domain: "private:kate-dev",
+    eventTime: "2026-03-04T10:00:00Z",
+    heard: true as const,
   }));
   let atStart = "";
-  const told: string[] = [];
+  const after: string[] = [];
   const daemon = await liveCalls(ledger, HOME, {
-    recallBackground: async (query) =>
-      query === STARTUP_HINDSIGHT_DOSSIER_QUERY ? long : [long[0]!],
+    async recallBackground(query) {
+      // The one that is asked for, then those nearest to it.
+      const asked = Number(/Talk (\d+)\?$/.exec(query)?.[1] ?? 0);
+      const distance = (talk: (typeof long)[number]) => Math.abs(long.indexOf(talk) - asked);
+      return long.toSorted((a, b) => distance(a) - distance(b));
+    },
     async createCall({ current }) {
       atStart = JSON.stringify(current!());
       return { answerSdp: "v=0\r\nanswer", providerSessionId: "live-leg" };
     },
-    addBackground: ({ brief }) => void told.push(brief),
+    addBackground: ({ brief }) => void after.push(brief),
   });
+  const heard = () => [atStart, ...after].join("\n");
   try {
     expect((await daemon.start()).status).toBe(200);
-    const heard = () => [atStart, ...told].join("\n");
-    await until(() => heard().includes("cut short, there is more) Monday."));
-    expect(heard()).not.toContain("The flight moved to Thursday.");
-    daemon.runtime.handleOpenAiMemoryRecall({
-      voiceSessionId: HOME,
-      providerSessionId: "live-leg",
-      conversation: "Her: When is my flight?",
-    });
-    await until(() => heard().includes("The flight moved to Thursday."));
+    // The first is in the instructions, and the last had no room there and follows them.
+    expect(atStart).toContain("cut short, there is more) Talk 0.");
+    expect(atStart).not.toContain("Talk 11.");
+    await until(() => after.some((brief) => brief.includes("cut short, there is more) Talk 11.")));
+    for (const id of [0, 11]) {
+      expect(heard()).not.toContain(`The flight of talk ${id} moved.`);
+      daemon.runtime.handleOpenAiMemoryRecall({
+        voiceSessionId: HOME,
+        providerSessionId: "live-leg",
+        conversation: `Her: What was in Talk ${id}?`,
+      });
+      await until(() => heard().includes(`The flight of talk ${id} moved.`));
+    }
   } finally {
     await daemon.close();
   }
