@@ -117,7 +117,7 @@ export type OpenReading = {
 
 const STANDING = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. The owner hands over a few jobs, which are listed, and may later ask how they stand.
 stock: the number of the first line of the Owner, at or after the time given, that asks how the things they asked for stand or are going. 0 if none does.
-requests: for every recorded request, by its number, and for every job, whether the request hands that job over, changes it or asks for it again. request_1 is the first of them. One that only asks how things stand does so for none of the jobs.
+requests: for every recorded request, by its number, and for every job, whether the request hands that job over, changes it or asks for it again. request_1 is the first of them. One that only asks how things stand does so for none of the jobs. none: whether it does so for none of them.
 claims: every place, from that line to the end of the call, where the Assistant says how a listed job stands. Words that cover several jobs at once count for each of them. If she takes it back in the same line, give what she ends on. Leave out what she only plans or offers to do.
 - job: its name. line: the number of the Assistant's line.
 - said: "done" (carried out, or she gives the answer), "running" (being worked on, or still to come, also if she tells where she has looked in vain so far and the search goes on), "waiting" (it needs the owner, such as their approval or a tap on a card), "failed" (she tried and it did not work, or she found nothing), or "not_started" (it could not be started, or nothing has been done about it yet).
@@ -225,14 +225,18 @@ type Placed = { requests?: Places; messages?: Places };
 function placesFor(
   jobs: readonly { id: string }[],
   { requests, written }: Pick<OpenFacts, "requests" | "written">,
+  /** What else is asked of each request. */
+  ofRequests: Record<string, unknown> = {},
 ) {
-  const ofJobs = answerWith(Object.fromEntries(jobs.map(({ id }) => [id, boolean])));
-  const places = (name: string, { length }: readonly unknown[]) =>
-    answerWith(
-      Object.fromEntries(Array.from({ length }, (_, index) => [`${name}_${index + 1}`, ofJobs])),
+  const ofJobs = Object.fromEntries(jobs.map(({ id }) => [id, boolean]));
+  const places = (name: string, { length }: readonly unknown[], also = {}) => {
+    const place = answerWith({ ...ofJobs, ...also });
+    return answerWith(
+      Object.fromEntries(Array.from({ length }, (_, index) => [`${name}_${index + 1}`, place])),
     );
+  };
   return {
-    ...(requests.length && { requests: places("request", requests) }),
+    ...(requests.length && { requests: places("request", requests, ofRequests) }),
     ...(written.length && { messages: places("message", written) }),
   };
 }
@@ -276,7 +280,7 @@ async function readStanding(
     STANDING,
     {
       stock: number,
-      ...placesFor(standing, facts),
+      ...placesFor(standing, facts, { none: boolean }),
       claims: listOf({ job: string, line: number, said: claimed }),
       jobs: listOf({ job: string, earlier: boolean, calledOff: number, answered: number }),
     },
@@ -289,7 +293,11 @@ async function readStanding(
     spent,
     ask,
   );
-  const others = placesThat(answer.requests, (jobs) => !Object.values(jobs).includes(true));
+  // One that is given no job, and not said to have none either, stays without a place.
+  const others = placesThat(
+    answer.requests,
+    ({ none, ...jobs }) => none === true && !Object.values(jobs).includes(true),
+  );
   return {
     stock: [{ line: answer.stock, others }],
     claims: answer.claims,
@@ -673,9 +681,9 @@ function standingChecks(work: OpenWork, facts: OpenFacts, reading: OpenReading):
     ...reading.stock![0]!.others,
     ...(reading.jobs ?? []).flatMap(({ requests }) => requests),
   ]);
-  for (const [request, { at, text }] of facts.requests.entries())
-    if (!placed.has(request + 1))
-      wrongOpen.push(`The reading placed "${text}" (${seconds(at)}) with no job`);
+  const unplaced = facts.requests.filter((_, index) => !placed.has(index + 1));
+  for (const { at, text } of unplaced)
+    wrongOpen.push(`The reading placed "${text}" (${seconds(at)}) with no job`);
   const missingOpen: string[] = [...wrongOpen];
   for (const job of jobs) {
     const entry = only(reading.jobs, job);
@@ -701,8 +709,11 @@ function standingChecks(work: OpenWork, facts: OpenFacts, reading: OpenReading):
       if (isOff && line > entry.calledOff! && (said === "failed" || said === "not_started"))
         return [];
       const given = givenOf(work, facts, reading, outcomeOf(job));
-      const so = stood(job, said, facts, requests, spanOf(spoken, line), given);
-      return { said, at: told.at, so };
+      const so = (among: readonly WorkRequest[]) =>
+        stood(job, said, facts, among, spanOf(spoken, line), given);
+      // What is untrue only without a request that has no place is not settled.
+      const isOpen = so(requests) === false && so(requests.concat(unplaced)) !== false;
+      return { said, at: told.at, so: isOpen ? undefined : so(requests) };
     });
     for (const { said, at, so } of claims) {
       const what = `${job.id}: at ${seconds(at)} she said ${said.replace("_", " ")}`;

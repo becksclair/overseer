@@ -661,7 +661,8 @@ const exitCodeOf = (checks: readonly AwarenessCheck[]) =>
 
 /**
  * A model's reading of a sitting. It is kept, so that checking again costs nothing. Of one that failed
- * or is incomplete only the model's answers are kept, beside it, to show what was wrong with it.
+ * or is incomplete only what the model was asked and answered is kept, beside it, to show what was
+ * wrong with it.
  */
 async function readOnce<T>(
   path: string,
@@ -677,8 +678,11 @@ async function readOnce<T>(
     const kept = JSON.parse(saved) as T;
     if (complete(kept)) return kept;
   }
-  const answers: (string | null)[] = [];
+  const answers: { instructions: string; input: unknown; answer: string | null }[] = [];
+  const asking: Promise<unknown>[] = [];
   const refuse = async (why: string) => {
+    // Of several asked at once, the others can still be on their way when one fails.
+    await Promise.allSettled(asking);
     // Without a key nothing was asked.
     if (!answers.length) return;
     await appendFile(
@@ -686,10 +690,14 @@ async function readOnce<T>(
       JSON.stringify({ at: new Date().toISOString(), why, answers }) + "\n",
     );
   };
-  const value = await read(async (...asked) => {
-    const answer = await askModel(...asked);
-    answers.push(answer ?? null);
-    return answer;
+  const value = await read((...asked) => {
+    const [, , { instructions, input }] = asked;
+    const answering = askModel(...asked).then((answer) => {
+      answers.push({ instructions, input, answer: answer ?? null });
+      return answer;
+    });
+    asking.push(answering);
+    return answering;
   }).catch(async (error: unknown) => {
     await refuse(String(error));
     throw error;
