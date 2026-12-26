@@ -63,6 +63,8 @@ type OwnPostsOptions = {
   ) => Promise<OperatorContract>;
   /** What each run is given besides: how she writes and the owner's rules. */
   context: (sessionId: string) => Pick<OperatorDispatchContext, "isChat" | "standingInstructions">;
+  /** What she answered since the interruption, as much as history can still show her. */
+  answersSince: (sessionId: string, after: number) => { texts: string[]; sources: Sources };
   /** Runs all of it or nothing. */
   transaction: (work: () => void) => void;
   /** Puts it in the chat. The returned function sees to the alert, once all of it is recorded. */
@@ -158,7 +160,7 @@ export class OwnPosts {
   readonly #since = new Map<string, number>();
   /** The outcomes that she was given to say on a call. */
   readonly #given = new Map<string, string>();
-  readonly #interrupted = new Map<string, string>();
+  readonly #interrupted = new Map<string, { outcome: string; after: number }>();
   readonly #patienceMs: number;
   #impatience: ReturnType<typeof setTimeout> | undefined;
   #turn: Turn | undefined;
@@ -249,13 +251,17 @@ export class OwnPosts {
   }
 
   /** The owner writes, calls or takes this away from her, which comes first. */
-  async stop(writtenIn?: string): Promise<void> {
+  async stop(writtenIn?: { sessionId: string; after: number }): Promise<void> {
     const turn = this.#turn;
     if (!turn) return;
     if (!turn.isStopped && !turn.failure) {
       turn.isStopped = true;
-      if (turn.sessionId === writtenIn)
-        for (const { id, outcome } of turn.works ?? []) this.#interrupted.set(id, outcome);
+      if (writtenIn?.sessionId === turn.sessionId) {
+        // A second interruption must not hide an answer to the first.
+        for (const { id, outcome } of turn.works ?? [])
+          if (this.#interrupted.get(id)?.outcome !== outcome)
+            this.#interrupted.set(id, { outcome, after: writtenIn.after });
+      }
       note("own_post.stopped", { session: turn.sessionId, task: turn.commandId });
       this.#abort(turn);
       this.heldUp();
@@ -387,10 +393,17 @@ export class OwnPosts {
     turn.given = [];
     if (!works.length) return;
     const given = turn.given;
+    const allSources = works.map(({ sources = "unknown" }) => sources);
     // Each line is JSON, so no text in it can end the block.
     const lines = works.map(({ id, about, status, outcome, stillOpen, heardBefore, forThread }) => {
       const report = forThread?.();
       if (report) given.push(report.given);
+      const interruption = this.#interrupted.get(id);
+      const answers =
+        interruption?.outcome === outcome
+          ? this.options.answersSince(turn.sessionId, interruption.after)
+          : undefined;
+      if (answers) allSources.push(answers.sources);
       return JSON.stringify({
         id,
         about,
@@ -400,18 +413,19 @@ export class OwnPosts {
         heardBefore:
           [
             this.#given.get(id) === outcome ? GIVEN_ON_CALL : heardBefore,
-            this.#interrupted.get(id) === outcome
-              ? "The owner did not see the earlier background report. Only you received it, and the owner wrote a separate message before you could tell them."
+            answers
+              ? "The owner cannot see these background blocks. They have seen your answers since they interrupted you."
               : undefined,
             report?.heardBefore,
           ]
             .filter(Boolean)
             .join(" ") || undefined,
+        answersSince: answers?.texts.length ? answers.texts : undefined,
       });
     });
     return {
       text: `--- BEGIN ENDED WORK ---\n${lines.join("\n")}\n--- END ENDED WORK ---`,
-      sources: joinSources(works.map(({ sources = "unknown" }) => sources)),
+      sources: joinSources(allSources),
     };
   }
 

@@ -1219,7 +1219,7 @@ describe("the owner comes first while she writes", () => {
     work.follow([writes("Too late.")]);
     finish();
     await until(() => turns().length === 1);
-    expect(lastBlock(turns()[0]!.text)).not.toContain("the owner wrote");
+    expect(lastBlock(turns()[0]!.text)).not.toContain("answersSince");
     desk.socket.send(task("mac", desk.socket.epoch, "next", "What is 18 times 7?"));
     await until(() => work.state("next") !== undefined);
     work.follow([{ says: "126" }, writes("The bakery opens at nine.")]);
@@ -1231,10 +1231,11 @@ describe("the owner comes first while she writes", () => {
       "This comes from Overseer's background work. The owner did not write it and cannot see it. Only you received it.",
     );
     const resumed = lastBlock(request);
-    expect(resumed).toContain("The owner did not see the earlier background report.");
+    expect(resumed).toContain(String.raw`\"answersSince\":[\"126\"]`);
+    expect(resumed).not.toContain("before you could tell them");
     expect(resumed).toContain("The bakery opens at nine.");
     expect(resumed).toContain("Menu Q77K23");
-    expect(resumed).toContain("the owner wrote a separate message before you could tell them.");
+    expect(resumed).toContain("The owner cannot see these background blocks.");
   });
 
   test("when she resumes she knows that the chat was given the report meanwhile", async () => {
@@ -1263,6 +1264,29 @@ describe("the owner comes first while she writes", () => {
     const resumed = lastBlock(turns()[1]!.text);
     expect(resumed).toContain("heardBefore");
     expect(resumed).toContain("chat");
+    expect(resumed).toContain(String.raw`\"answersSince\":[\"The bakery opens at nine.\"]`);
+  });
+
+  test("a private chat answer stays out of the resumed writing turn", async () => {
+    const { work, desk, goOn, open, turns } = await writing({}, true);
+    work.follow([{ says: "Marzipan submarine." }, writes("The bakery opens at nine.")]);
+    desk.socket.send({
+      ...task("mac", desk.socket.epoch, "next", "What did I ask you to remember?"),
+      ingestionPolicy: "exclude",
+    });
+    await until(() => work.state("next") !== undefined);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    expect(work.ledger.replay("mac", 0).events).toContainEqual(
+      expect.objectContaining({
+        type: "AssistantTurnFinal",
+        payload: expect.objectContaining({ text: "Marzipan submarine." }),
+      }),
+    );
+    const resumed = lastBlock(turns()[1]!.text);
+    expect(resumed).toContain("The owner cannot see these background blocks.");
+    expect(resumed).not.toContain("answersSince");
+    expect(resumed).not.toContain("Marzipan submarine.");
   });
 
   test("a typed request reaches its own lane while the writing thread is still waiting for a reply", async () => {
@@ -1557,6 +1581,7 @@ function alone(isHeld = false, opens = true) {
       return opens ? operator : new Promise(() => {});
     },
     context: () => ({}),
+    answersSince: () => ({ texts: [], sources: [] }),
     transaction: (work) => work(),
     post(_sessionId, text) {
       posted.push(text);

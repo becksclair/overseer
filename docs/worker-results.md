@@ -321,9 +321,10 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   When the chat has its own thread, it keeps its own record of which reports it has received.
   If a typed request interrupts her, she answers it first. The report stays in the conversation.
   The instructions for using the writing tool apply only to her writing turn. When she resumes,
-  she gets the full report for each open result, even if her thread already has it. She knows if
-  the owner wrote before she could post that report. If the separate chat received it after the job
-  ended, she knows she may already have told the owner there and decides whether to write.
+  she gets the full report for each open result, even if her thread already has it. The owner
+  cannot see these background reports. Alongside each interrupted report she gets her answers
+  since the interruption, with the same omissions and sources as chat history. If the separate
+  chat received the report after the job ended, she knows she may have told the owner there.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one

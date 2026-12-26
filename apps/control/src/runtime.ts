@@ -354,6 +354,7 @@ import {
 import {
   callOf,
   ambientSources,
+  eventSources,
   lentSources,
   clearTurn,
   recordedSources,
@@ -371,6 +372,7 @@ import {
   titleOnly,
   type LaterCall,
 } from "./source-labels.ts";
+import { readSharedTurns } from "./conversation-history.ts";
 import { turnsAfterHidden } from "./spoken-order.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
@@ -6191,6 +6193,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       standingInstructions: () => ownerRules(sessionId),
     }),
     transaction: (work) => ledger.database.transaction(work)(),
+    answersSince(sessionId, after) {
+      const answers = readSharedTurns(ledger.database, sessionId, { after }).turns.filter(
+        ({ message }) => message.role === "assistant" && !message.isHidden,
+      );
+      return {
+        texts: answers.map(({ message }) => message.text),
+        sources: eventSources(
+          ledger.database,
+          sessionId,
+          answers.map(({ event }) => event),
+        ),
+      };
+    },
     post(sessionId, text, sources, works) {
       const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
       const turnId = `own-post:${crypto.randomUUID()}`;
@@ -11507,7 +11522,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * until the run is over, so it knows what came of that.
    */
   async function makeWay(writtenIn?: string): Promise<void> {
-    await ownPosts.stop(writtenIn);
+    await ownPosts.stop(
+      writtenIn
+        ? { sessionId: writtenIn, after: ledger.sessionEventSequence(writtenIn) }
+        : undefined,
+    );
     const task = slot.task;
     if (!task || !isOwnCheck(task)) return;
     const operator = await resolveOperator(task);
