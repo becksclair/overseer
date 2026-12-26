@@ -483,9 +483,9 @@ export type OperatorDispatchContext = {
   /** Same-task voice binding, only for a steer that misses the running turn. */
   voiceSteerTools?: OperatorToolBinding;
   /**
-   * Trust tier of the calling session (`owner` by default). When set to `external_phone`,
-   * the operator fences remote caller speech with the generation's active nonce and excludes it
-   * from owner memory capture.
+   * Whose words the prompt is, by default whoever the thread was made for. The Brain fences remote
+   * caller speech (`external_phone`) with the generation's active nonce. It fences the `owner`'s
+   * words in no thread, but keeps everything in a caller's thread out of owner memory capture.
    */
   trustTier?: TrustTier;
   /**

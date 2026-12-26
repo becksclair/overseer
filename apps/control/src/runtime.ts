@@ -4842,7 +4842,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(usageCall && { usageCall }),
       ...(callId && { callId }),
       ...(effort && { effort }),
-      ...(trustTier === "external_phone" && { trustTier }),
+      trustTier,
     };
   };
 
@@ -13052,7 +13052,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       providerSessionId: call.providerSessionId,
       providerCallId: call.providerCallId,
     });
-    if (isPrivateConversation(voiceSessionId)) jobAlerts.track(voiceSessionId, delegatedTaskId);
+    // The caller can have hung up by now, and the session then no longer says that it was theirs.
+    if (!externalPhoneSession && isPrivateConversation(voiceSessionId))
+      jobAlerts.track(voiceSessionId, delegatedTaskId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
