@@ -1013,6 +1013,21 @@ test("a yes carries the question it answers, and a follow-up the question it bel
   expect(f.judged.at(-1)?.assistantAsked).toBeUndefined();
 });
 
+test("a yes is judged with her question or with word of it, never both", async () => {
+  const f = await fixture();
+  f.state.intent = "unsure";
+  f.speak("What about that one?", "first");
+  await Bun.sleep(30);
+  f.emit({ type: "session.output_transcript.delta", delta: "Which one? Shall I look?" });
+  await Bun.sleep(30);
+  f.speak("Yes", "second");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)).toMatchObject({
+    assistantAsked: "Shall I look?",
+    dialogue: [{ role: "user", text: "Yes" }],
+  });
+});
+
 test("with Computer Use off, earlier questions and offers stay out of the judgment", async () => {
   const f = await fixture("read");
   f.speak("Can you see the window?", "first");
@@ -1024,6 +1039,10 @@ test("with Computer Use off, earlier questions and offers stay out of the judgme
   await Bun.sleep(30);
   expect(f.judged.at(-1)?.desktopAsked).toBeUndefined();
   expect(f.judged.at(-1)?.assistantAsked).toBeUndefined();
+  expect(f.judged.at(-1)?.dialogue).toEqual([
+    { role: "assistant", text: expect.stringContaining("its words are left out") },
+    { role: "user", text: "Yes" },
+  ]);
   expect(f.reads.at(-1)?.desktopOffer).toBeUndefined();
 });
 

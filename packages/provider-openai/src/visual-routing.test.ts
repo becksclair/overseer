@@ -2154,6 +2154,120 @@ describe("ordinary speech on a call that can see the screen", () => {
     gateway.closeAll();
   });
 
+  describe("what she asked in a reply that is kept private", () => {
+    const LINE =
+      "[The assistant asks the user something here. It is private, so its words are left out.]";
+
+    const GREETING = "user: Good morning.";
+
+    /** `kind` says why the reply is private. Returns what each judge was given for the last turn. */
+    async function answered(
+      kind: "camera" | "unsettled",
+      reply: string,
+      talk: (speak: (role: "input" | "output", text: string) => Promise<void>) => Promise<void>,
+      isOpen = false,
+    ) {
+      const routed: string[][] = [];
+      const others: string[] = [];
+      const saw = (dialogue: readonly { text: string }[]) =>
+        void others.push(...dialogue.map(({ text }) => text));
+      const { gateway, socket, turns, visualQuestions, functionCalls } = await setupCall({
+        cameraOn: () => kind === "camera",
+        classify: async ({ dialogue }) => {
+          routed.push(dialogue.map(({ role, text }) => `${role}: ${text}`));
+          if (dialogue.at(-1)?.text !== "What does that say?") return "none";
+          return kind === "camera" ? "visual" : "unsure";
+        },
+        judgeScreen: async ({ dialogue }) => (saw(dialogue), "screen"),
+        judgeRegister: async (dialogue) => (saw(dialogue), undefined),
+        judgeBackground: async (dialogue) => (saw(dialogue), false),
+        ...(isOpen && { timing: { assistantTurnGapMs: 500 } }),
+      });
+      let at = 100;
+      const spoken = async (role: "input" | "output", text: string) => {
+        const startMs = (at += 100);
+        say(socket, role, text, startMs);
+        if (!(isOpen && role === "output"))
+          await until(() => turns.some((turn) => turn.startMs === startMs));
+      };
+      await spoken("input", "Good morning.");
+      await spoken("input", "What does that say?");
+      if (kind === "camera") {
+        const { turnId } = await until(() => visualQuestions[0]);
+        const isGiven = gateway.deliverVisualAnswer({
+          voiceSessionId: "sess-vis",
+          providerSessionId: "live_vis_1",
+          turnId,
+          summary: "COBALT",
+        });
+        expect(isGiven).toBe(true);
+      }
+      await spoken("output", reply);
+      await talk(spoken);
+      const last = await until(() => routed.find((lines) => lines.at(-1) === "user: Yes, please."));
+      await Bun.sleep(40);
+      expect(JSON.stringify([routed, others, functionCalls])).not.toContain("COBALT");
+      expect(others).not.toContain(LINE);
+      gateway.closeAll();
+      return last;
+    }
+
+    test.each(["camera", "unsettled"] as const)(
+      "leaves the judge of the answer a line in its place (%s)",
+      async (kind) => {
+        const heard = await answered(kind, "It says COBALT. Shall I write it down?", (speak) =>
+          speak("input", "Yes, please."),
+        );
+        expect(heard).toEqual([GREETING, `assistant: ${LINE}`, "user: Yes, please."]);
+      },
+    );
+
+    test("stays where she asked it, before what they said next", async () => {
+      const heard = await answered("camera", "COBALT. Shall I write it down?", async (speak) => {
+        await speak("input", "Hm, one moment.");
+        await speak("input", "Yes, please.");
+      });
+      expect(heard).toEqual([
+        GREETING,
+        `assistant: ${LINE}`,
+        "user: Hm, one moment.",
+        "user: Yes, please.",
+      ]);
+    });
+
+    test("counts while she is still finishing that reply", async () => {
+      const heard = await answered(
+        "camera",
+        "COBALT. Shall I write it down?",
+        (speak) => speak("input", "Yes, please."),
+        true,
+      );
+      expect(heard).toEqual([GREETING, `assistant: ${LINE}`, "user: Yes, please."]);
+    });
+
+    test.each(["It says COBALT.", "COBALT? Yes, it says COBALT."])(
+      "is not claimed of a reply that does not end with a question: %s",
+      async (reply) => {
+        const heard = await answered("camera", reply, (speak) => speak("input", "Yes, please."));
+        expect(heard).toEqual([GREETING, "user: Yes, please."]);
+      },
+    );
+
+    test("is over once she has said something else", async () => {
+      const heard = await answered("camera", "COBALT. Shall I write it down?", async (speak) => {
+        await speak("input", "Do you like the colour?");
+        await speak("output", "I do. Tea?");
+        await speak("input", "Yes, please.");
+      });
+      expect(heard).toEqual([
+        GREETING,
+        "user: Do you like the colour?",
+        "assistant: I do. Tea?",
+        "user: Yes, please.",
+      ]);
+    });
+  });
+
   test.each([
     { late: "none", camera: true, first: "the screen judge" },
     { late: "none", camera: true, first: "the late verdict" },

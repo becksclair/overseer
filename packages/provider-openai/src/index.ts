@@ -846,6 +846,8 @@ type DialogueTurn = {
   sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
   assistantAsked?: string;
+  /** When she had asked something, if the conversation before these words lacks it. */
+  hiddenQuestionMs?: number;
   /** The judge heard a request for a message to go out, asked only while something stops that. */
   sendsMessage?: true;
   /** The judge heard only a listening sound or brief acknowledgement. */
@@ -909,6 +911,19 @@ const lastQuestion = (text = "") =>
     .split(/(?<=[.!?])\s+|(?<=\uFF1F)|\n/u)
     .findLast(asksSomething)
     ?.trim();
+type Asked = {
+  question: string;
+  /** The turn that ended with it. */
+  endOf?: DialogueTurn;
+};
+/** The question, if that is how it ends. */
+const closingQuestion = (text: string) => {
+  const question = lastQuestion(text);
+  return question && text.endsWith(question) ? question : undefined;
+};
+/** Tells the judge of an answer that there is a question to it, without any of her words. */
+const HIDDEN_QUESTION =
+  "[The assistant asks the user something here. It is private, so its words are left out.]";
 type VisualTurnState = {
   turnId: string;
   camera?: true;
@@ -1018,7 +1033,7 @@ type PreAnalysisSnapshot = {
   dialogue: Dialogue;
   tasks?: ContextSnapshot["tasks"];
   register: Register;
-  asked?: string;
+  asked?: Asked;
   results: KeptResult[];
   priorDialogueAgeMs?: number;
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
@@ -1110,7 +1125,7 @@ type ActiveCall = {
     querySeq: number;
   };
   preAnalysisRegister?: Register;
-  preAnalysisAsked?: string;
+  preAnalysisAsked?: Asked;
   preAnalysisResults?: KeptResult[];
   analysisQuerySeq?: number;
   /** RAM-only bounded ring of recent turns the judge took as entering, leaving or ending from Analysis Mode. */
@@ -1175,7 +1190,7 @@ type ActiveCall = {
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
   /** Her last finished turn held a question, whichever kind of turn it was. */
-  asked?: string;
+  asked?: Asked;
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
   lateRequest?: Request;
@@ -4046,11 +4061,6 @@ export class OpenAiLiveGateway {
    * once it does.
    */
   private contextOf(call: ActiveCall, turn: OpenTurn): Dialogue {
-    const isHeard = (exchanges: readonly Exchange[] = []) =>
-      exchanges.every(
-        (exchange, index) =>
-          this.isExchangeKept(call, exchange) || (index > 0 && turn.exchanges?.includes(exchange)),
-      );
     const answer = (text: string, exchanges: readonly Exchange[] = []): Dialogue[number] => {
       const isWithheld = () => !exchanges.every((exchange) => this.isExchangeKept(call, exchange));
       return {
@@ -4063,9 +4073,8 @@ export class OpenAiLiveGateway {
     };
     const before: Dialogue = [];
     for (const entry of call.dialogue) {
-      if (entry.visual || entry.analysis) continue;
+      if (entry.analysis || this.isHidden(call, turn, entry)) continue;
       const exchanges = this.exchanges.get(entry);
-      if (entry.withheld && !(exchanges && isHeard(exchanges))) continue;
       if (entry.wholeText && before.at(-1)?.role === "assistant")
         before.splice(-1, 1, answer(entry.wholeText, exchanges));
       else before.push(entry);
@@ -4077,11 +4086,37 @@ export class OpenAiLiveGateway {
       asked === call.open.assistant &&
       !asked?.visualAnswer &&
       !asked?.analysis &&
-      isHeard(asked?.exchanges) &&
+      this.isHeardFor(call, turn, asked?.exchanges) &&
       this.isVideoActive(call)
     )
       before.push(answer(text, asked?.exchanges));
     return before.slice(-6);
+  }
+
+  /** Whether what she said to these exchanges may be read for this turn. */
+  private isHeardFor(call: ActiveCall, turn: OpenTurn, exchanges: readonly Exchange[] = []) {
+    return exchanges.every(
+      (exchange, index) =>
+        this.isExchangeKept(call, exchange) || (index > 0 && turn.exchanges?.includes(exchange)),
+    );
+  }
+
+  private isHidden(call: ActiveCall, turn: OpenTurn, entry: DialogueTurn): boolean {
+    const exchanges = this.exchanges.get(entry);
+    const isWithheld = entry.withheld && !(exchanges && this.isHeardFor(call, turn, exchanges));
+    return Boolean(entry.visual || isWithheld);
+  }
+
+  /** When she had last asked something that `contextOf` leaves out, if she said nothing after it. */
+  private hiddenQuestionMs(call: ActiveCall, turn: OpenTurn): number | undefined {
+    const { answering } = turn;
+    // A quick handoff can end the caller's turn before hers.
+    if (answering && answering === call.open.assistant && !answering.analysis) {
+      const isLeftOut = answering.visualAnswer || !this.isHeardFor(call, turn, answering.exchanges);
+      return isLeftOut && closingQuestion(answering.text.trim()) ? answering.startMs : undefined;
+    }
+    const reply = call.asked?.endOf;
+    return reply && this.isHidden(call, turn, reply) ? reply.startMs : undefined;
   }
 
   /**
@@ -4515,9 +4550,6 @@ export class OpenAiLiveGateway {
       this.noteResultsOverSpeech(call, call.lastUserTurn);
     }
     const context = this.contextOf(call, turn);
-    // Screen answers never enter the dialogue, but their questions can be answered too.
-    if (role === "assistant" && !turn.analysis && !turn.analysisForgotten)
-      call.asked = lastQuestion(text);
     const armedCapture =
       role === "user"
         ? (turn.armedCapture ??
@@ -4585,7 +4617,7 @@ export class OpenAiLiveGateway {
       ...(desktopSpeech
         ? {
             desktopSpeech,
-            assistantAsked: lastQuestion(call.open.assistant?.text) ?? call.asked,
+            assistantAsked: lastQuestion(call.open.assistant?.text) ?? call.asked?.question,
           }
         : {}),
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
@@ -4615,6 +4647,14 @@ export class OpenAiLiveGateway {
       }
     const answers =
       role === "assistant" && exchanges.length ? this.splitAnswer(call, turn, finished) : [];
+    if (role === "user") finished.hiddenQuestionMs = this.hiddenQuestionMs(call, turn);
+    // Screen answers never enter the dialogue, but their questions can be answered too.
+    else if (!turn.analysis && !turn.analysisForgotten) {
+      const question = lastQuestion(text);
+      call.asked = question
+        ? { question, ...(closingQuestion(text) && { endOf: answers.at(-1) ?? finished }) }
+        : undefined;
+    }
     // Bind at transcript onset, not timer expiry: either speaker's turn can settle first.
     const observer = this.observer ?? this.opts.onCausalTurn;
     const reply = turn.reply;
@@ -5198,8 +5238,15 @@ export class OpenAiLiveGateway {
     };
   }
 
-  private inspection(call: ActiveCall, turn: DialogueTurn, dialogue: Dialogue) {
+  private inspection(call: ActiveCall, turn: DialogueTurn, heard: Dialogue) {
     const desktop = turn.provisionalVisual ? turn.desktopSpeech : undefined;
+    const dialogue = [...heard];
+    const { hiddenQuestionMs } = turn;
+    // With full Computer Use the judge is given the question itself.
+    if (hiddenQuestionMs !== undefined && desktop?.mode !== "on") {
+      const next = heard.findIndex(({ startMs = 0 }) => startMs > hiddenQuestionMs);
+      dialogue.splice(next < 0 ? -1 : next, 0, { role: "assistant", text: HIDDEN_QUESTION });
+    }
     const prior = desktop?.mode === "on" && this.desktopReferences(call);
     const asked = desktop?.mode === "on" ? this.desktopAsked(call, turn) : [];
     const recentAction =
