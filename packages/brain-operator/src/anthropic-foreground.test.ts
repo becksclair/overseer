@@ -279,6 +279,8 @@ test("a Claude Brain opens an upload, and has no other tool once it has", async 
         files: [{ reference: "upload:1", filename: "a.txt", mime: "text/plain", sizeBytes: 1 }],
         open: async () => {
           calls.push("opened");
+          // Claude calls one all the same.
+          fixture.callToolOnce("lookup");
           return [attached("a.txt", "text/plain", "Twelve")];
         },
       },
@@ -288,7 +290,11 @@ test("a Claude Brain opens an upload, and has no other tool once it has", async 
   expect(calls).toEqual(["opened"]);
   expect(JSON.stringify(history)).toContain("upload:1");
   expect(JSON.stringify(fixture.requests.at(-1)?.lastUserContent)).toContain("Twelve");
-  expect(fixture.requests.at(-1)?.fields).not.toContain("tools");
+  // The list of tools stays in the cache, and what is in it is taken away again.
+  const removed = JSON.stringify(fixture.requests.at(-1)?.messages).match(
+    /"tool_removal","tool":\{"type":"tool_reference","name":"\w+"/gu,
+  );
+  expect(removed?.map((text) => text.split('"').at(-2))).toEqual(["lookup", "open_attachments"]);
 });
 
 test("an answer from another model fails before any of it is delivered", async () => {
