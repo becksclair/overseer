@@ -418,7 +418,10 @@ export type OperatorToolBinding = {
       readonly calendarEventId?: string;
       /** Host-side evidence check repeated at the calendar HTTP boundary. */
       readonly calendarStillAuthorized?: () => boolean;
-      /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
+      /**
+       * Host-only: labels of the outside text that this request read or brought, and "batch" for
+       * sibling calls. Text that is only still in the context from an earlier request has none.
+       */
       readonly untrustedSources?: readonly string[];
       /** Host-only: what the arguments may draw on, from an operator that knows. */
       readonly sources?: Sources;

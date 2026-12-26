@@ -86,13 +86,20 @@ async function startBrain() {
   cleanups.push(() => manager.close());
 
   let prompts = 0;
+  /** The first prompt with the tools of a request. Later ones go on with it. */
+  const requests = new WeakMap<OperatorToolBinding, string>();
   /** Runs one model turn to its end and returns that turn's outcome and requests. */
   async function turn(operator: OperatorContract, text: string, tools?: OperatorToolBinding) {
     const commandId = `prompt-${++prompts}`;
+    const continues = tools && (requests.get(tools) ?? commandId);
+    if (tools) requests.set(tools, continues!);
     const before = model.requests.length;
     const stop = new AbortController();
     const events = await operator.events(stop.signal);
-    const result = await operator.dispatch({ kind: "prompt", text, commandId }, { tools });
+    const result = await operator.dispatch(
+      { kind: "prompt", text, commandId },
+      { tools, ...(continues && { continues }) },
+    );
     expect(result.kind).toBe("accepted");
     try {
       for await (const { kind } of events)
@@ -882,6 +889,7 @@ test("P18 a Brain read reaches the coding gate without the content or proposed t
   expect(gate.hostCalls).toEqual([]);
 
   const renewed = gate.tools(await owner.begin("renewed", instruction));
+  await brain.call(operator, renewed, "fastmail_search_subjects");
   const exact = await brain.call(operator, renewed, "delegate_coding", { task: instruction });
   expect(exact.outcome).toBe("completed");
   expect(requests).toEqual([
@@ -891,6 +899,31 @@ test("P18 a Brain read reaches the coding gate without the content or proposed t
   expect(JSON.stringify(requests)).not.toContain(args.task);
   expect(gate.hostCalls.map(([name]) => name)).toEqual(["launch", "send"]);
   expect(gate.hostCalls[1]?.[2]).toBe(instruction);
+});
+
+test("what an earlier request read asks nothing of the next one", async () => {
+  const gate = await startGate(() => ({
+    fastmailRead: untrustedRead("fastmail_search_subjects", "fastmail", () => ({ body: MARKER })),
+  }));
+  const owner = await gate.connect("source");
+  const brain = await startBrain();
+  const operator = await brain.manager.create("source", 1, MODEL);
+  const reading = gate.tools(await owner.begin("reading", "What came in the mail?"));
+  await brain.call(operator, reading, "fastmail_search_subjects");
+
+  const text = "Use metric.";
+  const add = { text };
+  await brain.call(operator, reading, "add_standing_instruction", add);
+  expect(gate.ledger.standingInstructions.list()).toEqual([]);
+  const tools = gate.tools(await owner.begin("next", "From now on, use metric."));
+  await brain.call(operator, tools, "add_standing_instruction", add);
+  expect(gate.ledger.standingInstructions.list()).toMatchObject([{ text }]);
+
+  const coding = gate.tools(
+    await owner.begin("coding", "Use the coding worker to check the fixture."),
+  );
+  await brain.call(operator, coding, "delegate_coding", { task: "Check the fixture." });
+  expect(gate.hostCalls.map(([name]) => name)).toEqual(["launch", "send"]);
 });
 
 test("P19 changing the task owner while an intent check is running revokes the call", async () => {
