@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
-import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { googleCalendarReadToolName, unreadCalendar } from "./google-calendar-read.ts";
 import { atDeadline } from "./test-support.ts";
 
 const endpoint = "https://calendarmcp.googleapis.com/mcp/v1self";
@@ -26,7 +26,7 @@ const page = {
     ],
   },
 };
-const unavailable = { kind: "unavailable", reason: "The Calendar read was unavailable" } as const;
+const unavailable = unreadCalendar("failed");
 const stale = { kind: "denied", reason: "Calendar read is no longer authorized" } as const;
 
 type Message = { jsonrpc: "2.0"; id?: number; method: string; params?: unknown };
@@ -101,6 +101,9 @@ test.each(["json", "sse"] as const)(
       source: "google-calendar",
       data: {
         observedAt: expect.any(String),
+        calendar: null,
+        listed: { from: expect.any(String), until: expect.any(String) },
+        notCovered: expect.any(Array),
         timeZone: null,
         coverage: "unknown",
         hasMore: false,
@@ -345,6 +348,7 @@ test("the read deadline bounds a stalled token, handshake and tool response", as
       );
     }),
   );
+  const timedOut = unreadCalendar("timed out");
   expect(
     await atDeadline(
       5_000,
@@ -358,7 +362,7 @@ test("the read deadline bounds a stalled token, handshake and tool response", as
         ...(await Promise.all(reading.map(({ promise }) => promise))),
       ],
     ),
-  ).toEqual([unavailable, unavailable, unavailable]);
+  ).toEqual([timedOut, timedOut, timedOut]);
   expect(tokenFixtureSends).toBe(0);
   await Promise.all(cancelled.map(({ promise }) => promise));
   expect(harnesses.map(({ sent }) => sent.map(({ message }) => message.method))).toEqual([

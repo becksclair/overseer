@@ -2,7 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import {
+  calendarReadOnce,
+  googleCalendarReadToolName,
+  unreadCalendar,
+} from "./google-calendar-read.ts";
 import { configureGoogleCalendarRead } from "./personal-read-startup.ts";
 import { rejectionOf, tokenReply } from "./personal-read-fixture.ts";
 
@@ -20,7 +24,8 @@ const accessToken = "ya29.fixture-access-token";
 const rejection = rejectionOf(variable, config);
 const tokenJson = tokenReply(accessToken, scope);
 const call = { toolCallId: "fixture-call" };
-const unavailable = { kind: "unavailable", reason: "The Calendar read was unavailable" } as const;
+const unavailable = unreadCalendar("failed");
+const refused = unreadCalendar("failed because Google refused the sign-in");
 const revoked = { kind: "denied", reason: "Calendar read is no longer authorized" } as const;
 const page = {
   structuredContent: {
@@ -147,7 +152,7 @@ test("each binding allows one read", async () => {
   const { configure, tokenRequests } = await fixture();
   const binding = configure()!.bind(() => true);
   await binding.invoke(googleCalendarReadToolName, {}, call);
-  expect(await binding.invoke(googleCalendarReadToolName, {}, call)).toEqual(revoked);
+  expect(await binding.invoke(googleCalendarReadToolName, {}, call)).toEqual(calendarReadOnce);
   expect(tokenRequests).toHaveLength(1);
 });
 
@@ -157,7 +162,6 @@ test.each([
   ["no scope", () => tokenJson({ scope: undefined })],
   ["another token type", () => tokenJson({ token_type: "MAC" })],
   ["a malformed token", () => tokenJson({ access_token: "has spaces" })],
-  ["a refused grant", () => Response.json({ error: "invalid_grant" }, { status: 400 })],
   ["a non-JSON reply", () => new Response("ok", { headers: { "content-type": "text/plain" } })],
   [
     "an oversized reply",
@@ -174,6 +178,17 @@ test.each([
   state.tokenReply = reply;
   expect(await invoke(configure()!)).toEqual(unavailable);
   expect(mcp).toEqual([]);
+});
+
+test("a sign-in that Google refuses is told apart from a failure, until it works again", async () => {
+  const { configure, state, mcp } = await fixture();
+  const read = configure()!;
+  state.tokenReply = () => Response.json({ error: "invalid_grant" }, { status: 400 });
+  expect(await invoke(read)).toEqual(refused);
+  expect(mcp).toEqual([]);
+  state.tokenReply = () => tokenJson();
+  state.calendarFails = true;
+  expect(await invoke(read)).toEqual(unavailable);
 });
 
 test.each([

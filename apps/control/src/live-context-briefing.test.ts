@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import type { VoiceLocale } from "@overseer/protocol";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { calendarCoverage } from "./personal-read-fixture.ts";
 import {
   configurePersonalReferenceRead,
   PERSONAL_REFERENCE_NOTE_PATH,
@@ -442,6 +443,7 @@ profile>>>`,
               observedAt: "2026-12-19T08:45:00.000Z",
               timeZone: "Europe/Madrid",
               coverage: "unknown" as const,
+              ...calendarCoverage,
               hasMore: false,
               truncated: false,
               events: [
@@ -864,6 +866,7 @@ profile>>>`,
                 observedAt: "2026-12-19T08:45:00Z",
                 timeZone: "Europe/Madrid",
                 coverage: "unknown" as const,
+                ...calendarCoverage,
                 hasMore: false,
                 truncated: false,
                 events: [
@@ -1210,6 +1213,7 @@ describe("what a read may change", () => {
             observedAt: `${day}T09:00:00Z`,
             timeZone: "UTC",
             coverage: "unknown" as const,
+            ...calendarCoverage,
             hasMore,
             truncated: false,
             events,
