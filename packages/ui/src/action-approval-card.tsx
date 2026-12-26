@@ -10,6 +10,7 @@ import {
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { ApprovalFiles } from "./approval-files.ts";
+import { type StillUp, createAnsweredCard } from "./answered-card";
 import { Button } from "./button";
 import type { AudioClip } from "./voice-clips.ts";
 import { AudioPlayer, createClip } from "./whatsapp-audio.tsx";
@@ -649,17 +650,30 @@ export function ActionApprovalCard({
 
 export function mountActionApprovalCard(
   host: HTMLElement,
-  respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>,
+  respond: (
+    approval: PendingApproval,
+    decision: ApprovalDecision,
+    stillUp: StillUp,
+  ) => Promise<void>,
   files?: Pick<ApprovalFiles, "load">,
 ) {
   const root = createRoot(host);
+  const answered = createAnsweredCard();
   let approval: ActionApproval | null = null;
   function show(next: ActionApproval | null) {
     approval = next;
+    const { opening, stillUp } = answered.show(
+      next?.state === "pending" ? next.approvalId : undefined,
+    );
     host.hidden = next === null;
     root.render(
       next ? (
-        <ActionApprovalCard key={next.approvalId} approval={next} respond={respond} files={files} />
+        <ActionApprovalCard
+          key={`${next.approvalId} ${opening}`}
+          approval={next}
+          respond={(asked, decision) => respond(asked, decision, stillUp)}
+          files={files}
+        />
       ) : null,
     );
   }

@@ -40,7 +40,12 @@ import {
   sampleConversation,
   serveConversation,
 } from "./halo-one-conversation.mjs";
-import { proveCardAlert, proveCardsAnywhere, proveCardsInView } from "./halo-owner-cards.mjs";
+import {
+  proveCardAlert,
+  proveCardsAnywhere,
+  proveCardsInView,
+  proveRefusedAnswer,
+} from "./halo-owner-cards.mjs";
 import { HANGS_MS, resizeTo } from "./halo-page.mjs";
 
 const pages = {
@@ -296,6 +301,7 @@ try {
     proveOnDesktop(proveCardAlert, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsInView, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsAnywhere, "desktop-narrow", { width: 420, height: 640 }),
+    proveOnDesktop(proveRefusedAnswer, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveChatHead([1194, 834], [880, 700], [420, 640]), "desktop", {
       width: 1194,
       height: 834,
@@ -304,10 +310,12 @@ try {
     provePlace(proveChatHead([1194, 834], [834, 1194]), "ipad", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop-narrow", { width: 420, height: 640 }),
-    ...[proveWithRemoval, proveNothingIsLost, proveCardsAnywhere].flatMap((prove) => [
-      provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
-      provePlace(prove, "ipad", { width: 1194, height: 834 }),
-    ]),
+    ...[proveWithRemoval, proveNothingIsLost, proveCardsAnywhere, proveRefusedAnswer].flatMap(
+      (prove) => [
+        provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
+        provePlace(prove, "ipad", { width: 1194, height: 834 }),
+      ],
+    ),
   ]);
 
   const headerOfIpad = Promise.withResolvers();

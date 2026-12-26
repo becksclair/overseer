@@ -112,6 +112,7 @@ function app(connection: { sent: boolean; uncertain?: boolean } = { sent: true }
     onNew: () => told.push("new"),
     onDecidedElsewhere: (cardId) => told.push(`elsewhere ${cardId}`),
     onLateAnswer: (commandId) => told.push(`late ${commandId}`),
+    onUntold: (error) => told.push(`untold ${(error as Error).message}`),
   });
   cards.connected("phone");
   let screen = mountComponent(
@@ -477,6 +478,79 @@ test("text typed for a draft stays when the draft closes and opens again, and Se
   press("Send");
   await settle();
   expect(sent).toHaveLength(2);
+});
+
+/** Types into the draft of another device and saves that. `refuse` is the daemon's answer to it. */
+async function savedDraft() {
+  const it = app();
+  it.snapshot([draft]);
+  it.press("Edit");
+  it.type(6, "Lunch at one, my place?");
+  it.press("Save edits");
+  await settle();
+  it.told.length = 0;
+  const [{ command }] = it.sent as [ConversationAnswer];
+  return {
+    ...it,
+    async refuse(commandId = command.commandId) {
+      it.cards.handleMessage({ type: "error", commandId, error: { message: "Not saved" } });
+      await settle();
+    },
+  };
+}
+const revisedDraft = {
+  ...draft,
+  card: { ...draft.card, revision: 2, revisionHash: "b".repeat(64) },
+};
+test.each<[string, ConversationCard[][]]>([
+  ["is closed", [[]]],
+  ["was closed and is open again", [[], [draft]]],
+  ["was changed by another device", [[revisedDraft]]],
+])("the app tells once what went wrong with a draft that %s", async (_, snapshots) => {
+  const { snapshot, look, told, html, refuse } = await savedDraft();
+  for (const open of snapshots) {
+    snapshot(open);
+    look();
+  }
+  told.length = 0;
+  await refuse();
+  expect(told).toEqual(["untold Not saved"]);
+  snapshot(snapshots.at(-1)!);
+  look();
+  expect(html()).not.toContain("Not saved");
+  expect(html()).toContain("Lunch at one, my place?");
+});
+
+test("a refusal from before leaves the answer that is under way now alone", async () => {
+  const { snapshot, look, press, told, html, sent, button, refuse } = await savedDraft();
+  snapshot([]);
+  look();
+  snapshot([draft]);
+  press("Save edits");
+  await settle();
+  told.length = 0;
+  await refuse();
+  expect(told).toEqual(["untold Not saved"]);
+  expect(button("Save edits")!.props.disabled).toBe(true);
+
+  await refuse(sent[1]!.command.commandId);
+  expect(told).toEqual(["untold Not saved"]);
+  expect(html()).toContain("Not saved");
+  expect(button("Save edits")!.props.disabled).toBe(false);
+});
+
+test("the app says nothing of a draft that says it itself, is decided or is gone with a reset", async () => {
+  const stays = await savedDraft();
+  await stays.refuse();
+  expect(stays.html()).toContain("Not saved");
+  const decided = await savedDraft();
+  decided.snapshot([], [decision(draft, "sent", mac)]);
+  await decided.refuse();
+  expect(decided.html()).toContain("Approved on Studio Mac and sent.");
+  const reset = await savedDraft();
+  reset.cards.reset();
+  await settle();
+  for (const { told } of [stays, decided, reset]) expect(told).toEqual([]);
 });
 
 test("an edit that was saved is not mistaken for new text when another device changes the draft", () => {
