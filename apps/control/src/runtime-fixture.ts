@@ -458,6 +458,7 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    greetingHint?: string;
     startup?: { sources: Sources };
   }> = [];
   readonly outputs: Array<{
@@ -488,6 +489,7 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    greetingHint?: string;
   }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
     this.activeSessions.add(input.voiceSessionId);

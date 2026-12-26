@@ -28,6 +28,7 @@ import {
   type AmbientSource,
   type AmbientState,
 } from "./ambient-context.ts";
+import { isUntrustedPointerTrust, type ContextPointer } from "./context-pointers.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { statements } from "./hindsight-collective.ts";
 import { saidLater, WHOLE_MEMORY_CHARS } from "./hindsight-recall.ts";
@@ -423,6 +424,8 @@ export type OwnerBriefingSources = {
     limit?: number;
     sessionId?: string;
   }) => readonly CallEpisodeSummary[];
+  /** The pointer of a recap, which says whose words it can hold. */
+  recapPointer?: (episode: CallEpisodeSummary) => Pick<ContextPointer, "trust"> | undefined;
   /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */
   isEpisodeShown?: (sessionId: string, episode: CallEpisodeSummary) => boolean;
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
@@ -1563,7 +1566,10 @@ export class LiveContextBriefingBuilder {
         : `It is ${clock.formatted}. She has not spoken yet—greet her briefly and naturally for the time of day without listing her calendar or tasks.`;
     }
     const age = formatRelativeAge(latestEpisode.endedAt, this.#now(), locale);
-    const openLoop = latestEpisode.openLoops[0];
+    // The greeting is an instruction, so nothing that someone else may have written belongs in it.
+    const recap = this.sources.recapPointer?.(latestEpisode);
+    const openLoop =
+      recap && isUntrustedPointerTrust(recap.trust) ? undefined : latestEpisode.openLoops[0];
     if (isEs) {
       const toneNote =
         latestEpisode.registerArc === "upset"
