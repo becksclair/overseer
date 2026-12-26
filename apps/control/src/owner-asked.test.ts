@@ -2642,7 +2642,8 @@ test("two workers at once cannot both use what was stated once before anything w
   at.state.script = `await tools.chat.read_messages({});`;
   await at.handOver(event());
   at.state.verdict = "confirm";
-  at.state.script = `await Promise.all([${["own", "work"].map((calendar) => `(async () => { ${adds({ calendar })} })()`).join(", ")}]);`;
+  // A refusal of one must not end the run while the other is still being written.
+  at.state.script = `await Promise.allSettled([${["own", "work"].map((calendar) => `(async () => { ${adds({ calendar })} })()`).join(", ")}]);`;
   const adding = at.handOver(event({}, {}));
   at.answer((await at.cardOf(adding)).approvalId, "deny");
   await adding;
