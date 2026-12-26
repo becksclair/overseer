@@ -19,7 +19,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
-import { hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
+import { hasSourceLabels, holdsOutsideText, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -1361,11 +1361,12 @@ function untrustedTagFor(trust: ContextPointerTrust): string {
   return "";
 }
 
+type Origin = Pick<ContextPointer, "kind" | "trust" | "sources">;
 /**
  * A recap of a call with the owner that says what it draws on. Naming that tells more than calling
  * the whole recap untrusted. It is still opened inside a fence.
  */
-export const isNamedRecap = ({ kind, trust, sources }: ContextPointer): boolean =>
+export const isNamedRecap = ({ kind, trust, sources }: Origin): boolean =>
   (kind === "episode" || kind === "live_fork") &&
   trust !== "fenced_phone_caller" &&
   sources !== undefined &&
@@ -1373,10 +1374,25 @@ export const isNamedRecap = ({ kind, trust, sources }: ContextPointer): boolean 
 
 const kindsOf = (sources: Sources) =>
   [...new Set(areNamed(sources) ? sources.map(({ kind }) => kind) : [])].join(", ");
+const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
+  en: "may repeat something from outside whose source was not recorded",
+  "es-ES": "puede repetir algo de fuera cuya fuente no quedó registrada",
+};
+/**
+ * What a recap draws on, as far as it can say. One can be outside text without naming anything
+ * outside, because its call was told more than its labels hold, and then it says that instead.
+ */
+const originsOf = (pointer: Origin, locale: VoiceLocale): string[] => {
+  const sources = pointerSources(pointer);
+  const kinds = kindsOf(sources);
+  const isUnexplained =
+    isNamedRecap(pointer) && isUntrustedPointerTrust(pointer.trust) && !holdsOutsideText(sources);
+  return [...(kinds ? [`from ${kinds}`] : []), ...(isUnexplained ? [UNNAMED_OUTSIDE[locale]] : [])];
+};
 /** What follows the words of a recap that draws on something outside. */
-export const recapOrigin = (pointer: ContextPointer): string => {
-  const kinds = isNamedRecap(pointer) && pointer.sources && kindsOf(pointer.sources);
-  return kinds ? ` (from ${kinds})` : "";
+export const recapOrigin = (pointer: Origin, locale: VoiceLocale = "en"): string => {
+  const origins = isNamedRecap(pointer) ? originsOf(pointer, locale) : [];
+  return origins.length ? ` (${origins.join("; ")})` : "";
 };
 
 function formatHotPointerLine(
@@ -1385,7 +1401,7 @@ function formatHotPointerLine(
     locale: VoiceLocale;
     extraSecrets?: readonly string[];
   },
-  note = recapOrigin(pointer),
+  note = recapOrigin(pointer, options.locale),
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
   const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
@@ -1439,7 +1455,7 @@ function formatWarmPointerLine(
       : cleanOwnerLine(pointer.openLoops[0], 72, options.extraSecrets)
     : undefined;
   const tail = firstLoop ? ` — ${firstLoop}` : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer)}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer, options.locale)}`;
 }
 
 function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line: string): string {
@@ -1526,8 +1542,7 @@ function titledLines(
   { summary, ...pointer }: ContextPointer,
   options: Parameters<typeof formatHotPointerLine>[1],
 ): string[] {
-  const kinds = kindsOf(pointerSources(pointer));
-  const note = ` (${pointer.updatedAt.slice(0, 10)}${kinds && `; from ${kinds}`})`;
+  const note = ` (${[pointer.updatedAt.slice(0, 10), ...originsOf(pointer, options.locale)].join("; ")})`;
   const line = (words: string) =>
     formatHotPointerLine(
       { ...pointer, summary: words, openLoops: [], forkable: false },

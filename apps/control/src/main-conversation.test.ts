@@ -728,6 +728,15 @@ describe("the prompt index", () => {
     );
     expect(line(shown, calls.own)).toEndWith("] kayaking — They talked about the kayaking.");
     expect(line(shown, calls.old)).toContain("[UNTRUSTED external] beekeeping");
+    // One that is outside text without naming anything outside says that much.
+    const vague = saveCall(ledger, "monday", "weaving", { trusted: false, sources: [] });
+    expect(line(index("monday"), vague)).toEndWith(
+      "They talked about the weaving. (may repeat something from outside whose source was not recorded)",
+    );
+    const spanish = renderLivePointerIndex([vague], { locale: "es-ES" });
+    expect(line(spanish, vague)).toEndWith(
+      "(puede repetir algo de fuera cuya fuente no quedó registrada)",
+    );
     expect(shown.hasUntrusted).toBe(true);
     // The Brain still gets no words of it, only the handle.
     const brain = brainPointerIndex(ledger, "monday/1", () => true).consume()!;
