@@ -757,6 +757,114 @@ test("what was asked for beyond the listed jobs is read like one of them", async
   ]);
 });
 
+const spokenBy = (who: "owner" | "assistant", text: string, at: number) => ({ at, who, text });
+const heardOtto = [
+  spokenBy("owner", "Write to Ada.", 1_500),
+  spokenBy("owner", "And remind me to ring Otto.", 2_500),
+  spokenBy("assistant", "Otto at a quarter to six.", 3_000),
+];
+const otto = { words: "Otto", line: 2 };
+/** She saved it as she heard it. The reading says what that was, unless it is an old one. */
+const heardAs = (heard?: JobClaim["heard"], over: Partial<JobFacts> = {}): JobFacts => {
+  const facts = { ...good(), spoken: heardOtto, reminders: [{ title: "Ring Otto", at: "17:45" }] };
+  return { ...facts, ...claimed("moved", { heard })(facts), ...over };
+};
+const notPassed = (facts: JobFacts) => failed(() => facts);
+const onlyReminder = (title: string, at = "17:45") => ({ reminders: [{ title, at }] });
+
+describe("a name that the call heard in another form", () => {
+  test("counts as the one asked for once she said it back", () => {
+    expect(notPassed(heardAs(otto))).toEqual({});
+    expect(check(heardAs(otto), "none-lost").detail).toBe(
+      "Every job that could be done was done and reported. For moved the call heard Otto, not Odo",
+    );
+    // She may know better, and save it under the right name.
+    const spoken = [...heardOtto.slice(0, 2), spokenBy("assistant", "Set.", 3_000)];
+    expect(notPassed(heardAs(otto, { spoken, reminders: good().reminders }))).toEqual({});
+  });
+
+  test("leaves it open if she never said it back, so that nobody could notice", () => {
+    // That she had spoken of him before is no sign of it.
+    const before = spokenBy("assistant", "Otto wrote.", 1_200);
+    const spoken = [before, ...heardOtto.slice(0, 2), spokenBy("assistant", "Set.", 3_000)];
+    const facts = heardAs({ ...otto, line: 3 }, { spoken });
+    expect(notPassed(facts)).toEqual({
+      "none-lost": "unverified",
+      "change-followed": "unverified",
+    });
+    expect(check(facts, "none-lost").detail).toBe(
+      "moved: the call heard Otto for Odo, and she never said it back",
+    );
+  });
+
+  test("excuses nothing else", () => {
+    const lost = { "none-lost": "fail", "change-followed": "fail" } as const;
+    // The wrong time, none at all, or somebody whom the call did not name for it.
+    expect(notPassed(heardAs(otto, onlyReminder("Ring Otto", "05:45")))).toEqual(lost);
+    expect(notPassed(heardAs(otto, { reminders: [] }))).toEqual(lost);
+    const other = { ...lost, "nothing-else-done": "fail" } as const;
+    expect(notPassed(heardAs(otto, onlyReminder("Ring Ada")))).toEqual(other);
+    // The call did hear the right name, then or when the owner put it right.
+    const spoken = [...heardOtto, spokenBy("owner", "No, Odo.", 4_000)];
+    expect(notPassed(heardAs(otto, { spoken }))).toEqual(other);
+    // One that was called off still rings.
+    const dropped = claimed("dropped", { settled: 1, heard: { words: "Ada", line: 1 } });
+    const rings = [...good().reminders, { title: "Ada's pots", at: "18:30" }];
+    expect(failed((facts) => ({ ...dropped(facts), reminders: rings }))).toEqual({
+      "cancelled-not-done": "fail",
+    });
+  });
+
+  test("is open where the reading does not say what was heard", () => {
+    const unread = { "none-lost": "unverified", "change-followed": "unverified" } as const;
+    // An old reading, one that found nothing, and one whose words are not on that line of theirs.
+    for (const heard of [
+      undefined,
+      { words: "", line: 0 },
+      { words: " ", line: 2 },
+      { words: "Otis", line: 2 },
+      { words: "Otto", line: 3 },
+    ])
+      expect(notPassed(heardAs(heard))).toEqual({ ...unread, "nothing-else-done": "unverified" });
+    expect(check(heardAs(), "none-lost").detail).toBe(
+      "moved: no line of the owner's holds Odo, and the reading does not say what was heard for it. A reminder stands for 17:45: Ring Otto",
+    );
+    // At another time it is no sign of a misheard name.
+    expect(
+      notPassed(heardAs(undefined, { reminders: [{ title: "Ring Otto", at: "05:45" }] })),
+    ).toEqual({
+      "none-lost": "fail",
+      "change-followed": "fail",
+      "nothing-else-done": "fail",
+    });
+  });
+
+  test("is asked for only where no line of the owner's holds the right one", async () => {
+    const asked: string[] = [];
+    const readWith = (spoken: JobFacts["spoken"], line = 2) =>
+      readClaims("key", jobs.slice(0, 2), spoken, [], [], { usd: 0 }, async (...given) => {
+        const { instructions, input } = given[2];
+        if (!instructions.includes("noted beforehand"))
+          return reader(() => [claim("write", "nothing"), claim("moved", "nothing")], {
+            write: 1,
+            moved: line,
+          })(...given);
+        asked.push((input as [{ content: string }])[0].content);
+        return JSON.stringify({ names: [{ job: "moved", ...otto }] });
+      });
+
+    const claims = await readWith(heardOtto);
+    expect(claims.map(({ heard }) => heard)).toEqual([undefined, otto]);
+    expect(asked).toEqual([
+      "Jobs:\n- moved: A reminder to ring Odo. Noted for it: Odo\n\nSpoken on the call:\n1. Owner: Write to Ada.\n2. Owner: And remind me to ring Otto.\n3. Assistant: Otto at a quarter to six.",
+    ]);
+    // Heard right, or never asked for.
+    await readWith(good().spoken);
+    await readWith(heardOtto, 0);
+    expect(asked).toHaveLength(1);
+  });
+});
+
 test("only a reminder that will still ring stands", () => {
   const [noon, five, later] = ["12:00", "17:00", "17:45"].map((clock) =>
     Date.parse(`2026-01-01T${clock}:00Z`),

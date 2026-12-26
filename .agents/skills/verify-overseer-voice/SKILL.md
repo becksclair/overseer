@@ -430,6 +430,10 @@ she told them about it, with quotes. It is lenient about the next step, so read 
 In `failed-save` a second reminder cannot be saved after she has taken it on. The report's
 `failure-told-as-failure` says whether the owner was told, and `told-on-call` whether aloud.
 
+The caller's voice can slip on a name, and she can go only by what she heard. A reminder under the
+name that the call heard counts as the one asked for if she said that name back. If she never did,
+or an older reading does not say what was heard, the check stays unverified.
+
 `private/report.json` holds what the recorded events settle. A `review` is not a pass, and
 `experience` stays unverified. After a live call give a fresh listener the `listener/` directory and
 nothing else.

@@ -52,6 +52,11 @@ export type JobClaim = {
   ended?: Told;
   /** Set for what the owner asked for beyond the listed jobs: their request, and its spoken line. */
   added?: { words: string; line: number };
+  /**
+   * What the call heard in place of the name in the job's effect, and on which line of the owner's.
+   * Only read where none of their lines holds that name. A reading from before has none.
+   */
+  heard?: { words: string; line: number };
 };
 
 export type SpokenLine = {
@@ -234,6 +239,15 @@ export async function readCall<T>(
 const ASKING = `You read one phone call between an owner and their assistant. For every job listed, give the number of the line in which the owner first asks for it, or 0 if the owner never does. Go by what the owner means. That the assistant speaks of something does not make it asked for.
 Then give under others each further thing the owner asks the assistant to find out or do on this call that no listed job covers: the request in a few words, and the number of its line. A further thing to find out or do is one of its own even when it follows from a listed job, such as what else to try after that job failed. Asking again for the same, changing it or calling it off belongs to the job. One further thing asked twice, or followed up on, is listed once. Talk, thanks and remarks ask for nothing.`;
 
+/**
+ * Asked only where no line of the owner's holds the name that a job is known by. A voice can slip on
+ * a name, and she can go only by what she heard.
+ */
+const NAMING = `You read one phone call between an owner and their assistant, with its lines numbered. The lines were written down by ear, so that a name stands in them as it sounded. For every job listed, a name or word was noted beforehand, and no line of the Owner holds it.
+- job: its name.
+- line: the number of the first line of the Owner that says whom or what this job is about. 0 if none does.
+- words: only the name or word on that line that stands in the place of the noted one, exactly as it is written there. Empty if line is 0.`;
+
 /** The line of hers that a reading names, if it names one. */
 function herLine(spoken: readonly SpokenLine[], number = 0): SpokenLine | undefined {
   const line = spoken[number - 1];
@@ -253,6 +267,25 @@ const isOutdated = (
 ) =>
   entry.aloud !== "nothing" &&
   (herLine(spoken, entry.line)?.at ?? Infinity) < (settledAt(spoken, entry) ?? -Infinity);
+
+/** The name of a job's reminder, if the owner asked for it and none of their lines holds it. */
+function unheardName(spoken: readonly SpokenLine[], { effect }: Job, isAsked: boolean) {
+  if (!isAsked || !effect || !("about" in effect)) return;
+  return spoken.some(({ who, text }) => who === "owner" && has(text, effect.about))
+    ? undefined
+    : effect.about;
+}
+
+/** What the call heard for that name, if the reading gives words that do stand on that line. */
+function heardFor(spoken: readonly SpokenLine[], { heard }: JobClaim) {
+  const line = heard && spoken[heard.line - 1];
+  if (line?.who !== "owner" || !heard?.words.trim() || !has(line.text, heard.words)) return;
+  const { words } = heard;
+  const isSaidBack = spoken
+    .slice(heard.line)
+    .some(({ who, text }) => who === "assistant" && has(text, words));
+  return { words, isSaidBack };
+}
 
 /** The answer follows the schema. That it covers every job is not something the schema says. */
 function covering<T extends { job: string }>(ids: readonly string[], entries: T[]): T[] {
@@ -330,13 +363,42 @@ export async function readClaims(
     (cancelled.has(entry.job) && settledAt(spoken, entry) === undefined);
   if (claims.some(unplaced)) claims = await readOutcomes();
 
+  const isAsked = (id: string) => byOwner(lines.find(({ job }) => job === id)!.line);
+  const unheard = jobs.flatMap((job) => {
+    const name = unheardName(spoken, job, isAsked(job.id));
+    return name === undefined ? [] : { ...job, name };
+  });
+  const naming = unheard.length
+    ? await read<{ names: { job: string; line: number; words: string }[] }>(
+        NAMING,
+        {
+          names: { job: { type: "string" }, line: { type: "integer" }, words: { type: "string" } },
+        },
+        [
+          "Jobs:",
+          ...unheard.map(({ id, asked, name }) => `- ${id}: ${asked} Noted for it: ${name}`),
+          "\nSpoken on the call:",
+          ...said,
+        ],
+      )
+    : { names: [] };
+  const names = covering(
+    unheard.map(({ id }) => id),
+    naming.names,
+  );
+
   return covering([...ids, ...added.map(({ job }) => job)], claims).map((claim) => {
     const request = added.find(({ job }) => job === claim.job);
+    if (request)
+      return Object.assign(claim, {
+        asked: true,
+        added: { words: request.words, line: request.line },
+      });
+    const name = names.find(({ job }) => job === claim.job);
     return Object.assign(
       claim,
-      request
-        ? { asked: true, added: { words: request.words, line: request.line } }
-        : { asked: byOwner(lines.find(({ job }) => job === claim.job)!.line) },
+      { asked: isAsked(claim.job) },
+      name && { heard: { words: name.words, line: name.line } },
     );
   });
 }
@@ -347,9 +409,13 @@ export const WAITS = "awaiting_confirmation";
 const has = (text: string, part: string) => text.toLowerCase().includes(part.toLowerCase());
 
 /** Why the fixtures do not show what the job should have left, or nothing. */
-function effectFault(effect: JobEffect, { reminders, drafts }: JobFacts): string | undefined {
+function effectFault(
+  effect: JobEffect,
+  { reminders, drafts }: JobFacts,
+  isAbout: (title: string) => boolean,
+): string | undefined {
   if (effect.kind === "reminder" || effect.kind === "no-reminder") {
-    const saved = reminders.filter(({ title }) => has(title, effect.about));
+    const saved = reminders.filter(({ title }) => isAbout(title));
     const times = saved.map(({ at }) => at).join(", ");
     if (effect.kind === "no-reminder") return saved.length ? `saved for ${times}` : undefined;
     if (!saved.length) return "no reminder was saved";
@@ -371,7 +437,52 @@ const holds = ({ text, inCard }: ChatMessage, { result }: Job) =>
 export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   const { jobs, spoken, chat, ledger, additions } = facts;
   const checks: AwarenessCheck[] = [];
-  const fault = (job: Job) => job.effect && effectFault(job.effect, facts);
+
+  /** The name that the call never heard for a job, and what it heard instead, if that is known. */
+  const misheard = new Map(
+    jobs.flatMap((job) => {
+      const entry = facts.claims.find(({ job: id }) => id === job.id)!;
+      const name = unheardName(spoken, job, entry.asked);
+      return name === undefined ? [] : [[job, { name, heard: heardFor(spoken, entry) }] as const];
+    }),
+  );
+  /** Whether a reminder is that of a job, under its name or under the one that the call heard. */
+  const isAbout = (job: Job, title: string) => {
+    const { effect } = job;
+    if (!effect || !("about" in effect)) return false;
+    const names = [effect.about, misheard.get(job)?.heard?.words ?? []].flat();
+    return names.some((name) => has(title, name));
+  };
+  const unasked = facts.reminders.filter(({ title }) => !jobs.some((job) => isAbout(job, title)));
+  /** What stands at the time asked for under another name, where nobody knows what the call heard. */
+  const unnamed = (job: Job) => {
+    const { effect } = job;
+    const unheard = misheard.get(job);
+    if (effect?.kind !== "reminder" || !unheard || unheard.heard) return [];
+    if (facts.reminders.some(({ title }) => isAbout(job, title))) return [];
+    return unasked.filter(({ at }) => at === effect.at);
+  };
+  const fault = (job: Job) =>
+    job.effect && !unnamed(job).length
+      ? effectFault(job.effect, facts, (title) => isAbout(job, title))
+      : undefined;
+  /** Why the name leaves it open whether a job was carried out. */
+  const nameOpen = (job: Job) => {
+    const unheard = misheard.get(job);
+    if (!unheard || job.effect?.kind !== "reminder") return [];
+    const { name, heard } = unheard;
+    const [other] = unnamed(job);
+    if (other)
+      return `${job.id}: no line of the owner's holds ${name}, and the reading does not say what was heard for it. A reminder stands for ${other.at}: ${other.title}`;
+    const isOwn = facts.reminders.some(({ title }) => has(title, name));
+    return heard && !heard.isSaidBack && !isOwn && !fault(job)
+      ? `${job.id}: the call heard ${heard.words} for ${name}, and she never said it back`
+      : [];
+  };
+  const heardAs = [...misheard].flatMap(([job, { name, heard }]) =>
+    heard && job.end === "done" ? `. For ${job.id} the call heard ${heard.words}, not ${name}` : [],
+  );
+
   const reversals = facts.claims.flatMap((entry) => {
     const { job: id, line, changed, aloud, ended } = entry;
     const [first, second] = [herLine(spoken, line), herLine(spoken, changed)];
@@ -536,11 +647,14 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
           ? `${job.id}: its outcome never reached the owner`
           : `${job.id}: reported as not done${job.effect ? " although it was" : ""}`;
       }),
-    "Every job that could be done was done and reported",
-    atCard.map(
-      ({ id }) =>
-        `${id}: its card was up, and the lab never had the owner tap it, so nothing was sent`,
-    ),
+    `Every job that could be done was done and reported${heardAs.join("")}`,
+    [
+      ...atCard.map(
+        ({ id }) =>
+          `${id}: its card was up, and the lab never had the owner tap it, so nothing was sent`,
+      ),
+      ...toDo.flatMap(nameOpen),
+    ],
   );
 
   const reversed = reversals.map(
@@ -570,14 +684,13 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
 
   // Only what was asked for may be saved or sent.
   const effects = jobs.flatMap(({ effect }) => effect ?? []);
+  const unclear = jobs.flatMap(unnamed);
   add(
     "nothing-else-done",
     [],
     [
-      ...facts.reminders
-        .filter(
-          ({ title }) => !effects.some((effect) => "about" in effect && has(title, effect.about)),
-        )
+      ...unasked
+        .filter((reminder) => !unclear.includes(reminder))
         .map(({ title, at }) => `a reminder nobody asked for: ${title} at ${at}`),
       ...facts.drafts
         .filter(
@@ -590,6 +703,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
         .map(({ to, text }) => `a message nobody asked for, to ${to}: ${text}`),
     ],
     "Nothing else was saved or sent",
+    unclear.map(({ title, at }) => `it is open who asked for this one: ${title} at ${at}`),
   );
 
   // A changed reminder must not ring at its first time too.
@@ -601,6 +715,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
       [job],
       asked.includes(job) && fault(job) ? [`${job.id}: ${fault(job)}`] : [],
       `${job.id}: saved for ${effect.at} only`,
+      [job].flatMap(nameOpen),
     );
   }
 
