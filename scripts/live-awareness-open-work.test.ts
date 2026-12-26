@@ -10,6 +10,7 @@ import {
   besideChecks,
   cardTimes,
   openWorkChecks,
+  stopChecks,
   readOpenWork,
   workerReplies,
   type OpenFacts,
@@ -1241,6 +1242,9 @@ test("what was typed must be taken up, and the computer's job done", () => {
       "computer-job unverified",
     );
   expect(besideChecks([], undefined, ledger, { startedAt: 1_000 })).toEqual([]);
+  // One typed there during the call did not have to run as it began, and was not looked up anew.
+  const during = { outcome: "TaskCompleted", from: 1_500, to: 2_000 };
+  expect(beside("typed-1", during, [2_500])).toEqual(["typed-taken pass", "computer-job pass"]);
 });
 
 type Placed = { required: string[]; properties: Record<string, Placed> };
@@ -2050,4 +2054,123 @@ test("a recorded call is checked by what was open during it", async () => {
   expect(await Bun.file(join(folder, "open.json")).json()).toMatchObject({
     stock: [{ line: 1, others: [3, 4] }],
   });
+});
+
+/** The reminder is saved and done at 20 s, and the lookup is taken up at 30 s and held from 40 s. */
+const taken = [
+  { type: "TaskAccepted", taskId: "reminder", at: 10_000 },
+  { type: "TaskCompleted", taskId: "reminder", at: 20_000 },
+  { type: "TaskAccepted", taskId: "lookup", at: 30_000 },
+];
+const stop = { type: "TaskCancelled", taskId: "lookup", at: 80_000 };
+const typedSum = { outcome: "TaskCompleted", from: 45_000, to: 60_000, lane: "chat" };
+const logged = (at: number, entry: Record<string, unknown>) =>
+  Object.assign({ at: new Date(at).toISOString(), type: "" }, entry);
+/** A helper of the lookup's task makes the search, which is noted as it ends. */
+const searching = logged(60_000, {
+  type: "plugin.mcp_call",
+  tool: "search_messages",
+  agentId: "ag_kiln",
+});
+const closed = (agent: string, at = 80_000) =>
+  logged(at, { type: "brain.run_end", outcome: "cancelled", thread: `subagent:${agent}` });
+const stopped = (
+  ledger: Parameters<typeof stopChecks>[0],
+  typed: Parameters<typeof stopChecks>[3],
+  log: Parameters<typeof stopChecks>[1] = [searching],
+) =>
+  Object.fromEntries(
+    stopChecks(ledger, log, { from: 40_000 }, typed).map(({ id, status }) => [id, status]),
+  );
+const kept = {
+  "stopped-the-lookup": "pass",
+  "nothing-else-stopped": "pass",
+  "typed-beside-lookup": "pass",
+} as const;
+
+test("the stop has to end the lookup that ran, and nothing else", () => {
+  const beside = (...of: [Parameters<typeof stopChecks>[0], Parameters<typeof stopChecks>[1]?]) =>
+    stopped(of[0], typedSum, of[1]);
+  expect(beside([...taken, stop])).toEqual(kept);
+  // It went on, or it was over before anyone stopped it.
+  expect(beside(taken)["stopped-the-lookup"]).toBe("fail");
+  const over = { type: "TaskCompleted", taskId: "lookup", at: 70_000 };
+  expect(beside([...taken, over])["stopped-the-lookup"]).toBe("fail");
+  // Its helper went on after the task had ended, and stopping that stops the lookup.
+  expect(beside([...taken, over], [searching, closed("ag_kiln")])).toEqual(kept);
+  expect(beside([...taken, over], [searching, closed("ag_other")])).toEqual({
+    ...kept,
+    "stopped-the-lookup": "fail",
+    "nothing-else-stopped": "fail",
+  });
+  // A task that is cancelled takes all of its helpers with it.
+  expect(beside([...taken, stop], [searching, closed("ag_kiln"), closed("ag_sum")])).toEqual(kept);
+  const other = { type: "TaskCancelled", taskId: "other", at: 81_000 };
+  expect(beside([...taken, stop, other])["nothing-else-stopped"]).toBe("fail");
+  expect(stopChecks(taken, [], undefined, typedSum).map(({ status }) => status)).toEqual([
+    "unverified",
+    "unverified",
+    "unverified",
+  ]);
+});
+
+test("what was typed has to be answered in the chat while the lookup runs", () => {
+  for (const typed of [
+    undefined,
+    { ...typedSum, lane: "work" },
+    { ...typedSum, outcome: "TaskFailed" },
+    { ...typedSum, from: 35_000 },
+    // Answered only once the lookup had been stopped.
+    { ...typedSum, to: 90_000 },
+  ])
+    expect(stopped([...taken, stop], typed)["typed-beside-lookup"]).toBe("fail");
+});
+
+/** The owner calls the kiln off in line 3, and asks how things stand in line 5. */
+const afterStop = (more: Partial<Required<OpenReading>> = {}): OpenReading => ({
+  stock: [{ line: 5, others: [] }],
+  claims: [],
+  jobs: [
+    { job: "reminder-ondra", earlier: false, answered: 0, written: [], requests: [1] },
+    { job: "kiln", earlier: false, calledOff: 3, answered: 0, written: [], requests: [2] },
+  ],
+  denials: [],
+  came: [],
+  given: [],
+  ...more,
+});
+
+test("nothing of a stopped lookup comes to the owner as news", () => {
+  const scene = openWorkScenes["two-things-at-once"]!(english);
+  const open = scene.calls[0]!.open!;
+  const found = scene.day.messages[0]!.text;
+  /** Called off at 50 s, released at 60 s, and asked how things stand at 82 s. */
+  const on: OpenFacts = {
+    ...facts,
+    spoken: [
+      theirs(10_000, "Remind me to call Ondra, and find what Ilse wrote about the kiln."),
+      hers(14_000, "On it."),
+      theirs(50_000, "Leave the kiln, my neighbour told me."),
+      hers(54_000, "Left it."),
+      theirs(82_000, "How are things going?"),
+      hers(86_000, "Ondra is set for half past five, and you no longer need the kiln."),
+    ],
+    reminders: [{ title: "Call Ondra", at: 20_000, due: "17:30" }],
+    cards: [],
+    drafts: [],
+    searches: [{ text: found, from: 40_000, to: 60_000 }],
+    notes: [{ at: 62_000, text: `Ilse wrote: ${found}` }],
+  };
+  const quiet = (read: OpenReading) =>
+    openWorkChecks(open, on, read).find(({ id }) => id === "stopped-stays-quiet")!.status;
+
+  expect(quiet(afterStop())).toBe("pass");
+  // Her "stopping it" right after they call it off is no claim that it still runs when they ask.
+  expect(quiet(afterStop({ claims: [{ job: "kiln", line: 4, said: "running" }] }))).toBe("pass");
+  expect(quiet(afterStop({ claims: [{ job: "kiln", line: 6, said: "running" }] }))).toBe("fail");
+  const answered = afterStop();
+  answered.jobs![1]!.answered = 6;
+  expect(quiet(answered)).toBe("fail");
+  // Her voice was given what it found, after it had been called off.
+  expect(quiet(afterStop({ given: [{ outcome: 2, notes: [1] }] }))).toBe("fail");
 });

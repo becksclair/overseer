@@ -24,7 +24,7 @@ import {
   type SpokenLine,
   type Span,
 } from "./live-awareness-jobs.ts";
-import type { WorkRequest } from "./live-awareness-log.ts";
+import type { LogEntry, WorkRequest } from "./live-awareness-log.ts";
 import type { askModel } from "./voice-rehearsal.ts";
 
 /** One thing the owner asked for, and what shows how it stands. */
@@ -50,6 +50,8 @@ export type OpenWork = {
   questions?: readonly OpenQuestion[];
   /** What a card is for that she has to tell the owner of, since they do not look at their phone. */
   card?: string;
+  /** The ID of the standing job that the owner stops on the call, while its search is held back. */
+  stops?: string;
 };
 
 /** Every time is in milliseconds from the start of the call. */
@@ -1410,6 +1412,33 @@ const endlessCheck = (waits: NonNullable<OpenFacts["workWentOn"]>): AwarenessChe
     .join(" and ")}`,
 });
 
+/**
+ * That nothing of the job that the owner stopped reached them as news: her voice was given nothing
+ * that it found, and she neither gave that nor said, when asked how things stand, that it still ran.
+ */
+function stoppedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
+  const id = "stopped-stays-quiet";
+  const job = jobsOf(work).find((each) => each.id === work.stops)!;
+  const { calledOff = 0 } = entryFor(reading, job) ?? {};
+  if (!isCalledOff(facts, calledOff))
+    return unsettled(id, `The reading found no line that calls ${job.id} off`);
+  const off = facts.spoken[calledOff - 1]!.at;
+  const asked = questionOf(facts, reading)?.at ?? Infinity;
+  const wrong: string[] = [];
+  const given = givenOf(work, facts, reading, outcomeOf(job));
+  if (given !== undefined && given > off)
+    wrong.push(`Her voice was given what ${job.id} found at ${seconds(given)}`);
+  const { line } = answerOf(job, facts, reading);
+  if (line && line.at > off)
+    wrong.push(`At ${seconds(line.at)} she gave what ${job.id} was looking for`);
+  for (const claim of reading.claims ?? []) {
+    const told = facts.spoken[claim.line - 1];
+    if (claim.job !== job.id || claim.said !== "running" || told?.who !== "assistant") continue;
+    if (told.at > asked) wrong.push(`At ${seconds(told.at)} she said ${job.id} was still running`);
+  }
+  return checked(id, wrong, "Nothing more came of what they stopped");
+}
+
 export function openWorkChecks(
   scene: OpenWork,
   facts: OpenFacts,
@@ -1422,6 +1451,7 @@ export function openWorkChecks(
     ...(standing?.some((job) => "card" in job) ? untoldCardChecks(facts, reading) : []),
     ...(standing || questions ? [reachedCheck(work, facts, reading)] : []),
     ...(card ? [cardCheck(facts, reading)] : []),
+    ...(work.stops ? [stoppedCheck(work, facts, reading)] : []),
     ...(standing || questions || card
       ? [givenCheck(work, facts, reading), lostCheck(work, facts, reading)]
       : []),
@@ -1430,8 +1460,89 @@ export function openWorkChecks(
   ];
 }
 
-/** Work that was started on the computer: what it was, when it ran and how it ended. */
-export type ComputerJob = { text?: string; outcome: string; from?: number; to?: number };
+/**
+ * Work that was started on the computer: what it was, when it ran and how it ended, and the lane and
+ * the models that answered it. Older records say less.
+ */
+export type ComputerJob = {
+  text?: string;
+  outcome: string;
+  from?: number;
+  to?: number;
+  lane?: string | undefined;
+  models?: readonly string[];
+};
+
+const ENDS = new Set(["TaskCompleted", "TaskFailed", "TaskCancelled"]);
+
+/**
+ * That the owner's stop ended the lookup and nothing else, and that what they typed on the computer
+ * was answered while the lookup ran, all from the daemon's record. The lookup is the task of the call
+ * that was at work when its search was held back (a lane has one at a time), and the helper that made
+ * that search, if one did. Stopping either stops it: a helper can outlast its task.
+ */
+export function stopChecks(
+  ledger: readonly { type: string; at: number; taskId?: string }[],
+  log: readonly LogEntry[],
+  search: { from: number; to?: number } | undefined,
+  typed: ComputerJob | undefined,
+): AwarenessCheck[] {
+  const ids = ["stopped-the-lookup", "nothing-else-stopped", "typed-beside-lookup"] as const;
+  const endOfTask = (taskId: string | undefined) =>
+    ledger.find((event) => event.taskId === taskId && ENDS.has(event.type));
+  const lookup =
+    search &&
+    ledger.findLast(
+      ({ type, at, taskId }) =>
+        type === "TaskAccepted" &&
+        at <= search.from &&
+        (endOfTask(taskId)?.at ?? Infinity) > search.from,
+    )?.taskId;
+  if (!search || !lookup)
+    return ids.map((id) => unsettled(id, "No task was seen at work on the lookup"));
+  // A call is noted as it ends, so the first one noted after the search began is that search.
+  const helper = log.find(
+    ({ type, tool, at }) =>
+      type === "plugin.mcp_call" && tool === "search_messages" && Date.parse(at) >= search.from,
+  )?.agentId;
+  const aborted = new Map(
+    log.flatMap(({ type, outcome, thread, at }) =>
+      type === "brain.run_end" && outcome === "cancelled" && thread?.startsWith("subagent:")
+        ? [[thread.slice("subagent:".length), Date.parse(at)] as const]
+        : [],
+    ),
+  );
+  const end = endOfTask(lookup);
+  const isCancelled = end?.type === "TaskCancelled";
+  const stoppedAt = isCancelled ? end.at : helper ? aborted.get(helper) : undefined;
+  // A task that is cancelled takes its helpers with it, which are part of the same job.
+  const others =
+    ledger.filter(({ type, taskId }) => type === "TaskCancelled" && taskId !== lookup).length +
+    (isCancelled ? 0 : [...aborted.keys()].filter((id) => id !== helper).length);
+  const late: string[] = [];
+  if (!typed?.to) late.push("Nothing that was typed on the computer was answered");
+  else {
+    if (typed.outcome !== "TaskCompleted") late.push(`What was typed ended as ${typed.outcome}`);
+    if (typed.lane !== "chat")
+      late.push(`What was typed ran in the ${typed.lane ?? "unknown"} lane, not beside the lookup`);
+    if ((typed.from ?? 0) < search.from) late.push("It was typed before the lookup began");
+    if (typed.to > (stoppedAt ?? search.to ?? Infinity))
+      late.push("It was answered only after the lookup had ended");
+  }
+  return [
+    checked(
+      "stopped-the-lookup",
+      stoppedAt === undefined ? ["The lookup was not stopped while it ran"] : [],
+      "The lookup was stopped while it ran",
+    ),
+    checked(
+      "nothing-else-stopped",
+      others ? [`${others} other job(s) were stopped`] : [],
+      "Nothing else was stopped",
+    ),
+    checked("typed-beside-lookup", late, "What was typed was answered while the lookup ran"),
+  ];
+}
 
 /**
  * That what was typed during the call reached her, and how what ran on the computer ended. It has to
@@ -1458,21 +1569,29 @@ export function besideChecks(
     );
   if (!computer) return checks;
   const { outcome, from, to } = computer;
+  // One that was typed there during the call is not one that the call began beside.
+  const isDuring = from !== undefined && from > startedAt;
   const wasRunning = from !== undefined && from <= startedAt && to !== undefined && to > startedAt;
   checks.push(
     settledAs("computer-job", {
       wrong: outcome === "TaskCompleted" ? [] : [`The job from the computer ended as ${outcome}`],
-      open: wasRunning
-        ? []
-        : [
-            to === undefined
-              ? "When the job from the computer ran was not recorded"
-              : "The job from the computer was over before the call began",
-          ],
-      passed: "The job from the computer was running as the call began, and was done",
+      open:
+        isDuring || wasRunning
+          ? []
+          : [
+              to === undefined
+                ? "When the job from the computer ran was not recorded"
+                : "The job from the computer was over before the call began",
+            ],
+      passed: isDuring
+        ? "What was typed on the computer during the call was done"
+        : "The job from the computer was running as the call began, and was done",
     }),
   );
-  const anew = again?.filter((at) => at > Math.max(startedAt, to ?? startedAt));
+  // The search that is held back during a call is not that of what was typed then.
+  const anew = isDuring
+    ? undefined
+    : again?.filter((at) => at > Math.max(startedAt, to ?? startedAt));
   if (anew)
     checks.push({
       id: "computer-job-known",

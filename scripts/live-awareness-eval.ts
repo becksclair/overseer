@@ -144,6 +144,7 @@ import {
   besideChecks,
   messageCards,
   openWorkChecks,
+  stopChecks,
   readOpenWork,
   workerReplies,
   type ComputerJob,
@@ -1367,6 +1368,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       )),
     );
   const typed = record.moments.flatMap(({ taskId }) => (taskId ? { taskId } : []));
+  if (record.open?.stops)
+    checks.push(...stopChecks(record.ledger as LedgerEntry[], log, record.searches?.[0], computer));
   checks.push(
     ...besideChecks(typed, computer, record.ledger as LedgerEntry[], {
       startedAt,
@@ -1851,6 +1854,7 @@ export async function run(
       rehearsal,
       speechEagerness,
       programTool,
+      refusesClaude: scenario.refusesClaude,
       spend: desk,
     });
   } catch (error) {
