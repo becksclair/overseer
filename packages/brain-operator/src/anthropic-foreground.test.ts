@@ -7,6 +7,7 @@ import {
 } from "@overseer/operator-contract";
 import { claudeBrainRoute } from "./anthropic-foreground.ts";
 import {
+  BRAIN_FAILURES,
   BrainOperatorManager,
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
@@ -437,6 +438,64 @@ test("a Claude Brain is given the owner's files", async () => {
       source: { type: "base64", media_type: "image/png", data: picture.dataBase64 },
     }),
   );
+});
+
+test("a refused request tells the owner why, and none of Anthropic's words", async () => {
+  const { fixture, manager, diagnostics } = await setup();
+  const refusals: [number, object, string][] = [
+    [401, { type: "authentication_error" }, BRAIN_FAILURES.claudeKey],
+    [403, { type: "permission_error" }, BRAIN_FAILURES.claudeKey],
+    [402, { type: "billing_error" }, BRAIN_FAILURES.claudeBilling],
+    [404, { type: "not_found_error" }, BRAIN_FAILURES.claudeModel],
+    [429, { type: "rate_limit_error" }, BRAIN_FAILURES.claudeRateLimit],
+    [
+      429,
+      { type: "rate_limit_error", details: { error_code: "enforced_spend_limit_reached" } },
+      BRAIN_FAILURES.claudeSpendLimit,
+    ],
+    [400, { type: "invalid_request_error" }, BRAIN_FAILURES.claudeRejected],
+    [500, { type: "api_error" }, BRAIN_FAILURES.provider],
+  ];
+  for (const [index, [status, error, reason]] of refusals.entries()) {
+    const body = { type: "error", error: { ...error, message: "private echo" } };
+    fixture.fail(status, JSON.stringify(body));
+    const operator = await manager.create("voice", index + 1, selection());
+    expect((await run(operator, "Question")).at(-1)).toMatchObject({
+      kind: "failed",
+      message: reason,
+    });
+    expect(fixture.requests).toHaveLength(index + 1);
+  }
+  expect(JSON.stringify(diagnostics)).not.toContain("private echo");
+});
+
+test("an answer that fails after it began tells the owner why", async () => {
+  const { fixture, manager } = await setup();
+  const failures: [SseEvent, string][] = [
+    [["error", { error: { type: "overloaded_error" } }], BRAIN_FAILURES.claudeBusy],
+    [["error", { error: { type: "rate_limit_error" } }], BRAIN_FAILURES.claudeRateLimit],
+    [["error", { error: { type: "api_error" } }], BRAIN_FAILURES.provider],
+    [stopping("refusal"), BRAIN_FAILURES.claudeDeclined],
+  ];
+  for (const [index, [failure, reason]] of failures.entries()) {
+    fixture.editStream((events) => [events[0]!, failure, ["message_stop", {}]]);
+    const operator = await manager.create("voice", index + 1, selection());
+    expect((await run(operator, "Question")).at(-1)).toMatchObject({
+      kind: "failed",
+      message: reason,
+    });
+  }
+});
+
+test("without a usable key nothing is sent, and the reason says so", async () => {
+  const { fixture, manager } = await setup({ anthropicKeyFile: "/nonexistent/anthropic.json" });
+  const operator = await manager.create("voice", 1, selection());
+  expect(await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" })).toMatchObject({
+    kind: "rejected",
+    reason: BRAIN_FAILURES.claudeNoKey,
+    unavailable: "credential-missing",
+  });
+  expect(fixture.requests).toHaveLength(0);
 });
 
 test("an ambient Anthropic setting stops a Claude Brain before it sends", async () => {

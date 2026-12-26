@@ -360,6 +360,7 @@ Use `claude-opus-5-6` for Opus. The key file is the one described [under quietPr
 
 - **Effort** is `low`, `medium`, `high` (the default), `xhigh` or `max`. Claude's thinking cannot be turned off, and an answer with its thinking can use up to 32,000 output tokens.
 - **No Mac windows or Computer Use.** While a Claude model is selected, Mac windows and Computer Use are off for every session, including earlier ones still on Fireworks. Text files, PDFs and images you attach are read as they are with Fireworks.
+- **When Claude cannot answer,** you are told why: no usable key, a refused key, a billing problem, a spend or rate limit, an overload or a model the account cannot use. Anthropic's own wording is not passed on, and no other model answers instead.
 - **Pinned request.** Anthropic receives the Brain conversation, tool definitions and results. Requests go only to `https://api.anthropic.com`, use prompt caching and name no fallback model. An answer served by any other model fails before delivery. A request refused as overloaded (HTTP 503 or 529) is sent up to two more times within about a second; other errors are not resent.
 - **Retention.** Claude Opus 5.6 needs an Anthropic organization with 30-day data retention.
 

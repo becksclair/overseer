@@ -135,7 +135,9 @@ export {
   isForegroundSelection,
 } from "./fireworks.ts";
 import {
+  CLAUDE_FAILURES,
   claudeBrainRoute,
+  claudeFailure,
   isClaudeBrainModel,
   isClaudeBrainSelection,
 } from "./anthropic-foreground.ts";
@@ -2092,7 +2094,10 @@ class BrainOperator implements OperatorContract {
         // Every prompt is admitted against a usable credential, including steers and queued ones.
         const unavailable = await this.#deps.checkAuth();
         if (unavailable) {
-          return { kind: "rejected", commandId, reason: "no usable brain credential", unavailable };
+          const reason = this.#isClaude
+            ? CLAUDE_FAILURES.claudeNoKey
+            : "no usable brain credential";
+          return { kind: "rejected", commandId, reason, unavailable };
         }
         // A run that lost a record settles first: until Pi is idle its outcome is still forming.
         if (this.#storageLost && this.#running) {
@@ -2695,7 +2700,9 @@ class BrainOperator implements OperatorContract {
       if (!unavailable && this.#start(next)) return;
       // Each accepted batch gets its own outcome; later ones check the credential again.
       const message = unavailable
-        ? `brain unavailable (${unavailable})`
+        ? this.#isClaude
+          ? CLAUDE_FAILURES.claudeNoKey
+          : `brain unavailable (${unavailable})`
         : "brain transcript failed";
       // No model ever gets them, so a later prompt brings what they were told.
       this.#dropLate(next.messages);
@@ -2956,7 +2963,7 @@ class BrainOperator implements OperatorContract {
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : BRAIN_FAILURES.provider,
+                : (this.#isClaude && claudeFailure(last.errorMessage)) || BRAIN_FAILURES.provider,
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -4691,6 +4698,7 @@ export const BRAIN_FAILURES = {
   turns: "turn_limit: maximum turns reached",
   noReply: "The brain finished without a reply",
   interrupted: "The brain run was interrupted before it answered",
+  ...CLAUDE_FAILURES,
 } as const;
 const INTERRUPTED = BRAIN_FAILURES.interrupted;
 const isStoppedByCut = (event?: OperatorEvent) =>
