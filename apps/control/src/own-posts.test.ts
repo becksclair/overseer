@@ -138,6 +138,8 @@ function fileReport(ledger: Ledger) {
 describe("a worker that finishes while the owner is away", () => {
   test("reaches the chat once in her own words, with an alert", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
+    const rule = "Use metric units.";
+    work.ledger.standingInstructions.change({ action: "add", text: rule }, "owner");
     await leaves();
     work.follow([writes("The bakery opens at nine tomorrow.")]);
     finish();
@@ -159,12 +161,16 @@ describe("a worker that finishes while the owner is away", () => {
     expect(first!.tools).toEqual(["write_to_owner"]);
     expect(first!.text).toContain("BEGIN ENDED WORK");
     expect(first!.text).toContain("Nobody has written to you now.");
+    expect(first!.text).toContain(rule);
+    expect(first!.text).toContain("already_known");
 
     // Her thread has it now, so the next request does not bring it once more.
     const again = await work.owner("mac");
     const [request] = await again.say("next", "And the market?", [], []);
     expect(request!.text).toContain("BEGIN ENDED WORK");
     expect(request!.text).not.toContain("BEGIN WORKER RESULTS");
+    expect(request!.text).toContain(rule);
+    expect(request!.text).not.toContain("already_known");
   });
 
   test("is known on their other devices, and ends nothing that memory may keep", async () => {
