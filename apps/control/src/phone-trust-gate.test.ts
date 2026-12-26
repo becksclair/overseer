@@ -282,6 +282,29 @@ describe("phone trust gate", () => {
     expect(failures).toEqual([failure]);
   });
 
+  test("a check that fails after the time to say it is over leaves the call locked out", async () => {
+    let now = START_MS;
+    const { verifier } = makeVerifier({
+      onVerify: () => {
+        now += DEFAULT_PASSPHRASE_WINDOW_MS + 1;
+        throw new Error("store unreadable");
+      },
+    });
+    const gate = await createPhoneTrustGate({
+      callId: "check-fail-late",
+      callerId: OWNER_NUMBER,
+      ownerPhoneNumbers: [OWNER_NUMBER],
+      verifier,
+      now: () => now,
+    });
+    expect(await gate.handleCallerUtterance(PASSPHRASE)).toMatchObject({
+      outcome: "locked_out",
+      lockoutReason: "timeout",
+      attemptsUsed: 0,
+      sanitizedText: REDACTED_PASSPHRASE_MARKER,
+    });
+  });
+
   test("ownerNumberTestBypass forces external_public even when speaking the passphrase", async () => {
     const fmt = makeVerifier();
     const upgrades: PhoneAuthUpgradeEvent[] = [];

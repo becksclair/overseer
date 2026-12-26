@@ -854,6 +854,19 @@ export class PhoneTrustGate {
       try {
         verified = (await this.#verifier?.verifySpokenUtterance(utterance)) === true;
       } catch {
+        // The time to say it can have run out meanwhile.
+        if (this.#ended || this.#checkTimeoutLockout() || this.#lockedOut)
+          return {
+            outcome: "locked_out",
+            lockoutReason: this.#lockoutReason ?? "timeout",
+            authState: "owner_locked",
+            trustTier: "external_phone",
+            lockedOut: true,
+            attemptsUsed: this.#attemptsUsed,
+            remainingAttempts: 0,
+            sanitizedText: REDACTED_PASSPHRASE_MARKER,
+            excludeFromHindsight: true,
+          };
         return this.#stillLocked("unchecked");
       }
 
