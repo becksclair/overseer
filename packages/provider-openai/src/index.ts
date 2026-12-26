@@ -5355,9 +5355,11 @@ export class OpenAiLiveGateway {
     const news = !call.work && (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0);
     const request = call.lateRequest;
     // Its words can lag behind the handoff. Where the service does not say that she is speaking,
-    // the held ones wait that long for them.
+    // held words that are still her last wait only that long for others.
     const wait =
-      insisted && call.userSpeechStopped === undefined
+      insisted &&
+      call.userSpeechStopped === undefined &&
+      call.dialogue.findLast((entry) => entry.role === "user") === insisted.turn
         ? this.timing.handoffWordsMs
         : this.timing.orphanDelegationMs;
     const orphan = {
@@ -5784,12 +5786,8 @@ export class OpenAiLiveGateway {
     isOffer?: boolean,
   ): HeldNote {
     const { knownPlans, notWork, notAsked, answerHer } = openAiPrompts(call.locale);
-    // "Okay." after held words asks for nothing, and is not what she would hand over once more.
-    const isTalkAfterHeld =
-      turn.isOnlyTalk && call.heldAgain !== undefined && call.heldAgain.request.turn !== turn;
     const again =
       request?.turn === turn &&
-      !isTalkAfterHeld &&
       !turn.desktopSpeech &&
       !call.analysis &&
       !this.isExternalPhone(call) &&

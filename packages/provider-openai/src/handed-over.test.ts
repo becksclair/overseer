@@ -286,7 +286,10 @@ test("what she hands over after new words is for those, not the ones held before
   await Bun.sleep(2_000);
   c.sheHandsOver("next");
   await Bun.sleep(4_000);
-  expect([c.calls, c.told("next")]).toEqual([[], [held("Ha, we will see.", notWork, restStands)]]);
+  expect([c.calls, c.told("next")]).toEqual([
+    [],
+    [held("Ha, we will see.", answerHer, restStands)],
+  ]);
 });
 
 test.each([
@@ -475,10 +478,21 @@ test("words on their way are waited for, and the handoff is for them", async () 
   c.says("And the framer?");
   await Bun.sleep(6_000);
   expect(c.calls).toEqual([]);
-  expect(c.told("next")).toEqual([held("And the framer?", notWork, restStands)]);
+  expect(c.told("next")).toEqual([held("And the framer?", answerHer, restStands)]);
 });
 
 const NEW_REQUEST = "Text Nora that I am late.";
+
+/** How long the words take to come, and whether other talk came after the held ones. */
+const AHEAD = [
+  ["at once", 100],
+  ["at once", 300],
+  ["at once", 1_000],
+  // Held words that are no longer the last get the same wait as any handoff.
+  ["after more talk", 1_000],
+  ["after more talk", 1_500],
+  ["after more talk", 2_500],
+] as const;
 
 /** As the rehearsal line sends it: no word of when she begins or stops speaking. */
 test.each(
@@ -486,17 +500,21 @@ test.each(
     ["while work runs", running, "steer_operator"],
     ["with nothing running", {}, "delegate_to_operator"],
   ].flatMap(([when, options, name]) =>
-    [100, 300, 1_000].map((lag) => [when, lag, options, name] as const),
+    AHEAD.map(([then, lag]) => [then, when, lag, options, name] as const),
   ),
 )(
-  "a handoff that is ahead of its words is for them %s, by %i ms",
-  async (_, lag, options, name) => {
+  "%s, a handoff that is ahead of its words is for them %s, by %i ms",
+  async (then, _, lag, options, name) => {
     let heard = TALK;
     const c = await call(() => heard, { ...(options as Partial<LiveGatewayOptions>), asked: NO });
     c.says(TALK_WORDS);
     c.sheHandsOver();
     await Bun.sleep(3_000);
     c.sheHasIt();
+    if (then === "after more talk") {
+      c.says("Ha, true.");
+      await Bun.sleep(5_000);
+    }
     heard = verdict("delegate", 0.9);
     c.sheHandsOver("next");
     await Bun.sleep(lag);
@@ -549,19 +567,19 @@ test("a result told in between ends the second try", async () => {
   expect(c.calls).toEqual([]);
 });
 
-test.each(["Okay.", "Right then."])(
-  "%s after held words is not sent in their place",
-  async (ack) => {
+/** The judge can be wrong about talk, also long after other words were held. */
+test.each([2_000, 60_000, 300_000])(
+  "words taken for talk after held ones get a second try of their own, %i ms later",
+  async (later) => {
     const c = await heldTalk();
-    c.says(ack);
-    await Bun.sleep(100);
+    await Bun.sleep(later);
+    c.says("I wonder what Ilse wrote.");
     c.sheHandsOver("next");
-    await Bun.sleep(5_000);
+    await Bun.sleep(3_000);
     c.sheHasIt();
     c.sheHandsOver("again");
-    await Bun.sleep(5_000);
-    expect(c.calls).toEqual([]);
-    expect(c.told("next")).toEqual([held(ack, notWork, restStands)]);
+    await noWordsCome();
+    expect(c.calls).toMatchObject([{ instruction: "I wonder what Ilse wrote." }]);
   },
 );
 
