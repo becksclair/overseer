@@ -114,8 +114,8 @@ const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
       .map(({ name }) => name)
       .filter((name) => !PER_REQUEST_TOOLS.has(name))
       .toSorted()
-      .join(", ")}. Some requests have more, which a search finds. Returns ` +
-    "matching tools with parameter schemas; loaded tools can be called directly.",
+      .join(", ")}. Some requests have more, such as the weather during a call, which a search ` +
+    "finds. Returns matching tools with parameter schemas; loaded tools can be called directly.",
   inputSchema: toolSearchArgsSchema,
   validateRawArguments: true as const,
 });

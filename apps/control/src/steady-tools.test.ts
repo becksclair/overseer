@@ -73,11 +73,14 @@ test("a computer sends the same tools whatever else is connected, and through a 
   expect(reconnected!.sentTools).toBe(onCall!.sentTools);
 });
 
-test("the weather of a call is found by a search, which does not name it beforehand", async () => {
+test("the weather of a call is found by a search, which always says it may be there", async () => {
   const { owner, runtime } = await work();
   const mac = await owner("chat", undefined, MAC);
+  const [alone] = await mac.say("no call", "Hello.", [], []);
   await openCall(runtime, "chat", mac.socket.epoch, { sessionChannel: "standard" });
   const [before, after] = await mac.say("ask", "How warm is it?", [], [find("weather")]);
+  expect(alone!.sentTools).toContain("such as the weather during a call");
   expect(before!.sentTools).not.toContain("get_call_weather");
+  expect(before!.sentTools).toContain("such as the weather during a call");
   expect(after!.tools).toContain("get_call_weather");
 });

@@ -5868,8 +5868,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const { deviceId } = data.principal;
               if (data.intentActions) deviceSupport.set(deviceId, "intents");
               else if (data.actionProvider) deviceSupport.set(deviceId, "actions");
-              // Its call or its watch can connect without them, which says nothing about the app.
-              else if (!voiceCallId && !deviceSupport.has(deviceId))
+              // Its call, its phone line or its watch can connect without them, which says nothing
+              // about the app.
+              else if (
+                !voiceCallId &&
+                init.sessionChannel !== "phone_call" &&
+                !deviceSupport.has(deviceId)
+              )
                 deviceSupport.set(deviceId, "none");
             }
             data.callLocality =
