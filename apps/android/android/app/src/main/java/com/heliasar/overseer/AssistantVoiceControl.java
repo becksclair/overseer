@@ -49,7 +49,7 @@ final class AssistantVoiceControl extends WebSocketListener {
             .put("provider", "openai").put("owner", "android").put("voiceCallId", callId)
             .put("callDevice", new JSONObject().put("kind", "phone").put("name", phoneName)
                 .put("timeZone", TimeZone.getDefault().getID()))
-            .put("callLocality", 1).put("callCalendar", 1);
+            .put("callLocality", 1).put("callCalendar", 1).put("callCalendarAnswers", 1);
     }
 
     @Override public void onOpen(WebSocket ws, Response response) {
@@ -108,7 +108,8 @@ final class AssistantVoiceControl extends WebSocketListener {
                     session.ready(event.optString("sessionId"), event.optInt("connectionEpoch"),
                         frame.optBoolean("replay"));
                     if (session.ready) owner.controlReady(new AssistantVoice.Binding(
-                        session.sessionId, session.epoch, session.voiceCallId), session.takeCalendarRequest());
+                        session.sessionId, session.epoch, session.voiceCallId), session.takeCalendarRequest(),
+                        session.calendarAnswers);
                 }
                 case "error" -> owner.finish("The server could not start a voice session.");
                 default -> {}

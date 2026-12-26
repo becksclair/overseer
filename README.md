@@ -504,6 +504,19 @@ only to the version shown. If the app can't confirm the change, check the list b
 trying again. Recurring reminders resume at the next slot. If a paused one-off's time
 has passed, create a new reminder.
 
+### Hear when a T3 Code thread is done
+
+Ask in a typed message or on your own call, such as "tell me when the one about the calendar is
+done". Overseer looks for the thread in T3 Code, asks if several fit, and then watches it until its
+next run ends. Say so if you want it to go on after that. You also hear when the thread waits for
+your answer or approval. Overseer only reads there: it never writes to the thread or approves
+anything. If nothing runs in it, you are told so at once.
+
+News comes on your call. Without one it goes to the inbox and
+[your devices alert you](#get-alerts-on-every-device). A watch outlives a restart. It ends if the
+thread moves to another machine, is archived or is deleted, and you hear about that too. Ask what is
+watched, or to stop. Phone-line calls, public personas and routines can't start or stop a watch.
+
 ### Pick reasoning effort for a typed task (opt-in)
 
 The brain normally uses the session's reasoning effort throughout a task.
@@ -556,7 +569,7 @@ decision without another pick. The next task starts from the session setting.
 
 ### Public web search in owner conversations
 
-On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. Once a request has read any text that is not the owner's, such as a note, an event, an attached file, a web page, what the camera saw or a worker's result that came with the prompt, an address that Kate put together herself waits for approval on a card, because it could carry the owner's words away. This holds for pages she reads and for links she opens on the owner's device. What a search found or an opened page names stays free for as long as the conversation has the same thread and the daemon runs, and so does an address the owner typed in it. An address in the owner's notes, calendar or Fastmail that Kate read herself is free exactly as it stands there. What a worker reports is the worker's own text, so an address in it still needs a card. For a link, what stands behind the `#` has to come from the same places, because the page's scripts can read it. Of one text, the first 5,000 addresses count, and one after that needs a card. An address they declined is refused without another card until they add to the request or make a new one. One limit is known: a hostile page, mail or invitation can offer many links, and which of them Kate follows tells its sender a few words, one link at a time. Asking about every link would make menus and overviews unusable. A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
+On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. Once a request has read any text that is not the owner's, such as a note, an event, an attached file, a web page, what the camera saw or a worker's result that came with the prompt, an address that Kate put together herself waits for approval on a card, because it could carry the owner's words away. This holds for pages she reads and for links she opens on the owner's device. What a search found or an opened page names stays free for as long as the conversation has the same thread and the daemon runs, and so does an address the owner typed in it. An address in the owner's notes, calendar or Fastmail that Kate read herself is free exactly as it stands there. One request opens three of these without a card and asks for each further one, because which ones she picks could spell out what she read. An address that starts like one she put together earlier counts as hers, because a reader or a plugin can cut hers short. Once a coding job or a plugin tool that does not call itself read-only has run in a thread, notes, calendar and mail give that thread no further free addresses, also after a restart. What a worker reports is the worker's own text, so an address in it still needs a card. For a link, what stands behind the `#` has to come from the same places, because the page's scripts can read it. Of one text, the first 5,000 addresses count, and one after that needs a card. An address they declined is refused without another card until they add to the request or make a new one. One limit is known: a hostile page, mail or invitation can offer many links, and which of them Kate follows tells its sender a few words, one link at a time. Asking about every link would make menus and overviews unusable. Another limit follows from asking per request: what one request read is still in the conversation during the next one, which can open an address that Kate put together without a card until it reads such text itself. Counting for the whole conversation would ask about ordinary requests such as opening a well-known site. A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
 
 Run `bun run eval:voice-web --scene es-menu` or `--scene en-price` with the voice self-test and Fireworks credentials. Each places a metered GPT Live partner call in an isolated profile. The partner names the restaurant earlier and asks about its menu later. Check the dialogue and recording alongside the score. Add `--report <path-to-report.json>` to rescore offline.
 
@@ -1162,7 +1175,11 @@ when the daemon restarts or you delete a session.
 On Android and iPad enable **Share calendar in private OpenAI calls** and grant calendar
 access. Android uses visible calendars. On iPad use **Choose calendars** to select the
 calendars to share. Each supported private mobile connection sends a snapshot with titles
-and times from two days ago through three days ahead, including all-day dates. While that
+and times from two days ago through three days ahead, including all-day dates. Android also
+sends whether an event is marked as free and, from your own calendars, what you answered to an
+invitation. In a calendar that somebody shares with you the answer is theirs and stays on the
+device. Kate hears of a declined or free event with that mark, and no time is counted down to
+it. While that
 call is live, an edited, moved or deleted event sends a fresh snapshot within about two
 seconds. The device neither reads nor watches the calendar outside these calls and never
 polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.

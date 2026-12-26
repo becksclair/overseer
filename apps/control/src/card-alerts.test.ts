@@ -96,14 +96,14 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
         ),
       ),
     /** The result of a job that nobody has seen by now. */
-    finish(task = "plan", sessionId = "mac") {
+    finish(task = "plan", sessionId = "mac", isJob = true) {
       const dedupeKey = `job:${task}:12`;
       saveJobItem(ledger.phoneErrands, {
         sessionId,
         dedupeKey,
         title: "Plan the week",
         text: "Monday is free.",
-        status: "finished",
+        status: isJob ? "finished" : undefined,
       });
       alerts.result(sessionId, dedupeKey);
     },
@@ -189,6 +189,13 @@ describe("a card alerts", () => {
     state.calls = ["mac"];
     finish("water");
     expect(on()).toEqual([MAC, "phone"]);
+  });
+
+  test("one device first, also for an update that is no result of a job", async () => {
+    const { finish, showCards, on } = setup();
+    showCards(MAC, 0);
+    finish("moved", "mac", false);
+    expect(on()).toEqual([MAC]);
   });
 
   test("the phone if the Mac's app does not run any more", async () => {

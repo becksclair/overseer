@@ -6,17 +6,29 @@ const dayNumber = (s: string) => Date.parse(s) / 86_400_000;
 const day = z.iso.date();
 const timestamp = z.iso.datetime({ offset: true });
 const title = z.string().trim();
+/** What the owner answered to the invitation, and whether the event takes their time. */
+const answers = {
+  responseStatus: z.enum(["needsAction", "declined", "tentative", "accepted"]).optional(),
+  availability: z.enum(["busy", "free"]).optional(),
+};
 export const deviceCalendar = z
   .object({
     events: z.array(
       z
         .discriminatedUnion("allDay", [
-          z.strictObject({ title, start: day, endExclusive: day, allDay: z.literal(true) }),
+          z.strictObject({
+            title,
+            start: day,
+            endExclusive: day,
+            allDay: z.literal(true),
+            ...answers,
+          }),
           z.strictObject({
             title,
             start: timestamp,
             endExclusive: timestamp,
             allDay: z.literal(false),
+            ...answers,
           }),
         ])
         .refine((e) => Date.parse(e.start) < Date.parse(e.endExclusive)),
@@ -44,9 +56,24 @@ export function eventVersion(event: {
   return ["event", at(event.start), at(event.endExclusive), foldTitle(event.title)].join("\n");
 }
 
+type Answered = { status?: string; responseStatus?: string; availability?: string };
+
+/** What sets an event apart from one that the owner goes to, as far as it is known. */
+function marksOf({ status, responseStatus, availability }: Answered, locale: VoiceLocale) {
+  const isEs = locale === "es-ES";
+  return [
+    status === "tentative" ? (isEs ? "tentativo" : "tentative") : [],
+    responseStatus === "declined" ? (isEs ? "invitación rechazada" : "invitation declined") : [],
+    availability === "free" ? (isEs ? "marcado como libre" : "marked as free") : [],
+  ].flat();
+}
+const inBrackets = (marks: string[]) => (marks.length ? ` (${marks.join("; ")})` : "");
+export const eventMarks = (event: Answered, locale: VoiceLocale) =>
+  inBrackets(marksOf(event, locale));
+
 export type TimeUntil = { at: string; hours: number; minutes: number };
 
-/** How long it is until each plan that still starts today. */
+/** How long it is until each plan that still starts today, without those that are no plan. */
 export function timeUntilPlans(
   events: DeviceCalendar["events"],
   timeZone: string,
@@ -55,7 +82,10 @@ export function timeUntilPlans(
   const date = new Intl.DateTimeFormat("sv-SE", { timeZone });
   const clock = new Intl.DateTimeFormat("en-GB", { timeZone, timeStyle: "short" });
   const starts = events
-    .filter((event) => !event.allDay)
+    .filter(
+      ({ allDay, responseStatus, availability }) =>
+        !allDay && responseStatus !== "declined" && availability !== "free",
+    )
     .map((event) => Date.parse(event.start))
     .filter((start) => start > now && date.format(start) === date.format(now));
   return [...new Set(starts)]
@@ -133,20 +163,38 @@ export function deviceCalendarItems(
       a.past === b.past ? (a.past ? b.start - a.start : a.start - b.start) : a.past ? 1 : -1,
     );
 
+  // Two calendars of the device can show one event, and the owner may have answered in only one.
+  const copies = new Map<string, DeviceCalendar["events"]>();
+  for (const { event } of rows) {
+    const fact = eventVersion(event);
+    copies.set(fact, [...(copies.get(fact) ?? []), event]);
+  }
   const items = new Map<string, AmbientItem>();
-  const versions = new Set<string>();
   for (const { past, start, end, first, when, event } of rows) {
-    const version = eventVersion(event);
-    if (versions.has(version)) continue;
-    versions.add(version);
+    const fact = eventVersion(event);
+    const same = copies.get(fact);
+    if (!same) continue;
+    copies.delete(fact);
+    // Whoever accepted in one of them goes.
+    const isAccepted = same.some(({ responseStatus }) => responseStatus === "accepted");
+    const found = same.map((copy) =>
+      marksOf(isAccepted ? { ...copy, responseStatus: undefined } : copy, locale),
+    );
+    const all = [...new Set(found.flat())].toSorted();
+    const partly = all.filter((mark) => !found.every((marks) => marks.includes(mark)));
+    const marked =
+      inBrackets(all.filter((mark) => !partly.includes(mark))) +
+      inBrackets(partly) +
+      (partly.length ? (es ? " (no en todos los calendarios)" : " (not in every calendar)") : "");
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = first + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + start : name;
     const label = cleanTitle(event.title) || (es ? "Sin título" : "Untitled");
     items.set(key, {
       key,
-      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label,
-      version,
+      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label + marked,
+      version: fact + marked,
+      ...(marked && { fact }),
       sinceMs: start - 3 * 86_400_000,
       untilMs: end,
     });

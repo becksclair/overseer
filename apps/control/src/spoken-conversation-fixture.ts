@@ -29,6 +29,7 @@ export async function conversation({
   isCoding = false,
   liveContext,
   t3Inspector,
+  answer,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -49,6 +50,8 @@ export async function conversation({
   liveContext?: LiveContextFixture;
   /** What T3 Code shows of the threads that `watch` names. */
   t3Inspector?: T3ReadOnlyInspector;
+  /** Until then the provider does not answer a new call. */
+  answer?: () => Promise<void> | undefined;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -75,6 +78,7 @@ export async function conversation({
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     fetch: async (_url, init) => {
       created.push(String(init?.body));
+      await answer?.();
       return Response.json({
         session: { id: `live-${created.length}` },
         transport: { sdp: "v=0\r\nanswer" },
@@ -173,6 +177,11 @@ export async function conversation({
     );
   /** The provider ends the call, before the app does. */
   const end = () => receive(JSON.stringify({ type: "session.closed", event_id: "end" }));
+  /** The provider lets the call sleep after some quiet, or wakes it. */
+  const setStandby = (on: boolean) =>
+    receive(
+      JSON.stringify({ type: on ? "session.paused" : "session.resumed", event_id: `sleep-${on}` }),
+    );
   /** The provider shortens what the call remembers, so it is told again what it must not lose. */
   const compact = () => {
     for (const usage_ratio of [0.92, 0.31])
@@ -224,6 +233,7 @@ export async function conversation({
     ledger.close();
   };
   return {
+    setStandby,
     call,
     reconnect,
     say,

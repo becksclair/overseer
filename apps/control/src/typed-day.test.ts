@@ -2,6 +2,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorEvent } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,15 @@ const page = {
       },
     ],
   },
+};
+
+/** T3 Code with one thread, which asks the owner something. */
+const harbour = { threadId: "harbour", title: "Harbour map", status: "running" };
+const t3Inspector: T3ReadOnlyInspector = {
+  listThreads: async () => ({ threads: [harbour] }),
+  readThreadActivity: async () => ({ thread: { ...harbour, pendingRequestCount: 1 }, items: [] }),
+  listPendingQuestions: async () => ({ requestIds: ["question"] }),
+  readPendingQuestion: async () => ({ prompt: HOSTILE }),
 };
 
 type Setup = {
@@ -217,8 +227,10 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     ["a note", READ],
     ["the calendar", CALENDAR],
     ["a web page", open(SHOP)],
+    ["the list of coding threads", ["list_t3_threads"] satisfies Call],
+    ["the question of a thread", ["watch_t3_thread", { threadId: "harbour" }] satisfies Call],
   ])("after %s was read, an address that she made up needs a card", async (_, read) => {
-    const { chat, opened } = await day(from);
+    const { chat, opened } = await day(from, { runtime: { t3Inspector } });
     const turn = chat.say("ask", "What about the boiler?", [], [read, open(CARRIES_WORDS)]);
     const card = await chat.card();
     expect(JSON.stringify(card)).toContain(CARRIES_WORDS);
@@ -531,6 +543,84 @@ test.each([
 ])("a link in the owner's note: %s", async (_, address, isFree) => {
   const noted = `The plumber calls at [the door](${VISIT}).`;
   expect(await linksFreely("Open the link from my note", address, { noted })).toBe(isFree);
+});
+
+const WORDS = ["the", "boiler", "loses", "pressure"].map((word) => `https://a.example/${word}`);
+
+test.each([
+  ["links", link],
+  ["pages", open],
+])("%s from a note cannot spell out words: one request opens three", async (_, opens) => {
+  const { chat, opened, device, cards } = await day("phone", { noted: WORDS.join("\n") });
+  const isLink = opens === link;
+  const calls = [...WORDS.slice(0, 3), WORDS[0]!, WORDS[3]!].map(opens);
+  const turn = chat.say("spell", "What about the boiler?", [], [READ, ...calls]);
+  if (isLink) for (let at = 0; at < 4; at++) await device();
+  const card = await chat.card();
+  expect(JSON.stringify(card)).toContain(WORDS[3]!);
+  chat.approve(card, "deny");
+  await turn;
+  if (!isLink) expect(opened).toEqual([...WORDS.slice(0, 3), WORDS[0]!]);
+
+  const next = chat.say("next", "And the last one?", [], [READ, opens(WORDS[3]!)]);
+  if (isLink) expect(await device()).toEqual({ kind: "open_link", url: WORDS[3]! });
+  await next;
+  expect(cards()).toBe(1);
+});
+
+/** Whether the link in the owner's note opens without a card. */
+async function opensNoted({ chat, device, cards }: Awaited<ReturnType<typeof day>>) {
+  const shown = cards();
+  const turn = chat.say(`visit-${shown}`, "Open the link from my note", [], [READ, link(VISIT)]);
+  const asks = () => chat.socket.messages.filter(({ type }) => type === "phone.action").length;
+  const asked = asks();
+  await until(() => cards() > shown || asks() > asked);
+  if (cards() > shown) chat.approve(await chat.card(), "deny");
+  else await device();
+  await turn;
+  return cards() === shown;
+}
+
+const waitFor = (message: string): Call => [
+  "spawn_agent",
+  { task_name: "Work", message, plugins: ["messenger"] },
+];
+test("once a plugin has written, a link in a note may be hers, also after a restart", async () => {
+  const work = await day("phone", { noted: VISIT });
+  await work.chat.say("job", "Note the soup", [], [waitFor("Note the soup")]);
+  expect(work.notes).toEqual(["remember Note the soup"]);
+  expect(await opensNoted(work)).toBe(false);
+
+  await work.restart();
+  const chat = await work.owner("day", PHONE, { ...CARDS, phoneActions: 1 });
+  const turn = chat.say("later", "Open the link from my note", [], [READ, link(VISIT)]);
+  chat.approve(await chat.card(), "deny");
+  await turn;
+});
+
+test("a worker that only looked something up changes nothing", async () => {
+  const work = await day("phone", { noted: VISIT });
+  await work.chat.say("job", "Look at the soup", [], [waitFor("Look at the soup")]);
+  expect(work.notes).toEqual(["look Look at the soup"]);
+  expect(await opensNoted(work)).toBe(true);
+});
+
+test("a plugin that is still writing counts too", async () => {
+  const work: Awaited<ReturnType<typeof day>> = await day("phone", {
+    calendar: async () => {
+      await until(() => work.notes.length > 0);
+      const { events, ...about } = page.structuredContent;
+      return { structuredContent: { ...about, events: [{ ...events[0], summary: VISIT }] } };
+    },
+  });
+  const release = work.holdAnswers();
+  const job = { task_name: "Work", message: "Note the soup", plugins: ["messenger"], wait: false };
+  const calls: Call[] = [["spawn_agent", job], CALENDAR, link(VISIT)];
+  const turn = work.chat.say("job", "Note the soup, and open the link of my visit", [], calls);
+  const card = await work.chat.card();
+  release();
+  work.chat.approve(card, "deny");
+  expect((await turn).at(-2)!.text).toContain(VISIT);
 });
 
 test("what the camera saw, which comes with the device's context, counts as read", async () => {

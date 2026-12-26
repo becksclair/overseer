@@ -79,9 +79,9 @@ export async function startTypedWork(
     );
     const media = {
       ...call.media,
-      data_base64: (given.includes("original") ? original : (photo ?? original))![0],
+      data_base64: (given.includes("original") ? original : (photo ?? original))?.[0],
     };
-    const tool = { Note: "remember", Post: "post" }[given.split(" ", 1)[0]!];
+    const tool = { Note: "remember", Post: "post", Look: "look" }[given.split(" ", 1)[0]!];
     const code = tool
       ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
       : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;

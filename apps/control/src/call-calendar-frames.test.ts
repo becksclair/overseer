@@ -40,7 +40,11 @@ async function setup(options: { throws?: boolean } = {}) {
     const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
       headers: { Authorization: "Bearer phone" },
     } as never);
-    const opened = Promise.withResolvers<{ connectionEpoch: number; callCalendar?: number }>();
+    const opened = Promise.withResolvers<{
+      connectionEpoch: number;
+      callCalendar?: number;
+      callCalendarAnswers?: number;
+    }>();
     socket.addEventListener("message", ({ data }) => {
       const message = JSON.parse(String(data));
       if (message.type === "session") opened.resolve(message);
@@ -59,7 +63,7 @@ async function setup(options: { throws?: boolean } = {}) {
         ...bootstrap,
       }),
     );
-    const { connectionEpoch: epoch, callCalendar } = await opened.promise;
+    const { connectionEpoch: epoch, callCalendar, callCalendarAnswers } = await opened.promise;
     const send = (titles: string[], extra: object = {}) =>
       socket.send(
         JSON.stringify({
@@ -76,7 +80,7 @@ async function setup(options: { throws?: boolean } = {}) {
         }),
       );
     const end = () => send([], { shared: false });
-    return { socket, epoch, callCalendar, send, end };
+    return { socket, epoch, callCalendar, callCalendarAnswers, send, end };
   }
   const titles = () =>
     received.map(({ snapshot }) => snapshot && snapshot.events.map((event) => event.title).join());
@@ -111,6 +115,21 @@ test("one connection delivers each change, an empty calendar and the end of shar
     undefined,
     undefined,
   ]);
+});
+
+test("a device that knows the owner's answers is told that they are read, and others are not", async () => {
+  const { connect, received, until } = await setup();
+  const older = await connect();
+  expect(older).toMatchObject({ callCalendar: 1, callCalendarAnswers: undefined });
+  const phone = await connect("resume", { callCalendarAnswers: 1 });
+  expect(phone).toMatchObject({ callCalendar: 1, callCalendarAnswers: 1 });
+  const answered = { responseStatus: "declined", availability: "free" };
+  const event = { title: "Lunch", allDay: true, start: "2026-03-29", endExclusive: "2026-03-30" };
+  phone.send([], { events: [{ ...event, ...answered }] });
+  await until(1, phone);
+  expect(received[0]!.snapshot!.events).toEqual([expect.objectContaining(answered)]);
+  const visitor = await connect("resume", { callCalendar: undefined, callCalendarAnswers: 1 });
+  expect(visitor.callCalendarAnswers).toBeUndefined();
 });
 
 test("a flood keeps the newest valid state and limits deliveries", async () => {

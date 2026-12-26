@@ -17,6 +17,8 @@ final class ControlResume {
     private final boolean visit;
     private boolean hasSessionFrame;
     private boolean calendarRequested;
+    /** The server reads the owner's answers to invitations. An older one refuses a calendar with them. */
+    boolean calendarAnswers;
     private int attempts;
 
     ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence) {
@@ -35,6 +37,7 @@ final class ControlResume {
         ready = false;
         hasSessionFrame = false;
         calendarRequested = false;
+        calendarAnswers = false;
     }
 
     JSONObject bootstrap(String mode, String phoneName, WearCallBinding wrist) throws JSONException {
@@ -55,7 +58,8 @@ final class ControlResume {
                 .put("name", phoneName)
                 .put("timeZone", java.util.TimeZone.getDefault().getID())
         );
-        if (voiceCallId != null && "openai".equals(provider)) message.put("callCalendar", 1);
+        if (voiceCallId != null && "openai".equals(provider))
+            message.put("callCalendar", 1).put("callCalendarAnswers", 1);
         if (voiceCallId != null) message.put("voiceCallId", voiceCallId);
         return message;
     }
@@ -66,6 +70,7 @@ final class ControlResume {
         calendarRequested = recipient != null && recipient.equals(frame.optString("recipientId")) &&
             Integer.valueOf(1).equals(frame.opt("callCalendar")) &&
             "openai".equals(provider) && voiceCallId != null && !voiceCallId.isBlank();
+        calendarAnswers = calendarRequested && Integer.valueOf(1).equals(frame.opt("callCalendarAnswers"));
         return true;
     }
 

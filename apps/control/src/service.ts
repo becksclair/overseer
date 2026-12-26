@@ -19,6 +19,7 @@ import {
   assistantSceneRequest,
   sceneHostTool,
   authorizeSceneTools,
+  SCENE_PLUGIN,
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
@@ -89,6 +90,7 @@ import {
   type selectWindow,
 } from "./sky-cua-observation.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
+import { haveWorkersWritten } from "./work-on-record.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -178,6 +180,7 @@ import type {
 } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
   operatorAvailabilitySchema,
   type OperatorAvailability,
@@ -547,6 +550,11 @@ const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_lin
  * script or a worker, also one that read a mail or a chat, writes its answer itself.
  */
 const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
+/**
+ * How many of those addresses one request opens without a card. Which ones she picks says something
+ * too, and with an address for every word they could spell out what she read.
+ */
+const MAX_READ_ADDRESSES = 3;
 const DECLINED_ADDRESS =
   "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
 
@@ -3754,11 +3762,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "T3 thread awareness is unavailable", 503);
         try {
           const limit = Number(url.searchParams.get("limit") ?? 20);
-          return json({
-            threads: await options.t3Watcher.listAvailableThreads(
-              Number.isFinite(limit) ? limit : 20,
-            ),
-          });
+          return json(
+            await options.t3Watcher.listAvailableThreads(Number.isFinite(limit) ? limit : 20),
+          );
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
@@ -6027,7 +6033,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
-                ...(data.callCalendar && { callCalendar: 1 }),
+                ...(data.callCalendar && {
+                  callCalendar: 1,
+                  // Only then does the device send the owner's answers and what they declined.
+                  ...(value.callCalendarAnswers === 1 && { callCalendarAnswers: 1 }),
+                }),
                 provider: init.provider,
                 recipientId: data.clientId,
                 owner: init.owner,
@@ -7409,6 +7419,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * it by then. What they add may be that they want one after all.
        */
       const declinedPages = new Map<string, number>();
+      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
+      const openedAsRead = new Set<string>();
+      /** Whether this address is free because she read it in the owner's notes, calendar or mail. */
+      const opensAsRead = (url: string) => {
+        if (!webAddresses.isRead(url)) return false;
+        if (openedAsRead.size < MAX_READ_ADDRESSES) openedAsRead.add(url);
+        return openedAsRead.has(url);
+      };
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
         (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
@@ -7682,6 +7700,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === createReminderTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
+          t3WatchTools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7794,6 +7813,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
               progress,
+              onDecision({ plugin, mayChange, approved }) {
+                if (approved && mayChange && plugin !== SCENE_PLUGIN)
+                  webAddresses.hasPluginWritten = true;
+              },
             },
           )
         : undefined;
@@ -7908,7 +7931,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : { trustTier: initialTrustTier }),
             })
           : undefined;
-      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       const ownerWeb =
         !lookup &&
         !ephemeralReplay &&
@@ -7983,10 +8005,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const answeredDrafts = new RequestRecord<string>(progress);
       const answeredCreates = new RequestRecord<string>(progress);
       // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
-      const changeTools =
-        ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
-          ? reminderChangeTools
-          : [];
+      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      const changeTools = isOwnerAlone ? reminderChangeTools : [];
+      const threadWatches =
+        isOwnerAlone && options.t3Watcher
+          ? bindT3WatchTools(options.t3Watcher, jobContinues)
+          : undefined;
       const callReminders =
         ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
@@ -7994,9 +8018,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         jobContinues() &&
         (name === saveTool?.name ||
           changeTools.some((tool) => tool.name === name) ||
-          [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
-            group?.tools.some((tool) => tool.name === name),
-          ));
+          [
+            callReminders,
+            threadWatches,
+            ownerWeb,
+            memory,
+            subagentBinding,
+            pointers,
+            portable,
+          ].some((group) => group?.tools.some((tool) => tool.name === name)));
       /** How each tool call under way ends, for the card it may show first. */
       const outcomes = new WeakMap<object, Promise<AllowedCallOutcome>>();
       const registry: OperatorToolBinding = {
@@ -8022,6 +8052,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
+          ...(threadWatches?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -8054,11 +8085,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const { additions } = progress?.() ?? { additions: 0 };
           if (page && declinedPages.get(page) === additions)
             return { kind: "denied", reason: DECLINED_ADDRESS };
-          const needsNoCard =
+          const isGiven =
             name === PUBLIC_WEB_FETCH_TOOL_NAME
               ? (isSilent || isAfterReading) &&
                 (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined))
               : !!url && isAfterReading && webAddresses.isGivenLink(url, typedWords());
+          const needsNoCard = isGiven || (isAfterReading && opensAsRead(url));
           const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
@@ -8103,9 +8135,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
             return standing.invoke(name, args, call);
-          if (ownerWeb?.tools.some((tool) => tool.name === name)) {
+          const reader = [ownerWeb, threadWatches].find((group) =>
+            group?.tools.some((tool) => tool.name === name),
+          );
+          if (reader) {
             if (!jobContinues()) return denied;
-            const result = await ownerWeb.invoke(name, args, call);
+            const result = await reader.invoke(name, args, call);
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
@@ -8247,7 +8282,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
             const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
-            if (isUntrustedToolResult(result) && OWNERS_READING.has(source ?? ""))
+            if (
+              isUntrustedToolResult(result) &&
+              OWNERS_READING.has(source ?? "") &&
+              !webAddresses.hasPluginWritten &&
+              !haveWorkersWritten(ledger.database, sessionId, expected.threadGeneration)
+            )
               webAddresses.read(data);
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
