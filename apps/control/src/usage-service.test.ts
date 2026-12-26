@@ -297,23 +297,30 @@ test("mobile recovery has no receipt, repeated final hangups reconcile only the 
       undefined,
       deviceId,
     );
-    const hangup = async (reason?: string) =>
+    const hangup = async (reason?: string, includeCallCostText = false) =>
       (
         await fetch(base + "/openai/calls", {
           method: "DELETE",
-          body: JSON.stringify({ sessionId, connectionEpoch, voiceCallId, reason }),
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch,
+            voiceCallId,
+            reason,
+            includeCallCostText,
+          }),
         })
       ).json();
     const leg = { voiceSessionId: sessionId, logicalCallId: voiceCallId, activeSeconds: 15 };
     ledger.usage.upsertVoiceUsage({ ...leg, providerSessionId: "one" });
-    expect(await hangup("media-recovery")).toEqual({ closed: true });
+    expect(await hangup("media-recovery", true)).toEqual({ closed: true });
     ledger.usage.upsertVoiceUsage({ ...leg, providerSessionId: "two" });
     ledger.usage.upsertVoiceUsage({
       ...leg,
       providerSessionId: "other",
       logicalCallId: "elsewhere",
     });
-    expect(await hangup()).toMatchObject({
+    expect(await hangup(undefined, true)).toMatchObject({
+      callCostText: "Call cost · ~$0.03 · partial  Voice ~$0.03  Brain & tools Unavailable",
       rollup: { totalCostUsd: 0.025, costBasis: { missing: 1 } },
     });
     ledger.usage.recordLlmUsage({
@@ -332,6 +339,11 @@ test("mobile recovery has no receipt, repeated final hangups reconcile only the 
     expect(final.totalCostUsd).toBe(0.0254295);
     expect(final.voice.providerSessionCount).toBe(2);
     expect(await hangup()).toEqual({ closed: true, rollup: final });
+    expect(await hangup(undefined, true)).toEqual({
+      closed: true,
+      rollup: final,
+      callCostText: "Call cost · ~$0.03  Voice ~$0.03  Brain & tools < $0.01",
+    });
   } finally {
     await service.close();
     ledger.close();

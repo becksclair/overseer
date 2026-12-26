@@ -255,6 +255,8 @@ type NativeBridge = {
     settings: VoiceSettings;
   }): Promise<DefaultSettingsRecord>;
   previewVoice(options: VoicePreviewRequest): Promise<unknown>;
+  getOwnWriting(): Promise<unknown>;
+  putOwnWriting(options: import("@overseer/protocol").OwnWritingUpdate): Promise<unknown>;
   getPhoneLineSettings(): Promise<PhoneLineSettings>;
   putPhoneLineSettings(options: PhoneLineSettingsUpdate): Promise<PhoneLineSettings>;
   connectControl(options: {
@@ -1432,7 +1434,10 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   chatDrawerController.close();
 });
-mountChatPreferences($("#chat-preferences"));
+mountChatPreferences($("#chat-preferences"), {
+  get: () => Native.getOwnWriting(),
+  put: (update) => Native.putOwnWriting(update),
+});
 mountSettingsWorkspace(settingsPanel, () => voiceCall.phase === "active");
 const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
   resume: (reminderId, revision) =>

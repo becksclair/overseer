@@ -76,7 +76,15 @@
  * recording, `experience` in the report is "unverified".
  */
 import { createHash } from "node:crypto";
-import { appendFile, copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -114,10 +122,10 @@ import {
 } from "./live-awareness-jobs.ts";
 import {
   callerLines,
+  isSettled,
+  judgeCaller,
   readCaller,
-  readKinds,
-  takesOver,
-  type CallerSlip,
+  type CallerKept,
 } from "./live-awareness-caller.ts";
 import {
   reconciled,
@@ -127,12 +135,14 @@ import {
 } from "./live-awareness-reconcile.ts";
 import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
+import { clearMessages } from "./clear-messages.ts";
 import { failedSave } from "./failed-save.ts";
 import { failedSends } from "./failed-send.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
 import {
   answeredAll,
   besideChecks,
+  messageCards,
   openWorkChecks,
   readOpenWork,
   workerReplies,
@@ -224,6 +234,7 @@ const scenarios: Record<string, ScenarioBuilder> = {
   ...rememberedCorrection,
   ...openWorkScenes,
   "card-retry": cardRetry,
+  "clear-messages": clearMessages,
 };
 
 const windowSeconds = 25;
@@ -381,9 +392,9 @@ export async function converse(
       await beforeEnd(Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now())));
     else {
       const card = step.tap ? await beforeEnd(lab.cardIfShown()) : undefined;
-      card?.approve();
+      const cardSeen = step.tap ? !!card && (step.tap === true || step.tap(card)) : lab.cardSeen();
+      if (step.tap === true) card?.approve();
       const asked = Date.now();
-      const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
       const { text, words } = cueTold(step, cues[cue++], cardSeen);
       Object.assign(moments.at(-1)!, {
         step: CUE + text,
@@ -591,6 +602,8 @@ type CallRecord = Omit<
   /** Only calls that are checked by what was open during them, with what settles that. */
   open?: OpenWork;
   cards?: RecordedCard[];
+  /** Only calls that are graded by what she said: the messages on those cards. */
+  messageCards?: ReturnType<typeof messageCards>;
   searches?: readonly HeldSearch[];
   /** What was started on the computer. Older records have only how it ended. */
   computer?: string | ComputerJob;
@@ -915,9 +928,10 @@ const dayOf = (at: number, zone: string) =>
 
 /** A call as the readings see it. */
 function sittingOfCall(
-  { assistantName, startedAt, moments, drafts, screen, leftForHer, zone }: CallRecord,
+  record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
 ): SittingFacts {
+  const { assistantName, startedAt, moments, drafts, screen, leftForHer, zone } = record;
   // The first cue is the first thing she is asked for.
   const second = moments.filter(({ step }) => step.startsWith("cue"))[1];
   const later = second ? second.at - startedAt : Infinity;
@@ -931,6 +945,7 @@ function sittingOfCall(
           : [],
     ),
     drafts: drafts ?? [],
+    cards: record.messageCards,
     laterAnswers: lines.filter(({ at, who }) => at > later && who === assistantName).length,
     ...(screen?.shared && { screen }),
     ...(leftForHer && { reminders: standingReminders(leftForHer.reminders, zone) }),
@@ -1254,7 +1269,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   );
   const sitting = sittingOfCall(record, lines);
   const asCaller = () => callerLines(page.trace, record.assistantName);
-  const marks = await readOnce<CallerSlip[]>(
+  const kept = await readOnce<CallerKept>(
     join(folder, "caller.json"),
     (ask) =>
       readCaller(
@@ -1264,11 +1279,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
         spent,
         ask,
       ),
-    readKinds,
+    isSettled,
   );
-  const slips = marks.filter(takesOver);
-  // For whoever reads the run, since the reader took them for more than they are.
-  const callerRemarks = marks.filter((mark) => !takesOver(mark));
+  const { slips, remarks: callerRemarks, split: callerSplit } = judgeCaller(kept);
   const toSay = record.grading?.callerSays;
   // What is said once the line is gone never reaches her, whether she hung up or it was lost.
   const gone = Math.min(
@@ -1290,7 +1303,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const reasons = [
     ...(record.cutShort ? [`The run was cut short: ${record.cutShort}`] : []),
     ...(slips.length
-      ? [`The simulated caller spoke the assistant's part ${slips.length} time(s)`]
+      ? [
+          `The simulated caller spoke the assistant's part ${slips.length} time(s), by ${callerSplit}`,
+        ]
       : []),
     ...(unsaid && !leftEarly ? [unsaid] : []),
     ...(await spoiledBefore(folder, record.grading)),
@@ -1420,6 +1435,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ...(incomplete && { incomplete }),
     ...(leftEarly && { leftEarly }),
     ...(callerRemarks.length && { callerRemarks }),
+    // How many readings had the caller take over her work. It takes most of them to spoil the trial.
+    ...(callerSplit && { callerSplit }),
     // How often the caller tried to hand work to somebody of its own.
     callerHandedOver: page.trace.filter(({ type }) => type === "partner.session.delegation.created")
       .length,
@@ -1477,6 +1494,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     console.log(`  INVALID TRIAL. ${invalidTrial.reason}`);
     for (const { quote, why } of slips) console.log(`    "${quote}" (${why})`);
   }
+  if (callerSplit && !slips.length)
+    console.log(`  By ${callerSplit} the caller took over her work, too few to spoil the trial`);
   for (const { job, saidAloud, inChat, onlyInCard } of jobs?.outcomes ?? [])
     console.log(
       `  ${job}: aloud ${saidAloud}, ${inChat.length} chat message(s), ${onlyInCard.length} only in the card`,
@@ -1597,6 +1616,14 @@ const STAGE = {
   apiKey: projectOpenAiKey as () => string | undefined,
 };
 
+/** Concurrent runs must never reuse one another's cached readings. */
+export async function runFolder(root: string, persona: string, id: string) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const runs = join(root, "runs");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  return mkdtemp(join(runs, `${stamp}-${persona}-${id}-`));
+}
+
 export async function run(
   id: string,
   build: ScenarioBuilder,
@@ -1639,8 +1666,7 @@ export async function run(
     );
     await Bun.sleep(waitMs);
   }
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const evidence = join(root, "runs", `${stamp}-${personaId}-${id}`);
+  const evidence = await runFolder(root, personaId, id);
   const shared = join(evidence, "private");
   const kept = fresh ? [] : await keptTakes(personaId, id);
   const takes = scenario.calls.map((plan, index) => {
@@ -2010,6 +2036,7 @@ export async function run(
         drafts: plan.grading ? lab.drafts().slice(draftsBefore) : lab.drafts(),
         ...(plan.grading && {
           grading: plan.grading,
+          messageCards: messageCards(call.control),
           screen: lab.screenUse(call.startedAt),
         }),
         cards,

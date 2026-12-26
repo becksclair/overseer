@@ -8,6 +8,7 @@ import {
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
+import type { CodingWorkerState } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,6 +21,7 @@ import { installMessenger } from "./messenger-plugin-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import { codingTask } from "./purchase.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
 export type Call = [name: string, args?: Record<string, unknown>];
@@ -76,12 +78,19 @@ export async function startTypedWork(
   let mayReport: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
+  /** What the workers do instead of the file work below. */
+  let helper: ((tools: OperatorToolBinding, given: string) => Promise<string>) | undefined;
   const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     await mayStart;
+    if (helper) return helper(tools as OperatorToolBinding, given);
     if (given === "Break off") throw new Error("The worker's model broke off");
     if (given.startsWith("Write ")) {
-      const message = JSON.stringify({ text: given.slice("Write ".length), proof: "v1" });
+      // The statement and instructions appended to the job aren't part of the text.
+      const message = JSON.stringify({
+        text: given.slice("Write ".length).split("\n\n")[0],
+        proof: "v1",
+      });
       const code = `return await tools.messenger.send_message(${message});`;
       return JSON.stringify(
         await (tools as OperatorToolBinding).invoke("codemode", { code }, { toolCallId: "write" }),
@@ -203,15 +212,16 @@ export async function startTypedWork(
   });
 
   /** Every request the model got, and the tools it was offered, by name and as they were sent. */
-  const requests: { text: string; tools: string[]; sentTools: string }[] = [];
+  const requests: { text: string; tools: string[]; sentTools: string; toolChoice: unknown }[] = [];
   let script: Step[] = [];
   model.answer(() => "");
-  model.inspect((messages, tools) => {
+  model.inspect((messages, tools, toolChoice) => {
     const text = JSON.stringify(messages);
     requests.push({
       text,
       tools: tools.map((t) => t.function.name),
       sentTools: JSON.stringify(tools),
+      toolChoice,
     });
     const step = script.shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
@@ -341,6 +351,8 @@ export async function startTypedWork(
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
     workers,
+    /** Scripts what the workers that start from now on do with their tools. */
+    helpWith: (does: typeof helper) => void (helper = does),
     stored,
     requests,
     /** Scripts what the model does next. */
@@ -431,9 +443,15 @@ export const write = (text: string): Call => [
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do. */
-export function codingLane(ledger: Ledger, jobs: string[]) {
+export function codingLane(
+  ledger: Ledger,
+  jobs: string[],
+  read = async (): Promise<CodingWorkerState> => ({ status: "idle", running: false }),
+  onEnded?: (sessionId: string) => void,
+) {
   const lane = createCodingWorkerLane({
     ledger,
+    ...(onEnded && { onEnded }),
     host: {
       binding: async () => ({
         instanceId: "claudeAgent",
@@ -445,10 +463,10 @@ export function codingLane(ledger: Ledger, jobs: string[]) {
       launch: async () => "thread",
       async send(_thread, text, _id, commit) {
         commit?.();
-        jobs.push(text);
+        jobs.push(text.replace(codingTask(""), ""));
       },
       interrupt: async () => {},
-      read: async () => ({ status: "idle", running: false }),
+      read,
     },
   });
   onCleanup(() => lane[Symbol.dispose]());

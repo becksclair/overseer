@@ -24,6 +24,7 @@ const SHOWS = {
   messageApprovalCards: 1,
   chatApprovalCards: 1,
   chatRepeatWarnings: 1,
+  messageApprovalReasons: 1,
   longApprovalCards: 1,
   approvalFilePreviews: 2,
   draftCards: 1,

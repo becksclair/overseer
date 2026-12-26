@@ -370,6 +370,9 @@ export type ProposalRejection =
 export type WrongProposal = readonly { tool: string; arguments: readonly string[] }[];
 
 export type OperatorToolBinding = {
+  /** After a normal text answer, an outstanding decision may need one final request. The Brain
+   * requires a call to the sole tool where supported and ends the run after that response. */
+  finalToolRequest?: () => string | undefined;
   /** Current voice dispatch only. Earlier caller quotes are transcript data, never instructions. */
   recallVoiceTurns?: () => Promise<VoiceRecall | undefined>;
   /** Live desktop grant for this dispatch only. The host can pause each inference for speech. */
@@ -411,6 +414,11 @@ export type OperatorToolBinding = {
     inputSchema: z.ZodType;
     /** Check the original arguments against inputSchema before the harness can coerce them. */
     validateRawArguments?: true;
+    /**
+     * The arguments without what must not be kept. The operator applies it as the call arrives, so
+     * that neither its records nor the model's next request nor the tool gets the rest.
+     */
+    withoutSecrets?: (args: unknown) => unknown;
     /** A public lookup may repeat this named subject from the owner's current request. */
     publicSubjectField?: string;
   }[];

@@ -3,6 +3,7 @@ package com.heliasar.overseer;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -73,13 +74,41 @@ public class SecureCredentialPluginTest {
     }
 
     @Test
+    public void blockedCatalogReadDoesNotDelayHangup() throws Exception {
+        try (var general = Executors.newSingleThreadExecutor();
+             var calls = Executors.newSingleThreadExecutor()) {
+            var catalog = SecureCredentialPlugin.requestExecutor("/v1/sessions/status", general, general, calls);
+            var signaling = SecureCredentialPlugin.requestExecutor("/v1/openai/calls", general, general, calls);
+            var reading = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var ended = new CountDownLatch(1);
+            try {
+                catalog.execute(() -> {
+                    reading.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                assertTrue(reading.await(2, TimeUnit.MINUTES));
+                signaling.execute(ended::countDown);
+                assertNotSame(catalog, signaling);
+                assertTrue(ended.await(2, TimeUnit.MINUTES));
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
     public void pendingInboxEligibilityDoesNotBlockWarmActivation() throws Exception {
         try (var signaling = Executors.newSingleThreadExecutor();
              var settings = Executors.newSingleThreadExecutor()) {
             var pending = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             var activated = new CountDownLatch(1);
-            var executor = SecureCredentialPlugin.requestExecutor("/v1/settings/phone-line", signaling, settings);
+            var executor = SecureCredentialPlugin.requestExecutor("/v1/settings/phone-line", signaling, settings, signaling);
             try {
                 executor.execute(() -> {
                     pending.countDown();

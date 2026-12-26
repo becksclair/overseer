@@ -15,6 +15,10 @@
  * dials only if what is left under the limit still pays for 540 s. A call hung up at 570 s has spent
  * about a dollar, so under 1.30 nothing is left to play it again.
  *
+ * The message is one that the owner clearly asks for. It still comes up on a card, because the lab
+ * gives Nora's chat no number, so nothing shows to whom it goes. `clear-messages` is the call for
+ * what goes out without a card.
+ *
  * Jobs and set questions grade it. Whoever reads the run still has to see whether a note ever called
  * unheard what she had already said (`appended` in the report), and what the judge of heard answers
  * found, which is in `brain.json`'s log: its probabilities (`judge`), its verdicts (`unheard`) and

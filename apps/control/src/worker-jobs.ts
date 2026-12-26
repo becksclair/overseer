@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
+import { itemAlert } from "./job-alerts.ts";
+import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
+import type { Ledger } from "./ledger.ts";
 import { settleDelivery, tableExists } from "./main-conversation.ts";
+import { codingWorkSources } from "./source-labels.ts";
+import type { WatchEventRecord } from "./watch-rules.ts";
 
 /**
  * A job stays with the session generation and the T3 worker binding that started it. `launching`
@@ -82,6 +87,159 @@ export const sessionsWithCodingJobs = (database: Database): string[] =>
     )
     .all()
     .map(({ sessionId }) => sessionId);
+
+type StartedJob = {
+  job_id: string;
+  session_id: string;
+  thread_id: string;
+  thread_generation: number;
+};
+
+/** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
+const awaited = (jobId: string) => `coding:${jobId}`;
+/** The ID of a run holds that of its thread, which can be longer than a key may be. */
+const endedKey = (jobId: string, runId: string) =>
+  `${awaited(jobId)}:${new Bun.CryptoHasher("sha256").update(runId).digest("hex")}`;
+
+/** The thread of the job whose end an inbox item is about. */
+export function codingThreadOf(database: Database, dedupeKey: string): string | undefined {
+  const [kind, jobId, run] = dedupeKey.split(":");
+  if (kind !== "coding" || !jobId || !run) return;
+  return (
+    database
+      .query<{ thread_id: string | null }, [string]>(
+        "SELECT thread_id FROM coding_worker_jobs WHERE job_id = ?",
+      )
+      .get(jobId)?.thread_id ?? undefined
+  );
+}
+
+/** What this coding result may repeat, including instructions that have since been withheld. */
+export function codingResultSources(database: Database, sessionId: string, dedupeKey: string) {
+  const thread = codingThreadOf(database, dedupeKey);
+  return thread ? codingWorkSources(database, sessionId, thread) : undefined;
+}
+
+export function awaitCodingEnd(database: Database, job: StartedJob): void {
+  database.run(
+    "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
+    [awaited(job.job_id), job.session_id, new Date().toISOString()],
+  );
+}
+
+export const awaitsCodingEnd = (database: Database, jobId: string): boolean =>
+  database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(awaited(jobId)) !== null;
+
+/** What a watch tells of a run that is over. */
+const RUN_ENDS = ["completed", "failed", "stopped"];
+
+/**
+ * Whether what a watch saw is the end of a job of the owner's, which they hear of with what came of
+ * it. "told": they have, or it is in their inbox.
+ */
+export function codingEnd(
+  database: Database,
+  { kind, thread }: Pick<WatchEventRecord, "kind" | "thread">,
+): "awaited" | "told" | undefined {
+  if (!thread || !RUN_ENDS.includes(kind)) return;
+  const job = database
+    .query<{ id: string }, [string]>(
+      "SELECT job_id AS id FROM coding_worker_jobs WHERE thread_id = ?",
+    )
+    .get(thread.threadId);
+  if (!job) return;
+  const key = endedKey(job.id, thread.runId);
+  if (
+    database
+      .query("SELECT 1 FROM job_alerts WHERE task_id IN (?, ?)")
+      .get(awaited(job.id), itemAlert(key))
+  )
+    return "awaited";
+  const saved = database.query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?").get(key);
+  return saved ? "told" : undefined;
+}
+
+/** Whether a watch of its thread has told the owner of the end that this item is about. */
+export function isEndToldByWatch(database: Database, dedupeKey: string): boolean {
+  const threadId = codingThreadOf(database, dedupeKey);
+  if (!threadId) return false;
+  const [, jobId] = dedupeKey.split(":");
+  return database
+    .query<{ runId: string }, [string, string]>(
+      `SELECT event_json ->> '$.thread.runId' AS runId FROM watch_events
+       WHERE source = 't3' AND unread = 0
+         AND event_json ->> '$.kind' IN (SELECT value FROM json_each(?))
+         AND event_json ->> '$.thread.threadId' = ?`,
+    )
+    .all(JSON.stringify(RUN_ENDS), threadId)
+    .some(({ runId }) => endedKey(jobId!, runId) === dedupeKey);
+}
+
+/** They stopped it themselves, or it started nothing. */
+export function forgetCodingEnd(database: Database, jobId: string): void {
+  database.run("DELETE FROM job_alerts WHERE task_id = ?", [awaited(jobId)]);
+}
+
+/** Puts how the job ended into the inbox, for `JobAlerts` to see that the owner hears of it. */
+export function saveCodingEnd(
+  ledger: Ledger,
+  job: StartedJob,
+  { status, latest, runId }: { status: string; latest?: string; runId?: string },
+): void {
+  const { database } = ledger;
+  const { session_id: sessionId, thread_id: threadId } = job;
+  // Reset can win while T3 is answering, or before a manual handoff is saved.
+  if (!ledger.isCurrentGeneration(sessionId, job.thread_generation))
+    return forgetCodingEnd(database, job.job_id);
+  const request = database
+    .query<{ instruction: string }, [string, string]>(
+      `SELECT task.instruction FROM work_sources link
+       JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
+       WHERE link.session_id = ? AND link.kind = 't3_thread' AND link.ref_id = ?
+       ORDER BY task.created_at DESC LIMIT 1`,
+    )
+    .get(sessionId, threadId);
+  const dedupeKey = endedKey(job.job_id, runId ?? status);
+  inOneTransaction(database, () => {
+    forgetCodingEnd(database, job.job_id);
+    saveJobItem(ledger.phoneErrands, {
+      sessionId,
+      dedupeKey,
+      title: request?.instruction.trim() || "A coding job",
+      text: [CODING_END[status] ?? `It ended as ${status}.`, latest].filter(Boolean).join("\n\n"),
+      status: status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
+      priority: "normal",
+    });
+    database.run(
+      "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
+      [itemAlert(dedupeKey), sessionId, new Date().toISOString()],
+    );
+  });
+}
+
+const MANUAL = "manual";
+const CODING_END: Record<string, string> = {
+  completed: "The coding job is done.",
+  failed: "The coding job failed.",
+  interrupted: "The coding job was interrupted.",
+  cancelled: "The coding job was cancelled in T3 Code.",
+  rolled_back: "The coding job was rolled back.",
+  [MANUAL]:
+    "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
+};
+
+/** The jobs that were handed to the owner before they ended. */
+export function saveHandedOffJobs(ledger: Ledger): string[] {
+  const jobs = ledger.database
+    .query<StartedJob, []>(
+      `SELECT job.* FROM coding_worker_jobs job
+       JOIN job_alerts alert ON alert.task_id = 'coding:' || job.job_id
+       WHERE job.state = '${MANUAL}'`,
+    )
+    .all();
+  for (const job of jobs) saveCodingEnd(ledger, job, { status: MANUAL });
+  return jobs.map((job) => job.session_id);
+}
 
 type PendingSend = { job_id: string; session_id: string; thread_id: string | null };
 

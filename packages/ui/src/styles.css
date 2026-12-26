@@ -139,12 +139,31 @@
 }
 
 /* The decision stays in reach however long the text is. */
-.action-approval-card--whole .action-approval-card__actions {
+.action-approval-card--whole
+  > :is(.action-approval-card__actions, .action-approval-card__decision) {
   position: sticky;
   bottom: -0.85rem;
   margin: 0 -1rem -0.85rem;
   padding: 0.6rem 1rem 0.85rem;
   background: var(--t3-grouped-card);
+}
+
+/* What it is about is read together with the buttons, and never pushes them away. */
+.action-approval-card__decision {
+  display: grid;
+  gap: 0.6rem;
+  border-top: 1px solid var(--t3-border);
+}
+
+.action-approval-card__reason {
+  max-height: min(8lh, 25dvh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.action-approval-card__reason:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
 }
 
 .action-approval-card__details {
@@ -167,6 +186,10 @@
 }
 
 .action-approval-card--message {
+  > p {
+    overflow-wrap: anywhere;
+  }
+
   .action-approval-card__payload {
     min-height: 5lh;
     max-height: none;
@@ -1233,8 +1256,16 @@
   display: grid;
   gap: 0.3rem;
 
+  /* The list scrolls and not the card, so the decision stays in reach at the edge of the list. */
   .action-approval-card {
     max-height: none;
+    overflow: visible;
+  }
+
+  .action-approval-card--whole
+    > :is(.action-approval-card__actions, .action-approval-card__decision) {
+    bottom: 0;
+    border-radius: 0 0 0.9rem 0.9rem;
   }
 }
 

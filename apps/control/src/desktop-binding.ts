@@ -18,6 +18,8 @@ import type {
   SkyDesktopResult,
   SkyDesktopWindow,
 } from "./sky-desktop.ts";
+import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
 import type { WrittenFiles } from "./written-files.ts";
 
 type DesktopFileNoticeMap = Record<
@@ -170,6 +172,7 @@ const PRESS_MENU = "desktop_press_menu_command";
 /** Lookups after which a question is probably about something that is not there. */
 const MANY_LOOKS = 5;
 const SAVE_SETTLE_MS = 1000;
+const ASK_TO_BUY = `desktop_${askToBuyTool.name}`;
 const isRead = (name: string) =>
   [LIST, LOOK, OBSERVE, INSPECT, MENU].includes(name) || isDesktopFileRead(name);
 
@@ -838,6 +841,8 @@ function desktopProposal(size: number) {
     spent: new Set<string>(),
     menuListed: false,
     blocked: false,
+    /** The owner answered a card in it. The model reads that before anything else happens. */
+    isAnswered: false,
     remaining: size,
     start(
       step: NonNullable<HostStep["desktopBatch"]>,
@@ -897,6 +902,8 @@ export function bindDesktop(
     stopped?: (message: string) => void;
     /** What reached the disk during this request, whatever the windows show. */
     written?: WrittenFiles;
+    /** Puts up the card before the last click of a purchase. */
+    authorize?: PortableMcpCallAuthorization | undefined;
   },
 ): OperatorToolBinding {
   const copy = forLocale(DESKTOP_BINDING_COPY, options.locale);
@@ -917,9 +924,16 @@ export function bindDesktop(
       )
     : correcting
       ? (files?.tools ?? []).filter(({ name }) => name !== "desktop_claim_revealed_file")
-      : files
-        ? [...files.tools, ...native.tools]
-        : native.tools;
+      : [
+          ...(files?.tools ?? []),
+          ...native.tools,
+          ...(options.authorize ? [{ ...askToBuyTool, name: ASK_TO_BUY }] : []),
+        ];
+  /**
+   * What was seen since the owner last answered a card. That can take minutes, so nothing from
+   * before it can be used any more, in any window.
+   */
+  let seenSinceAnswer: Set<string> | undefined;
   const repetition = watchRepetition((id) => native.isLatest(id));
   let reportingAfterRepeat = false;
   const evidence = desktopEvidence(reading, (id) => native.isLatest(id), copy);
@@ -1293,6 +1307,8 @@ export function bindDesktop(
               description: [
                 tool.description,
                 oneLook ? readInstructions : reading ? questionInstructions : desktopInstructions,
+                tools.some((entry) => entry.name === ASK_TO_BUY) &&
+                  `${purchaseRule} That is ${ASK_TO_BUY}.`,
                 files && fileInstructions,
                 files && !reading && exportInstructions,
                 written && writtenInstructions,
@@ -1463,6 +1479,11 @@ export function bindDesktop(
       });
     };
     if (group) {
+      if (group.isAnswered)
+        return skipped(
+          "PriorStepIncomplete",
+          "The owner answered the question before this step, so it did not run. Read their answer first. Then look at the page and decide anew.",
+        );
       if (kind === "action" && group.blocked)
         return skipped(
           "PriorStepIncomplete",
@@ -1480,6 +1501,11 @@ export function bindDesktop(
         );
       if (name === MENU || name === OBSERVE) group.menuListed = true;
     }
+    if (seenSinceAnswer && typeof handle === "string" && !seenSinceAnswer.has(handle))
+      return skipped(
+        "StaleObservation",
+        "That is from before the owner's answer, which can have taken minutes, so nothing was sent. Observe the window again and compare it with what they answered.",
+      );
     if (oneLook && observed && name !== INSPECT)
       return skipped(
         "ReadLimit",
@@ -1525,6 +1551,14 @@ export function bindDesktop(
         },
       },
     };
+    if (name === ASK_TO_BUY) {
+      seenSinceAnswer = new Set();
+      if (group) group.isAnswered = true;
+      return desktopObservation({
+        data: await askToBuy(options.authorize, args, signal),
+        isCurrent: () => !signal.aborted && current() && (!group || proposal === group),
+      });
+    }
     options.onStep?.(kind === "action" ? "action" : "read");
     if (service) {
       const grant: DesktopFileGrant = {
@@ -1613,7 +1647,10 @@ export function bindDesktop(
     )
       files?.recordBrowserInput?.(browser.originHash, checkedAt);
     const shown = "observation" in result ? result.observation : undefined;
-    if (shown) dialogOpen = shown.elements.some(({ role }) => role === "dialog");
+    if (shown) {
+      seenSinceAnswer?.add(shown.id);
+      dialogOpen = shown.elements.some(({ role }) => role === "dialog");
+    }
     if (result.kind === "action") {
       // Unknown delivery can still write a file. A refused input cannot.
       mayHaveSaved ||= maySave;

@@ -116,6 +116,7 @@ import { FileCredentialStore } from "./credential-store.ts";
 import { BrainTap, type BrainDiagnostic } from "./diagnostics.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
 import {
+  FIREWORKS_PROVIDER,
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
   fireworksRoute,
@@ -1527,6 +1528,7 @@ class BrainOperator implements OperatorContract {
   #ended = false;
   /** Whether the current run produced any assistant text. */
   #hasReply = false;
+  #finalToolRequest: string | undefined;
   /**
    * Set when a record of the current run could not be committed. Nothing uncommitted is reported
    * except the run's failure, and Pi's context is rebuilt from the committed records before the
@@ -1567,6 +1569,8 @@ class BrainOperator implements OperatorContract {
   /** Deduplicates ignored-override diagnostics within one turn. */
   readonly #loggedIgnoredOverrides = new Set<string>();
   #observation?: ObservationRun;
+  /** What this run's tools leave out of a call before it is recorded. */
+  #withoutSecrets?: ReturnType<typeof secretsLeftOut>;
   // A stopped Pi turn is still journaled. It is not an outstanding instruction for
   // a successor. Only the gateway can supply relevant earlier caller words again.
   readonly #abandonedDesktop = new WeakSet<object>();
@@ -2623,12 +2627,43 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.tools = tools?.definitions ?? [];
     this.#syncRunTools = tools?.syncTools;
     this.#observation = tools?.observation;
+    this.#withoutSecrets = tools?.withoutSecrets;
     this.#observationStarted = false;
     this.#desktopBatchSize = messages.length;
     this.#desktopStart = this.#observation?.binding.desktop
       ? this.#agent.state.messages.length
       : undefined;
     this.#agent.onPayload = tools?.onPayload;
+    const finalRequest = tools?.finalToolRequest;
+    if (finalRequest) {
+      // Continue this same run once. End after its tool results, without a narration request.
+      this.#agent.finishTurn = ({ message, toolResults }, signal) => {
+        if (this.#finalToolRequest) {
+          if (toolResults.length) this.#hasReply = true;
+          return { action: "end" };
+        }
+        if (
+          signal?.aborted ||
+          message.stopReason !== "stop" ||
+          toolResults.length ||
+          !this.#hasReply
+        )
+          return;
+        this.#finalToolRequest = finalRequest();
+        if (this.#finalToolRequest) return { action: "continue" };
+      };
+      this.#agent.onPayload = (body, model) => {
+        // Use the provider that actually receives this request, including a stand-in. Claude
+        // Sonnet and Opus 5.6 reject forced tool use, even with adaptive thinking.
+        if (
+          this.#finalToolRequest &&
+          (model.provider === FIREWORKS_PROVIDER || model.provider === BRAIN_PROVIDER) &&
+          isRecord(body)
+        )
+          return { ...body, tool_choice: "required" };
+        return tools.onPayload?.(body, model);
+      };
+    }
     this.#runEffort = effort;
     this.#runSkillOverride = skillOverride;
     this.#readToolSkillOverride = tools?.getSkillOverride;
@@ -2762,7 +2797,10 @@ class BrainOperator implements OperatorContract {
     this.#desktopStart = undefined;
     this.#observation?.release();
     this.#observation = undefined;
+    this.#withoutSecrets = undefined;
     this.#agent.onPayload = undefined;
+    this.#agent.finishTurn = undefined;
+    this.#finalToolRequest = undefined;
     this.#transcript = undefined;
     this.#attachments = undefined;
     this.#agent.state.model = this.#defaultModel;
@@ -2902,6 +2940,8 @@ class BrainOperator implements OperatorContract {
         // By the model that answered, which can be the one standing in.
         if (message.role === "assistant" && message.provider === FOREGROUND_PROVIDER)
           separateFireworksAnswer(message);
+        // Pi records, sends and runs this same object.
+        if (message.role === "assistant") this.#withoutSecrets?.(message);
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
           // Such a result can echo what the model sent, unfenced. Pi sends this same object once
           // this event settles.
@@ -3596,6 +3636,15 @@ class BrainOperator implements OperatorContract {
             ? { role: "system", content: userText(message), timestamp: message.timestamp }
             : message,
         ),
+      };
+    // A final reminder belongs to this provider request alone, never to the owner's history.
+    if (this.#finalToolRequest)
+      context = {
+        ...context,
+        messages: [
+          ...context.messages,
+          { role: "user", content: this.#finalToolRequest, timestamp: Date.now() },
+        ],
       };
     const rules = this.#standingInstructions?.();
     const chatPrompt = this.#isChat && this.#deps.chatSystemPrompt?.();
@@ -4681,6 +4730,8 @@ function agentTools(
 ) {
   const desktop = binding.desktop;
   const names = binding.tools.map((tool) => tool.name);
+  if (binding.finalToolRequest && names.length !== 1)
+    throw new Error("A final tool request needs exactly one tool");
   const look = names.includes(OBSERVE);
   if (desktop) {
     if (
@@ -4849,9 +4900,26 @@ function agentTools(
   return {
     definitions,
     syncTools,
+    finalToolRequest: binding.finalToolRequest,
     onPayload,
     observation,
+    // An observation run takes them out itself, and tells its calls apart by their empty arguments.
+    ...(!observation && { withoutSecrets: secretsLeftOut(binding) }),
     getSkillOverride: binding.getSkillOverride,
+  };
+}
+
+/** Takes out of a model's calls what their tools must not have, or have kept. */
+function secretsLeftOut(binding: OperatorToolBinding) {
+  return ({ content }: AssistantMessage) => {
+    for (const part of content) {
+      if (part.type !== "toolCall") continue;
+      const tool = binding.tools.find(({ name }) => name === part.name);
+      if (!tool?.withoutSecrets) continue;
+      part.arguments = tool.withoutSecrets(part.arguments) as typeof part.arguments;
+      // It quotes what the model sent, which no tool can read.
+      if (part.argumentsError) part.argumentsError = "They are not a valid JSON object.";
+    }
   };
 }
 
