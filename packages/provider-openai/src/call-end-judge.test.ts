@@ -7,6 +7,8 @@ const judge = (response: () => Response) =>
     apiKey: "fixture",
     fetch: (async (_url, options) => {
       expect(String(options?.body)).toContain("No, thank you.");
+      // Or every promise to tell the owner would keep the line open.
+      expect(String(options?.body)).toContain("passed on to the owner as a message in any case");
       return response();
     }) as typeof fetch,
   })("Caller: You have won a boat.\nAssistant: No, thank you.");

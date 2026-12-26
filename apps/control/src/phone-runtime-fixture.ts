@@ -169,6 +169,7 @@ export class FakePhoneRealtime implements Realtime {
 
   readonly active = new Set<string>();
   finishPhoneSpeech?: Realtime["finishPhoneSpeech"];
+  phoneRequest?: Realtime["phoneRequest"];
   analysisModeCalls = 0;
 
   setAnalysisMode(): boolean {

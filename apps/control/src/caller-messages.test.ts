@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { conversationPageSchema, type Sources } from "@overseer/protocol";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
@@ -702,11 +702,27 @@ async function busyLine(judgeCallEnd: OperatorRuntimeOptions["judgeCallEnd"], en
       sendDtmf() {},
     },
   });
-  const { mac } = line;
+  const { mac, voice } = line;
   const free = line.keepBusy();
   mac.socket.send(task("mac", mac.socket.epoch, "own", "Any news?"));
   await until(() => line.requests.length === 1);
-  return { ...line, ended, free, caller: await line.ring("caller") };
+  return {
+    ...line,
+    ended,
+    free,
+    caller: await line.ring("caller"),
+    /** All that was said on the call once the goodbye is over, and what its last words leave open. */
+    goodbye(said: string[], unanswered?: string[], meanwhile?: () => Promise<void>) {
+      let isOver = false;
+      voice.phoneRequest = (target) =>
+        voice.isCallActive(target) ? () => phoneHandoff(isOver ? said : []) : undefined;
+      voice.finishPhoneSpeech = async () => {
+        await meanwhile?.();
+        isOver = true;
+        return unanswered;
+      };
+    },
+  };
 }
 
 describe("a call that its assistant wants to end while other work runs", () => {
@@ -766,7 +782,7 @@ describe("a call that its assistant wants to end while other work runs", () => {
       await line.caller.ended();
       expect(line.ended).toEqual([]);
       expect(await line.chat()).toHaveLength(1);
-      expect(line.caller.heard()).toContain("the call has not ended");
+      expect(line.caller.heard()).toMatch(/the call has not ended/iu);
     },
   );
 
@@ -791,6 +807,136 @@ describe("a call that its assistant wants to end while other work runs", () => {
     });
     await line.caller.ask(...CALLER);
     expect((await line.chat()).map((text) => text.includes(MESSAGE))).toEqual([true]);
+  });
+
+  const LEAVES = [...CALLER, "Assistant: I will tell them. Goodbye."];
+  const ADDED = "Caller: Friday is off, tell them. Bye.";
+
+  test.each(["the assistant", "the caller"])(
+    "brings what was said during the goodbye if %s hangs up",
+    async (who) => {
+      const line = await busyLine(async () => true);
+      const hangsUp = who === "the caller" ? () => line.caller.hangUp() : undefined;
+      line.goodbye([...LEAVES, ADDED], undefined, hangsUp);
+      await line.caller.ask(...LEAVES);
+      const messages = await line.chat();
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toContain(MESSAGE);
+      expect(messages[0]).toEndWith(`> ${ADDED}`);
+      expect(line.ended).toEqual(hangsUp ? [] : ["caller"]);
+    },
+  );
+
+  test("leaves its message if the operator is free by the time the caller has hung up", async () => {
+    const line = await busyLine(async () => true);
+    line.goodbye([...LEAVES, ADDED], undefined, async () => {
+      await line.caller.hangUp();
+      line.free();
+      await until(() => line.state("own") === "completed");
+    });
+    await line.caller.ask(...LEAVES);
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toEndWith(`> ${ADDED}`);
+    // Without the call it could neither ask nor answer them.
+    expect(line.requests).toHaveLength(1);
+  });
+
+  test("brings only what is new after an earlier message", async () => {
+    let isOver = false;
+    const line = await busyLine(async () => isOver);
+    await line.caller.ask(...CALLER);
+    isOver = true;
+    const goodbye = "Assistant: The owner has it. Goodbye.";
+    line.goodbye([...CALLER, goodbye, ADDED]);
+    await line.caller.ask(goodbye);
+    const messages = await line.chat();
+    expect(messages).toHaveLength(2);
+    expect(messages.filter((text) => text.includes("Friday is off"))).toHaveLength(1);
+    expect(messages.filter((text) => text.includes(MESSAGE))).toHaveLength(1);
+  });
+
+  test("goes on for the questions of three minutes, and its assistant can say so", async () => {
+    setSystemTime(new Date("2026-11-20T14:00:00.000Z"));
+    onCleanup(() => void setSystemTime());
+    const line = await busyLine(async () => true);
+    const said: string[] = [];
+    const asks = async (question: string) => {
+      const words = [`Caller: ${question}`, "Assistant: I will note it. Goodbye."];
+      said.push(...words, `Caller: And after ${question}`);
+      line.goodbye([...said], [said.at(-1)!]);
+      await line.caller.ask(...words);
+    };
+    await asks("Friday?");
+    expect(line.caller.heard()).toContain("In about 3 minutes, your goodbye ends the call");
+    setSystemTime(Date.now() + 60_000);
+    await asks("Saturday?");
+    expect(line.caller.heard()).toContain("In about 2 minutes, your goodbye ends the call");
+    setSystemTime(Date.now() + 119_999);
+    await asks("Sunday?");
+    expect(line.caller.heard()).toContain("In a few seconds, your goodbye ends the call");
+    expect(line.ended).toEqual([]);
+
+    setSystemTime(Date.now() + 1);
+    await asks("Monday?");
+    expect(line.ended).toEqual(["caller"]);
+    const messages = (await line.chat()).join("\n");
+    for (const words of said) expect(messages).toContain(`> ${words}`);
+  });
+
+  test("goes on after that time if the operator can help by then", async () => {
+    setSystemTime(new Date("2026-11-20T14:00:00.000Z"));
+    onCleanup(() => void setSystemTime());
+    const line = await busyLine(async () => true);
+    const ASKED = "Caller: Is the owner in on Friday?";
+    line.goodbye([...LEAVES, ASKED], [ASKED]);
+    await line.caller.ask(...LEAVES);
+    setSystemTime(Date.now() + 10 * 60_000);
+    line.goodbye([...LEAVES, ASKED], [ASKED], async () => {
+      line.free();
+      await until(() => line.state("own") === "completed");
+    });
+    await line.caller.ask("Assistant: Goodbye.");
+    await line.caller.ended(2);
+    expect(line.ended).toEqual([]);
+    expect(line.requests.at(-1)!.text).toContain("Is the owner in on Friday?");
+
+    // That was help, so a goodbye much later leaves them time to say more again.
+    const free = line.keepBusy();
+    line.mac.socket.send(task("mac", line.mac.socket.epoch, "later", "Any more news?"));
+    await until(() => line.requests.at(-1)!.text.includes("Any more news?"));
+    line.goodbye([...LEAVES, ASKED], [ASKED]);
+    await line.caller.ask("Assistant: Goodbye again.");
+    expect(line.ended).toEqual([]);
+    expect(line.caller.heard()).toContain("In about 3 minutes, your goodbye ends the call");
+    free();
+  });
+
+  test("leaves its message if the daemon stops during the goodbye", async () => {
+    const line = await busyLine(async () => true);
+    const [begun, stopped] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    line.voice.closeAll = () => stopped.resolve();
+    line.goodbye([...LEAVES, ADDED], undefined, async () => {
+      begun.resolve();
+      await stopped.promise;
+      // The rest of a wait that the end of the call cuts short.
+      await Bun.sleep(100);
+    });
+    void line.caller.ask(...LEAVES);
+    await begun.promise;
+    let kept = 0;
+    line.free();
+    await line.restart(() => {
+      kept = line.ledger.database
+        .query<{ n: number }, []>(
+          "SELECT count(*) AS n FROM session_events WHERE event_id LIKE '%caller-message:%'",
+        )
+        .get()!.n;
+    });
+    expect(kept).toBe(1);
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toEndWith(`> ${ADDED}`);
   });
 
   test("is left to the operator once it is free", async () => {
