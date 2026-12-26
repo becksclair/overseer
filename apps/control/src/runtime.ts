@@ -10936,7 +10936,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) {
                   phoneTrustSessions.set(sessionId, previousGateEntry);
                 }
-                goOnAfterCall(sessionId);
               }
               if (
                 error instanceof Error &&
@@ -10959,6 +10958,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       retry = undefined;
                     }));
               }
+              if (!analysisSwap && !creation.retryHangup) goOnAfterCall(sessionId);
               throw error;
             } finally {
               if (!creation.retryHangup) creatingOpenAiCalls.delete(sessionId);
