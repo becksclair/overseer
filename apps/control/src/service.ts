@@ -7800,8 +7800,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId,
               isCurrent,
               progress,
-              refusedOnCard: (args, signal) =>
-                refusedOnCard(approve, { tool: placeOutboundPhoneErrandToolName, args, signal }),
+              refusedOnCard: (details, signal) =>
+                refusedOnCard(approve, {
+                  tool: placeOutboundPhoneErrandToolName,
+                  args: { details },
+                  details: { details, covers: ["details"] },
+                  signal,
+                }),
               getPolicyContext: () =>
                 readPhoneContext?.() ??
                 (options.isPhoneCallSession?.(sessionId) === true ||

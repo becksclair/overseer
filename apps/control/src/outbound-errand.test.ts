@@ -2681,6 +2681,8 @@ describe("strict owner-only security invariant", () => {
           goal: "Confirm dinner",
           venueName: "Kebab El Sol",
           phoneNumber: KEBAB_NUMBER,
+          contextNotes: "Ask for Ana",
+          policy: { maxRetryAttempts: 3 },
         },
         { toolCallId: crypto.randomUUID() },
       );
@@ -2696,7 +2698,12 @@ describe("strict owner-only security invariant", () => {
     answer = undefined;
     await call(request);
     expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
-    const card = { venueName: "Kebab El Sol", phoneNumber: KEBAB_NUMBER, goal: "Confirm dinner" };
+    const card = expect.arrayContaining([
+      { label: "Calls", value: `Kebab El Sol, ${KEBAB_NUMBER}` },
+      { label: "Goal", value: "Confirm dinner" },
+      { label: "Order and notes", value: "Ask for Ana" },
+      { label: "If nobody answers", value: expect.stringContaining("Up to 3 more calls") },
+    ]);
     expect(shown).toEqual([card, card]);
 
     // A call that the request already placed is refused without asking them.

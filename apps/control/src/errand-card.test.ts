@@ -1,0 +1,141 @@
+import { expect, test } from "bun:test";
+import {
+  type PhoneErrandMandate,
+  type PhoneErrandPolicy,
+  phoneErrandPolicySchema,
+} from "@overseer/protocol";
+import { errandCard } from "./errand-card.ts";
+
+const RETRIES = { most: 2, minutesApart: 15 };
+const POLICY: Required<PhoneErrandPolicy> = {
+  permittedActions: ["purchase", "booking"],
+  maxBudgetEur: 45.5,
+  maxFeeEur: 3,
+  allowSubstitutions: true,
+  approvedSubstitutions: ["Almond cake", "Lemon cake"],
+  allowAlternateVenues: true,
+  alternateVenues: [
+    { venueName: "Second Bakery", phoneNumber: "+34910000002", priority: 2 },
+    { venueName: "First Bakery", phoneNumber: "+34910000001", priority: 1 },
+  ],
+  standingPreferences: ["No nuts"],
+  businessHoursWindow: {
+    timezone: "Europe/Madrid",
+    openMinuteOfDay: 570,
+    closeMinuteOfDay: 1200,
+    daysOfWeek: [1, 2],
+  },
+  maxRetryAttempts: 4,
+  callbackDeadlineAt: "2030-01-07T16:00:00.000Z",
+};
+
+function card(
+  policy?: PhoneErrandPolicy,
+  mandate: Partial<PhoneErrandMandate> = {},
+  brief: Partial<Parameters<typeof errandCard>[0]> = {},
+) {
+  const details = errandCard(
+    {
+      errandId: "errand",
+      originatingGeneration: 1,
+      goal: "Order a cake for Friday",
+      venueName: "Bakery",
+      phoneNumber: "+34910000000",
+      targetLanguage: "es-ES",
+      personaId: "marta-public",
+      personaDisplayName: "Marta",
+      voice: "voice",
+      orderOrDetails: "Chocolate, for eight. Ring the lower bell.",
+      preferredTime: "after five",
+      officialBusiness: false,
+      clientNameForExternalParty: "Ana Example",
+      fallbackConstraints: [],
+      sourcesConsulted: [],
+      evidenceSummary: [],
+      ...brief,
+      mandate: { action: "transaction", ...mandate },
+    } as Parameters<typeof errandCard>[0],
+    { ...RETRIES, most: policy?.maxRetryAttempts ?? RETRIES.most },
+    policy,
+  );
+  return Object.fromEntries(details.map(({ label, value }) => [label, value]));
+}
+
+test("an errand card shows all that the call may do, and what binds the owner first", () => {
+  const { standingPreferences: _, ...policy } = POLICY;
+  const shown = card(policy, { requested: ["price", "notice"], partySize: 8 });
+  expect(Object.entries(shown)).toEqual([
+    ["Calls", "Bakery, +34910000000"],
+    ["Goal", "Order a cake for Friday"],
+    [
+      "May agree to",
+      "What the goal says, and a purchase or a booking within the limits below, without asking you again. Anything else comes back to you first.",
+    ],
+    ["Spend at most", "€45.50"],
+    ["Of that in fees", "€3.00"],
+    ["Replacements", "Almond cake\nLemon cake\nAny other comes back to you first."],
+    [
+      "May call instead, if they decline or nobody answers",
+      "First Bakery, +34910000001\nSecond Bakery, +34910000002",
+    ],
+    ["Order and notes", "Chocolate, for eight. Ring the lower bell."],
+    ["Preferred time", "after five"],
+    ["Party size", "8"],
+    ["Asks for", "the price, how much notice they need"],
+    ["If they need your name", "Ana Example"],
+    [
+      "When",
+      "Once you approve, but only from 09:30 to 20:00 (Europe/Madrid), Monday, Tuesday. Otherwise when those hours next begin.",
+    ],
+    ["If nobody answers", "Up to 4 more calls to each number, about 15 minutes apart."],
+    ["If they promise to call back and do not", "Up to 4 calls to ask how it stands."],
+    ["Latest time for their call back", expect.stringMatching(/^Monday.*7 January 2030.*17:00/u)],
+    ["Speaks", "Spanish, as Marta"],
+  ]);
+});
+
+const { standingPreferences: _preferences, ...withoutPreferences } = POLICY;
+test.each(phoneErrandPolicySchema.keyof().options)("the card depends on the policy's %s", (key) => {
+  const base = key === "standingPreferences" ? POLICY : withoutPreferences;
+  const { [key]: _, ...without } = base as PhoneErrandPolicy;
+  // Leaving it out allows what is on the list, so only the refusal changes something.
+  const other = key === "allowSubstitutions" ? { ...without, [key]: false } : without;
+  expect(card(other)).not.toEqual(card(base));
+});
+
+test("without a word on what it may accept, everything that costs more comes back first", () => {
+  expect(card()).toMatchObject({
+    "May agree to":
+      "What the goal says. An unexpected fee or a replacement comes back to you first.",
+    "Spend at most": "No limit was set.",
+    "Of that in fees": "No limit was set.",
+    Replacements: "Each one comes back to you first.",
+    When: "Once you approve.",
+    "If nobody answers": "No further call to that number.",
+    "If they promise to call back and do not": "Up to 2 calls to ask how it stands.",
+  });
+  // The check of an offer accepts neither of these without the owner.
+  for (const policy of [{ ...POLICY, permittedActions: undefined }, POLICY])
+    expect(card(policy)).toMatchObject({
+      "May agree to":
+        "What the goal says. Every price, fee and replacement comes back to you first.",
+      Replacements: "Each one comes back to you first, also these:\nAlmond cake\nLemon cake",
+    });
+  // An amount that is not set counts as none there.
+  expect(card({ permittedActions: ["purchase"] })["Spend at most"]).toStartWith("Nothing.");
+});
+
+test.each(["information", "status"] as const)("a call for %s agrees to nothing", (action) => {
+  const shown = card(POLICY, { action });
+  expect(shown["May agree to"]).toStartWith("Nothing.");
+  expect(shown).not.toContainKeys(["Spend at most", "Of that in fees", "Replacements"]);
+  expect(shown["If they need your name"]).toBe(action === "status" ? "Ana Example" : undefined!);
+});
+
+test("the usual order goes to no other venue, and an unknown zone is read as UTC", () => {
+  expect(Object.keys(card(POLICY, {}, { theUsual: "Chocolate" })).join()).not.toContain("instead");
+  const businessHoursWindow = { ...POLICY.businessHoursWindow, timezone: "Nowhere/Else" };
+  const shown = card({ ...POLICY, businessHoursWindow });
+  expect(shown.When).toContain("(UTC)");
+  expect(shown["Latest time for their call back"]).toContain("16:00");
+});

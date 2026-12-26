@@ -41,6 +41,8 @@ import {
   isSandboxedPhoneContext,
   type ExternalPhonePolicyContext,
 } from "./external-phone-policy.ts";
+import type { ActionDetails } from "./action-review.ts";
+import { errandCard } from "./errand-card.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
@@ -177,7 +179,8 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
 });
 
 type AskOnCard = (
-  call: { venueName: string; phoneNumber: string; goal: string },
+  /** All that the call may do, in plain words. */
+  details: ActionDetails["details"],
   signal?: AbortSignal,
 ) => Promise<string | undefined>;
 
@@ -3795,7 +3798,7 @@ export class OutboundErrandOrchestrator {
       /** Told just before the call is placed or promised. Returns why it must not be, if so. */
       claim?: (call: { errandId: string; phoneNumber: string }) => string | undefined;
       /** Told whom the call goes to before that, and may wait for the owner. Returns the same. */
-      confirm?: (call: Parameters<AskOnCard>[0]) => Promise<string | undefined>;
+      confirm?: (brief: OutboundCallBrief) => Promise<string | undefined>;
       rehearsal?: { onDispatch: () => void };
     },
   ): Promise<
@@ -4344,8 +4347,7 @@ export class OutboundErrandOrchestrator {
       renderedPrompt,
     };
 
-    const { goal, phoneNumber } = brief;
-    const unwanted = await options?.confirm?.({ venueName: brief.venueName, phoneNumber, goal });
+    const unwanted = await options?.confirm?.(brief);
     if (unwanted) return { status: "unavailable", errandId, reason: unwanted, brief };
 
     // Asked before a later call is promised too. That call reads the setting again when it is due.
@@ -6236,14 +6238,17 @@ export class OutboundErrandOrchestrator {
 
         const result = await this.executeOutboundErrand(input.sessionId, errand, signal, {
           canCommit: () => current() && isOwnerAuthorized(),
-          async confirm(call) {
+          async confirm(brief) {
             if (!isOwnerSilent) return;
-            return (
-              isRepeat(call.phoneNumber) ??
-              (input.refusedOnCard
-                ? await input.refusedOnCard(call, signal)
-                : "The owner has said nothing since the last reply, and no card can ask them.")
-            );
+            const repeat = isRepeat(brief.phoneNumber);
+            if (repeat) return repeat;
+            if (!input.refusedOnCard)
+              return "The owner has said nothing since the last reply, and no card can ask them.";
+            const retries = {
+              most: errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS,
+              minutesApart: DEFAULT_IN_HOURS_RETRY_DELAY_MS / 60_000,
+            };
+            return input.refusedOnCard(errandCard(brief, retries, errand.policy), signal);
           },
           claim({ errandId, phoneNumber }) {
             const repeat = isRepeat(phoneNumber);

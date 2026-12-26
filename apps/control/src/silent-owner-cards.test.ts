@@ -13,7 +13,11 @@ import type { RequestProgress } from "./request-progress.ts";
 
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, longApprovalCards: 1 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
-const errand = { venueName: "Bakery", phoneNumber: "+34910000000", goal: "Order a cake" };
+const errand = [
+  { label: "Calls", value: "Bakery, +34910000000" },
+  { label: "Goal", value: "Order a cake" },
+  { label: "Order and notes", value: "Chocolate\nNo nuts" },
+];
 
 /** Made-up tools that note what reached them. */
 function tools(names: string[], reached: string[]): OperatorToolBinding {
@@ -238,11 +242,19 @@ test("keypad tones on a phone call need a card too", async () => {
   expect(at.reached).toEqual([]);
 });
 
-test("a phone errand asks on a card that names whom it calls", async () => {
+test("a phone errand asks on a card with all that the call may do", async () => {
   await using at = await owner("desktop");
   const refused = at.askOnCard();
-  const card = await at.card();
-  for (const value of Object.values(errand)) expect(JSON.stringify(card)).toContain(value);
+  const card = (await at.card()) as Awaited<ReturnType<typeof at.card>> & {
+    args: { summary: string };
+  };
+  expect(card.args.summary.split("\n")).toEqual([
+    "Calls: Bakery, +34910000000",
+    "Goal: Order a cake",
+    "Order and notes:",
+    "  Chocolate",
+    "  No nuts",
+  ]);
   at.answer(card, "approve");
   expect(await refused).toBeUndefined();
 });
