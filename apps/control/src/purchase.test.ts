@@ -10,6 +10,7 @@ import { enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { askToBuy, purchaseRule } from "./purchase.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { type Call, type Card, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -116,6 +117,29 @@ describe("what she asks", () => {
     });
     expect(await askToBuy(undefined, ORDER, undefined)).toMatchObject({ kind: "denied" });
   });
+});
+
+test("a call is told of the order by the shop and the total, and not that anything was sent", () => {
+  const change = {
+    approvalId: "approval-buy",
+    sessionId: "voice-1",
+    taskId: "buy",
+    threadGeneration: 1,
+    plugin: "Overseer",
+    tool: PURCHASE_CARD_TOOL,
+    sendsMessage: false,
+    isPurchase: true as const,
+    to: "EUR 23.40 at Paper & Twine",
+    state: "waiting" as const,
+  };
+  const en = controlPrompts("en").approvalCardBrief(change);
+  expect(en).toContain('the last click of a purchase, "EUR 23.40 at Paper & Twine"');
+  expect(en).toContain("Nothing was ordered through this card.");
+  const es = controlPrompts("es-ES").approvalCardBrief(change);
+  expect(es).toContain("el último clic de una compra, ");
+  expect(es).toContain("EUR 23.40 at Paper & Twine");
+  expect(es).toContain("Con esta tarjeta no se ha pedido nada.");
+  for (const note of [en, es]) expect(note).not.toContain(PURCHASE_CARD_TOOL);
 });
 
 /** A shop on this machine. It counts its orders, and may never show that it took one. */

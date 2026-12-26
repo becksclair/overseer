@@ -27,6 +27,7 @@ import {
   assertPlain,
   assertWall,
   emptySandbox,
+  glance,
   labDatabase,
   labText,
   labTextIfThere,
@@ -135,6 +136,11 @@ test("a database is opened with no link followed, to it or to what SQLite keeps 
   makeDatabase(own);
   makeDatabase(join(elsewhere, "theirs.sqlite"));
   expect(readRows(own)).toEqual([{ v: "a" }]);
+  {
+    // The daemon can hold it for many seconds while it writes.
+    using database = labDatabase(own);
+    expect(database.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 60_000 });
+  }
   await symlink(join(elsewhere, "theirs.sqlite"), join(folder, "linked.sqlite"));
   expect(() => readRows(join(folder, "linked.sqlite"))).toThrow("unable to open database file");
   for (const suffix of ["-wal", "-shm"]) {
@@ -151,6 +157,28 @@ test("a database is opened with no link followed, to it or to what SQLite keeps 
   }
   Bun.spawnSync(["mkfifo", `${own}-journal`]);
   expect(() => labDatabase(own)).toThrow("is not followed");
+});
+
+test("a glance at a database finds nothing while somebody writes to it, and any other fault ends it", async () => {
+  const path = join(await scratch(tmpdir(), "lab-glance-"), "own.sqlite");
+  makeDatabase(path);
+  const rows = () => glance(path, (opened) => opened.query("SELECT v FROM t").all());
+  expect(rows()).toEqual([{ v: "a" }]);
+  // Everything else stands still for as long as it waits.
+  const waits = glance(path, (opened) => opened.query("PRAGMA busy_timeout").get());
+  expect((waits as { timeout: number }).timeout).toBeLessThanOrEqual(100);
+
+  using writer = new Database(path);
+  // In this mode a writer lets nobody read.
+  writer.run("PRAGMA journal_mode = DELETE");
+  writer.run("BEGIN EXCLUSIVE");
+  expect(rows()).toBeUndefined();
+  writer.run("ROLLBACK");
+  expect(rows()).toEqual([{ v: "a" }]);
+
+  expect(() => glance(path, (opened) => opened.query("SELECT v FROM gone").all())).toThrow(
+    "no such table",
+  );
 });
 
 test("a ledger read from Python is not followed through a link either", async () => {

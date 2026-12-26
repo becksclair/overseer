@@ -2,6 +2,13 @@ import { currentModelToolName, type OperatorToolBinding } from "@overseer/operat
 import { z } from "zod";
 import type { BrainReviewResult } from "./native-review.ts";
 
+/** What the learning tools can do with the task immediately before the request. */
+export type PreviousTask = {
+  learn(): Promise<BrainReviewResult["status"]>;
+  /** The record allows that this request corrects that read. */
+  isCorrectable(read: z.infer<typeof correctableReads>): Promise<boolean>;
+};
+
 export const learnFromPreviousToolName = "learn_from_previous_task";
 export const markCorrectionToolName = "mark_owner_correction";
 
@@ -40,7 +47,9 @@ const tools = [
       "Record that the owner is correcting the previous task because it checked the wrong thing, " +
       "for example they wanted the requested model, not the saved voice. Name the read that " +
       "previous task made, then make the read they wanted. Not for a new, unrelated request. A " +
-      "correction counts only if the record shows that read in the previous task.",
+      "correction counts only if the record shows that read, and no other, in the previous task. " +
+      "Recorded means noted. It is learned from only if this request then makes the read they " +
+      "wanted and does nothing else.",
     inputSchema: correctionInput,
     validateRawArguments: true as const,
   },
@@ -50,12 +59,12 @@ const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 const stale = denied("Tool binding is no longer active");
 
 /**
- * Learning tools for one eligible owner dispatch. The host passes `learn` only for a typed owner
- * request with no attachments, transcript tail or excluded history, and owns its authority checks.
+ * Learning tools for one eligible owner dispatch. The host passes `previous` only for a typed owner
+ * request with no attachments or excluded history, and owns its authority checks.
  */
 export function bindBrainLearningTools(
   isCurrent: () => boolean,
-  learn: () => Promise<BrainReviewResult["status"]>,
+  previous: PreviousTask,
 ): OperatorToolBinding {
   let learned = false;
   let marked = false;
@@ -65,12 +74,20 @@ export function bindBrainLearningTools(
       const current = () => !call.signal?.aborted && isCurrent() === true;
       if (!current()) return stale;
       // Content the owner did not type cannot ask to learn or claim a correction.
-      if (call.untrustedSources?.length) return denied("Only the owner's own request can do this");
+      if (call.untrustedSources?.length)
+        return denied(
+          "Only the owner's own words can do this, and other text came with this request, such as what was said on a call. Nothing was learned or recorded",
+        );
+      // The whole request is kept out of what is learned from.
+      if (call.sources === "kept-out")
+        return denied(
+          "This request draws on something private, which nothing is learned from. Nothing was learned or recorded",
+        );
       if (name === learnFromPreviousToolName) {
         if (!learnInput.safeParse(args).success) return denied("Invalid arguments");
         if (learned) return denied("The previous task was already reviewed for this request");
         learned = true;
-        const status = await learn();
+        const status = await previous.learn();
         if (!current()) return stale;
         if (status === "failed" || status === "invalidated")
           return {
@@ -82,9 +99,15 @@ export function bindBrainLearningTools(
       if (name === markCorrectionToolName) {
         const input = correctionInput.safeParse(args);
         if (!input.success) return denied("Invalid arguments");
-        if (marked) return denied("A correction was already recorded for this request");
+        if (marked) return denied("A correction was already named in this request");
         marked = true;
-        return correctionRecorded;
+        const isCorrectable = await previous.isCorrectable(input.data.previousRead);
+        if (!current()) return stale;
+        return isCorrectable
+          ? correctionRecorded
+          : denied(
+              "Nothing can be learned from this correction. The record has to show that the task before did nothing but that read, and nothing may have been added to this request while it ran. Nothing was learned or recorded",
+            );
       }
       return denied("Unknown learning tool");
     },

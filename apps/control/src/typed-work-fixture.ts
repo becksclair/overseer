@@ -60,8 +60,9 @@ export async function startTypedWork(
   writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
   const model = startCompletionsFixture();
   onCleanup(() => model.stop());
-  const ledger = openLedger("brain");
+  let ledger = openLedger("brain");
   const messenger = await installMessenger(directory, ledger);
+  let workersOf = messenger.workers;
   const extra = typeof runtimeOptions === "function" ? runtimeOptions(ledger) : runtimeOptions;
 
   /** What a worker waits for before it sends. */
@@ -76,6 +77,13 @@ export async function startTypedWork(
     workers.at(-1)!.task = given;
     await mayStart;
     if (helper) return helper(tools as OperatorToolBinding, given);
+    if (given.startsWith("Write ")) {
+      const message = JSON.stringify({ text: given.slice("Write ".length), proof: "v1" });
+      const code = `return await tools.messenger.send_message(${message});`;
+      return JSON.stringify(
+        await (tools as OperatorToolBinding).invoke("codemode", { code }, { toolCallId: "write" }),
+      );
+    }
     const call = { to: given, caption: "Here", media: { mime_type: "text/plain" } };
     const { prompt } = workers.at(-1)!;
     const [original, photo] = [/overseer-file:[^ ]+/, /overseer-file:[^ ]+-photo/].map((ref) =>
@@ -122,7 +130,7 @@ export async function startTypedWork(
     const coordinator = new BrainSubagentCoordinator({
       brain,
       store: ledger.subagents,
-      ...messenger.workers,
+      ...workersOf,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
       onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
@@ -286,7 +294,9 @@ export async function startTypedWork(
     ]);
   return {
     owner,
-    ledger,
+    get ledger() {
+      return ledger;
+    },
     get runtime() {
       return runtime!;
     },
@@ -342,6 +352,17 @@ export async function startTypedWork(
       whileDown?.();
       await startDaemon();
     },
+    /** Goes on as after a kill: a new daemon has the ledger only as it stood then. */
+    async kill(copy: Uint8Array = ledger.database.serialize()) {
+      const path = join(directory, `killed-${crypto.randomUUID()}.sqlite`);
+      writeFileSync(path, copy);
+      await runtime!.close();
+      ledger.close();
+      ledger = openLedger("brain", path);
+      workersOf = messenger.workersOn(ledger);
+      ledger.subagents.abandonUnsettled();
+      await startDaemon();
+    },
   };
 }
 
@@ -374,6 +395,12 @@ export async function deleteHistory(
 export const send = (to: string, reference: string): Call => [
   "spawn_agent",
   { task_name: "Send a file", message: to, plugins: ["messenger"], files: [reference] },
+];
+
+/** Has a worker send Nora a message with exactly this text, once the owner approves it. */
+export const write = (text: string): Call => [
+  "spawn_agent",
+  { task_name: "Write to Nora", message: `Write ${text}`, plugins: ["messenger"] },
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do. */

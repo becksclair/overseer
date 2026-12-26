@@ -807,6 +807,8 @@ const dialogueSnapshotItemSchema = z
     laterWordsNotShown,
     /** Written in the app. Added when it is read, like the one above. */
     typed: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
+    spokenOver: z.literal(true).optional(),
   })
   .strict();
 
@@ -2112,6 +2114,10 @@ const eventPayloadSchemas = {
     turnId: z.string().min(1),
     text: z.string(),
     analysis: z.literal(true).optional(),
+    /** The voice had said something private before, and may have asked. Nothing else here shows it. */
+    afterHiddenQuestion: z.literal(true).optional(),
+    /** The turn that came first after that, if it is not this one. */
+    hiddenBefore: z.string().min(1).optional(),
   }),
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
@@ -2126,6 +2132,8 @@ const eventPayloadSchemas = {
      */
     displayed: z.literal(true).optional(),
     analysis: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. */
+    spokenOver: z.literal(true).optional(),
   }),
   TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({

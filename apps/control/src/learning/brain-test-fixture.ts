@@ -92,6 +92,8 @@ export function setup() {
       failed?: boolean;
       acceptedOnly?: boolean;
       sources?: readonly string[];
+      /** It was typed on a call after something private, so what was said there comes along. */
+      isAfterPrivate?: boolean;
     } = {},
   ) {
     const dispatchId = "synthetic-command-" + ++n;
@@ -119,6 +121,10 @@ export function setup() {
           payload: {},
         },
       ],
+      undefined,
+      undefined,
+      undefined,
+      options.isAfterPrivate ? { afterHiddenQuestion: {} } : undefined,
     );
     if (options.acceptedOnly) return dispatchId;
     const snapshots = options.snapshots?.slice();

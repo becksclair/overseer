@@ -2598,6 +2598,41 @@ describe("operator runtime", () => {
     }
   });
 
+  test("a reply that is kept back is one line for the owner and nothing for anyone else", async () => {
+    const { control, call, gateway, runtime, close } = await androidVoiceFixture();
+    const id = crypto.randomUUID();
+    const line = "(This reply is not shown here.)";
+    try {
+      const epoch = await control("start", id);
+      expect((await call("POST", epoch, id)).ok).toBeTrue();
+      const turn = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
+      runtime.recordVoiceTurn({ ...turn, role: "user", text: "What a day.", startMs: 1_000 });
+      runtime.recordVoiceTurn({
+        ...turn,
+        role: "assistant",
+        text: "",
+        startMs: 3_000,
+        visual: true,
+        isNotShown: true,
+        sources: "kept-out",
+      });
+      const { messages } = runtime.ledger.sessionChatMessages("voice-1");
+      expect(messages.map(({ text }) => text)).toEqual(["What a day.", line]);
+      const event = runtime.ledger
+        .replay("voice-1", 0)
+        .events.find(({ type }) => type === "AssistantTurnFinal");
+      expect(event).toMatchObject({ ingestionPolicy: "exclude", payload: { text: line } });
+
+      expect((await call("DELETE", epoch, id, { reason: "media-recovery" })).ok).toBeTrue();
+      expect((await call("POST", epoch, id)).ok).toBeTrue();
+      expect(gateway.created[1]!.contextSnapshot.dialogue.map(({ text }) => text)).toEqual([
+        "What a day.",
+      ]);
+    } finally {
+      await close();
+    }
+  });
+
   test("a saved final hangup retries after a same-call text resume without reopening media", async () => {
     const { control, call, gateway, close } = await androidVoiceFixture();
     const callId = crypto.randomUUID();
@@ -4433,6 +4468,7 @@ describe("operator runtime", () => {
         {
           voiceSessionId: "voice-1",
           providerSessionId: "rtc_voice_1",
+          request: "Inspect readiness",
           providerCallId: "call_voice_1",
           output: { status: "completed", summary: "Everything is ready" },
           responseInstructions:

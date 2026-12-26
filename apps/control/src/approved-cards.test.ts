@@ -1,0 +1,491 @@
+/** What a new daemon knows of the cards that the owner approved before it started. */
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { PluginMcpApproval } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import { command } from "./brain-driver-fixture.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
+import { Ledger } from "./ledger.ts";
+import { MAX_CARD_BYTES, PluginApprovals } from "./plugin-approvals.ts";
+import type { AllowedCallOutcome, OwnCallOutcome } from "./portable-mcp-pool.ts";
+
+const SESSION = "mac";
+const UNKNOWN = "No answer came back, so nobody knows whether it went through.";
+const TEXT = "Thursday works.";
+
+const cleanUp: (() => void)[] = [];
+afterEach(() => {
+  setSystemTime();
+  for (const close of cleanUp.splice(0).toReversed()) close();
+});
+
+/** A message through a worker, which can be a saved draft. */
+const message = (outcome: Promise<AllowedCallOutcome>, text = TEXT, draft?: string) => ({
+  message: {
+    kind: "chat" as const,
+    service: "Messenger",
+    recipient: { kind: "person" as const, name: "Nora", number: "+1 202 555 0123" },
+    text,
+    attachments: [],
+    hiddenCharacters: false,
+  },
+  outcome,
+  ...(draft && { subject: [draft] }),
+});
+
+function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
+  if (!cleanUp.length) cleanUp.push(() => ledger.close());
+  const connectionEpoch = ledger.startSessionConnection(session, "openai", "desktop");
+  const scope = {
+    sessionId: session,
+    connectionEpoch,
+    ownerId: "desktop",
+    taskId: "task-1",
+    dispatchId: "ask",
+    threadGeneration: 1,
+    contextEpoch: 1,
+  };
+  const { transcripts } = ledger.brainTranscripts;
+  return {
+    ledger,
+    scope,
+    /** Any daemon that ran before is left as it was, like one that was killed. */
+    start(approvals = new PluginApprovals(ledger)) {
+      cleanUp.push(() => approvals.close());
+      /** The cards as the screen had them, one after the other. */
+      const seen: (PluginMcpApproval | undefined)[] = [];
+      const authorize = approvals.bind(
+        scope,
+        () => true,
+        () => "ready",
+        () => void seen.push(approvals.currentCard(scope)),
+      );
+      const request = (how: Partial<Parameters<typeof authorize>[0]>) =>
+        authorize({
+          plugin: "messenger",
+          server: "messenger",
+          tool: { name: "send", inputSchema: {} },
+          arguments: { id: "draft-1" },
+          permissionTier: "ask",
+          decision: "require_approval",
+          ...how,
+        });
+      /** Puts a card up, which the owner approves once `tap` is called. */
+      const ask = async (how: Parameters<typeof request>[0]) => {
+        const decided = request(how);
+        const card = await until(() => approvals.currentCard(scope));
+        const { approvalId } = card;
+        const payload = { approvalId, decision: "approve" as const };
+        const tap = async () => {
+          approvals.respond(
+            {
+              ...command(session, connectionEpoch, approvalId),
+              type: "ApprovalRespond",
+              taskId: scope.taskId,
+              payload,
+            },
+            scope,
+            false,
+          );
+          expect(await decided).toBe(true);
+        };
+        return { card, tap };
+      };
+      const approve = async (how: Parameters<typeof ask>[0]) => {
+        const { card, tap } = await ask(how);
+        await tap();
+        return card;
+      };
+      return {
+        approvals,
+        seen,
+        request,
+        ask,
+        approve,
+        message,
+        send: (...what: Parameters<typeof message>) => approve(message(...what)),
+        news: () => approvals.news(SESSION, 1),
+      };
+    },
+    /** The thread records a prompt. */
+    record: (commandId: string) =>
+      transcripts.commit(brainThreadId(SESSION, 1), {
+        kind: "message",
+        payload: JSON.stringify({ commandId, message: { role: "user", content: "Hello" } }),
+      }),
+    rows: () => ledger.database.query("SELECT * FROM approved_cards").all().length,
+  };
+}
+
+const never = new Promise<never>(() => {});
+const size = (card: PluginMcpApproval) => Buffer.byteLength(JSON.stringify(card));
+
+test("a message under way when the daemon ends has an unknown outcome", async () => {
+  const at = conversation();
+  const { approvalId: id } = await at.start().send(never);
+  const next = at.start();
+  expect(next.approvals.cards(SESSION, 1)).toMatchObject([{ approvalId: id, state: "unknown" }]);
+  expect(next.news()?.text).toContain(`the message to "Nora" through "messenger". ${UNKNOWN}`);
+});
+
+test("the outcome of a message is kept, and nothing of what it says", async () => {
+  const at = conversation();
+  const first = at.start();
+  await first.send(Promise.resolve("refused"));
+  await until(() => first.approvals.cards(SESSION, 1)[0]?.state === "refused");
+  expect(at.start().news()?.text).toContain("The plugin answered it with an error.");
+  const kept = JSON.stringify(at.ledger.database.query("SELECT * FROM approved_cards").all());
+  expect(kept).toContain("Nora");
+  // Whole, since a time or an id can hold any three digits.
+  for (const words of [TEXT, "555 0123", "5550123", "draft-1"]) expect(kept).not.toContain(words);
+});
+
+test("the same message on a new card is still known to be the same", async () => {
+  const at = conversation();
+  const { approvalId: first } = await at.start().send(never);
+  const next = at.start();
+  const { approvalId: again } = await next.send(Promise.resolve("done"));
+  expect(next.approvals.cardSince({ sessionId: SESSION, approvalId: first })?.approvalId).toBe(
+    again,
+  );
+  await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "done");
+  expect(next.approvals.outcomesSince(SESSION, 0, "call")).toMatchObject([
+    { approvalId: first, state: "unknown" },
+    { approvalId: again, state: "done", earlier: "unknown" },
+  ]);
+});
+
+test("each call that was told what came of a card is not told again after a restart", async () => {
+  const at = conversation();
+  const first = at.start();
+  const { approvalId } = await first.send(Promise.resolve("done"));
+  await until(() => first.approvals.cards(SESSION, 1)[0]?.state === "done");
+  const card = { sessionId: SESSION, approvalId };
+  for (const call of ["mac", "phone", "mac"]) first.approvals.toldOnCall(card, call);
+  const untold = () =>
+    ["mac", "phone", "later"].filter(
+      (call) => at.start().approvals.outcomesSince(SESSION, 0, call).length,
+    );
+  expect(untold()).toEqual(["later"]);
+  // Builds before this one kept the last call alone.
+  at.ledger.database.run("UPDATE approved_cards SET told_on_call = 'phone'");
+  expect(untold()).toEqual(["mac", "later"]);
+});
+
+test("a prompt that never reached the thread counts as not told after a restart", async () => {
+  const at = conversation();
+  await at.start().send(never);
+  const second = at.start();
+  second.news()!.accepted("lost");
+  // It may still wait for its turn.
+  expect(second.news()).toBeUndefined();
+
+  const third = at.start();
+  third.news()!.accepted("read");
+  at.record("read");
+  expect(at.start().news()).toBeUndefined();
+});
+
+test.each<[string, Promise<OwnCallOutcome> | undefined, string]>([
+  ["under way", never, "How it ended is not known, so it may or may not have been done."],
+  ["without a record", undefined, "Overseer has no record of how it ended."],
+])("a tool of Overseer's own that was %s", async (_how, ownOutcome, told) => {
+  const at = conversation();
+  await at.start().approve({ isOwnTool: true, ...(ownOutcome && { ownOutcome }) });
+  const next = at.start();
+  next.approvals.cutOff({ ...at.scope, since: 0, cause: "stop" });
+  expect(next.news()?.text).toContain(told);
+});
+
+test("nothing is left of a conversation that was deleted", async () => {
+  const at = conversation();
+  const first = at.start();
+  await first.send(never);
+  first.approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
+  expect(at.rows()).toBe(1);
+  // Also if an earlier release deletes it, which knows nothing of this table.
+  at.ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run(SESSION);
+  expect(at.rows()).toBe(0);
+});
+
+test("a Reset by an earlier release leaves nothing either", async () => {
+  const at = conversation();
+  const first = at.start();
+  await first.send(never);
+  first.approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
+  at.ledger.database.run("UPDATE operator_thread_bindings SET status = 'superseded'");
+  const next = at.start();
+  expect(at.rows()).toBe(0);
+  expect(next.approvals.cards(SESSION, 1)).toEqual([]);
+});
+
+test("an outcome that comes after a Reset does not bring the card back", async () => {
+  const at = conversation();
+  const { promise, resolve } = Promise.withResolvers<AllowedCallOutcome>();
+  const { send, approvals } = at.start();
+  await send(promise);
+  at.ledger.database.run("DELETE FROM approved_cards");
+  resolve("done");
+  await until(() => approvals.cards(SESSION, 1)[0]?.state === "done");
+  expect(at.rows()).toBe(0);
+});
+
+/** Two devices, and what the operator is told of their cards. */
+const reported = () => {
+  const told: [string, string, string | undefined][] = [];
+  const at = conversation();
+  const approvals = new PluginApprovals(at.ledger, ({ sessionId, state, earlier }) => {
+    told.push([sessionId, state, earlier]);
+  });
+  const pocket = conversation(at.ledger, "pocket").start(approvals);
+  return { told, at, approvals, pocket };
+};
+
+describe("a card for what the owner approved before", () => {
+  const isRepeat = ({ args, reason }: Awaited<ReturnType<Daemon["send"]>>) => [
+    args.message?.mayAlreadyBeSent ?? false,
+    reason.includes("You approved the same before, and it may have worked."),
+  ];
+  type Daemon = ReturnType<ReturnType<typeof conversation>["start"]>;
+  const DONE = "You approved the same before, and it has been done.";
+
+  test.each(["mac", "pocket"])(
+    "says so while nobody knows whether it went through (on the %s)",
+    async (where) => {
+      const at = conversation();
+      const there = where === SESSION ? at : conversation(at.ledger, where);
+      const first = await at.start().send(never);
+      expect(isRepeat(first)).toEqual([false, false]);
+      const next = there.start();
+      const again = await next.send(Promise.resolve("refused"));
+      expect(isRepeat(again)).toEqual([true, true]);
+      await until(() => next.approvals.cards(where, 1).at(-1)?.state === "refused");
+      expect(isRepeat(await next.send(Promise.resolve("done")))).toEqual([true, true]);
+      await until(() => next.approvals.cards(where, 1).at(-1)?.state === "done");
+      // It has arrived now.
+      expect(isRepeat(await next.send(never))).toEqual([false, false]);
+    },
+  );
+
+  test("also says so of what needs no message, and not of anything else", async () => {
+    const at = conversation();
+    const { approve } = at.start();
+    await approve({ outcome: never });
+    expect(isRepeat(await approve({ outcome: never }))).toEqual([false, true]);
+    expect(isRepeat(await approve({ arguments: { id: "draft-2" } }))).toEqual([false, false]);
+  });
+
+  test.each(["refused", "done", "unknown"] as const)(
+    "changes on the screen when the try before it ends as %s",
+    async (end) => {
+      const at = conversation();
+      const pocket = conversation(at.ledger, "pocket").start();
+      const mac = at.start(pocket.approvals);
+      const { promise, resolve } = Promise.withResolvers<AllowedCallOutcome>();
+      // Both are up before either is approved.
+      const second = await pocket.ask(pocket.message(never));
+      const first = await mac.ask(mac.message(promise));
+      const other = await conversation(at.ledger, "attic")
+        .start(pocket.approvals)
+        .ask(pocket.message(never, "Something else."));
+      expect(pocket.seen.map((card) => card && isRepeat(card))).toEqual([[false, false]]);
+      await first.tap();
+      expect(isRepeat(pocket.seen.at(-1)!)).toEqual([true, true]);
+      expect(pocket.seen.at(-1)!.approvalId).toBe(second.card.approvalId);
+      resolve(end);
+      await until(() => mac.approvals.cards(SESSION, 1)[0]?.state === end);
+      const last = pocket.seen.at(-1)!;
+      expect(isRepeat(last)).toEqual([end !== "refused", end === "unknown"]);
+      expect(last.reason.includes(DONE)).toBe(end === "done");
+      // It is sent again only when it changes.
+      expect(pocket.seen).toHaveLength(end === "unknown" ? 2 : 3);
+      expect(isRepeat(other.card)).toEqual([false, false]);
+      await second.tap();
+    },
+  );
+
+  test("tells her too what became of a card that went up after the one that waits", async () => {
+    const { told, at, approvals, pocket } = reported();
+    const mac = at.start(approvals);
+    const second = await pocket.ask(pocket.message(Promise.resolve("done")));
+    await mac.send(Promise.resolve("unknown"));
+    await until(() => told.some(([, state]) => state === "unknown"));
+    expect(told.at(-1)).toEqual(["pocket", "waiting", "unknown"]);
+    await second.tap();
+    await until(() => told.some(([, state]) => state === "done"));
+    expect(told.at(-1)).toEqual(["pocket", "done", "unknown"]);
+  });
+
+  test("tells her nothing of one that was approved after it", async () => {
+    // Both within the same millisecond.
+    setSystemTime(new Date());
+    const { told, at, approvals, pocket } = reported();
+    const { promise, resolve } = Promise.withResolvers<AllowedCallOutcome>();
+    await at.start(approvals).send(promise);
+    await pocket.send(Promise.resolve("unknown"));
+    await until(() => told.some(([, state]) => state === "unknown"));
+    resolve("done");
+    await until(() => told.some(([, state]) => state === "done"));
+    expect(told.at(-1)).toEqual([SESSION, "done", undefined]);
+  });
+
+  test("changes on the screen when a tool of Overseer's own has ended", async () => {
+    const at = conversation();
+    const pocket = conversation(at.ledger, "pocket").start();
+    const { promise, resolve } = Promise.withResolvers<OwnCallOutcome>();
+    const second = await pocket.ask({ isOwnTool: true });
+    await at.start(pocket.approvals).approve({ isOwnTool: true, ownOutcome: promise });
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, true]);
+    resolve("done");
+    await until(() => pocket.approvals.cards(SESSION, 1)[0]?.state === "done");
+    expect(pocket.seen.at(-1)!.reason).toContain(DONE);
+    await second.tap();
+  });
+
+  test("does not say that a draft was done which was changed before it was approved", async () => {
+    const at = conversation();
+    const { send, approvals } = at.start();
+    const pocket = conversation(at.ledger, "pocket").start(approvals);
+    const { promise, resolve } = Promise.withResolvers<AllowedCallOutcome>();
+    const waits = await pocket.ask(pocket.message(never, TEXT, "draft-1"));
+    await send(promise, "Friday works.", "draft-1");
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([true, true]);
+    resolve("done");
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === "done");
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, false]);
+    expect(pocket.seen.at(-1)!.reason).not.toContain(DONE);
+    await waits.tap();
+  });
+
+  test("goes by the order of the approvals, also if the clock went back over a restart", async () => {
+    const at = conversation();
+    const now = Date.now();
+    setSystemTime(now);
+    const first = at.start();
+    await first.send(Promise.resolve("done"));
+    await until(() => first.approvals.cards(SESSION, 1)[0]?.state === "done");
+    setSystemTime(now - 60_000);
+    const next = at.start();
+    await next.send(Promise.resolve("unknown"));
+    await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "unknown");
+    expect(isRepeat(await next.send(never))).toEqual([true, true]);
+  });
+
+  test("says nothing of an action that Overseer has no record of", async () => {
+    const { approve } = conversation().start();
+    await approve({ isOwnTool: true });
+    expect(isRepeat(await approve({ isOwnTool: true }))).toEqual([false, false]);
+    // One that it will hear of is under way.
+    await approve({ isOwnTool: true, arguments: { id: "timer" }, ownOutcome: never });
+    const again = await approve({ isOwnTool: true, arguments: { id: "timer" } });
+    expect(isRepeat(again)).toEqual([false, true]);
+  });
+
+  test("says so of an action without a record once its work was cut off", async () => {
+    const at = conversation();
+    const pocket = conversation(at.ledger, "pocket").start();
+    const waits = await pocket.ask({ isOwnTool: true });
+    await at.start(pocket.approvals).approve({ isOwnTool: true });
+    expect(pocket.seen).toHaveLength(1);
+    pocket.approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, true]);
+    await waits.tap();
+  });
+
+  test("is refused if it fits only without the warning, which can become due later", async () => {
+    const { approvals, seen, request, send } = conversation().start();
+    const first = await send(never);
+    const again = await send(never);
+    expect(isRepeat(again)).toEqual([true, true]);
+    const warning = size(again) - size(first);
+    // Of this length, a card with the warning is as large as one may be.
+    const longest = TEXT.length + MAX_CARD_BYTES - size(again);
+    expect(size(await send(never, "x".repeat(longest)))).toBe(MAX_CARD_BYTES - warning);
+
+    const shown = seen.length;
+    const said: string[] = [];
+    const asked = request({
+      ...message(never, "y".repeat(longest + 1)),
+      refuse: (why) => said.push(why),
+      answered: ({ outcome, says }) => said.push(outcome, says),
+    });
+    expect(seen).toHaveLength(shown);
+    expect(await asked).toBe(false);
+    expect(approvals.cards(SESSION, 1)).toHaveLength(3);
+    // The operator hears that nobody was asked, why, and what it can do.
+    const [why, ...answer] = said;
+    expect(answer).toEqual(["unshowable", why!]);
+    expect(why).toContain("The owner was not asked: this is too long");
+    expect(why).toContain("in a shorter form or in parts");
+  });
+
+  test("goes by what a draft said, not by what it was changed to", async () => {
+    const at = conversation();
+    const { send, approvals } = at.start();
+    const pocket = conversation(at.ledger, "pocket").start(approvals);
+    const elsewhere = () => approvals.elsewhere("pocket").map(({ state }) => state);
+    const done = Promise.resolve("done" as const);
+    const isDone = (count: number) =>
+      until(() => approvals.cards(SESSION, 1).filter((c) => c.state === "done").length === count);
+    await send(Promise.resolve("unknown"), TEXT, "draft-1");
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === "unknown");
+    // The first version may have arrived when the owner approves the second.
+    expect(isRepeat(await send(done, "Friday works.", "draft-1"))).toEqual([true, true]);
+    await isDone(1);
+    expect(isRepeat(await send(done, "Friday it is.", "draft-1"))).toEqual([false, false]);
+    await isDone(2);
+    expect(elsewhere()).toEqual(["unknown"]);
+    // Saved anew, the first version is another draft that says the same.
+    const anew = await pocket.ask(pocket.message(done, TEXT, "draft-2"));
+    expect(isRepeat(anew.card)).toEqual([true, true]);
+    await anew.tap();
+    await until(() => approvals.cards("pocket", 1)[0]?.state === "done");
+    expect(elsewhere()).toEqual([]);
+    expect(isRepeat(await send(never, TEXT, "draft-1"))).toEqual([false, false]);
+  });
+
+  test("says nothing of it once a Reset has left it behind, or in a session apart", async () => {
+    const at = conversation();
+    const pocket = conversation(at.ledger, "pocket");
+    await at.start().send(never);
+    const line = conversation(at.ledger, "apart");
+    at.ledger.database.run("DELETE FROM conversation_legs WHERE session_id = 'apart'");
+    expect(isRepeat(await line.start().send(never))).toEqual([false, false]);
+    at.ledger.database.run(
+      "UPDATE operator_thread_bindings SET status = 'superseded' WHERE voice_session_id = 'mac'",
+    );
+    expect(isRepeat(await pocket.start().send(never))).toEqual([false, false]);
+  });
+});
+
+test.each([
+  ["done", true],
+  ["refused", true],
+  ["not_run", true],
+  ["unknown", false],
+  ["unreadable", false],
+  ["requested", false],
+] as const)(
+  "an action that was cut off and ended as %s has a known outcome: %s",
+  async (state, isKnown) => {
+    const at = conversation();
+    conversation(at.ledger, "pocket");
+    const { approvals, approve } = at.start();
+    await approve({ isOwnTool: true, ownOutcome: Promise.resolve(state as OwnCallOutcome) });
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === state);
+    approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
+    expect(approvals.elsewhere("pocket")).toMatchObject([{ state, isKnown }]);
+  },
+);
+
+test("another device is told of an unknown send until a later one was done", async () => {
+  const at = conversation();
+  const pocket = conversation(at.ledger, "pocket");
+  await at.start().send(never);
+  const next = pocket.start();
+  const told = () => next.approvals.elsewhere("pocket").map(({ state }) => state);
+  expect(told()).toEqual(["unknown"]);
+  expect(next.approvals.elsewhere(SESSION)).toEqual([]);
+  await next.send(Promise.resolve("done"));
+  await until(() => next.approvals.cards("pocket", 1)[0]?.state === "done");
+  expect(told()).toEqual([]);
+});

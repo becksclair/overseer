@@ -254,6 +254,28 @@ test.each([
   expect(await call.heard()).toEqual([]);
 });
 
+test("what newer updates pushed out of a call is in the inbox while the call goes on", async () => {
+  await using call = await watchedCall();
+  await call.shows({ questions: ["colour"] }, { talking: true });
+  expect(call.inbox()).toEqual([]);
+  const { watchRules } = call.runtime;
+  watchRules.addRule({ name: "Builds", source: "build", action: "nudge" });
+  for (const name of ["Ada", "Ben", "Cleo", "Dina", "Emil", "Fay", "Gus", "Hana"])
+    await watchRules.ingest({
+      eventId: name,
+      source: "build",
+      subjectId: name,
+      kind: "failed",
+      title: "Build",
+      summary: `The build of ${name} failed.`,
+    });
+  await call.shows({ questions: ["colour"] }, { talking: true });
+  expect(call.inbox()).toEqual([
+    ["needs_decision", "unread", "is waiting on your answer in T3 Code: Which colour?"],
+  ]);
+  expect(await call.heard()).toEqual([]);
+});
+
 test("news that comes while a call is still coming up is in the inbox at once", async () => {
   await using call = await watchedCall();
   await call.hangUp();

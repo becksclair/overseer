@@ -347,6 +347,13 @@ test("shows a chat message as a message, not as an email", () => {
     expect(html).not.toContain(part);
 });
 
+test("says that a chat message may have been sent before", () => {
+  expect(render(chatApproval())).not.toContain("could arrive twice");
+  expect(render(chatApproval({ mayAlreadyBeSent: true }))).toContain(
+    "An earlier try to send this may have worked. Check the chat first, or it could arrive twice.",
+  );
+});
+
 test("shows what a chat reply or reaction is about and who gets it", () => {
   const quoted = { sender: "Theo", text: "Which day?" };
   const group = { kind: "group", name: "Book club" } as const;

@@ -14,6 +14,7 @@ import {
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { transcribeVoiceFixture } from "./voice-fixture-service.ts";
 import { labDatabase } from "./lab-wall.ts";
+import { NO_PURPOSE, projectOpenAiKey } from "./project-env.ts";
 import { loadSelftestBrainEnv } from "./voice-selftest.ts";
 
 const root = resolve(import.meta.dir, "..");
@@ -79,12 +80,15 @@ export async function extractGuestSpeaker(recording: string, speaker: string) {
   ]);
 }
 
-async function verifySpokenAnswer(evidence: string, expected: string, completed: string) {
+async function verifySpokenAnswer(
+  evidence: string,
+  expected: string,
+  completed: string,
+  key: string,
+) {
   const audio = join(evidence, "audio");
   const speaker = join(audio, "speaker.wav");
   await extractGuestSpeaker(join(audio, "recording.wav"), speaker);
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) throw new Error("OPENAI_API_KEY is required for the independent speaker transcription");
   const transcript = await transcribeVoiceFixture(
     { openai_base_url: "https://api.openai.com/v1", token: key },
     speaker,
@@ -181,6 +185,12 @@ async function main() {
     },
   });
   const expectTask = !values.say?.length && !values.hold;
+  // Read now: found missing only at the end, a paid call would be lost.
+  const speakerKey = expectTask ? projectOpenAiKey() : undefined;
+  if (expectTask && !speakerKey)
+    throw new Error(
+      `OPENAI_API_KEY is required for the independent speaker transcription. ${NO_PURPOSE}`,
+    );
   let challenge: ReturnType<typeof createSpokenChallenge> | undefined;
   let completed = "";
   const lines = values.say ?? [];
@@ -351,7 +361,7 @@ async function main() {
       },
     );
   }
-  if (challenge) await verifySpokenAnswer(evidence, challenge.code, completed);
+  if (challenge) await verifySpokenAnswer(evidence, challenge.code, completed, speakerKey!);
 }
 
 if (import.meta.main) await main();

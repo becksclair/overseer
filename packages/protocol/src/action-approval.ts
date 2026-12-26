@@ -129,6 +129,8 @@ const outgoingChatSchema = z.strictObject({
   attachments: messageAttachments,
   /** The chat deletes its messages after this long. */
   disappearsAfterSeconds: z.number().int().positive().optional(),
+  /** An earlier attempt to send it may have gone through. */
+  mayAlreadyBeSent: z.literal(true).optional(),
   hiddenCharacters: z.boolean(),
 });
 
@@ -173,7 +175,8 @@ export const pluginMcpApprovalSchema = z.strictObject({
     /**
      * Only sent to a client that says it can show it: an email needs `messageApprovalCards` and a
      * chat message `chatApprovalCards`. Attachments name a `preview` only with `approvalFilePreviews`,
-     * and "video" only from its version 2.
+     * and "video" only from its version 2. A chat message says `mayAlreadyBeSent` only with
+     * `chatRepeatWarnings`.
      */
     message: outgoingMessageSchema.optional(),
   }),

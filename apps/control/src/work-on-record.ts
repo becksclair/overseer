@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { areNamed, joinSources, type Sources } from "@overseer/protocol";
+import { ownCardsOf } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { scrubPointerText } from "./context-pointers.ts";
 import { EVENT_TASK, tableExists } from "./main-conversation.ts";
@@ -41,7 +42,7 @@ function doneByWorkers(
     cards: [] as string[],
     calls: [] as string[],
     sources: [] as Sources[],
-    hasCards: false,
+    stated: [] as string[],
     /** What the workers that are still at it drew on. */
     atWork: [] as Sources[],
   };
@@ -88,7 +89,7 @@ function doneByWorkers(
     for (const card of cards.values()) {
       const state = card.state === "approved" && !isRunning ? "unknown" : card.state;
       if (!WAS_APPROVED.has(state)) continue;
-      found.hasCards = true;
+      found.stated.push(card.id);
       if (toldOf?.has(agentId)) continue;
       // The worker chose the words that name the recipient.
       const sources = card.to
@@ -238,11 +239,12 @@ function countSame(calls: readonly string[]): string {
 }
 
 /**
- * What a request had done when it ended. `isElsewhere` adds the operator's own tool calls, which the
- * thread that made them still has. The cards of the workers in `toldOf` are left out, because their
- * results are told beside this and state them. What names somebody or something stays out if nobody
- * recorded where it came from, or without `allowOutside` if it came from outside. `waiting` are the
- * cards of its workers that the owner has not answered.
+ * What a request had done when it ended. `isElsewhere` adds the operator's own tool calls and what
+ * came of the owner's cards for them, which the thread that made them still has. The cards of the
+ * workers in `toldOf` are left out, because their results are told beside this and state them. What
+ * names somebody or something stays out if nobody recorded where it came from, or without
+ * `allowOutside` if it came from outside. `waiting` are the cards of its workers that the owner has
+ * not answered, and `stated` the approvals that the text or those results tell of.
  */
 export function workOnRecord(
   database: Database,
@@ -259,16 +261,21 @@ export function workOnRecord(
     waiting?: readonly OwnerCard[] | undefined;
     allowOutside?: boolean;
   } = {},
-): { text: string; sources: Sources; hasCards: boolean } {
+): { text: string; sources: Sources; stated: readonly string[] } {
   const drawn = recordedSources(database, sessionId, taskId);
   const mayName: MayName = (sources) => areNamed(sources) && (allowOutside || sources.length === 0);
   const workers = doneByWorkers(database, sessionId, taskId, drawn, { toldOf, mayName });
-  const kept = doneByOverseer(database, sessionId, taskId, mayName(drawn));
+  const isNamed = mayName(drawn);
+  const ownCards = isElsewhere ? ownCardsOf(database, sessionId, taskId) : [];
+  const kept = [
+    ...doneByOverseer(database, sessionId, taskId, isNamed),
+    ...ownCards.map((card) => ownerCardBrief(isNamed ? card : { ...card, to: undefined })),
+  ];
   // One of the workers that are still at it chose the words that name the recipient.
   const behind = joinSources([drawn, ...workers.atWork]);
   const isWaitingNamed = mayName(behind);
   const waits = waiting.map((card) =>
-    ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }, false),
+    ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }),
   );
   const own = isElsewhere ? ownCalls(database, sessionId, taskId) : [];
   const text = [
@@ -284,9 +291,9 @@ export function workOnRecord(
     text: text.filter(Boolean).join(" "),
     sources: joinSources([
       ...workers.sources,
-      kept.length > 0 && mayName(drawn) ? drawn : [],
+      kept.length > 0 && isNamed ? drawn : [],
       waiting.some(({ to }) => to) && isWaitingNamed ? behind : [],
     ]),
-    hasCards: workers.hasCards,
+    stated: [...workers.stated, ...ownCards.map(({ approvalId }) => approvalId)],
   };
 }

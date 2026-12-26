@@ -154,7 +154,9 @@ function setup(options: ControlServiceOptions = {}) {
         false,
         false,
         undefined,
-        learns ? { learnFromPrevious: async () => "no-eligible" } : undefined,
+        learns
+          ? { previousTask: { learn: async () => "no-eligible", isCorrectable: async () => false } }
+          : undefined,
       )!;
       const base = {
         source: "operator",

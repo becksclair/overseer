@@ -123,6 +123,7 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
+import { HIDDEN_QUESTION } from "@overseer/provider-openai";
 import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
@@ -201,6 +202,7 @@ import { forgetInObjectives, migrateObjectives, ObjectiveStore } from "./objecti
 import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
+import { purgeApprovedCards } from "./approved-cards.ts";
 import { purgeCallRecords } from "./call-records.ts";
 import {
   ContextPointerStore,
@@ -571,7 +573,21 @@ type TaskSnapshotRow = {
 };
 
 /** Which turns a task takes along, newest first, and how to read them for the call that asked. */
-type TailPick = { turns: string[]; older: number; callId?: string; isSpoken: boolean };
+type TailPick = {
+  turns: string[];
+  older: number;
+  callId?: string;
+  isSpoken: boolean;
+  /** The words of the request may answer a question that the tail can only name. */
+  afterHiddenQuestion?: boolean;
+  /** For words that are no turn: what came first after that, or null if nothing did. */
+  hiddenBefore?: string | null;
+};
+/**
+ * The voice had said something private to the owner before the request, and may have asked. A spoken
+ * one is on record with its place, and for a typed one it is given here.
+ */
+export type AfterHiddenQuestion = true | { hiddenBefore?: string };
 /** As stored. What was read when it was asked for, and what to read again as it is sent. */
 type StoredTail = TaskSteerTranscriptTail & { from?: TailPick };
 
@@ -689,6 +705,8 @@ export type TaskDispatch = {
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
   requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
+  /** The voice had asked the owner something private right before. */
+  afterHiddenQuestion?: true;
   state: TaskDispatchState;
   lastError?: string;
   createdAt: string;
@@ -731,6 +749,8 @@ export type DelegationSteerInput = {
   providerCallId: string;
   connectionEpoch: number;
   instruction: string;
+  /** The voice had asked the owner something private right before. */
+  afterHiddenQuestion?: boolean;
 };
 export type DelegationSteerState =
   | "pending"
@@ -755,6 +775,7 @@ type DelegationSteerRow = {
   provider_call_id: string;
   connection_epoch: number;
   instruction: string;
+  after_hidden_question: number;
   state: DelegationSteerState;
   last_error: string | null;
   created_at: string;
@@ -1009,8 +1030,10 @@ function utf8Bytes(value: string): number {
 
 type TaskEnd = Extract<EventEnvelope, { type: "TaskCompleted" | "TaskFailed" | "TaskCancelled" }>;
 
-const isTaskEnd = (event: EventEnvelope): event is TaskEnd =>
-  event.type === "TaskCompleted" || event.type === "TaskFailed" || event.type === "TaskCancelled";
+const isTaskEnd = (event: EventEnvelope | undefined): event is TaskEnd =>
+  event?.type === "TaskCompleted" ||
+  event?.type === "TaskFailed" ||
+  event?.type === "TaskCancelled";
 
 /**
  * How a task ended, as a later call is given it. `reason` is why, if that call may hear it. Of work
@@ -1031,7 +1054,7 @@ function lateOutcome(event: TaskEnd, reason?: string): string | undefined {
  * That and its note, within what is kept. What does not fit is left to the conversation, and a note
  * then comes first.
  */
-function lateOutcomeInformation(event: TaskEnd, reason?: string) {
+export function lateOutcomeInformation(event: TaskEnd, reason?: string) {
   const outcome = lateOutcome(event, reason);
   const { forVoice } = event.payload;
   const whole = wholeReply(outcome, forVoice);
@@ -1169,6 +1192,7 @@ export class Ledger {
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
     this.migrate(path);
+    this.addSteerColumn();
     markOutsideRecaps(this.database);
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
@@ -2831,6 +2855,19 @@ export class Ledger {
     });
   }
 
+  /** Not in a schema version, so a ledger whose move failed can still store an addition. */
+  private addSteerColumn(): void {
+    const hasColumn = this.database
+      .query(
+        "SELECT 1 FROM pragma_table_info('delegation_steers') WHERE name = 'after_hidden_question'",
+      )
+      .get();
+    if (!hasColumn)
+      this.database.exec(
+        "ALTER TABLE delegation_steers ADD COLUMN after_hidden_question INTEGER NOT NULL DEFAULT 0 CHECK (after_hidden_question IN (0,1))",
+      );
+  }
+
   createAndroidEnrollmentTicket(
     request: AndroidEnrollmentTicketRequest,
     now = Date.now(),
@@ -3002,13 +3039,15 @@ export class Ledger {
 
   /** Whether an event with this id is already recorded (event ids are globally unique). */
   hasEvent(eventId: string): boolean {
-    return (
-      this.database
-        .query<{ found: number }, [string]>(
-          "SELECT 1 AS found FROM session_events WHERE event_id = ?",
-        )
-        .get(eventId) !== null
-    );
+    return this.sequenceOf(eventId) !== undefined;
+  }
+
+  private sequenceOf(eventId: string): number | undefined {
+    return this.database
+      .query<{ sequence: number }, [string]>(
+        "SELECT sequence FROM session_events WHERE event_id = ?",
+      )
+      .get(eventId)?.sequence;
   }
 
   /** Update a recorded event's ingestion policy once async routing settles visual vs non-visual. */
@@ -4302,6 +4341,7 @@ export class Ledger {
         now,
       );
       limitCallsAtReset(this.database, command.sessionId);
+      purgeApprovedCards(this.database, command.sessionId);
       this.conversation.clear(
         command.sessionId,
         this.session(command.sessionId).last_event_sequence,
@@ -4597,6 +4637,7 @@ export class Ledger {
       desktop = false,
       needsOwner = false,
       isElsewhere = false,
+      afterHiddenQuestion,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -4605,6 +4646,7 @@ export class Ledger {
       needsOwner?: boolean;
       /** An answer from another device, which was checked. This session may have reconnected since. */
       isElsewhere?: boolean;
+      afterHiddenQuestion?: AfterHiddenQuestion;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4649,14 +4691,23 @@ export class Ledger {
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
+      // A caller's request takes nothing along, also if she said something in private before it.
+      const isCallers =
+        command.type === "TaskSteer" &&
+        command.source === "openai" &&
+        command.payload.includeTranscriptTail === false;
       const transcriptTail = transcriptTailOf
         ? this.storedTail(transcriptTailOf)?.stored
-        : command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
+        : command.type === "TaskSteer" &&
+            !isCallers &&
+            // What was typed says nothing of the call, and here it may only make sense with it.
+            (command.payload.includeTranscriptTail === true || afterHiddenQuestion)
           ? this.pickTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
               this.askingCallId(command.sessionId, finalDelegation),
               command.source === "openai",
+              afterHiddenQuestion,
             )
           : undefined;
 
@@ -5128,6 +5179,49 @@ export class Ledger {
         ORDER BY created_at DESC LIMIT 1
       `)
       .get(sessionId, taskId);
+  }
+
+  /** Whether the owner sent this request from the chat, and did not say it on a call. */
+  isTyped(commandId: string): boolean {
+    return (
+      this.database
+        .query(
+          `SELECT 1 FROM session_events WHERE event_id = ?
+             AND json_extract(envelope_json, '$.payload.submission') IS NOT NULL`,
+        )
+        .get(`accepted:${commandId}`) !== null
+    );
+  }
+
+  /**
+   * Whether a call handed over this request: it has a delegation, or brings what was just said. One
+   * that was typed during a call can bring that as well.
+   */
+  isFromCall(
+    task: Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "transcriptTail">,
+  ): boolean {
+    return (
+      (task.transcriptTail !== undefined && !this.isTyped(task.commandId)) ||
+      this.delegationForTask(task.sessionId, task.taskId) !== null
+    );
+  }
+
+  /** When this event was written. */
+  eventTime(sessionId: string, sequence: number): string | undefined {
+    return this.database
+      .query<{ at: string }, [string, number]>(
+        "SELECT created_at AS at FROM session_events WHERE session_id = ? AND sequence = ?",
+      )
+      .get(sessionId, sequence)?.at;
+  }
+
+  eventAt(sessionId: string, sequence: number): EventEnvelope | undefined {
+    const row = this.database
+      .query<{ envelope_json: string }, [string, number]>(
+        "SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?",
+      )
+      .get(sessionId, sequence);
+    return row ? parseEventEnvelope(JSON.parse(row.envelope_json)) : undefined;
   }
 
   /** Whether the owner asked to cancel this task. */
@@ -5806,6 +5900,22 @@ export class Ledger {
     );
   }
 
+  /** Nothing was sent after all, and the call can be given it later. */
+  releaseDelegationCallback(
+    delegationId: string,
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegation | null {
+    return this.transitionDelegationCallback(
+      delegationId,
+      sessionId,
+      providerSessionId,
+      providerCallId,
+      "eligible",
+    );
+  }
+
   recoverEligibleDelegations(call?: {
     sessionId: string;
     providerSessionId: string;
@@ -5826,6 +5936,32 @@ export class Ledger {
       `)
       .all(...(call ? ([call.sessionId, call.providerSessionId] as const) : []))
       .map((row) => this.mapDelegation(row));
+  }
+
+  /**
+   * The spoken requests of a session that have ended and whose outcome no call has been given yet,
+   * oldest first. One that ended after a hang-up counts until its late outcome was presented, or
+   * belongs to a conversation from before a Reset.
+   */
+  untoldEndings(sessionId: string): TaskDispatch[] {
+    return this.database
+      .query<{ command_id: string }, [string]>(
+        `SELECT command_id FROM delegations d
+         WHERE session_id = ? AND callback_state IN ('eligible', 'sending')
+           AND NOT EXISTS (
+             SELECT 1 FROM late_outcome_candidates c
+             WHERE c.session_id = d.session_id AND c.delegation_id = d.delegation_id
+               AND c.task_id = d.task_id
+               AND (c.state <> 'hidden' OR NOT EXISTS (
+                 SELECT 1 FROM operator_thread_bindings b
+                 WHERE b.voice_session_id = c.session_id AND b.status = 'active'
+                   AND b.thread_generation = c.thread_generation
+                   AND b.context_epoch = c.context_epoch))
+           )
+         ORDER BY updated_at`,
+      )
+      .all(sessionId)
+      .flatMap(({ command_id: commandId }) => this.taskDispatch(commandId) ?? []);
   }
 
   issueCoordinatorWorkerTask(input: unknown): CoordinatorWorkerTaskIssueResult {
@@ -6614,9 +6750,11 @@ export class Ledger {
     });
   }
 
+  /** With `rest` it gives that, and the candidate keeps all of it. */
   claimLatestLateOutcomeReentry(
     input: unknown,
     recoveringCommandId?: string,
+    rest?: string,
   ): { duplicate: boolean; delivery: ClientDelivery } | null {
     const request = lateOutcomeReentryRequestSchema.parse(input);
     return this.transaction(() => {
@@ -6687,6 +6825,10 @@ export class Ledger {
             kind: "late_outcome",
             outcome: {
               ...this.lateOutcomeMaterialization(claimed),
+              ...(rest &&
+                utf8Bytes(rest) <= LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes && {
+                  information: rest,
+                }),
               presentation: "automatic_reentry",
             },
           },
@@ -6773,8 +6915,9 @@ export class Ledger {
           .query(`
             INSERT INTO delegation_steers (
               steer_id, session_id, delegation_id, task_id, provider_session_id,
-              provider_call_id, connection_epoch, instruction, state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+              provider_call_id, connection_epoch, instruction, after_hidden_question, state,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
           `)
           .run(
             input.steerId,
@@ -6785,6 +6928,7 @@ export class Ledger {
             input.providerCallId,
             input.connectionEpoch,
             input.instruction,
+            input.afterHiddenQuestion ? 1 : 0,
             now,
             now,
           );
@@ -6897,7 +7041,7 @@ export class Ledger {
     sessionId: string,
     providerSessionId: string,
     providerCallId: string,
-    state: "sent" | "indeterminate",
+    state: "sent" | "indeterminate" | "eligible",
   ): DurableDelegation | null {
     return this.transaction(() => {
       const row = this.database
@@ -7220,14 +7364,16 @@ export class Ledger {
     return row ? this.mapDelegationSteer(row) : null;
   }
 
-  delegationSteers(): DurableDelegationSteer[] {
+  /** All of them, or those of one delegation. */
+  delegationSteers(delegationId?: string): DurableDelegationSteer[] {
     return this.database
-      .query<DelegationSteerRow, []>(
+      .query<DelegationSteerRow, [string | null]>(
         `SELECT * FROM delegation_steers
          WHERE session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
+           AND (?1 IS NULL OR delegation_id = ?1)
          ORDER BY rowid`,
       )
-      .all()
+      .all(delegationId ?? null)
       .map((row) => this.mapDelegationSteer(row));
   }
 
@@ -7241,6 +7387,7 @@ export class Ledger {
       providerCallId: row.provider_call_id,
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
+      ...(row.after_hidden_question === 1 && { afterHiddenQuestion: true }),
       state: row.state,
       ...(row.last_error === null ? {} : { lastError: row.last_error }),
       createdAt: row.created_at,
@@ -7716,10 +7863,9 @@ export class Ledger {
       `)
       .get(row.command_id);
     let transcriptTail: TaskSteerTranscriptTail | undefined;
-    if (row.transcript_tail_json !== null) {
-      const { from: _, ...tail } = parseStoredTail(row.transcript_tail_json);
-      transcriptTail = tail;
-    }
+    let picked: TailPick | undefined;
+    if (row.transcript_tail_json !== null)
+      ({ from: picked, ...transcriptTail } = parseStoredTail(row.transcript_tail_json));
     return {
       commandId: row.command_id,
       sessionId: row.session_id,
@@ -7729,6 +7875,7 @@ export class Ledger {
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(transcriptTail ? { transcriptTail } : {}),
+      ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),
       createdAt: row.created_at,
@@ -7839,6 +7986,8 @@ export class Ledger {
     callId?: string,
     /** Only what is spoken on the call also gets what was said in it since a Reset. */
     isSpoken = false,
+    afterHiddenQuestion?: AfterHiddenQuestion,
+    since?: { isOutside: boolean },
   ): StoredTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
@@ -7853,12 +8002,13 @@ export class Ledger {
     if (binding.context_start_sequence > capturedThroughSequence)
       throw new Error("TaskSteer transcript boundary exceeds the committed session timeline");
 
+    const cleared = readCleared(this.database, sessionId, isSpoken ? callId : undefined);
     const candidates = this.newestTurnsInside(
       sessionId,
       binding.context_start_sequence,
       capturedThroughSequence,
       TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-      { cleared: readCleared(this.database, sessionId, isSpoken ? callId : undefined) },
+      { cleared },
     );
     const eligibleCount = this.database
       .query<{ count: number }, [string, number, number]>(`
@@ -7875,33 +8025,97 @@ export class Ledger {
       older: eligibleCount - candidates.length,
       ...(callId !== undefined && { callId }),
       isSpoken,
+      ...(afterHiddenQuestion && { afterHiddenQuestion: true }),
+      ...(typeof afterHiddenQuestion === "object" && {
+        hiddenBefore: afterHiddenQuestion.hiddenBefore ?? null,
+      }),
     };
-    return { ...this.readTailInside(sessionId, candidates, from), from };
+    // Only this one is not stored. An older version could not read the marks.
+    const marked =
+      since && ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
+    return { ...this.readTailInside(sessionId, candidates, from, marked, since), from };
   }
 
-  /** What the picked turns, newest first, may give to the call that asked, as things stand now. */
+  /**
+   * What was said on a call since the voice last said something private, for running work that is
+   * sent words which may be the answer to either. `isOutside` is for a reader that is no part of the
+   * call, as in `transcriptTailNow`.
+   */
+  saidSinceHidden(
+    sessionId: string,
+    providerSessionId: string,
+    isOutside: boolean,
+  ): TaskSteerTranscriptTail {
+    return this.transaction(() => {
+      const { last_event_sequence } = this.session(sessionId);
+      const callId = this.askingCallId(sessionId, { providerSessionId });
+      const pick = [sessionId, last_event_sequence, callId, true, undefined] as const;
+      const { from: _, ...tail } = this.pickTaskSteerTranscriptTailInside(...pick, { isOutside });
+      return tail;
+    });
+  }
+
+  /**
+   * What the picked turns, newest first, may give to the call that asked, as things stand now. With
+   * `since` only what was said after her last private reply, and to a reader outside the call only
+   * what any later one may read.
+   */
   private readTailInside(
     sessionId: string,
     turns: readonly Turn[],
-    { older, callId }: TailPick,
+    { older, callId: askingId, hiddenBefore: beforeRequest }: TailPick,
     /** Turns of the owner with later words that are not shown. */
     marked?: ReadonlySet<string>,
+    since?: { isOutside: boolean },
   ): TaskSteerTranscriptTail {
+    const callId = since?.isOutside ? undefined : askingId;
     const hidden = new Set(
       turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
     );
+    // Without the line, words that answer such a question read like the answer to the one before. It
+    // stands where the reply was, once for all their turns since.
+    const firstSince = (eventId?: string | null) => {
+      const next = eventId ? this.sequenceOf(eventId) : undefined;
+      return next === undefined ? undefined : turns.findLast(({ sequence }) => sequence >= next);
+    };
+    const nextToRequest = firstSince(beforeRequest);
+    const isAfterHidden = new Set(
+      turns.flatMap((event) =>
+        event === nextToRequest
+          ? event
+          : event.type === "UserTurnFinal" && event.payload.afterHiddenQuestion
+            ? (firstSince(event.payload.hiddenBefore) ?? event)
+            : [],
+      ),
+    );
+    const hiddenLine = {
+      event: undefined,
+      item: { role: "assistant" as const, text: HIDDEN_QUESTION },
+    };
+    let lines = turns.flatMap((event) => {
+      const isUser = event.type === "UserTurnFinal";
+      const line = {
+        event: hidden.has(event) ? undefined : event,
+        item: {
+          role: isUser ? ("user" as const) : ("assistant" as const),
+          text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
+          ...(marked?.has(event.eventId) && { laterWordsNotShown: true as const }),
+        },
+      };
+      return isAfterHidden.has(event) ? [line, hiddenLine] : [line];
+    });
+    if (beforeRequest !== undefined && !nextToRequest) lines.unshift(hiddenLine);
+    // Without the line nobody knows where it would be, so nothing is told.
+    if (since) lines = lines.slice(0, lines.indexOf(hiddenLine) + 1);
+    const { maxItems } = TASK_STEER_TRANSCRIPT_TAIL_LIMITS;
     const tail = fitTranscriptTail(
-      turns.map((event) => ({
-        role: event.type === "UserTurnFinal" ? "user" : "assistant",
-        text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
-        ...(marked?.has(event.eventId) && { laterWordsNotShown: true as const }),
-      })),
-      older,
+      lines.slice(0, maxItems).map(({ item }) => item),
+      older + Math.max(0, lines.length - maxItems),
     );
     const sources = eventSources(
       this.database,
       sessionId,
-      turns.slice(0, tail.items.length).filter((event) => !hidden.has(event)),
+      lines.slice(0, tail.items.length).flatMap(({ event }) => event ?? []),
     );
     return taskSteerTranscriptTailSchema.parse({ ...tail, ...(sources && { sources }) });
   }
@@ -7918,9 +8132,10 @@ export class Ledger {
 
   /**
    * The transcript that a waiting task takes along. Its turns were picked when it was asked for. Ask
-   * for their words and labels right before sending, since both can have changed since.
+   * for their words and labels right before sending, since both can have changed since. A reader
+   * `outside` the call, on another provider and in a project, gets what `since` gives.
    */
-  transcriptTailNow(commandId: string): TaskSteerTranscriptTail | undefined {
+  transcriptTailNow(commandId: string, isOutside = false): TaskSteerTranscriptTail | undefined {
     const task = this.storedTail(commandId);
     if (!task) return;
     const { from, ...tail } = task.stored;
@@ -7953,7 +8168,8 @@ export class Ledger {
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
     const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, { cleared });
-    return this.readTailInside(task.sessionId, turns, from, marked);
+    const since = isOutside ? { isOutside } : undefined;
+    return this.readTailInside(task.sessionId, turns, from, marked, since);
   }
 
   /**
@@ -8137,24 +8353,17 @@ export class Ledger {
     });
   }
 
-  private eventAt(sessionId: string, sequence: number): EventEnvelope {
-    const row = this.database
-      .query<EventJsonRow, [string, number]>(
-        "SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?",
-      )
-      .get(sessionId, sequence);
-    if (!row) throw new Error(`Unknown event ${sequence} of session ${sessionId}`);
-    return parseEventEnvelope(JSON.parse(row.envelope_json));
-  }
-
   /**
-   * Says after which words of the owner some are missing, and what was typed. The stored snapshot
-   * does not, because an older version could not read it.
+   * Says after which words of the owner some are missing, what was typed and what they spoke over.
+   * The stored snapshot does not, because an older version could not read it.
    */
   private markTurns(snapshot: ContextSnapshot, cleared?: Cleared): ContextSnapshot {
     const turns = this.database
-      .query<{ eventId: string; sequence: number; isTyped: number }, [string, string]>(`
-        SELECT event_id AS eventId, sequence,
+      .query<
+        { eventId: string; sequence: number; isTyped: number; isSpokenOver: number | null },
+        [string, string]
+      >(`
+        SELECT event_id AS eventId, sequence, envelope_json ->> '$.payload.spokenOver' AS isSpokenOver,
           event_type = 'TaskAccepted' OR event_type = 'AssistantTurnFinal'
             AND event_id NOT GLOB 'voice:*' AND ${EVENT_TASK("session_events")} IS NOT NULL AS isTyped
         FROM json_each(?2) turn
@@ -8174,12 +8383,13 @@ export class Ledger {
     return {
       ...snapshot,
       dialogue: snapshot.dialogue.map((turn) => {
-        const { eventId, isTyped } = events.get(turn.sequence)!;
+        const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
         return Object.assign(
           {},
           turn,
           marked.has(eventId) && { laterWordsNotShown: true },
           isTyped && { typed: true },
+          isSpokenOver && { spokenOver: true },
         );
       }),
     };

@@ -53,6 +53,15 @@ test("a connector that never answers a send leaves open whether it went out, and
   expect(fake.whatsapp.drafts()).toMatchObject([{ sends: 2 }]);
 });
 
+test("a connector that loses one send takes the next, and lists neither", async () => {
+  await using fake = await connector("no_answer_once");
+  expect((await fake.send()).ok).toBe(false);
+  expect(fake.whatsapp.drafts()).toEqual([{ to: "Ada", text: "Monday?", status: "unconfirmed" }]);
+  expect((await fake.send()).ok).toBe(true);
+  expect(fake.whatsapp.drafts()).toMatchObject([{ status: "sent", sends: 2 }]);
+  expect(fake.sent).toEqual([]);
+});
+
 test("a connector replaced under a card says so while it is read, and has other tools after that", async () => {
   await using fake = await connector("not_run");
   const tools = async () => {

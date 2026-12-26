@@ -30,6 +30,7 @@ import { parseEnv } from "node:util";
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import type { LiveContextFixture } from "../apps/control/src/live-context-briefing.ts";
 import { freshDesktop } from "./desktop-freshness.ts";
+import { NO_PURPOSE, opensKeys } from "./project-env.ts";
 import {
   assessmentForm,
   readAssessment,
@@ -630,7 +631,8 @@ export function scoreBexAttunedRun(input: {
   };
 }
 
-async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, string>> {
+export async function resolveEvalEnv(explicitEnvFile?: string): Promise<Record<string, string>> {
+  if (!opensKeys()) throw new Error(NO_PURPOSE);
   const merged: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) merged[key] = value;

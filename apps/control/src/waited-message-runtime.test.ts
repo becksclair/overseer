@@ -10,7 +10,7 @@ import { task } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { append } from "./main-conversation-fixture.ts";
 import { OwnerClock } from "./owner-clock.ts";
-import { openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
 
@@ -87,6 +87,19 @@ test("a message that waited says when it was written and which replies came afte
   // The next one is written with every reply there.
   await mac.say("later", "Thank you", [], []);
   expect(newest(4)).not.toContain(WAITED);
+});
+
+test("one that brings along what was said on a call is told that it waited as well", async () => {
+  const { owner, start, leave, answered, newest, ledger } = await busy({
+    openAiRealtime: Object.assign(new FakePhoneRealtime(), { lastHiddenReply: () => ({}) }),
+  });
+  const mac = await owner("mac");
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "No, the other one");
+  finish();
+  await answered("mac", 2);
+  expect(ledger.taskDispatchForCommand("second")!.transcriptTail).toBeDefined();
+  expect(newest(1)).toContain(WAITED);
 });
 
 test("one that waited for work on another device is told so, whichever device it is", async () => {

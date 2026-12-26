@@ -44,6 +44,45 @@ export function addCodingSendTask(database: Database): void {
   if (!marked) database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN send_task TEXT");
 }
 
+const IS_OPEN = "state IN ('launching', 'open', 'cancelling')";
+
+/**
+ * The coding jobs of a session that have not been stopped, each with the last request that
+ * instructed it.
+ */
+export function openCodingJobs(database: Database, sessionId: string, generation: number) {
+  const request = tableExists(database, "work_sources")
+    ? `(SELECT task.task_id FROM work_sources link
+        JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
+        WHERE link.session_id = job.session_id AND link.kind = 't3_thread'
+          AND link.ref_id = job.thread_id
+        ORDER BY task.created_at DESC LIMIT 1)`
+    : "NULL";
+  return database
+    .query<
+      {
+        taskId: string | null;
+        state: "launching" | "open" | "cancelling";
+        createdAt: number;
+      },
+      [string, number]
+    >(
+      `SELECT ${request} AS taskId, state, created_at AS createdAt FROM coding_worker_jobs job
+       WHERE session_id = ? AND thread_generation = ? AND ${IS_OPEN}`,
+    )
+    .all(sessionId, generation);
+}
+
+/** The sessions with such a job. */
+export const sessionsWithCodingJobs = (database: Database): string[] =>
+  database
+    .query<{ sessionId: string }, []>(
+      `SELECT DISTINCT session_id AS sessionId FROM coding_worker_jobs
+       WHERE ${IS_OPEN} ORDER BY sessionId`,
+    )
+    .all()
+    .map(({ sessionId }) => sessionId);
+
 type PendingSend = { job_id: string; session_id: string; thread_id: string | null };
 
 /**
