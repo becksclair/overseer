@@ -1,8 +1,8 @@
 /** What is known of a name that was only heard on a call: as it is written down, and afterwards. */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
-import { connect, daemonParts, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { connect, daemonParts, outcomes, SETTINGS, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { developmentCollective, task } from "./brain-driver-fixture.ts";
 import { buildDeterministicCallEpisode, refineCallEpisodeWithBrain } from "./call-episodes.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
@@ -13,7 +13,7 @@ import { runningTask, SESSION } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
-import { HEARD, HEARD_TOO } from "./source-facts.ts";
+import { HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
 
 useBrainDaemon();
 
@@ -21,13 +21,19 @@ const scope = { sessionId: SESSION, threadGeneration: 1 };
 const isCurrent = () => true;
 
 /** A daemon with a call that is up, where the owner can speak or type. */
-async function conversation() {
+async function conversation(persona?: string) {
   const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
   const ledger = openLedger("brain");
+  if (persona)
+    ledger.startSessionConnection(SESSION, "openai", "desktop", {
+      ...SETTINGS,
+      persona_id: persona,
+    });
   const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
     openAiRealtime: new FakePhoneRealtime(),
   });
-  const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
+  const type = persona ? "resume" : "start";
+  const owner = await connect(runtime.port!, SESSION, { type, owner: "desktop" });
   await openCall(runtime, SESSION, owner.epoch, { sessionChannel: "standard" });
   let asked = 0;
   /** What the operator was told with the words. */
@@ -82,6 +88,18 @@ test("what is spoken is marked as heard, request and addition, and what is typed
   }
 });
 
+test.each(["kate-public", "marta-public"])(
+  "%s hears that a spoken request was heard, and nothing of where the owner keeps names",
+  async (persona) => {
+    await using talk = await conversation(persona);
+    expect(talk.ledger.personaSnapshot(SESSION).id).toBe(persona);
+    const told = await talk.says("Tell me a story about Andre");
+    expect(told).toEndWith(HEARD_IN_PUBLIC);
+    expect(told).not.toMatch(/contact|chat|note/u);
+    expect(await talk.types("And one about Odile")).not.toContain(HEARD_IN_PUBLIC);
+  },
+);
+
 test("a new name can be saved as heard, and the owner's correction reaches the reminder, spoken or typed", async () => {
   await using talk = await conversation();
   const { fixture, ledger } = talk;
@@ -110,11 +128,14 @@ test("a new name can be saved as heard, and the owner's correction reaches the r
   expect(titles()).toEqual(["Call Ondra"]);
 });
 
+type Saved = { text: string; event_time: string };
 /** Memory that gives back whatever was saved, in the order that the test asks for. */
 function remembering(ledger: Ledger) {
   const { environment, records, transport, ...peer } = developmentCollective();
   const bank_id = environment.OVERSEER_HINDSIGHT_DEV_BANK_ID;
   let best: string[] = [];
+  /** How the service writes the time of a record. */
+  let writtenAs: ((time: string) => string) | undefined;
   const saved = { ...peer, environment, records, transport };
   const memory = configureHindsight(
     ledger.database,
@@ -128,7 +149,9 @@ function remembering(ledger: Ledger) {
       const domain = "private:kate-dev";
       const rest = records.map(({ text }) => text).filter((text) => !best.includes(text));
       const items = [...best, ...rest].map((text) => {
-        const record = JSON.stringify(records.find((one) => one.text === text));
+        const found = records.find((one) => one.text === text)! as unknown as Saved;
+        const time = found.event_time;
+        const record = JSON.stringify({ ...found, event_time: writtenAs?.(time) ?? time });
         return {
           text: `SOURCE PROVENANCE\n${record}\nSynthetic byline.\nORIGINAL CONTENT\n${text}`,
           domain,
@@ -140,6 +163,7 @@ function remembering(ledger: Ledger) {
   )!;
   return {
     memory,
+    writeTime: (written?: (time: string) => string) => void (writtenAs = written),
     async save() {
       await memory.capture(
         scope,
@@ -168,7 +192,7 @@ function remembering(ledger: Ledger) {
 test("a memory says that it was heard, the later correction comes with it, and it is silent once the call is gone", async () => {
   await using talk = await conversation();
   const { ledger } = talk;
-  const { memory, save, recall } = remembering(ledger);
+  const { memory, save, recall, writeTime } = remembering(ledger);
   // Two people with similar names: one was typed, one only heard. Memory gives both as they are.
   await talk.types("Marthe has the studio above mine");
   await talk.says("Marta wants the blue print");
@@ -196,6 +220,18 @@ test("a memory says that it was heard, the later correction comes with it, and i
   const correction = found.find(({ text }) => text === "It was Ondra who rang, not Andre")!;
   expect(correction.heard).toBeUndefined();
   expect(Date.parse(correction.eventTime!)).toBeGreaterThan(Date.parse(found[0]!.eventTime!));
+
+  // The mark holds however the memory service writes the time.
+  for (const [at, isHeard] of [
+    ["2026-03-04T10:00:00Z", true],
+    ["2026-03-04T11:00:00.000+01:00", true],
+    ["2026-03-04T10:00:01.000Z", undefined],
+    ["yesterday", undefined],
+  ] as const) {
+    writeTime((time) => (time === "2026-03-04T10:00:00.000Z" ? at : time));
+    expect((await recall("Oh, and Andre rang"))[0]!.heard).toBe(isHeard);
+  }
+  writeTime();
 
   ledger.database.query("DELETE FROM session_events WHERE event_id = ?").run(spoken);
   const later = (await recall()).find(({ text }) => text === "Oh, and Andre rang")!;
@@ -265,33 +301,51 @@ test("a page of memories says that the owner said something later that is still 
   );
 });
 
-for (const locale of ["en", "es-ES"] as const)
-  test(`the brief of a call gets how a name is written from the result of the job (${locale})`, async () => {
-    const turns = [
-      { role: "user" as const, text: "Could you find what Ilsa wrote me about the key" },
-      { role: "assistant" as const, text: "Ilsa says that it is at the kiosk." },
-    ];
-    // Far longer than any line of the call, and still given whole.
-    const result = `Found. The contact is written Ilse. ${"Nothing else is in that chat. ".repeat(60)}The key is at the kiosk.`;
-    const tasks = [
-      { status: "completed", title: turns[0]!.text, summary: result },
-      { status: "completed", title: "What did the camera show", isHidden: true },
-    ];
-    let instructions = "";
-    let prompt = "";
-    await refineCallEpisodeWithBrain({
+/** Writes the brief of a call with two jobs. Each attempt gets the next answer. */
+async function writeBrief(
+  locale: "en" | "es-ES",
+  answers: ("fails" | "never ends" | "unreadable" | "brief")[],
+  { result = "Found. The contact is written Ilse.", isGone = false } = {},
+) {
+  const turns = [
+    { role: "user" as const, text: "Could you find what Ilsa wrote me about the key" },
+    { role: "assistant" as const, text: "Ilsa says that it is at the kiosk." },
+  ];
+  const tasks = [
+    { status: "completed", title: turns[0]!.text, summary: result },
+    { status: "completed", title: "What did the camera show", isHidden: true },
+  ];
+  const instructions: string[] = [];
+  const prompts: string[] = [];
+  // Time runs out for an attempt when the test says so.
+  const limits: AbortController[] = [];
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation(() => {
+    limits.push(new AbortController());
+    return limits.at(-1)!.signal;
+  });
+  try {
+    const written = await refineCallEpisodeWithBrain({
       brain: {
         async createEphemeral(_id, _model, systemPrompt) {
-          instructions = systemPrompt;
+          instructions.push(systemPrompt);
+          const answer = answers[instructions.length - 1];
           return {
             threadId: "brief",
-            async events() {
+            async events(signal: AbortSignal) {
               return (async function* () {
-                yield { kind: "completed" } as const;
+                if (answer === "never ends") {
+                  limits.at(-1)!.abort();
+                  signal.throwIfAborted();
+                }
+                if (answer === "fails") yield { kind: "failed", message: "Too long" };
+                const reply = { summary: "They looked for a key.", ownerBrief: "I found the key." };
+                const text = answer === "brief" ? JSON.stringify(reply) : "No JSON";
+                yield { kind: "assistant-text", text };
+                yield { kind: "completed" };
               })();
             },
             async dispatch(action: OperatorAction) {
-              if (action.kind === "prompt") prompt = action.text;
+              if (action.kind === "prompt") prompts.push(action.text);
               return { kind: "accepted" as const, commandId: action.commandId };
             },
           } as unknown as OperatorContract;
@@ -310,12 +364,49 @@ for (const locale of ["en", "es-ES"] as const)
       locale,
       turns,
       tasks,
+      mayAsk: () => !(prompts.length && isGone),
     });
-    expect(instructions).toContain(
-      locale === "en" ? "a name there is spelled by its sound" : "un nombre va escrito como sonó",
-    );
-    expect(prompt).toContain(
-      `- [completed] ${turns[0]!.text}\n  ${locale === "en" ? "Result" : "Resultado"}: ${result}\n`,
-    );
-    expect(prompt).toContain("- [completed] What did the camera show\n</");
+    return { written, instructions, prompts, title: turns[0]!.text };
+  } finally {
+    timeout.mockRestore();
+  }
+}
+
+for (const [locale, label, sound, left] of [
+  ["en", "Result", "a name there is spelled by its sound", "Details are missing here"],
+  ["es-ES", "Resultado", "un nombre va escrito como sonó", "Aquí faltan detalles"],
+] as const) {
+  test(`the brief of a call gets how a name is written from the result of the job (${locale})`, async () => {
+    // Far longer than any line of the call, and still given whole.
+    const result = `Found. The contact is written Ilse. ${"Nothing else is in that chat. ".repeat(60)}The key is at the kiosk.`;
+    const { written, instructions, prompts, title } = await writeBrief(locale, ["brief"], {
+      result,
+    });
+    expect(instructions[0]).toContain(sound);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(`- [completed] ${title}\n  ${label}: ${result}\n`);
+    expect(prompts[0]).toContain("- [completed] What did the camera show\n</");
+    expect(written!.ownerBrief).toBe("I found the key.");
   });
+
+  test.each(["fails", "never ends", "unreadable"] as const)(
+    `an attempt with the results that comes to nothing (${"%s"}) leaves a brief from the titles that says so (${locale})`,
+    async (first) => {
+      const { written, prompts, title } = await writeBrief(locale, [first, "brief"]);
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toContain("Ilse");
+      expect(prompts[1]).not.toContain("Ilse");
+      expect(prompts[1]).toContain(`- [completed] ${title}\n- [completed] What did`);
+      expect(written!.ownerBrief).toStartWith(`I found the key. ${left}`);
+      expect(written!.episode!.summary).toStartWith("They looked for a key.");
+    },
+  );
+}
+
+test("a brief is tried again only where leaving out results can help, and while it may be written", async () => {
+  expect((await writeBrief("en", ["fails", "fails"])).written).toBeUndefined();
+  expect((await writeBrief("en", ["fails", "brief"], { result: "" })).prompts).toHaveLength(1);
+  const gone = await writeBrief("en", ["fails", "brief"], { isGone: true });
+  expect(gone.written).toBeUndefined();
+  expect(gone.instructions).toHaveLength(1);
+});

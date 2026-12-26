@@ -21,7 +21,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
-import { HEARD_FROM_CALLER, NO_TOOLS } from "./source-facts.ts";
+import { HEARD_IN_PUBLIC, NO_TOOLS } from "./source-facts.ts";
 import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 
@@ -388,8 +388,8 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
 
     // That stays in the history, so the next request says once that it is over.
     for (const [id, note] of [
-      ["next", `This turn has tools.\n\n${HEARD_FROM_CALLER}`],
-      ["later", HEARD_FROM_CALLER],
+      ["next", `This turn has tools.\n\n${HEARD_IN_PUBLIC}`],
+      ["later", HEARD_IN_PUBLIC],
     ] as const) {
       const [asked, ended] = [at.requests.length, outcomes(at.ledger, "mac").length];
       at.follow(["answers"]);

@@ -615,7 +615,8 @@ export type RefinedCallEpisode = { episode?: CallEpisodeSummary; ownerBrief?: st
 
 /**
  * Optionally refines a deterministic baseline episode using an ephemeral toolless Brain thread.
- * Always fails soft and returns `undefined` on timeout, abort, or invalid JSON so the baseline stands.
+ * If that fails with the results of the tasks, it is tried once more without them, and the brief says
+ * so. Always fails soft and returns `undefined` on timeout, abort, or invalid JSON so the baseline stands.
  * Without a usable recap it returns the brief alone, and the baseline stands too.
  */
 export async function refineCallEpisodeWithBrain(input: {
@@ -640,64 +641,88 @@ export async function refineCallEpisodeWithBrain(input: {
   const nonce = randomUUID().replaceAll("-", "");
   const tag = `call_transcript_${nonce}`;
   // Every job counts here, even one whose words must stay out: the brief goes by these statuses.
-  const taskLines = (input.tasks ?? []).map((task) => {
+  const tasks = (input.tasks ?? []).map((task) => {
     const [title, result] = [task.title, task.summary].map((text) =>
       text && isEligibleEpisodeText(text) ? cleanLine(text) : "",
     );
-    // A title is what was heard. The result can have read how a name is written.
-    const cameOf = result && `\n  ${locale === "es-ES" ? "Resultado" : "Result"}: ${result}`;
-    return `- [${task.status}] ${title || "task"}${cameOf}`;
+    return { line: `- [${task.status}] ${title || "task"}`, result };
   });
-  const prompt = [
-    `<${tag}>`,
-    cleanTurns.join("\n").replaceAll(tag, ""),
-    ...(taskLines.length > 0 ? ["", locale === "es-ES" ? "Tareas:" : "Tasks:", ...taskLines] : []),
-    `</${tag}>`,
-  ].join("\n");
+  const whole = await writeEpisode(true);
+  // A result can be longer than the model can read, or read in time. The titles still tell the call.
+  if (whole || !tasks.some(({ result }) => result)) return whole;
+  if (input.signal?.aborted || input.mayAsk?.() === false) return undefined;
+  const short = await writeEpisode(false);
+  if (!short?.ownerBrief) return short;
+  const note =
+    locale === "es-ES"
+      ? "Aquí faltan detalles, porque este texto se escribió sin los resultados de las tareas."
+      : "Details are missing here, because this was written without the results of the tasks.";
+  return { ...short, ownerBrief: `${short.ownerBrief} ${note}` };
 
-  const deadline = AbortSignal.timeout(input.timeoutMs ?? 30_000);
-  const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
-  try {
-    const reply = await brainReply({
-      brain: input.brain,
-      model: input.model,
-      childId: `episode-${randomUUID()}`,
-      systemPrompt: episodeSynthesisSystemPrompt(assistantName, locale),
-      prompt,
-      signal,
-      mayAsk: input.mayAsk,
-      usageCall: input.usageCall,
-    });
-    if (!reply) return undefined;
-    const parsed = synthesizedPayloadSchema.safeParse(replyJson(reply));
-    if (!parsed.success) return undefined;
-    const { ownerBrief } = parsed.data;
-    const recap = cleanLine(parsed.data.summary, MAX_RECAP_CHARS);
-    if (!recap) return ownerBrief ? { ownerBrief } : undefined;
-    const advice = cleanLines(parsed.data.advice)
-      .map((item) => item.replace(/[.\s]+$/u, ""))
-      .filter(Boolean)
-      .join("; ");
-    // Code puts her name on it, so the next call can always tell whose advice it was.
-    const advised = `${locale === "es-ES" ? `Consejo de ${assistantName}` : `${assistantName}'s advice`}: ${advice}.`;
-    const episode = callEpisodeSummarySchema.parse({
-      ...input.baseline,
-      summary: markPartial(advice ? `${recap} ${cleanLine(advised, MAX_ADVICE_CHARS)}` : recap, {
-        turns: input.turns,
-        tasks: input.tasks,
-        locale,
-      }),
-      openLoops: cleanLines(
-        parsed.data.openLoops,
-        CALL_EPISODE_MAX_OPEN_LOOPS,
-        CALL_EPISODE_MAX_OPEN_LOOP_CHARS,
-      ),
-      topics: cleanLines(parsed.data.topics, CALL_EPISODE_MAX_TOPICS, CALL_EPISODE_MAX_TOPIC_CHARS),
-      registerArc: parsed.data.registerArc ?? input.baseline.registerArc,
-      source: "synthesized",
-    });
-    return { episode, ownerBrief };
-  } catch {
-    return undefined;
+  async function writeEpisode(hasResults: boolean): Promise<RefinedCallEpisode | undefined> {
+    // A title is what was heard. The result can have read how a name is written.
+    const taskLines = tasks.map(({ line, result }) =>
+      hasResults && result
+        ? `${line}\n  ${locale === "es-ES" ? "Resultado" : "Result"}: ${result}`
+        : line,
+    );
+    const prompt = [
+      `<${tag}>`,
+      cleanTurns.join("\n").replaceAll(tag, ""),
+      ...(taskLines.length > 0
+        ? ["", locale === "es-ES" ? "Tareas:" : "Tasks:", ...taskLines]
+        : []),
+      `</${tag}>`,
+    ].join("\n");
+
+    const deadline = AbortSignal.timeout(input.timeoutMs ?? 30_000);
+    const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
+    try {
+      const reply = await brainReply({
+        brain: input.brain,
+        model: input.model,
+        childId: `episode-${randomUUID()}`,
+        systemPrompt: episodeSynthesisSystemPrompt(assistantName, locale),
+        prompt,
+        signal,
+        mayAsk: input.mayAsk,
+        usageCall: input.usageCall,
+      });
+      if (!reply) return undefined;
+      const parsed = synthesizedPayloadSchema.safeParse(replyJson(reply));
+      if (!parsed.success) return undefined;
+      const { ownerBrief } = parsed.data;
+      const recap = cleanLine(parsed.data.summary, MAX_RECAP_CHARS);
+      if (!recap) return ownerBrief ? { ownerBrief } : undefined;
+      const advice = cleanLines(parsed.data.advice)
+        .map((item) => item.replace(/[.\s]+$/u, ""))
+        .filter(Boolean)
+        .join("; ");
+      // Code puts her name on it, so the next call can always tell whose advice it was.
+      const advised = `${locale === "es-ES" ? `Consejo de ${assistantName}` : `${assistantName}'s advice`}: ${advice}.`;
+      const episode = callEpisodeSummarySchema.parse({
+        ...input.baseline,
+        summary: markPartial(advice ? `${recap} ${cleanLine(advised, MAX_ADVICE_CHARS)}` : recap, {
+          turns: input.turns,
+          tasks: input.tasks,
+          locale,
+        }),
+        openLoops: cleanLines(
+          parsed.data.openLoops,
+          CALL_EPISODE_MAX_OPEN_LOOPS,
+          CALL_EPISODE_MAX_OPEN_LOOP_CHARS,
+        ),
+        topics: cleanLines(
+          parsed.data.topics,
+          CALL_EPISODE_MAX_TOPICS,
+          CALL_EPISODE_MAX_TOPIC_CHARS,
+        ),
+        registerArc: parsed.data.registerArc ?? input.baseline.registerArc,
+        source: "synthesized",
+      });
+      return { episode, ownerBrief };
+    } catch {
+      return undefined;
+    }
   }
 }

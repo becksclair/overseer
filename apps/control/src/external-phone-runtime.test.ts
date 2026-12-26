@@ -44,7 +44,7 @@ import {
   openCall,
 } from "./phone-runtime-fixture.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
-import { HEARD, HEARD_FROM_CALLER } from "./source-facts.ts";
+import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
 
 const OWNER_NUMBER = "+34669910242";
@@ -801,7 +801,7 @@ describe("external phone runtime integration", () => {
         expect("deviceContext" in action).toBe(false);
         expect(action.deviceContext).toBeUndefined();
         // The name a caller gives was heard too. That the owner keeps names somewhere stays unsaid.
-        expect(action.hostNote).toEndWith(HEARD_FROM_CALLER);
+        expect(action.hostNote).toEndWith(HEARD_IN_PUBLIC);
         expect(JSON.stringify(action)).not.toContain(HEARD);
         expect(JSON.stringify(action)).not.toMatch(/contact|Ondra/u);
 

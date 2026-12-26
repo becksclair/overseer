@@ -223,7 +223,8 @@ export class HindsightReceipts {
 
   /**
    * Which of these statements were spoken on a call, by the ID of their request and when they were
-   * said. One is left out if the ledger no longer has what was said, or never knew it.
+   * said, however that time is written. One is left out if the ledger no longer has what was said,
+   * or never knew it.
    */
   spoken(statements: readonly { id: string; at: string }[]): ReadonlySet<string> {
     const spoken = new Set<string>();
@@ -234,10 +235,14 @@ export class HindsightReceipts {
         WHERE origin = 'capture' AND request_id IN (SELECT value FROM json_each(?))
       `)
       .all(JSON.stringify(statements.map(({ id }) => id)));
-    const saidAt = new Map(statements.map(({ id, at }) => [id, at]));
+    const saidAt = new Map(statements.map(({ id, at }) => [id, Date.parse(at)]));
     for (const sessionId of new Set(kept.map((record) => record.sessionId))) {
       const records = kept.filter((record) => record.sessionId === sessionId);
       // A stretch of a call has the time of its first turn, and a request that of its record.
+      const wanted = records.flatMap(({ id }) => {
+        const at = saidAt.get(id)!;
+        return Number.isNaN(at) ? [] : [new Date(at).toISOString()];
+      });
       const times = new Set(
         this.database
           .query<{ at: string }, [string, string]>(`
@@ -253,8 +258,8 @@ export class HindsightReceipts {
                 SELECT command_id FROM delegations WHERE session_id = ?1
                 UNION SELECT steer_id FROM delegation_steers WHERE session_id = ?1)
           `)
-          .all(sessionId, JSON.stringify(records.map(({ id }) => saidAt.get(id))))
-          .map(({ at }) => at),
+          .all(sessionId, JSON.stringify(wanted))
+          .map(({ at }) => Date.parse(at)),
       );
       for (const { id } of records) if (times.has(saidAt.get(id)!)) spoken.add(id);
     }

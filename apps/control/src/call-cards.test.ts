@@ -382,6 +382,47 @@ describe("call cards", () => {
     }
   });
 
+  test("the result of kept-out work reaches no writer, only its title does", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      for (const [title, summary] of [
+        ["Open the shed", "The code is marzipan-4711."],
+        ["Find the ferry", "It leaves from the north pier."],
+      ] as const) {
+        typedTask(host.ledger, owner.epoch, title);
+        host.ledger.appendEvent(SESSION, owner.epoch, {
+          eventId: crypto.randomUUID(),
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCompleted",
+          taskId: `task-${title}`,
+          payload: { summary },
+        });
+      }
+      recordTaskSources(host.ledger.database, SESSION, "task-Open the shed", "kept-out");
+      recordTaskSources(host.ledger.database, SESSION, "task-Find the ferry", []);
+      // With words that are kept out as well, the brief is written apart from her recap.
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+
+      expect(host.requests).toHaveLength(2);
+      expect(host.requests.filter((request) => request.includes("submarine"))).toHaveLength(1);
+      for (const request of host.requests) {
+        expect(request).not.toContain("marzipan-4711");
+        expect(request).toContain("- [completed] Open the shed\n");
+        expect(request).toContain(
+          "- [completed] Find the ferry\n  Result: It leaves from the north pier.",
+        );
+      }
+    } finally {
+      await stop(host);
+    }
+  });
+
   test("a partial call whose brief fails shows it as missing, never the partial recap", async () => {
     const host = await daemon();
     // Only the request for the owner's brief, which has the whole call, fails.

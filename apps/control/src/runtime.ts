@@ -292,7 +292,7 @@ import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import {
   HEARD,
-  HEARD_FROM_CALLER,
+  HEARD_IN_PUBLIC,
   HEARD_TOO,
   NO_TOOLS,
   sourceFacts,
@@ -2630,9 +2630,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
         : all,
       /** For what only the owner reads, the brief on the card, where that differs. */
-      whole: isPartial
+      whole: turns.some(({ isHidden }) => isHidden)
         ? {
             ...all,
+            // The result of kept-out work, such as an opened password, stays out here too.
+            tasks,
             turns: turns.map(({ role, text, createdAt }) => ({ role, text, createdAt })),
           }
         : undefined,
@@ -5425,7 +5427,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     )
                   : undefined;
               // Only what was spoken has a delegation. What the owner types during a call has none.
-              const heard = asked && (isOutsideCaller ? HEARD_FROM_CALLER : HEARD);
+              const heard =
+                asked && (isPrivateConversation(claimed.sessionId) ? HEARD : HEARD_IN_PUBLIC);
               const known =
                 driverOf(operator.target) === "brain" && !lookup
                   ? [facts?.text, heard].filter(Boolean).join("\n\n")
