@@ -1171,13 +1171,31 @@ test("a silence brings up what is sure and what is not with one cue", async () =
   expect([c.cues(), c.lastNotes()].map(({ length }) => length)).toEqual([1, 1]);
 });
 
+test("she is given the failure to say, however much had come in before it", async () => {
+  const c = await call(() => "awaited");
+  for (let count = 5; count < 60; count++) {
+    const finishedParts = "They are red. ".repeat(count).trim();
+    const before = c.contents("thinking").length;
+    await c.result("The shop is closed.", 1_000 + count, {
+      output: { status: "failed", message: "The shop is closed.", finishedParts },
+    });
+    const said = c.contents("commentary").at(-1)!;
+    expect(said).toContain("It failed");
+    expect(said).toEndWith("The shop is closed.");
+    const all = [...c.contents("thinking").slice(before), said].join("");
+    expect(all.match(/They are red\./gu)).toHaveLength(count);
+  }
+  // What is kept of a result is cut, so there the failure comes first.
+  expect(c.compact()).toMatch(/: It failed[^\n]*The shop is closed\./u);
+});
+
 test("parts that had come in before a failure are followed with it until they are told", async () => {
   const c = await call(() => "awaited");
   await c.result("The shop is closed.", 1_000, {
     output: { status: "failed", message: "The shop is closed.", finishedParts: TULIPS },
   });
   expect(c.contents("commentary")).toEqual([
-    `It failed, and it will not be tried again. The reason given: The shop is closed.\n\nBefore that, this much had come in, which you have not been given yet: ${TULIPS}`,
+    `Before it failed, this much had come in: ${TULIPS}\n\nIt failed, and it will not be tried again. The reason given: The shop is closed.`,
   ]);
   c.owner(2_000, 3_000, "So.");
   await turnEnds();

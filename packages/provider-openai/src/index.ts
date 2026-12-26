@@ -9331,15 +9331,20 @@ export class OpenAiLiveGateway {
         .join("\n\n"),
     );
     let answer: UnheardAnswer | undefined;
-    const deliverResult = (summary: string) => {
+    /** `ending` is what she must be given to say, also if there is much before it. */
+    const deliverResult = (summary: string, ending?: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation. The silent
       // ones look like background, so the last part says that they are the same result.
+      const whole = ending ? `${summary}\n\n${ending}` : summary;
       const room =
-        byteLength(summary) > APPEND_TOKENS
-          ? APPEND_TOKENS - byteLength(outputPrompts.lastPart(summary.length, ""))
+        byteLength(whole) > APPEND_TOKENS
+          ? APPEND_TOKENS - byteLength(outputPrompts.lastPart(whole.length, ""))
           : APPEND_TOKENS;
-      const parts = splitText(summary, room);
+      const parts =
+        ending && byteLength(whole) > room
+          ? [...splitText(summary, room), ...splitText(ending, room)]
+          : splitText(whole, room);
       const final = parts.pop()!;
       const unread = new Set<string>();
       for (const part of parts) {
@@ -9371,6 +9376,13 @@ export class OpenAiLiveGateway {
       }
       call.results.push(kept);
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
+    };
+    const deliverFailure = (failure: string) => {
+      const before = finishedParts && outputPrompts.finishedBefore(finishedParts);
+      if (before) deliverResult(spoken(before), spoken(failure));
+      else deliverResult(spoken(failure));
+      // It is cut there, so the failure goes first.
+      told([failure, before].filter(Boolean).join("\n\n"));
     };
     const isEnd =
       output.status === "completed" ||
@@ -9427,19 +9439,16 @@ export class OpenAiLiveGateway {
       if (summary) told(summary);
     } else if (output.status === "failed") {
       this.endWork(call, id);
-      const reason = trimmed(output.message)
-        ? outputPrompts.failedWithReason(trimmed(output.message))
-        : outputPrompts.failedNoReason;
-      const failure = finishedParts
-        ? `${reason}\n\n${outputPrompts.finishedBefore(finishedParts)}`
-        : reason;
-      deliverResult(spoken(failure));
-      told(failure);
+      deliverFailure(
+        trimmed(output.message)
+          ? outputPrompts.failedWithReason(trimmed(output.message))
+          : outputPrompts.failedNoReason,
+      );
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
       // Only work that its owner did not cancel gives a reason.
       const reason = trimmed(output.reason);
-      if (reason) deliverResult(spoken(outputPrompts.failedWithReason(reason)));
+      if (reason) deliverFailure(outputPrompts.failedWithReason(reason));
       else deliver("conclude", outputPrompts.cancelled);
     } else if (output.status === "unavailable") {
       this.endWork(call, id);

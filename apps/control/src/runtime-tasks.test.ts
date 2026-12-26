@@ -2166,7 +2166,8 @@ describe("sending work back to the operator", () => {
     test.each([false, true])(
       "does not start the first part again when it fails (after a restart: %p)",
       async (isRestarted) => {
-        const { operator, ledger, ends, tasks, last, close } = await stopBeforeAddition();
+        const { operator, ledger, ends, tasks, last, openAiRealtime, close } =
+          await stopBeforeAddition();
         let runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>> | undefined;
         try {
           await until(() => tasks().length > 1);
@@ -2182,6 +2183,9 @@ describe("sending work back to the operator", () => {
           const message = `${firstPartWithdrawn}\n\nThe line went dead`;
           expect(last()).toMatchObject({ type: "TaskFailed", payload: { message } });
           expect(operator.actions).toHaveLength(2);
+          if (isRestarted) return;
+          await until(() => openAiRealtime.outputs.length > 0);
+          expect(JSON.stringify(openAiRealtime.outputs).split(firstPartWithdrawn)).toHaveLength(2);
         } finally {
           await runtime?.close();
           if (runtime) ledger.close();

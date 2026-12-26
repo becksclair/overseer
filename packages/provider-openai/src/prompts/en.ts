@@ -96,7 +96,7 @@ export type FunctionOutputPrompts = {
   readonly completedDefault: string;
   readonly failedWithReason: (reason: string) => string;
   readonly failedNoReason: string;
-  /** Follows a failure: parts of the result that had come in by then. */
+  /** Goes ahead of a failure: parts of the result that had come in by then. */
   readonly finishedBefore: (parts: string) => string;
   readonly cancelled: string;
   readonly unavailable: string;
@@ -577,8 +577,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     failedWithReason: (reason) =>
       `It failed, and it will not be tried again. The reason given: ${reason}`,
     failedNoReason: "It failed, and it will not be tried again. No reason was given.",
-    finishedBefore: (parts) =>
-      `Before that, this much had come in, which you have not been given yet: ${parts}`,
+    finishedBefore: (parts) => `Before it failed, this much had come in: ${parts}`,
     cancelled: "That work was cancelled. Nothing more will come of it.",
     unavailable:
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",

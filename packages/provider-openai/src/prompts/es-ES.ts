@@ -334,8 +334,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     failedWithReason: (reason) =>
       `Ha fallado y no se volverá a intentar. Motivo indicado: ${reason}`,
     failedNoReason: "Ha fallado y no se volverá a intentar. No se ha dado ningún motivo.",
-    finishedBefore: (parts) =>
-      `Antes de eso ya había llegado esto, que aún no has recibido: ${parts}`,
+    finishedBefore: (parts) => `Antes de que fallara ya había llegado esto: ${parts}`,
     cancelled: "Ese trabajo se ha cancelado. No habrá más resultados.",
     unavailable:
       "Dile brevemente que no has podido empezarlo ahora mismo. Pregúntale si quiere que guardes la petición y lo intentes cuando puedas. Espera un sí claro.",

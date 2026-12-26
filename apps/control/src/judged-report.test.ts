@@ -16,10 +16,12 @@ import {
   resetCommand,
 } from "./runtime-fixture.ts";
 import { t3Ledger } from "./test-support.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 
 afterEach(cleanUpRuntimeDatabases);
 
 const QUESTION = "When does the courier come tomorrow?";
+const COURIERS = "Two couriers come.";
 const RESULT = "The courier comes tomorrow at 8:30.";
 const WHICH = "Which courier do you mean?";
 const SESSION = "voice-1";
@@ -72,6 +74,8 @@ async function call() {
     start_ms: 3_000,
     end_ms: 5_000,
   });
+  const isRecorded = (wanted: string) =>
+    ledger.replay(SESSION, 0).events.some(({ type }) => type === wanted);
   const callback = () =>
     ledger.database
       .query<{ state: string }, []>("SELECT callback_state AS state FROM delegations")
@@ -90,8 +94,7 @@ async function call() {
       isDecided = !isOnlyNow;
       for (const resolve of waiting.splice(0)) resolve("awaited");
     },
-    isStandby: () =>
-      ledger.replay(SESSION, 0).events.some(({ type }) => type === "VoiceStandbyChanged"),
+    isStandby: () => isRecorded("VoiceStandbyChanged"),
     isJudged: () => until(() => waiting.length > 0),
     /** The operator cannot go on without an answer. */
     async ask() {
@@ -104,8 +107,7 @@ async function call() {
         questions: [{ header: "Courier", question: WHICH, options: [] }],
         verbatim: {},
       });
-      const isRecorded = ({ type }: { type: string }) => type === "TaskQuestion";
-      await until(() => ledger.replay(SESSION, 0).events.some(isRecorded));
+      await until(() => isRecorded("TaskQuestion"));
     },
     /** Analysis Mode has a connection of its own, and so has the call after it. */
     async swap(analysisSwap: "enter" | "exit", swapGeneration: number) {
@@ -143,7 +145,7 @@ test("a result that standby kept back is told once it is over", async () => {
 
 test("what was told before that is not told again", async () => {
   await using c = await call();
-  const first = "Two couriers come.";
+  const first = COURIERS;
   operatorReply(c.operator, "first", first);
   await c.isJudged();
   c.decide(true);
@@ -167,7 +169,7 @@ test.each([
   ["a part and the end", true],
 ])("nor when standby came while %s waited in the call", async (_what, isPartWaiting) => {
   await using c = await call();
-  const first = "Two couriers come.";
+  const first = COURIERS;
   operatorReply(c.operator, "first", first);
   await c.isJudged();
   c.decide(true);
@@ -200,7 +202,7 @@ test.each([
     key,
     value,
   ) {
-    if (Array.isArray(value) && value.some((one) => one?.text === RESULT)) left.add(this);
+    if (value?.replies?.some(({ text }: { text: string }) => text === RESULT)) left.add(this);
     return set.call(this, key, value);
   });
   await using c = await call();
@@ -248,12 +250,12 @@ test("a failure that standby kept back is told once it is over", async () => {
 });
 
 test.each([
-  ["on the first attempt", false],
-  ["again on the second", true],
-])("a part %s that standby kept back is told with the failure", async (_when, isRepeated) => {
+  ["on the first attempt", undefined],
+  ["again on the second", RESULT],
+  ["on the first attempt, before the second repeated one that was told,", COURIERS],
+])("a part %s that standby kept back is told with the failure", async (_when, repeated) => {
   await using c = await call();
-  const first = "Two couriers come.";
-  operatorReply(c.operator, "first", first);
+  operatorReply(c.operator, "first", COURIERS);
   await c.isJudged();
   c.decide(true);
   await until(() => c.spoken().length === 1);
@@ -261,7 +263,7 @@ test.each([
   await c.isJudged();
   operatorFail(c.operator, "failed", "The calendar is offline.");
   await until(() => c.operator.actions.length === 2);
-  if (isRepeated) operatorReply(c.operator, "third", RESULT);
+  if (repeated) operatorReply(c.operator, "third", repeated);
   operatorFail(c.operator, "failed again", "The calendar is offline.");
   await until(() => c.callback() === "sending");
   c.push("session.paused");
@@ -274,7 +276,65 @@ test.each([
   expect(told).toContain("The calendar is offline.");
   expect(told.split(RESULT)).toHaveLength(2);
   // What she was given before is not among it.
-  expect(told).not.toContain(first);
+  expect(told).not.toContain(COURIERS);
+});
+
+test("a second part in the same words as one that was told is told as well", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "first", "Done.");
+  await c.isJudged();
+  c.decide();
+  await until(() => c.spoken().length === 1);
+  operatorReply(c.operator, "second", "Done.");
+  operatorFinish(c.operator, "done");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(2);
+  expect(c.spoken()[1]).toEndWith("Done.");
+});
+
+test.each([
+  ["fails", "The calendar is offline."],
+  ["stops by itself", "stopped"],
+])(
+  "a part that came right before the work %s is told with that, and its note once",
+  async (_how, why) => {
+    await using c = await call();
+    c.decide();
+    const isFailure = why.startsWith("The");
+    if (isFailure) {
+      operatorFail(c.operator, "failed", why);
+      await until(() => c.operator.actions.length === 2);
+    }
+    const tag = voiceNoteTag(SESSION);
+    operatorReply(c.operator, "reply", `${RESULT}\n<${tag}>Ask if that suits them.</${tag}>`);
+    if (isFailure) operatorFail(c.operator, "failed again", why);
+    else
+      c.operator.emit({
+        kind: "cancelled",
+        eventId: "cancelled",
+        threadId: c.operator.target.threadId,
+      });
+    await until(() => c.callback() === "sent");
+    const told = c.spoken().at(-1)!;
+    expect(told).toContain(why);
+    expect(told.split(RESULT)).toHaveLength(2);
+    expect(told.split("Ask if that suits them.")).toHaveLength(2);
+  },
+);
+
+test("what rests on something that was taken back is not told when the work stops for that", async () => {
+  await using c = await call();
+  c.decide();
+  operatorReply(c.operator, "reply", RESULT);
+  c.operator.emit({
+    kind: "cancelled",
+    eventId: "cancelled",
+    threadId: c.operator.target.threadId,
+    reason: "source-withdrawn",
+  });
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(1);
+  expect(c.spoken()[0]).not.toContain(RESULT);
 });
 
 test("a question that standby kept back is asked once it is over", async () => {
