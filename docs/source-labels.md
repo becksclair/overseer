@@ -128,7 +128,7 @@ Title and summary show on calls for the owner's own calls whose sources are know
 - **Quick look-up.** What is looked up unasked for a call also finds such recaps of other sessions, each inside its own fence. Recaps that cannot say what they draw on, and everything else from outside, are found only when asked for.
 - **Typed requests** get its words among the recaps of what was too much to repeat. The thread counts them as `background` if the recap is outside text, whatever its labels name.
 
-**What the note names.** It names only the kinds that a reply on that call read, not those that the call was merely given (`isCarried`). Nearly every call is given a calendar and what the last calls drew on, so soon every recap would name the same kinds, and the note would say nothing. A recap that is outside text only through what its call was given has the general note below. So the note can say less than the labels do. Trust, fences and what is handed on go by all of them.
+**What the note names.** It names only the kinds that a reply on that call read, not those that the call was merely given (`isCarried`). Only `outside` is always said, since no other label would show that such words are there. Nearly every call is given a calendar and what the last calls drew on, so soon every recap would name the same kinds, and the note would say nothing. A recap that is outside text only through what its call was given has the general note below. So the note can say less than the labels do. Trust, fences and what is handed on go by all of them.
 
 It stays outside text in every other way, so opening it fences it. Two things give a recap the trust `untrusted_external`:
 
