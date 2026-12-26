@@ -487,14 +487,17 @@ describe("a worker that finishes while the owner is away", () => {
     both.payload.attachmentIds.push(file);
     desk.socket.send(both);
     await until(() => work.state("both") === "completed");
-    work.follow([writes("The bakery opens at nine. The menu waits for you.")]);
+    work.follow([
+      writes("The bakery opens at nine. The menu waits for you."),
+      "answers",
+      writes("Ana has the menu."),
+    ]);
     finish();
     const card = await desk.card();
     await until(() => posts().length === 1);
     expect(turns()[0]!.text).toContain("waits for the owner to answer a card");
     await until(() => items().length === 1 && open().length === 1);
 
-    work.follow([writes("Ana has the menu.")]);
     desk.approve(card);
     await until(() => open().length === 0);
     expect(posts()).toEqual([
