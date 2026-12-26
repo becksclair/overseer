@@ -1504,6 +1504,9 @@ export function describePromise(
   ].join(" ");
 }
 
+/** Where the owner's words for a request are: typed with it, or in turns on a call, by their events. */
+export type RequestWords = { isTyped: boolean; turns: readonly string[] };
+
 /**
  * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
  * more than `SAID_BYTES` it is the newest that fit. A Reset, and what is kept out of memory, hide here
@@ -1511,8 +1514,7 @@ export function describePromise(
  * What the owner did to their standing rules in Settings is in its place too, as it can outdate what
  * they said before.
  *
- * `shows` tells whether the owner's words for a request are among the lines, all of them. They are in
- * its own event, or in the turns `said` on a call that it hands over.
+ * `shows` tells whether the owner's words for a request of the reader are among the lines, all of them.
  */
 export function readConversation(
   database: Database,
@@ -1520,7 +1522,7 @@ export function readConversation(
   byHand: StandingInstructionStore["byHand"] = [],
 ): {
   lines: RuleChangeLine[];
-  shows: (request: { taskId: string; said?: readonly string[] | undefined }) => boolean;
+  shows: (taskId: string, said?: RequestWords) => boolean;
 } {
   const nothing = { lines: [], shows: () => false };
   const conversationId = conversationOf(database, readerId);
@@ -1566,16 +1568,15 @@ export function readConversation(
       .filter(({ at }) => at >= since)
       .map(({ at, action }) => ({ at, line: { role: "settings" as const, action } })),
   ];
-  const byOwner = newest.flatMap(({ role, event }) => (role === "user" ? [event] : []));
+  const asked = newest.flatMap(({ role, event }) => (role === "user" ? [event] : []));
   return {
     lines: lines
       .toSorted((a, b) => compare(a.at, b.at))
       .map(({ line }) => line)
       .filter(({ role }, index, all) => role !== "not_shown" || all[index - 1]?.role !== role),
-    shows: ({ taskId, said }) =>
-      said
-        ? said.length > 0 && said.every((id) => byOwner.some(({ eventId }) => eventId === id))
-        : byOwner.some((event) => event.taskId === taskId),
+    shows: (taskId, { isTyped, turns } = { isTyped: true, turns: [] }) =>
+      (isTyped ? asked.some((event) => event.taskId === taskId) : turns.length > 0) &&
+      turns.every((id) => asked.some(({ eventId }) => eventId === id)),
   };
 }
 

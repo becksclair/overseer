@@ -561,7 +561,7 @@ type ActiveTask = TaskDispatch & {
   givenSources?: Sources;
   /** When the owner said the oldest words in it that the voice had promised to see to. */
   promisedAt?: number;
-  /** The owner's turns on a call that it hands over, by their events. One not known has none. */
+  /** The owner's turns on a call that it was given, by their events. One not known has none. */
   said?: string[];
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
@@ -1654,7 +1654,7 @@ function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
 }
 
-/** Notes what a call hands over: which of the owner's words, and since when they were promised it. */
+/** Notes what the work got from a call: the owner's words, and since when they were promised it. */
 function noteHandedOver(task: ActiveTask, { promised, said = [] }: Partial<FunctionCall>) {
   for (const { at } of promised ?? []) task.promisedAt = Math.min(task.promisedAt ?? at, at);
   const turns = said.map((turn) => voiceTurnId(turn.providerSessionId, turn.role, turn.startMs));
@@ -6978,7 +6978,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       }),
                       givenSources: () => claimed.givenSources ?? [],
                       promisedAt: () => claimed.promisedAt,
-                      said: () => claimed.said,
+                      said: () => ({ isTyped: !handedOver, turns: claimed.said ?? [] }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -15112,7 +15112,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const task = slot.task;
       if (!task || task.state !== "active" || task.sessionId !== call.voiceSessionId)
         throw new Error("No matching active task to steer");
-      noteHandedOver(task, call);
       // What she says while the operator waits on a question is her answer to it.
       const waiting = externalPhoneSession ? undefined : openQuestion(task);
       // After the hang-up nobody can ask again, so the work gets them with what is known of them.
@@ -15154,6 +15153,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const [first] = answers;
         if (first && !answers.some(([answer]) => answer === said))
           first[0] = `${first[0]}\n${said}`;
+        noteHandedOver(task, call);
         // Her answer to the worker's question is told to it like an addition.
         recordTold(task, ledger.operatorGeneration(call.voiceSessionId)?.driver, [
           askedSources(ledger.database, call.voiceSessionId, call.providerSessionId),
@@ -15226,6 +15226,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         afterHiddenQuestion: call.afterHiddenQuestion,
       });
       if (committed.duplicate) return;
+      noteHandedOver(task, call);
       await dispatchSteer(committed.steer, true);
       return;
     }
