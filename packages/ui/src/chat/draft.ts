@@ -9,6 +9,7 @@ import {
 type KeptMessage = MessageIds & {
   text: string;
   sessionId?: string;
+  repeats?: string;
   command?: MessageCommand;
   /** Names of all its files, so that an older app also misses those it cannot read. */
   files: string[];

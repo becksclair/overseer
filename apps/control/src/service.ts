@@ -6977,6 +6977,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return await settleAnswer(socket, command, () => answerOperator(command, data));
           let foregroundToolScope: DaemonToolScope | undefined;
           let held: readonly EventDraft[] | undefined;
+          // Files belong to the command that brought them, so a message sent again gets copies. A
+          // command that is asked about again has them. This comes first, because the operator can get
+          // something else to do meanwhile.
+          const original =
+            command.type === "TaskSteer" &&
+            command.payload.repeats !== undefined &&
+            data.epoch === command.connectionEpoch &&
+            !ledger.taskDispatchForCommand(command.commandId)
+              ? ledger.typedRequest(command.payload.repeats)
+              : undefined;
+          const copies =
+            original &&
+            (await attachments.copy(original, {
+              sessionId: command.sessionId,
+              ownerId: data.clientId,
+              epoch: command.connectionEpoch,
+            }));
           if (command.type === "TaskSteer") {
             if (data.epoch !== command.connectionEpoch) {
               // An exact replay can receive its durable receipt across reconnects.
@@ -7021,6 +7038,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(held && { queued: true, needsOwner: true }),
               lane: options.laneFor?.(command) ?? "work",
               afterHiddenQuestion: options.lastHiddenReply?.(command.sessionId),
+              ...(copies && { copies }),
             },
           );
           if (command.type === "TaskSteer") {
