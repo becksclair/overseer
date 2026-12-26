@@ -24,7 +24,7 @@ import {
   reset,
   startSession,
 } from "./main-conversation-fixture.ts";
-import { stamper, type ObjectiveAuthor } from "./objective-changes.ts";
+import { objectiveText, stamper, type ObjectiveAuthor } from "./objective-changes.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { recordSources } from "./source-labels.ts";
 
@@ -327,6 +327,13 @@ describe("changes", () => {
       { kind: "outside", name: "Morgan" },
       { kind: "outside", name: "someone else", isCarried: true },
     ]);
+    // Read as a text, they are not the owner's own memory either.
+    const told = world.update(
+      objective,
+      { evidence: [{ id: "lamp", text: "Morgan wants it back", sources: outside.slice(0, 1) }] },
+      kate,
+    );
+    expect(objectiveText(told)).toContain("someone else's words: Morgan wants it back");
   });
 
   test("a text has the turns behind it of the evidence that it cites", () => {
