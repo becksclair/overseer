@@ -353,6 +353,33 @@ export type LabDevice = "phone" | "computer";
 export type LabCall = Awaited<ReturnType<Lab["call"]>>;
 export type Lab = Awaited<ReturnType<typeof openLab>>;
 
+/** What was put on running work, and the call records the chat draws its cards from. */
+export function requestsAndCalls(database: string, sessionId: string) {
+  // The daemon writes this ledger. Its tables are made by the time anything is asked of it.
+  using ledger = labDatabase(database);
+  ledger.run("PRAGMA busy_timeout = 5000");
+  return {
+    tasks: ledger
+      .query<{ instruction: string; created_at: string }, [string]>(
+        "SELECT instruction, created_at FROM task_dispatches WHERE session_id = ? ORDER BY created_at",
+      )
+      .all(sessionId)
+      .map(({ instruction, created_at }) => ({ instruction, at: Date.parse(created_at) })),
+    additions: ledger
+      .query<{ instruction: string; state: string; task_id: string; created_at: string }, [string]>(
+        "SELECT instruction, state, task_id, created_at FROM delegation_steers WHERE session_id = ? ORDER BY created_at",
+      )
+      .all(sessionId)
+      .map(({ instruction, state, task_id, created_at }) => ({
+        instruction,
+        state,
+        taskId: task_id,
+        at: Date.parse(created_at),
+      })),
+    calls: new CallRecords(ledger).list(sessionId, { writing: () => false, canWrite: false }),
+  };
+}
+
 /** Runs what closes a lab, the last opened first, and fails where the wall could not clean up. */
 export async function closeAll(closers: (() => unknown)[], daemon?: Pick<Walled, "exited">) {
   for (const end of closers.splice(0).toReversed())
@@ -878,38 +905,7 @@ export async function openLab(options: {
           () => !unread.get(sessionId) || undefined,
         ).catch((error: unknown) => console.warn(String(error)));
       },
-      /** What was put on running work, and the call records the chat draws its cards from. */
-      requestsAndCalls(sessionId: string) {
-        // Not read-only: the store of call records creates its own table.
-        using ledger = labDatabase(database, { readonly: false });
-        ledger.run("PRAGMA busy_timeout = 5000");
-        return {
-          tasks: ledger
-            .query<{ instruction: string; created_at: string }, [string]>(
-              "SELECT instruction, created_at FROM task_dispatches WHERE session_id = ? ORDER BY created_at",
-            )
-            .all(sessionId)
-            .map(({ instruction, created_at }) => ({ instruction, at: Date.parse(created_at) })),
-          additions: ledger
-            .query<
-              { instruction: string; state: string; task_id: string; created_at: string },
-              [string]
-            >(
-              "SELECT instruction, state, task_id, created_at FROM delegation_steers WHERE session_id = ? ORDER BY created_at",
-            )
-            .all(sessionId)
-            .map(({ instruction, state, task_id, created_at }) => ({
-              instruction,
-              state,
-              taskId: task_id,
-              at: Date.parse(created_at),
-            })),
-          calls: new CallRecords(ledger).list(sessionId, {
-            writing: () => false,
-            canWrite: false,
-          }),
-        };
-      },
+      requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
 
       /** The owner long-presses on the call to share what is on the phone's screen. */
       showScreen(text: string) {
