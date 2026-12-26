@@ -101,10 +101,11 @@ export type WorkerResult = {
   /** What the worker drew on when it filed this, or until now if it filed nothing. */
   sources: Sources;
   /**
-   * What came of the calls to its sources: those that brought an answer since its last instruction
-   * and only before that, and those that never did. Undefined if nobody recorded it.
+   * What came of the calls to its sources: those that brought an answer since its last instruction,
+   * those that were tried without one, and those that brought one only before that instruction.
+   * Undefined if nobody recorded it.
    */
-  used?: Readonly<Record<"now" | "before" | "never", readonly WorkerUse[]>>;
+  used?: Readonly<Record<"now" | "tried" | "before", readonly WorkerUse[]>>;
   /** The profile Kate chose, which says how far to trust it. */
   profile?: string;
   /** The project has moved to this revision since. */
@@ -149,6 +150,9 @@ function parseUses(used: string | null): WorkerUse[] | undefined {
   return workerUsesSchema.safeParse(JSON.parse(used)).data;
 }
 
+const findUse = (uses: readonly WorkerUse[], place: WorkerPlace) =>
+  uses.find((use) => Bun.deepEquals(use.place, place));
+
 /**
  * What came of the calls of a run and of those before it. An instruction in the middle of a job
  * starts a run of its own, so what the worker used before it can belong to the same job.
@@ -156,25 +160,25 @@ function parseUses(used: string | null): WorkerUse[] | undefined {
 function usesOf(run: RunRow, runs: readonly RunRow[]): WorkerResult["used"] {
   const now = parseUses(run.used);
   if (!now) return;
-  const earlier = runs
-    .filter(({ seq }) => seq < run.seq)
-    .flatMap(({ used }) => parseUses(used) ?? []);
-  const worksNow = now.filter(({ worked }) => worked);
-  const others: WorkerUse[] = [];
-  for (const { place, worked, failed } of [...now, ...earlier]) {
-    const isSame = (use: WorkerUse) => Bun.deepEquals(use.place, place);
-    if (worksNow.some(isSame)) continue;
-    const known = others.find(isSame);
-    if (!known) others.push({ place, worked, failed });
-    else {
-      known.worked ||= worked;
-      known.failed ||= failed;
+  const earlier: WorkerUse[] = [];
+  for (const { seq, used } of runs) {
+    if (seq >= run.seq) continue;
+    for (const use of parseUses(used) ?? []) {
+      const known = findUse(earlier, use.place);
+      if (!known) earlier.push(use);
+      else {
+        known.worked ||= use.worked;
+        known.failed ||= use.failed;
+      }
     }
   }
   return {
-    now: worksNow,
-    before: others.filter(({ worked }) => worked),
-    never: others.filter(({ worked }) => !worked),
+    now: now.filter(({ worked }) => worked),
+    // One that failed since stands on both sides, so an old answer cannot hide the new failure.
+    tried: [...now, ...earlier.filter(({ place }) => !findUse(now, place))].filter(
+      ({ worked }) => !worked,
+    ),
+    before: earlier.filter(({ place, worked }) => worked && !findUse(now, place)?.worked),
   };
 }
 
@@ -321,7 +325,7 @@ export class WorkerResultStore {
       .get(seq);
     if (!row) return;
     const uses = parseUses(row.used) ?? [];
-    let use = uses.find((known) => Bun.deepEquals(known.place, place));
+    let use = findUse(uses, place);
     if (!use) uses.push((use = { place, worked: false, failed: false }));
     if (worked ? use.worked : use.failed) return;
     use[worked ? "worked" : "failed"] = true;
@@ -627,7 +631,7 @@ const words = {
     mixed: (source: string) => `${source} (some calls failed)`,
     used: (sources: string) => `Sources it used: ${sources || "none"}.`,
     before: (sources: string) => `Before its last instruction: ${sources}.`,
-    never: (sources: string) => `Tried without success: ${sources}.`,
+    tried: (sources: string) => `Tried without success: ${sources}.`,
     source: (project: string, revision?: string) =>
       revision ? `From ${project} at ${revision}.` : `From ${project}, revision not stated.`,
     superseded: (revision: string) =>
@@ -684,7 +688,7 @@ const words = {
     mixed: (source: string) => `${source} (algunas consultas han fallado)`,
     used: (sources: string) => `Fuentes que ha consultado: ${sources || "ninguna"}.`,
     before: (sources: string) => `Antes de su última instrucción: ${sources}.`,
-    never: (sources: string) => `Ha intentado sin éxito: ${sources}.`,
+    tried: (sources: string) => `Ha intentado sin éxito: ${sources}.`,
     source: (project: string, revision?: string) =>
       revision ? `De ${project}, versión ${revision}.` : `De ${project}, versión sin indicar.`,
     superseded: (revision: string) =>
@@ -721,7 +725,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
     else if (outcome === "answered") body.push(w.certain);
     // An answer has its records. Without one, only this says where nothing was found.
     if (result.used && outcome !== "answered") {
-      const { now, before, never } = result.used;
+      const { now, tried, before } = result.used;
       const list = (uses: readonly WorkerUse[]) =>
         uses
           .map(({ place, worked, failed }) => {
@@ -730,8 +734,8 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
           })
           .join(", ");
       body.push(w.used(list(now)));
+      if (tried.length) body.push(w.tried(list(tried)));
       if (before.length) body.push(w.before(list(before)));
-      if (never.length) body.push(w.never(list(never)));
     }
   }
   if (source) body.push(w.source(source.project, source.revision));

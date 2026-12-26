@@ -36,7 +36,8 @@ tools, such as `Sources it used: whatsapp-mcp.` That comes from its tool calls a
 account, so Kate can tell a place that was searched from one that was not. A source whose calls were all
 refused or failed follows as `Tried without success`, and one where only some did is marked. What the
 worker used only before its last instruction is named apart: that can be an earlier job, or the same one
-if the instruction came in the middle of it. The owner's notes are named as notes if the file or folder
+if the instruction came in the middle of it. A source that answered then and only failed since is named
+as both. The owner's notes are named as notes if the file or folder
 it asked for is in the notes folder. A search that starts above that folder counts as files. An answer
 names its records instead.
 

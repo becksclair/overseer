@@ -222,7 +222,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
     facts.push(
       tools.size
         ? // Nobody here knows what a plugin without a known kind can read.
-          `${hasUnknown ? "Not known to be in reach" : "Out of reach"}: ${and.format(unseen)}. What is there is unknown here, not empty.`
+          `${hasUnknown ? "Not known to be in reach" : "Out of reach"}: ${and.format(unseen)}, so what is there is unknown here, not empty.`
         : // An earlier turn, or the run that this one finishes, may have read some of it.
           `It cannot reach the owner's ${or.format(unseen)}. What this conversation does not already hold of them is unknown here, not empty.`,
     );

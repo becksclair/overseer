@@ -65,7 +65,7 @@ import { z } from "zod";
 
 useBrainDaemon();
 
-const NOT_EMPTY = "What is there is unknown here, not empty.";
+const NOT_EMPTY = "so what is there is unknown here, not empty.";
 const FILES = "files on Overseer's computer";
 /** What a turn has of its own wherever it was asked, and by its workers and their plugins. */
 const reach = (own: string, files: string, ...plugins: string[]) =>
@@ -75,7 +75,7 @@ const reach = (own: string, files: string, ...plugins: string[]) =>
     ...(plugins.length ? [`plugin worker (${plugins.join(", ")})`] : []),
   ].join(", ") + ".";
 const ANYWHERE = "past conversations, reminders";
-const beyond = (sources: string) => `Out of reach: ${sources}. ${NOT_EMPTY}`;
+const beyond = (sources: string) => `Out of reach: ${sources}, ${NOT_EMPTY}`;
 const ON_DESKTOP =
   "A request typed in the Overseer desktop app gets tools for the calendar and mail.";
 const ON_DESKTOP_WITH_NOTES =
@@ -451,7 +451,7 @@ describe("what a turn knows about the sources it has", () => {
     expect(facts).toStartWith(
       reach(ANYWHERE, `${FILES}, ${NOTES}`, "google-calendar for calendar", "pigeon-post") +
         // For all that is known here, the second could hold mail.
-        ` Not known to be in reach: mail. ${NOT_EMPTY}`,
+        ` Not known to be in reach: mail, ${NOT_EMPTY}`,
     );
     expect(facts).not.toMatch(/gmail|fastmail|cam-kontrol/u);
   });

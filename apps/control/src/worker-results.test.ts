@@ -427,7 +427,7 @@ describe("what a worker delivers", () => {
         workerResultText(results()![0]!).split("Looked everywhere. ")[1];
       await ask(first, "Is that all?");
       expect(said(first)).toBe(
-        `Sources it used: none. Before its last instruction: notes. Tried without success: ${FILES}.`,
+        `Sources it used: none. Tried without success: ${FILES}. Before its last instruction: notes.`,
       );
       // An instruction can come in the middle of a job, before anything was filed.
       await ask(first, `${findIn(folder)}\nstop`);
@@ -465,7 +465,7 @@ describe("what a worker delivers", () => {
       await call("send_input", { target: data.agentId, message: searchChats("search") });
       const waited = await call("wait_agent", { targets: [data.agentId] });
       expect(JSON.stringify(waited)).toContain(
-        "Sources it used: none. Before its last instruction: whatsapp-mcp (some calls failed).",
+        "Sources it used: none. Tried without success: whatsapp-mcp. Before its last instruction: whatsapp-mcp.",
       );
       // Nor does it answer a worker that never reached it.
       expect(await said(searchChats("search"))).toBe(NOT);
