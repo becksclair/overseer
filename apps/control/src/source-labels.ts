@@ -76,6 +76,23 @@ const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
  */
 export const holdsOutsideText = (sources: Sources): boolean =>
   areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+/** The rest of its labels, when the owner's memory and their other sessions do not matter. */
+export const withoutOwn = (sources: Sources): Sources =>
+  areNamed(sources) ? sources.filter(({ kind }) => !OWN_KINDS.includes(kind)) : sources;
+
+const PUBLIC_KINDS: ReadonlySet<SourceKind> = new Set(["web", "location"]);
+/** Whether they hold nothing private of the owner's, such as public pages and the places around them. */
+export const arePublic = (sources: Sources): boolean =>
+  areNamed(sources) && sources.every(({ kind }) => PUBLIC_KINDS.has(kind));
+const OWNERS_KINDS: ReadonlySet<SourceKind> = new Set([
+  ...PUBLIC_KINDS,
+  ...OWN_KINDS,
+  "calendar",
+  "notes",
+]);
+/** Whether all that they hold beside that is what the owner keeps for themselves. */
+export const areOwners = (sources: Sources): boolean =>
+  areNamed(sources) && sources.every(({ kind }) => OWNERS_KINDS.has(kind));
 /**
  * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
  * these, so they say it too.

@@ -143,8 +143,6 @@ export const PURCHASE_CARD_TOOL = "ask_to_buy";
 const OWN_CARD_TITLES = new Map([
   [PURCHASE_CARD_TOOL, "Buy this?"],
   ["place_outbound_phone_errand", "Make this phone call?"],
-  ["open_link", "Open this link?"],
-  ["public_web_fetch", "Read this page?"],
   ["js", "Run this script?"],
   ["delete_reminder", "Delete this reminder?"],
   ["update_standing_instruction", "Change this standing instruction?"],

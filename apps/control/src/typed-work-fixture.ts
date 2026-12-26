@@ -1,6 +1,6 @@
 /** Work the owner types in the app, on the real daemon runtime with scripted models. */
 import { expect } from "bun:test";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { BrainOperatorManager, fence, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -72,7 +72,7 @@ export async function startTypedWork(
   const workers: { prompt: string; task: string }[] = [];
   /** What the workers do instead of the file work below. */
   let helper: ((tools: OperatorToolBinding, given: string) => Promise<string>) | undefined;
-  const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
+  const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     await mayStart;
     if (helper) return helper(tools as OperatorToolBinding, given);
@@ -89,11 +89,22 @@ export async function startTypedWork(
     const code = tool
       ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
       : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
-    const run = await (tools as OperatorToolBinding).invoke(
+    const run = (await (tools as OperatorToolBinding).invoke(
       "codemode",
       { code },
       { toolCallId: "attach" },
-    );
+    )) as { source: string; sourceLabels: unknown };
+    // A real worker keeps what it read, so that others can tell what its answer rests on.
+    ledger.subagents.transcripts.commit(`subagent:${agentId}`, {
+      kind: "message",
+      payload: JSON.stringify({
+        message: {
+          role: "toolResult",
+          content: [{ type: "text", text: fence("a".repeat(32), run.source, run) }],
+          details: { sourceLabels: run.sourceLabels },
+        },
+      }),
+    });
     await mayReport;
     return JSON.stringify(run);
   });

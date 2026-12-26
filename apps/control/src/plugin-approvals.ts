@@ -534,7 +534,6 @@ export class PluginApprovals {
       arguments: toolArgs,
       permissionTier,
       decision,
-      tainted,
       message,
       files,
       details,
@@ -578,7 +577,7 @@ export class PluginApprovals {
       const settle = (outcome: PluginApprovalOutcome) => {
         const approved = outcome === "approved";
         if (outcome === "approved" || outcome === "declined") record(outcome);
-        if (outcome !== "approved") refuse?.(refusals[outcome], outcome === "declined");
+        if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
             outcome,
@@ -661,14 +660,10 @@ export class PluginApprovals {
         reason: purchase
           ? `An order is about to be placed: ${shownLine(purchaseName(purchase), "a purchase")}. If you approve, the last button is clicked once. If you do not, nothing is bought.`
           : isOwnTool
-            ? `${tainted ? "This request has read text that is not yours, so this" : "This"} needs your approval.${destructive ? " It can change or remove something for good." : ""}`
-            : tainted
-              ? destructive
-                ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
-                : `Plugin "${safePlugin}" wants to run "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
-              : destructive
-                ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
-                : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
+            ? `This needs your approval.${destructive ? " It can change or remove something for good." : ""}`
+            : destructive
+              ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
+              : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
       if (same)
         candidate.reason +=
