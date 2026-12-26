@@ -14,17 +14,16 @@ import {
   type DaemonToolScope,
   isDaemonApprovalId,
 } from "./daemon-tool-approvals.ts";
-import type { DaemonToolPolicy } from "./daemon-tool-policy.ts";
 import type { CommandOutcome } from "./ledger.ts";
 import { pluginApprovalPrefix, type PluginApprovals } from "./plugin-approvals.ts";
 
 type DraftCommand = Extract<CommandEnvelope, { type: "DraftRespond" | "DraftEdit" }>;
-type CardKind = "draft" | "pause" | "create" | "move" | "coding" | "plugin" | "action";
+type CardKind = "draft" | "pause" | "create" | "move" | "coding" | "plugin" | "watch";
 /**
- * Nothing opens these any more: a reminder is created, paused or moved without a card. An app that
- * sends the answer to an earlier one again still gets its receipt.
+ * Nothing opens these any more: a reminder is created, paused or moved without a card, and a watch
+ * rule removed. An app that sends the answer to an earlier one again still gets its receipt.
  */
-export type RetiredCardKind = "pause" | "create" | "move";
+export type RetiredCardKind = "pause" | "create" | "move" | "watch";
 /** An answer to a card that the daemon keeps itself. */
 export type CardAnswer =
   | { kind: "draft"; command: DraftCommand }
@@ -46,7 +45,7 @@ export function cardAnswer(command: CommandEnvelope): CardAnswer | undefined {
           ? "coding"
           : approvalId.startsWith(pluginApprovalPrefix)
             ? "plugin"
-            : "action";
+            : "watch";
   return { kind, command };
 }
 
@@ -63,7 +62,7 @@ export function createCardAnswers(cards: {
   moves: DaemonReminderMoves;
   coding: CodingApprovals;
   plugins: PluginApprovals;
-  actions: DaemonToolPolicy;
+  watchReceipt: (command: DaemonApprovalCommand, owner: DaemonToolOwner) => Receipt;
   /** A due time may have changed. */
   onReminder: () => void;
 }) {
@@ -107,10 +106,8 @@ export function createCardAnswers(cards: {
         return cards.coding.respond(command, scope(), lookup);
       case "plugin":
         return cards.plugins.respond(command, owner, lookup);
-      case "action":
-        return lookup
-          ? cards.actions.lookup(command, owner)
-          : cards.actions.respond(command, scope);
+      case "watch":
+        return cards.watchReceipt(command, owner);
     }
   };
 }

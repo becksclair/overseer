@@ -72,7 +72,7 @@ Clients send audio directly to the realtime provider. A provider plugs into the 
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd` |
 
-Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, removing a watch rule) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, making a purchase) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -1353,16 +1353,17 @@ lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hinds
 them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
 
 After a tool returns outside content, including a worker's reply, Kate may ask before
-starting, steering or stopping a job in the same request. Your next request starts clean. The desktop card shows the project, model, job ID
-when applicable and full instruction. **Allow once** applies only to that action. The card
-expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
+starting or steering a job in the same request. Your next request starts clean. Stopping a job never
+needs a card, and neither does a second job of the same request. The desktop card shows the project,
+model, job ID when applicable and full instruction. **Allow once** applies only to that action. The
+card expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
 Job status stays read-only.
 
 Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check on the
 first coding action of each typed request after outside content. An earlier clean action
 uses up that opportunity. If the proposed text differs or the request omits a required job ID,
-the daemon goes straight to the card without calling OpenAI. Parallel proposals get separate
-decisions, one at a time. This check is off by default. It uses the configured
+the daemon goes straight to the card without calling OpenAI. Parallel proposals after outside
+content get separate decisions, one at a time. This check is off by default. It uses the configured
 OpenAI connection. The request includes the original eligible owner instruction (up to 1,000
 characters), tool name, fixed source labels and argument checks such as whether the text
 matches. It omits generated instructions, project and job fields, raw results, files and
@@ -1372,7 +1373,7 @@ requests with attachments, transcript context or required lookups skip the check
 Only a confident match (at least 0.75) can proceed silently. The text must also match the
 owner's instruction and the owner must have named any existing job by ID. Otherwise the
 desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination or skip a mandatory watch or draft card.
+its destination or skip a mandatory draft card.
 
 If the request ends while a new job is being sent, Overseer requests a stop. If a restart
 lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
