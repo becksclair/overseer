@@ -35,7 +35,7 @@ import {
   REPLY_NOT_SHOWN,
 } from "./source-labels.ts";
 import { shownTurns } from "./spoken-order.ts";
-import { workOnRecord } from "./work-on-record.ts";
+import { IS_WORKED_ON, workOnRecord } from "./work-on-record.ts";
 
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
@@ -378,12 +378,14 @@ export const isShared = (database: Database) =>
 type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "taskId"> & {
   isShared: number;
   isPending: number;
+  isWorkedOn: number;
 };
 /**
  * What a thread may have to hear of again, however old it is by then. A request without an end may
- * still fail or be cancelled. A turn of a call that is kept out, or a reply that is not shown, may
- * only be waiting for the verdict that it was not about a screen. Those are `open`. The ones in
- * `told` can be told now, and all others never will be.
+ * still fail or be cancelled, and more can be done for one that failed while a worker is still at
+ * it. A turn of a call that is kept out, or a reply that is not shown, may only be waiting for the
+ * verdict that it was not about a screen. Those are `open`. The ones in `told` can be told now, and
+ * all others never will be.
  */
 function sortWatched(
   database: Database,
@@ -396,7 +398,8 @@ function sortWatched(
       SELECT e.sequence, e.event_id AS eventId, e.event_type AS type, ${EVENT_TASK("e")} AS taskId,
         ${isShared(database)} AS isShared, EXISTS (
           SELECT 1 FROM hindsight_call_limits l
-          WHERE l.session_id = e.session_id AND l.cause = e.event_id) AS isPending
+          WHERE l.session_id = e.session_id AND l.cause = e.event_id) AS isPending,
+        ${IS_WORKED_ON(database, "e")} AS isWorkedOn
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
       WHERE e.session_id = ? AND ${among} ORDER BY e.sequence
     `)
@@ -410,8 +413,9 @@ function sortWatched(
     if (cleared.hides(event) || isHiddenForGood(event)) continue;
     const isRequest = event.type === "TaskAccepted" && event.taskId;
     if (!event.isShared && (isRequest || !event.isPending)) continue;
-    const isOpen = isRequest
-      ? requestState(database, sessionId, event.taskId!) === "open"
+    const state = isRequest && requestState(database, sessionId, event.taskId!);
+    const isOpen = state
+      ? state === "open" || (event.isWorkedOn && (state === "failed" || state === "stopped"))
       : !event.isShared || isHidden(event);
     sorted[isOpen ? "open" : "told"].push(event.sequence);
   }
@@ -421,11 +425,13 @@ const WATCHED_TURNS = `e.sequence > ? AND e.sequence <= ?
   AND (e.event_id GLOB 'voice:*' AND e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')`;
 /** Its own thread knows of the requests of a session. */
 const WATCHED_IN_OWN = `${WATCHED_TURNS})`;
-const WATCHED = `${WATCHED_TURNS} OR e.event_type = 'TaskAccepted' AND NOT EXISTS (
-  SELECT 1 FROM session_events ended INDEXED BY session_events_task_projection
-  WHERE ended.session_id = e.session_id
-    AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
-    AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")}))`;
+const WATCHED = (database: Database) => `${WATCHED_TURNS} OR e.event_type = 'TaskAccepted' AND (
+  NOT EXISTS (
+    SELECT 1 FROM session_events ended INDEXED BY session_events_task_projection
+    WHERE ended.session_id = e.session_id
+      AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
+      AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")})
+  OR ${IS_WORKED_ON(database, "e")}))`;
 
 /**
  * The owner's turns that this thread knows, without a sign that words which are not shown have
@@ -774,7 +780,8 @@ export function readSaidElsewhere(
     const settled = [...open];
     if (gaps.length === 0 && settled.length === 0) continue;
     const unsettled = gaps.flatMap(
-      (gap) => sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED, gap).open,
+      (gap) =>
+        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), gap).open,
     );
     const spans = [...gaps];
     said[sessionId] = {

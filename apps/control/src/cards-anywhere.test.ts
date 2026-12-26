@@ -822,6 +822,28 @@ describe("a request that ended after its worker had sent a file", () => {
     expect(told.match(/has waited for the owner/gu)).toHaveLength(1);
     expect(await tell(desk, "Thanks")).not.toContain("attach");
   });
+
+  test.each(["the card waits", "the call is under way"])(
+    "that failed while %s: elsewhere she hears what came of it later, once",
+    async (when) => {
+      const { tell, ended, work, desk, table, card } = await failsWhile("Ana");
+      const answer = work.holdAnswers();
+      if (when === "the call is under way") {
+        desk.approve(card);
+        await until(() => work.received.length > 0);
+      }
+      const early = await tell(table);
+      expect(early).toContain("The work ended before you had finished it.");
+      expect(early).not.toMatch(SENT);
+      if (when === "the call is under way") expect(early).toContain("The call is under way.");
+      else desk.approve(card);
+      expect(await tell(table, "And now?")).not.toContain("Send this file");
+      answer();
+      await ended();
+      expect((await tell(table, "Now?")).match(SENT)).toHaveLength(1);
+      expect(await tell(table, "Thanks")).not.toContain("attach");
+    },
+  );
 });
 
 describe("a draft of another device", () => {

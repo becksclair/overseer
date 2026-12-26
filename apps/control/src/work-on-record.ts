@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { areNamed, joinSources, type Sources } from "@overseer/protocol";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { scrubPointerText } from "./context-pointers.ts";
-import { tableExists } from "./main-conversation.ts";
+import { EVENT_TASK, tableExists } from "./main-conversation.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { helperWorkSources, recordedSources } from "./source-labels.ts";
 import { workerCardText } from "./worker-results.ts";
@@ -104,6 +104,15 @@ const WAS_APPROVED: ReadonlySet<WorkerCard["state"]> = new Set([
   "unreadable",
   "unknown",
 ]);
+
+/** Whether a worker is still at the request of an event, also once that has ended. */
+export const IS_WORKED_ON = (database: Database, event: string) =>
+  tableExists(database, "brain_worker_runs")
+    ? `(${event}.session_id, ${EVENT_TASK(event)}) IN (
+        SELECT r.voice_session_id, r.task_id
+        FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
+        WHERE r.finished_at IS NULL AND s.status = 'running')`
+    : "0";
 
 /** What came of the other cards that the owner approved, which Overseer keeps itself. */
 function doneByOverseer(database: Database, sessionId: string, taskId: string, isNamed: boolean) {
