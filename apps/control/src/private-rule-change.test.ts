@@ -272,18 +272,23 @@ test.each([
 ])("a request with an addition, %s", async (_, isRequestShown, isAdditionShown) => {
   const on = await atTheRoaster();
   await openCall(on.runtime, MAC, on.mac.socket.epoch);
-  const goOn = on.keepBusy();
-  // With the addition she has to look at the rules again.
-  const steps: Step[] = [SEARCHES, ["list_standing_instructions"], ...on.does.update()];
+  let goOn: (() => void) | undefined;
+  const steps: Step[] = [
+    SEARCHES,
+    // Not started, because by then the addition is there to be read first.
+    () => {
+      goOn = on.keepBusy();
+      return ["list_standing_instructions"];
+    },
+    ...on.does.update(),
+  ];
   const asked = on.speaks("line-1", NEWS, steps, isRequestShown);
-  await until(() => on.requests.length === 1);
+  // By then she has read the page.
+  await until(() => goOn !== undefined);
   const addition = on.says("line-1", "And their opening hours.", isAdditionShown);
-  const added = on.runtime.handleOpenAiFunctionCall({ ...addition, name: "steer_operator" });
-  await until(
-    () => !!on.ledger.delegationSteerForProviderCall(MAC, "line-1", addition.providerCallId),
-  );
-  goOn();
-  await Promise.all([asked, added]);
+  await on.runtime.handleOpenAiFunctionCall({ ...addition, name: "steer_operator" });
+  goOn!();
+  expect((await asked).at(-1)!.text).toContain(SAVES_MARLIN);
   const isShown = isRequestShown && isAdditionShown;
   expect(on.judged).toHaveLength(isShown ? 1 : 0);
   expect(on.rules()).toEqual([isShown ? MARLIN : HERON]);
