@@ -63,6 +63,8 @@ async function call(
     mayBegin?: () => boolean;
     /** Whether they are free to hear more than a reply, once one is due. */
     mayAdd?: (asked: Asked) => boolean;
+    /** Whether they are ending the call with what they are finishing to say. */
+    isLeaving?: (asked: Asked) => boolean;
     /** Which turn of what the judge read a result proves wrong. */
     corrects?: (result: string, asked: Asked) => number | undefined;
     /** The turns that the judge cannot rule out for that. */
@@ -83,6 +85,7 @@ async function call(
     channel,
     mayBegin = () => true,
     mayAdd,
+    isLeaving,
     corrects,
     mayCorrect,
     answersRequest,
@@ -103,6 +106,8 @@ async function call(
     classify: async () => "none",
     judgeOpenTurn: async () => false,
     judgeHeard: async (input) => {
+      // Whether they are leaving is asked at every turn, and changes nothing if they are not.
+      if (input.isReplyDue && !mayAdd && !isLeaving) return { verdicts: [], mayBegin: false };
       asked.push(input);
       const said = await Promise.all(read(input).map((result) => heard(result, input)));
       // It goes by the last turn that is new to it, one of hers if there is any.
@@ -126,7 +131,10 @@ async function call(
         isInPart: input.results.map(({ text }) => isInPart?.(text, input) === true),
         readings: said.map(() => ({ closed: 0.2 })),
         mayBegin: input.isSilent && mayBegin(),
-        ...(input.isReplyDue && { mayAdd: mayAdd?.(input) === true }),
+        ...(input.isReplyDue && {
+          mayAdd: mayAdd?.(input) ?? true,
+          isLeaving: isLeaving?.(input) === true,
+        }),
       };
     },
     onFunctionCall: async () => {},
@@ -1074,9 +1082,8 @@ test("one that stays open is with her again after twelve turns, then after twice
   const isLate = c.notes().map((note) => note.includes("nothing hurries it"));
   expect(isLate).toEqual([false, false, false, true, true, true]);
   expect(c.lastNotes()).toEqual([]);
-  // The judge has looked each time, so it is known until the end that they have not heard it. At the
-  // third it also looked once they had finished.
-  expect(c.asked).toHaveLength(91);
+  // The judge has looked each time, so it is known until the end that they have not heard it.
+  expect(c.asked).toHaveLength(90);
   expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
 });
 
@@ -2281,7 +2288,7 @@ test("the log keeps the time of a judgement and says what prompted it", async ()
   c.owner(30_000, 31_000, "Hello?");
   await longSilence();
   const judged = noted.filter(({ type }) => type === "unheard");
-  expect(judged.map(({ moment }) => moment)).toEqual(["turn", "silence"]);
+  expect(judged.map(({ moment }) => moment)).toEqual(["turn", "leaving", "silence"]);
   // The log gives each event these itself, and a field of the same name would replace them.
   for (const own of ["at", "t", "run", "seq", "v"])
     expect(noted.filter((event) => own in event)).toEqual([]);
@@ -2613,7 +2620,7 @@ describe("an answer that she has passed over twice", () => {
     const c = await passedOverTwice();
     await c.speak(2, 1);
     expect(c.contents("thinking").join()).not.toContain("to choose from");
-    expect(c.asked.map(({ isReplyDue }) => isReplyDue)).toEqual([...Array(3), true]);
+    expect(c.asked.at(-1)!.isReplyDue).toBe(true);
     expect(c.cues()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
     await c.speak(3, 6);
     expect(c.cues()).toHaveLength(1);
@@ -3032,6 +3039,90 @@ describe("only a turn that says it settles an answer", () => {
     await longSilence();
     // One in the reply to them, and one in the silence for what came later.
     expect(c.cues().map((text) => text.includes(ROSES))).toEqual([false, true]);
+  });
+});
+
+describe("as they are leaving", () => {
+  const BYE = "That's all I need. Bye!";
+  const isLeaving = (asked: Asked) => finishes(asked, BYE);
+  /** An answer came in just before they said goodbye. */
+  async function goodbye(
+    heard: Parameters<typeof call>[0] = () => "awaited",
+    options: Parameters<typeof call>[1] = {},
+    input: Parameters<Awaited<ReturnType<typeof call>>["result"]>[2] = {},
+  ) {
+    const c = await call(heard, { isLeaving, ...options });
+    await c.result(TULIPS, 1_000, input);
+    c.she(1_100, 1_500, "One moment.");
+    c.owner(2_000, 3_000, BYE);
+    await turnEnds();
+    return c;
+  }
+
+  test("what is surely open is given to her to say at once, and only then", async () => {
+    const c = await goodbye();
+    expect(counts(c)).toEqual([1, 0, 1]);
+    // They stay a little, and no silence is broken for it again.
+    await exchange(c, 10, BYE);
+    await longSilence();
+    expect(c.cues()).toHaveLength(1);
+  });
+
+  test("it is as before if they are not", async () => {
+    const c = await goodbye(undefined, { isLeaving: () => false, mayAdd: () => true });
+    expect(counts(c)).toEqual([1, 0, 0]);
+    // What was read only for that is read again.
+    await exchange(c, 10, "One more thing.");
+    expect(c.asked.map(({ unread }) => unread)).toEqual([[[0]], [[1]], [[1]], [[2]]]);
+  });
+
+  test("words that only seem to settle it settle nothing while they stay", async () => {
+    const c = await goodbye((_, { isReplyDue }) => (isReplyDue ? "told" : "awaited"), {
+      isLeaving: () => false,
+    });
+    expect(c.asked).toHaveLength(2);
+    expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+  });
+
+  test("it is not even asked for one that is unclear", async () => {
+    const c = await goodbye(() => "unclear");
+    expect(c.asked.map(({ isReplyDue }) => isReplyDue)).toEqual([undefined]);
+  });
+
+  test("several come with one cue, also that something was done", async () => {
+    const c = await call((text) => (text === ROSES ? "done" : "awaited"), { isLeaving });
+    for (const result of [TULIPS, ROSES]) await c.result(result, 1_000);
+    await exchange(c, 2, BYE);
+    expect(c.cues()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+    expect(c.notes().at(-1)).toContain(`“${ROSES}”`);
+  });
+
+  test.each([
+    ["is unclear", () => "unclear" as const, {}, {}],
+    ["is only a courtesy", () => "minor" as const, {}, {}],
+    ["was settled by these words", by(BYE), {}, {}],
+    ["is not for them to hear", () => "awaited" as const, {}, { notesToHer: [TULIPS] }],
+    [
+      "is kept out",
+      () => "awaited" as const,
+      {},
+      { sources: "kept-out" as const, request: "the door code" },
+    ],
+    ["is not what they want now", () => "awaited" as const, { mayAdd: () => false }, {}],
+  ])("what %s is no last word", async (_, heard, options, input) => {
+    const c = await goodbye(heard, options, input);
+    expect(c.contents("commentary")).toHaveLength(1);
+  });
+
+  test("she is not interrupted in her goodbye", async () => {
+    const c = await call(() => "awaited", { isLeaving });
+    await c.result(TULIPS, 1_000);
+    c.owner(2_000, 3_000, BYE);
+    await verdict();
+    c.she(3_100, 3_600, "Bye!");
+    await turnEnds();
+    await turnEnds();
+    expect(c.contents("commentary")).toHaveLength(1);
   });
 });
 
@@ -3576,6 +3667,22 @@ test.each([
   // What she had asked them does not matter, because they have replied to it.
   expect(names).toHaveLength(3);
 });
+
+test.each([
+  ["they stay", { not_kept: 0.6, leaving: 0.4, kept: 0 }, true, false],
+  ["they are leaving", { leaving: 0.6, not_kept: 0.4, kept: 0 }, true, true],
+  ["something keeps them", { kept: 0.6, leaving: 0.4 }, false, false],
+])(
+  "the last chance for what is open is when they leave: %s",
+  async (_, kept, mayAdd, isLeaving) => {
+    const judged = await judge(() =>
+      Response.json({
+        answers: [...answers(0.1, 0.9), likely(kept)],
+      }),
+    )({ ...asked(TULIPS), isReplyDue: true });
+    expect(judged).toMatchObject({ mayAdd, isLeaving });
+  },
+);
 
 test("a silence is not broken when the judge left out whether they are free", async () => {
   const { mayBegin } = await judge(() => Response.json({ answers: answers(0.1, 0.9) }))({

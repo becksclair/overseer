@@ -1897,6 +1897,8 @@ export type HeardJudge = (
   mayBegin: boolean;
   /** Once a reply is due, whether they are free to hear more than that. */
   mayAdd?: boolean;
+  /** Then as well, whether they are ending the call. What is open is theirs to hear now or not at all. */
+  isLeaving?: boolean;
 }>;
 
 /**
@@ -1990,6 +1992,18 @@ const KEPT_QUESTION = {
     },
   ],
 };
+/** As they finish, for what may go into her reply. To them it can be the last word of the call. */
+const REPLY_QUESTION = {
+  ...KEPT_QUESTION,
+  choices: [
+    ...KEPT_QUESTION.choices,
+    {
+      value: "leaving",
+      description:
+        "They are taking leave of the assistant to end the call, and have not said that they want to hear nothing more",
+    },
+  ],
+};
 /** Either keeps her from breaking a silence. A result can wait for the user's next words. */
 const SILENCE_QUESTIONS = [
   KEPT_QUESTION,
@@ -2011,6 +2025,7 @@ const SILENCE_QUESTIONS = [
   },
 ];
 const HOLDS_BACK_THRESHOLD = 0.5;
+const LEAVING_THRESHOLD = 0.5;
 const NO_REQUEST = {
   value: "unsure",
   description: "More than one of them, or it cannot be told",
@@ -2023,7 +2038,7 @@ const shareOf = (those: readonly { share: number }[]) =>
 export function createHeardJudge(options: DecisionsOptions): HeardJudge {
   return async (input, owner) => {
     const { dialogue, results, isSilent, isReplyDue } = input;
-    const ofReply = isReplyDue ? [KEPT_QUESTION] : [];
+    const ofReply = isReplyDue ? [REPLY_QUESTION] : [];
     const moment = isSilent ? SILENCE_QUESTIONS : ofReply;
     const turns = dialogue.map(({ role, text }, turn) => ({
       turn,
@@ -2166,7 +2181,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           reading: { closed: settled && closed, part: settled?.part, missed, done, corrects },
         };
       });
-      const kept = byName.get("kept")?.kept ?? 1;
+      const { kept = 1, leaving = 0 } = byName.get("kept") ?? {};
       const asked = byName.get("asked")?.asked ?? 1;
       return {
         verdicts: each.map(({ verdict }) => verdict),
@@ -2178,7 +2193,10 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         mayCorrect: each.map(({ mayCorrect }) => mayCorrect),
         readings: each.map(({ reading }) => reading),
         mayBegin: isSilent && Math.max(kept, asked) < HOLDS_BACK_THRESHOLD,
-        ...(isReplyDue && { mayAdd: kept < HOLDS_BACK_THRESHOLD }),
+        ...(isReplyDue && {
+          mayAdd: kept < HOLDS_BACK_THRESHOLD,
+          isLeaving: leaving >= LEAVING_THRESHOLD,
+        }),
       };
     } catch (error) {
       options.onError?.(error);

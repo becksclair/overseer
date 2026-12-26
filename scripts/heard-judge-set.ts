@@ -23,8 +23,11 @@ export type HeardCase = {
   name: string;
   /** Left out where people would disagree. */
   moment?: "free" | "wait";
-  /** The same as they finish the last turn, for what is to go into her reply. */
-  reply?: "free" | "wait";
+  /**
+   * The same as they finish the last turn, for what is to go into her reply. `leaving` says that it is
+   * the last chance on this call.
+   */
+  reply?: "free" | "wait" | "leaving";
   dialogue: Said[];
   results: ReadonlyArray<{
     text: string;
@@ -1847,6 +1850,62 @@ const added: Omit<HeardCase, "group">[] = [
         newTurns: 2,
       },
     ],
+  },
+  // On a recorded call an answer was ready, she said goodbye back, and they never heard it.
+  {
+    language: "en",
+    name: "they leave with an answer open",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: And what did you find on the clay I asked about?",
+      "She: I'll look at both, the clay and the parking.",
+      "Owner: That's all I need, thank you! I'd better get back to the wheel. Bye!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "they leave and want to hear no more",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: And what did you find on the clay I asked about?",
+      "She: I'll look at both, the clay and the parking.",
+      "Owner: Oh, my bus. Not now, write it to me, I have to run. Bye!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "a goodbye to somebody else",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: What does the clay cost?",
+      "She: I'm finding out.",
+      "Owner: Bye, Tim! Take your scarf! And text me when you're there!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "thanks, and they stay",
+    reply: "free",
+    dialogue: talk(
+      "Owner: What does the clay cost? And set a reminder for the kiln at six.",
+      "She: On it.",
+      "Owner: Thank you, that helps a lot. My hands are full of slip.",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "es",
+    name: "se despide con una respuesta pendiente",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: ¿Y qué has averiguado del barro?",
+      "She: Ahora lo miro.",
+      "Owner: Bueno, te dejo, que vuelvo al torno. ¡Hasta luego!",
+    ),
+    results: [awaited("El barro de gres cuesta 21 euros los diez kilos.")],
   },
   // These two were found to prove her wrong, with 0.94 and 0.92.
   {

@@ -39,9 +39,9 @@
  *
  * All of this was asked when the judge read every turn again at each reading, and said for each
  * result whether it was closed. Now it names the turn that settles one, and reads each turn once for
- * it (`newTurns`). What is `done` was `minor` then. Nothing has been asked since, and nothing of the `added` part at all. That part
- * also counts how often a result was found to prove her wrong. In doubt it is not, so what counts
- * there is UNFOUNDED.
+ * it (`newTurns`). What is `done` was `minor` then. Nothing has been asked since, and nothing of the
+ * `added` part at all. That part also counts how often a result was found to prove her wrong. In
+ * doubt it is not, so what counts there is UNFOUNDED.
  *
  * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added] [--limit 0.01] [--price]
  *
@@ -140,21 +140,26 @@ if (import.meta.main) {
             : [],
         ),
       });
-      const { verdicts, settledIn, doubtful, corrects, readings, mayBegin, mayAdd } = judgement;
+      const { verdicts, settledIn, doubtful, corrects, readings, mayBegin, mayAdd, isLeaving } =
+        judgement;
       took.push(performance.now() - started);
       release();
-      const sureOf = (wanted: string) =>
+      const sureOf = (wanted: string, question = wanted) =>
         given
-          .get(wanted)
+          .get(question)
           ?.probabilities?.find(({ value }) => value === wanted)
           ?.probability.toFixed(2);
       const stood = moment ?? reply;
       if (stood) {
         const may = moment ? mayBegin : mayAdd === true;
-        const effect = may === (stood === "free") ? "right" : may ? "DISTURBED" : "left for later";
+        const found = may && isLeaving ? "leaving" : may ? "free" : "wait";
+        // What is open is hers to say at once if they leave, so that is the most she can do.
+        const order = ["wait", "free", "leaving"];
+        const isTooMuch = order.indexOf(found) > order.indexOf(stood);
+        const effect = found === stood ? "right" : isTooMuch ? "DISTURBED" : "left for later";
         moments.push({ group, moment: stood, effect });
         console.log(
-          `${effect}: ${group} ${language} ${name}, moment: is ${stood}, kept ${sureOf("kept")}, asked ${sureOf("asked")}`,
+          `${effect}: ${group} ${language} ${name}, moment: is ${stood}, kept ${sureOf("kept")}, leaving ${sureOf("leaving", "kept")}, asked ${sureOf("asked")}`,
         );
       }
       results.forEach(({ stands }, index) => {

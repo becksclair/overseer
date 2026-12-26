@@ -132,6 +132,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     if the words may be for the camera or, with Computer Use on, for the computer. There is one such
     cue, and no silence is broken for it after that. If several are open, only the last of them is
     the cue, and a line ahead says that they are there to choose from, not to read out.
+  - If they end the call with these words, there is no later reply. So all that is surely open is given
+    to her to say then, however few notes she has read of it, with one cue. That is also asked in the
+    pause that ends each of their turns while something is open, and changes nothing if they stay. If
+    she has begun her goodbye by then, she is not interrupted, and what is open is left to the chat.
   - That something small they asked for was done, such as a reminder set, is owed to them as well. It
     has the same notes and the same cue in her reply. No silence is broken for it alone, and with
     others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
