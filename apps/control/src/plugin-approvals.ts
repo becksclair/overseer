@@ -205,11 +205,20 @@ export const ONE_CLICK =
 
 /** The same for whoever has not got the approval: a helper, or the operator while a helper has it. */
 export const NOT_YOUR_CLICK =
-  "The owner already approved this order in this request, but for another job, and has added nothing since, so they were not asked again. That approval is for one click of that job and not for you. The order may have gone through, so find out what came of it. If that job has not made the click, it can hand the approval over.";
+  "The owner already approved this order in this request, but for another job, and has added nothing since, so they were not asked again. That approval is for one click of that job and not for you. The order may have gone through, so find out what came of it.";
+const CAN_BE_HANDED = " If that job has not made the click, it can hand the approval over, once.";
+const WAS_HANDED =
+  " It was handed over to that job, and an approval is handed over only once. If the click was not made, tell the owner, and ask again when they have answered.";
 
 /** For whoever asks for it in other words. Only a reader can tell whether it is the same order. */
 const inOtherWords = (shown: string) =>
   ` That question was:\n\n${shown}\n\nIf yours is the same order in other words, do not ask again. If it is another one, for example with another item or delivery, ask again and say in \`changed\` what is different.`;
+
+/** For whoever was handed the click and says that something changed before seeing what was approved. */
+export const COMPARE_FIRST =
+  "The owner approved an order from this shop at this total in this request, and its one click was handed over to you, so they were not asked again yet.";
+const compared = (shown: string) =>
+  `${COMPARE_FIRST} They approved:\n\n${shown}\n\nIf yours is the same order, ask again without \`changed\`, and you get that approval. If anything is different, ask again and say in \`changed\` what it is. The owner is asked about it then.`;
 
 /**
  * How far word of a card has got on the call that is up, if there is one that was to have it.
@@ -361,13 +370,16 @@ type Acted = {
   /** Only for the last click of a purchase. */
   purchase?: {
     order: PurchaseOrder;
-    /** The order as the card showed it. */
+    /** The order as the card showed it, which stays what was approved. */
     shown: string;
     approvalId: string | undefined;
     /** The helper whose click it is, or else it is the operator's. */
     worker: string | undefined;
-    /** It was handed over, and who has it now has not asked for it yet. */
-    isHanded?: boolean;
+    /**
+     * Only once it was handed over, which can be done one time: whether who has it now is yet to
+     * ask for it, was given it, or has gone on to ask about another order, which ends it.
+     */
+    handed?: "waits" | "given" | "over";
     /** Who knows what the owner was asked, and so can say that another question is not the same. */
     knownTo: Set<string | undefined>;
   };
@@ -844,7 +856,7 @@ export class PluginApprovals {
       const to = message ? recipients(message) : purchase && purchaseName(purchase);
       const matches = matchesOf(subject, message, toolArgs);
       const own = [...matches, fingerprint({ args: toolArgs })];
-      const record = (state: "approved" | "declined", approvalId: string | undefined) => {
+      const record = (state: "approved" | "declined", card: PluginMcpApproval | undefined) => {
         if (tool.annotations?.readOnlyHint === true) return;
         const call: Acted = {
           plugin,
@@ -854,8 +866,8 @@ export class PluginApprovals {
           ...(purchase && {
             purchase: {
               order: purchase,
-              shown: purchase.shown,
-              approvalId,
+              shown: card?.args.summary ?? "",
+              approvalId: card?.approvalId,
               worker: purchase.worker,
               knownTo: new Set([purchase.worker]),
             },
@@ -865,14 +877,14 @@ export class PluginApprovals {
         acted.add(call);
         if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
-      const settle = (outcome: PluginApprovalOutcome, approvalId?: string) => {
+      const settle = (outcome: PluginApprovalOutcome, card?: PluginMcpApproval) => {
         const approved = outcome === "approved";
-        if (outcome === "approved" || outcome === "declined") record(outcome, approvalId);
+        if (outcome === "approved" || outcome === "declined") record(outcome, card);
         if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
             outcome,
-            ...(approvalId && { approvalId }),
+            ...(card && { approvalId: card.approvalId }),
             ...(to && { to }),
             says:
               outcome !== "approved"
@@ -901,23 +913,24 @@ export class PluginApprovals {
           return settle(came);
       }
       const purchases = purchase ? acted.all().filter(({ what }) => what.purchase) : [];
-      const alike = purchases.filter(({ what }) => mayBeSameOrder(what.purchase!.order, purchase!));
+      const alike = purchases.filter(({ what: { purchase: click } }) => {
+        return click!.handed !== "over" && mayBeSameOrder(click!.order, purchase!);
+      });
       // Two orders can cost the same. The click that waits for who asks comes before any other.
       const last =
         alike.findLast(({ what: { purchase: click } }) => {
-          return click!.isHanded && click!.worker === purchase!.worker;
+          return click!.handed === "waits" && click!.worker === purchase!.worker;
         }) ??
         alike.findLast(({ what }) => shareOne(what.matches, own)) ??
         alike.at(-1);
       if (last && !last.hasOwnerAdded && valid()) {
-        const { state, matches: asked } = last.what;
+        const { state, matches: approved } = last.what;
         const click = last.what.purchase!;
         const isTheirs = click.worker === purchase!.worker;
-        if (state === "approved" && isTheirs && click.isHanded) {
-          click.isHanded = false;
-          // In its own words too, it is the same question from now on.
-          last.what.matches = [...asked, ...own];
-          click.knownTo.add(click.worker);
+        const hasSeenIt = click.knownTo.has(purchase!.worker);
+        click.knownTo.add(purchase!.worker);
+        if (isTheirs && click.handed === "waits" && !purchase!.isChanged) {
+          click.handed = "given";
           answered?.({
             outcome: "approved",
             ...(click.approvalId && { approvalId: click.approvalId }),
@@ -926,15 +939,19 @@ export class PluginApprovals {
           });
           return true;
         }
-        const isReworded = !shareOne(asked, own);
-        if (!isReworded || !purchase!.isChanged || !click.knownTo.has(purchase!.worker)) {
-          const approved = isTheirs ? ONE_CLICK : NOT_YOUR_CLICK;
-          const why = state === "declined" ? refusals.declined : approved;
-          refuse?.(isReworded ? why + inOtherWords(click.shown) : why);
-          click.knownTo.add(purchase!.worker);
+        const isReworded = !shareOne(approved, own);
+        if (!isReworded || !purchase!.isChanged || !hasSeenIt) {
+          const notTheirs = NOT_YOUR_CLICK + (click.handed ? WAS_HANDED : CAN_BE_HANDED);
+          const why = state === "declined" ? refusals.declined : isTheirs ? ONE_CLICK : notTheirs;
+          if (isTheirs && click.handed === "waits") refuse?.(compared(click.shown));
+          else refuse?.(isReworded ? why + inOtherWords(click.shown) : why);
           return false;
         }
       }
+      // A click that was handed over ends once who has it asks about another order.
+      for (const { what } of purchases)
+        if (what.purchase!.handed && what.purchase!.worker === purchase!.worker)
+          what.purchase!.handed = "over";
       const same = purchase
         ? undefined
         : madeEarlier({ plugin, server, tool }).findLast(({ what }) => shareOne(what.matches, own));
@@ -1148,7 +1165,7 @@ export class PluginApprovals {
         refresh();
         report("waiting");
       });
-      const isApproved = settle(outcome, candidate.approvalId);
+      const isApproved = settle(outcome, candidate);
       if (openOrder) this.#openOrders.delete(openOrder);
       answer.resolve(outcome);
       return isApproved;
@@ -1165,11 +1182,12 @@ export class PluginApprovals {
         if (held.hasOwnerAdded)
           return "The owner has said something since that approval, so it cannot be handed over. Ask them again.";
         const click = held.what.purchase!;
-        if (click.worker === to) return;
+        if (click.handed)
+          return "That approval was handed over before, which can be done only once. Its click is for the job that got it then, and for no other.";
         if (click.worker !== from)
-          return "That approval is another job's by now. Only that job can hand it over.";
+          return "That approval is another job's. Only that job can hand it over.";
         click.worker = to;
-        click.isHanded = true;
+        click.handed = "waits";
       },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown> }) {
         const calls = madeEarlier(call);

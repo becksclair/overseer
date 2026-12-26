@@ -223,10 +223,11 @@ describe("a purchase", () => {
     expect(at.cards()).toBe(2);
   });
 
-  test("cannot be handed over once the owner has said something new", async () => {
+  test("can be handed over only by whom the owner answered, and before they say something new", async () => {
     const at = await request("full_access");
     const bought = await at.asksToBuy();
     const approvalId = JSON.stringify(bought).match(/daemon:plugin:[\w-]+/u)![0];
+    expect(at.handOver({ approvalId, from: "helper" })).toContain("another job's");
     at.ownerAdds();
     expect(at.handOver({ approvalId, to: "helper" })).toContain("Ask them again");
   });

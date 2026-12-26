@@ -408,9 +408,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
   /**
    * Overseer's own question before the last click of a purchase. An approval is good for one click,
    * which Overseer cannot see, and only for whose it is: `worker` is a helper, or else the operator.
-   * `shown` is the order as the card has it, and `isChanged` says that who asks calls it another one.
+   * `isChanged` says that who asks calls it another order than the last one.
    */
-  purchase?: PurchaseOrder & { shown: string; isChanged: boolean; worker?: string };
+  purchase?: PurchaseOrder & { isChanged: boolean; worker?: string };
   /**
    * What the plugin's review reads for the card: the saved draft, or whatever else the action is
    * about, without the version of it. For the host to know a later try by, never for a model.
@@ -447,9 +447,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
    */
   forThisRun?: (() => PortableMcpCallAuthorization) | undefined;
   /**
-   * Gives the one click of an approved purchase to another job of the same request. Only whose it is
-   * can, because nobody else knows that the click was not made. Without `from` or `to` that is the
-   * operator. Returns why it cannot be done.
+   * Gives the one click of an approved purchase to another job of the same request, once. Only the
+   * job that the owner answered can, because nobody else knows that the click was not made. Without
+   * `from` or `to` that is the operator. Returns why it cannot be done.
    */
   handOver?:
     | ((purchase: { approvalId: string; from?: string; to?: string }) => string | undefined)

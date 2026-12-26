@@ -165,7 +165,7 @@ const handOverSchema = z
   .min(1)
   .optional()
   .describe(
-    `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. The click is the worker's then and no longer yours. Never if you have made it, or cannot tell.`,
+    `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click: after a click there is nothing to hand over, and never do it if you cannot tell. It can be done once, and the click is only that worker's then.`,
   );
 
 const spawnAgentArgsSchema = z.strictObject({
@@ -2609,11 +2609,13 @@ export class BrainSubagentCoordinator {
         : withReportTool(this.#reads(live), (report, read) => {
             if (live.activeAbort !== abort || live.closing) return "This turn is over.";
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
-            const kept =
-              approvalId && live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId });
-            if (kept) return kept;
             // The instruction may repeat what its task had read.
-            return this.results.file(runId, result, joinSources([read, ...this.#instructed(live)]));
+            const sources = joinSources([read, ...this.#instructed(live)]);
+            return this.results.file(runId, result, sources, () =>
+              approvalId
+                ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
+                : undefined,
+            );
           });
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
     this.#notifyChanged(live.voiceSessionId);

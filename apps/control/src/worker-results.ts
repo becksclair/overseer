@@ -73,7 +73,7 @@ export const workerReportSchema = z
       .min(1)
       .optional()
       .describe(
-        `Only to give back the click of an approved purchase that you have not made: the ID of that approval, from ${PURCHASE_CARD_TOOL}.`,
+        `Only to hand the main Brain the click of a purchase that the owner approved when you asked: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click. After a click there is nothing to hand over. It can be done once, so not with a click that was handed over to you.`,
       ),
   })
   .refine(({ outcome, reference }) => outcome !== "answered" || reference, {
@@ -506,9 +506,15 @@ export class WorkerResultStore {
 
   /**
    * Files what the worker concluded, with what it drew on. Whoever reads the one gets the other.
-   * Returns why not when it belongs to another project.
+   * Returns why not when it belongs to another project. `alsoDoes` is what the report does besides,
+   * only if it is filed, and it is not filed if that is refused.
    */
-  file(seq: number, report: WorkerReport, sources: Sources): string | undefined {
+  file(
+    seq: number,
+    report: WorkerReport,
+    sources: Sources,
+    alsoDoes?: () => string | undefined,
+  ): string | undefined {
     const run = this.#db()
       .query<Pick<RunRow, "state" | "project" | "asked_revision">, [number]>(
         "SELECT state, project, asked_revision FROM brain_worker_runs WHERE seq = ?",
@@ -518,6 +524,8 @@ export class WorkerResultStore {
     const { source } = report;
     if (source && run.project && source.project !== run.project)
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
+    const refused = alsoDoes?.();
+    if (refused) return refused;
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, decision = ?, reference = ?, uncertain = ?,
          sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,

@@ -229,7 +229,6 @@ test("the click that an approval was for is still known after a restart, and tha
     purchase: {
       shop: "Paper & Twine",
       price: "EUR 23.40",
-      shown: "",
       isChanged: false,
     },
   });

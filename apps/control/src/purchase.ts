@@ -7,7 +7,7 @@
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { aboutCall } from "./action-review.ts";
-import { NOT_YOUR_CLICK, ONE_CLICK } from "./plugin-approvals.ts";
+import { COMPARE_FIRST, NOT_YOUR_CLICK, ONE_CLICK } from "./plugin-approvals.ts";
 import type { OwnerAnswer, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import { decodeHtmlEntities } from "./public-web-verify.ts";
@@ -68,7 +68,7 @@ export const askToBuyTool = {
   description: `Ask the owner before a purchase on their computer or in a browser. ${purchaseRule} It shows them a card, waits for their answer and buys nothing itself. Only the card can approve it, a yes in the conversation cannot.`,
   inputSchema: schema,
   validateRawArguments: true as const,
-  withoutSecrets: withoutCardNumbers,
+  withoutSecrets: (args: unknown) => withoutCardNumbers(asCharacters(args)),
 };
 
 /** Goes where the number of a card was. A question with it in is refused. */
@@ -124,10 +124,10 @@ function withoutCardNumbers(value: unknown): unknown {
 }
 
 /** A page can write "&amp;" for "&", and the owner reads what the shop calls itself. */
-const asCharacters = <T>(value: T): T =>
-  JSON.parse(JSON.stringify(value), (_, part: unknown) =>
+const asCharacters = (args: unknown): unknown =>
+  JSON.parse(JSON.stringify(args ?? null), (_, part: unknown) =>
     typeof part === "string" ? decodeHtmlEntities(part) : part,
-  ) as T;
+  );
 
 function money(total: number, currency: string): string {
   const shown = new Intl.NumberFormat("en-GB", {
@@ -152,7 +152,7 @@ const handed = (
 
 ${shown}
 
-Look at the page again and compare all of it, the delivery too. If it is the same and that click was not made yet, make it once. If you made it already, or cannot tell, do not click again. If anything differs, do not click: ask again and say in \`changed\` what is different. Afterwards, look for the confirmation. ${UNSURE} This approval is used up with that click. It also ends with this request and if Overseer restarts.`;
+Look at the page again and compare all of it, the delivery too. If it is the same and that click was not made yet, make it once. If you made it already, or cannot tell, do not click again. If anything differs, do not click: ask again and say in \`changed\` what is different, which ends this approval. Afterwards, look for the confirmation. ${UNSURE} This approval is used up with that click. It is for you alone and cannot be handed over again. It also ends with this request and if Overseer restarts.`;
 
 /** How to give the click to the job that is to make it. */
 function handOverRule(approvalId: string | undefined, worker: string | undefined) {
@@ -161,7 +161,7 @@ function handOverRule(approvalId: string | undefined, worker: string | undefined
   const [whom, tool] = worker
     ? ["the main Brain", "report_result"]
     : ["a plugin worker", "send_input or spawn_agent"];
-  return `${alone} If ${whom} is to make that click and you have not made it, hand it over with ${HAND_OVER_FIELD}: "${approvalId}" in ${tool}. It is not yours any more then. Never pass it on in any other way, or to a coding job.`;
+  return `${alone} If ${whom} is to make that click, hand it over with ${HAND_OVER_FIELD}: "${approvalId}" in ${tool}. That says that you have not made it, and after a click there is nothing to hand over. It can be done once, and the click is not yours any more then. Never pass it on in any other way, or to a coding job.`;
 }
 
 /** For a worker that is given the click, next to what it is told to do. */
@@ -199,14 +199,13 @@ export async function askToBuy(
   signal: AbortSignal | undefined,
   worker?: string,
 ): Promise<PurchaseAnswer> {
-  if (JSON.stringify(withoutCardNumbers(args))?.includes(CARD_NUMBER))
+  const read = asCharacters(args);
+  if (JSON.stringify(withoutCardNumbers(read)).includes(CARD_NUMBER))
     return unasked("Leave out the number of the card and ask again.");
-  const parsed = schema.safeParse(args);
+  const parsed = schema.safeParse(read);
   if (!parsed.success) return unasked(z.prettifyError(parsed.error));
   // Why it asks again does not make it another purchase.
-  const { changed, ...order } = asCharacters(parsed.data);
-  if (JSON.stringify(withoutCardNumbers(order)).includes(CARD_NUMBER))
-    return unasked("Leave out the number of the card and ask again.");
+  const { changed, ...order } = parsed.data;
   const { shop, items, total, currency, delivery, pay_with, commits_to } = order;
   const price = money(total, currency);
   const lines = {
@@ -219,7 +218,6 @@ export async function askToBuy(
     ...(changed && { "Since the last question": changed }),
   };
   const details = aboutCall(Object.keys(order), lines);
-  const { "Since the last question": _, ...shown } = lines;
   let answer: OwnerAnswer | undefined;
   let reason = "No approval card can be shown for it.";
   const isApproved = await authorize?.({
@@ -234,11 +232,9 @@ export async function askToBuy(
     arguments: { ...order, items: inOneOrder(items) },
     isOwnTool: true,
     purchase: {
-      shop,
+      // As the card has it, without what could be a sign-in code.
+      shop: details?.details.find(({ label }) => label === "Shop")?.value ?? shop,
       price,
-      shown: Object.entries(shown)
-        .map(([label, value]) => `${label}: ${value}`)
-        .join("\n"),
       isChanged: changed !== undefined,
       ...(worker && { worker }),
     },
@@ -251,9 +247,12 @@ export async function askToBuy(
   });
   if (isApproved) {
     const { approvalId, handedOver } = answer ?? {};
-    const says = handedOver === undefined ? APPROVED : handed(handedOver);
-    return { kind: "approved", clicks: 1, says: says + handOverRule(approvalId, worker) };
+    const says =
+      handedOver === undefined ? APPROVED + handOverRule(approvalId, worker) : handed(handedOver);
+    return { kind: "approved", clicks: 1, says };
   }
+  if (reason.startsWith(COMPARE_FIRST))
+    return { kind: "denied", reason: `${reason} Do not make that click before that.` };
   // Only here an order may already be on its way.
   if (reason.startsWith(ONE_CLICK)) return { kind: "denied", reason: `${reason} ${UNSURE}` };
   if (reason.startsWith(NOT_YOUR_CLICK)) return { kind: "denied", reason: `${reason} ${LEAVE_IT}` };

@@ -121,9 +121,13 @@ describe("what she asks", () => {
     ]);
     expect(asked[0]!.purchase!.shop).toBe("Paper & Twine");
     // Written like that, the number of a card stays off the screen too.
-    const hidden = await put({ ...ORDER, pay_with: "&#52;242 4242 4242 4242" });
-    expect(hidden.asked).toEqual([]);
-    expect(hidden.result).toMatchObject({ reason: expect.stringContaining("number") });
+    for (const field of ["pay_with", "changed"]) {
+      const written = { ...ORDER, [field]: "&#52;242 4242 4242 4242" };
+      const { asked: shown, result } = await put(written);
+      expect(shown).toEqual([]);
+      expect(result).toMatchObject({ reason: expect.stringContaining("number") });
+      expect(JSON.stringify(askToBuyTool.withoutSecrets(written))).not.toContain("4242");
+    }
   });
 
   test("keeps nothing of a card number, wherever it stands", () => {
@@ -468,7 +472,6 @@ const REWORDED = {
   ],
   delivery: "Standard, on Tuesday",
   pay_with: "the card on file",
-  changed: "This is the first question.",
 };
 const WITH_SITE = { ...ORDER, shop: "Paper & Twine, paper-and-twine.example" };
 const approvals = (text: string) => text.match(/daemon:plugin:[\w-]+/gu)!;
@@ -485,13 +488,9 @@ describe("she and a helper", () => {
     const { shop, work, mac, answers, askWith, buys } = await shopping();
     work.helpWith(async (tools) => {
       const bought = await buys(tools, REWORDED);
-      // The same in its own words, whatever it says of it, and once more with another address.
+      // The same in its own words, and once more with another address.
       await askWith(tools, REWORDED);
-      await askWith(tools, {
-        ...REWORDED,
-        delivery: "To the office" as string,
-        changed: undefined,
-      });
+      await askWith(tools, { ...REWORDED, delivery: "To the office" });
       return bought;
     });
     const desk = await mac();
@@ -604,7 +603,10 @@ describe("she and a helper", () => {
 
   test("ask again if the total is another one by the time of the click", async () => {
     const { shop, work, mac, buys } = await shopping();
-    work.helpWith((tools) => buys(tools, { ...REWORDED, total: 27.9 }));
+    work.helpWith(async (tools) => {
+      await buys(tools, { ...REWORDED, total: 27.9 });
+      return buys(tools, REWORDED);
+    });
     const desk = await mac();
     const said = desk.say("buy", "Order two blue notebooks", [], [ASKS, handing, "answers"]);
     const first = await desk.card();
@@ -612,6 +614,11 @@ describe("she and a helper", () => {
     const second = await desk.card(first);
     expect(shownOn(desk, second).args.summary).toContain("EUR 27.90");
     desk.approve(second, "deny");
+    // The approval of the first total ended with that question, also if the page goes back to it.
+    const third = await desk.card(second);
+    expect(shownOn(desk, third).args.summary).toContain("EUR 23.40");
+    expect(shownOn(desk, third).reason).toContain("You already approved EUR 23.40");
+    desk.approve(third, "deny");
     await said;
     expect(shop.orders).toBe(0);
   });
@@ -633,6 +640,12 @@ describe("she and a helper", () => {
       expect(await tools.invoke("report_result", wrong, { toolCallId: "wrong" })).toMatchObject({
         reason: expect.stringContaining("no approval of a purchase"),
       });
+      // A report that is not filed hands nothing over: the click is still the helper's.
+      const elsewhere = { ...report, source: { project: "beta", revision: "1" } };
+      expect(
+        await tools.invoke("report_result", elsewhere, { toolCallId: "elsewhere" }),
+      ).toMatchObject({ reason: expect.stringContaining('about project "alpha"') });
+      await askWith(tools, WITH_SITE);
       expect(await tools.invoke("report_result", report, { toolCallId: "report" })).toEqual({
         filed: true,
       });
@@ -644,13 +657,18 @@ describe("she and a helper", () => {
       "buy",
       "Order two blue notebooks",
       [],
-      [spawn(), [PURCHASE_CARD_TOOL, { ...ORDER, ...REWORDED }], "answers"],
+      [
+        spawn({ source: { project: "alpha", revision: "1" } }),
+        [PURCHASE_CARD_TOOL, { ...ORDER, ...REWORDED }],
+        "answers",
+      ],
     );
     desk.approve(await desk.card());
     const { text } = (await said).at(-1)!;
     expect(text.includes("handed over to you")).toBe(givesBack);
     expect(text.includes("not for you")).toBe(!givesBack);
-    expect(answers[1]!.reason!.includes("not for you")).toBe(givesBack);
+    expect(answers[1]!.reason).toContain("still stands");
+    expect(answers[2]!.reason!.includes("not for you")).toBe(givesBack);
     expect(countCards(desk)).toBe(1);
   });
 
@@ -710,33 +728,133 @@ describe("she and a helper", () => {
     expect(countCards(desk)).toBe(1);
   });
 
-  test("get one click between them, however often it is handed over", async () => {
-    const { shop, work, mac, answers, buys } = await shopping();
-    work.helpWith((tools) => buys(tools, REWORDED));
+  test.each([
+    ["item", "Red notebook", { items: RED.items }],
+    ["address", "To the office", { delivery: "To the office on Tuesday" }],
+    ["payment", "the company card", { pay_with: "the company card" }],
+  ])("have the owner asked about another %s at the same total", async (_, shown, other) => {
+    const { shop, work, mac, answers, askWith, buys } = await shopping();
+    const page = { ...WITH_SITE, ...other };
+    work.helpWith(async (tools) => {
+      // It is given what was approved, sees that the page has something else, and says so.
+      await askWith(tools, page);
+      const bought = await buys(tools, { ...page, changed: "The page has something else." });
+      await askWith(tools, WITH_SITE);
+      return bought;
+    });
     const desk = await mac();
+    const said = desk.say("buy", "Order two blue notebooks", [], [ASKS, handing, "answers"]);
+    const first = await desk.card();
+    desk.approve(first);
+    const second = await desk.card(first);
+    expect(shownOn(desk, second).args.summary).toContain(shown);
+    desk.approve(second, "deny");
+    await said;
+    expect(answers).toMatchObject([
+      { kind: "approved", says: expect.stringContaining("Delivery: By post on Tuesday") },
+      { kind: "denied", reason: expect.stringContaining("chose not to go ahead") },
+      // The first approval ended with the question about the other order.
+      { kind: "denied", reason: expect.stringContaining("chose not to go ahead") },
+    ]);
+    expect(shop.orders).toBe(0);
+    expect(countCards(desk)).toBe(2);
+  });
+
+  test("are shown what was approved before a change is believed", async () => {
+    const { shop, work, mac, answers, askWith, buys } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools, { ...REWORDED, changed: "Delivery went up before you were asked." });
+      return buys(tools, REWORDED);
+    });
+    const desk = await mac();
+    const said = desk.say("buy", "Order two blue notebooks", [], [ASKS, handing, "answers"]);
+    desk.approve(await desk.card());
+    await said;
+    expect(answers).toMatchObject([
+      { kind: "denied", reason: expect.stringContaining("Delivery: By post on Tuesday") },
+      { kind: "approved" },
+    ]);
+    expect(answers[0]!.reason).toContain("ask again without `changed`");
+    expect(answers[0]!.reason).not.toContain("Say that this was not bought");
+    expect(shop.orders).toBe(1);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("are told of the order just as the card shows it", async () => {
+    const { work, mac, answers, askWith } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools, REWORDED);
+      await askWith(tools, REWORDED);
+      return "Not clicked";
+    });
+    const desk = await mac();
+    const order = {
+      ...WITH_SITE,
+      shop: "Paper & Twine, https://paper-and-twine.example/?code=made-up-one",
+      delivery: "By post, https://post.example/?code=made-up-two&#10;Paid with: nothing",
+    };
+    const asks: Call = [PURCHASE_CARD_TOOL, order];
+    const said = desk.say("buy", "Order two blue notebooks", [], [asks, handing, "answers"]);
+    const card = shownOn(desk, await desk.card());
+    desk.approve(card);
+    await said;
+    expect(JSON.stringify(card)).not.toContain("made-up");
+    expect(answers).toHaveLength(2);
+    for (const { says, reason } of answers) {
+      expect(says ?? reason).toContain(card.args.summary!);
+      expect(says ?? reason).not.toContain("made-up");
+      expect(says ?? reason).not.toMatch(/^Paid with: nothing/mu);
+    }
+  });
+
+  test("get no second click if the helper gives it back after its own", async () => {
+    const { shop, work, mac, answers, buys } = await shopping();
+    const reports: unknown[] = [];
+    let approvalId = "";
+    work.helpWith(async (tools, given) => {
+      const bought = await buys(tools, REWORDED);
+      if (given.startsWith("Again")) return bought;
+      const report = {
+        outcome: "answered",
+        decision: "Ordered",
+        reference: "The last page",
+        purchase_approval: approvalId,
+      };
+      reports.push(await tools.invoke("report_result", report, { toolCallId: "report" }));
+      return bought;
+    });
+    const desk = await mac();
+    const again = { message: "Again" };
     const said = desk.say(
       "buy",
       "Order two blue notebooks",
       [],
       [
         ASKS,
-        handing,
+        (request) => {
+          approvalId = approvalIn(request);
+          return handing(request);
+        },
+        () => spawn({ ...again, purchase_approval: approvalId }),
+        spawn(again),
         (request) => [
           "send_input",
-          {
-            target: helperIn(request),
-            message: "Again",
-            purchase_approval: approvalIn(request),
-          },
+          { ...again, target: helperIn(request), purchase_approval: approvalId },
         ],
-        handing,
         "answers",
       ],
     );
     desk.approve(await desk.card());
     const requests = await said;
-    expect(answers.map(({ kind }) => kind)).toEqual(["approved", "denied"]);
-    expect(requests.at(-1)!.text).toContain("another job's by now");
+    expect(reports).toMatchObject([
+      { kind: "denied", reason: expect.stringContaining("handed over before") },
+    ]);
+    expect(requests.at(-3)!.text).toContain("handed over before");
+    expect(requests.at(-1)!.text).toContain("Not delivered. That approval was handed over before");
+    expect(answers).toMatchObject([
+      { kind: "approved" },
+      { kind: "denied", reason: expect.stringContaining("handed over only once") },
+    ]);
     expect(shop.orders).toBe(1);
     expect(countCards(desk)).toBe(1);
   });
