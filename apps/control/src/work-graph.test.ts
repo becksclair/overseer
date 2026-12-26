@@ -101,13 +101,13 @@ function createFixture() {
   };
   const sources: WorkGraphSources = {
     getThreadGeneration: () => state.threadGeneration,
-    getForegroundTask: () => state.foreground,
+    listForegroundTasks: () => (state.foreground ? [state.foreground] : []),
     listSubagents: () => state.subagents,
     listCodingThreads: () => state.codingThreads,
     listRoutineRuns: () => state.routineRuns,
     listPendingApprovals: () => state.approvals,
     listPendingDrafts: () => state.drafts,
-    getNodeReplStatus: () => state.nodeRepl,
+    listNodeRepls: () => (state.nodeRepl ? [state.nodeRepl] : []),
   };
   return { state, sources };
 }

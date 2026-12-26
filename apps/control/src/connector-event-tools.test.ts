@@ -145,7 +145,7 @@ async function createServiceHarness(
     portableRead: options.portableRead,
     deferredTools: options.deferredTools,
     isPhoneCallSession: options.isPhoneCallSession,
-    activeToolDispatch: () => activeScope,
+    activeToolDispatches: () => (activeScope ? [activeScope] : []),
   });
 
   const sessionId = "session-ce-tools";

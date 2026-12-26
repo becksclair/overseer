@@ -80,7 +80,7 @@ async function fixture(
     afterCommit(_, __, scope) {
       if (scope) active = scope;
     },
-    activeToolDispatch: () => active,
+    activeToolDispatches: () => (active ? [active] : []),
     codingWorkers: lane,
     judgeToolIntent: options.judge,
     ...(options.isAfterPrivate && { lastHiddenReply: () => ({}) }),

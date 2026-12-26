@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { roundTrip } from "@overseer/test-support";
+import { inBothLanes } from "./test-support.ts";
 import {
   workGraphChangedControlMessageSchema,
   workGraphSnapshotSchema,
@@ -67,16 +68,18 @@ test("/v1/work-graph, /v1/sessions/:id/work-graph, device auth boundary, and ses
   const projector = new WorkGraphProjector(
     {
       getThreadGeneration: () => 2,
-      getForegroundTask: (sid) =>
+      listForegroundTasks: (sid) =>
         sid === "sess-a" && activeTask
-          ? {
-              taskId: "task-1",
-              instruction: "Inspect invoices",
-              state: "running",
-              startedAt: "2026-12-18T00:00:00.000Z",
-              updatedAt: "2026-12-18T00:00:05.000Z",
-            }
-          : null,
+          ? [
+              {
+                taskId: "task-1",
+                instruction: "Inspect invoices",
+                state: "running",
+                startedAt: "2026-12-18T00:00:00.000Z",
+                updatedAt: "2026-12-18T00:00:05.000Z",
+              },
+            ]
+          : [],
       listSubagents: (sid) =>
         sid === "sess-a"
           ? [
@@ -264,10 +267,10 @@ test("bindOperatorTools wires deferred tool_search and gates node_repl strictly 
   const service = createControlService({
     ledger,
     port: 0,
-    nodeRepl: nodeReplStub,
+    nodeRepl: inBothLanes(nodeReplStub),
     deferredTools,
     prepareSession: async () => ({ commit() {}, rollback() {} }),
-    activeToolDispatch: () => activeScope,
+    activeToolDispatches: () => (activeScope ? [activeScope] : []),
     authenticate: (request) =>
       request.headers.get("authorization") === `Bearer ${ADMIN_TOKEN}` ? { kind: "admin" } : false,
   });

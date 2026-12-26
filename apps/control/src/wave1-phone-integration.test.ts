@@ -68,6 +68,7 @@ import {
 } from "./phone-runtime-fixture.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { until } from "@overseer/test-support";
+import { inBothLanes } from "./test-support.ts";
 
 const OWNER_NUMBER = "+34669910242";
 const PUBLIC_CALLER_NUMBER = "+34600111222";
@@ -530,7 +531,7 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
         },
       }),
     },
-    nodeRepl: {
+    nodeRepl: inBothLanes({
       available: true,
       bind: () => ({
         tools: [toolDefinition("node_repl")],
@@ -543,11 +544,11 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
         sessionId: "wave1",
         state: "idle",
         turnCount: 0,
-      })) as unknown as NonNullable<OperatorRuntimeOptions["nodeRepl"]>["getStatus"],
+      })) as unknown as NonNullable<OperatorRuntimeOptions["nodeRepl"]>["work"]["getStatus"],
       endTurn: async () => false,
       closeSession: async () => {},
       close: async () => {},
-    },
+    }),
     hindsight: {
       bind: (() => undefined) as unknown as NonNullable<
         OperatorRuntimeOptions["hindsight"]

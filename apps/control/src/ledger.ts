@@ -4461,10 +4461,13 @@ export class Ledger {
   }
 
   /** Throws if this Reset would be refused, now or once `endedTaskId` has ended. */
-  assertSessionResetAllowed(input: unknown, endedTaskId?: string): OperatorGeneration {
+  assertSessionResetAllowed(
+    input: unknown,
+    endedTaskIds: readonly string[] = [],
+  ): OperatorGeneration {
     const command = parseCommandEnvelope(input);
     if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
-    return this.transaction(() => this.assertSessionResetAllowedInside(command, endedTaskId));
+    return this.transaction(() => this.assertSessionResetAllowedInside(command, endedTaskIds));
   }
 
   /** Supersede what is current in both lanes. The next thread is created on its first use. */
@@ -7867,10 +7870,10 @@ export class Ledger {
   private assertSessionLifecycleIdleInside(
     sessionId: string,
     action: string,
-    endedTaskId?: string,
+    endedTaskIds: readonly string[] = [],
   ): void {
     this.assertSessionNotFrozenInside(sessionId);
-    const reason = this.sessionLifecycleBlockerInside(sessionId, endedTaskId);
+    const reason = this.sessionLifecycleBlockerInside(sessionId, endedTaskIds);
     if (reason) throw new Error(`${action} is blocked ${reason}`);
   }
 
@@ -7893,7 +7896,7 @@ export class Ledger {
 
   private sessionLifecycleBlockerInside(
     sessionId: string,
-    endedTaskId: string | null = null,
+    endedTaskIds: readonly string[] = [],
   ): string | undefined {
     const activeChildWork = this.database
       .query<{ found: number }, [string]>(`
@@ -7920,11 +7923,12 @@ export class Ledger {
       const placeholders = states.map(() => "?").join(",");
       return (
         this.database
-          .query<{ found: number }, Array<string | null>>(
+          .query<{ found: number }, string[]>(
             `SELECT 1 AS found FROM ${table}
-             WHERE session_id = ? AND task_id IS NOT ? AND state IN (${placeholders}) LIMIT 1`,
+             WHERE session_id = ? AND state IN (${placeholders})
+               AND (task_id IS NULL OR task_id NOT IN (SELECT value FROM json_each(?))) LIMIT 1`,
           )
-          .get(sessionId, endedTaskId, ...states) !== null
+          .get(sessionId, ...states, JSON.stringify(endedTaskIds)) !== null
       );
     };
     if (
@@ -7942,9 +7946,9 @@ export class Ledger {
     if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
       return "by an outstanding delegation steer";
     const outstandingCallback = this.database
-      .query<{ found: number }, [string, string | null]>(`
+      .query<{ found: number }, [string, string]>(`
         SELECT 1 AS found FROM delegations d
-        WHERE d.session_id = ? AND d.task_id IS NOT ? AND (
+        WHERE d.session_id = ? AND d.task_id NOT IN (SELECT value FROM json_each(?)) AND (
           d.callback_state IN ('waiting_terminal','sending','indeterminate')
           OR (
             d.callback_state = 'eligible'
@@ -7957,7 +7961,7 @@ export class Ledger {
           )
         ) LIMIT 1
       `)
-      .get(sessionId, endedTaskId);
+      .get(sessionId, JSON.stringify(endedTaskIds));
     if (outstandingCallback !== null) return "by an outstanding delegation callback";
     const pendingSettings = this.database
       .query<{ found: number }, [string]>(`
@@ -7972,7 +7976,7 @@ export class Ledger {
 
   private assertSessionResetAllowedInside(
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
-    endedTaskId?: string,
+    endedTaskIds: readonly string[] = [],
   ): OperatorGeneration {
     const session = this.session(command.sessionId);
     if (session.provider !== command.provider)
@@ -7991,7 +7995,7 @@ export class Ledger {
         `Stale Reset generation ${command.payload.expectedThreadGeneration}/${command.payload.expectedContextEpoch}; current generation is ${binding.threadGeneration}/${binding.contextEpoch}`,
       );
 
-    this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset", endedTaskId);
+    this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset", endedTaskIds);
     const pendingLateOutcome = this.database
       .query<{ found: number }, [string, number, number]>(`
         SELECT 1 AS found FROM client_deliveries

@@ -49,6 +49,7 @@ import {
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
+import { LANES } from "./operator-lanes.ts";
 import { localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
@@ -608,6 +609,17 @@ export type LiveVideoStatsReport = {
   outboundWebRtc: LiveVideoOutboundWebRtcStats | null;
 };
 
+/** Each lane has a kernel of its own, so that neither finds in it what the other has read. */
+export type NodeRepls = Readonly<
+  Record<
+    OperatorLane,
+    Pick<
+      NodeReplWorkerPool,
+      "available" | "bind" | "getStatus" | "endTurn" | "closeSession" | "close"
+    >
+  >
+>;
+
 export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
@@ -670,10 +682,7 @@ export type ControlServiceOptions = {
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Privileged local `node_repl` worker pool, bound only to direct owner desktop Brain turns. */
-  nodeRepl?: Pick<
-    NodeReplWorkerPool,
-    "available" | "bind" | "getStatus" | "endTurn" | "closeSession" | "close"
-  >;
+  nodeRepl?: NodeRepls;
   /** Session-scoped deferred tool loader (`tool_search`). */
   deferredTools?: DeferredToolRegistry;
   /** Coalesced live Work Graph projector for `/v1/work-graph`, WS broadcasts, and Analysis Mode. */
@@ -943,7 +952,10 @@ export type ControlServiceOptions = {
   watchRules?: WatchRulesBroker;
   /** Delivers owner-approved drafts. Without one, no draft tool is offered. */
   draftTransport?: DraftTransport;
-  activeToolDispatch?: (sessionId: string) => { taskId: string; dispatchId: string } | undefined;
+  /** What the operator works on for a session, at most one request in each lane. */
+  activeToolDispatches?: (
+    sessionId: string,
+  ) => readonly Pick<DaemonToolScope, "taskId" | "dispatchId">[];
   bookmarks?: PlaceBookmarkStore;
   handoffSnapshotToT3?: (input: {
     sessionId: string;
@@ -1590,6 +1602,17 @@ const clientAnalysisSwapCancelledMessageSchema = z.strictObject({
  */
 export type RequestRights = "held" | "suspended" | "over";
 
+/** The card of whichever of these has one. An answered one is shown without its request. */
+const cardIn = <Card>(
+  scopes: readonly DaemonToolScope[],
+  read: (scope: DaemonToolScope | undefined) => Card | null | undefined,
+): Card | undefined => {
+  for (const scope of scopes.length ? scopes : [undefined]) {
+    const card = read(scope);
+    if (card) return card;
+  }
+};
+
 export function createControlService(options: ControlServiceOptions = {}) {
   const ownerClock = options.ownerClock ?? new OwnerClock();
   const traceControl = process.env.OVERSEER_ACCEPTANCE_TRACE_CONTROL === "1";
@@ -2048,13 +2071,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       keptRequestEpoch(sessionId, dispatchId) !== undefined
     );
   }
-  function daemonToolScope(
+  /** The scopes of what runs in a session now. */
+  const daemonToolScopes = (
     sessionId: string,
     confirmingSocket?: ServerWebSocket<SocketData>,
-  ): DaemonToolScope | undefined {
-    const task = options.activeToolDispatch?.(sessionId);
-    return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
-  }
+  ): DaemonToolScope[] =>
+    (options.activeToolDispatches?.(sessionId) ?? []).flatMap(
+      (task) => daemonToolScopeForDispatch(sessionId, task, confirmingSocket) ?? [],
+    );
+  /** The scope of the running task that a command is for. */
+  const scopeOfTask = (
+    { sessionId, taskId }: CommandEnvelope,
+    confirmingSocket?: ServerWebSocket<SocketData>,
+  ) => daemonToolScopes(sessionId, confirmingSocket).find((scope) => scope.taskId === taskId);
   function sceneScope(sessionId: string, socket: ServerWebSocket<SocketData>) {
     if (
       !options.apparition ||
@@ -2202,13 +2231,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   function approvalScreen(
     socket: ServerWebSocket<SocketData> | undefined,
-    active: DaemonToolScope | undefined,
+    active: readonly DaemonToolScope[],
     shown: ShownCall,
   ): PluginApprovalScreen {
     if (socket && !socket.data.pluginApprovalCards) return "no_screen";
     if (socket && !showsCall(socket.data, shown) && !anyShowsCards(isLongSummary(shown)))
       return "outdated_app";
-    if (active && codingApprovals.currentCard(active)) return "busy";
+    if (active.some((scope) => codingApprovals.currentCard(scope))) return "busy";
     return socket ? "ready" : "no_screen";
   }
 
@@ -2263,17 +2292,51 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   const cardOwner = (sessionId: string) =>
     daemonToolOwner(sessionId) ?? awayContext(sessionId, "work");
+  const codingCard = (scopes: readonly DaemonToolScope[]) =>
+    cardIn(scopes, (scope) => scope && codingApprovals.currentCard(scope));
+  /** The thread whose request or helper has a card up. Only one card is up at a time. */
+  const threadWithCard = (sessionId: string): number | undefined => {
+    const [plugin] = pluginApprovals.waitingIn(new Set([sessionId]));
+    const scope = daemonToolScopes(sessionId).find(
+      (each) =>
+        codingApprovals.currentCard(each) || drafts.currentCard(each, each)?.state === "pending",
+    );
+    return (plugin ?? scope)?.threadGeneration;
+  };
+  /** Those who wait for a change of the cards of a session. */
+  const cardWaiters = new Map<string, Set<() => void>>();
+  /**
+   * A card of the other lane goes first, and this one then has its turn. So a card holds up what it
+   * is for, and the owner is asked one thing at a time. In its own lane a second one is refused.
+   */
+  async function turnForCard(
+    { sessionId, threadGeneration }: DaemonToolScope,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    for (;;) {
+      const up = threadWithCard(sessionId);
+      if (signal?.aborted || up === undefined || up === threadGeneration) return;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const waiters = cardWaiters.get(sessionId) ?? new Set();
+      cardWaiters.set(sessionId, waiters.add(resolve));
+      signal?.addEventListener("abort", resolve as () => void, { once: true });
+      await promise.finally(() => {
+        signal?.removeEventListener("abort", resolve as () => void);
+        waiters.delete(resolve);
+      });
+    }
+  }
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
   function openCards(sessionId: string): ConversationCard[] {
     const owner = isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
     if (!owner) return [];
     const { connectionEpoch } = owner;
-    const scope = daemonToolScope(sessionId);
+    const scopes = daemonToolScopes(sessionId);
     // Every kind that can open is here, or the owner's other devices would not know that it waits.
     const kept = {
-      coding: { kind: "action", card: scope && codingApprovals.currentCard(scope) },
+      coding: { kind: "action", card: codingCard(scopes) },
       plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
-      draft: { kind: "draft", card: drafts.currentCard(owner, scope) },
+      draft: { kind: "draft", card: cardIn(scopes, (scope) => drafts.currentCard(owner, scope)) },
     } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
     const daemonCards = Object.values(kept).flatMap(({ kind, card }) => {
       if (card?.state !== "pending") return [];
@@ -2287,14 +2350,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
         card,
       } as ConversationCard;
     });
-    const taskId = scope?.taskId;
-    const request = taskId && ledger.projectedTaskRequest(sessionId, taskId);
-    if (!request) return daemonCards;
-    const { kind, requestId: cardId, event } = request;
-    return [
-      ...daemonCards,
-      { sessionId, connectionEpoch, cardId, taskId, kind, card: event.payload } as ConversationCard,
-    ];
+    const requests = scopes.flatMap(({ taskId }) => {
+      const request = ledger.projectedTaskRequest(sessionId, taskId);
+      if (!request) return [];
+      const { kind, requestId: cardId, event } = request;
+      const { payload: card } = event;
+      return { sessionId, connectionEpoch, cardId, taskId, kind, card } as ConversationCard;
+    });
+    return [...daemonCards, ...requests];
   }
   const ownerCards =
     options.conversation &&
@@ -2312,6 +2375,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     if (socket) sendApprovalCards(socket);
     options.workGraph?.markDirty(sessionId);
     cardsMoved(sessionId);
+    for (const next of cardWaiters.get(sessionId) ?? []) next();
   }
   /** The same for a change that the device which holds the session hears of by itself. */
   function cardsMoved(sessionId: string): void {
@@ -2439,7 +2503,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         answer,
         { ...cardOwner(sessionId)!, connectionEpoch },
         () => {
-          const scope = device() && daemonToolScope(sessionId);
+          const scope = device() && scopeOfTask(command);
           return scope && { ...scope, connectionEpoch };
         },
         false,
@@ -2465,7 +2529,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return;
     try {
       const owner = daemonToolOwner(sessionId, socket);
-      const scope = owner && daemonToolScope(sessionId, socket);
+      const scopes = owner ? daemonToolScopes(sessionId, socket) : [];
       if (actionApprovalCards) {
         const card =
           socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
@@ -2480,9 +2544,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           sessionId,
           connectionEpoch: epoch,
           approval:
-            (socket.data.codingApprovalCards && scope
-              ? codingApprovals.currentCard(scope)
-              : undefined) ?? (plugin && showsCall(socket.data, plugin.args) ? plugin : null),
+            (socket.data.codingApprovalCards ? codingCard(scopes) : undefined) ??
+            (plugin && showsCall(socket.data, plugin.args) ? plugin : null),
         };
         socket.send(JSON.stringify(message));
       }
@@ -2491,7 +2554,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           type: "draft.card",
           sessionId,
           connectionEpoch: epoch,
-          draft: owner ? drafts.currentCard(owner, scope) : null,
+          draft: (owner && cardIn(scopes, (scope) => drafts.currentCard(owner, scope))) ?? null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -2500,7 +2563,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           type: "reminder.pause",
           sessionId,
           connectionEpoch: epoch,
-          pause: owner ? reminderPauses.currentCard(owner, scope) : null,
+          pause:
+            (owner && cardIn(scopes, (scope) => reminderPauses.currentCard(owner, scope))) ?? null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -2509,7 +2573,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           type: "reminder.move",
           sessionId,
           connectionEpoch: epoch,
-          move: owner ? reminderMoves.currentCard(owner, scope) : null,
+          move:
+            (owner && cardIn(scopes, (scope) => reminderMoves.currentCard(owner, scope))) ?? null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -2534,10 +2599,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return daemonTools.bind(
       trigger,
       resolveCurrentScope ??
-        (() => {
-          const scope = daemonToolScope(sessionId);
-          return scope?.dispatchId === dispatchId ? scope : undefined;
-        }),
+        (() => daemonToolScopes(sessionId).find((scope) => scope.dispatchId === dispatchId)),
       expectedScope,
       effectiveTrustTier,
     );
@@ -3483,7 +3545,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            (shown) => approvalScreen(socket, daemonToolScope(sessionId, socket), shown),
+            (shown) => approvalScreen(socket, daemonToolScopes(sessionId, socket), shown),
             () => {
               sendApprovalCards(socket);
               options.workGraph?.markDirty(sessionId);
@@ -6894,7 +6956,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Only an app that shows such a card can answer one.
             const shows = data[ANSWERED_BY[answer.kind]] === true;
             if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
-            const scope = () => daemonToolScope(command.sessionId, socket);
+            const scope = () => scopeOfTask(command, socket);
             await settleAnswer(socket, command, () => answerCard(answer, owner, scope, lookup));
             return;
           }
@@ -6929,7 +6991,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               try {
                 void options.codingWorkers?.afterReset(command.sessionId);
                 void options.brainSubagents?.closeForSession(command.sessionId);
-                void options.nodeRepl?.closeSession(command.sessionId);
+                for (const lane of LANES)
+                  void options.nodeRepl?.[lane].closeSession(command.sessionId);
                 options.deferredTools?.clearSession(command.sessionId);
                 options.desktopAccess?.close(command.sessionId);
                 notifyDecisionWaiters();
@@ -7245,8 +7308,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const requestLives = () => {
         if (!isCurrentRun()) return false;
         if (ephemeralReplay) return sameOwner();
-        const current = daemonToolScope(sessionId);
-        return !!current && daemonToolScopeKey(current) === scopeKey;
+        return daemonToolScopes(sessionId).some((scope) => daemonToolScopeKey(scope) === scopeKey);
       };
       const isCurrent = () => requestLives() && heldByAsker(expected);
       const effectivePhoneTrust: ExternalPhoneBindOptions | undefined =
@@ -7654,6 +7716,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   !pluginApprovals.currentCard(expected),
                 refreshCards,
                 codesAlone,
+                turnForCard,
               ),
               codesAlone,
               progress,
@@ -7766,9 +7829,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       // Privileged local Node REPL worker binds ONLY to direct owner desktop Brain turns,
       // never to ephemeral Analysis Mode replays, read-only wakes, lookups, or plugin subagents.
+      const nodeRepl = options.nodeRepl?.[ledger.laneOf(dispatchId)];
       const nodeReplBinding =
-        !ephemeralReplay && !lookup && desktopBrain && options.nodeRepl?.available
-          ? options.nodeRepl.bind({
+        !ephemeralReplay && !lookup && desktopBrain && nodeRepl?.available
+          ? nodeRepl.bind({
               sessionId,
               isCurrent: desktopBrainCurrent,
               caller: { kind: "main-brain" },
@@ -7836,7 +7900,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (shown) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
-                daemonToolScope(sessionId),
+                daemonToolScopes(sessionId),
                 shown,
               ),
             refreshCards,
@@ -7848,6 +7912,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
+              turn: (signal) => turnForCard(expected, signal),
               progress,
               onDecision({ plugin, mayChange, approved }) {
                 if (approved && mayChange && plugin !== SCENE_PLUGIN)
@@ -7900,7 +7965,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             })
           : undefined;
       // Binding precedes dispatch admission. The run and owner were checked above,
-      // but activeToolDispatch cannot resolve this task until the operator accepts it.
+      // but activeToolDispatches cannot resolve this task until the operator accepts it.
       const pointerEligible = () =>
         !options.isPhoneCallSession?.(sessionId) && options.canPeekContext?.(sessionId) === true;
       const pointerAccess = () => jobContinues() && pointerEligible();
@@ -8197,10 +8262,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return { kind: "untrusted", source: "weather", data: weather.read() };
           }
           if (draftTool && name === draftTool.name) {
-            const scope = cardsLive() && ownerShowsDrafts() && daemonToolScope(sessionId);
-            if (!scope) return denied;
             const parsed = draftMessageSchema.safeParse(args);
             if (!parsed.success) return { kind: "denied", reason: "Invalid draft arguments" };
+            await turnForCard(expected, call.signal);
+            const scope =
+              cardsLive() &&
+              ownerShowsDrafts() &&
+              daemonToolScopes(sessionId).find((each) => each.dispatchId === dispatchId);
+            if (!scope) return denied;
             const draft = drafts.propose(scope, parsed.data, answeredDrafts.unasked());
             if (draft === "uncertain")
               return { kind: "denied", reason: "The previous draft's outcome is unknown" };
@@ -8704,20 +8773,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const target = targetFor(ledger.actionSession(sessionId), false);
       const socket = target?.socket;
       const owner = socket ? daemonToolOwner(sessionId, socket) : undefined;
-      const scope = owner && socket ? daemonToolScope(sessionId, socket) : undefined;
+      const scopes = owner && socket ? daemonToolScopes(sessionId, socket) : [];
       const items: WorkGraphApprovalInput[] = [];
-      if (scope) {
-        const coding = codingApprovals.currentCard(scope);
-        if (coding) {
-          items.push({
-            approvalId: coding.approvalId,
-            title: `Approve ${coding.tool}`,
-            waitingReason: coding.reason,
-            taskId: coding.taskId,
-            updatedAt: new Date(coding.expiresAt).toISOString(),
-            metadata: { kind: "coding", expiresAt: new Date(coding.expiresAt).toISOString() },
-          });
-        }
+      const coding = codingCard(scopes);
+      if (coding) {
+        items.push({
+          approvalId: coding.approvalId,
+          title: `Approve ${coding.tool}`,
+          waitingReason: coding.reason,
+          taskId: coding.taskId,
+          updatedAt: new Date(coding.expiresAt).toISOString(),
+          metadata: { kind: "coding", expiresAt: new Date(coding.expiresAt).toISOString() },
+        });
       }
       if (owner) {
         const plugin = pluginApprovals.currentCard(owner);
@@ -8735,7 +8802,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
           });
         }
-        const pause = reminderPauses.currentCard(owner, scope);
+        const pause = cardIn(scopes, (scope) => reminderPauses.currentCard(owner, scope));
         if (pause && pause.state === "pending") {
           items.push({
             approvalId: pause.approvalId,
@@ -8749,7 +8816,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
           });
         }
-        const move = reminderMoves.currentCard(owner, scope);
+        const move = cardIn(scopes, (scope) => reminderMoves.currentCard(owner, scope));
         if (move && move.state === "pending") {
           items.push({
             approvalId: move.approvalId,

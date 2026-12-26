@@ -174,7 +174,8 @@ async function startGate(extra: (ledger: Ledger) => ControlServiceOptions = () =
     afterCommit({ commandId }, _result, scope) {
       if (scope) scopes.set(commandId, scope);
     },
-    activeToolDispatch: (sessionId) => active.get(sessionId),
+    activeToolDispatches: (sessionId) =>
+      [active.get(sessionId)].filter((scope) => scope !== undefined),
     codingWorkers: lane,
     draftTransport: {
       channel: "fixture",

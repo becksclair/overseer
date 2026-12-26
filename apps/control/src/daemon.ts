@@ -153,7 +153,7 @@ import {
   ollamaCloudCatalog,
   fireworksKeyReader,
 } from "@overseer/brain-operator";
-import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
 import {
   canonicalEnrollmentOrigin,
@@ -602,13 +602,13 @@ async function startDaemon(
     }
   };
   const deferredTools = new DeferredToolRegistry();
-  let nodeRepl: NodeReplWorkerPool | undefined;
+  let nodeRepl: Record<OperatorLane, NodeReplWorkerPool> | undefined;
   const workGraph = new WorkGraphProjector({
     getThreadGeneration: (sessionId) =>
       ledger.operatorGeneration(sessionId)?.threadGeneration ?? null,
     listPhoneErrands: (sessionId, generation) =>
       ledger.phoneErrands.listWorkItems(sessionId, generation),
-    getForegroundTask: (sessionId) => voice?.foregroundTaskSnapshot(sessionId) ?? null,
+    listForegroundTasks: (sessionId) => voice?.foregroundTasks(sessionId) ?? [],
     // The owner sees one session, whichever of its threads started a worker.
     listSubagents: (sessionId, threadGeneration) =>
       ledger
@@ -624,6 +624,7 @@ async function startDaemon(
           taskName: record.taskName,
           status: record.status,
           threadGeneration,
+          thread: record.threadGeneration,
           summary: record.summary ?? undefined,
           plugins: record.plugins,
           startedAt: record.createdAt,
@@ -767,21 +768,27 @@ async function startDaemon(
         };
       });
     },
-    getNodeReplStatus: (sessionId) => {
-      const status = nodeRepl?.getStatus(sessionId);
-      if (!status?.running) return null;
-      return {
-        running: true,
-        ...(status.activeCallTitle ? { activeCallTitle: status.activeCallTitle } : {}),
-        ...(status.startedAt ? { startedAt: status.startedAt } : {}),
-        updatedAt: status.lastUsedAt ?? status.startedAt ?? new Date().toISOString(),
-        metadata: { pid: status.pid, turnCount: status.turnCount },
-      };
-    },
+    listNodeRepls: (sessionId) =>
+      LANES.flatMap((lane) => {
+        const status = nodeRepl?.[lane].getStatus(sessionId);
+        if (!status?.running) return [];
+        const thread = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
+        return {
+          running: true,
+          ...(thread !== undefined && { thread }),
+          ...(status.activeCallTitle ? { activeCallTitle: status.activeCallTitle } : {}),
+          ...(status.startedAt ? { startedAt: status.startedAt } : {}),
+          updatedAt: status.lastUsedAt ?? status.startedAt ?? new Date().toISOString(),
+          metadata: { pid: status.pid, turnCount: status.turnCount },
+        };
+      }),
   });
-  nodeRepl = new NodeReplWorkerPool({
-    onStatusChange: (status) => workGraph.markDirty(status.sessionId),
-  });
+  const newNodeRepl = () =>
+    new NodeReplWorkerPool({
+      onStatusChange: (status) => workGraph.markDirty(status.sessionId),
+    });
+  const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
+  nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
   let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
   let resolveSessionPersona:
@@ -805,7 +812,7 @@ async function startDaemon(
     true,
     allowFireworksPluginRoute,
     onBrainUsage,
-    nodeRepl.available,
+    nodeRepls.work.available,
     (threadId) => {
       const slash = threadId.lastIndexOf("/");
       const sessionId = slash > 0 ? threadId.slice(0, slash) : threadId;
@@ -1086,7 +1093,7 @@ async function startDaemon(
         | "openCall"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
-        | "foregroundTaskSnapshot"
+        | "foregroundTasks"
         | "pendingApprovalNodes"
         | "operatorPersonaSnapshot"
         | "externalPhoneOperatorContext"
@@ -1536,7 +1543,7 @@ async function startDaemon(
     codingWorkers,
     brainSubagents,
     businessCalls,
-    nodeRepl,
+    nodeRepl: nodeRepls,
     deferredTools,
     workGraph,
     plugins: pluginManager,
@@ -2046,7 +2053,7 @@ async function startDaemon(
             phoneLineControl.close();
             onePassword.close();
             await pluginMcpPool.close();
-            await nodeRepl.close();
+            await Promise.all(LANES.map((lane) => nodeRepls[lane].close()));
             workGraph.close();
             // The quiet lane only starts discarding its child; wait for it to settle.
             await closeQuietPrepRoutes();

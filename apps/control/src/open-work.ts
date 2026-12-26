@@ -44,8 +44,9 @@ type Options = {
   ledger: Ledger;
   service: Pick<ControlService, "waitingCards" | "showsTask" | "cardSessions">;
   conversation: Pick<ConversationReader, "devices">;
-  running: Running | undefined;
-  activeWork: (sessionId: string) => ActiveWork | undefined;
+  /** What the operator is at now, in any session. */
+  running: readonly Running[];
+  activeWork: (sessionId: string, taskId: string) => ActiveWork | undefined;
   /** The request that she offered to hold until T3 answers. */
   offered: string | undefined;
   isOwners: (sessionId: string) => boolean;
@@ -72,7 +73,7 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
     readableConversation(database, id) === ledger.conversation.id;
   const elsewhere = new Set(
     [
-      ...(running ? [running.sessionId] : []),
+      ...running.map((task) => task.sessionId),
       ...ledger.queuedTaskDispatches().map((task) => task.sessionId),
       ...options.service.cardSessions(),
       ...ledger.subagents.sessionsAtWork(),
@@ -141,7 +142,6 @@ function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefine
   const { ledger, service, activeWork, offered, isOwnersTask, isHelperAwaitingApproval, isToday } =
     options;
   const { database } = ledger;
-  const running = options.running && isOwnersTask(options.running) ? options.running : undefined;
   // Nobody has worked on it yet, or only its request is named, and that is the owner's own.
   const own: Sources = [];
   const isElsewhere = askedOn !== undefined;
@@ -154,9 +154,10 @@ function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefine
 
   const works: OpenWork[] = [];
   const listed = new Set<string>();
-  if (running?.sessionId === sessionId) {
+  for (const running of options.running) {
+    if (running.sessionId !== sessionId || !isOwnersTask(running)) continue;
     listed.add(running.taskId);
-    const { step, waitsFor, sources } = activeWork(sessionId) ?? {};
+    const { step, waitsFor, sources } = activeWork(sessionId, running.taskId) ?? {};
     const state: OpenWorkState = running.cancelledBy
       ? "stopping"
       : waitsFor

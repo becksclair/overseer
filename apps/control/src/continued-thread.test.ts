@@ -31,7 +31,7 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { REPORT_RESULT_TOOL_NAME } from "./worker-results.ts";
-import { everyCommit } from "./test-support.ts";
+import { everyCommit, inBothLanes } from "./test-support.ts";
 
 const CHAT = "chat";
 const OLD = "gpt-6.1-terra";
@@ -88,7 +88,9 @@ async function chat(at?: Uint8Array, options: Partial<OperatorRuntimeOptions> = 
   const { answers, brainSubagents } = helpers(ledger, directory);
   const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
     brainSubagents,
-    nodeRepl: new NodeReplWorkerPool({ binaryPath: "node_repl", spawnProcess: never as never }),
+    nodeRepl: inBothLanes(
+      new NodeReplWorkerPool({ binaryPath: "node_repl", spawnProcess: never as never }),
+    ),
     ...options,
   });
   const owner = await connect(runtime.port!, CHAT, {

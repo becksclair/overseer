@@ -475,7 +475,7 @@ const service = createControlService({
         },
       }
     : undefined,
-  activeToolDispatch: (sessionId) => (active?.sessionId === sessionId ? active : undefined),
+  activeToolDispatches: (sessionId) => (active?.sessionId === sessionId ? [active] : []),
   draftTransport: permissions
     ? {
         channel: "Local fixture",
