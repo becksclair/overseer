@@ -1026,7 +1026,14 @@ export class PluginApprovals {
       };
       // What it did before, or after they had their answer, the card says.
       if (requestChanged) doubt = "You have added something since.";
-      else if (message && asked && stated && !same && !acted.isOwnerSilent) {
+      else if (
+        permissionTier !== "ask" &&
+        message &&
+        asked &&
+        stated &&
+        !same &&
+        !acted.isOwnerSilent
+      ) {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated.differs;
         const previous = beforeRequest(this.#everywhere(session));

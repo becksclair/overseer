@@ -416,6 +416,36 @@ test("a message for which the owner said who and what goes out without a card, a
   expect(again.reason).toContain("already been sent");
 });
 
+test.each([false, true])(
+  "Ask every time requires a tap to send a clear message (already sent: %s)",
+  async (repeat) => {
+    const at = await onCall(request);
+    if (repeat) {
+      await at.goes(asked());
+      at.next("again", request);
+    }
+    at.ledger.plugins.setPermissionTier("chat", "ask");
+    const sending = at.handOver(asked());
+    const nextCard = () => Promise.race([at.card(), sending.then(() => undefined)]);
+    const save = await nextCard();
+    expect(save?.args.mcpTool).toBe("create_draft");
+    at.answer(save!.approvalId, "approve");
+
+    const send = await nextCard();
+    expect(at.chat.sent).toHaveLength(repeat ? 1 : 0);
+    expect(send?.args.mcpTool).toBe("send_draft");
+    expect(send?.args.message.text).toBe("Tuesday works.");
+    if (repeat) {
+      expect(send?.reason).toContain("has already been sent");
+      expect(send?.args.message.mayAlreadyBeSent).toBe(true);
+    }
+    at.answer(send!.approvalId, "approve");
+    await sending;
+    expect(at.chat.sent).toHaveLength(repeat ? 2 : 1);
+    expect(at.state.judged).toEqual([]);
+  },
+);
+
 test("without a positive check, or with a changed text, the owner sees the exact message", async () => {
   const at = await owner();
   at.state.verdict = undefined;

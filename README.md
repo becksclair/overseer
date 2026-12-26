@@ -1447,7 +1447,8 @@ without a card if you said who gets it and what it says: "Tell Ilse that Tuesday
 says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends both. You see the exact
 message on a card first if she worded any of it, or if it is unclear who or what you meant. A group, a
 file, a copy, a quoted message or a reaction also shows the card. This works in what you type and on
-your own calls in the app, not on the phone line.
+your own calls in the app, not on the phone line. If you choose **Ask every time** for the plugin,
+you get a card even for a clear message.
 
 Overseer checks the recipient against the plugin's own data. It sends without a card to a phone number
 or email address you gave in full, to a person in your WhatsApp chats whose name you said, and to the
