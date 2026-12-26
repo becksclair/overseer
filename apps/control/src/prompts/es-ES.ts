@@ -116,6 +116,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       const tapped = `si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez`;
       const unseen = ` Esta tarjeta no le mostró nada de esto: ${tapped}.`;
       const once = `Una tarjeta admite un solo toque y se cierra, así que otro toque en esta no hace nada: ${tapped}.`;
+      const saysTapped = `aunque diga que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}`;
+      const none = `Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, ${saysTapped}.`;
       const unsure = "no se sabe si llegó a hacerse";
       const became =
         earlier &&
@@ -138,7 +140,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before}${before && " Si responde a esta, lo sabrás al momento, así que si dice que ya le dio, fue a una anterior."}`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? ", así que si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${sendsMessage ? "enviado" : "hecho"} nada, ${saysTapped}`}.`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":
@@ -153,9 +155,9 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         case "declined":
           return `Ha rechazado la tarjeta con ${subject}. ${nothing}.${before}`;
         case "unanswered":
-          return `La tarjeta con ${subject} se ha cerrado sin respuesta. ${nothing}.${before}`;
+          return `La tarjeta con ${subject} se ha cerrado sin respuesta. ${nothing}. ${none}${before}`;
         default:
-          return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}.${before}`;
+          return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}. ${none}${before}`;
       }
     }),
   typedEndingBrief: ({ request, status, summary, message, reason = message }) => {

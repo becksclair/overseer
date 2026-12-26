@@ -1429,7 +1429,7 @@ const OUTCOMES = [
 ] as const;
 /** What could repeat something whose outcome is unknown, and what cannot. */
 const REPEATS = {
-  en: /Only a new card could send it (?:twice|again), not another tap on this\./u,
+  en: /Only a new card could send it (?:twice|again), not a tap on this card\./u,
   "es-ES": /Solo otra tarjeta podría enviarlo (?:dos veces|otra vez), no otro toque en esta\./u,
 };
 const EARLIER = { en: "approved an earlier card", "es-ES": "aprobó antes otra tarjeta" };
@@ -1465,6 +1465,26 @@ for (const locale of ["en", "es-ES"] as const) {
       expect(message).toContain(tappedSend);
       expect(told({ ...card, state, sendsMessage: false })).toContain(tappedIt);
     }
+  });
+
+  test(`that they say they tapped Send is no approval, which would have come in (${locale})`, () => {
+    const [open, over] =
+      locale === "en"
+        ? [
+            "You hear at once of an answer to this one. Until then nothing is known to be sent, even if they say that they tapped Send.",
+            "An approval would have reached you as a note like this one, and none has, even if they say that they tapped Send.",
+          ]
+        : [
+            "Si responde a esta, lo sabrás al momento. Hasta entonces no consta que se haya enviado nada, aunque diga que le ha dado a Enviar.",
+            "Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, aunque diga que le ha dado a Enviar.",
+          ];
+    expect(told({ ...card, state: "waiting", to: "Nora" })).toEndWith(open);
+    for (const state of ["withdrawn", "unanswered"] as const)
+      expect(told({ ...card, state, to: "Nora" })).toEndWith(over);
+    // An earlier card can have sent it, and the tap was then on that one.
+    const later = told({ ...card, state: "waiting", to: "Nora", earlier: "done" });
+    expect(later).not.toContain(open.slice(-40));
+    expect(later).toContain(locale === "en" ? "on an earlier card." : "fue a una anterior.");
   });
 
   test(`what a card came to fits one append, whoever it is for (${locale})`, () => {

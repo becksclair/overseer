@@ -333,6 +333,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       const tapped = `if they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap`;
       const unseen = ` This card showed them nothing of this: ${tapped}.`;
       const once = `A card takes one tap and then closes, so another tap on this card does nothing: ${tapped}.`;
+      // A spoken "I tapped it" must not outweigh what she would have been told.
+      const saysTapped = `even if they say that they tapped ${sendsMessage ? "Send" : "it"}`;
+      const none = `An approval would have reached you as a note like this one, and none has, ${saysTapped}.`;
       const unsure = "nobody knows whether that went through";
       const became =
         earlier &&
@@ -356,11 +359,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       const rest = (more: string) => say || `${unseen} ${more}`;
       // She may remember only this note, so it says for itself what can and cannot repeat it. The
       // one that she is to say has it as well, since she then speaks of what could be done.
-      const repeats = ` Only a new card could ${sendsMessage ? "send" : "do"} it ${canBeRepeat(change) ? "again" : "twice"}, not another tap on this.`;
+      const repeats = ` Only a new card could ${sendsMessage ? "send" : "do"} it ${canBeRepeat(change) ? "again" : "twice"}, not a tap on this card.`;
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, because of a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before}${before && " You hear at once of an answer to this one, so a tap they speak of was on an earlier card."}`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, because of a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before} You hear at once of an answer to this one${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${sendsMessage ? "sent" : "done"}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -371,13 +374,13 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The owner approved it and the plugin answered with an error: ${subject}.${before}${rest("What the plugin said is in the task's result.")}`;
         case "unreadable":
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${repeats}${say || unseen}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, though the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${repeats}${say || unseen}`;
         case "declined":
           return `The owner declined the card with ${subject}. ${nothing}.${before}`;
         case "unanswered":
-          return `The card with ${subject} closed without an answer. ${nothing}.${before}`;
+          return `The card with ${subject} closed without an answer. ${nothing}. ${none}${before}`;
         default:
-          return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}.${before}`;
+          return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}. ${none}${before}`;
       }
     }),
   typedEndingBrief: ({ request, status, summary, message, reason = message }) => {
