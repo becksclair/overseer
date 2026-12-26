@@ -11,38 +11,46 @@ const MESSAGE = "Please ask for a call back about the lemon trees.";
 const QUESTION = "What grows in the garden of Aunt Imelda?";
 const NUMBER = "+34600111222";
 
+type Line = { direction?: "inbound" | "outbound"; number?: string | null };
+
 /** The owner wrote in a conversation, and then somebody calls in the same one. */
-async function call({ direction = "inbound", number = NUMBER as string | null } = {}) {
+async function call(first: Line = {}) {
   const voice = new FakePhoneRealtime();
   const work = await startTypedWork({ openAiRealtime: voice });
   const { ledger, owner } = work;
   const mac = await owner("study");
   await mac.say("before", QUESTION, [], []);
-  const line = await connect(
-    work.runtime.port!,
-    "study",
-    {
-      type: "resume",
-      owner: "desktop",
-      sessionChannel: "phone_call",
-      callerNumber: number,
-      callDirection: direction,
-    },
-    "client-study",
-  );
-  onCleanup(() => line.close());
-  await openCall(work.runtime, "study", line.epoch, { sessionChannel: "phone_call" });
+  const ring = async ({ direction = "inbound", number = NUMBER }: Line) => {
+    const line = await connect(
+      work.runtime.port!,
+      "study",
+      {
+        type: "resume",
+        owner: "desktop",
+        sessionChannel: "phone_call",
+        callerNumber: number,
+        callDirection: direction,
+      },
+      "client-study",
+    );
+    onCleanup(() => line.close());
+    await openCall(work.runtime, "study", line.epoch, { sessionChannel: "phone_call" });
+    return line;
+  };
+  let line = await ring(first);
   return Object.assign(work, {
     voice,
-    line,
-    async leaveMessage() {
+    async ringAgain(next: Line) {
+      line = await ring(next);
+    },
+    async leaveMessage(instruction = MESSAGE) {
       const ended = outcomes(ledger, "study").length;
       await work.runtime.handleOpenAiFunctionCall({
         voiceSessionId: "study",
         providerSessionId: "rtc_study",
-        providerCallId: "message",
+        providerCallId: crypto.randomUUID(),
         name: "delegate_to_operator",
-        instruction: MESSAGE,
+        instruction,
       });
       await until(() => outcomes(ledger, "study").length > ended);
     },
@@ -99,19 +107,63 @@ test("the owner's next call brings up what a caller wanted, and what they write 
   await leaveMessage();
   await hangUp();
   const mac = await owner("study");
-  const own = {
+  const own = () => ({
     sessionId: "study",
     connectionEpoch: mac.socket.epoch,
-    // The fake provider gives both calls the same ID.
+    // The fake provider gives all calls the same ID.
+    desktopAttemptId: crypto.randomUUID(),
+  });
+  const begin = async () => {
+    const attempt = own();
+    expect((await openAiCall(runtime, "POST", attempt)).ok).toBe(true);
+    const started = JSON.stringify(voice.created.at(-1)!.persona);
+    const end = async () => expect((await openAiCall(runtime, "DELETE", attempt)).ok).toBe(true);
+    return { started, end };
+  };
+  // Nobody said anything on this one, so it told the owner nothing.
+  await (await begin()).end();
+  const { started, end } = await begin();
+  expect(started).toContain("somebody else called");
+  expect(started).toContain(MESSAGE);
+  runtime.recordVoiceTurn({
+    voiceSessionId: "study",
+    providerSessionId: "rtc_study",
+    role: "assistant",
+    text: "Somebody asked for a call back.",
+    startMs: 1_000,
+  });
+  await end();
+  const [next] = await mac.say("next", "Anything new?", [], []);
+  expect(callsThem(next!.text)).toBe(0);
+  const later = await begin();
+  expect(later.started).not.toContain("somebody else called");
+  await later.end();
+});
+
+test("a call of the owner does not count as told of what came while it was set up", async () => {
+  const { owner, runtime, voice, leaveMessage } = await call();
+  const phone = await owner("kitchen");
+  const createCall = voice.createCall.bind(voice);
+  voice.createCall = async (input) => {
+    await leaveMessage();
+    return createCall(input);
+  };
+  const own = {
+    sessionId: "kitchen",
+    connectionEpoch: phone.socket.epoch,
     desktopAttemptId: crypto.randomUUID(),
   };
   expect((await openAiCall(runtime, "POST", own)).ok).toBe(true);
-  const started = JSON.stringify(voice.created.at(-1)!.persona);
-  expect(started).toContain("somebody else called");
-  expect(started).toContain(MESSAGE);
+  runtime.recordVoiceTurn({
+    voiceSessionId: "kitchen",
+    providerSessionId: "rtc_kitchen",
+    role: "assistant",
+    text: "Good evening.",
+    startMs: 1_000,
+  });
   expect((await openAiCall(runtime, "DELETE", own)).ok).toBe(true);
-  const [next] = await mac.say("next", "Anything new?", [], []);
-  expect(callsThem(next!.text)).toBe(0);
+  const [next] = await phone.say("next", "Anything new?", [], []);
+  expect(next!.text).toContain(MESSAGE);
 });
 
 test("what a caller wanted is in the conversation that the owner goes on with elsewhere", async () => {
@@ -143,6 +195,29 @@ test("a call that the owner had made reports on itself", async () => {
   await leaveMessage();
   expect(notices()).toEqual([]);
   expect(outcomes(ledger, "study").at(-1)?.type).toBe("TaskFailed");
+});
+
+test("a request keeps the number and the side of its own call when another one follows", async () => {
+  const other = "+34600999888";
+  const theirs = await call();
+  let goOn = theirs.holdRequests();
+  let left = theirs.leaveMessage();
+  await theirs.hangUp();
+  await theirs.ringAgain({ number: other });
+  expect(theirs.notices()).toEqual([]);
+  goOn();
+  await left;
+  expect(theirs.notices()).toEqual([expect.stringContaining(NUMBER)]);
+
+  const owners = await call({ direction: "outbound" });
+  goOn = owners.holdRequests();
+  left = owners.leaveMessage();
+  await owners.hangUp();
+  await owners.ringAgain({ number: other });
+  goOn();
+  await left;
+  expect(owners.notices()).toEqual([]);
+  expect(outcomes(owners.ledger, "study").at(-1)?.type).toBe("TaskFailed");
 });
 
 test("a Reset takes back what nobody has brought up yet", async () => {

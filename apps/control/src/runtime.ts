@@ -176,7 +176,16 @@ import {
   signedOnly,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
-import { callerMessage, describeCallerMessages, newestOwnerSession } from "./caller-messages.ts";
+import {
+  callerMessage,
+  type CallerNews,
+  callerRequest,
+  createCallerRequests,
+  describeCallerMessages,
+  newestOwnerSession,
+  recordCallerRequest,
+  recordCallersTold,
+} from "./caller-messages.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -2065,6 +2074,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     readonly isPhoneCall: boolean;
     /** The number that a phone call from outside came from, if the line showed one. */
     readonly callerNumber?: string | null;
+    /** What callers wanted, as this call was given it. It counts as told once something was said. */
+    callers?: CallerNews | undefined;
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
@@ -2515,6 +2526,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const callRecords = new CallRecords(ledger.database);
+  createCallerRequests(ledger.database);
   /** Calls that ended while their last words, and so the request for a brief, are still to come. */
   const briefsDue = new Set<string>();
   /** Calls that a stop of the daemon cut short, or their brief, until it is known that they are over. */
@@ -5373,7 +5385,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const checks = forOwner ? newsOfStoppedWork(sessionId) : undefined;
     const callers = forOwner ? newsOfCallers(sessionId) : undefined;
     if (!results && !cards && !checks && !callers) return;
-    const kept = [checks?.text, cards?.text, callers].filter(Boolean).join("\n") || undefined;
+    const kept = [checks?.text, cards?.text, callers?.text].filter(Boolean).join("\n") || undefined;
     return {
       text: [kept, results?.text].filter(Boolean).join("\n"),
       kept,
@@ -5388,6 +5400,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         cards?.accepted(by);
         results?.accepted();
         checks?.accepted();
+        if (callers) succeeds(() => recordCallersTold(ledger.database, callers.ids, by));
       },
     };
   };
@@ -5924,16 +5937,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const tellOwnerOfCaller = (task: TaskDispatch): boolean => {
     if (!ledger.isAskedByCaller(task.commandId)) return false;
-    const { sessionId } = task;
-    const askedOn = ledger.delegationForTask(sessionId, task.taskId)?.providerSessionId;
-    const call = openAiConnections.get(sessionId);
-    const isSameCall = askedOn !== undefined && call?.providerSessionIds?.has(askedOn) === true;
-    if (isSameCall && call.callerNumber === undefined) return false;
-    const chat = newestOwnerSession(ledger.database) ?? sessionId;
+    const { number, isOutbound } = callerRequest(ledger.database, task.commandId);
+    if (isOutbound) return false;
+    const chat = newestOwnerSession(ledger.database) ?? task.sessionId;
     ledger.appendEvent(
       chat,
       ledger.currentSessionConnection(chat)!.connectionEpoch,
-      callerMessage(task, isSameCall ? call.callerNumber : undefined),
+      callerMessage(task, number),
       service.publish,
     );
     return true;
@@ -8476,8 +8486,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }
               };
               let typed = readTyped(true);
-              const callers =
+              const readCallers = () =>
                 ambient && !analysisSwap ? newsOfCallers(sessionId, later.callId) : undefined;
+              let callers = readCallers();
               // The gateway may wait before it sends, so `current` below takes this again right
               // then, with what is recorded for it.
               let captured = {
@@ -8570,7 +8581,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 return [base, ...startBriefing()].join("\n\n");
               };
               const startBriefing = () =>
-                [ownerBriefing?.instructionsBlock, typed?.text, callers].filter(
+                [ownerBriefing?.instructionsBlock, typed?.text, callers?.text].filter(
                   (part) => part !== undefined,
                 );
               /** An earlier connection of this call held what may not be named, or was Reset. */
@@ -8649,6 +8660,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ambient.slots.states(),
                   );
                 typed = readTyped(privateStartup);
+                callers = readCallers();
                 recordOffer();
                 return {
                   effectiveLiveInstructions: ownerInstructions(),
@@ -8857,6 +8869,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   fading: new Map(),
                   waiting: new Set(),
                 };
+                if (callers) nextConnection.callers = callers;
                 delete nextConnection.pointerSnapshot;
                 delete nextConnection.deliveredPeeks;
                 if (call.replacedProviderSessionId) {
@@ -13253,6 +13266,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       providerSessionId: call.providerSessionId,
       providerCallId: call.providerCallId,
     });
+    if (externalPhoneSession)
+      succeeds(() =>
+        recordCallerRequest(ledger.database, commandId, {
+          number: connection.callerNumber ?? null,
+          isOutbound: connection.callerNumber === undefined,
+        }),
+      );
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
     if (!externalPhoneSession && isPrivateConversation(voiceSessionId))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
@@ -13373,6 +13393,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     service.publish(event);
     options.hindsight?.spoke(turn.voiceSessionId);
+    // Words show that this connection was up. Late ones of an earlier one say nothing about it.
+    const { callers } = connection;
+    if (callers && turn.providerSessionId === connection.providerSessionId) {
+      const by = callIdForUsage(connection);
+      if (succeeds(() => recordCallersTold(ledger.database, callers.ids, by)))
+        connection.callers = undefined;
+    }
     // Only the judge can decide that an intervening turn moved past an offer.
     // passOffer carries the offer id so an older turn cannot retire a new one.
   };
