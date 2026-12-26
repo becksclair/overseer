@@ -851,15 +851,18 @@ export function formatHindsightMemories(
       `(${[...tags, ...more].filter(Boolean).join("; ")}) ${words}`;
     const same = line(clean(item.body, WHOLE_MEMORY_CHARS));
     const said = Date.parse(eventTime);
+    // To the second, because a correction can follow at once.
+    const date =
+      !Number.isNaN(said) && new Date(said).toLocaleString("sv-SE", { timeZone: options.timeZone });
+    // What a summary says can be older than its date.
+    const newest = isEs ? "su fuente más reciente es de" : "its newest source is from";
     const told: AmbientItem = {
       // The same memory, wherever the owner is and whatever fits beside it.
       key: same,
       version: same,
       text: line(
         body,
-        // To the second, because a correction can follow at once.
-        !Number.isNaN(said) &&
-          new Date(said).toLocaleString("sv-SE", { timeZone: options.timeZone }),
+        date && item.derived ? `${newest} ${date}` : date,
         body !== item.body && (isEs ? "recortado, sigue" : "cut short, there is more"),
         left.some((later) => saidLater(later, item)) &&
           (isEs

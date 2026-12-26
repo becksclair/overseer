@@ -1076,10 +1076,10 @@ test("a correction that ranks low reaches a call, and summaries of a single resu
   expect(formatHindsightMemories(background, { maxItems: 8, timeZone: "UTC" })).toMatchObject(
     [
       "(memory; 2026-03-01 10:00:00) My flight is on Tuesday",
-      "(memory; summary; 2026-03-02 10:00:00) Bex packs a day before a flight.",
+      "(memory; summary; its newest source is from 2026-03-02 10:00:00) Bex packs a day before a flight.",
       ...["f4", "f5", "f6", "f7"].map((id) => `(memory; 2026-03-02 10:00:00) Note ${id}`),
       "(memory; 2026-03-03 10:00:00) The flight moved to Thursday",
-      "(memory; summary; 2026-03-01 10:00:00) Bex likes window seats.",
+      "(memory; summary; its newest source is from 2026-03-01 10:00:00) Bex likes window seats.",
     ].map((text) => ({ text })),
   );
 
