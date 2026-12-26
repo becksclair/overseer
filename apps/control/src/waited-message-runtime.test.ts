@@ -3,11 +3,15 @@
  * the owner did not have when they wrote it. On the real daemon runtime with a scripted model.
  */
 import { expect, test } from "bun:test";
+import { rename } from "node:fs/promises";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import type { Ledger } from "./ledger.ts";
+import { append } from "./main-conversation-fixture.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
+import { LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -128,7 +132,8 @@ test.each([
   finish();
   await until(() => state("second") === "completed");
   expect(newest(1)).toContain("You: The lighthouse.");
-  const words = "When they wrote it, your last reply on a call or another device was not finished";
+  const words =
+    "When they wrote it, at least your last reply on a call or another device was not finished";
   expect(newest(1).includes(words)).toBe(counts);
 });
 
@@ -147,6 +152,104 @@ test("a restart keeps what is known of a message that waits", async () => {
   await until(() => outcomes(ledger, "mac").length === 2);
   expect(requests).toHaveLength(2);
   expect(newest(1)).toContain("your last reply here was not finished yet.");
+});
+
+/** Words of the owner on a call that no model is shown. */
+const sayHidden = (ledger: Ledger, session: string) => {
+  const turnId = `voice:own:user:${session}`;
+  append(ledger, session, {
+    eventId: turnId,
+    source: "openai",
+    ingestionPolicy: "exclude",
+    type: "UserTurnFinal",
+    payload: { turnId, text: "Neither of them." },
+  });
+};
+
+test("a request that was sent with the sign for hidden words is not brought again for them", async () => {
+  const { owner, start, leave, answered, newest, ledger } = await busy();
+  const mac = await owner("mac");
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "No, the other one");
+  sayHidden(ledger, "mac");
+  finish();
+  await answered("mac", 2);
+  expect(newest(1)).toContain(`${WAITED}. When they wrote it, your last reply here`);
+  expect(newest(1)).toContain(LATER_WORDS_NOT_SHOWN);
+
+  await mac.say("third", "Thank you", [], []);
+  expect(newest(2)).not.toContain("No, the other one");
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
+});
+
+test("the sign is given once, also if nothing could be told of other sessions at first", async () => {
+  let isPrivate = true;
+  const { owner, start, leave, answered, newest, ledger } = await busy({
+    isSessionExcludedFromHindsight: () => isPrivate,
+  });
+  const mac = await owner("mac");
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "No, the other one");
+  sayHidden(ledger, "mac");
+  finish();
+  await answered("mac", 2);
+  expect(newest(1)).toContain(LATER_WORDS_NOT_SHOWN);
+
+  isPrivate = false;
+  await mac.say("third", "Thank you", [], []);
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
+});
+
+test("hidden words that come after the sign was decided are signed by the next request", async () => {
+  let isDue = false;
+  let ledger: Ledger;
+  const { owner, newest, ...work } = await busy({
+    // The tools are bound once the prompt is written, and before the thread takes it.
+    obsidianRead: () => {
+      if (isDue) sayHidden(ledger, "mac");
+      isDue = false;
+      return undefined;
+    },
+  });
+  ({ ledger } = work);
+  const mac = await owner("mac");
+  await mac.say("before", "Which bakeries are there?", [], []);
+  // With something to tell, the prompt also notes how far it told.
+  await (await owner("phone", HANDSET)).say("elsewhere", "Is the oven on?", [], []);
+  isDue = true;
+  await mac.say("asked", "The one by the station", [], []);
+  expect(newest(2)).toContain("Is the oven on?");
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
+
+  await mac.say("after", "Did you get that?", [], []);
+  expect(newest(3)).toContain(`The one by the station ${LATER_WORDS_NOT_SHOWN}`);
+  await mac.say("later", "Thank you", [], []);
+  expect(newest(4)).not.toContain(LATER_WORDS_NOT_SHOWN);
+});
+
+test.each([
+  ["and was followed by hidden words is told once, whole, with its reason and the sign", true],
+  ["is told once, whole, with its reason", false],
+])("a request that failed before it was sent %s", async (_, isFollowed) => {
+  const { work, owner, newest, ledger, keyFile, state } = await busy();
+  const mac = await owner("mac");
+  await mac.say("before", "Which bakeries are there?", [], []);
+  const words = `The cake is for Sunday. ${"No nuts, please. ".repeat(60)}And two candles.`;
+  await rename(keyFile, `${keyFile}.away`);
+  mac.socket.send(task("mac", mac.socket.epoch, "fails", words));
+  await until(() => state("fails") === "failed");
+  await rename(`${keyFile}.away`, keyFile);
+  if (isFollowed) sayHidden(ledger, "mac");
+  await mac.say("after", "Did you get that?", [], []);
+  expect(work.requests).toHaveLength(2);
+  expect(newest(1).split(words)).toHaveLength(2);
+  expect(newest(1).split(LATER_WORDS_NOT_SHOWN)).toHaveLength(isFollowed ? 2 : 1);
+  const [, afterwards] = newest(1).split(words);
+  expect(afterwards).toMatch(/^[\\"]+ never reached you\. The chat gave the owner this reason: /u);
+
+  await mac.say("later", "Thank you", [], []);
+  expect(newest(2)).not.toContain("The cake is for Sunday.");
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
 });
 
 test("nothing is said of a wait in which no reply came", async () => {

@@ -12,7 +12,7 @@ import {
   startSession,
 } from "./main-conversation-fixture.ts";
 import { SAID_BYTES } from "./said-elsewhere.ts";
-import { recordSources } from "./source-labels.ts";
+import { LATER_WORDS_NOT_SHOWN, recordSources } from "./source-labels.ts";
 
 const MAC = "mac";
 let ledger: Ledger;
@@ -119,6 +119,25 @@ test("long requests that never arrived share the room, and say where the rest of
   fails("Book the ferry");
   const at = Date.now().toString(36);
   expect(await peek(`said_${at}_${at}`)).toMatchObject({ kind: "denied" });
+});
+
+test("words that are not shown and followed the request leave their sign, and are named", () => {
+  const taskId = fails("Book the ferry");
+  const { requests, signed } = read()!;
+  expect(signed).toEqual([]);
+  append(ledger, MAC, {
+    eventId: "voice:own:user:1",
+    source: "openai",
+    ingestionPolicy: "exclude",
+    type: "UserTurnFinal",
+    payload: { turnId: "voice:own:user:1", text: "For Sunday, I mean." },
+  });
+  const { events } = ledger.replay(MAC, 0);
+  expect([...requests]).toEqual([
+    events.find((event) => event.taskId === taskId && event.type === "TaskAccepted")!.sequence,
+  ]);
+  expect(lines()![0]).toEndWith(` ${LATER_WORDS_NOT_SHOWN}`);
+  expect(read()!.signed).toEqual([events.at(-1)!.sequence]);
 });
 
 test("a request that Overseer stopped says that it was not the owner, and why", () => {

@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { LateBackground } from "@overseer/operator-contract";
 import { asCarried, joinSources } from "@overseer/protocol";
 import { z } from "zod";
+import { readCleared } from "./call-limits.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { EVENT_TASK } from "./main-conversation.ts";
 import {
@@ -16,6 +17,8 @@ import {
   STOPPED,
   wasSent,
 } from "./said-elsewhere.ts";
+import { LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
+import { hiddenAfterTurns } from "./spoken-order.ts";
 
 /*
  * Of a typed request that failed or that Overseer stopped, a Brain thread holds the owner's words, or
@@ -31,8 +34,8 @@ const markSchema = z.object({ failed: z.array(z.number()) });
 const NAMED_BY = 300;
 
 /** Only what was typed is stored with the words as they were sent. */
-const typedRequest = (event: string) => `(
-  SELECT accepted.envelope_json
+const typedRequest = (event: string, column = "envelope_json") => `(
+  SELECT accepted.${column}
   FROM session_events accepted INDEXED BY session_events_task_projection
   WHERE accepted.session_id = ${event}.session_id AND accepted.event_type = 'TaskAccepted'
     AND ${EVENT_TASK("accepted")} = ${EVENT_TASK(event)} AND accepted.sequence < ${event}.sequence
@@ -48,19 +51,33 @@ const IS_LOOKUP = ["Contact", "Drive", "Window"]
  * The typed requests of a session that failed or were stopped, and that its thread has not heard of.
  * One that the owner cancelled is not among them. Undefined if there is none. `tasksWithCards` are
  * those whose workers' cards it says what became of, or the results of `workersToldOf` beside it do.
+ * `requests` are the ones it names, and `signed` the words that are not shown and of which it says
+ * that they followed one of them.
  */
 export function readFailedRequests(
   database: Database,
   { sessionId, timeZone }: { sessionId: string; timeZone?: string | undefined },
   told: readonly unknown[],
   workersToldOf?: ReadonlySet<string>,
-): (LateBackground & { tasksWithCards: ReadonlySet<string> }) | undefined {
+):
+  | (LateBackground & {
+      tasksWithCards: ReadonlySet<string>;
+      requests: ReadonlySet<number>;
+      signed: readonly number[];
+    })
+  | undefined {
   const known = told.flatMap((mark) => markSchema.safeParse(mark).data?.failed ?? []);
   // A typed request that was answered since has told of the failures before it, or an older version
   // left them out and they are long past. A lookup has a prompt of its own and tells nothing.
   const failures = database
     .query<
-      Failure & { sequence: number; at: string; request: string; askedAt: string },
+      Failure & {
+        sequence: number;
+        at: string;
+        request: string;
+        askedAt: string;
+        requestSequence: number;
+      },
       [string, string]
     >(`
       SELECT * FROM (
@@ -68,7 +85,8 @@ export function readFailedRequests(
           e.envelope_json ->> '$.payload.code' AS code,
           ${END_REASON("e")} AS message,
           ${typedRequest("e")} ->> '$.payload.submission.text' AS request,
-          ${typedRequest("e")} ->> '$.createdAt' AS askedAt
+          ${typedRequest("e")} ->> '$.createdAt' AS askedAt,
+          ${typedRequest("e", "sequence")} AS requestSequence
         FROM session_events e INDEXED BY session_events_type
         WHERE e.session_id = ?1 AND (e.event_type = 'TaskFailed' OR ${STOPPED("e")})
           AND e.sequence > max(
@@ -89,6 +107,11 @@ export function readFailedRequests(
     .all(sessionId, JSON.stringify(known));
   if (failures.length === 0) return;
 
+  const requests = new Set(failures.map(({ requestSequence }) => requestSequence));
+  const hidden = hiddenAfterTurns(database, sessionId, requests, {
+    cleared: readCleared(database, sessionId),
+    withTyped: true,
+  });
   const clock = clockIn(timeZone, true);
   const ends = failures.map((failure) => endOf(database, sessionId, failure, false, workersToldOf));
   const unsent = failures.filter((failure) => !wasSent(failure)).length;
@@ -96,7 +119,7 @@ export function readFailedRequests(
   /** When each of these happened, so that the same one is told once. */
   const lines = new Map<string, string[]>();
   for (const [index, failure] of failures.entries()) {
-    const { at, request, askedAt } = failure;
+    const { at, request, askedAt, requestSequence } = failure;
     const words = scrubOwnerPointerText(request, { preserveNewlines: true });
     const left = words.length - NAMED_BY;
     // The chat keeps the whole of either. Only what never arrived has to be opened to read it.
@@ -105,7 +128,7 @@ export function readFailedRequests(
       : left > 0
         ? { text: words.slice(0, NAMED_BY), more: `${left} more characters` }
         : { text: words };
-    const line = `${JSON.stringify(text)}${more ? ` (${more})` : ""}${wasSent(failure) ? "." : " never reached you."} ${ends[index]!.text}`;
+    const line = `${JSON.stringify(text)}${more ? ` (${more})` : ""}${wasSent(failure) ? "." : " never reached you."} ${ends[index]!.text}${hidden.get(requestSequence)?.length ? ` ${LATER_WORDS_NOT_SHOWN}` : ""}`;
     lines.set(line, [...(lines.get(line) ?? []), `${clock.day(at)}, ${clock.time(at)}`]);
   }
   const sources = joinSources(ends.map((end) => end.sources));
@@ -123,5 +146,7 @@ export function readFailedRequests(
     tasksWithCards: new Set(
       failures.flatMap(({ taskId }, index) => (ends[index]!.hasCards ? taskId : [])),
     ),
+    requests,
+    signed: [...hidden.values()].flat(),
   };
 }

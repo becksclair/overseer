@@ -120,6 +120,23 @@ export function* shownTurns(
   }
 }
 
+/** The words that no model is shown and that followed each of these turns, by its sequence. */
+export function hiddenAfterTurns(
+  database: Database,
+  sessionId: string,
+  sequences: Iterable<number>,
+  options?: ShownTurns,
+): ReadonlyMap<number, readonly number[]> {
+  const found = new Map<number, readonly number[]>();
+  const waiting = new Set(sequences);
+  if (waiting.size === 0) return found;
+  for (const { sequence, hiddenAfter } of shownTurns(database, sessionId, options)) {
+    if (waiting.delete(sequence)) found.set(sequence, hiddenAfter);
+    if (waiting.size === 0) break;
+  }
+  return found;
+}
+
 /** Which of these turns are the last of the owner's words before some that no model is shown. */
 export function ownerTurnsBeforeHidden(
   database: Database,
