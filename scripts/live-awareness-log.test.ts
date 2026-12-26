@@ -109,6 +109,36 @@ test("work that failed is a failure of what asked for it alone", () => {
   ).toEqual([[], [], at]);
 });
 
+test("what work answered in the end belongs to every request that it was for", () => {
+  const accepted = [
+    { type: "TaskAccepted", at: START + 1_050, taskId: "first" },
+    { type: "TaskAccepted", at: START + 10_050, taskId: "second" },
+  ];
+  const payload = { summary: "I couldn't.", forVoice: "Tell them." };
+  const done = { type: "TaskCompleted", at: START + 8_000, taskId: "first", payload };
+  const ended = { at: START + 8_000, text: "I couldn't.\n\nTell them." };
+  const endedWith = (...ledger: (typeof done)[]) =>
+    onThisCall(twoJobs, [...accepted, ...ledger]).map((each) => each.ended);
+
+  expect(endedWith(done)).toEqual([ended, ended, undefined]);
+  // It had answered before the addition, and nothing after it.
+  expect(endedWith({ ...done, at: START + 2_000 })).toEqual([
+    { ...ended, at: START + 2_000 },
+    undefined,
+    undefined,
+  ]);
+  expect(endedWith({ ...done, type: "TaskProgress" })).toEqual([undefined, undefined, undefined]);
+
+  // What came of the next request is not the end of one that was turned down.
+  const log = [request(500, "no"), failedRequest(600, "no", "Not now"), ...twoJobs];
+  expect(onThisCall(log, [...accepted, done]).map((each) => each.ended)).toEqual([
+    undefined,
+    ended,
+    ended,
+    undefined,
+  ]);
+});
+
 test("a result was given to her voice when it went out for the request that began its task", () => {
   const ledger = [{ type: "TaskAccepted", at: START + 1_050, taskId: "first" }];
   const given = (taskId: string, at: number) =>

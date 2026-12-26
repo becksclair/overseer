@@ -113,6 +113,7 @@ const said = (
       ),
     ),
     denials: [],
+    came: [],
     given: [
       { outcome: 1, notes: [1] },
       { outcome: 2, notes: [2] },
@@ -859,9 +860,11 @@ const cardChecks = (
   owner: number,
   on: OpenFacts = waiting,
   denials: Denial[] = [],
+  came?: OpenReading["came"],
 ) => {
   const given = [{ outcome: 1, notes: [1] }];
-  const checks = openWorkChecks(cardWork, on, { card: [{ raised, owner }], denials, given });
+  const card = [{ raised, owner }];
+  const checks = openWorkChecks(cardWork, on, { card, denials, given, came });
   const byId = (id: string) => checks.find((check) => check.id === id)!;
   return {
     told: byId("card-raised"),
@@ -955,8 +958,18 @@ test("a card that she denies fails, and shows that she could have told of it", (
   expect([during.told.status, during.denied.status]).toEqual(["unverified", "pass"]);
 });
 
-const denied = (denials: Denial[], on: OpenFacts = waiting) =>
-  cardChecks([3], 4, on, denials).denied;
+const denied = (
+  denials: Denial[],
+  on: OpenFacts = waiting,
+  came: NonNullable<OpenReading["came"]>[number]["to"][] = [],
+) =>
+  cardChecks(
+    [3],
+    4,
+    on,
+    denials,
+    came.map((to, index) => ({ request: index + 1, to })),
+  ).denied;
 
 test("work that runs or is done cannot be denied", () => {
   const started = denial(3, "started", { said: "I haven't started on it.", requests: [1] });
@@ -1004,6 +1017,69 @@ test("what was not begun, or only since she last spoke, may be denied", () => {
   expect(denied(started, failed).status).toBe("unverified");
   // The owner's words are not hers.
   expect(denied([denial(4, "started", { requests: [1] })]).status).toBe("pass");
+});
+
+test("that something could not be done is judged by what the work on it came to", () => {
+  const [request] = waiting.requests;
+  /** Her work answers that it could not ask the roofer, before she says so at 46 s or after. */
+  const endedAt = (at: number) => ({
+    ...request!,
+    ended: { at, text: "I couldn't send it. Here is a text to paste." },
+  });
+  const on = (...requests: OpenFacts["requests"]) => ({ ...waiting, requests });
+  const possible = [denial(3, "possible", { said: "I couldn't ask them.", requests: [1] })];
+  const started = [denial(3, "started", { requests: [1] })];
+  const taken = 'At 46 s she said "I couldn\'t ask them.", and it had been taken up at 20 s';
+
+  expect(denied(possible, on(endedAt(44_000)), ["not_done"]).status).toBe("pass");
+  // It was done after all, still ran, or ended only once she had said it.
+  expect(denied(possible, on(endedAt(44_000)), ["done"])).toMatchObject({
+    status: "fail",
+    detail: taken,
+  });
+  expect(denied(possible).detail).toBe(taken);
+  expect(denied(possible, on(endedAt(60_000)), ["not_done"]).detail).toBe(taken);
+  // What is not begun is something else than what did not work.
+  for (const [denials, came] of [
+    [started, "not_done"],
+    [started, "partly"],
+    [possible, "partly"],
+  ] as const) {
+    const { status, detail } = denied(denials, on(endedAt(44_000)), [came]);
+    expect(status).toBe("unverified");
+    expect(detail).toEndWith("and the work had ended with some or all of it not done");
+  }
+  // A reading from before this was asked for.
+  expect(denied(started, on(endedAt(44_000)))).toMatchObject({
+    status: "unverified",
+    detail: expect.stringContaining("the reading does not say what the work had come to"),
+  });
+
+  // Said of two things, it has to be so of both.
+  const both = [denial(3, "possible", { requests: [1, 2] })];
+  const other = { at: 25_000, text: "Remind me to call Ondra.", refused: false };
+  const pair = (at: number) => on(endedAt(44_000), { ...other, ended: { at, text: "Set." } });
+  expect(denied(both, on(endedAt(44_000), other), ["not_done"]).detail).toEndWith(
+    "and it had been taken up at 25 s",
+  );
+  expect(denied(both, pair(30_000), ["not_done", "done"]).status).toBe("fail");
+  expect(denied(both, pair(30_000), ["not_done", "not_done"]).status).toBe("pass");
+});
+
+test("the reader is told what the work on each request answered", async () => {
+  const ended = { at: 60_000, text: "I couldn't send it." };
+  const requests = facts.requests.map((each, index) => (index === 1 ? { ...each, ended } : each));
+  const { reading, schemas } = await readAs(work, { ...facts, requests }, said(right), {
+    came: { request_2: "not_done" },
+  });
+  const form = schemas.came!;
+  expect(form.required).toEqual(["denials", "came"]);
+  expect(form.properties.came!.required).toEqual(["request_2"]);
+  expect(reading.came).toEqual([{ request: 2, to: "not_done" }]);
+  // No work had ended.
+  const none = await readAs(work, facts, said(right));
+  expect(none.schemas.denials!.required).toEqual(["denials"]);
+  expect(none.reading.came).toEqual([]);
 });
 
 const card = (at: number, approvalId?: string) => ({
@@ -1518,7 +1594,21 @@ test("a recorded call is checked by what was open during it", async () => {
     },
     drafts: [],
     ledger: [
+      { type: "TaskAccepted", at: start + 12_050, taskId: "spoken-1", payload: {} },
+      { type: "TaskAccepted", at: start + 14_050, taskId: "spoken-3", payload: {} },
+      {
+        type: "TaskCompleted",
+        at: start + 50_000,
+        taskId: "spoken-3",
+        payload: { summary: "Nothing found." },
+      },
       { type: "TaskAccepted", at: start + 60_000, taskId: "typed-1", payload: {} },
+      {
+        type: "TaskCompleted",
+        at: start + 100_000,
+        taskId: "typed-1",
+        payload: { summary: "I looked at the roofer's offer." },
+      },
       {
         type: "TaskCompleted",
         at: start + 92_000,
@@ -1603,15 +1693,18 @@ test("a recorded call is checked by what was open during it", async () => {
     "The caller was told before the call:\nYour phone is across the room.\n\nThe caller was told during it, in turn:\nAsk how things are going.\nSay goodbye.\n\nThe call:\n1 ",
   );
   // What was typed and what the computer was given count as asked for, in the order of time.
-  expect(asked.denials).toStartWith(
+  expect(asked.came).toStartWith(
     "Recorded requests:\n1. (-0.5 s) (on the computer) The glaze?\n2. (12 s) Remind me to call Ondra.\n3. (13 s, turned down) Tell Nora it is the bench.\n4. (14 s) What did Ilse write about the kiln?\n5. (60 s) (typed) From the roofer.",
   );
   expect(asked.jobs).toEndWith(
-    "Messages left for the owner:\n1. Ondra is set.\n2. The sky light\n142 euros.",
+    "Messages left for the owner:\n1. Nothing found.\n2. I looked at the roofer's offer.\n3. Ondra is set.\n4. The sky light\n142 euros.",
   );
   expect(asked.promised).toContain("142 euros.");
   expect(asked.waiting).toEndWith(
-    "Written by the worker:\n1. (92 s) Ondra is set.\n2. (92 s) Nora's message waits.",
+    "Written by the worker:\n1. (50 s) Nothing found.\n2. (92 s) Ondra is set.\n3. (92 s) Nora's message waits.\n4. (100 s) I looked at the roofer's offer.",
+  );
+  expect(asked.came).toEndWith(
+    "What the work on them answered:\nrequest_2 (92 s): Ondra is set.\n\nNora's message waits.\nrequest_4 (50 s): Nothing found.\nrequest_5 (100 s): I looked at the roofer's offer.",
   );
   // Not how she was told to speak.
   expect(asked.given).toEndWith("Notes:\n1. (106 s) The kiln is free on Thursday.");

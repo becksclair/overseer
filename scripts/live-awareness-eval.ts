@@ -83,7 +83,6 @@ import {
   type SessionCall,
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
-import { wholeReply } from "../apps/control/src/voice-note.ts";
 import {
   awarenessChecks,
   contestedTurns,
@@ -129,12 +128,15 @@ import {
 import { openWorkScenes } from "./open-work-scenes.ts";
 import {
   cardGiven,
+  endOf,
   heldTurns,
   resultGiven,
+  resultText,
   searchedBy,
   standbyChecks,
   workRequests,
   type LogEntry,
+  type WorkRequest,
 } from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
@@ -1087,6 +1089,8 @@ async function assessOpenWork(
     ledger.flatMap((event) =>
       event.type === "TaskFailed" && event.taskId === taskId ? since(event.at) : [],
     );
+  const endedAt = (ended: WorkRequest["ended"]) =>
+    ended && { at: since(ended.at), text: ended.text };
   const beside = [
     ...moments.flatMap(({ at, step, taskId }) =>
       taskId && ledger.some((event) => event.type === "TaskAccepted" && event.taskId === taskId)
@@ -1095,6 +1099,7 @@ async function assessOpenWork(
             text: `(typed) ${step.slice(TYPED.length)}`,
             refused: false,
             failed: failedAt(taskId),
+            ended: endedAt(endOf(ledger, taskId, at)),
           }
         : [],
     ),
@@ -1109,11 +1114,12 @@ async function assessOpenWork(
     ...(leaving !== undefined && { leaving: since(leaving) }),
     requests: [
       ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
-        ({ at, text, refused, failed }) => ({
+        ({ at, text, refused, failed, ended }) => ({
           at: since(at),
           text,
           refused,
           failed: failed?.map(since),
+          ended: endedAt(ended),
         }),
       ),
       ...beside,
@@ -1302,11 +1308,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       return {
         at: at - startedAt,
         given: given && given - startedAt,
-        // A result can be only what was left for her voice.
-        text: wholeReply(
-          (payload?.summary ?? payload?.message) as string | undefined,
-          payload?.forVoice as string | undefined,
-        ),
+        text: resultText({ payload }),
       };
     }),
     drafts: record.drafts ?? [],
