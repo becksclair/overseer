@@ -304,7 +304,7 @@ test("a page of memories says that the owner said something later that is still 
 /** Writes the brief of a call with two jobs. Each attempt gets the next answer. */
 async function writeBrief(
   locale: "en" | "es-ES",
-  answers: ("fails" | "never ends" | "unreadable" | "brief")[],
+  answers: ("fails" | "never ends" | "unreadable" | "brief" | object)[],
   { result = "Found. The contact is written Ilse.", isGone = false } = {},
 ) {
   const turns = [
@@ -339,7 +339,11 @@ async function writeBrief(
                 }
                 if (answer === "fails") yield { kind: "failed", message: "Too long" };
                 const reply = { summary: "They looked for a key.", ownerBrief: "I found the key." };
-                const text = answer === "brief" ? JSON.stringify(reply) : "No JSON";
+                const more = typeof answer === "object" ? answer : {};
+                const text =
+                  answer === "brief" || typeof answer === "object"
+                    ? JSON.stringify({ ...reply, ...more })
+                    : "No JSON";
                 yield { kind: "assistant-text", text };
                 yield { kind: "completed" };
               })();
@@ -373,8 +377,8 @@ async function writeBrief(
 }
 
 for (const [locale, label, sound, left] of [
-  ["en", "Result", "a name there is spelled by its sound", "Details are missing here"],
-  ["es-ES", "Resultado", "un nombre va escrito como sonó", "Aquí faltan detalles"],
+  ["en", "Result", "a name there is spelled by its sound", "Details may be missing here"],
+  ["es-ES", "Resultado", "un nombre va escrito como sonó", "Aquí pueden faltar detalles"],
 ] as const) {
   test(`the brief of a call gets how a name is written from the result of the job (${locale})`, async () => {
     // Far longer than any line of the call, and still given whole.
@@ -383,6 +387,7 @@ for (const [locale, label, sound, left] of [
       result,
     });
     expect(instructions[0]).toContain(sound);
+    expect(instructions[0]).not.toContain('"leftOut"');
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain(`- [completed] ${title}\n  ${label}: ${result}\n`);
     expect(prompts[0]).toContain("- [completed] What did the camera show\n</");
@@ -402,6 +407,15 @@ for (const [locale, label, sound, left] of [
     },
   );
 }
+
+test("what a brief says of missing details is in the language of the brief", async () => {
+  const [ownerBrief, leftOut] = ["He encontrado la llave.", "Pueden faltar detalles."];
+  const { written, instructions } = await writeBrief("en", ["fails", { ownerBrief, leftOut }]);
+  expect(instructions[1]).toContain('- "leftOut": this sentence, in the language of "ownerBrief"');
+  expect(written!.ownerBrief).toBe(`${ownerBrief} ${leftOut}`);
+  // Nothing to say where the first attempt has the results.
+  expect((await writeBrief("en", [{ leftOut }])).written!.ownerBrief).toBe("I found the key.");
+});
 
 test("a brief is tried again only where leaving out results can help, and while it may be written", async () => {
   expect((await writeBrief("en", ["fails", "fails"])).written).toBeUndefined();

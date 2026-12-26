@@ -2695,7 +2695,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     )
       return;
     const gen = ledger.operatorGeneration(sessionId);
-    if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
+    const isExcluded = () =>
+      !!gen && !!options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration);
+    if (isExcluded()) return;
     const callId = callIdForUsage(connection);
     if (callRecords.isPrivate(sessionId, callId)) return;
     // A call that outlived a daemon restart began before this connection, and has legs it never saw.
@@ -2747,7 +2749,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       model: refiner.model,
       baseline,
       ...conversation,
-      mayAsk: isCurrent,
+      mayAsk: () => isCurrent() && !isExcluded(),
       signal: episodeRefinerAbort.signal,
     };
     // Only the owner sees where an answer is, so it is judged by the whole call, like their brief.
@@ -2764,8 +2766,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             .get(sessionId, baseline.episodeId)
         )
           return;
-        if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
-          return;
+        if (isExcluded()) return;
         // What was asked before a Reset still becomes the brief, which only the owner reads.
         if (refined.episode && isCurrent())
           saveIndexedEpisode(refined.episode, connection, sources);
@@ -2824,7 +2825,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       model: refiner.model,
       baseline,
       ...whole,
-      mayAsk: () => readCleared(ledger.database, sessionId).at < call.startedAt,
+      mayAsk: () =>
+        readCleared(ledger.database, sessionId).at < call.startedAt && mayBriefSession(sessionId),
       signal: episodeRefinerAbort.signal,
     };
     const job = Promise.all([

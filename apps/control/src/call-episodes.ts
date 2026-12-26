@@ -600,6 +600,17 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
   ].join("\n");
 }
 
+/** Said with a brief that was written without the results. Its writer puts it in the same language. */
+const LEFT_OUT = {
+  en: "Details may be missing here, because this was written without the results of the tasks.",
+  "es-ES":
+    "Aquí pueden faltar detalles, porque este texto se escribió sin los resultados de las tareas.",
+} satisfies Record<VoiceLocale, string>;
+const leftOutKey = (locale: VoiceLocale) =>
+  locale === "es-ES"
+    ? `- "leftOut": esta frase, en el idioma de "ownerBrief": "${LEFT_OUT[locale]}"`
+    : `- "leftOut": this sentence, in the language of "ownerBrief": "${LEFT_OUT[locale]}"`;
+
 /** Each field stands alone: one she gets wrong never costs the others. */
 const synthesizedPayloadSchema = z.object({
   summary: z.string().catch(""),
@@ -608,6 +619,7 @@ const synthesizedPayloadSchema = z.object({
   topics: z.array(z.unknown()).catch([]),
   registerArc: callEpisodeRegisterSchema.optional().catch(undefined),
   ownerBrief: z.string().trim().min(1).optional().catch(undefined),
+  leftOut: z.string().trim().min(1).optional().catch(undefined),
 });
 
 /** The recap for the next call, and the brief the owner reads. The two are never mixed. */
@@ -651,13 +663,7 @@ export async function refineCallEpisodeWithBrain(input: {
   // A result can be longer than the model can read, or read in time. The titles still tell the call.
   if (whole || !tasks.some(({ result }) => result)) return whole;
   if (input.signal?.aborted || input.mayAsk?.() === false) return undefined;
-  const short = await writeEpisode(false);
-  if (!short?.ownerBrief) return short;
-  const note =
-    locale === "es-ES"
-      ? "Aquí faltan detalles, porque este texto se escribió sin los resultados de las tareas."
-      : "Details are missing here, because this was written without the results of the tasks.";
-  return { ...short, ownerBrief: `${short.ownerBrief} ${note}` };
+  return writeEpisode(false);
 
   async function writeEpisode(hasResults: boolean): Promise<RefinedCallEpisode | undefined> {
     // A title is what was heard. The result can have read how a name is written.
@@ -682,7 +688,10 @@ export async function refineCallEpisodeWithBrain(input: {
         brain: input.brain,
         model: input.model,
         childId: `episode-${randomUUID()}`,
-        systemPrompt: episodeSynthesisSystemPrompt(assistantName, locale),
+        systemPrompt: [
+          episodeSynthesisSystemPrompt(assistantName, locale),
+          ...(hasResults ? [] : [leftOutKey(locale)]),
+        ].join("\n"),
         prompt,
         signal,
         mayAsk: input.mayAsk,
@@ -691,7 +700,11 @@ export async function refineCallEpisodeWithBrain(input: {
       if (!reply) return undefined;
       const parsed = synthesizedPayloadSchema.safeParse(replyJson(reply));
       if (!parsed.success) return undefined;
-      const { ownerBrief } = parsed.data;
+      const { leftOut = LEFT_OUT[locale] } = parsed.data;
+      const ownerBrief =
+        parsed.data.ownerBrief && !hasResults
+          ? `${parsed.data.ownerBrief} ${leftOut}`
+          : parsed.data.ownerBrief;
       const recap = cleanLine(parsed.data.summary, MAX_RECAP_CHARS);
       if (!recap) return ownerBrief ? { ownerBrief } : undefined;
       const advice = cleanLines(parsed.data.advice)
