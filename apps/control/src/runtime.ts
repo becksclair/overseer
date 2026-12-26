@@ -487,7 +487,7 @@ type ActiveTask = TaskDispatch & {
     names: ReadonlySet<string>;
     rights: () => RequestRights;
   };
-  /** It was given text that is not the owner's before it read anything, such as a file. */
+  /** It was given text that is not the owner's before it read anything, such as a file or a sign. */
   holdsOthersText?: boolean;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
@@ -3890,7 +3890,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
-  const deviceContext = (sessionId: string, operator: OperatorContract) => {
+  const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
+    const { sessionId } = task;
     const voice = currentVoice(sessionId);
     const device =
       voice?.callDevice &&
@@ -3909,6 +3910,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
+    if (scene) task.holdsOthersText = true;
     // Its events stay in the call, since work she hands over is written to disk.
     const slots = voice?.ambient?.slots;
     let calendar: string | undefined;
@@ -5588,7 +5590,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             claimed.transcriptTail
               ? { ...claimed, transcriptTail: ledger.transcriptTailNow(claimed.commandId) }
               : claimed,
-            currentTrustTier === "owner" ? deviceContext(claimed.sessionId, operator) : undefined,
+            currentTrustTier === "owner" ? deviceContext(claimed, operator) : undefined,
             preparedAttachments,
             currentTrustTier === "owner" ? background : undefined,
             driverOf(operator.target) === "brain",
@@ -5635,8 +5637,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.cancelledBy &&
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
-            claimed.holdsOthersText =
-              attachments!.length > 0 || (!!background && holdsOutsideText(background.sources));
+            // Sources without names can be anyone's.
+            if (
+              attachments!.length > 0 ||
+              (background &&
+                (!areNamed(background.sources) || holdsOutsideText(background.sources)))
+            )
+              claimed.holdsOthersText = true;
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -6447,7 +6454,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             text: claimed.instruction,
             ...(steerOwner
               ? {
-                  deviceContext: [deviceContext(claimed.sessionId, operator), heard]
+                  deviceContext: [deviceContext(currentTask, operator), heard]
                     .filter(Boolean)
                     .join("\n\n"),
                 }
@@ -10163,7 +10170,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         commandId,
         text: SEND_BACK[kind].prompt(task),
         isHostText: true,
-        ...(isForOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
+        ...(isForOwner ? { deviceContext: deviceContext(task, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",
       });

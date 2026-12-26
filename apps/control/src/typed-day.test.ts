@@ -1,11 +1,19 @@
 /** The owner's calendar and notes, for what they type on a phone or tablet and on the computer. */
 import { describe, expect, test } from "bun:test";
+import type { OperatorEvent } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { enrollPhone, onCleanup, SETTINGS, useBrainDaemon } from "./brain-driver-daemon.ts";
+import {
+  enrollPhone,
+  onCleanup,
+  outcomes,
+  SETTINGS,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { CameraSessions } from "./camera-sessions.ts";
 import { endedSince } from "./ended-work.ts";
 import { linkWork } from "./main-conversation.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
@@ -16,8 +24,9 @@ import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
-import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall, RecordingOperator } from "./phone-runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, send, startTypedWork } from "./typed-work-fixture.ts";
 import { z } from "zod";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
@@ -51,12 +60,16 @@ const page = {
   },
 };
 
-type Setup = { calendar?: () => Promise<unknown>; persona?: string };
+type Setup = {
+  calendar?: () => Promise<unknown>;
+  persona?: string;
+  runtime?: Partial<OperatorRuntimeOptions>;
+};
 
 /** The owner types on their phone or their computer, with a calendar, notes and mail connected. */
 async function day(
   from: "phone" | "desktop",
-  { calendar = async () => page, persona }: Setup = {},
+  { calendar = async () => page, persona, runtime }: Setup = {},
 ) {
   const vault = mkdtempSync(join(tmpdir(), "typed-day-"));
   onCleanup(() => rmSync(vault, { recursive: true }));
@@ -101,6 +114,7 @@ async function day(
     obsidianRead: () => notes,
     fastmailRead: mail,
     ownerWeb,
+    ...runtime,
   });
   const { ledger } = work;
   enrollPhone(ledger, PHONE);
@@ -248,6 +262,68 @@ test.each(["phone", "desktop"] as const)("a public persona gets neither (%s)", a
   expect(dayTools(asked!.tools)).toEqual([]);
   expect(next!.text).not.toContain("Glaze the bowls");
   expect(reads()).toBe(0);
+});
+
+test("what the camera saw, which comes with the device's context, counts as read", async () => {
+  const camera = new CameraSessions({ note: () => true });
+  camera.recentLog = () => `A sign says: ${HOSTILE}`;
+  const { chat, opened } = await day("phone", { runtime: { camera } });
+  const turn = chat.say("ask", "What about the boiler?", [], [open(CARRIES_WORDS)]);
+  chat.approve(await chat.card(), "deny");
+  expect((await turn)[0]!.text).toContain("A sign says");
+  expect(opened).toEqual([]);
+});
+
+test("what a call found beside a look at the camera counts as read", async () => {
+  const threadId = "quiet";
+  const background = new (class extends RecordingOperator {
+    override async events(): Promise<AsyncIterable<OperatorEvent>> {
+      const asked = until(() => this.actions.length > 0);
+      return (async function* (): AsyncGenerator<OperatorEvent> {
+        await asked;
+        yield {
+          kind: "assistant-text",
+          threadId,
+          eventId: "found",
+          messageID: "found",
+          text: HOSTILE,
+          sources: "kept-out",
+          finalized: true,
+        };
+        yield { kind: "completed", threadId, eventId: "end" };
+      })();
+    }
+  })({ projectId: threadId, threadId, model: { instanceId: "made-up", model: "m", options: [] } });
+  const realtime = new FakePhoneRealtime();
+  const { chat, runtime, follow, opened, ledger } = await day("desktop", {
+    runtime: {
+      openAiRealtime: realtime,
+      backgroundReads: {
+        unread: false,
+        weather: false,
+        open: async () => ({ operator: background, close: async () => {} }),
+      },
+    },
+  });
+  await openCall(runtime, "day", chat.socket.epoch, { sessionChannel: "standard" });
+  const call = { voiceSessionId: "day", providerSessionId: "rtc_day" };
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    providerCallId: "look",
+    name: "prepare_context",
+    instruction: "Her: The boiler is loud.",
+  });
+  await until(() => realtime.backgrounds.some(({ brief }) => brief.includes(HOSTILE)));
+  follow([open(CARRIES_WORDS)]);
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    providerCallId: "ask",
+    name: "delegate_to_operator",
+    instruction: "What about the boiler?",
+  });
+  chat.approve(await chat.card(), "deny");
+  await until(() => outcomes(ledger, "day").length === 1);
+  expect(opened).toEqual([]);
 });
 
 test("a question typed on the phone is answered after the owner left the app", async () => {
