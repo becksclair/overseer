@@ -2007,13 +2007,24 @@ describe("a typed task's effort choice", () => {
     }
   });
 
-  test.each([
-    ["she asked for the transcript tail", { payload: { includeTranscriptTail: true } }],
-    ["it is excluded from ingestion", { ingestionPolicy: "exclude" }],
-  ] as const)("a typed task is never chosen for when %s", async (_, extra) => {
+  test("a typed task that brings the words before it is chosen for by its own", async () => {
     const d = await daemon();
     try {
       await d.open();
+      const extra = { payload: { includeTranscriptTail: true } };
+      await d.type("effort-1", "Say hello", "TaskSteer", extra);
+      await until(() => ended(d.events()));
+      expect(d.calls.picks.map(({ excerpt }) => excerpt)).toEqual(["Say hello"]);
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("a typed task is never chosen for when it is excluded from ingestion", async () => {
+    const d = await daemon();
+    try {
+      await d.open();
+      const extra = { ingestionPolicy: "exclude" } as const;
       const receipt = await d.type("effort-1", "Say hello", "TaskSteer", extra);
       expect(receipt.outcome).toMatchObject({ status: "accepted" });
       await until(() => ended(d.events()));
