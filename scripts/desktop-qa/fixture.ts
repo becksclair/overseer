@@ -331,6 +331,7 @@ const jobAlerts = new JobAlerts({
   callActive: () => false,
   mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
   workers: () => ({ running: false, finished: [] }),
+  leftForCall: (_sessionId, note) => note,
   onSaved(sessionId, dedupeKey) {
     report({ saved: dedupeKey });
     service.resultSaved(sessionId, dedupeKey);

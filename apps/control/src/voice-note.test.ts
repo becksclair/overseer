@@ -10,6 +10,7 @@ import {
   operatorFail,
   operatorFinish,
   operatorReply,
+  taskCommand,
   voiceTask,
 } from "./runtime-fixture.ts";
 import { t3Ledger } from "./test-support.ts";
@@ -24,6 +25,8 @@ import {
 afterEach(cleanUpRuntimeDatabases);
 
 const note = "Give the courier time from your calendar.";
+/** The same as the owner reads it. */
+const open = `You asked about this on your call, and it may still be open:\n\n${note}`;
 const tag = voiceNoteTag("voice-1");
 const marked = (text: string) => `<${tag}>${text}</${tag}>`;
 const mixed = `Nora wrote about lunch.\n\n${marked(note)}`;
@@ -156,8 +159,10 @@ describe("what the operator leaves for the voice", () => {
           if (when === "before it is delivered") await run.hangUp();
           await until(() => run.late().length === 1 || run.errors.length > 0);
           expect(run.errors).toEqual([]);
-          expect(run.late()).toEqual([words]);
-          expect(run.chat().join("\n\n")).toBe(words);
+          const shown = words.replace(note, open);
+          // After a hangup before the reply, all that there is of it is what they read.
+          expect(run.late()).toEqual([when === "before the reply" ? shown : words]);
+          expect(run.chat().join("\n\n")).toBe(shown);
         } finally {
           await run.close();
         }
@@ -172,8 +177,9 @@ describe("what the operator leaves for the voice", () => {
         operatorFinish(run.operator, "run-1:completed");
         await until(() => run.late().length === 1 || run.errors.length > 0);
         expect(run.errors).toEqual([]);
-        expect(run.late()).toEqual([words]);
-        expect(run.chat().join("\n\n")).toBe(words);
+        const shown = words.replace(note, open);
+        expect(run.late()).toEqual([shown]);
+        expect(run.chat().join("\n\n")).toBe(shown);
       } finally {
         await run.close();
       }
@@ -283,13 +289,35 @@ describe("what the operator leaves for the voice", () => {
       await until(() => first.recorded().length === 3);
       expect(first.ledger.sessionChatMessages("voice-1").messages.map(({ text }) => text)).toEqual([
         "Nora wrote about lunch.",
-        note,
+        open,
       ]);
     } finally {
       await runtime.close();
       first.ledger.close();
     }
   });
+});
+
+test("a note in the answer to what the owner typed is not taken for a question of a call", async () => {
+  const run = await task();
+  try {
+    operatorReply(run.operator, "first", "Nora wrote about lunch.");
+    operatorFinish(run.operator, "run-1:completed");
+    await until(() => run.types().includes("TaskCompleted"));
+    run.inbox.socket.send(
+      JSON.stringify({
+        ...taskCommand("voice-1", run.session.connectionEpoch, "typed"),
+        taskId: "typed",
+      }),
+    );
+    await until(() => run.operator.actions.length === 2);
+    operatorReply(run.operator, "second", marked(note));
+    // The first answer, what was typed, and the answer to it.
+    await until(() => run.chat().length === 3);
+    expect(run.chat().at(-1)).toBe(note);
+  } finally {
+    await run.close();
+  }
 });
 
 const split = (reply: string) => splitVoiceNote(reply, "voice-1");

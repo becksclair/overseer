@@ -302,11 +302,17 @@ describe("a delegated job", () => {
   test("gives the owner what was left for the voice when the call ended before it", async () => {
     const job = await delegated();
     const tag = voiceNoteTag("voice-1");
-    operatorReply(job.operator, "reply", `<${tag}>Lunch is at noon.</${tag}>`);
+    operatorReply(job.operator, "reply", `<${tag}>Does noon work for lunch?</${tag}>`);
     await job.hangUp();
     operatorFinish(job.operator, "done");
     await job.settled();
-    expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: "Lunch is at noon." }]);
+    expect(jobs(job.runtime.ledger)).toMatchObject([
+      {
+        summary:
+          "You asked about this on your call, and it may still be open:\n\nDoes noon work for lunch?",
+      },
+    ]);
+    expect(job.judged).toMatchObject([{ result: "Does noon work for lunch?" }]);
   });
 
   test("tells a failure and a result that needs the owner apart, and drops a cancelled job", async () => {
@@ -495,6 +501,7 @@ async function handedOn(mayBeSeen = () => false) {
     callActive: () => false,
     mayBeSeen,
     workers: () => workers,
+    leftForCall: (_sessionId, note) => note,
     onError: (error) => {
       throw error;
     },

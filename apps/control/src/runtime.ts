@@ -4111,7 +4111,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           source: "system",
           ingestionPolicy: "exclude",
           type: "AssistantTurnFinal",
-          payload: { turnId, text: words },
+          payload: {
+            turnId,
+            text: controlPrompts(sessionLocale(sessionId)).leftForCall(words),
+          },
         },
         service.publish,
       );
@@ -5159,6 +5162,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
+    leftForCall: (sessionId, unsaid) =>
+      controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,
     ...options.jobAlertTiming,
@@ -10255,12 +10260,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * A reply as the record holds it. A note for the voice is set apart only while the call that asked
-   * can still be told. Without one, the owner gets every word.
+   * can still be told. Without one, the owner gets every word, and reads what was left for the call.
    */
-  const forOwner = (task: ActiveTask, reply: string): Reply =>
-    listeningCall(task)
-      ? splitVoiceNote(reply, task.sessionId)
-      : { text: withoutVoiceTags(reply, task.sessionId) };
+  const forOwner = (task: ActiveTask, reply: string): Reply => {
+    const { sessionId } = task;
+    if (!ledger.delegationForTask(sessionId, task.taskId))
+      return { text: withoutVoiceTags(reply, sessionId) };
+    const split = splitVoiceNote(reply, sessionId);
+    if (!split.forVoice || listeningCall(task)) return split;
+    const { leftForCall } = controlPrompts(sessionLocale(sessionId));
+    return { text: wholeReply(split.text, leftForCall(split.forVoice)) };
+  };
 
   /** Tell the voice model about work that is still running. Best effort; false when not told. */
   async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {
