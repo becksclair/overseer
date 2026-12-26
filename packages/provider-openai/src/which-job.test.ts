@@ -58,6 +58,7 @@ type Verdicts = {
   chance?: number;
   asks_more?: Verdict;
   called_off?: Verdict;
+  changes_kept?: Verdict;
   about_talk?: Verdict;
 };
 /** What the judge of the jobs makes of it. */
@@ -290,6 +291,18 @@ describe("which job is meant counts for more than what the words are taken for",
     await c.hears(
       "Forget the reminder about the cat.",
       { intent: ["cancel"], stops: ["job_2"], called_off: ["reminder"] },
+      "item",
+    );
+    expect(c.calls).toMatchObject([{ name: "steer_operator" }]);
+  });
+
+  test("a correction of what is saved for the owner stops no job that is about the same", async () => {
+    const c = await call([FERNS, CAT], {
+      kept: () => ["When you call about the cat, ask for Nora."],
+    });
+    await c.hears(
+      "No, not Nora. Ask for Tom about the cat.",
+      { intent: ["cancel"], stops: ["job_2"], changes_kept: ["yes"] },
       "item",
     );
     expect(c.calls).toMatchObject([{ name: "steer_operator" }]);

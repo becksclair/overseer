@@ -113,6 +113,8 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 `bun scripts/which-job-eval.ts` counts, with several jobs at work, how often a turn stops the one that is meant, one that is not, or leads to a question which one, in English and Spanish. Stopping the wrong one is the serious mistake. It also counts requests made in the same breath as a stop that would be lost. The groups work as above. `--limit` caps what may be noted for the `OVERSEER_VOICE_PURPOSE`, and `--classifier` counts another version of `intent.ts`.
 
+`bun scripts/changes-kept-eval.ts` does the same for a correction of something that is saved for the owner, such as a standing rule: how often one is taken for talk, and how often talk about it is taken for one. It also counts promises of hers with nothing behind them that go unnoticed, and changes to a standing rule that are wrongly traced to the owner's own words, or wrongly not. Run it after any change to one of those three questions.
+
 `bun scripts/told-answers-eval.ts` asks the real question after a call, whether she told an answer, about invented transcripts in English and Spanish. It counts answers taken for told that the owner never heard, which would hide them in the call card, and told ones that the chat repeats. Hiding one is the serious mistake. Run it after any change to that request, also with `--long`, which makes one long call of them. The groups work as above.
 
 ## Replies that end too early, or rightly wait

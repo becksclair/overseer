@@ -104,6 +104,10 @@ const TOKEN_SECRET_RE =
 const FENCE_TAG_RE =
   /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64})[^>]*>/gi;
 
+/** The owner's own words, or a text about them, for a judge. */
+export const withoutCredentials = (text: string) =>
+  scrubOwnerPointerText(text, { preserveNewlines: true });
+
 const SEARCH_STOP_WORDS = new Set([
   "am",
   "an",
