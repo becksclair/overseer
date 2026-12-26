@@ -171,7 +171,7 @@ async function call(
     compact() {
       for (const usage_ratio of [0.95, 0.3])
         push("session.usage.updated", { context_window: { usage_ratio } });
-      return contents("instructions").at(-1)!;
+      return contents("instructions").findLast((text) => text.includes("<<<state"))!;
     },
     async analysis(isOn: boolean) {
       gateway.setAnalysisMode("session", isOn, { source: "ui" });
