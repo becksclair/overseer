@@ -52,7 +52,7 @@ const running = { activeTask: () => LETTER };
  * whether they ask how things stand.
  */
 async function call(
-  intent: Verdict,
+  intent: Verdict | (() => Verdict),
   {
     asked = YES,
     state,
@@ -96,7 +96,9 @@ async function call(
         return Response.json({
           answers: names.map((name: string) =>
             name === "intent"
-              ? intent
+              ? typeof intent === "function"
+                ? intent()
+                : intent
               : name === "asked"
                 ? asked
                 : name === "asks_state"
@@ -168,6 +170,15 @@ async function call(
       gateway.desktopSpeechEnded(ids);
     },
     /** The service confirms that she has what was last given to her to say. */
+    async result() {
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "session",
+        providerSessionId: "provider",
+        providerCallId: "earlier",
+        output: { status: "completed", summary: "The ferry leaves at nine." },
+        sources: [],
+      });
+    },
     sheHasIt: () =>
       push("session.commentary.appended", {
         client_event_id: sent.findLast(({ type }) => type === "session.commentary.append")?.[
@@ -244,8 +255,8 @@ test.each([
   expect(c.hinted()).toEqual([handOverAgain]);
   c.sheHasIt();
   c.sheHandsOver("again");
-  // It waits for no more words, and the judge is not asked again.
-  await Bun.sleep(10);
+  // Once no words have come for it, it goes, and the judge is not asked again.
+  await noWordsCome();
   expect(c.calls).toMatchObject([{ name, instruction: TALK_WORDS, providerCallId: "again" }]);
   expect(c.questions).toHaveLength(1);
   expect(c.calls).toHaveLength(1);
@@ -275,10 +286,7 @@ test("what she hands over after new words is for those, not the ones held before
   await Bun.sleep(2_000);
   c.sheHandsOver("next");
   await Bun.sleep(4_000);
-  expect([c.calls, c.told("next")]).toEqual([
-    [],
-    [held("Ha, we will see.", answerHer, restStands)],
-  ]);
+  expect([c.calls, c.told("next")]).toEqual([[], [held("Ha, we will see.", notWork, restStands)]]);
 });
 
 test.each([
@@ -378,6 +386,9 @@ test("words that do not seem to ask how things stand are work once she hands the
 });
 
 /** Held words about which she has the note, so that only she can still send them on. */
+/** As long as words that are still coming are waited for. */
+const noWordsCome = () => Bun.sleep(1_500);
+
 async function heldTalk() {
   const c = await call(TALK, { ...running, asked: NO });
   c.says(TALK_WORDS);
@@ -425,7 +436,7 @@ test("she can still send them on well into her answer to the note", async () => 
     await Bun.sleep(1_000);
   }
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   expect(c.calls).toMatchObject([{ instruction: TALK_WORDS }]);
 });
 
@@ -443,7 +454,7 @@ test("a long reply that the note came into does not use up the second try", asyn
   }
   await Bun.sleep(4_000);
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   expect(c.calls).toMatchObject([{ instruction: TALK_WORDS, providerCallId: "again" }]);
 });
 
@@ -452,7 +463,7 @@ test("nor does it that she says she will look first", async () => {
   c.sheSays("Let me look that up.");
   await Bun.sleep(4_000);
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   expect(c.calls).toMatchObject([{ instruction: TALK_WORDS }]);
 });
 
@@ -464,8 +475,95 @@ test("words on their way are waited for, and the handoff is for them", async () 
   c.says("And the framer?");
   await Bun.sleep(6_000);
   expect(c.calls).toEqual([]);
-  expect(c.told("next")).toEqual([held("And the framer?", answerHer, restStands)]);
+  expect(c.told("next")).toEqual([held("And the framer?", notWork, restStands)]);
 });
+
+const NEW_REQUEST = "Text Nora that I am late.";
+
+/** As the rehearsal line sends it: no word of when she begins or stops speaking. */
+test.each(
+  [
+    ["while work runs", running, "steer_operator"],
+    ["with nothing running", {}, "delegate_to_operator"],
+  ].flatMap(([when, options, name]) =>
+    [100, 300, 1_000].map((lag) => [when, lag, options, name] as const),
+  ),
+)(
+  "a handoff that is ahead of its words is for them %s, by %i ms",
+  async (_, lag, options, name) => {
+    let heard = TALK;
+    const c = await call(() => heard, { ...(options as Partial<LiveGatewayOptions>), asked: NO });
+    c.says(TALK_WORDS);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheHasIt();
+    heard = verdict("delegate", 0.9);
+    c.sheHandsOver("next");
+    await Bun.sleep(lag);
+    c.says(NEW_REQUEST);
+    await Bun.sleep(6_000);
+    const sent = c.calls.filter((made) => made.name !== "prepare_context");
+    expect(sent.map((made) => made.name)).toEqual([name as FunctionCall["name"]]);
+    expect(sent[0]!.instruction).toContain(NEW_REQUEST);
+    expect(sent[0]!.instruction).not.toContain(TALK_WORDS);
+  },
+);
+
+test.each([
+  ["while work runs", running, ["cancel_operator_task"] as FunctionCall["name"][]],
+  ["with nothing running", {}, [] as FunctionCall["name"][]],
+])("nor does the held talk start when late words take it back %s", async (_, options, names) => {
+  let heard = TALK;
+  const c = await call(() => heard, { ...(options as Partial<LiveGatewayOptions>), asked: NO });
+  c.says(TALK_WORDS);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  c.sheHasIt();
+  heard = verdict("activeTask" in options ? "cancel" : "none", 0.9);
+  c.sheHandsOver("next");
+  await Bun.sleep(300);
+  c.says("No, never mind, leave it.");
+  await Bun.sleep(6_000);
+  expect(
+    c.calls.filter((made) => made.name !== "prepare_context").map((made) => made.name),
+  ).toEqual(names);
+});
+
+test("two handoffs close together still send the held words, once", async () => {
+  const c = await heldTalk();
+  c.sheHandsOver("again");
+  await Bun.sleep(200);
+  c.sheHandsOver("more");
+  await noWordsCome();
+  expect(c.calls).toMatchObject([{ instruction: TALK_WORDS, providerCallId: "more" }]);
+  expect(c.calls).toHaveLength(1);
+});
+
+test("a result told in between ends the second try", async () => {
+  const c = await heldTalk();
+  c.sheSays("Oh, ");
+  await c.result();
+  c.sheSays("the ferry leaves at nine. ");
+  c.sheHandsOver("later");
+  await Bun.sleep(5_000);
+  expect(c.calls).toEqual([]);
+});
+
+test.each(["Okay.", "Right then."])(
+  "%s after held words is not sent in their place",
+  async (ack) => {
+    const c = await heldTalk();
+    c.says(ack);
+    await Bun.sleep(100);
+    c.sheHandsOver("next");
+    await Bun.sleep(5_000);
+    c.sheHasIt();
+    c.sheHandsOver("again");
+    await Bun.sleep(5_000);
+    expect(c.calls).toEqual([]);
+    expect(c.told("next")).toEqual([held(ack, notWork, restStands)]);
+  },
+);
 
 test("if no words come after all, what was held goes on", async () => {
   const c = await heldTalk();
@@ -521,7 +619,7 @@ test("work ends the look that was started for the words", async () => {
   await Bun.sleep(3_000);
   c.sheHasIt();
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   const [look, work] = c.calls;
   expect([look!.name, work!.name]).toEqual(["prepare_context", "delegate_to_operator"]);
   expect(work!.endsLook).toBe(look!.providerCallId);
@@ -540,7 +638,7 @@ test("what calls something off does not become work on the first handoff", async
   expect([c.calls, c.told()]).toEqual([[], [held(words)]]);
   c.sheHasIt();
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
 });
 
@@ -591,7 +689,7 @@ test("what she only mentioned can be handed over once more too", async () => {
   expect([c.calls, c.told(), c.hinted()]).toEqual([[], [held(words, notAsked)], [handOverAgain]]);
   c.sheHasIt();
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
 });
 
@@ -607,7 +705,7 @@ test("the record says what the judge found asked, and marks a second handoff", a
   await Bun.sleep(3_000);
   c.sheHasIt();
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   expect(
     records.filter(([type]) => type === "turn.verdict" || type === "delegation.again"),
   ).toEqual([
@@ -624,7 +722,7 @@ test("nothing is looked up beside the work that a second handoff starts", async 
   await Bun.sleep(3_000);
   c.sheHasIt();
   c.sheHandsOver("again");
-  await Bun.sleep(10);
+  await noWordsCome();
   look.resolve(true);
   await Bun.sleep(1_000);
   expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator"]);

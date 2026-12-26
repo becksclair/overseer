@@ -5350,25 +5350,16 @@ export class OpenAiLiveGateway {
       this.isStillOnIt(heldAgain.since, call.open.assistant?.startedAt ?? delegatedAt)
         ? heldAgain.request
         : undefined;
-    const sendOn = (held: Request) => {
-      call.heldAgain = undefined;
-      held.turn.handedOverAgain = true;
-      call.heldBack.delete(held.turn);
-      this.diagnose(call, "delegation.again", { delegationId, startMs: held.turn.startMs });
-      void this.route(call, held, delegationId);
-    };
-    // At once while nothing was said since. Words that are on their way are waited for as ever.
-    if (
-      insisted &&
-      !phoneLocked &&
-      call.userSpeechStopped === undefined &&
-      call.dialogue.findLast((entry) => entry.role === "user") === insisted.turn
-    )
-      return sendOn(insisted);
     // A voicemail says nothing more, so on a phone call what was said since the last work is news
     // enough. Decided on arrival: a repeat of work still running must not start it again later.
     const news = !call.work && (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0);
     const request = call.lateRequest;
+    // Its words can lag behind the handoff. Where the service does not say that she is speaking,
+    // the held ones wait that long for them.
+    const wait =
+      insisted && call.userSpeechStopped === undefined
+        ? this.timing.handoffWordsMs
+        : this.timing.orphanDelegationMs;
     const orphan = {
       delegationId,
       analysis: call.analysis === true,
@@ -5397,6 +5388,15 @@ export class OpenAiLiveGateway {
           return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
         }
         const turn = call.dialogue.findLast((entry) => entry.role === "user");
+        // No words came for it, so it is for the held ones, unless something has ended that try.
+        if (insisted && turn === insisted.turn && call.heldAgain?.request === insisted) {
+          call.heldAgain = undefined;
+          turn.handedOverAgain = true;
+          call.heldBack.delete(turn);
+          this.diagnose(call, "delegation.again", { delegationId, startMs: turn.startMs });
+          void this.route(call, insisted, delegationId);
+          return;
+        }
         const turnRecentlyFinished =
           turn !== undefined &&
           turn.finishedAt !== undefined &&
@@ -5468,9 +5468,6 @@ export class OpenAiLiveGateway {
           return;
         }
         if (turn) {
-          // No other words came, and nothing has ended the second try meanwhile.
-          if (insisted?.turn === turn && call.heldAgain?.request === insisted)
-            return sendOn(insisted);
           const held = call.heldBack.get(turn);
           if (held) return this.tell(call, delegationId, held);
         }
@@ -5540,7 +5537,7 @@ export class OpenAiLiveGateway {
           return;
         }
         void this.route(call, request, delegationId);
-      }, this.timing.orphanDelegationMs),
+      }, wait),
     };
     call.orphan = orphan;
   }
@@ -5787,8 +5784,12 @@ export class OpenAiLiveGateway {
     isOffer?: boolean,
   ): HeldNote {
     const { knownPlans, notWork, notAsked, answerHer } = openAiPrompts(call.locale);
+    // "Okay." after held words asks for nothing, and is not what she would hand over once more.
+    const isTalkAfterHeld =
+      turn.isOnlyTalk && call.heldAgain !== undefined && call.heldAgain.request.turn !== turn;
     const again =
       request?.turn === turn &&
+      !isTalkAfterHeld &&
       !turn.desktopSpeech &&
       !call.analysis &&
       !this.isExternalPhone(call) &&
@@ -10126,8 +10127,14 @@ export class OpenAiLiveGateway {
 
   /** Close a delegation for words already acted on together with that work. */
   private fold(call: ActiveCall, delegationId: string): void {
-    if (call.work) call.work.folded.push(delegationId);
-    else this.tell(call, delegationId, openAiPrompts(call.locale).folded);
+    if (call.work) {
+      call.work.folded.push(delegationId);
+      return;
+    }
+    // This note gives her nothing to say, so a second try goes on.
+    const { heldAgain } = call;
+    this.tell(call, delegationId, openAiPrompts(call.locale).folded);
+    call.heldAgain = heldAgain;
   }
 
   /**
@@ -10197,7 +10204,11 @@ export class OpenAiLiveGateway {
       // What the room looks like is nothing about the work.
       if (!scene) delete call.work?.cued;
       if (kind === "commentary" && nativeId && !pending) call.delegations.set(nativeId, "released");
-      if (kind === "commentary") call.lastTranscriptAt = Date.now();
+      if (kind === "commentary") {
+        call.lastTranscriptAt = Date.now();
+        // Given something else to say, she is no longer on the note about held words.
+        call.heldAgain = undefined;
+      }
       told(true);
       return true;
     } catch (error) {
