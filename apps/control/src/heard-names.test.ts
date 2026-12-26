@@ -314,6 +314,27 @@ test("on a call, what the owner said again has the date of the last time", () =>
   ]);
 });
 
+test("on a call, memories that differ only at the end are two memories", () => {
+  const start = "We talked about the shelves, the lamp and the garden for a while. ".repeat(4);
+  const items = ["Thursday", "Tuesday"].map((day) => ({
+    text: `${start}The flight is on ${day}.`,
+    domain: "private:kate",
+  }));
+  const told = formatHindsightMemories(items);
+  expect(told.map(({ text }) => text)).toEqual(items.map(({ text }) => `(memory) ${text}`));
+  expect(new Set(told.map(({ key }) => key)).size).toBe(2);
+  const exclude = new Set([normalizeBriefFingerprint("- " + told[0]!.text)]);
+  expect(formatHindsightMemories(items, { exclude })).toMatchObject([{ text: told[1]!.text }]);
+  // In any script, and with any sign.
+  const others = ["Полёт в четверг", "Полёт во вторник", "It cost 9 €", "It cost 9 $"];
+  expect(
+    texts(
+      others.map((text) => ({ text })),
+      {},
+    ),
+  ).toHaveLength(4);
+});
+
 const readPage = async (results: HindsightBackgroundItem[]) => {
   const memory = { recall: async () => ({ results }) } as unknown as HindsightMemory;
   return (await new RecallPages(memory).read({ query: "Who rang?" }, isCurrent))!;

@@ -525,13 +525,13 @@ function clean(value: string, maxChars: number): string {
   return `${wordEnd > maxChars / 2 ? slice.slice(0, wordEnd) : slice}…`;
 }
 
+/** The whole of a line without its label. Two that differ only at the end are not the same. */
 export function normalizeBriefFingerprint(text: string): string {
   return text
     .replace(/^\s*[-*•]\s*(?:\((?:[^)]{1,40}|[^);]{1,40}; [^)]*)\)|\[[^\]]{1,48}\])\s*/u, "")
     .toLowerCase()
-    .replaceAll(/[^a-z0-9áéíóúñü]+/gu, " ")
-    .trim()
-    .slice(0, 160);
+    .replaceAll(/[^\p{L}\p{M}\p{N}\p{S}]+/gu, " ")
+    .trim();
 }
 
 type BriefingLine = {
@@ -856,7 +856,7 @@ export function formatHindsightMemories(
     ];
     const line = (words: string, ...more: (string | false)[]) =>
       `(${[...tags, ...more].filter(Boolean).join("; ")}) ${words}`;
-    const same = line(clean(item.body, WHOLE_MEMORY_CHARS));
+    const same = line(item.body);
     const said = Date.parse(eventTime);
     // To the second, because a correction can follow at once.
     const date =
