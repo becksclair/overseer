@@ -245,7 +245,7 @@ Admin clients send `POST /v1/watch-events`. Give each occurrence its own nonblan
 | `400`                         | Check the input. If the ID is pending with different content, retry the original event unchanged. A new occurrence needs a new ID.      |
 | `403`                         | Check admin access. Connector events also require a verified read-only background lane.                                                 |
 
-Rules run first. Unmatched T3 events of kind `waiting_approval`, `waiting_question`, `completed`, `failed` or `moved` request a nudge locally. Other unmatched events can send their source, kind, title and summary to OpenAI Decisions. A failed request falls back to a badge. An uncertain verdict stays silent.
+Rules run first. Unmatched T3 events of kind `waiting_approval`, `waiting_question`, `completed`, `failed`, `stopped` or `moved` request a nudge locally. T3 events of these kinds are never combined with another alert. Other unmatched events can send their source, kind, title and summary to OpenAI Decisions. A failed request falls back to a badge. An uncertain verdict stays silent.
 
 Before calling Decisions for a stable ID, the daemon saves a pending claim with a digest of the normalized input. A matching retry can recover a badge when the daemon detects the original process has exited or the claim is at least 30 seconds old. Recovery needs the sender's retry and does not call Decisions again. Alert coalescing happens **after** classification, so different IDs for the same subject can still incur separate charges.
 

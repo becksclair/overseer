@@ -7,7 +7,7 @@ import { createWatchTriage } from "@overseer/provider-openai";
 import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { Ledger } from "./ledger.ts";
 import { T3ThreadWatcher, type T3WatchEvent } from "./t3-thread-watcher.ts";
-import { WatchRuleStore } from "./watch-rule-store.ts";
+import { migrateWatchRules, WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 
 function approvalInspector(): T3ReadOnlyInspector {
@@ -109,6 +109,28 @@ describe("T3 watch delivery under SQLite contention", () => {
     }
     expect(requests).toBe(0);
     expect(ledger.database.query("SELECT COUNT(*) AS n FROM watch_events").get()).toEqual({ n: 2 });
+  });
+
+  test("two requests of one thread that meet a busy ledger are both delivered later", async () => {
+    using db = watchLedger();
+    const delivered: string[] = [];
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        ...approvalInspector(),
+        listPendingQuestions: async () => ({ requestIds: ["question"] }),
+      },
+      onEvent: ({ kind }) => {
+        db.ledger.database.exec("BEGIN IMMEDIATE; ROLLBACK");
+        delivered.push(kind);
+      },
+    });
+    watcher.watch("thread");
+    db.peer.exec("BEGIN IMMEDIATE");
+    expect(await watcher.pollOnce()).toHaveLength(2);
+    expect(delivered).toEqual([]);
+    db.peer.exec("ROLLBACK");
+    await watcher.pollOnce();
+    expect(delivered).toEqual(["waiting_question", "waiting_approval"]);
   });
 
   test("a retry belongs only to the original subscription and stops after the next poll", async () => {
@@ -546,5 +568,167 @@ describe("T3ThreadWatcher (Phase 2)", () => {
     expect(failEvents[0]?.kind).toBe("failed");
     expect(failEvents[0]?.summary).toContain("Patch conflict on main");
     expect(failEvents[0]?.summary).not.toContain("Stale run-1 error");
+  });
+});
+
+/** What T3 Code shows at one look: how many requests it counts, and which of them it names. */
+type Look = {
+  counted?: number;
+  questions?: string[];
+  approvals?: string[];
+  lastItem?: string;
+  status?: string;
+};
+
+/** Watches one thread as the daemon does, looking every five seconds, and returns what is told. */
+function watchThread(database: Database) {
+  let look: Look = {};
+  let now = 0;
+  const told: string[] = [];
+  const broker = new WatchRulesBroker({
+    store: new WatchRuleStore(database),
+    now: () => now,
+    triageAmbiguous: createWatchTriage({ apiKey: "synthetic" }),
+    // No call is running.
+    deliverNudge: () => false,
+    onDeliver: (event) => told.push(event.kind),
+  });
+  const subjects = new Set<string>();
+  const watcher = new T3ThreadWatcher({
+    now: () => now,
+    onEvent: (event) => {
+      subjects.add(event.subjectId);
+      return broker.ingest({ ...event, source: "t3" });
+    },
+    inspector: {
+      listThreads: async () => ({ threads: [] }),
+      readThreadActivity: async (threadId) => ({
+        thread: {
+          threadId,
+          title: "Test",
+          status: look.status ?? "running",
+          latestRunId: "run",
+          pendingRequestCount: look.counted ?? 0,
+        },
+        items: [
+          ...(look.approvals ?? []).map((itemId) => ({
+            itemId,
+            type: "approval_request",
+            status: "in_progress",
+          })),
+          ...(look.lastItem ? [{ itemId: look.lastItem, type: "command_execution" }] : []),
+        ],
+      }),
+      listPendingQuestions: async () => ({ requestIds: look.questions ?? [] }),
+      readPendingQuestion: async () => ({ prompt: "Which branch?" }),
+    },
+  });
+  watcher.watch("thread");
+  return {
+    broker,
+    subjects,
+    /** The kinds told at each of these looks. */
+    async see(...looks: Look[]) {
+      const kinds: string[][] = [];
+      for (look of looks) {
+        now += 5_000;
+        await watcher.pollOnce();
+        kinds.push(told.splice(0));
+      }
+      return kinds;
+    },
+  };
+}
+
+function watchDatabase() {
+  const database = new Database(":memory:", { strict: true });
+  migrateWatchRules(database);
+  return database;
+}
+
+describe("what a watched thread needs always reaches the owner", () => {
+  test("requests and an end within a minute are each told, about one subject", async () => {
+    using database = watchDatabase();
+    const thread = watchThread(database);
+    expect(
+      await thread.see(
+        {},
+        { counted: 1, approvals: ["first"] },
+        { counted: 1, approvals: ["second"] },
+        { counted: 1, questions: ["question"] },
+        {},
+        { status: "completed" },
+      ),
+    ).toEqual([
+      [],
+      ["waiting_approval"],
+      ["waiting_approval"],
+      ["waiting_question"],
+      [],
+      ["completed"],
+    ]);
+    expect(thread.broker.unreadBadges().map((event) => event.kind)).toEqual([
+      "waiting_approval",
+      "waiting_approval",
+      "waiting_question",
+      "completed",
+    ]);
+    // On a call, a newer update still takes the place of an older one.
+    expect([...thread.subjects]).toEqual(["thread"]);
+  });
+
+  test("requests that are open together are each told once", async () => {
+    using database = watchDatabase();
+    const open = { counted: 4, approvals: ["a", "b"], questions: ["c", "d"] };
+    expect(await watchThread(database).see({}, open, open)).toEqual([
+      [],
+      ["waiting_question", "waiting_question", "waiting_approval", "waiting_approval"],
+      [],
+    ]);
+  });
+
+  test("an approval is told once, also when a question comes and its item is no longer among the latest", async () => {
+    using database = watchDatabase();
+    expect(
+      await watchThread(database).see(
+        { counted: 1, approvals: ["approval"] },
+        { counted: 2, questions: ["question"] },
+        { counted: 1 },
+        { counted: 1 },
+      ),
+    ).toEqual([["waiting_approval"], ["waiting_question"], [], []]);
+  });
+
+  test("each approval without an item is told at the second look, and not again after a restart", async () => {
+    using database = watchDatabase();
+    const first = { counted: 1, lastItem: "command 1" };
+    const second = { counted: 1, lastItem: "command 2" };
+    expect(await watchThread(database).see(first, first, first, {}, second, second)).toEqual([
+      [],
+      ["waiting_approval"],
+      [],
+      [],
+      [],
+      ["waiting_approval"],
+    ]);
+    expect(await watchThread(database).see(second, second, second)).toEqual([[], [], []]);
+  });
+
+  test("a question that is counted before it is listed is not told as an approval", async () => {
+    using database = watchDatabase();
+    const listed = { counted: 1, questions: ["question"] };
+    expect(await watchThread(database).see({}, { counted: 1 }, listed, listed)).toEqual([
+      [],
+      [],
+      ["waiting_question"],
+      [],
+    ]);
+  });
+
+  test.each(["interrupted", "cancelled"])("a run that was %s is told once", async (status) => {
+    using database = watchDatabase();
+    const thread = watchThread(database);
+    expect(await thread.see({}, { status }, { status })).toEqual([[], ["stopped"], []]);
+    expect(thread.broker.unreadBadges()[0]?.summary).toContain(status);
   });
 });

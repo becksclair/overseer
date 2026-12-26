@@ -1971,13 +1971,14 @@ export type WatchTriage = (event: {
 
 /**
  * T3 threads she watches report a fixed set of kinds, and each one is something she set the
- * watch up to hear: a thread waiting on her, finished, failed, or moved out of view.
+ * watch up to hear: a thread waiting on her, finished, failed, stopped, or moved out of view.
  */
 const T3_WATCH_KINDS = new Set([
   "waiting_approval",
   "waiting_question",
   "completed",
   "failed",
+  "stopped",
   "moved",
 ]);
 

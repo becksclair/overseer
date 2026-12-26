@@ -3823,6 +3823,7 @@ describe("Decisions judges", () => {
     const t3 = { source: "t3", kind: "waiting_approval", title: "Fix", summary: "Waiting." };
     expect(await triage(t3)).toBe("nudge");
     expect(await triage({ ...t3, kind: "moved" })).toBe("nudge");
+    expect(await triage({ ...t3, kind: "stopped" })).toBe("nudge");
     expect(verdict.bodies).toHaveLength(0);
     const build = { source: "build", kind: "log", title: "CI", summary: "Cache warmed." };
     expect(await triage(build)).toBe("badge");
