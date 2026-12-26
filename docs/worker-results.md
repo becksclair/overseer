@@ -158,8 +158,8 @@ says can only end up in her answer.
 `JobAlerts` watches each job that the owner delegated on an app voice call or typed on any device,
 once no call is up. It waits until the job and its background workers are done, and adds a worker's
 result only if the job ended before receiving it. An open app that shows the conversation gets half
-a minute to report that the owner had the outcome in front of them. Without one, or once the last one
-is closed, nothing is waited for. The end of the chat has to be in view, or they have just moved the
+a minute to report that the owner had the outcome in front of them. Without one nothing is waited for,
+and one that is closed or loses its connection meanwhile has three seconds to come back. The end of the chat has to be in view, or they have just moved the
 chat by hand. The desktop app reports that only
 if its window has the focus, nothing covers the chat, the screen is not locked, and there was input in
 the last minute, or on a call input or a word from the owner in the last five. When the app starts or

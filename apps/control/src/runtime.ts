@@ -1076,7 +1076,12 @@ export type OperatorRuntimeOptions = Omit<
   /** Timing of job alerts, shortened in tests. */
   /** How long work that she asked for as she hung up waits for earlier work to finish. */
   lastWordsWaitMs?: number;
-  jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number; firstWaitMs?: number };
+  jobAlertTiming?: {
+    seenWaitMs?: number;
+    reconnectWaitMs?: number;
+    startDelayMs?: number;
+    firstWaitMs?: number;
+  };
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
   /**

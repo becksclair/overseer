@@ -19,7 +19,7 @@ async function conversation(seenWaitMs = 1_000) {
       judged.push(result);
       return { told: false, stands: "done" };
     },
-    jobAlertTiming: { seenWaitMs, startDelayMs: 0 },
+    jobAlertTiming: { seenWaitMs, reconnectWaitMs: 20, startDelayMs: 0 },
   });
   const { ledger } = work;
   enrollPhone(ledger, "phone");

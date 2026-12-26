@@ -12,6 +12,8 @@ import { wholeReply } from "./voice-note.ts";
  * reads the beginning of a long answer, or was only thinking, touches the app within that time.
  */
 const SEEN_WAIT_MS = 30_000;
+/** How long an app that lost its connection gets to come back. It is not closed until then. */
+const RECONNECT_WAIT_MS = 3_000;
 /** After a restart a phone that was on a call reconnects first, and hears the result there. */
 const START_DELAY_MS = 10_000;
 
@@ -61,6 +63,7 @@ type JobAlertsOptions = {
   onSaved?: (sessionId: string, dedupeKey: string) => void;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
+  reconnectWaitMs?: number;
   startDelayMs?: number;
 };
 
@@ -74,6 +77,8 @@ export class JobAlerts {
   readonly #database: Database;
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
+  /** When an app was last closed or lost its connection. */
+  #leftAt = Number.NEGATIVE_INFINITY;
   #start: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
 
@@ -124,21 +129,29 @@ export class JobAlerts {
       "UPDATE job_alerts SET seen_sequence = MAX(seen_sequence, ?) WHERE session_id = ?",
       [throughSequence, sessionId],
     );
-    for (const wake of this.#seenWaiters) wake();
+    this.#wake();
     for (const item of this.#unread(sessionId))
       if (item.job?.eventSequence && item.job.eventSequence <= throughSequence)
         this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
   }
 
-  /** An app was closed, which may have been the last that could still report anything as seen. */
+  /**
+   * An app was closed or lost its connection. It may have been the last that could still report
+   * anything as seen.
+   */
   appLeft(): void {
+    this.#leftAt = Date.now();
+    this.#wake();
+  }
+
+  #wake() {
     for (const wake of this.#seenWaiters) wake();
   }
 
   close(): void {
     this.#closed = true;
     clearTimeout(this.#start);
-    this.appLeft();
+    this.#wake();
   }
 
   /** One check at a time for each job, and one more if something changed meanwhile. */
@@ -321,8 +334,11 @@ export class JobAlerts {
   async #wasSeen({ task_id, session_id }: JobRow, sequence: number): Promise<boolean> {
     const seen = () => this.#seenThrough(task_id) >= sequence;
     const deadline = Date.now() + (this.options.seenWaitMs ?? SEEN_WAIT_MS);
-    while (!seen() && !this.#closed && this.options.mayBeSeen(session_id)) {
-      const left = deadline - Date.now();
+    while (!seen() && !this.#closed) {
+      const until = this.options.mayBeSeen(session_id)
+        ? deadline
+        : Math.min(deadline, this.#leftAt + (this.options.reconnectWaitMs ?? RECONNECT_WAIT_MS));
+      const left = until - Date.now();
       if (left <= 0) break;
       await this.#pause(left);
     }

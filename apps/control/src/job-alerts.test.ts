@@ -517,6 +517,53 @@ test("an open app has half a minute to report the result as seen", async () => {
   expect(jobs(ledger)).toMatchObject([{ summary: RESULT, state: "unread" }]);
 });
 
+/** A result that waits for an open app, which can lose its connection. */
+async function waiting() {
+  let isOpen = true;
+  const all = await handedOn(() => isOpen);
+  all.workers.running = false;
+  const clock = stoppedClock();
+  cleanups.push(() => clock[Symbol.dispose]());
+  return {
+    ...all,
+    clock,
+    leaves() {
+      isOpen = false;
+      all.alerts.appLeft();
+    },
+    comesBack: () => void (isOpen = true),
+  };
+}
+
+describe("an app that loses its connection while the result waits", () => {
+  test.each(["then", "just before"])("can still report it as seen, lost %s", async (when) => {
+    const { ledger, alerts, clock, leaves, comesBack } = await waiting();
+    if (when === "just before") leaves();
+    alerts.changed("voice-1");
+    await clock.over(Bun.sleep(100));
+    if (when === "then") leaves();
+    await clock.over(Bun.sleep(250));
+    comesBack();
+    await clock.over(Bun.sleep(5_000));
+    expect(open(ledger)).toBe(1);
+    alerts.seen("voice-1", 10_000);
+    await clock.until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toEqual([]);
+  });
+
+  test("gets three seconds to come back", async () => {
+    const { ledger, alerts, clock, leaves } = await waiting();
+    alerts.changed("voice-1");
+    await clock.over(Bun.sleep(1_000));
+    leaves();
+    await clock.over(Bun.sleep(2_900));
+    expect(open(ledger)).toBe(1);
+    await clock.over(Bun.sleep(100));
+    await clock.until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toHaveLength(1);
+  });
+});
+
 describe("a job that left work to background workers", () => {
   test("alerts once, with everything, when the last worker is done", async () => {
     const { ledger, workers, alerts, said } = await handedOn();
