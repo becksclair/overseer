@@ -8,9 +8,13 @@ import {
   type OperatorModelSelection,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { CLAUDE_FAILURES } from "./anthropic-foreground.ts";
-import { BrainOperatorManager } from "./index.ts";
-import { fixtureAnthropicCredentials, startAnthropicFixture } from "./testing/anthropic-fixture.ts";
+import { CLAUDE_FAILURES, waitForClaude } from "./anthropic-foreground.ts";
+import { BrainOperatorManager, type CompactionConfig } from "./index.ts";
+import {
+  fixtureAnthropicCredentials,
+  startAnthropicFixture,
+  type SseEvent,
+} from "./testing/anthropic-fixture.ts";
 import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { untilTerminal } from "./testing/operator-fixture.ts";
 
@@ -39,7 +43,9 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function setup(usual: OperatorModelSelection = USUAL) {
+type Codex = ReturnType<typeof startCodexSseFixture>;
+
+async function setup(usual: OperatorModelSelection = USUAL, compaction?: CompactionConfig) {
   const claude = startAnthropicFixture();
   const codex = startCodexSseFixture();
   const keyFile = await fixtureAnthropicCredentials();
@@ -49,6 +55,7 @@ async function setup(usual: OperatorModelSelection = USUAL) {
     baseUrl: codex.baseUrl,
     anthropicKeyFile: keyFile,
     anthropicTestBaseUrl: claude.baseUrl,
+    ...(compaction && { compaction }),
   });
   manager.standInForClaude(() => usual);
   // The key in the test environment, if any, would stop the route.
@@ -186,7 +193,7 @@ test("a service that stays busy is waited for ten seconds at most", async () => 
   expect(codex.requests).toHaveLength(1);
 });
 
-test("without another model, the wait that Anthropic asks for is kept, however long", async () => {
+test("without another model, a wait of up to a minute that Anthropic asks for is kept", async () => {
   const { claude, operator } = await setup(CLAUDE);
   claude.refuseOnce(...LIMITED, { "retry-after": "40" });
   const { seen } = await onOwnClock(() => send(operator, "patience"));
@@ -197,6 +204,34 @@ test("without another model, the wait that Anthropic asks for is kept, however l
   const second = await onOwnClock(() => send(operator, "no end"));
   expect(ended(second.seen)).toBe(CLAUDE_FAILURES.claudeBusy);
   expect(waits(second.seen)).toHaveLength(3);
+});
+
+test("without another model, a longer wait ends the request at once and says when to try", async () => {
+  const { claude, operator } = await setup(CLAUDE);
+  const { claudeRateLimit } = CLAUDE_FAILURES;
+  claude.refuseOnce(...LIMITED, { "retry-after": "3600" });
+  const { seen } = await onOwnClock(() => send(operator, "an hour"));
+  expect(waits(seen)).toEqual([]);
+  expect(ended(seen)).toBe(`${claudeRateLimit}. Worth trying again in about 60 minutes`);
+
+  // The minute is for all the waits of a request together.
+  claude.refuseOnce(...LIMITED, { "retry-after": "40" });
+  claude.refuseOnce(...LIMITED, { "retry-after": "40" });
+  const second = await onOwnClock(() => send(operator, "again and again"));
+  expect(waits(second.seen)).toHaveLength(1);
+  expect(ended(second.seen)).toBe(`${claudeRateLimit}. Worth trying again in 40 s`);
+  expect(claude.requests).toHaveLength(3);
+});
+
+test("a wait that is asked for after the cancel ends at once", async () => {
+  const cameTo = await Promise.race([
+    waitForClaude(60_000, AbortSignal.abort()).then(
+      () => "waited",
+      () => "cancelled",
+    ),
+    new Promise((resolve) => setImmediate(() => resolve("still waiting"))),
+  ]);
+  expect(cameTo).toBe("cancelled");
 });
 
 test("a request cancelled while it waits ends there, and Claude is not asked again", async () => {
@@ -295,4 +330,104 @@ test("without another model to use, the reason stands", async () => {
   expect(ended(seen)).toBe(CLAUDE_FAILURES.claudeKey);
   expect(troubles(seen)).toEqual([]);
   expect(codex.requests).toHaveLength(0);
+});
+
+test("the chat does not say that the usual model answers if that fails too", async () => {
+  const { claude, codex, operator } = await setup();
+  claude.fail(...BAD_KEY);
+  codex.fail(400, "{}", (text) => text === "first");
+  const first = await send(operator, "first");
+  expect(troubles(first.seen)).toEqual([]);
+  // Claude's reason stands: it is the one that the owner can do something about.
+  expect(ended(first.seen)).toBe(CLAUDE_FAILURES.claudeKey);
+
+  const second = await send(operator, "second");
+  expect(troubles(second.seen)).toEqual([[CLAUDE_FAILURES.claudeKey, true]]);
+});
+
+test("a reason that passes, and stands after all, says when to try again", async () => {
+  const { claude, codex, operator } = await setup();
+  claude.refuseOnce(...LIMITED, { "retry-after": "3600" });
+  codex.fail(400, "{}");
+  const { seen } = await send(operator, "now");
+  expect(ended(seen)).toBe(
+    `${CLAUDE_FAILURES.claudeRateLimit}. Worth trying again in about 60 minutes`,
+  );
+});
+
+test("a usual model that finds the chat too long gets it condensed, and then answers", async () => {
+  const { claude, codex, operator } = await setup();
+  await send(operator, "before");
+  claude.fail(...BAD_KEY);
+  const tooLong = JSON.stringify({ error: { message: "context_length_exceeded" } });
+  let refused = 0;
+  codex.fail(400, tooLong, (text) => text === "after" && refused++ === 0);
+  const { seen } = await send(operator, "after");
+  expect(ended(seen)).toBe("completed");
+  expect(troubles(seen)).toEqual([[CLAUDE_FAILURES.claudeKey, true]]);
+});
+
+const isSummary = (text: string) => text.includes("Conversation turns to summarize:");
+type Asked = { lastUserText: string; dialogue: string[] };
+/** The history that the last request which was not for a summary was given. */
+const givenLast = (requests: Asked[]) =>
+  requests.findLast((request) => !isSummary(request.lastUserText))!.dialogue.join("\n");
+
+/**
+ * Two turns. In the second, Claude calls a tool and reports a context too long to go on with as it
+ * is, and it refuses the account from then on.
+ */
+async function longChat(usual?: OperatorModelSelection, before: (codex: Codex) => void = () => {}) {
+  const fixtures = await setup(usual, { compactAtTokens: 30_000, keepRecentTokens: 10 });
+  const { claude, codex, operator } = fixtures;
+  await send(operator, "first");
+  before(codex);
+  claude.editStream((events) =>
+    events.map(([type, data]): SseEvent => {
+      if (type !== "message_start") return [type, data];
+      const message = data.message as object;
+      return [type, { message: { ...message, usage: { input_tokens: 40_000, output_tokens: 1 } } }];
+    }),
+  );
+  claude.callToolOnce();
+  const asked = claude.nextRequest();
+  const sent = send(operator, "second", {
+    isChat: true,
+    tools: {
+      tools: [
+        {
+          name: "lookup",
+          description: "Looks up",
+          inputSchema: operatorModelSelectionSchema.partial(),
+        },
+      ],
+      invoke: async () => "found",
+    },
+  });
+  await asked;
+  claude.fail(...BAD_KEY);
+  return { ...fixtures, ...(await sent) };
+}
+
+test("a refused account does not cost a long chat its history: the usual model condenses it", async () => {
+  const { codex, seen } = await longChat(undefined, (usual) =>
+    usual.answer((text) => (isSummary(text) ? "The garden, condensed." : undefined)),
+  );
+  expect(ended(seen)).toBe("completed");
+  const summary = codex.requests.find((request) => isSummary(request.lastUserText))!;
+  expect(summary.lastUserText).toContain("first");
+  expect(givenLast(codex.requests)).toContain("The garden, condensed.");
+});
+
+test("a long chat stays whole while no model can condense it", async () => {
+  const alone = await longChat(CLAUDE);
+  expect(ended(alone.seen)).toBe(CLAUDE_FAILURES.claudeKey);
+  expect(givenLast(alone.claude.requests)).toContain("user: first");
+  expect(givenLast(alone.claude.requests)).not.toContain("Compacted conversation summary");
+
+  // The same if the usual model cannot condense it either. It answers from the whole history.
+  const both = await longChat(undefined, (usual) => usual.fail(400, "{}", isSummary));
+  expect(ended(both.seen)).toBe("completed");
+  expect(givenLast(both.codex.requests)).toContain("user: first");
+  expect(givenLast(both.codex.requests)).not.toContain("Compacted conversation summary");
 });

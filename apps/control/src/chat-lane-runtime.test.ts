@@ -30,9 +30,15 @@ const note = (text: string): Step => [
   { task_name: text, message: `Note ${text}`, plugins: ["messenger"], timeout_ms: 1_000 },
 ];
 
-async function session({ isOn = true } = {}) {
+async function session({ isOn = true, isWithheld = false } = {}) {
   const chatLane = { isOn };
-  const work = await startTypedWork({ openAiRealtime: new FakePhoneRealtime() }, chatLane);
+  const work = await startTypedWork(
+    {
+      openAiRealtime: new FakePhoneRealtime(),
+      isSessionExcludedFromHindsight: () => isWithheld,
+    },
+    chatLane,
+  );
   /** On an app that can show every card. */
   const owner = () => work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
   const endings = () => outcomes(work.ledger, MAC).length;
@@ -142,6 +148,32 @@ describe("what one thread has", () => {
     expect(count(called, "Owner: The ferns need water")).toBe(1);
     expect(count(await typed("And the cat?", "She is fed."), "You: Only the ferns do.")).toBe(1);
   });
+
+  test.each([
+    ["typed", "on a call", false],
+    ["typed", "on a call", true],
+    ["on a call", "typed", false],
+    ["on a call", "typed", true],
+  ] as const)(
+    "is told to the other if nobody knows whether it was sent (%s, asked %s, kept private: %s)",
+    async (from, _, isWithheld) => {
+      const { work, owner: device, typed, onCall } = await session({ isWithheld });
+      const [sent, asked] = from === "typed" ? [typed, onCall] : [onCall, typed];
+      const [name, args] = write("See you at eight");
+      await sent("Write to Nora", "It waits for you.", [[name, { ...args, wait: false }]]);
+      const owner = await device();
+      const answer = work.holdAnswers();
+      owner.approve(await owner.card());
+      await until(() => work.notes.length === 1);
+      // A daemon that closes waits for the answer, which one that is killed never gets.
+      const atKill = work.ledger.database.serialize();
+      answer();
+      await work.kill(atKill);
+      const unknown = "No answer came back, so nobody knows whether it went through.";
+      expect(count(await asked("Did it go out?", "Nobody knows."), unknown)).toBe(1);
+      expect(work.notes).toHaveLength(1);
+    },
+  );
 
   test("is gone from both with a Reset", async () => {
     const { ledger, typed, onCall } = await session();

@@ -1,4 +1,5 @@
 import { wasSent } from "./said-elsewhere.ts";
+import { mayHaveActed } from "./work-on-record.ts";
 import { inSpokenOrder, isTypedMessage, ownerTurnsBeforeHidden } from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
 import {
@@ -207,7 +208,7 @@ import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeApprovedCards } from "./approved-cards.ts";
-import { purgeCallRecords } from "./call-records.ts";
+import { clearUnheard, purgeCallRecords } from "./call-records.ts";
 import {
   ContextPointerStore,
   migrateContextPointers,
@@ -4497,6 +4498,7 @@ export class Ledger {
       const begun = this.startOverInside(command.sessionId, current.threadGeneration, "reset", now);
       limitCallsAtReset(this.database, command.sessionId);
       purgeApprovedCards(this.database, command.sessionId);
+      clearUnheard(this.database, command.sessionId);
       this.conversation.clear(
         command.sessionId,
         this.session(command.sessionId).last_event_sequence,
@@ -4840,6 +4842,7 @@ export class Ledger {
       isElsewhere = false,
       afterHiddenQuestion,
       lane = "work",
+      copies,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -4851,6 +4854,8 @@ export class Ledger {
       afterHiddenQuestion?: AfterHiddenQuestion;
       /** Settled here for good, so neither a later call nor a restart changes who does it. */
       lane?: OperatorLane;
+      /** For a message sent again, the copies of its files that were made for this command. */
+      copies?: readonly string[];
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4915,13 +4920,16 @@ export class Ledger {
             )
           : undefined;
 
+      const repeats = command.type === "TaskSteer" ? command.payload.repeats : undefined;
+      if (command.type === "TaskSteer" && repeats !== undefined)
+        this.assertCanSendAgainInside(repeats, command.payload, copies?.length ?? 0);
       const taskAttachments =
         command.type === "TaskSteer"
           ? this.bindTaskAttachmentsInside(
               command.sessionId,
               command.connectionEpoch,
               command.commandId,
-              command.payload.attachmentIds,
+              copies ?? command.payload.attachmentIds,
               actorId,
             )
           : [];
@@ -4954,6 +4962,7 @@ export class Ledger {
               text: command.payload.instruction,
               attachments: taskAttachments,
             },
+            ...(repeats !== undefined && { repeats }),
           }),
         });
       });
@@ -5386,6 +5395,73 @@ export class Ledger {
         ORDER BY created_at DESC LIMIT 1
       `)
       .get(sessionId, taskId);
+  }
+
+  /**
+   * A request that the owner typed, by its task, with its words and files. Not one with a one-use
+   * lookup, whose words alone would not ask for the same again.
+   */
+  typedRequest(taskId: string) {
+    const row = this.database
+      .query<{ sessionId: string; submission: string; canBeSentAgain: number }, [string]>(`
+        SELECT d.session_id AS sessionId,
+          json_extract(accepted.envelope_json, '$.payload.submission') AS submission,
+          EXISTS (
+            SELECT 1 FROM session_events failed INDEXED BY session_events_task_projection
+            WHERE failed.session_id = d.session_id AND failed.event_type = 'TaskFailed'
+              AND json_extract(failed.envelope_json, '$.taskId') = d.task_id
+              AND json_extract(failed.envelope_json, '$.payload.sendAgain') IS NOT NULL
+          ) AS canBeSentAgain
+        FROM task_dispatches d
+        JOIN command_receipts r USING (command_id)
+        JOIN session_events accepted INDEXED BY session_events_task_projection
+          ON accepted.session_id = d.session_id AND accepted.event_type = 'TaskAccepted'
+            AND json_extract(accepted.envelope_json, '$.taskId') = d.task_id
+        WHERE d.task_id = ? AND submission IS NOT NULL AND r.envelope_json IS NOT NULL
+          AND coalesce(
+            r.envelope_json ->> '$.requiresContactSelection',
+            r.envelope_json ->> '$.requiresDriveSelection',
+            r.envelope_json ->> '$.requiresWindowSelection',
+            r.envelope_json ->> '$.requiresDesktopDispatch') IS NULL
+      `)
+      .get(taskId);
+    if (!row) return undefined;
+    const { text, attachments } = JSON.parse(row.submission) as {
+      text: string;
+      attachments: AttachmentMetadata[];
+    };
+    return {
+      sessionId: row.sessionId,
+      text,
+      attachments,
+      canBeSentAgain: row.canBeSentAgain === 1,
+    };
+  }
+
+  private assertCanSendAgainInside(
+    taskId: string,
+    payload: Extract<CommandEnvelope, { type: "TaskSteer" }>["payload"],
+    copies: number,
+  ): void {
+    const { instruction, attachmentIds, contactNamePrefix, driveLookup, windowLookup } = payload;
+    const original = this.typedRequest(taskId);
+    if (!original?.canBeSentAgain) throw new Error("This message cannot be sent again");
+    const isAlreadySent = this.database
+      .query(
+        `SELECT 1 FROM task_dispatches JOIN command_receipts r USING (command_id)
+         WHERE r.envelope_json ->> '$.payload.repeats' = ?`,
+      )
+      .get(taskId);
+    if (isAlreadySent) throw new Error("This message was already sent again");
+    if (
+      instruction !== original.text ||
+      attachmentIds?.length ||
+      copies !== original.attachments.length ||
+      contactNamePrefix !== undefined ||
+      driveLookup ||
+      windowLookup
+    )
+      throw new Error("A message sent again keeps its words and files");
   }
 
   /** Whether the owner sent this request from the chat, and did not say it on a call. */
@@ -9357,6 +9433,12 @@ export class Ledger {
       .get(new Date().toISOString(), sessionId, connectionEpoch);
     if (allocated === null) throw new Error(`Unable to allocate sequence for ${sessionId}`);
 
+    const sendAgain =
+      draft.type === "TaskFailed" && draft.taskId && this.typedRequest(draft.taskId)
+        ? mayHaveActed(this.database, sessionId, draft.taskId)
+          ? "check-first"
+          : "safe"
+        : undefined;
     const event = parseEventEnvelope({
       protocolVersion: 1,
       sessionId,
@@ -9375,7 +9457,7 @@ export class Ledger {
           ? connectionTime(this.database, sessionId)
           : new Date().toISOString()),
       type: draft.type,
-      payload: draft.payload,
+      payload: sendAgain ? { ...draft.payload, sendAgain } : draft.payload,
     });
     const eventClass =
       event.type === "UserTurnFinal" ||
@@ -9496,6 +9578,15 @@ export class Ledger {
           true,
         ),
       );
+      // A first attempt in another part was sent again from this one, and stays sent.
+      this.database
+        .query(`
+          UPDATE session_events
+          SET envelope_json = json_remove(envelope_json, '$.payload.sendAgain')
+          WHERE event_type = 'TaskFailed' AND json_extract(envelope_json, '$.taskId') IN (
+            SELECT envelope_json ->> '$.payload.repeats' FROM command_receipts WHERE session_id = ?)
+        `)
+        .run(expected.session_id);
       this.database
         .query(`
           UPDATE command_receipts

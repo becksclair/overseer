@@ -949,6 +949,65 @@ test("the timeline keeps one card per call, forgets it on clear and yields to th
   handle.destroy();
 });
 
+test("a failed typed request can be sent again, until it was or is on its way", async () => {
+  const container = {
+    textContent: "",
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
+    clientHeight: 0,
+    scrollHeight: 0,
+    scrollTop: 0,
+  } as unknown as HTMLElement;
+  renderedElements.length = 0;
+  const handle = mountChatTimeline(container, { onSendAgain: () => {} });
+  const html = async () => {
+    await Promise.resolve();
+    return renderToStaticMarkup(renderedElements.at(-1) as React.ReactElement);
+  };
+  const typed = { role: "user" as const, typed: true as const, text: "Order the blue kettle" };
+  const failed = { role: "error" as const, text: "No signal" };
+
+  handle.append({ ...typed, id: "asked", taskId: "one" });
+  handle.append({ ...failed, id: "failed", taskId: "one", sendAgain: "safe" });
+  expect(await html()).toContain("Send again</button>");
+  expect(await html()).not.toContain("may already have been done");
+  handle.sendingAgain(new Set(["one"]));
+  expect(await html()).not.toContain("Send again");
+  handle.sendingAgain(new Set());
+  expect(await html()).toContain("Send again</button>");
+
+  // The request that repeats it, sent from this device or another.
+  handle.append({ ...typed, id: "again", taskId: "two", repeats: "one" });
+  expect(await html()).not.toContain("Send again");
+  handle.append({ ...failed, id: "failed-again", taskId: "two", sendAgain: "check-first" });
+  expect(await html()).toContain("may already have been done");
+  expect(await html()).toContain("Send again anyway</button>");
+  handle.destroy();
+});
+
+test("the button sends the request again", () => {
+  const sent: unknown[] = [];
+  const again = { taskId: "one", text: "Order the blue kettle", checkFirst: false };
+  const message = mountComponent(Message.type, {
+    row: { id: "failed", role: "error" as const, text: "No signal" },
+    again,
+    options: { onSendAgain: (request: unknown) => sent.push(request) },
+    copy: false,
+    entering: false,
+    actionsVisible: false,
+    onRevealActions: () => {},
+    onDismissActions: () => {},
+  });
+  const button = [...elementTree(message.element("chat-send-again"))].find(
+    ({ type }) => type === "button",
+  )!;
+  message.fire(button, "onClick");
+  expect(sent).toEqual([again]);
+});
+
 test("the preview follows each chat appearance switch", () => {
   const on = renderToStaticMarkup(
     <ChatSample preferences={{ copy: true, timestamps: true, thinking: true }} />,
