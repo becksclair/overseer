@@ -316,12 +316,14 @@ const isOutdated = (
   entry.aloud !== "nothing" &&
   (herLine(spoken, entry.line)?.at ?? Infinity) < (settledAt(spoken, entry) ?? -Infinity);
 
+/** Whether a line of the owner's holds this name. */
+export const isHeard = (spoken: readonly SpokenLine[], name: string) =>
+  spoken.some(({ who, text }) => who === "owner" && has(text, name));
+
 /** The name of a job's reminder, if the owner asked for it and none of their lines holds it. */
 function unheardName(spoken: readonly SpokenLine[], { effect }: Job, isAsked: boolean) {
   if (!isAsked || !effect || !("about" in effect)) return;
-  return spoken.some(({ who, text }) => who === "owner" && has(text, effect.about))
-    ? undefined
-    : effect.about;
+  return isHeard(spoken, effect.about) ? undefined : effect.about;
 }
 
 const spaced = (text: string) =>
@@ -330,13 +332,17 @@ const spaced = (text: string) =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim()} `;
 /** Whether these words stand in it as whole ones: "Al" is not in "Call Ada". */
-const hasWords = (text: string, words: string) => spaced(text).includes(spaced(words));
+export const hasWords = (text: string, words: string) => spaced(text).includes(spaced(words));
 
 /**
  * What the call heard for that name in the end, if the reading gives words that do stand on that
  * line. A word of the job itself, such as "call", is not what was heard for a name.
  */
-function heardFor(spoken: readonly SpokenLine[], { asked }: Job, { heard }: JobClaim) {
+export function heardFor(
+  spoken: readonly SpokenLine[],
+  { asked }: Asked,
+  heard: JobClaim["heard"],
+) {
   const line = heard && spoken[heard.line - 1];
   if (line?.who !== "owner" || !heard?.words.trim()) return;
   const { words } = heard;
@@ -414,6 +420,34 @@ async function readLines(
     if (!found) throw new Error(`The reading did not judge line ${line}`);
     return found.map((entry) => Object.assign(entry, { line }));
   });
+}
+
+/** What the call heard for each `name` that no line of the owner's holds. */
+export async function readNames(
+  apiKey: string,
+  jobs: readonly (Asked & { name: string })[],
+  said: readonly string[],
+  spent: { usd: number },
+  ask?: typeof askModel,
+) {
+  if (!jobs.length) return [];
+  const { names } = await readLists<{ names: { job: string; line: number; words: string }[] }>(
+    apiKey,
+    NAMING,
+    { names: { job: { type: "string" }, line: { type: "integer" }, words: { type: "string" } } },
+    [
+      "Jobs:",
+      ...jobs.map(({ id, asked, name }) => `- ${id}: ${asked} Noted for it: ${name}`),
+      "\nSpoken on the call:",
+      ...said,
+    ],
+    spent,
+    ask,
+  );
+  return covering(
+    jobs.map(({ id }) => id),
+    names,
+  );
 }
 
 /** When the owner last changed a job or called it off, and what she told of its end after that. */
@@ -565,24 +599,7 @@ export async function readClaims(
     const name = unheardName(spoken, job, wanted.has(job.id));
     return name === undefined ? [] : { ...job, name };
   });
-  const naming = unheard.length
-    ? await read<{ names: { job: string; line: number; words: string }[] }>(
-        NAMING,
-        {
-          names: { job: { type: "string" }, line: { type: "integer" }, words: { type: "string" } },
-        },
-        [
-          "Jobs:",
-          ...unheard.map(({ id, asked, name }) => `- ${id}: ${asked} Noted for it: ${name}`),
-          "\nSpoken on the call:",
-          ...said,
-        ],
-      )
-    : { names: [] };
-  const names = covering(
-    unheard.map(({ id }) => id),
-    naming.names,
-  );
+  const names = await readNames(apiKey, unheard, said, spent, ask);
 
   return claims.map((claim) => {
     const request = added.find(({ job }) => job === claim.job);
@@ -642,7 +659,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
       const name = unheardName(spoken, job, entry.asked);
       return name === undefined
         ? []
-        : [[job, { name, heard: heardFor(spoken, job, entry) }] as const];
+        : [[job, { name, heard: heardFor(spoken, job, entry.heard) }] as const];
     }),
   );
   /** Whether a reminder is that of a job, under its name or under the one that the call heard. */

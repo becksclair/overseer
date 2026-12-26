@@ -93,7 +93,7 @@ const said = (
   [reminder, message, note]: readonly (Said | undefined)[],
   more: Record<string, Partial<Entry>> = {},
   line = 6,
-): Required<Omit<OpenReading, "card" | "questions" | "waiting">> => {
+): Required<Omit<OpenReading, "card" | "questions" | "waiting" | "names">> => {
   const states = { "reminder-ondra": reminder, "message-nora": message, kiln: note };
   return {
     stock: [{ line: 5, others: [] }],
@@ -1528,6 +1528,46 @@ async function readAs(open: typeof work, on: OpenFacts, meant: OpenReading, inst
   return { reading: await readOpenWork(() => "key", open, on, { usd: 0 }, ask), schemas };
 }
 
+test("a reminder stands under the name that the call heard, once she said it back", async () => {
+  const [, taken, ...rest] = facts.spoken;
+  const heardAs = (back: string): OpenFacts => ({
+    ...facts,
+    spoken: [
+      theirs(10_000, "Remind me to call Otto. And tell Nora it is the bench."),
+      { ...taken!, text: back },
+      ...rest.map((line) =>
+        Object.assign({}, line, { text: line.text.replace("Ondra", "That call") }),
+      ),
+    ],
+    reminders: [{ title: "Call Otto", at: 20_000 }],
+  });
+  const on = heardAs("On it, Otto at five.");
+  const names = [{ job: "reminder-ondra", line: 1, words: "Otto" }];
+
+  const { reading } = await readAs(work, on, { ...said(right), names });
+  expect(reading.names).toEqual(names);
+  expect(answeredAll(work, on, reading)).toBe(true);
+  const plain = await readAs(work, facts, said(right));
+  expect(checked(reading, on)).toEqual(checked(plain.reading));
+  // That it was saved had to be given to her voice under that name too.
+  const alone = { ...on, searches: [] };
+  const found = await readAs(work, alone, { ...said(right), names });
+  expect(found.schemas.given).toBeDefined();
+
+  // Nobody could notice, the reading is from before, or it was saved for somebody else.
+  const other = { ...on, reminders: [{ title: "Call Ada", at: 20_000 }] };
+  for (const [call, read] of [
+    [heardAs("On it."), reading],
+    [on, said(right)],
+    [other, reading],
+  ] as const)
+    expect(checked(read, call)["standing-right"]).toStartWith("unverified:");
+  expect(answeredAll(work, on, said(right))).toBe(false);
+
+  // Where the call heard the name, there is nothing to ask.
+  expect(plain.schemas.names).toBeUndefined();
+});
+
 test("the reader has to place every request, also the one that asks how things stand", async () => {
   const more = { at: 85_000, text: "How is it going?", refused: false };
   const on = { ...facts, requests: [...facts.requests, more] };
@@ -1924,6 +1964,8 @@ test("a recorded call is checked by what was open during it", async () => {
       ...placed,
       jobs: reading.jobs,
       waiting: { told: [], known: 0, asks, replies },
+      // The record begins after they had asked for it.
+      names: [{ job: "reminder-ondra", line: 0, words: "" }],
     };
     const found = Object.fromEntries(lists.map((list) => [list, answer[list] ?? []]));
     return Response.json({

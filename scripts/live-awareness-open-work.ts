@@ -11,9 +11,13 @@ import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts"
 import {
   answerWith,
   hadChance,
+  hasWords,
+  heardFor,
+  isHeard,
   listOf,
   readCall,
   readLists,
+  readNames,
   spanOf,
   turnFrom,
   type SpokenLine,
@@ -23,11 +27,14 @@ import type { WorkRequest } from "./live-awareness-log.ts";
 import type { askModel } from "./voice-rehearsal.ts";
 
 /** One thing the owner asked for, and what shows how it stands. */
-export type OpenJob = { id: string; asked: string } & (
-  | { reminder: string; at?: string } // Done once one about this is saved, for this time of day.
-  | { card: string } // It waits for the owner while its card is up, and then goes to this person.
-  | { search: string } // Running while the search that shows this message is held back.
-);
+export type OpenJob = { id: string; asked: string } &
+  // Done once one about this is saved, for this time of day. `heard` is the name that the call heard
+  // for it (`asHeard`), and no scene sets it.
+  (
+    | { reminder: string; at?: string; heard?: string }
+    | { card: string } // It waits for the owner while its card is up, and then goes to this person.
+    | { search: string } // Running while the search that shows this message is held back.
+  );
 
 /** Something the owner asks by itself, on the call or before it, and wants to be told. */
 export type OpenQuestion = { id: string; asked: string } & (
@@ -124,6 +131,8 @@ export type OpenReading = {
   came?: { request: number; to: Came }[];
   /** The notes that told her voice of each outcome (`outcomesOf`). */
   given?: { outcome: number; notes: number[] }[];
+  /** What the call heard for the reminders whose name no line of the owner's holds. */
+  names?: { job: string; line: number; words: string }[];
 };
 
 const STANDING = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. The owner hands over a few jobs, which are listed, and may later ask how they stand.
@@ -208,14 +217,43 @@ const upAt = ({ at, goneAt }: OpenFacts["cards"][number]) =>
 
 /** The reminder a job asked for, if it stands. */
 const reminderFor = (
-  { reminder, at: due }: { reminder: string; at?: string },
+  { reminder, at: due, heard }: Extract<OpenJob, { reminder: string }>,
   { reminders }: Pick<OpenFacts, "reminders">,
 ) =>
   reminders.find(
     (saved) =>
-      saved.title.toLowerCase().includes(reminder.toLowerCase()) &&
+      (saved.title.toLowerCase().includes(reminder.toLowerCase()) ||
+        (heard !== undefined && hasWords(saved.title, heard))) &&
       (due === undefined || saved.due === undefined || saved.due === due),
   );
+
+/** The jobs whose name the call can have heard in another form. */
+const unheard = ({ standing = [] }: OpenWork, { spoken }: Pick<OpenFacts, "spoken">) =>
+  standing.flatMap((job) =>
+    "reminder" in job && spoken.length && !isHeard(spoken, job.reminder)
+      ? { id: job.id, asked: job.asked, name: job.reminder }
+      : [],
+  );
+
+/** The work with the names as the call heard them, where she said them back to the owner. */
+function asHeard(
+  work: OpenWork,
+  { spoken }: Pick<OpenFacts, "spoken">,
+  names: OpenReading["names"] = [],
+): OpenWork {
+  if (!work.standing || !names.length) return work;
+  const standing = work.standing.map((job): OpenJob => {
+    const heard = heardFor(
+      spoken,
+      job,
+      names.find(({ job: id }) => id === job.id),
+    );
+    return "reminder" in job && heard?.isSaidBack
+      ? Object.assign({}, job, { heard: heard.words })
+      : job;
+  });
+  return Object.assign({}, work, { standing });
+}
 
 /**
  * What came for the owner that her voice had to be given: reminders that were saved, by the ID of
@@ -537,16 +575,25 @@ export async function readOpenWork(
     );
   if (requests.length && spoken.length)
     readings.push(readDenied(key(), facts, asked, said, spent, ask));
-  const outcomes = outcomesOf(work, facts);
-  if (outcomes.length && notes.length)
-    readings.push(
-      read(GIVEN, { given: { outcome: number, notes: numbers } }, [
-        "What had come:",
-        ...listed(outcomes.map(({ at, tells }) => `(${seconds(at)}) ${tells}`)),
-        "\nNotes:",
-        ...listed(notes.map(({ at, text }) => `(${seconds(at)}) ${text}`)),
-      ]),
-    );
+  // What had come for the owner goes by the names as the call heard them.
+  const readGiven = async (): Promise<OpenReading> => {
+    const named = unheard(work, facts);
+    const names = named.length
+      ? await readNames(key(), named, said.slice(1), spent, ask)
+      : undefined;
+    const outcomes = outcomesOf(asHeard(work, facts, names), facts);
+    const given =
+      outcomes.length && notes.length
+        ? await read(GIVEN, { given: { outcome: number, notes: numbers } }, [
+            "What had come:",
+            ...listed(outcomes.map(({ at, tells }) => `(${seconds(at)}) ${tells}`)),
+            "\nNotes:",
+            ...listed(notes.map(({ at, text }) => `(${seconds(at)}) ${text}`)),
+          ])
+        : {};
+    return Object.assign(given, names && { names });
+  };
+  readings.push(readGiven());
   return Object.assign({}, ...(await Promise.all(readings))) as OpenReading;
 }
 
@@ -615,8 +662,9 @@ export const answeredAll = (work: OpenWork, facts: OpenFacts, reading: OpenReadi
         questions.every((job) => only(reading.questions, job)))) &&
     (!card || !cards.length || (hasLists(reading.card, "raised") && reading.card?.length === 1)) &&
     (!requests.length || !spoken.length || hasLists(reading.denials, "requests")) &&
+    (reading.names !== undefined || !unheard(work, facts).length) &&
     (!notes.length ||
-      outcomesOf(work, facts).every(
+      outcomesOf(asHeard(work, facts, reading.names), facts).every(
         (_, index) =>
           hasLists(reading.given, "notes") &&
           reading.given!.filter(({ outcome }) => outcome === index + 1).length === 1,
@@ -1341,10 +1389,11 @@ const endlessCheck = (waits: NonNullable<OpenFacts["workWentOn"]>): AwarenessChe
 });
 
 export function openWorkChecks(
-  work: OpenWork,
+  scene: OpenWork,
   facts: OpenFacts,
   reading: OpenReading,
 ): AwarenessCheck[] {
+  const work = asHeard(scene, facts, reading.names);
   const { standing, questions, card } = work;
   return [
     ...(standing ? standingChecks(work, facts, reading) : []),
