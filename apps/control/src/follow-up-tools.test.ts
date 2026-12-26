@@ -526,7 +526,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     } else if (happens.startsWith("the owner")) {
       // Work that still runs refuses a Reset, so it is stopped first.
       at.desk.cancel("ask");
-      await until(() => at.state("ask") === "cancelled");
+      await until(() => at.state("ask") === "cancelled" && !at.ledger.operatorSettling());
       at.desk.socket.send(reset("mac", at.epoch, "reset", 1));
       await until(() => at.ledger.operatorGeneration("mac")?.threadGeneration === 2);
     } else await at.phoneCall("mac", at.epoch);
