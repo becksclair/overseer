@@ -1005,6 +1005,63 @@ test("a recheck that confirms the answer is no news for the thread, but was not 
   expect(told("recheck")).toMatchObject([{ toldAt: expect.any(String) }]);
 });
 
+test("a recheck that confirms the answer is not told by news of another worker", async () => {
+  const made = background();
+  const { ledger, coordinator, turns, next, call } = made;
+  const told = (taskId: string) => coordinator.jobWorkers(SESSION, 1, taskId).finished[0]?.toldAt;
+  const { data } = await hand(made, "oak", "Reconcile Oak");
+  await until(() => turns.length === 1);
+  await turns[0]!(answered);
+  next()!.accepted();
+  const toldAt = "2026-08-01T10:01:00.000Z";
+  ledger.database.run("UPDATE brain_worker_runs SET told_at = ? WHERE told_at IS NOT NULL", [
+    toldAt,
+  ]);
+  const kept = () =>
+    ledger.database
+      .query("SELECT told_json, told_at FROM brain_worker_runs WHERE agent_id = ? ORDER BY seq")
+      .get(data.agentId);
+  const before = kept();
+
+  const again = { target: data.agentId, message: "Check it once more", wait: false };
+  await call("send_input", again, 1, "recheck");
+  await until(() => turns.length === 2);
+  await turns[1]!(answered);
+  await hand(made, "elm", "Reconcile Elm");
+  await until(() => turns.length === 3);
+  await turns[2]!({ ...answered, decision: "Pay €12.10" });
+  const news = next()!;
+  expect(news.text).toContain("€12.10");
+  expect(news.text).not.toContain(answered.decision);
+  news.accepted();
+  expect(next()).toBeUndefined();
+  expect(told("elm")).toBeString();
+  expect(told("recheck")).toBeUndefined();
+  expect(kept()).toEqual(before);
+});
+
+test("a recheck that a tool call returned while the news was on its way stays told", async () => {
+  const made = background();
+  const { coordinator, turns, next, call } = made;
+  const { data } = await hand(made, "oak", "Reconcile Oak");
+  await until(() => turns.length === 1);
+  await turns[0]!(answered);
+  next()!.accepted();
+  const target = data.agentId;
+  await call("send_input", { target, message: "Check it once more", wait: false }, 1, "recheck");
+  await until(() => turns.length === 2);
+  await turns[1]!(answered);
+  await hand(made, "elm", "Reconcile Elm");
+  await until(() => turns.length === 3);
+  await turns[2]!({ ...answered, decision: "Pay €12.10" });
+  const news = next()!;
+  await call("wait_agent", { targets: [target] }, 1, "recheck");
+  news.accepted();
+  expect(coordinator.jobWorkers(SESSION, 1, "recheck").finished).toMatchObject([
+    { toldAt: expect.any(String) },
+  ]);
+});
+
 test("a result told before its facts were kept is judged by them from the next start on", async () => {
   const made = background();
   const { ledger, coordinator, turns, next } = made;
