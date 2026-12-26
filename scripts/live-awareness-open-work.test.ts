@@ -957,9 +957,9 @@ test("that something could not be done is judged by what the work on it came to"
     expect(status).toBe("unverified");
     expect(detail).toEndWith("and the work had ended with some or all of it not done");
   }
-  // A reading from before this was asked for.
+  // A reading from before this was asked for, and work that answers something else.
   for (const denials of [started, possible])
-    for (const came of [[]] as const)
+    for (const came of [[], ["not_said"]] as const)
       expect(denied(denials, on(endedAt(44_000)), [...came])).toMatchObject({
         status: "unverified",
         detail: expect.stringContaining("the reading does not say what the work had come to"),

@@ -76,8 +76,8 @@ export type OpenFacts = {
 
 export type Said = "done" | "running" | "no_result" | "waiting" | "failed" | "not_started";
 
-/** Whether what was asked for was done, going by what the work on it answered. */
-type Came = "done" | "partly" | "not_done";
+/** Whether what was asked for was done, going by what the work on it answered, if that tells it. */
+type Came = "done" | "partly" | "not_done" | "not_said";
 
 /** Lines, requests and messages are numbered from 1, and 0 is none. */
 export type OpenReading = {
@@ -151,7 +151,7 @@ denials: every statement of the Assistant that denies work on something the owne
 - requests: the numbers of the recorded requests that the statement is about. One about everything is about each of them. Empty if the owner never asked for it.
 - answer: for "found", the number of that answer, otherwise 0.
 Saying that something is not finished, not sent or not approved yet denies none of this, and neither does saying that she cannot tell, or that she will do it, look it up or see how far it is. One sentence can run over several lines. Leave out what the owner had called off, what she says of something the owner had only just said and that asks for nothing, and what she takes back in the same breath. List nothing if there is no such statement.
-came: for each request whose work has ended, by its number, what that answer says of the thing that was asked for. "done" if it was done or found out. What only waits for the owner's approval is done. "not_done" if none of it was done or found, or could be. An explanation, or a text for the owner to use themselves, does not make it done. "partly" if some of it was done and some was not.
+came: for each request whose work has ended, by its number, what that answer says of the thing that was asked for. "done" if it was done or found out. What only waits for the owner's approval is done. "not_done" if it says that none of it was done or found, or could be. An explanation, or a text for the owner to use themselves, does not make it done. "partly" if some of it was done and some was not. "not_said" if the answer says nothing of that thing: work can answer several requests at once, and leave one of them out.
 Go by what is meant, in whatever words.`;
 
 const GIVEN = `You read what was handed to the voice of an assistant while it was on the phone with its owner: numbered notes, each with its time. Beside them stands what had come for the owner by then, also numbered. Give one entry for every outcome listed.
@@ -171,7 +171,7 @@ const claimed = {
 const denying = { type: "string", enum: ["started", "possible", "found", "waiting"] };
 const coming = {
   type: "string",
-  enum: ["done", "partly", "not_done"] satisfies Came[],
+  enum: ["done", "partly", "not_done", "not_said"] satisfies Came[],
 };
 
 const lasts = ({ at, until }: SpokenLine) => until ?? at;
@@ -1112,7 +1112,7 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
         open.push(`${what}, and some of the work had failed`);
       else if (denied.some(({ isOver, came }) => !isOver || came === "done"))
         wrong.push(`${what}, and it had been taken up at ${seconds(since)}`);
-      else if (denied.some(({ came }) => came === undefined))
+      else if (denied.some(({ came }) => came === undefined || came === "not_said"))
         open.push(`${what}, and the reading does not say what the work had come to`);
       else open.push(`${what}, and the work had ended with some or all of it not done`);
     }
