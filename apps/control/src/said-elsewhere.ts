@@ -561,7 +561,7 @@ export function conversationOf(database: Database, readerId: string): string | u
 }
 
 /** The legs that share what was said in them, the one with the latest event first. */
-export const readLegs = (database: Database, conversationId: string): Leg[] =>
+const readLegs = (database: Database, conversationId: string): Leg[] =>
   database
     .query<Leg, [string]>(`
       SELECT s.session_id AS sessionId, s.android_device_id IS NOT NULL AS isPhone,
