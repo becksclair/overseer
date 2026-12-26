@@ -338,7 +338,7 @@ export type VoiceQuote = {
   typed?: true;
   createdAt: string;
   text: string;
-  /** The owner said something after this that is kept out of memory, and it may correct it. */
+  /** Something was said after this that is kept out of memory, and it may correct it. */
   laterWordsNotShown?: true;
 };
 

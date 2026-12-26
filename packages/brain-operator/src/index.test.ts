@@ -2494,9 +2494,7 @@ describe("brain tools", () => {
       expect(JSON.stringify(fixture.requests[0]).includes("old quote")).toBe(!revoke);
       // It hears that something is missing, or it would take the quote for the last word.
       expect(
-        JSON.stringify(fixture.requests[0]).includes(
-          "the owner said something that no tool can show",
-        ),
+        JSON.stringify(fixture.requests[0]).includes("something was said that no tool can show"),
       ).toBe(!revoke);
       expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
     },
@@ -2585,7 +2583,7 @@ describe("brain tools", () => {
     const sent = fixture.requests[0]!.userBlocks.join("\n");
     expect(sent).toContain('"text":"tail-only","laterWordsNotShown":true');
     expect(sent).toContain("old quote");
-    expect(sent.match(/the owner said something that no tool can show/gu)).toHaveLength(1);
+    expect(sent.match(/something was said that no tool can show/gu)).toHaveLength(1);
   });
 
   test("background reaches a live steer and restored history, transcript tails stay local to the run", async () => {

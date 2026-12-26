@@ -805,7 +805,7 @@ type DialogueTurn = {
   recorded?: boolean;
   /** She said this in answer to a turn that is kept out. Alone it would lack its question. */
   withheld?: boolean;
-  /** The owner said something after this, in an earlier call, that is kept out of memory. */
+  /** Something was said after this, in an earlier call, that is kept out of memory. */
   laterWordsNotShown?: true | undefined;
   /** Written in the app before this call. */
   typed?: true | undefined;

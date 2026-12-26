@@ -267,9 +267,11 @@ export function recapLinks(
 
 /** What a later reader finds in the place of words that it does not get. */
 export const REPLY_NOT_SHOWN = "(This reply is not shown here.)";
-/** Stands behind words of the owner. Nothing tells how much is missing, when it was said or what. */
-export const LATER_WORDS_NOT_SHOWN =
-  "(The owner said something after this that is not shown here.)";
+/**
+ * Stands behind words of the owner. Nothing tells how much is missing, when it was said or what. Nor
+ * does it say who spoke: the words of a caller on the phone line are kept out in the same way.
+ */
+export const LATER_WORDS_NOT_SHOWN = "(Something was said after this that is not shown here.)";
 
 /** The call that a connection belongs to. One from before logical calls is its own. */
 export const callOf = (database: Database, sessionId: string, leg: string): string =>

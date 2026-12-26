@@ -792,7 +792,7 @@ const contextSnapshotBudgetSchema = (limits: { maxItems: number; maxUtf8Bytes: n
 const utf8Length = (value: string) => new TextEncoder().encode(value).byteLength;
 
 /**
- * The owner said something after this that is kept out of memory, and it may correct it. Never
+ * Something was said after this that is kept out of memory, and it may correct it. Never
  * stored, because an older version could not read that.
  */
 const laterWordsNotShown = z.literal(true).optional();

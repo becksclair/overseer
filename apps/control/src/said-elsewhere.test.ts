@@ -225,7 +225,7 @@ test("a request without an answer says so, and how it ended follows", () => {
 });
 
 describe("words of the owner that are not shown leave a sign", () => {
-  const SIGN = "(The owner said something after this that is not shown here.)";
+  const SIGN = "(Something was said after this that is not shown here.)";
 
   test("behind the owner's last words before them, in a request and in what a handle opens", async () => {
     connect(PHONE, "first");

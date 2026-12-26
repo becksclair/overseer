@@ -866,7 +866,7 @@ test("a request and a look at the call say where words of the owner are not show
   for (const reader of ["voice-1", "friday"]) {
     const opened = JSON.stringify(await pointerTools(ledger, reader).peek(pointerId));
     expect(opened).toContain(
-      "user: The mural paint is in locker lilac. (The owner said something after this that is not shown here.)",
+      "user: The mural paint is in locker lilac. (Something was said after this that is not shown here.)",
     );
     expect(opened).not.toMatch(/nine|brush/u);
     // Nothing tells how much it was, or marks what has nothing after it.

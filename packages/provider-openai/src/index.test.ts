@@ -3292,8 +3292,8 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test.each([
-    ["en", "The owner said something after this that is not shown here."],
-    ["es-ES", "Quien habla contigo dijo algo más después de esto que no se muestra aquí."],
+    ["en", "Something was said after this that is not shown here."],
+    ["es-ES", "Después de esto se dijo algo que no se muestra aquí."],
   ] as const)(
     "restored history says in %s where words of the owner are missing",
     (locale, note) => {

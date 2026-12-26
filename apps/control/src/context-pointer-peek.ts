@@ -159,7 +159,7 @@ type PeekTurn = {
   role: "user" | "assistant";
   text: string;
   createdAt?: string;
-  /** As in a quote: the owner said something after this that is kept out of memory. */
+  /** As in a quote: something was said after this that is kept out of memory. */
   laterWordsNotShown?: true;
 };
 

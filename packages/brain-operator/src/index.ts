@@ -3830,7 +3830,7 @@ type Batch = {
 };
 
 const LATER_WORDS_NOT_SHOWN =
-  "`laterWordsNotShown` marks words after which the owner said something that no tool can show, because it is kept out of memory. It may correct them.\n";
+  "`laterWordsNotShown` marks words after which something was said that no tool can show, because it is kept out of memory. It may correct them.\n";
 
 export const FENCE_NONCE_PATTERN = /^[0-9a-f]{32}$/;
 export const PHONE_CALLER_SOURCE = "phone_caller" as const;

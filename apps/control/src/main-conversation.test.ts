@@ -1062,9 +1062,7 @@ test("an archive that is opened says where words of the owner are not shown", as
 
   const archive = ledger.contextPointers.getByRef("monday", "archived_session", "monday")!;
   const opened = JSON.stringify(await pointerTools(ledger, "friday").peek(archive.pointerId));
-  expect(opened).toContain(
-    "locker lilac. (The owner said something after this that is not shown here.)",
-  );
+  expect(opened).toContain("locker lilac. (Something was said after this that is not shown here.)");
   expect(opened).not.toContain("Thank you. (");
   // What is searched has only what was said.
   const stored = ledger.database.query("SELECT * FROM archived_transcripts").all();

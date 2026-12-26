@@ -532,7 +532,7 @@ test("a side question knows where words of the owner are not shown", () => {
   exchange(ledger, "side", "Water the ferns.", "Done.");
   sayAs("4", "And the palm.", "exclude");
 
-  const SIGN = "(The owner said something after this that is not shown here.)";
+  const SIGN = "(Something was said after this that is not shown here.)";
   expect(readBtwContextSnapshot(ledger.database, "side")).toEqual([
     { role: "user", text: `The paint is in locker lilac. ${SIGN}` },
     { role: "user", text: "Thank you." },
