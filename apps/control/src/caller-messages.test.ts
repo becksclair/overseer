@@ -1,11 +1,23 @@
 import { expect, test } from "bun:test";
+import { conversationPageSchema } from "@overseer/protocol";
+import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
-import { connect, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { rmSync } from "node:fs";
+import {
+  connect,
+  enrollPhone,
+  onCleanup,
+  outcomes,
+  reset,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { callClock } from "./call-clock.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { deleteHistory, startTypedWork } from "./typed-work-fixture.ts";
+import { deleteHistory, send, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -378,3 +390,207 @@ test("the owner who comes back after a dead line has the conversation again", as
   await owner("study");
   expect(runtime.sessionTrustTier("study")).toBe("owner");
 });
+
+/** Strangers call the phone line, which opens a session of its own for each call. */
+async function phoneLine() {
+  const voice = new FakePhoneRealtime();
+  const work = await startTypedWork({ openAiRealtime: voice });
+  enrollPhone(work.ledger, "phone");
+  const mac = await work.owner("mac");
+  return Object.assign(work, {
+    mac,
+    /** Somebody calls. Each of their requests brings all that was said until then, as a real call does. */
+    async ring(sessionId: string, number = NUMBER) {
+      const line = await connect(work.runtime.port!, sessionId, {
+        type: "start",
+        owner: "desktop",
+        sessionChannel: "phone_call",
+        callerNumber: number,
+        callDirection: "inbound",
+      });
+      onCleanup(() => line.close());
+      await openCall(work.runtime, sessionId, line.epoch, { sessionChannel: "phone_call" });
+      const said: string[] = [];
+      return {
+        ask(...words: string[]) {
+          said.push(...words);
+          return work.runtime.handleOpenAiFunctionCall({
+            voiceSessionId: sessionId,
+            providerSessionId: `rtc_${sessionId}`,
+            providerCallId: crypto.randomUUID(),
+            name: "delegate_to_operator",
+            instruction: phoneHandoff(said),
+          });
+        },
+        async hangUp() {
+          const ended = { sessionId, connectionEpoch: line.epoch };
+          expect((await openAiCall(work.runtime, "DELETE", ended)).ok).toBe(true);
+        },
+        ended: (count = 1) =>
+          until(
+            () =>
+              work.ledger
+                .replay(sessionId, 0)
+                .events.filter(({ type }) =>
+                  ["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(type),
+                ).length === count,
+          ),
+        /** What the assistant on that call was told. */
+        heard: () =>
+          JSON.stringify(
+            [voice.outputs, voice.backgrounds, voice.delivered].map((told) =>
+              (told as { voiceSessionId?: string }[]).filter(
+                (one) => one.voiceSessionId === sessionId,
+              ),
+            ),
+          ),
+      };
+    },
+    /** The messages about callers that a device of the owner shows. */
+    async chat(client?: string) {
+      const response = await fetch(`http://127.0.0.1:${work.runtime.port}/v1/conversation`, {
+        headers: client ? { "x-client-id": client } : {},
+      });
+      return conversationPageSchema
+        .parse(await response.json())
+        .events.flatMap((event) =>
+          event.type === "AssistantTurnFinal" && event.source === "system"
+            ? event.payload.text
+            : [],
+        );
+    },
+  });
+}
+
+const CALLER = ["Assistant: Hello, who is this?", `Caller: ${MESSAGE}`];
+
+test.each([
+  ["cannot be reached", "untouched"],
+  ["fails twice", "unfinished"],
+  ["is not asked before a restart", "untouched"],
+  ["has no thread before a restart", "untouched"],
+  ["is asked, and a restart ends it", "unfinished"],
+])("the owner hears what a caller wanted if the provider %s", async (how, work) => {
+  const line = await phoneLine();
+  const { ledger, owner, requests, follow, restart, keyFile, holdRequests } = line;
+  // A secret was opened in the part of the conversation that was used last.
+  await owner("pocket", "phone");
+  ledger.conversation.withhold("pocket");
+  const caller = await line.ring("caller");
+  if (how === "cannot be reached") rmSync(keyFile);
+  if (how === "fails twice") follow(["fails", "fails"]);
+  const isUnsent = how.endsWith("before a restart");
+  if (isUnsent) holdRequests();
+  const release = how === "is asked, and a restart ends it" ? line.keepBusy() : undefined;
+  const asked = caller.ask(...CALLER);
+  await caller.hangUp();
+  const state = () =>
+    ledger.database.query<{ state: string }, []>("SELECT state FROM task_dispatches").get()?.state;
+  if (isUnsent) await until(() => state() === "dispatching");
+  if (release) await until(() => requests.length > 0);
+  const whileDown = () => {
+    release?.();
+    if (how.startsWith("has no thread"))
+      ledger.database.run(`
+        UPDATE operator_thread_bindings SET opencode_session_id = NULL, directory = NULL,
+          agent = NULL, provider_id = NULL, model_id = NULL, variant = NULL
+        WHERE voice_session_id = 'caller'
+      `);
+  };
+  if (isUnsent || release) await restart(whileDown);
+  if (!isUnsent) await asked;
+  await caller.ended();
+
+  const messages = await line.chat();
+  expect(messages).toHaveLength(1);
+  const [message] = messages;
+  expect(message).toContain(`Somebody called. The call came from ${NUMBER}, but nobody checked`);
+  expect(message).toContain(
+    work === "untouched" ? "Nobody has worked on it." : "stopped before it was finished.",
+  );
+  const { createdAt } = ledger.database
+    .query<{ createdAt: string }, []>("SELECT created_at AS createdAt FROM task_dispatches")
+    .get()!;
+  expect(message).toContain(`It was ${callClock(createdAt)}.`);
+  // Their words alone, without what the operator was told to do with them.
+  expect(message!.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
+  expect(message).not.toContain("handoff");
+  expect(await line.chat("android:phone")).toEqual(messages);
+
+  await restart();
+  expect(await line.chat()).toEqual(messages);
+});
+
+test("a caller whose request fails hears that the owner has it, and not why", async () => {
+  const line = await phoneLine();
+  const caller = await line.ring("caller");
+  line.follow(["fails", "fails"]);
+  await caller.ask(...CALLER);
+  await caller.ended();
+  expect(caller.heard()).toContain("It was passed on to the owner as a message.");
+  expect(caller.heard()).not.toContain("provider returned");
+});
+
+test("the owner hears what the same caller says later, and nothing twice", async () => {
+  const line = await phoneLine();
+  rmSync(line.keyFile);
+  const caller = await line.ring("caller");
+  await caller.ask(...CALLER);
+  await caller.ask("Assistant: I passed it on.", "Caller: The green ones, I mean.");
+  await caller.ended(2);
+  const messages = await line.chat();
+  expect(messages.map((text) => text.split(" The call")[0]).toSorted()).toEqual([
+    "Somebody called.",
+    "The caller asked for more.",
+  ]);
+  const later = messages.find((text) => text.startsWith("The caller asked"))!;
+  expect(later).toContain("since then:\n\n> Assistant: I passed it on.\n> Caller: The green ones");
+  expect(later).not.toContain("lemon");
+});
+
+test.each(["another caller", "the owner", "the owner that waits for an approval"])(
+  "a caller can leave a request while one of %s is open, and neither hears of the other",
+  async (holder) => {
+    const line = await phoneLine();
+    const { ledger, mac, requests, state } = line;
+    const other = await line.ring("other", "+34600999888");
+    const own = task("mac", mac.socket.epoch, "own", "Send the parcel note to Ana");
+    let free: () => unknown;
+    if (holder.endsWith("approval")) {
+      const file = await mac.upload("menu.txt", "Menu");
+      line.follow([send("Ana", `overseer-file:${file}`)]);
+      own.payload.attachmentIds.push(file);
+      mac.socket.send(own);
+      const card = await mac.card();
+      free = () => mac.approve(card, "deny");
+    } else {
+      free = line.keepBusy();
+      if (holder === "the owner") mac.socket.send(own);
+      else await other.ask("Caller: The parcel of Aunt Imelda comes on Friday.");
+      await until(() => requests.length === 1);
+    }
+
+    const caller = await line.ring("caller");
+    await caller.ask(...CALLER);
+    await caller.ended();
+    expect(outcomes(ledger, "caller")).toMatchObject([{ type: "TaskCompleted" }]);
+    expect(caller.heard()).toContain("passed on to the owner as a message");
+    for (const secret of ["parcel", "Imelda", "999888", "other", "already", "waiting", "Ana"])
+      expect(caller.heard()).not.toContain(secret);
+    const messages = await line.chat();
+    expect(messages).toEqual([expect.stringContaining(MESSAGE)]);
+    expect(messages[0]).not.toContain("parcel");
+
+    // The work that ran goes on, and hears nothing of the caller either.
+    free();
+    await (holder === "another caller" ? other.ended() : until(() => state("own") === "completed"));
+    expect(JSON.stringify(requests)).not.toContain("lemon");
+    expect(other.heard()).not.toContain("lemon");
+    // The next caller has the operator again.
+    const next = await line.ring("next", "+34600777666");
+    await next.ask("Caller: Is the shop open?");
+    await next.ended();
+    expect(requests.at(-1)!.text).toContain("Is the shop open?");
+    expect(await line.chat()).toHaveLength(1);
+  },
+);
