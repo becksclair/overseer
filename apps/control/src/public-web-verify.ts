@@ -1449,7 +1449,7 @@ const barePageOf = (address: string) => pagesDownTo(address).at(-1) ?? address;
  * ending such as `co.uk` alone names no site.
  */
 function hostNamesOf(address: string): string[] {
-  const { hostname = "" } = URL.parse(address) ?? {};
+  const hostname = (URL.parse(address)?.hostname ?? "").replace(/\.+$/u, "");
   return [hostname, domainToUnicode(hostname)].flatMap((host) => {
     const labels = host.split(".");
     return labels
@@ -1464,12 +1464,22 @@ export const isTypedIn = (ownerWords: string, address: string) =>
 /** The words alone, because a page writes its own sections with hyphens or without. */
 const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu, "");
 /**
+ * What goes on with the word that this letter is at the edge of. A word in Latin letters ends where
+ * another script begins, as in `collect.exampleの`. Other scripts can do without spaces, so that nobody
+ * can tell where a word of theirs ends.
+ */
+const wordBeside = (letter = "") =>
+  /[\p{Script=Latin}\p{N}]/u.test(letter) ? "[\\p{Script=Latin}\\p{N}]" : "[]";
+/**
  * Whether a query names this host, however its letters are parted. It has to begin and end where a word
  * does: "Madrid España" does not name `madrid.es`.
  */
 function namesHost(query: string, host: string) {
-  const letters = [...lettersOf(host)].join("[^\\p{L}\\p{N}]*");
-  const whole = new RegExp(`(?<![\\p{L}\\p{N}])${letters}(?![\\p{L}\\p{N}])`, "u");
+  const letters = [...lettersOf(host)];
+  const whole = new RegExp(
+    `(?<!${wordBeside(letters[0])})${letters.join("[^\\p{L}\\p{N}]*")}(?!${wordBeside(letters.at(-1))})`,
+    "u",
+  );
   return whole.test(decodeValidPercentEscapes(query).decoded.toLowerCase());
 }
 
@@ -1581,7 +1591,7 @@ export class WebAddresses {
 
   /**
    * Whether it only adds to the end of a page that a search led to or that the owner named. A slash that
-   * is written as `%2F` or `%5C` can lead a server back up from there, to another page.
+   * is written as `%2F` or `%5C` can lead a server back up from there, to another page, and so can `..;`.
    */
   addsToPage(url: string, ownerWords: string) {
     const typed = new Set(addressesIn(ownerWords).map(barePageOf));
@@ -1589,7 +1599,7 @@ export class WebAddresses {
     return pagesDownTo(url).some(
       (page) =>
         (this.#pages.has(page) || typed.has(page)) &&
-        !/%(?:2f|5c)/iu.test(whole.slice(page.length)),
+        !/%(?:2f|5c)|\/(?:\.|%2e){2};/iu.test(whole.slice(page.length)),
     );
   }
 
