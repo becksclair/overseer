@@ -2,6 +2,7 @@ import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { chmod, readFile, stat, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
+import { z } from "zod";
 import { freshTestDirectory } from "./testing/test-directory.ts";
 import { holdCredentialRead } from "./testing/credential-reads.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
@@ -2383,6 +2384,41 @@ describe("brain tools", () => {
     });
     expect(menu[0]?.activity).toBe("Reading the restaurant menu");
     expect(seen).toEqual([{}, {}, { query }, { query: "https://restaurant.example/menu" }]);
+  });
+
+  test("what a tool leaves out of its arguments is neither recorded nor sent again nor given to it", async () => {
+    const { operator, transcripts, fixture } = await opened();
+    const seen: unknown[] = [];
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "ask",
+          description: "Ask",
+          inputSchema: z.strictObject({ text: z.string() }),
+          validateRawArguments: true,
+          withoutSecrets: (args) =>
+            JSON.parse(JSON.stringify(args).replaceAll("hunter2", "[gone]")),
+        },
+      ],
+      async invoke(_name, args) {
+        seen.push(args);
+        return { kind: "denied", reason: "Unavailable" };
+      },
+    };
+    const events = await subscribe(operator);
+    // The second is no valid JSON, which a refusal would quote.
+    fixture.callRaw("Ask", "ask", '{"text":"it is hunter2"}');
+    fixture.callRaw("Ask again", "ask", '{"text":"it is hunter2"');
+    for (const text of ["Ask", "Ask again"]) {
+      await operator.dispatch(modelPrompt(text, text), { tools });
+      await untilTerminal(events);
+    }
+    expect(seen).toEqual([{ text: "it is [gone]" }]);
+    // Each question went back to the model with its call, and once more in the second run.
+    expect(fixture.requests).toHaveLength(4);
+    expect(fixture.requests[3]!.unspoken).toContain("it is [gone]");
+    expect(fixture.requests[3]!.toolOutputs[1]).toContain("expected string");
+    expect(JSON.stringify([transcripts.commits, fixture.requests])).not.toContain("hunter2");
   });
 
   test("provenance is independent of model arguments and strict raw validation", async () => {
@@ -8697,12 +8733,17 @@ describe("Fireworks foreground Brain", () => {
     return history as string;
   }
 
-  async function laterFileHistory(steps: [Proposal, unknown][], text = "Save East.png in Output.") {
+  async function laterFileHistory(
+    steps: [Proposal, unknown][],
+    text = "Save East.png in Output.",
+    alsoOffered: OperatorToolBinding["tools"] = [],
+  ) {
     const h = await jointEvidence(
       [...steps.map(([call]) => [call]), [list("apps")]],
       [...steps.map(([, result]) => result), windows("Other")],
       { maxTurns: Math.max(DEFAULT_BRAIN_MAX_TURNS, steps.length + 5) },
     );
+    h.tools.tools = [...h.tools.tools, ...alsoOffered];
     const events = await subscribe(h.operator);
     await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
@@ -9808,6 +9849,62 @@ describe("Fireworks foreground Brain", () => {
     for (const history of [previous(), final]) {
       expect(history).toContain('"fileName":"Report.pdf"');
       expect(history).toMatch(/"input":"rename_file",\s*"effect":"unknown"/u);
+    }
+  });
+
+  test("what the owner said about a purchase outlasts the steps around it", async () => {
+    const items = [{ name: "Blue notebook", quantity: 2 }];
+    const order = {
+      items,
+      total: 23.4,
+      currency: "EUR",
+      delivery: "By post on Tuesday",
+      pay_with: "the saved card",
+      commits_to: "A yearly plan that renews on 3 March",
+    };
+    const [bought, refused] = ["Paper & Twine", "Ink & Quill"].map((shop, i): Proposal => [
+      "private-ask-" + i,
+      "desktop_ask_to_buy",
+      JSON.stringify({ shop, ...order }),
+    ]);
+    const filler: [Proposal, unknown][] = Array.from({ length: 40 }, (_, i) => [
+      enterName("item" + i),
+      typed("verified"),
+    ]);
+    const { previous, final } = await laterFileHistory(
+      [
+        [bought!, { kind: "approved", clicks: 1, says: "Look again first." }],
+        [refused!, { kind: "denied", reason: "They said no." }],
+        ...filler,
+        [list("large"), { ...windows("Other"), padding: "q".repeat(398000 + 952000) }],
+      ],
+      undefined,
+      [
+        {
+          name: "desktop_ask_to_buy",
+          description: "Ask",
+          inputSchema: z.strictObject({
+            shop: z.string(),
+            items: z.array(z.strictObject({ name: z.string(), quantity: z.number() })),
+            total: z.number(),
+            currency: z.string(),
+            delivery: z.string(),
+            pay_with: z.string(),
+            commits_to: z.string(),
+          }),
+          validateRawArguments: true as const,
+        },
+      ],
+    );
+    expect(previous()).toContain("omittedStepCount");
+    // The summary has it as well, and is what goes first when there is less room.
+    expect(previous()).toMatch(/"priorFileFacts":\[\{\s*"input":"ask_to_buy"/u);
+    for (const history of [previous(), final]) {
+      expect(history).toMatch(/"effect":"approved",\s*"asked":\{\s*"shop":"Paper & Twine"/u);
+      expect(history).toMatch(/"effect":"not_approved",\s*"asked":\{\s*"shop":"Ink & Quill"/u);
+      expect(history).toContain('"name":"Blue notebook"');
+      for (const term of ["on Tuesday", "the saved card", "on 3 March"])
+        expect(history).toContain(term);
     }
   });
 

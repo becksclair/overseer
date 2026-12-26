@@ -12,6 +12,7 @@ import {
   type CodeModeDiscoveryTool,
 } from "@overseer/brain-operator/codemode";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
@@ -42,6 +43,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "read_agent",
   "close_agent",
   "js",
+  // It has to be in sight wherever something could be bought.
+  PURCHASE_CARD_TOOL,
   endPhoneCallToolName,
   sendDtmfToolName,
   endVoiceCallToolName,

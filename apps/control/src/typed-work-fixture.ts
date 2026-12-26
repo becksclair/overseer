@@ -21,6 +21,7 @@ import { installMessenger } from "./messenger-plugin-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import { codingTask } from "./purchase.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
 export type Call = [name: string, args?: Record<string, unknown>];
@@ -77,9 +78,12 @@ export async function startTypedWork(
   let mayReport: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
+  /** What the workers do instead of the file work below. */
+  let helper: ((tools: OperatorToolBinding, given: string) => Promise<string>) | undefined;
   const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     await mayStart;
+    if (helper) return helper(tools as OperatorToolBinding, given);
     if (given === "Break off") throw new Error("The worker's model broke off");
     if (given.startsWith("Write ")) {
       // The statement and instructions appended to the job aren't part of the text.
@@ -347,6 +351,8 @@ export async function startTypedWork(
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
     workers,
+    /** Scripts what the workers that start from now on do with their tools. */
+    helpWith: (does: typeof helper) => void (helper = does),
     stored,
     requests,
     /** Scripts what the model does next. */
@@ -457,7 +463,7 @@ export function codingLane(
       launch: async () => "thread",
       async send(_thread, text, _id, commit) {
         commit?.();
-        jobs.push(text);
+        jobs.push(text.replace(codingTask(""), ""));
       },
       interrupt: async () => {},
       read,

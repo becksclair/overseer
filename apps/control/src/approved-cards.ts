@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
 
@@ -184,6 +185,8 @@ const toCard = (row: CardRow): OwnerCard => ({
   matches: JSON.parse(row.matches) as string[],
   ...(row.addresses && { addresses: JSON.parse(row.addresses) as string[] }),
   ...(row.is_own_tool === 1 && { isOwnTool: true }),
+  // A plugin can have a tool of this name too, and that one buys something itself.
+  ...(row.is_own_tool === 1 && row.tool === PURCHASE_CARD_TOOL && { isPurchase: true }),
   ...(row.is_untracked === 1 && { isUntracked: true }),
   ...(row.is_asked === 1 && { isAsked: true }),
   ...(row.cut_off && { cutOff: row.cut_off }),

@@ -34,6 +34,7 @@ import { PortableMcp } from "./portable-mcp.ts";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 import { until } from "@overseer/test-support";
+import { codingTask } from "./purchase.ts";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
 const MARKER = "marker-5e7a";
@@ -924,7 +925,7 @@ test("P18 a Brain read reaches the coding gate without the content or proposed t
   expect(JSON.stringify(requests)).not.toContain(MARKER);
   expect(JSON.stringify(requests)).not.toContain(args.task);
   expect(gate.hostCalls.map(([name]) => name)).toEqual(["launch", "send"]);
-  expect(gate.hostCalls[1]?.[2]).toBe(instruction);
+  expect(gate.hostCalls[1]?.[2]).toBe(codingTask(instruction));
 });
 
 test("what an earlier request read asks nothing of the next one", async () => {

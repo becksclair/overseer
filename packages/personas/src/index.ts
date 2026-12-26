@@ -19,9 +19,15 @@ import {
   personaContracts,
   type PersonaContracts,
 } from "./contracts/index.ts";
-import { OWNER_NAME, renderIdentity } from "./identity.ts";
+import { OWNER_FULL_NAME, OWNER_NAME, renderIdentity } from "./identity.ts";
 
-export { OWNER_NAME, PERSONA_CONTRACTS_BY_LOCALE, personaContracts, type PersonaContracts };
+export {
+  OWNER_FULL_NAME,
+  OWNER_NAME,
+  PERSONA_CONTRACTS_BY_LOCALE,
+  personaContracts,
+  type PersonaContracts,
+};
 export { kateTextPrompt } from "./text.ts";
 
 export const PERSONA_SCHEMA_VERSION = 1 as const;

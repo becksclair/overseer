@@ -622,10 +622,11 @@ describe("an errand that ends while the owner is away", () => {
     ]);
     expect(item()).toMatchObject({ priority: "normal", state: "read" });
     expect(lastBlock(turns()[0]!.text)).toContain("did not call back");
-    const before = turns().length;
+    // The writing turn asks the model once more, to say that the message went out.
+    await until(() => turns().length === 2);
     await ends();
     await quiet();
-    expect(turns()).toHaveLength(before);
+    expect(turns()).toHaveLength(2);
   });
 
   test("is told by her after the call that settled it", async () => {
