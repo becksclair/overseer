@@ -86,8 +86,8 @@ test("a worker calls a saved draft pending, but the voice gets the real state an
   expect(updates).toEqual([]);
   expect(note()).toContain(saved);
   expect(note()).toContain(question);
-  expect(note()).toContain("This worker has no card waiting");
-  expect(JSON.stringify(toolResult)).toContain("No message approval was requested");
+  expect(note()).toContain("Draft 1 is saved. No send card is open for it.");
+  expect(JSON.stringify(toolResult)).toContain("Draft 1 is saved. No send card is open for it.");
   expect(work.requests[0]!.sentTools).toContain("Only the send call");
 });
 
@@ -133,4 +133,105 @@ test("the owner's own exact words on the call still go without a card", async ()
   );
   expect(work.notes).toEqual(["send_message " + offered]);
   expect(updates.every((text) => !text.includes("Waiting for an answer"))).toBe(true);
+});
+
+const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
+const sendFirst = `await tools.messenger.send_message({text: ${JSON.stringify(saved)}, proof: "v1"});`;
+const saveSecond = `await tools.messenger.save_draft({ text: ${JSON.stringify(offered)} });`;
+const noCard = "No send card is open for it.";
+
+for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
+  test(`only unsent drafts get a no-card fact in the worker and voice results (${mode})`, async () => {
+    const { work, owner, voice, say, ask } = await onCall();
+    if (mode === "full" || mode === "two")
+      work.ledger.plugins.upsertInstallation({
+        plugin: "messenger",
+        enabled: true,
+        permissionTier: "full_access",
+      });
+    const request = mode === "direct" ? `Tell +12025550101: ${saved}` : "Handle my messages.";
+    say(request);
+    const code =
+      mode === "archive"
+        ? "await tools.messenger.archive({});"
+        : saveFirst + (mode === "two" ? saveSecond : "") + sendFirst;
+    let result: unknown;
+    work.helpWith(async (tools) => {
+      result = await tools.invoke("codemode", { code }, { toolCallId: "work" });
+      await tools.invoke(
+        "report_result",
+        { outcome: "answered", decision: "I finished", reference: "the recorded calls" },
+        { toolCallId: "file", sources: [] },
+      );
+      return "Done.";
+    });
+    const [name, args] = write(saved);
+    const job: Step =
+      mode === "direct"
+        ? [name, { ...args, owner_asked: { messages: [{ to: "+12025550101", text: saved }] } }]
+        : [name, args];
+    await ask(request, [job, "answers"]);
+    if (mode === "approved") owner.approve(await owner.card());
+    await until(() => voice.outputs.length > 0);
+    const note = () =>
+      voice.backgrounds.findLast(({ brief }) => brief.includes("the recorded calls"))?.brief;
+    await until(note);
+    expect(work.notes).toEqual(
+      mode === "archive"
+        ? ["archive"]
+        : [
+            `save_draft ${saved}`,
+            ...(mode === "two" ? [`save_draft ${offered}`] : []),
+            `send_message ${saved}`,
+          ],
+    );
+    for (const text of [JSON.stringify(result), note()!, work.requests.at(-1)!.text]) {
+      expect(text).not.toContain("No message approval was requested");
+      expect(text).not.toContain("This worker has no card waiting");
+      expect(text).not.toContain("Draft 1 is saved.");
+      if (mode === "two") expect(text).toContain(`Draft 2 is saved. ${noCard}`);
+      else expect(text).not.toContain(noCard);
+    }
+  });
+}
+
+test("a filed result changes as the card opens and closes, without a second filing", async () => {
+  const { work, owner, voice, say, ask } = await onCall();
+  const go = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const request = "Send Nora a thank-you.";
+  say(request);
+  work.helpWith(async (tools) => {
+    await tools.invoke("codemode", { code: saveFirst }, { toolCallId: "save" });
+    await tools.invoke(
+      "report_result",
+      { outcome: "answered", decision: saved, reference: "saved a draft" },
+      { toolCallId: "file", sources: [] },
+    );
+    // The call refreshes the filed result before the next tool is used.
+    work.runtime.workerResultsChanged("desk");
+    await go.promise;
+    await tools.invoke("codemode", { code: sendFirst }, { toolCallId: "send" });
+    await finish.promise;
+    return "Finished.";
+  });
+  const latest = () =>
+    voice.backgrounds.findLast(({ brief }) => brief.includes("saved a draft"))?.brief;
+  try {
+    await ask(request, [write(saved), "answers"]);
+    await until(latest);
+    expect(latest()).toContain(noCard);
+    go.resolve();
+    const card = await owner.card();
+    await until(() => latest()?.includes("The send card for draft 1 is open."));
+    expect(latest()).not.toContain(noCard);
+    owner.approve(card, "deny");
+    await until(() => latest()?.includes("declined"));
+    expect(latest()).not.toContain("The send card for draft 1 is open.");
+    expect(latest()).not.toContain(noCard);
+    expect(work.notes).toEqual([`save_draft ${saved}`]);
+  } finally {
+    go.resolve();
+    finish.resolve();
+  }
 });

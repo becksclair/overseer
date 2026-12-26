@@ -117,6 +117,28 @@ export function sendReviewOf(meta: Record<string, unknown> | undefined): SendRev
   return parsed.data;
 }
 
+/** The fields by which a send tool recognises one draft, without its revision. */
+export function draftSubject(
+  meta: Record<string, unknown> | undefined,
+  values: unknown,
+): string[] | undefined {
+  if (!canSendMessage(meta) || !values || typeof values !== "object") return;
+  const review = reviewedSend.safeParse(meta?.[META_KEY]).data;
+  if (!review) return;
+  const data = values as Record<string, unknown>;
+  const digest = data[review.digest];
+  if (typeof digest !== "string" || !digest) return;
+  const fields = review.arguments.filter((name) => name !== review.digest);
+  if (!fields.length) return;
+  const subject = [review.tool];
+  for (const field of fields) {
+    const value = data[field];
+    if (typeof value !== "string" || !value) return;
+    subject.push(value);
+  }
+  return subject;
+}
+
 /**
  * What a send tool, or the tool it names for the review, does here. Plugins describe the view that
  * other apps show for them, and a worker that believes it reports a card that nobody sees.

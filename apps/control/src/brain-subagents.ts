@@ -73,6 +73,7 @@ import {
 } from "./worker-profiles.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
+  draftText,
   forLaterReader,
   WORKER_REPORT_RULE,
   WorkerResultFeed,
@@ -456,6 +457,8 @@ type LiveSubagent = {
   operator: OperatorContract;
   pluginRuntime?: PluginSubagentRuntime;
   currentAuthorize?: PortableMcpCallAuthorization;
+  /** The checks that may open a card, including those now on screen. */
+  checking: number;
   /** Its calls that are waiting for the owner to answer an approval card. */
   awaitingApproval: Set<Parameters<PortableMcpCallAuthorization>[0]>;
   activeRun?: Promise<void>;
@@ -598,13 +601,16 @@ function authorizeWorker(
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
     const onCard = () => {
+      invocation.onCard?.();
       worker.awaitingApproval.add(invocation);
       onWaiting();
     };
+    worker.checking++;
     try {
       return await delegate({ ...invocation, onCard });
     } finally {
-      worker.awaitingApproval.delete(invocation);
+      worker.checking--;
+      if (worker.awaitingApproval.delete(invocation)) onWaiting();
     }
   };
   return Object.assign(authorize, {
@@ -1013,13 +1019,17 @@ export class BrainSubagentCoordinator {
         ? undefined
         : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
     news?.accepted(callId);
+    const drafts = this.pendingDrafts(record.agentId);
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: this.#live.get(record.agentId)?.awaitingApproval.size
           ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app. On a call the voice assistant is given it as well and learns of their answer at once, so an answer to another question need not bring it up again."
-          : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
+          : this.#live.get(record.agentId)?.checking
+            ? "This worker has no card waiting for the owner."
+            : null,
+        ...(drafts?.length && { messageDrafts: drafts.map(draftText) }),
       }),
       ...(news && { ownerCards: news.text }),
       ...(isOthers && { belongsTo: "Your other thread of this session, which started it." }),
@@ -1056,6 +1066,10 @@ export class BrainSubagentCoordinator {
   awaited(taskId: string): ReadonlySet<string> {
     const agentIds = this.#awaited.get(taskId) ?? new Set();
     return [...agentIds].some((id) => this.#live.get(id)?.activeRun) ? new Set() : agentIds;
+  }
+
+  pendingDrafts(agentId: string) {
+    return this.#live.get(agentId)?.pluginRuntime?.pendingDrafts();
   }
 
   /** Whether a worker has an approval card out that the owner has not answered. */
@@ -2072,6 +2086,7 @@ export class BrainSubagentCoordinator {
             authorizePluginCall,
             () => this.#notifyChanged(sessionId),
           ),
+          draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
         });
@@ -2116,6 +2131,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        checking: 0,
         awaitingApproval: new Set(),
         files: mayRead,
         turnLock: Promise.resolve(),
@@ -2538,6 +2554,7 @@ export class BrainSubagentCoordinator {
             authorizePluginCall,
             () => this.#notifyChanged(sessionId),
           ),
+          draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
@@ -2576,6 +2593,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        checking: 0,
         awaitingApproval: new Set(),
         files,
         turnLock: Promise.resolve(),

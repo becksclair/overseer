@@ -84,6 +84,14 @@ function startMessenger() {
         },
       );
       server.registerTool(
+        "archive",
+        {
+          inputSchema: {},
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+        async () => done("archive"),
+      );
+      server.registerTool(
         "save_draft",
         {
           inputSchema: { text: z.string() },
@@ -91,10 +99,10 @@ function startMessenger() {
         },
         async ({ text }) => {
           done("save_draft", text);
+          const draft = { text, proof: "v1", status: "awaiting_confirmation" };
           return {
-            content: [
-              { type: "text", text: JSON.stringify({ text, status: "awaiting_confirmation" }) },
-            ],
+            structuredContent: draft,
+            content: [{ type: "text", text: JSON.stringify(draft) }],
           };
         },
       );

@@ -43,9 +43,13 @@ it asked for is in the notes folder. A search that starts above that folder coun
 names its records instead.
 
 A worker cannot see the owner's screen. A plugin can mark a saved draft as pending without
-showing anyone a message. Only a send request can open the message card. The daemon tells the
-voice when a plugin worker has no card waiting, alongside the worker's report. A separate update
-announces a card opening or being answered, including on another device.
+showing anyone a message. Only a send request can open the message card. The daemon recognises a saved
+draft when a write returns `awaiting_confirmation` and the fields the connector's message review
+uses to identify it. It numbers those drafts within the live worker. For each one still pending,
+the worker, Brain and voice can distinguish a saved draft from an open send card. Sending or
+cancelling retires that draft's saved status, even with full access or if the outcome is unknown.
+The call receives changes to those facts even without a new report. A separate update announces a
+card opening or being answered, including on another device.
 
 When a call needed approval, Overseer's record comes before the worker's account.
 
