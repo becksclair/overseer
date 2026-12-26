@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -42,6 +42,8 @@ import {
   modelBrainEffort,
   paidExtras,
   parseVoiceSelftestOptions,
+  copySignIns,
+  readBrainEvidence,
   partnerDelegationAnswer,
   partnerSessionPayload,
   partnerSilentSince,
@@ -1710,5 +1712,47 @@ test("a run reads the spoken turns that the chat keeps inside a call card", asyn
     ledger.close();
   } finally {
     await rm(folder, { recursive: true });
+  }
+});
+
+test("real sign-ins are copied only for the plugins a run names", async () => {
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--seed-plugins-from", "/somewhere"]),
+  ).toThrow("--seed-plugin");
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-signins-"));
+  try {
+    const [from, into] = [join(dir, "from"), join(dir, "into")];
+    await mkdir(join(from, "oauth"), { recursive: true });
+    for (const plugin of ["asked-for", "another"])
+      await writeFile(join(from, "oauth", `${plugin}.json`), JSON.stringify({ plugin }), {
+        mode: 0o600,
+      });
+    await copySignIns(from, into, ["asked-for", "with-none-kept"]);
+    expect(await readdir(join(into, "oauth"))).toEqual(["asked-for.json"]);
+    // The daemon reads a sign-in only where nobody else can.
+    expect((await stat(join(into, "oauth", "asked-for.json"))).mode & 0o077).toBe(0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a link a daemon left where its evidence is read is not followed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-links-"));
+  try {
+    const [home, outside] = [join(dir, "home"), join(dir, "outside")];
+    await mkdir(home);
+    await mkdir(outside);
+    await writeFile(join(outside, "diagnostics-1.jsonl"), '{"seq":1}\n');
+    const database = join(home, "ledger.sqlite");
+    using ledger = new Database(database);
+    ledger.run("CREATE TABLE brain_transcript_entries (kind, payload, committed_at)");
+    ledger.run("CREATE TABLE usage_events (id)");
+    await expect(readBrainEvidence(home, database)).resolves.toMatchObject({
+      log: [],
+    });
+    await symlink(outside, join(home, "diagnostics"));
+    await expect(readBrainEvidence(home, database)).rejects.toThrow("is not followed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

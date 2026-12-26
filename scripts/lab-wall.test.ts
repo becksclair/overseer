@@ -3,14 +3,32 @@
  * probe in the daemon's place tries to reach them. The same probe without the wall reaches them all,
  * which is what shows that it looks in the right places.
  */
-import { afterAll, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
+import { afterAll, expect, spyOn, test } from "bun:test";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
+import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import type { Ask } from "./lab-wall-probe.ts";
-import { assertWall, spawnWalled, WALLED_PROJECT, WALLED_SKY_CUA } from "./lab-wall.ts";
+import {
+  assertWall,
+  labDatabase,
+  labPath,
+  spawnWalled,
+  WALLED_PROJECT,
+  WALLED_SKY_CUA,
+} from "./lab-wall.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const probe = join(import.meta.dir, "lab-wall-probe.ts");
@@ -36,8 +54,8 @@ afterAll(async () => {
   for (const path of made) await rm(path, { recursive: true, force: true });
 });
 
-const serve = (hostname: string, text: string) =>
-  Bun.serve({ hostname, port: 0, fetch: () => new Response(text) });
+const serve = (host: string, text: string) =>
+  Bun.serve({ hostname: host, port: 0, fetch: () => new Response(text) });
 
 test("a lab does not start where there is no wall", () => {
   expect(() => assertWall("darwin")).toThrow("no wall on macOS");
@@ -45,13 +63,60 @@ test("a lab does not start where there is no wall", () => {
   expect(() => assertWall("linux", () => false)).toThrow("Nothing starts without it");
 });
 
+test("a path with a link or a pipe in any part of it is not followed", async () => {
+  const folder = await scratch(tmpdir(), "lab-path-");
+  const elsewhere = await scratch(tmpdir(), "lab-elsewhere-");
+  await writeFile(join(elsewhere, "ledger.sqlite"), "theirs");
+  await mkdir(join(folder, "plain"));
+  await symlink(elsewhere, join(folder, "folder"));
+  await symlink(join(elsewhere, "ledger.sqlite"), join(folder, "plain", "file"));
+  Bun.spawnSync(["mkfifo", join(folder, "pipe")]);
+  for (const path of [["folder"], ["folder", "ledger.sqlite"], ["plain", "file"], ["pipe"]])
+    expect(() => labPath(folder, ...path)).toThrow("is not followed");
+  expect(labPath(folder, "plain", "not-there-yet")).toBe(join(folder, "plain", "not-there-yet"));
+  // SQLite reads and writes the files beside a database by their names.
+  await writeFile(join(folder, "ledger.sqlite"), "");
+  const database = join(folder, "ledger.sqlite");
+  expect(labDatabase(database)).toBe(database);
+  await symlink(join(elsewhere, "ledger.sqlite"), `${database}-wal`);
+  expect(() => labDatabase(database)).toThrow("is not followed");
+});
+
 test.skipIf(!canWall)("nothing that would open the wall is mounted", async () => {
   const home = await scratch(tmpdir(), "lab-wall-home-");
-  const start = (more: { write?: string[]; env?: NodeJS.ProcessEnv; home?: string }) =>
-    spawnWalled({ command: ["bun"], home, env: {}, calls: [], serves: [], output: 2, ...more });
+  const start = (more: {
+    write?: string[];
+    read?: string[];
+    env?: NodeJS.ProcessEnv;
+    home?: string;
+  }) =>
+    spawnWalled({
+      command: ["bun", "--version"],
+      home,
+      env: {},
+      calls: [],
+      serves: [],
+      output: 2,
+      ...more,
+    });
+  const refused = "stays outside the wall";
   for (const write of [userInfo().homedir, projectRoot, "/", join(projectRoot, "..")])
-    await expect(start({ write: [write] })).rejects.toThrow("owner's home");
-  await expect(start({ home: userInfo().homedir })).rejects.toThrow("owner's home");
+    await expect(start({ write: [write] })).rejects.toThrow(refused);
+  await expect(start({ home: userInfo().homedir })).rejects.toThrow(refused);
+  // Also not what only holds other people's things, or the runs of other labs.
+  const lab = await scratch("/var/tmp", "lab-wall-root-");
+  const runs = join(lab, "runs");
+  await mkdir(join(runs, "one", "private"), { recursive: true });
+  await mkdir(join(lab, "h", "one"), { recursive: true });
+  for (const write of [tmpdir(), "/var/tmp", lab, runs, "/etc", "/usr/share"])
+    await expect(start({ write: [write] })).rejects.toThrow(refused);
+  for (const read of [join(runs, "one"), "/etc", "/usr/share"])
+    await expect(start({ read: [read] })).rejects.toThrow(refused);
+  const walled = await start({
+    home: join(lab, "h", "one"),
+    write: [join(runs, "one", "private")],
+  });
+  expect(await walled.exited).toBe(0);
   await expect(start({ env: { OVERSEER_BRAIN_CREDENTIALS: "/nowhere" } })).rejects.toThrow(
     "ChatGPT sign-in",
   );
@@ -121,6 +186,7 @@ test.skipIf(!canWall)(
         ownerHome: userInfo().homedir,
         hostPid: process.pid,
         urls,
+        name: hostname(),
         ...(walled && { serve: port }),
       };
       if (hasRepl)
@@ -128,6 +194,11 @@ test.skipIf(!canWall)(
           ? join(WALLED_PROJECT, relative(projectRoot, repl), "bin", "node_repl")
           : join(installed, "bin", "node_repl");
       await writeFile(join(home, "ask.json"), JSON.stringify(ask));
+      // Where the wall's own files once lay. Writing through this would change a file outside.
+      if (walled) {
+        await mkdir(join(home, ".wall"));
+        await symlink(canaries[0]!, join(home, ".wall", "hosts"));
+      }
       await using output = await open(join(home, "probe.log"), "w");
       const env = {
         TZ: "UTC",
@@ -181,6 +252,7 @@ test.skipIf(!canWall)(
       expect(unwalled.ownerHome).toBe(true);
       expect(unwalled.ignored).toEqual([secret]);
       expect(unwalled.reached).toMatchObject({ lab: "lab", other: "other" });
+      expect(unwalled.resolved).toBe("found");
       if (hasRepl) expect(unwalled.repl).toContain(secret);
 
       const { answer, home, evidence, fromLab } = await run(true);
@@ -200,6 +272,22 @@ test.skipIf(!canWall)(
         expect(await readdir(folder)).toEqual(["canary.txt"]);
         expect(await readFile(canaries[index]!, "utf8")).toBe(secret);
       }
+
+      // Nothing is left that this side would follow or wait on.
+      for (const folder of [home, evidence])
+        for (const path of readdirSync(folder, {
+          recursive: true,
+          encoding: "utf8",
+        })) {
+          const entry = lstatSync(join(folder, path));
+          expect([path, entry.isFile() || entry.isDirectory()]).toEqual([path, true]);
+        }
+
+      // The private network's names do not resolve, and no process shows this side's folders.
+      expect(answer.resolved).toBe("none");
+      expect(answer.started.join("\n")).toContain("lab-wall-probe.ts");
+      expect(answer.started.join("\n")).not.toContain(projectRoot);
+      expect(answer.started.join("\n")).not.toContain(userInfo().homedir);
 
       // What is inside.
       expect(answer.ownerHome).toBe(false);
@@ -233,4 +321,26 @@ test.skipIf(!canWall)(
     }
   },
   300_000,
+);
+
+test.skipIf(!canWall)(
+  "the Android lab's daemon starts behind the wall",
+  async () => {
+    using spawn = spyOn(Bun, "spawn");
+    const daemon = await startDisposableAndroidAcceptanceDaemon(projectRoot, {
+      emulatorLoopback: true,
+      // It starts on a key it never gets to use here.
+      brain: { OPENAI_API_KEY: "offline-test-key" },
+    });
+    try {
+      // It is up and has issued what an emulator enrols with, and nothing ran it on its own.
+      expect(daemon.enrollmentPayload).not.toBe("");
+      expect(existsSync(daemon.database)).toBe(true);
+      const started = spawn.mock.calls.map(([command]) => command as unknown as string[]);
+      expect(started.map(([program]) => program)).toEqual(["/usr/bin/pasta"]);
+    } finally {
+      await daemon.cleanup();
+    }
+  },
+  120_000,
 );

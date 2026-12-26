@@ -15,6 +15,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { shiftClock } from "./lab-clock.ts";
+import { labDatabase } from "./lab-wall.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
@@ -200,7 +201,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     // Her own model's calls are in the lab's ledger, which goes with the lab.
     const own = paidExtras();
     try {
-      using ledger = new Database(join(lab.home, "ledger.sqlite"), { readonly: true });
+      using ledger = new Database(labDatabase(join(lab.home, "ledger.sqlite")), { readonly: true });
       own.addLedger(ledger);
     } catch (error) {
       console.error("  Her own model's calls are not in the spend:", error);

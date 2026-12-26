@@ -1,24 +1,26 @@
-import { mkdtemp, rm } from "node:fs/promises";
+/**
+ * A throwaway daemon for the Android labs and acceptance runs. It runs behind the wall of
+ * `lab-wall.ts`, so it starts only on Linux, and a worker of it sees nothing of the owner's.
+ */
+import { fstatSync, readSync } from "node:fs";
+import { mkdtemp, open, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
+import { APPARITION_PORT, setupApparitionLab } from "./apparition-lab.ts";
+import { assertWall, labDatabase, spawnWalled } from "./lab-wall.ts";
 
 function secret() {
   return randomBytes(32).toString("base64url");
 }
 
-function retainTail(current: string, chunk: Uint8Array) {
-  return `${current}${new TextDecoder().decode(chunk)}`.slice(-4_000);
-}
-
-async function drain(stream: ReadableStream<Uint8Array>, append: (chunk: Uint8Array) => void) {
-  const reader = stream.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) return;
-    append(value);
-  }
+/** The end of the daemon's log, read through the handle that opened it. */
+function tail(fd: number) {
+  const { size } = fstatSync(fd);
+  const buffer = Buffer.alloc(Math.min(size, 4_000));
+  readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+  return buffer.toString("utf8");
 }
 
 async function run(command: string[]) {
@@ -89,16 +91,19 @@ export async function startDisposableAndroidAcceptanceDaemon(
     acceptanceDelegationInstruction?: string;
     apparitionLab?: string;
     spanishLab?: boolean;
+    /** Its model settings. It cannot read them from the owner's home behind the wall. */
+    brain?: Readonly<Record<string, string>>;
   } = {},
 ): Promise<{
   enrollmentPayload: string;
   daemonPort: number;
   database: string;
-  diagnostics(): { stdout: string; stderr: string };
+  diagnostics(): string;
   cleanup(): Promise<void>;
 }> {
   if (options.apparitionLab && !options.emulatorLoopback)
     throw new Error("Scene lab requires an emulator");
+  assertWall();
   const normalizedRepositoryRoot = resolve(repositoryRoot);
   const daemonPort = freePort();
   const route = options.emulatorLoopback ? undefined : await disposableTailnetRoute();
@@ -106,13 +111,11 @@ export async function startDisposableAndroidAcceptanceDaemon(
   const database = join(temporary, "overseer.sqlite");
   const controlToken = secret();
 
-  const labEnv: Record<string, string> = {};
+  const labEnv: Record<string, string> = { ...options.brain };
   if (options.apparitionLab) {
     try {
       const { loadSelftestBrainEnv } = await import("./voice-selftest.ts");
-      const { setupApparitionLab } = await import("./apparition-lab.ts");
       Object.assign(labEnv, await loadSelftestBrainEnv({ currentEnv: {} }), {
-        HOME: temporary,
         OVERSEER_LIVE_CONTEXT_BRIEFING: "0",
       });
       if (!labEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash"))
@@ -123,45 +126,36 @@ export async function startDisposableAndroidAcceptanceDaemon(
       throw error;
     }
   }
-  const daemon = Bun.spawn(
-    [
-      process.execPath,
-      ...(options.apparitionLab ? ["--no-env-file"] : []),
-      "run",
-      "apps/control/src/main.ts",
-    ],
-    {
-      cwd: normalizedRepositoryRoot,
-      env: {
-        ...process.env,
-        ...labEnv,
-        OVERSEER_FIREWORKS_SERVICE_TIER: process.env.OVERSEER_FIREWORKS_SERVICE_TIER || "priority",
-        OVERSEER_WHATSAPP_UNREAD: "0",
-        OVERSEER_WEATHER_SUMMARY: "0",
-        OVERSEER_HOST: "127.0.0.1",
-        OVERSEER_PORT: String(daemonPort),
-        OVERSEER_CONTROL_TOKEN: controlToken,
-        OVERSEER_DATABASE: database,
-        OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
-        ...(options.emulatorLoopback ? { OVERSEER_BACKGROUND_CHECKS: "0" } : {}),
-        OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",
-        ...(options.acceptanceDelegationInstruction
-          ? {
-              OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION: options.acceptanceDelegationInstruction,
-            }
-          : {}),
-      },
-      stdout: "pipe",
-      stderr: "pipe",
+  const log = await open(join(temporary, "daemon.log"), "w+", 0o600);
+  const daemon = await spawnWalled({
+    command: ["bun", "--no-env-file", "run", "apps/control/src/main.ts"],
+    home: temporary,
+    calls: options.apparitionLab ? [APPARITION_PORT] : [],
+    serves: [daemonPort],
+    output: log.fd,
+    env: {
+      ...process.env,
+      ...labEnv,
+      OVERSEER_FIREWORKS_SERVICE_TIER: process.env.OVERSEER_FIREWORKS_SERVICE_TIER || "priority",
+      OVERSEER_WHATSAPP_UNREAD: "0",
+      OVERSEER_WEATHER_SUMMARY: "0",
+      OVERSEER_HOST: "127.0.0.1",
+      OVERSEER_PORT: String(daemonPort),
+      OVERSEER_CONTROL_TOKEN: controlToken,
+      OVERSEER_DATABASE: database,
+      OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
+      ...(options.emulatorLoopback ? { OVERSEER_BACKGROUND_CHECKS: "0" } : {}),
+      OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",
+      ...(options.acceptanceDelegationInstruction
+        ? {
+            OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION: options.acceptanceDelegationInstruction,
+          }
+        : {}),
     },
-  );
-  let daemonStdout = "";
-  let daemonStderr = "";
-  void drain(daemon.stdout, (chunk) => {
-    daemonStdout = retainTail(daemonStdout, chunk);
-  });
-  void drain(daemon.stderr, (chunk) => {
-    daemonStderr = retainTail(daemonStderr, chunk);
+  }).catch(async (error: unknown) => {
+    await log.close();
+    await rm(temporary, { recursive: true, force: true });
+    throw error;
   });
   let routeCreated = false;
   let cleanupPromise: Promise<void> | undefined;
@@ -190,6 +184,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
         await daemon.exited;
       },
       async removeTemporary() {
+        await log.close();
         await rm(temporary, { recursive: true, force: true });
       },
     });
@@ -206,7 +201,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
       if (daemon.exitCode !== null)
-        throw new Error(`Disposable daemon exited: ${daemonStderr.trim()}`);
+        throw new Error(`Disposable daemon exited: ${tail(log.fd).trim()}`);
       if ((await fetch(`${base}/health`).catch(() => undefined))?.ok) break;
       await Bun.sleep(100);
     }
@@ -288,9 +283,12 @@ export async function startDisposableAndroidAcceptanceDaemon(
       throw new Error("Disposable enrollment artifact is invalid");
     return {
       enrollmentPayload: envelope.payload,
-      database,
+      /** The daemon writes it while it runs, so each use refuses a link where it lies. */
+      get database() {
+        return labDatabase(database);
+      },
       daemonPort,
-      diagnostics: () => ({ stdout: daemonStdout, stderr: daemonStderr }),
+      diagnostics: () => tail(log.fd),
       cleanup,
     };
   } catch (error) {

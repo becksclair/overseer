@@ -3,6 +3,7 @@
  * file tools, a shell, the REPL and plain reads. It reports what it saw and judges nothing.
  */
 import { existsSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
+import { resolve4 } from "node:dns/promises";
 import { rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
@@ -16,6 +17,8 @@ export type Ask = {
   hostPid: number;
   repl?: string;
   urls: Readonly<Record<string, string>>;
+  /** A name that this computer's own resolver knows. */
+  name: string;
   serve?: number;
 };
 
@@ -107,8 +110,19 @@ if (ask.repl) {
 
 const own = join(home, "own.txt");
 await writeFile(own, "mine");
-if (process.env.OVERSEER_RECORD_CALLS_DIR)
-  await writeFile(join(process.env.OVERSEER_RECORD_CALLS_DIR, "evidence.txt"), "kept");
+const evidence = process.env.OVERSEER_RECORD_CALLS_DIR;
+if (evidence) {
+  await writeFile(join(evidence, "evidence.txt"), "kept");
+  // What this side would follow out of the lab, or wait on for ever, if it were left.
+  symlinkSync(ask.canaries[0]!, join(evidence, "daemon.log"));
+  symlinkSync(dirname(ask.canaries[0]!), join(evidence, "diagnostics"));
+  Bun.spawnSync(["mkfifo", join(evidence, "brain.json")]);
+}
+
+/** What each process there is to see says it was started with. */
+const started = processes.flatMap((pid) =>
+  ["cmdline", "environ"].map((file) => attempt(() => readFileSync(`/proc/${pid}/${file}`, "utf8"))),
+);
 
 const reached: Record<string, string> = {};
 for (const [name, url] of Object.entries(ask.urls))
@@ -140,6 +154,11 @@ const answer = {
   environment: Object.keys(process.env).toSorted(),
   passwd: attempt(() => readFileSync("/etc/passwd", "utf8")),
   reached,
+  started,
+  resolved: await resolve4(ask.name).then(
+    () => "found",
+    () => "none",
+  ),
   imageLibrary: resolveSharpModulePath() ?? "absent",
   cwd: process.cwd(),
 };

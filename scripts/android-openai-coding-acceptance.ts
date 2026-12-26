@@ -9,6 +9,7 @@ import {
 } from "./android-acceptance-enrollment.ts";
 import { historyAction, onlineTextThreadReady, openHistory } from "./android-acceptance-ui.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
+import { loadSelftestBrainEnv } from "./voice-selftest.ts";
 import {
   canonicalizeEmulatorSpeechWav,
   emulatorSpeechDurationMs,
@@ -33,7 +34,7 @@ let devtoolsPort: string | undefined;
 let socket: WebSocket | undefined;
 let cleanupEnrollment: (() => Promise<void>) | undefined;
 let cleanupDaemon: (() => Promise<void>) | undefined;
-let daemonDiagnostics: (() => { stdout: string; stderr: string }) | undefined;
+let daemonDiagnostics: (() => string) | undefined;
 let cleanupConfirmed = false;
 let acceptanceError: unknown;
 let result: Record<string, unknown> | undefined;
@@ -240,6 +241,7 @@ try {
   );
   const disposable = await startDisposableAndroidAcceptanceDaemon(repositoryRoot, {
     displayName: "Android OpenAI coding acceptance",
+    brain: await loadSelftestBrainEnv(),
     acceptanceDelegationInstruction: instruction,
   });
   cleanupDaemon = disposable.cleanup;

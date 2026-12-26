@@ -6,14 +6,18 @@
  * else, and a network of its own (pasta), which reaches the public internet and the lab's own ports.
  * Where the wall cannot be set up, nothing starts.
  *
+ * What the daemon leaves in its folders is not trusted either. A link there points wherever it was
+ * told to, so this side takes a path there through `labPath` while the daemon runs, and everything
+ * but plain files and folders is gone once it has ended.
+ *
  * Inside: `/usr`, the project's sources and packages at `/opt/lab/project`, the image library, the
  * key files the daemon is given by name, and the lab's own folders. Those are all the daemon has, so
  * a worker can read them too.
  */
-import { existsSync } from "node:fs";
-import { mkdir, realpath, writeFile } from "node:fs/promises";
-import { homedir, networkInterfaces, userInfo } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, networkInterfaces, tmpdir, userInfo } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { brainCatalog } from "../packages/brain-operator/src/index.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -22,8 +26,12 @@ export const WALLED_PROJECT = "/opt/lab/project";
 export const WALLED_SKY_CUA = "/opt/lab/sky-cua";
 const BUN = "/opt/lab/bin/bun";
 const KEYS = "/opt/lab/keys";
-/** Answered by pasta with what this computer's resolver says. */
+/**
+ * Where names are asked inside. pasta asks a public resolver for the answer, not this computer's
+ * own, which would name the machines of the owner's private network.
+ */
 const DNS = "10.255.255.53";
+const PUBLIC_DNS = "1.1.1.1";
 const TOOLS = ["/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"] as const;
 
 /** All of the project a daemon reads. What git ignores in it is empty inside, but for packages. */
@@ -64,6 +72,8 @@ const PASSED = new Set([
   // What a lab sets for its own daemon.
   "NODE_EXTRA_CA_CERTS",
   "GOOGLE_APPLICATION_CREDENTIALS",
+  "OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION",
+  "OVERSEER_ACCEPTANCE_TRACE_CONTROL",
   "OVERSEER_AMBIENT_VAULT_ROOT",
   "OVERSEER_AWARENESS_TAP",
   "OVERSEER_BACKGROUND_CHECKS",
@@ -77,10 +87,12 @@ const PASSED = new Set([
   "OVERSEER_HINDSIGHT_DEV_BASE_URL",
   "OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN",
   "OVERSEER_HINDSIGHT_DEV_PEER_ID",
+  "OVERSEER_HOST",
   "OVERSEER_LAB_CLOCK_OFFSET_MS",
   "OVERSEER_LIVE_CONTEXT_BRIEFING",
   "OVERSEER_OBSIDIAN_VAULT_ROOT",
   "OVERSEER_PORT",
+  "OVERSEER_PROJECT_DIR",
   "OVERSEER_RECORD_CALLS_DIR",
   "OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE",
   "OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE",
@@ -137,17 +149,66 @@ const walledPath = (path: string) =>
     ? join(WALLED_PROJECT, relative(projectRoot, path))
     : path;
 
-/** Refuses what would bring inside the home, the whole project or a part of the home outside it. */
-async function mountable(path: string) {
+/** One lab's home or one run's evidence, in whatever folder of `/var/tmp` a lab is given. */
+const ROOTED = /(?:^|\/)(?:h|runs)\/[^/]+(?:\/|$)/u;
+
+/**
+ * Lets through only what a lab makes: a folder of its own in the temporary folder or in the
+ * project's `.overseer`, a lab's home or a run's evidence below `/var/tmp`, and, to read, the
+ * project's own files. Never one that holds the owner's home or the project.
+ */
+async function mountable(path: string, use: "read" | "write") {
   const real = await realpath(path);
   const home = userInfo().homedir;
+  const within = (folder: string) => real !== folder && under(real, folder);
+  const made =
+    within(await realpath(tmpdir())) ||
+    within(join(projectRoot, ".overseer")) ||
+    (use === "read"
+      ? within(projectRoot)
+      : within("/var/tmp") && ROOTED.test(relative("/var/tmp", real)));
   if (
+    !made ||
     under(home, real) ||
     under(projectRoot, real) ||
     (under(real, home) && !under(real, projectRoot))
   )
-    throw new Error(`${path} would bring the owner's home behind the wall`);
+    throw new Error(`${path} stays outside the wall, which lets through only a lab's own folders`);
   return [real, walledPath(resolve(path))] as const;
+}
+
+/**
+ * A path in a folder a walled daemon writes, for this side to use while the daemon runs. A link in
+ * any part of it would lead this side wherever the daemon pointed it, so it is refused, as is all
+ * else that is neither file nor folder. What is not there yet passes.
+ */
+export function labPath(folder: string, ...path: string[]) {
+  const full = join(folder, ...path);
+  let at = folder;
+  for (const part of relative(folder, full).split(sep)) {
+    at = join(at, part);
+    const entry = lstatSync(at, { throwIfNoEntry: false });
+    if (!entry) break;
+    if (!entry.isFile() && !entry.isDirectory())
+      throw new Error(`${at} is neither file nor folder, so it is not followed`);
+  }
+  return full;
+}
+
+/** `labPath` of a database and of the files SQLite keeps beside it. */
+export function labDatabase(database: string) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"])
+    labPath(dirname(database), basename(database) + suffix);
+  return database;
+}
+
+/** Takes out of a folder all that is neither file nor folder, such as a link the daemon made. */
+async function keepPlain(folder: string) {
+  for (const entry of await readdir(folder, { withFileTypes: true })) {
+    const path = join(folder, entry.name);
+    if (entry.isDirectory()) await keepPlain(path);
+    else if (!entry.isFile()) await rm(path, { force: true });
+  }
 }
 
 /** What git ignores below the mounted folders, such as `.env` files and builds. */
@@ -198,6 +259,7 @@ export const isCodexBrainModel = (model: string | undefined): boolean =>
   !model || brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
 
 export type Walled = {
+  /** Settled once the daemon has ended and its folders hold only plain files and folders. */
   readonly exited: Promise<number>;
   readonly exitCode: number | null;
   /** Any signal but `SIGKILL` asks the daemon to end as `SIGTERM` does. */
@@ -226,12 +288,14 @@ export async function spawnWalled(options: {
   const { home, write = [], read = [], calls, serves } = options;
   const env = environment(options.env, home);
   const { uid, gid } = userInfo();
-  // Before anything is written into it.
-  const [, homeInside] = await mountable(home);
+  const homeMount = await mountable(home, "write");
+  const [, homeInside] = homeMount;
+  const readMounts = await Promise.all(read.map((path) => mountable(path, "read")));
+  const writeMounts = await Promise.all(write.map((path) => mountable(path, "write")));
 
-  // Its own accounts and names, so that nothing inside learns who the owner is.
-  const etc = join(home, ".wall");
-  await mkdir(etc, { recursive: true, mode: 0o700 });
+  // The wall's own files, in a folder that nothing inside can write. Its own accounts and names, so
+  // that nothing inside learns who the owner is.
+  const etc = await mkdtemp(join(tmpdir(), "overseer-wall-"));
   const accounts = {
     passwd: `lab:x:${uid}:${gid}:Lab:${homeInside}:/bin/sh\n`,
     group: `lab:x:${gid}:\n`,
@@ -287,14 +351,16 @@ export async function spawnWalled(options: {
     mounts.push("--ro-bind", file, env[name]);
   }
   // Last, so that a folder below /tmp or the project is not covered by what holds it.
-  for (const path of read) mounts.push("--ro-bind", ...(await mountable(path)));
-  for (const path of [home, ...write]) mounts.push("--bind", ...(await mountable(path)));
+  for (const mount of readMounts) mounts.push("--ro-bind", ...mount);
+  for (const mount of [homeMount, ...writeMounts]) mounts.push("--bind", ...mount);
 
   const [program, ...rest] = options.command;
   const command = [program === "bun" ? BUN : program!, ...rest.map(walledPath)];
+  // bwrap reads these from a file, so that no process inside shows them: they name folders of this
+  // side. What is left of those names is in mountinfo, which says where each mount came from, and
+  // that is accepted.
   // prettier-ignore
-  const bwrap = [
-    "/usr/bin/bwrap",
+  const sandbox = [
     "--unshare-user", "--uid", String(uid), "--gid", String(gid),
     "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--disable-userns", "--cap-drop", "ALL", "--new-session", "--die-with-parent",
@@ -310,8 +376,9 @@ export async function spawnWalled(options: {
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     ...mounts,
     "--chdir", WALLED_PROJECT,
-    "--", "/bin/sh", "-c", SUPERVISE, "lab", ...command,
   ];
+  const sandboxFile = join(etc, "bwrap.args");
+  await writeFile(sandboxFile, sandbox.map((argument) => argument + "\0").join(""));
   // prettier-ignore
   const child = Bun.spawn(
     [
@@ -320,16 +387,25 @@ export async function spawnWalled(options: {
         ? ["--host-lo-to-ns-lo", "-t", `127.0.0.1/${serves.join(",")}`]
         : ["-t", "none"]),
       "-u", "none", "-T", calls.length ? calls.join(",") : "none", "-U", "none",
-      "--dns-forward", DNS,
-      "--", "/bin/sh", "-c", '/usr/bin/nft -f "$1" || exit 70; shift; exec "$@"', "wall", rules,
-      ...bwrap,
+      "--dns-forward", DNS, "--dns-host", PUBLIC_DNS,
+      "--", "/bin/sh", "-c", '/usr/bin/nft -f "$1" || exit 70; exec 3<"$2"; shift 2; exec "$@"',
+      "wall", rules, sandboxFile,
+      "/usr/bin/bwrap", "--args", "3", "--", "/bin/sh", "-c", SUPERVISE, "lab", ...command,
     ],
-    { cwd: projectRoot, env, stdin: "pipe", stdout: options.output, stderr: options.output },
+    // From no folder of the owner's, which the daemon's first process would otherwise carry.
+    { cwd: "/", env, stdin: "pipe", stdout: options.output, stderr: options.output },
   );
+  let exitCode: number | null = null;
+  const exited = child.exited.then(async (code) => {
+    for (const folder of [home, ...write]) await keepPlain(folder);
+    await rm(etc, { recursive: true, force: true });
+    exitCode = code;
+    return code;
+  });
   return {
-    exited: child.exited,
+    exited,
     get exitCode() {
-      return child.exitCode;
+      return exitCode;
     },
     kill(signal) {
       if (signal === "SIGKILL") child.kill("SIGKILL");

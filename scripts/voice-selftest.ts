@@ -136,7 +136,14 @@ import { UsageStore } from "../apps/control/src/usage-store.ts";
 import type { UsageObserver } from "../packages/provider-openai/src/request-usage.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { freshDesktop } from "./desktop-freshness.ts";
-import { assertWall, isCodexBrainModel, spawnWalled, type Walled } from "./lab-wall.ts";
+import {
+  assertWall,
+  isCodexBrainModel,
+  labDatabase,
+  labPath,
+  spawnWalled,
+  type Walled,
+} from "./lab-wall.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
@@ -539,6 +546,10 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     }
     holdResumeAfterMs = parsed;
   }
+  if (values.get("--seed-plugins-from") && !seedPlugins.some((name) => name.trim()))
+    throw new Error(
+      "--seed-plugins-from copies real sign-ins into the call's home: name each plugin it may copy with --seed-plugin",
+    );
   return {
     says,
     voice: values.get("--voice"),
@@ -1521,7 +1532,7 @@ const SNAPSHOT = `({
 export function createTimeline(database: string, assistantName: string) {
   const seen = new Map<string, TimelineEntry>();
   return (rows: Snapshot["entries"]): TimelineEntry[] => {
-    const ledger = new Database(database, { readonly: true });
+    const ledger = new Database(labDatabase(database), { readonly: true });
     let events: { id: string; type: string; spoken: string | null }[];
     try {
       // The daemon goes on writing during the call.
@@ -2419,6 +2430,18 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
   };
 }
 
+/** Copies the sign-ins that `from` keeps for these plugins, and no others, into `into`. */
+export async function copySignIns(from: string, into: string, plugins: readonly string[]) {
+  const [source, target] = [join(from, "oauth"), join(into, "oauth")];
+  await mkdir(target, { recursive: true, mode: 0o700 });
+  for await (const file of new Bun.Glob("*.json").scan(source)) {
+    const { plugin } = JSON.parse(await readFile(join(source, file), "utf8")) as {
+      plugin?: string;
+    };
+    if (plugin && plugins.includes(plugin)) await cp(join(source, file), join(target, file));
+  }
+}
+
 /**
  * What the Brain did in a synthetic call, for comparing models: every stored message with its
  * thinking, each request's tokens and cost, and the timings from the diagnostics log.
@@ -2426,7 +2449,7 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
 export async function readBrainEvidence(scratch: string, database: string) {
   const log: { seq: number }[] = [];
   for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
-    for (const line of (await readFile(join(scratch, path), "utf8")).split("\n")) {
+    for (const line of (await readFile(labPath(scratch, path), "utf8")).split("\n")) {
       try {
         if (line) log.push(JSON.parse(line));
       } catch {
@@ -2434,7 +2457,7 @@ export async function readBrainEvidence(scratch: string, database: string) {
       }
     }
   }
-  const ledger = new Database(database, { readonly: true });
+  const ledger = new Database(labDatabase(database), { readonly: true });
   // The daemon still writes. A locked ledger must not cost the evidence of a whole call.
   ledger.run("PRAGMA busy_timeout = 5000");
   try {
@@ -2602,6 +2625,8 @@ export async function placeCall(
       child.kill("SIGTERM");
       await Promise.race([child.exited, Bun.sleep(5_000)]);
       if (child.exitCode === null) child.kill("SIGKILL");
+      // A walled daemon's folders hold only plain files and folders once this has settled.
+      await child.exited;
     }
   };
   // Children outlive this process if it is killed, so stop them on a signal too.
@@ -2644,10 +2669,15 @@ export async function placeCall(
         throw new Error("Lab requires the metered DeepSeek Flash Brain");
     }
     if (selected.seedPluginsFrom) {
-      const oauthSource = join(selected.seedPluginsFrom, "oauth");
-      const oauthDest = join(scratch, "plugin-state", "oauth");
-      await mkdir(join(scratch, "plugin-state"), { recursive: true, mode: 0o700 });
-      await cp(oauthSource, oauthDest, { recursive: true });
+      console.log(
+        `This run uses your real accounts: the sign-ins of ${selected.seedPlugins.join(", ")} are copied into the call's home, where a worker can read them.`,
+      );
+      report.realAccounts = selected.seedPlugins;
+      await copySignIns(
+        selected.seedPluginsFrom,
+        join(scratch, "plugin-state"),
+        selected.seedPlugins,
+      );
     }
 
     const [controlPort, debugPort] = [freePort(), freePort()];
@@ -2662,7 +2692,7 @@ export async function placeCall(
     }
     const token = crypto.randomUUID();
     const daemonPath = join(evidence, "daemon.log");
-    const daemonLog = Bun.file(daemonPath);
+    const daemonLog = async () => readFile(labPath(evidence, "daemon.log"), "utf8");
     await using daemonOutput = await open(daemonPath, "w", 0o600);
     const preload = rehearsal
       ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")]
@@ -2715,11 +2745,8 @@ export async function placeCall(
           }),
     );
     await until("overseerd to listen", 30_000, async () => {
-      if (children[0]!.exitCode !== null)
-        throw new Error(`overseerd exited: ${await daemonLog.text()}`);
-      return (await daemonLog.text().catch(() => "")).includes("overseerd listening")
-        ? true
-        : undefined;
+      if (children[0]!.exitCode !== null) throw new Error(`overseerd exited: ${await daemonLog()}`);
+      return (await daemonLog().catch(() => "")).includes("overseerd listening") ? true : undefined;
     });
 
     const controlHeaders = {
@@ -2940,7 +2967,7 @@ export async function placeCall(
         default: string;
       }
     ).default;
-    await using desktopOutput = await open(join(evidence, "desktop.log"), "w", 0o600);
+    await using desktopOutput = await open(labPath(evidence, "desktop.log"), "w", 0o600);
     children.push(
       Bun.spawn(
         [
@@ -3156,7 +3183,7 @@ export async function placeCall(
       // `say` and Siri are only on a Mac.
       const clip =
         process.platform === "darwin" || selected.voice
-          ? await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice)
+          ? await synthesize(text, labPath(scratch, `say-${index}.wav`), selected.voice)
           : Buffer.from(
               await readAloud(text, {
                 locale: personaLocale,
@@ -3268,7 +3295,7 @@ export async function placeCall(
             else if ((path === "/say" || path === "/play") && text) {
               const clip =
                 path === "/say"
-                  ? await synthesize(text, join(scratch, `say-${clips++}.wav`), selected.voice)
+                  ? await synthesize(text, labPath(scratch, `say-${clips++}.wav`), selected.voice)
                   : Buffer.from(await readFile(text)).toString("base64");
               // Like a person, wait for her to finish rather than talk over her.
               await until(
@@ -3547,22 +3574,22 @@ export async function placeCall(
         return found.length >= expectedSegments ? found : undefined;
       }).catch(() => listWavs())) ?? [];
     if (wavs.length > 0) {
-      const segmentPaths = wavs.map((file) => join(evidence, file));
+      const segmentPaths = wavs.map((file) => labPath(evidence, file));
       const stereoSegments = await Promise.all(segmentPaths.map((file) => readFile(file)));
       const stereo = concatStereoWavs(stereoSegments);
       const reportPersona = report.persona as { outputGainDb?: number } | undefined;
       const rightGainDb =
         typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
-      const mono = join(scratch, "recording-mono.wav");
+      const mono = labPath(scratch, "recording-mono.wav");
       const phone = !!selected.partner && selected.partner.audio.profile !== "clean";
       const mixed = mixToMono(stereo, { rightGainDb, phone });
       await writeFile(mono, mixed);
-      const recording = join(evidence, "recording.m4a");
+      const recording = labPath(evidence, "recording.m4a");
       const converted = convertWavToM4a(mono, recording);
       if (converted) {
         report.recording = recording;
       } else if (segmentPaths.length > 1) {
-        const stitchedWav = join(evidence, "recording.wav");
+        const stitchedWav = labPath(evidence, "recording.wav");
         await writeFile(stitchedWav, stereo);
         report.recording = stitchedWav;
       } else {
@@ -3570,7 +3597,7 @@ export async function placeCall(
       }
       if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
       if (selected.conversePort !== undefined) {
-        const tight = join(evidence, "recording-tight.m4a");
+        const tight = labPath(evidence, "recording-tight.m4a");
         await writeFile(mono, trimPauses(mixed, 700));
         if (convertWavToM4a(mono, tight)) report.recordingTight = tight;
       }
@@ -3578,7 +3605,7 @@ export async function placeCall(
     } else report.recordingError = "No recording arrived within 90 seconds";
   }
   try {
-    const ledger = new Database(database, { readonly: true });
+    const ledger = new Database(labDatabase(database), { readonly: true });
     extras.addLedger(ledger);
     note?.settle({ usd, seconds, ...extras.spent });
     Object.assign(report.voices as object, extras.spent);

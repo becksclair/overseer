@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
+import { labDatabase } from "./lab-wall.ts";
 
 /** Where the lab's display server listens on this computer. */
 export const APPARITION_PORT = 49294;
@@ -48,7 +49,8 @@ export function labUsage(ledger: Database) {
 export function guardLabCall(database: string, stop: () => void) {
   const start = Date.now();
   function sample() {
-    const ledger = new Database(database, { readonly: true });
+    // The daemon writes this folder while the call runs.
+    const ledger = new Database(labDatabase(database), { readonly: true });
     try {
       ledger.exec("PRAGMA busy_timeout=1000");
       return labUsage(ledger);

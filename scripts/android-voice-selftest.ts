@@ -13,6 +13,7 @@ import {
 } from "./android-acceptance-enrollment.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { transcribeVoiceFixture } from "./voice-fixture-service.ts";
+import { loadSelftestBrainEnv } from "./voice-selftest.ts";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -129,7 +130,7 @@ async function saveEvidence(
   await writeFile(join(evidence, "ledger.json"), JSON.stringify({ events, bindings }, null, 2), {
     mode: 0o600,
   });
-  await writeFile(join(evidence, "daemon.log"), run.diagnostics().stderr, { mode: 0o600 });
+  await writeFile(join(evidence, "daemon.log"), run.diagnostics(), { mode: 0o600 });
   if (expectedTurns !== undefined) {
     const heard = events.filter(
       (e) => e.source === "openai" && e.type === "UserTurnFinal" && e.payload?.text,
@@ -207,6 +208,7 @@ async function main() {
   const run = await startDisposableAndroidAcceptanceDaemon(root, {
     emulatorLoopback: true,
     displayName: "Overseer emulator demo",
+    brain: await loadSelftestBrainEnv(),
   });
   const route = `tcp:${run.daemonPort}`;
   let enrolled: (() => Promise<void>) | undefined;

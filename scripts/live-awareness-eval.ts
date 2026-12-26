@@ -91,6 +91,7 @@ import {
   type LabCall,
   type LabDevice,
 } from "./live-awareness-lab.ts";
+import { labDatabase, labPath } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   readAnswers,
@@ -928,7 +929,7 @@ export async function run(
   const closeLab = async () => {
     closed = true;
     try {
-      using ledger = new Database(join(lab.home, "ledger.sqlite"), { readonly: true });
+      using ledger = new Database(labDatabase(join(lab.home, "ledger.sqlite")), { readonly: true });
       ledger.run("PRAGMA busy_timeout = 5000");
       extras.addLedger(ledger);
     } catch (error) {
@@ -1036,11 +1037,12 @@ export async function run(
           ),
         ).size,
       };
-      await writeFile(join(folder, "call.json"), JSON.stringify(record, null, 2));
+      // The daemon still runs, and writes the folder that the evidence of a call is in.
+      await writeFile(labPath(folder, "call.json"), JSON.stringify(record, null, 2));
       if (record.recording)
         await listenerPacket(
           join(own, "listener"),
-          new Uint8Array(await readFile(record.recording)),
+          new Uint8Array(await readFile(labPath(shared, wavName!))),
           {
             situation: plan.situation ?? scenario.situation,
             authority: scenario.authority,
@@ -1051,9 +1053,9 @@ export async function run(
       calls.push(folder);
     }
     if (taken.length)
-      await writeFile(join(shared, "take.json"), JSON.stringify(taken, null, 2) + "\n");
+      await writeFile(labPath(shared, "take.json"), JSON.stringify(taken, null, 2) + "\n");
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
-    await writeFile(join(shared, "brain.json"), JSON.stringify(brain, null, 2));
+    await writeFile(labPath(shared, "brain.json"), JSON.stringify(brain, null, 2));
     // The log is complete only after the daemon has stopped.
     await closeLab();
     settle();
