@@ -1,3 +1,5 @@
+import { conversationReader } from "./conversation-fixture.ts";
+import { append, enrollPhone, revokePhone, startSession } from "./main-conversation-fixture.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -3864,6 +3866,165 @@ async function readParts(ask: (offset: number) => Promise<{ data?: string; nextO
   }
   return Buffer.concat(parts);
 }
+
+test("a device opens and interacts only through a scene marker in its visible conversation", async () => {
+  const ledger = new Ledger(":memory:");
+  for (const device of ["phone", "tablet"]) enrollPhone(ledger, device);
+  const conversation = conversationReader(ledger);
+  const id = crypto.randomUUID();
+  const marker = `[[apparition:${id}]]`;
+  const state = {
+    id,
+    revision: 1,
+    title: "Lunch",
+    body: "",
+    presented: false,
+    scene: {
+      layout: "row",
+      motion: "none",
+      position: "center",
+      items: [{ id: "one", title: "Café" }],
+    },
+  };
+  const reads: unknown[] = [];
+  const writes: unknown[] = [];
+  const outcome = { trust: "untrusted" as const, text: "", isError: false, durationMs: 1 };
+  let beforeReturn: (() => void) | undefined;
+  const host = new VoiceScenes(
+    { callTool: unavailable, callReadOnlyTool: unavailable },
+    () => true,
+  );
+  const observed = spyOn(host, "observe");
+  const service = createControlService({
+    voiceScenes: (_sessionId, _epoch, owner) => (owner === "android" ? host : undefined),
+    ledger,
+    conversation,
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    authenticate: (request) => ({ kind: "device", deviceId: request.headers.get("x-device")! }),
+    apparition: {
+      async callReadOnlyTool(server, name, args) {
+        reads.push([server, name, args]);
+        beforeReturn?.();
+        return { ...outcome, data: state };
+      },
+      async callTool(server, name, args, options) {
+        const action = (args as { type: string }).type === "action";
+        const approved = await options?.authorize?.({
+          ...server,
+          tool: { name, inputSchema: {} },
+          arguments: args as Record<string, unknown>,
+          decision: action ? "require_approval" : "allow",
+          permissionTier: action ? "ask" : "full_access",
+        });
+        if (!approved) throw new Error("Denied");
+        writes.push([server, name, args]);
+        return { ...outcome, data: { private: "not for the renderer" } };
+      },
+    },
+  });
+  const base = `127.0.0.1:${service.port}`;
+  const inbox = await SocketInbox.open(`ws://${base}/v1/control`, { "x-device": "phone" });
+  try {
+    const sessionId = "session-1";
+    inbox.socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        owner: "android",
+        provider: "openai",
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+      }),
+    );
+    const { connectionEpoch } = await inbox.next("session");
+    const show = (sessionId: string, text = marker) => {
+      const { eventId } = append(ledger, sessionId, {
+        type: "TaskDisplay",
+        payload: { text, assets: [] },
+        taskId: crypto.randomUUID(),
+      });
+      return { sessionId, eventId };
+    };
+    const source = show(sessionId);
+    const post = (input: unknown, changes = {}, device = "phone") =>
+      fetch(`http://${base}/v1/plugins/apparition/scene`, {
+        method: "POST",
+        headers: { "x-device": device },
+        body: JSON.stringify({ sessionId, connectionEpoch, source, input, ...changes }),
+      });
+    const read = { id };
+    const select = { id, revision: 1, type: "select", itemId: "one" };
+    const target = { plugin: "apparition", server: "apparition" };
+    expect(await (await post(read)).json()).toEqual(state);
+    const layout = { id, revision: 1, items: [] };
+    expect((await post({ ...layout, type: "layout" })).ok).toBe(true);
+    expect(observed).toHaveBeenCalledWith(layout);
+    await host.receive({ type: "open", generation: 1 }, () => true, undefined, crypto.randomUUID());
+    expect((await post({ ...layout, type: "layout" })).ok).toBe(true);
+    expect(observed).toHaveBeenCalledTimes(1);
+    expect(await (await post(select)).json()).toEqual({ ok: true });
+    expect(writes).toEqual([[target, "interact", select]]);
+    expect((await post(read, {}, "tablet")).status).toBe(403);
+    expect((await post(read, { connectionEpoch: connectionEpoch + 1 })).status).toBe(403);
+    expect((await post({ id: crypto.randomUUID() })).status).toBe(403);
+    expect((await post(read, { source: show(sessionId, id) })).status).toBe(403);
+    const user = append(ledger, sessionId, {
+      type: "UserTurnFinal",
+      payload: { text: marker, turnId: "copy" },
+    });
+    expect((await post(read, { source: { sessionId, eventId: user.eventId } })).status).toBe(403);
+    startSession(ledger, "outside", { phoneCall: true });
+    expect((await post(read, { source: show("outside") })).status).toBe(403);
+    startSession(ledger, "desktop");
+    const other = show("desktop");
+    expect((await post(read, { source: { ...other, sessionId } })).status).toBe(403);
+    expect(reads).toEqual([[target, "scene_state", read]]);
+    expect(await (await post(read, { source: other })).json()).toEqual(state);
+
+    // An action can ask, but only a separate answer to the card can approve it.
+    const action = { ...select, type: "action", actionId: "book" };
+    const pending = post(action, { source: other });
+    let card;
+    do {
+      card = (await inbox.next("action.approval")).approval;
+    } while (!card);
+    expect(card.args).toMatchObject({ ...target, mcpTool: "interact" });
+    expect(writes).toHaveLength(1);
+    inbox.socket.send(
+      JSON.stringify({
+        ...command(connectionEpoch),
+        source: "android",
+        type: "ApprovalRespond",
+        taskId: card.taskId,
+        payload: { approvalId: card.approvalId, decision: "approve" },
+      }),
+    );
+    expect(await (await pending).json()).toEqual({ ok: true });
+    expect(writes).toEqual([
+      [target, "interact", select],
+      [target, "interact", action],
+    ]);
+
+    // A secret may be opened while the plugin is reading.
+    beforeReturn = () => ledger.conversation.withhold("desktop");
+    expect((await post(read, { source: other })).status).toBe(403);
+    expect((await post(read, { source: other })).status).toBe(403);
+    expect((await post(select, { source: other })).status).toBe(403);
+    expect(writes).toHaveLength(2);
+    expect(reads).toHaveLength(3);
+    beforeReturn = () => revokePhone(ledger, "phone");
+    expect((await post(read)).status).toBe(403);
+    expect((await post(read)).status).toBe(403);
+    expect((await post(select)).status).toBe(403);
+    expect(reads).toHaveLength(4);
+    expect(writes).toHaveLength(2);
+  } finally {
+    inbox.socket.close();
+    await service.close();
+    conversation.close();
+    ledger.close();
+  }
+});
 
 test("Apparition binds reads and approval-gated clicks to the connected desktop after a turn", async () => {
   const id = crypto.randomUUID();
