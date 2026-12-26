@@ -362,6 +362,7 @@ import {
   titleOnly,
   type LaterCall,
 } from "./source-labels.ts";
+import { turnsAfterHidden } from "./spoken-order.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
 import { createT3Watches, T3WatchStore } from "./t3-watch-store.ts";
@@ -3009,6 +3010,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const tasksById = new Map<string, CallEpisodeTaskInput>();
     const taskTitles = new Map<string, string | undefined>();
     const turnIds: string[] = [];
+    const spoken: { sequence: number; turn: CallEpisodeTurnInput }[] = [];
     const excludedTaskIds = new Set<string>();
     const askedInCall = new Map<string, boolean>();
     const isHiddenTurn = hiddenReplies(ledger.database, sessionId);
@@ -3049,12 +3051,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           continue;
         }
         const isHidden = isHiddenTurn({ ...event, taskId: event.taskId ?? null });
-        turns.push({
+        const turn: CallEpisodeTurnInput = {
           role,
           text: event.payload.text,
           createdAt: event.createdAt,
           ...(isHidden && { isHidden }),
-        });
+        };
+        turns.push(turn);
+        spoken.push({ sequence: event.sequence, turn });
         // What the recap does not see does not count as its source.
         if (!isHidden) turnIds.push(event.eventId);
       } else if (
@@ -3090,6 +3094,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         tasksById.set(event.taskId, existing);
       }
     }
+    for (const { turn } of turnsAfterHidden(ledger.database, sessionId, spoken.toReversed()))
+      turn.hiddenReplyBefore = true;
     const assistantName = (() => {
       try {
         return ledger.personaSnapshot(sessionId).displayName;
@@ -3136,7 +3142,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? { status: task.status, title: task.title, isHidden: true }
                 : task,
             ),
-            turns: turns.map(({ role, text, createdAt }) => ({ role, text, createdAt })),
+            turns: turns.map(({ role, text, createdAt, hiddenReplyBefore }) => ({
+              role,
+              text,
+              createdAt,
+              hiddenReplyBefore,
+            })),
           }
         : undefined,
       sources: [
