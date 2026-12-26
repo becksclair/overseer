@@ -21,8 +21,8 @@ const SEEN = 3 * SECOND;
  * What the owner's devices are alerted to, without the daemon around it. The phones get cards, and
  * all but the work phone also results.
  */
-function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
-  const phones = given.phones ?? ["phone"];
+function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
+  const phones = [...(given.phones ?? ["phone"])];
   const ledger = given.ledger ?? new Ledger(":memory:");
   if (!given.ledger) {
     ledger.operatorDriver = "brain";
@@ -107,16 +107,24 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
 }
 
 /** Overseer starts again after a result that may have been shown or read by then. */
-async function restarted(given: { isShown?: boolean; isRead?: boolean; phones?: string[] }) {
+async function restarted(given: {
+  shownBy?: readonly string[];
+  isRead?: boolean;
+  phones?: readonly string[];
+  results?: number;
+}) {
   const first = setup();
   first.showCards(MAC, 0);
-  first.finish();
+  for (let count = 0; count < (given.results ?? 1); count++) first.finish(`plan-${count}`);
   if (given.isRead) first.read();
   first.alerts.close();
   const second = setup({ ledger: first.ledger, phones: given.phones });
-  if (given.isShown) second.shows("phone");
+  second.shows(...(given.shownBy ?? []));
   second.alerts.start();
-  return second;
+  /** Whom each change alerted, after the one at the start. */
+  const changes: string[][] = [];
+  second.state.onChange = () => changes.push(second.on());
+  return { ...second, changes };
 }
 const question: Partial<ConversationCard> = {
   kind: "question",
@@ -572,7 +580,12 @@ describe("the result of a job alerts", () => {
   });
 
   describe("after a restart", () => {
-    test.each([{ isShown: true }, { isRead: true }])("nobody if %j", async (given) => {
+    test.each([
+      { shownBy: ["phone"] },
+      { shownBy: [MAC, "phone"] },
+      { shownBy: [MAC], phones: [] },
+      { isRead: true },
+    ])("nobody if %j", async (given) => {
       const { showCards, on } = await restarted(given);
       for (let minute = 0; minute < 5; minute += 1) {
         showCards(MAC, 0);
@@ -580,6 +593,47 @@ describe("the result of a job alerts", () => {
         expect(on()).toEqual([]);
       }
     });
+
+    test("the phone, once, if only the Mac had shown it", async () => {
+      const { on, showCards, changes } = await restarted({ shownBy: [MAC] });
+      showCards(MAC, 90 * SECOND);
+      expect(on()).toEqual([MAC]);
+      await Bun.sleep(20 * SECOND - 100);
+      expect(changes).toEqual([]);
+      await Bun.sleep(10 * 60 * SECOND);
+      expect(changes).toEqual([[MAC, "phone"]]);
+    });
+
+    test("nobody if the phone reports only then that it had shown it", async () => {
+      const { shows, changes } = await restarted({});
+      await Bun.sleep(5 * SECOND);
+      shows("phone");
+      await Bun.sleep(10 * 60 * SECOND);
+      expect(changes).toEqual([]);
+    });
+
+    test("the phone a while after the Mac reports only then that it had shown it", async () => {
+      const { shows, showCards, changes } = await restarted({});
+      await Bun.sleep(5 * SECOND);
+      showCards(MAC, 90 * SECOND);
+      shows(MAC);
+      await Bun.sleep(25 * SECOND - 100);
+      expect(changes).toEqual([]);
+      await Bun.sleep(200);
+      expect(changes).toEqual([[MAC, "phone"]]);
+    });
+
+    test.each([{ shownBy: [MAC] }, {}])(
+      "the phone once for ten results, with %j",
+      async (given) => {
+        const { on, ledger, alerts, changes } = await restarted({ ...given, results: 10 });
+        await Bun.sleep(60 * SECOND);
+        expect(changes).toHaveLength(1);
+        const items = ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+        expect(items.filter((item) => alerts.isFor(item, "phone"))).toHaveLength(10);
+        expect(on()).toContain("phone");
+      },
+    );
 
     test("the Mac they are using first if no device had shown it, then the phone", async () => {
       const { showCards, on } = await restarted({});

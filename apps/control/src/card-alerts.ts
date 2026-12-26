@@ -38,6 +38,7 @@ type Alert = {
   isForAnyone: boolean;
   /** She can ask it on a call that is up. */
   isOnCall?: boolean;
+  /** Brings it to the next device. Several can wait for the same one, so it is never cleared. */
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -105,24 +106,28 @@ export class CardAlerts {
   ) {}
 
   /**
-   * What an earlier run of the daemon alerted to may be over. A result that a device has shown stays
-   * where it is. One that none has shown takes its way again, because it may have reached nobody.
+   * What an earlier run of the daemon alerted to may be over. A result goes on from the devices that
+   * have shown it. One that none has shown takes its way again, because it may have reached nobody.
    */
   start(): void {
+    const results: Alert[] = [];
     for (const item of this.#items()) {
       const { state, sessionId, dedupeKey } = item;
       if (state !== "unread" || !sessionId) continue;
       const cardId = alertedCard(item);
       if (cardId === undefined) {
-        if (this.options.shownBy(item).length) continue;
         const alert = newAlert({ dedupeKey, sessionId });
         this.#alerts.set(dedupeKey, alert);
-        this.#arm(alert, this.options.startDelayMs ?? START_WAIT_MS);
+        results.push(alert);
         continue;
       }
       this.changed(sessionId);
       if (!this.#alerts.has(cardId)) this.#settle(item, "acted");
     }
+    this.#arm(this.#goOn(results), this.options.startDelayMs ?? START_WAIT_MS, (unshown) =>
+      // A device may have reported only now what it showed before.
+      this.#next(this.#goOn(unshown)),
+    );
     // A question that no device has reported may not have reached the phones.
     this.options.onChange();
   }
@@ -135,14 +140,13 @@ export class CardAlerts {
       for (const [cardId, alert] of this.#alerts)
         if (alert.card?.sessionId === sessionId && !open.has(cardId)) {
           this.#alerts.delete(cardId);
-          clearTimeout(alert.timer);
           this.#takeDown(alert, "acted");
         }
       for (const [cardId, card] of open) {
         const alert = this.#alerts.get(cardId) ?? this.#follow(card);
         alert.card = card;
         if (alert.on.size && this.#isOnOlderApp(card)) this.#takeDown(alert, "read");
-        if (!alert.told.size || alert.isOnCall) this.#arm(alert);
+        if (!alert.told.size || alert.isOnCall) this.#arm([alert]);
       }
     } catch (error) {
       this.options.onError?.(error);
@@ -159,13 +163,10 @@ export class CardAlerts {
         this.#items().flatMap((item) => (item.state === "unread" ? item.dedupeKey : [])),
       );
       for (const [key, alert] of this.#alerts)
-        if (!alert.card && !unread.has(key)) {
-          this.#alerts.delete(key);
-          clearTimeout(alert.timer);
-        }
+        if (!alert.card && !unread.has(key)) this.#alerts.delete(key);
       const alert = newAlert({ dedupeKey, sessionId });
       this.#alerts.set(dedupeKey, alert);
-      this.#next(alert);
+      this.#next([alert]);
     } catch (error) {
       this.options.onError?.(error);
     }
@@ -207,9 +208,8 @@ export class CardAlerts {
     this.#asked.delete(deviceId);
     for (const alert of this.#alerts.values()) {
       if (!alert.on.delete(deviceId)) continue;
-      clearTimeout(alert.timer);
       delete alert.timer;
-      this.#arm(alert);
+      this.#arm([alert]);
     }
   }
 
@@ -227,13 +227,17 @@ export class CardAlerts {
       const item = (items ??= this.#items()).find((found) => found.dedupeKey === dedupeKey);
       return item?.state === "unread" && !this.options.shownBy(item).length;
     };
+    let isNew = false;
     for (const alert of this.#alerts.values()) {
       const { on, told, timer } = alert;
       if (told.has(recipient) || !this.#mayAlert(recipient, alert)) continue;
       // Every device had its time, and the only apps that show it do not run any more.
       const isLeft = on.size > 0 && !timer && (!this.#isUp(alert) || (isInUse && isUnshown(alert)));
-      if (alert.isForAnyone || isLeft) this.#add(alert, [recipient]);
+      if (!alert.isForAnyone && !isLeft) continue;
+      this.#add(alert, [recipient]);
+      isNew = true;
     }
+    if (isNew) this.options.onChange();
   }
 
   /** Whether an inbox item alerts this device. Only cards and results go to one after the other. */
@@ -247,6 +251,33 @@ export class CardAlerts {
   close(): void {
     this.#closed = true;
     for (const { timer } of this.#alerts.values()) clearTimeout(timer);
+  }
+
+  /**
+   * Goes on with results from before a restart. One that a phone has shown is done, or that any
+   * device has if no phone can be woken. Returns those that none has shown.
+   */
+  #goOn(results: readonly Alert[]): Alert[] {
+    const phones = this.options.resultPhones();
+    const items = new Map(this.#items().map((item) => [item.dedupeKey, item]));
+    const unshown: Alert[] = [];
+    const elsewhere: Alert[] = [];
+    for (const alert of results) {
+      const item = items.get(alert.dedupeKey);
+      const shown = item ? this.options.shownBy(item) : [];
+      if (!shown.length) unshown.push(alert);
+      else if (!phones.length || shown.some((recipient) => phones.includes(recipient)))
+        this.#alerts.delete(alert.dedupeKey);
+      else {
+        for (const recipient of shown) {
+          alert.told.add(recipient);
+          alert.on.add(recipient);
+        }
+        elsewhere.push(alert);
+      }
+    }
+    this.#arm(elsewhere, this.options.firstWaitMs ?? FIRST_WAIT_MS);
+    return unshown;
   }
 
   #follow(card: ConversationCard): Alert {
@@ -263,7 +294,7 @@ export class CardAlerts {
         alert.told.add(recipient);
         alert.on.add(recipient);
       }
-      if (!isOnPhones) this.#arm(alert, this.options.firstWaitMs ?? FIRST_WAIT_MS);
+      if (!isOnPhones) this.#arm([alert], this.options.firstWaitMs ?? FIRST_WAIT_MS);
     }
     return alert;
   }
@@ -272,40 +303,62 @@ export class CardAlerts {
   #left(cardIds: readonly string[]) {
     for (const cardId of cardIds) {
       const alert = this.#alerts.get(cardId);
-      if (alert) this.#arm(alert);
+      if (alert) this.#arm([alert]);
     }
   }
 
   /** Alerts the next device after a moment, unless the owner has the card in front of them then. */
-  #arm(alert: Alert, ms = this.options.seenWaitMs ?? SEEN_WAIT_MS) {
-    if (alert.timer || this.#closed) return;
-    alert.timer = setTimeout(() => {
-      delete alert.timer;
+  #arm(
+    alerts: readonly Alert[],
+    ms = this.options.seenWaitMs ?? SEEN_WAIT_MS,
+    then = (due: readonly Alert[]) => this.#next(due),
+  ) {
+    const waiting = alerts.filter((alert) => !alert.timer);
+    if (!waiting.length || this.#closed) return;
+    const timer = setTimeout(() => {
+      const due = waiting.filter((alert) => alert.timer === timer && this.#isFollowed(alert));
+      for (const alert of due) delete alert.timer;
       try {
-        this.#next(alert);
+        then(due);
       } catch (error) {
         this.options.onError?.(error);
       }
     }, ms);
+    for (const alert of waiting) alert.timer = timer;
   }
 
-  #next(alert: Alert) {
+  #isFollowed = (alert: Alert) =>
+    !this.#closed && this.#alerts.get(alert.card?.cardId ?? alert.dedupeKey) === alert;
+
+  /** Alerts the next device to each of these. A phone is woken once for all of them. */
+  #next(alerts: readonly Alert[]) {
+    const addressed = alerts.filter((alert) => this.#address(alert));
+    if (!addressed.length) return;
+    this.options.onChange();
+    this.#arm(
+      addressed.filter(({ isForAnyone }) => !isForAnyone),
+      this.options.firstWaitMs ?? FIRST_WAIT_MS,
+    );
+  }
+
+  /** Names the next devices. Returns whether there are any. */
+  #address(alert: Alert): boolean {
     const { card, told } = alert;
-    if (this.#closed || this.#alerts.get(card?.cardId ?? alert.dedupeKey) !== alert) return;
-    if (card && this.#isInFront(card)) return;
+    if (!this.#isFollowed(alert) || (card && this.#isInFront(card))) return false;
     // She can still ask it on the call. Its end brings this back here.
     alert.isOnCall =
       !!card && isAskedInWords(card) && this.options.callsUp().includes(card.sessionId);
-    if (alert.isOnCall) return;
+    if (alert.isOnCall) return false;
 
     const untold = this.#targets(alert)
       .map((recipients) => recipients.filter((recipient) => !told.has(recipient)))
       .find((recipients) => recipients.length);
-    if (untold) {
-      this.#add(alert, untold);
-      this.#arm(alert, this.options.firstWaitMs ?? FIRST_WAIT_MS);
-    } else if (!this.#isUp(alert) && !alert.isForAnyone)
-      this.#save(alert, () => (alert.isForAnyone = true));
+    if (untold) this.#add(alert, untold);
+    else if (!this.#isUp(alert) && !alert.isForAnyone) {
+      alert.isForAnyone = true;
+      if (card) this.#saveCard(card);
+    } else return false;
+    return true;
   }
 
   /** Whether a device may still show it. A phone does without its app, if it got the push. */
@@ -388,21 +441,14 @@ export class CardAlerts {
     return asked <= (this.#read.get(sessionId) ?? 0);
   }
 
+  /** The devices are named first, because saving a card already wakes the phone. */
   #add(alert: Alert, recipients: readonly Recipient[]) {
-    this.#save(alert, () => {
-      alert.isForAnyone = false;
-      for (const recipient of recipients) {
-        alert.on.add(recipient);
-        alert.told.add(recipient);
-      }
-    });
-  }
-
-  /** The devices are named first, because saving it already wakes the phone. */
-  #save(alert: Alert, address: () => void) {
-    address();
+    alert.isForAnyone = false;
+    for (const recipient of recipients) {
+      alert.on.add(recipient);
+      alert.told.add(recipient);
+    }
     if (alert.card) this.#saveCard(alert.card);
-    this.options.onChange();
   }
 
   #saveCard(card: ConversationCard) {

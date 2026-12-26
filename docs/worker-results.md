@@ -160,7 +160,7 @@ once no call is up. It waits until the job and its background workers are done, 
 result only if the job ended before receiving it. An open app that shows the conversation gets half
 a minute to report that the owner had the outcome in front of them. Without one nothing is waited for,
 and one that is closed or loses its connection meanwhile has three seconds to come back. The newest message has to be in view, of a long one at least its
-beginning. Somebody who reads further up has not seen it. The desktop app reports that only
+beginning. Somebody who reads further up has not seen it. If two came, both count once the newer one is in view, and neither before. The desktop app reports that only
 if its window has the focus, nothing covers the chat, the screen is not locked, and there was input in
 the last minute, or on a call input or a word from the owner in the last five. When the app starts or
 its window gets the focus, it asks the computer for both, because neither needs anybody to be there.
@@ -174,9 +174,11 @@ or iPad in use at once, and the companion phone if the item is still unread 20 s
 they are at no other device. If no device has confirmed the notification by then, the next one that
 they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it. A Mac says when it is locked, so it does not count as in use from then on. If several jobs have ended when they are back at the Mac, its app shows one alert for all of them. A click opens one that is still unread, and the alert goes once all are read.
 
-A restart of the daemon, as with an update, alerts nobody again: a result that a device has confirmed
-stays where it is until it is read. Only one that no device has confirmed takes the same way once
-more, ten seconds after the start, when the devices have said whether the owner is at them. "Delivered" is recorded for
+A restart of the daemon, as with an update, alerts no device a second time. A result that a phone has
+confirmed stays where it is until it is read. One that only another device has confirmed goes on to
+the phone after another 20 seconds. One that no device has confirmed takes the same way once more, ten
+seconds after the start, when the devices have said whether the owner is at them and what they had
+already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call
