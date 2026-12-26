@@ -71,8 +71,10 @@ const CALENDAR_RANGE_MS = 36 * 60 * 60_000;
  */
 const calendarReach = {
   en: {
+    // The call can have the calendars of the device too, now or later.
+    others: () => "every other calendar that you were not given",
     read: (when, without) =>
-      `Read ${when}. In the 36 hours from then, the one Google calendar that Bex selected lists nothing besides the plans you have been told. It leaves out ${without}, so a gap in it is not known to be free. What comes later is unknown here too, and nothing on this call can look it up.`,
+      `Read ${when}. In the 36 hours from then, the one Google calendar that Bex selected lists nothing besides the plans you have been told. It leaves out ${without}, and what those hold is unknown here. What comes later is unknown too, and nothing on this call can look it up.`,
     cut: (when) =>
       `Read ${when}, but it was cut short. More events follow the plans you were given from it. What comes after them is unknown here, and nothing on this call can look it up.`,
     cutAtOnce: (when) =>
@@ -83,8 +85,9 @@ const calendarReach = {
       "The Google calendar that Bex selected could not be read. What is in it is unknown here, not empty, and nothing on this call can look it up.",
   },
   "es-ES": {
+    others: () => "cualquier otro calendario que no te hayan dado",
     read: (when, without) =>
-      `Leído ${when}. En las 36 horas siguientes, el único calendario de Google que eligió Bex no muestra nada aparte de los planes que ya te han dicho. No incluye ${without}, así que no se sabe si un hueco está libre. Lo que viene después tampoco se sabe aquí, y en esta llamada no hay nada con que consultarlo.`,
+      `Leído ${when}. En las 36 horas siguientes, el único calendario de Google que eligió Bex no muestra nada aparte de los planes que ya te han dicho. No incluye ${without}, y aquí no se sabe qué hay en ellos. Lo que viene después tampoco se sabe, y en esta llamada no hay nada con que consultarlo.`,
     cut: (when) =>
       `Leído ${when}, pero quedó cortado. Después de los planes que te dio hay más citas. Lo que viene luego no se sabe aquí, y en esta llamada no hay nada con que consultarlo.`,
     cutAtOnce: (when) =>
@@ -97,7 +100,7 @@ const calendarReach = {
 } satisfies Record<
   VoiceLocale,
   Record<
-    "read" | "cut" | "cutAtOnce" | "inDoubt" | "unread",
+    "others" | "read" | "cut" | "cutAtOnce" | "inDoubt" | "unread",
     (when: string, without: string) => string
   >
 >;
@@ -1031,6 +1034,7 @@ function formatEventTime(
   allDay: boolean | undefined,
   timeZone: string | undefined,
   locale: VoiceLocale = "en",
+  withDate = false,
 ): string {
   if (allDay) return iso.slice(0, 10);
   const parsed = Date.parse(iso);
@@ -1039,12 +1043,25 @@ function formatEventTime(
     return new Intl.DateTimeFormat(locale === "es-ES" ? "es-ES" : "en-US", {
       ...(timeZone ? { timeZone } : {}),
       weekday: "short",
+      ...(withDate && { month: "short", day: "numeric" }),
       hour: "numeric",
       minute: "2-digit",
     }).format(new Date(parsed));
   } catch {
     return iso;
   }
+}
+
+/** When a calendar was read. A copy can be weeks old, so one of another day comes with its date. */
+function formatReadTime(
+  readAtMs: number,
+  nowMs: number,
+  timeZone: string | undefined,
+  locale: VoiceLocale,
+): string {
+  const day = (ms: number) => new Date(ms).toLocaleDateString("en", { timeZone });
+  const isPast = day(readAtMs) !== day(nowMs);
+  return formatEventTime(new Date(readAtMs).toISOString(), false, timeZone, locale, isPast);
 }
 
 /** The weekday that opens a formatted time. */
@@ -1106,11 +1123,14 @@ function calendarItems(
   const last = events.at(-1);
   const isCut = hasMore && !(last && instant(last, last.start) > windowEndMs);
   const say = calendarReach[locale];
-  const when = formatEventTime(new Date(readAtMs).toISOString(), false, timeZone, locale);
-  const without = new Intl.ListFormat(locale, { type: "conjunction" });
+  const when = formatReadTime(readAtMs, nowMs, timeZone, locale);
+  const without = new Intl.ListFormat(locale, { type: "conjunction" }).format([
+    ...calendarNotCovered[locale],
+    say.others(),
+  ]);
   const reach = isCut
     ? reachItem("calendar", "cut", (items.size ? say.cut : say.cutAtOnce)(when))
-    : reachItem("calendar", "read", say.read(when, without.format(calendarNotCovered[locale])));
+    : reachItem("calendar", "read", say.read(when, without));
   return [...items.values(), reach];
 }
 
@@ -1926,11 +1946,11 @@ export class LiveContextBriefingBuilder {
   }
 
   /** What a look that failed says. Whoever holds what the last one found waits before they tell it. */
-  #calendarFailed({ zone, locale }: Read): readonly AmbientItem[] {
+  #calendarFailed({ nowMs, zone, locale }: Read): readonly AmbientItem[] {
     const readAtMs = this.#calendarCache?.fetchedAt;
     const say = calendarReach[locale];
     if (readAtMs === undefined) return [reachItem("calendar", "unread", say.unread())];
-    const when = formatEventTime(new Date(readAtMs).toISOString(), false, zone, locale);
+    const when = formatReadTime(readAtMs, nowMs, zone, locale);
     return [reachItem("calendar", "unread", say.inDoubt(when))];
   }
 

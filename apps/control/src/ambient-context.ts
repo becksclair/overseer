@@ -507,7 +507,10 @@ export class AmbientSlots implements AmbientContext {
       const notes = state.items.filter(({ isOwn }) => isOwn);
       if (!notes.length || (held && withdrawn.has(held.outcome))) return;
       const wasRead = held && !inconclusive.has(held.outcome);
-      if (wasRead && state.observedAtMs - held.observedAtMs < IN_DOUBT_MS) return;
+      // After a compaction what is held can be too old to be told again, and then nothing is known.
+      const isHeld =
+        slot.delivered.size > 0 || held?.items.some((item) => this.#usable(slot, item));
+      if (wasRead && isHeld && state.observedAtMs - held.observedAtMs < IN_DOUBT_MS) return;
       const items = [...(held?.items ?? []).filter(({ isOwn }) => !isOwn), ...notes];
       slot.state = { ...(held ?? state), items };
       metrics.itemsAvailable = items.length;
@@ -982,7 +985,9 @@ export class AmbientSlots implements AmbientContext {
           state.outcome === "empty" &&
           (slot.knownEmpty || message.brief !== undefined);
         if (message.brief !== undefined) slot.revoked = message.withdraws;
-        slot.confirmedAtMs = isUnread ? undefined : observedAtMs;
+        // That a read failed is no list to compare the next one with.
+        const isKnown = !isUnread && isKnownOf(slot.source, [...contents.values()]);
+        slot.confirmedAtMs = isKnown ? observedAtMs : undefined;
         slot.scope = scope;
         for (const value of since.versions) this.#since.add(value);
         slot.metrics.itemsDelivered = overflow ? 0 : contents.size;

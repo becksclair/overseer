@@ -1069,6 +1069,48 @@ test("a calendar that cannot be read any more is in doubt after a while, until i
   expect(day.covered.at(-1)).toContain("calendar");
 });
 
+test.each([
+  ["soon", 3],
+  ["long", 12],
+])(
+  "after a compaction %s into an outage she hears why there are no plans, and later no news of them",
+  async (_, minutes) => {
+    const day = await startDay({ calendarShared: false });
+    await day.call();
+    await day.settled();
+    day.world.isGoogleAway = true;
+    setSystemTime(morning + minutes * 60_000);
+    await day.speak();
+    await day.settled();
+    day.take();
+    day.compact();
+    await day.settled();
+    const outage = words(day.take());
+    expect(outage).toMatch(/Last read Wed 9:00\sAM\. Later tries failed/u);
+    expect(outage).not.toContain("Lunch with Nora");
+
+    day.world.isGoogleAway = false;
+    setSystemTime(morning + (minutes + 6) * 60_000);
+    await day.speak();
+    await day.settled();
+    const found = words(day.take());
+    expect(found).toMatch(/^- Wed 2:00.*Lunch with Nora$/mu);
+    expect(found).not.toMatch(/New:|may not know yet/u);
+  },
+);
+
+test("a last look on an earlier day is told with its date", async () => {
+  const day = await startDay({ calendarShared: false });
+  await day.call();
+  await day.settled();
+  await day.hangUp();
+  day.world.isGoogleAway = true;
+  setSystemTime(morning + 7 * 24 * 60 * 60_000);
+  await day.call();
+  await day.told("Later tries failed");
+  expect(day.given()).toMatch(/Last read Wed, Dec 23, 9:00\sAM\. Later tries failed/u);
+});
+
 test("a calendar that never answered is unknown, though the one of the device is empty", async () => {
   const day = await startDay();
   Object.assign(day.world, { google: [], isGoogleAway: true });

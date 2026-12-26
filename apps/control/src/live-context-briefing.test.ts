@@ -1432,7 +1432,9 @@ describe("what a read may change", () => {
     const given = await inNewYork(`${day}T12:00:00Z`, []);
     expect(calendarNotCovered.en.length).toBeGreaterThan(0);
     for (const missing of calendarNotCovered.en) expect(given).toContain(missing);
-    expect(given).toContain("a gap in it is not known to be free");
+    expect(given).toContain(
+      "and every other calendar that you were not given, and what those hold is unknown here.",
+    );
   });
 
   test("a page that goes on behind the time that is told of is whole for it", async () => {

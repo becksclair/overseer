@@ -9,19 +9,13 @@ const resultBytes = 8 * 1024;
 const deadlineMs = 5_000;
 /** How far ahead the provider lists if a request names no end, as its reference documents. */
 const listedAheadMs = 7 * 24 * 60 * 60 * 1000;
-/** What the read leaves out, so that a gap in the list does not pass for free time. */
+/** What the read leaves out of the calendar that the owner selected. */
 export const calendarNotCovered: Readonly<Record<VoiceLocale, readonly string[]>> = {
-  en: [
-    "out-of-office and focus blocks",
-    "bookings that Gmail added",
-    "birthdays",
-    "every other calendar of the owner, in this account or only on a phone",
-  ],
+  en: ["out-of-office and focus blocks", "bookings that Gmail added", "birthdays"],
   "es-ES": [
     "los bloques de ausencia y de concentración",
     "las reservas que añadió Gmail",
     "los cumpleaños",
-    "cualquier otro calendario de Bex, en esta cuenta o solo en un teléfono",
   ],
 };
 
@@ -145,7 +139,10 @@ function projectPage(reply: unknown, askedAt: number) {
     calendar: page.summary === undefined ? null : boundedTitle(page.summary),
     /** The time that the list covers. Its events are in the order of their start. */
     listed: span,
-    notCovered: calendarNotCovered.en,
+    notCovered: [
+      ...calendarNotCovered.en,
+      "every other calendar of the owner, in this account or only on a phone",
+    ],
     timeZone: page.timeZone ?? null,
     // The self endpoint may omit events under provider policy, even on a terminal page.
     coverage: "unknown" as const,
