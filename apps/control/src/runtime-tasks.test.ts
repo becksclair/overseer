@@ -47,7 +47,6 @@ import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { bundledPortablePluginRoots } from "./portable-plugins.ts";
 import {
-  cleanUpRuntimeDatabases,
   runtimeDatabasePath,
   OPERATOR_MODEL,
   FakeOperator,
@@ -80,8 +79,6 @@ import {
   openAiCall,
 } from "./runtime-fixture.ts";
 import { voiceNoteTag } from "./voice-note.ts";
-
-cleanUpRuntimeDatabases();
 
 /** Picks each question's choice whose label she said. */
 const pickByLabel: NonNullable<

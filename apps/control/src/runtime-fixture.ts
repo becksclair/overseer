@@ -1,4 +1,4 @@
-import { afterEach, expect } from "bun:test";
+import { afterEach, expect, onTestFinished } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,17 +31,18 @@ import { createOperatorRuntime } from "./runtime.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
+/** Other folders that a test file makes. It calls `cleanUpRuntimeDatabases` once to remove them. */
 export const runtimeTemporaryDirectories: string[] = [];
-/** Call once in each test file that uses `runtimeDatabasePath`. */
 export const cleanUpRuntimeDatabases = () =>
   afterEach(() => {
     for (const path of runtimeTemporaryDirectories.splice(0))
       rmSync(path, { recursive: true, force: true });
   });
 
+/** In a folder of its own, which goes with the test that asked for it, whether it passed or not. */
 export function runtimeDatabasePath(): string {
   const directory = mkdtempSync(join(tmpdir(), "overseer-runtime-"));
-  runtimeTemporaryDirectories.push(directory);
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   return join(directory, "overseer.sqlite");
 }
 

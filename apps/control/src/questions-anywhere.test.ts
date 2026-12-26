@@ -6,7 +6,6 @@ import { connect, enrollPhone } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import {
-  cleanUpRuntimeDatabases,
   createT3OperatorRuntime,
   DeferredPromptOperator,
   FakeOperator,
@@ -19,7 +18,6 @@ import {
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
-  await cleanUpRuntimeDatabases();
 });
 
 /** The Mac asked the operator for something, and the owner has a phone and a tablet as well. */
