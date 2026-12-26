@@ -60,6 +60,8 @@ const recalled = z.object({
       /** When the newest of its sources was said. */
       mentioned_at: z.string().optional().catch(undefined),
       source_fact_ids: z.array(z.string()).catch([]),
+      /** Who wrote each of its sources. */
+      provenance: z.array(z.object({ author: z.string().optional().catch(undefined) })).catch([]),
     }),
   ),
 });
@@ -153,14 +155,19 @@ function displayClaim(found: Found, peer: string): Shown | undefined {
   const { text: whole, domain, owner } = found;
   if (whole === undefined) return;
   const item = { text: whole, domain, owner };
-  if (!item.text.startsWith("SOURCE PROVENANCE\n"))
+  if (!item.text.startsWith("SOURCE PROVENANCE\n")) {
+    const others = found.provenance.flatMap(({ author }) =>
+      author && author !== "bex" && author !== peer ? author : [],
+    );
     return {
       claim: {
         ...item,
+        ...(others.length > 0 && { sourceAuthor: [...new Set(others)].join(", ") }),
         ...(found.derivation === "consolidated_observation" && { derived: true }),
         ...(found.mentioned_at && { eventTime: found.mentioned_at }),
       },
     };
+  }
   const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
   if (!header) return;
   let record: Record<string, unknown>;

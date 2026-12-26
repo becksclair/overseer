@@ -834,14 +834,21 @@ export function formatHindsightMemories(
   return kept.map((item) => {
     const { sources, domainTag, eventTime = "" } = item;
     const body = clean(item.body, maxChars);
+    // The name comes from outside, and a bracket would end the tags.
+    const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
     const kinds = (isCarried: boolean) => [
-      ...new Set(sources?.flatMap((label) => (!!label.isCarried === isCarried ? label.kind : []))),
+      ...new Set(
+        sources?.flatMap(({ kind, ...label }) =>
+          !!label.isCarried !== isCarried || (kind === "memory" && author) ? [] : kind,
+        ),
+      ),
     ];
     const read = kinds(false);
     const held = kinds(true).filter((kind) => !read.includes(kind));
     const tags = [
       domainTag,
       item.derived && (isEs ? "resumen" : "summary"),
+      author && `${isEs ? "escrito por" : "written by"} ${author}`,
       item.heard &&
         (isEs ? "oído en una llamada, escrito como sonó" : "heard on a call, spelled by ear"),
       read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,

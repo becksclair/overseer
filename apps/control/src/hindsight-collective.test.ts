@@ -13,7 +13,7 @@ import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { claimLine } from "./claim-line.ts";
-import { formatHindsightMemories } from "./live-context-briefing.ts";
+import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
 import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
@@ -1157,7 +1157,7 @@ test("a memory that cannot be read is left out and counted, and the others come"
   await memory.close();
 });
 
-const labelled = (id: string, ...sources: SourceLabel[]) => ({
+const noteWith = (id: string, ...sources: SourceLabel[]) => ({
   ...own,
   claim_id: id,
   text: envelope(claimLine(`Note ${id}`, sources) + `Note ${id}`, { author: "kate-dev" }),
@@ -1177,9 +1177,9 @@ test("a summary has the labels of those of its sources that were found", async (
   response.items = [
     summary("The club meets on Tuesday.", "f1", "f2", "f3", "missing"),
     summary("Bex likes tea.", "f3", "missing"),
-    labelled("f1", club),
-    labelled("f2", web, { ...club, isCarried: true }),
-    labelled("f3"),
+    noteWith("f1", club),
+    noteWith("f2", web, { ...club, isCarried: true }),
+    noteWith("f3"),
   ];
   const [claimed, plain] = await memory.recallBackground(query);
   expect(claimed!.sources).toEqual(expect.arrayContaining([club, web]));
@@ -1193,6 +1193,45 @@ test("a summary has the labels of those of its sources that were found", async (
     },
     { text: "(memory; summary) Bex likes tea." },
   ]);
+  await memory.close();
+});
+
+test("on a call, a record that someone else wrote names them and is their claim", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, [
+    envelope("The flight is on Friday.", { author: "Morgan (ops); staff" }),
+    envelope("The flight is on Thursday.", { author: "bex" }),
+  ]);
+  response.items.push(
+    {
+      ...own,
+      text: "Morgan moved the meeting.",
+      provenance: [{ author: "bex" }, { author: "Morgan" }],
+    },
+    {
+      ...own,
+      text: "Bex flies on Thursday.",
+      provenance: [{ author: "bex" }, { author: "kate-dev" }],
+    },
+  );
+  const background = await memory.recallBackground(query);
+  expect(background.map(({ sources }) => sources)).toEqual([
+    [{ kind: "memory", name: "Morgan (ops); staff" }],
+    undefined,
+    [{ kind: "memory", name: "Morgan" }],
+    undefined,
+  ]);
+  const lines = formatHindsightMemories(background);
+  expect(lines.map(({ text }) => text)).toEqual([
+    "(memory; written by Morgan ops staff) The flight is on Friday.",
+    "(memory) The flight is on Thursday.",
+    "(memory; written by Morgan) Morgan moved the meeting.",
+    "(memory) Bex flies on Thursday.",
+  ]);
+  // The labels are what makes the text untrusted, at the start of a call and during it.
+  expect(lines[0]!.sources).toEqual(background[0]!.sources);
+  const exclude = new Set(lines.map(({ text }) => normalizeBriefFingerprint("- " + text)));
+  expect(formatHindsightMemories(background, { exclude })).toEqual([]);
   await memory.close();
 });
 

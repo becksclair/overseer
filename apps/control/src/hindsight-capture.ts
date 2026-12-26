@@ -51,6 +51,8 @@ export type HindsightBackgroundItem = {
   text: string;
   domain?: string;
   sourceRole?: "user" | "assistant";
+  /** Who wrote it, if that is neither the owner nor the assistant. */
+  sourceAuthor?: string;
   eventTime?: string;
   /** The memory service wrote it from what was said. */
   derived?: true;
@@ -346,15 +348,21 @@ export class HindsightIntegration {
     for (const entry of ("distinct" in found ? found.distinct : found.results) as Claim[]) {
       const text = entry.text.trim();
       if (!text) continue;
-      const { domain, sourceRole, eventTime, derived, heard, sources } = entry;
+      const { domain, sourceRole, sourceAuthor, eventTime, derived, heard } = entry;
+      // Someone else's record is outside text, whatever it drew on itself.
+      const sources: SourceLabel[] = [
+        ...(entry.sources ?? []),
+        ...(sourceAuthor ? [{ kind: "memory" as const, name: sourceAuthor }] : []),
+      ];
       items.push({
         text,
         ...(domain !== undefined && { domain }),
         ...(sourceRole && { sourceRole }),
+        ...(sourceAuthor && { sourceAuthor }),
         ...(eventTime !== undefined && { eventTime }),
         ...(derived && { derived }),
         ...(heard && { heard }),
-        ...(sources?.length && { sources }),
+        ...(sources.length && { sources }),
       });
     }
     return items;
