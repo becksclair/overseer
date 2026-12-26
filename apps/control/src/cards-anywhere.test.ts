@@ -810,19 +810,18 @@ describe("a request that ended after its worker had sent a file", () => {
   });
 
   test.each(["the card waits", "the call is under way"])(
-    "that failed while %s: elsewhere she hears what came of it later, once",
+    "that failed while %s: elsewhere she hears what became of it, each thing once",
     async (when) => {
       const { tell, ended, work, desk, table, card } = await failsWhile("Ana");
       const answer = work.holdAnswers();
-      if (when === "the call is under way") {
-        desk.approve(card);
-        await until(() => work.received.length > 0);
+      if (when === "the card waits") {
+        const told = await tell(table);
+        expect(told).toContain("The work ended before you had finished it.");
+        expect(told).not.toContain(" approved ");
       }
-      const early = await tell(table);
-      expect(early).toContain("The work ended before you had finished it.");
-      expect(early).not.toMatch(SENT);
-      if (when === "the call is under way") expect(early).toContain("The call is under way.");
-      else desk.approve(card);
+      desk.approve(card);
+      await until(() => work.received.length > 0);
+      expect(await tell(table, "And then?")).toContain("The call is under way.");
       expect(await tell(table, "And now?")).not.toContain("Send this file");
       answer();
       await ended();
@@ -830,6 +829,15 @@ describe("a request that ended after its worker had sent a file", () => {
       expect(await tell(table, "Thanks")).not.toContain("attach");
     },
   );
+
+  test("that failed while a card waits, which is then declined: elsewhere she hears it once", async () => {
+    const { tell, ended, desk, table, card } = await failsWhile("Ana");
+    expect(await tell(table)).toContain("Send this file");
+    desk.approve(card, "deny");
+    await ended();
+    expect(await tell(table, "And now?")).not.toContain("Send this file");
+    expect(await tell(table, "Thanks")).not.toContain("Send this file");
+  });
 });
 
 describe("a draft of another device", () => {
@@ -1021,10 +1029,14 @@ describe("who sees and answers nothing", () => {
   });
 });
 
-/** The notifications of the Mac's app, which its owner touched this many seconds ago. */
-async function onMac({ runtime }: Work, idle: number, cards = "1") {
-  const desktop = "0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
-  const query = new URLSearchParams({ desktop, idle: String(idle), cards });
+const MAC_APP = "0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
+/** The notifications of the Mac's app, which its owner touched this many seconds ago or locked. */
+async function onMac({ runtime }: Work, idle: number | "locked", cards = "1") {
+  const query = new URLSearchParams({
+    desktop: MAC_APP,
+    cards,
+    ...(idle === "locked" ? { locked: "1" } : { idle: String(idle) }),
+  });
   const { current } = await (
     await fetch(`http://127.0.0.1:${runtime.port}/v1/alerts?${query}`)
   ).json();
@@ -1123,9 +1135,8 @@ describe("the owner's phones", () => {
     const at = new Date().toISOString();
     work.ledger.phoneErrands.upsertInboxItem({
       itemId: "ferns",
-      dedupeKey: "job:ferns",
-      kind: "job_result",
-      job: { status: "finished" },
+      dedupeKey: "health:ferns",
+      kind: "device_health",
       priority: "high",
       state: "unread",
       title: "The ferns are watered",
@@ -1199,12 +1210,13 @@ describe("the owner's phones", () => {
 });
 
 /** Two phones, of which one gets results, and a job typed on the Mac or on that phone. */
-async function finished(where: "mac" | "phone", idle: number, firstWaitMs?: number) {
+async function finished(where: "mac" | "phone", idle: number | "locked", firstWaitMs?: number) {
   const all = await phones({ jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0, firstWaitMs } });
   const { work, canBeWoken, setRoles } = all;
   await setRoles({ outboundCompanionDeviceId: "phone" });
   await canBeWoken("phone");
   await canBeWoken("tablet");
+  if (idle === "locked") await onMac(work, 0);
   await onMac(work, idle);
   const on = await all[where]();
   work.follow([]);
@@ -1272,14 +1284,51 @@ describe("the result of a job alerts the owner", () => {
       expect(await onMac(work, 1)).toEqual([]);
     });
 
-  test("on the phone after a restart, and the Mac keeps what it shows", async () => {
+  /** What each device is to show anew once Overseer has started again, as after an update. */
+  test.each<[string, { mac: number; phone: number }]>([
+    ["nothing is open", { mac: 0, phone: 0 }],
+    ["the owner had read it", { mac: 0, phone: 0 }],
+    ["the phone had shown it", { mac: 0, phone: 0 }],
+    ["the Mac had shown it", { mac: 0, phone: 0 }],
+    ["no device had shown it", { mac: 0, phone: 1 }],
+  ])("after an update only if no device had shown it: %s", async (what, rings) => {
+    const { work, phone, call, pushes } = await finished("mac", 90);
+    const keys = await phone();
+    expect(keys).toHaveLength(1);
+    const own = "/v1/android/devices/self/inbox-notifications";
+    if (what === "the phone had shown it") await call("phone", `${own}/ack`, "POST", { keys });
+    if (what === "the Mac had shown it")
+      await call(undefined, `/v1/alerts/ack?desktop=${MAC_APP}`, "POST", { keys });
+    const [item] = work.ledger.phoneErrands.listInboxItems({});
+    if (what === "nothing is open") work.ledger.phoneErrands.removeInboxItem(item!.itemId);
+    if (what === "the owner had read it")
+      work.ledger.phoneErrands.markInboxItemReviewed(item!.itemId, "read");
+    pushes.length = 0;
+    await work.restart();
+    let mac = 0;
+    for (let turn = 0; turn < 20; turn += 1) {
+      const response = await call(undefined, `/v1/alerts?desktop=${MAC_APP}&cards=1&idle=90`);
+      mac = Math.max(mac, ((await response.json()) as { items: [] }).items.length);
+      await Bun.sleep(5);
+    }
+    await until(() => pushes.length >= rings.phone);
+    expect({ mac, phone: pushes.length }).toEqual(rings);
+  });
+
+  test("on the phone at once if they have just locked the Mac", async () => {
+    const { work, phone, pushes } = await finished("mac", "locked");
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(await phone()).toHaveLength(1);
+    expect(await onMac(work, "locked")).toEqual([]);
+  });
+
+  test("on no other device after a restart if the Mac shows it, which keeps it", async () => {
     const { work, phone, call } = await finished("mac", 1);
     const current = await onMac(work, 1);
-    const desktop = "?desktop=0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
-    await call(undefined, `/v1/alerts/ack${desktop}`, "POST", { keys: current });
+    await call(undefined, `/v1/alerts/ack?desktop=${MAC_APP}`, "POST", { keys: current });
     await work.restart();
-    expect(await phone()).toEqual(current);
     expect(await onMac(work, 1)).toEqual(current);
+    expect(await phone()).toEqual([]);
   });
 });
 

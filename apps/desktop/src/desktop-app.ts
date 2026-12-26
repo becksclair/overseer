@@ -1633,7 +1633,7 @@ const chatTimeline = mountChatTimeline(timeline, {
     jumpLatestButton.hidden = pinned;
     if (pinned) seenReporter.check();
   },
-  onTouched: () => seenReporter.check(),
+  onMoved: () => seenReporter.check(),
   onOlder: (all) => void conversation.older(all),
   elsewhere: (sessionId) => conversation.elsewhere(sessionId),
   onRetryBrief: async (callId, sessionId) => {

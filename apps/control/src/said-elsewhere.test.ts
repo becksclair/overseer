@@ -29,6 +29,7 @@ import {
   type SaidReader,
 } from "./said-elsewhere.ts";
 import { clearTurn, recordSources } from "./source-labels.ts";
+import { WorkerResultStore } from "./worker-results.ts";
 
 const MAC = "mac";
 const PHONE = "phone";
@@ -260,6 +261,99 @@ test("a request without an answer says so, and how it ended follows", () => {
   expect(mac.lines().slice(1)).toEqual(["15:00 You: The map is printed."]);
   expect(mac.ask()?.text ?? "").toBe("");
   expect(mac.ask()).toBeUndefined();
+});
+
+/** A request with a worker, that never gets an answer. */
+const working = (name: string) => {
+  const taskId = `task-${name}`;
+  append(ledger, PHONE, {
+    type: "TaskAccepted",
+    payload: { title: name, submission: { text: `Book the ${name}`, attachments: [] } },
+    taskId,
+    source: "system",
+  });
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  const { agentId } = ledger.subagents.create({
+    agentId: `ag_${name}`,
+    voiceSessionId: PHONE,
+    threadGeneration: 1,
+    agentType: "plugin",
+    taskName: `Book the ${name}`,
+    plugins: ["post"],
+    model: { instanceId: "fixture", model: "fixture", options: [] },
+  });
+  ledger.subagents.updateStatus(agentId, "running");
+  const runs = new WorkerResultStore(ledger.database);
+  const run = runs.begin(ledger.subagents.get(agentId)!, { taskId });
+  return {
+    calls: (tool: string) =>
+      ledger.subagents.appendEvent(agentId, PHONE, "mcp_call", {
+        plugin: "post",
+        tool,
+        isError: false,
+        mayChange: true,
+      }),
+    fails: () =>
+      append(ledger, PHONE, {
+        type: "TaskFailed",
+        payload: { code: "operator_failed", message: "No answer", retryable: false },
+        taskId,
+      }),
+    ends: () => runs.settle(run, "failed"),
+  };
+};
+/** Calls that differ, with about 100 characters each. */
+const callsMany = (work: ReturnType<typeof working>, count: number) => {
+  for (let index = 0; index < count; index++) work.calls(long(`seat-${index}`, 80));
+};
+
+describe("a request whose worker goes on after it failed", () => {
+  test("is told again only if there is news", () => {
+    const work = working("ferry");
+    const mac = threadOf(MAC);
+    expect(mac.ask()!.text).toContain("still being worked on");
+
+    work.fails();
+    expect(mac.ask()!.text).toContain("This request failed.");
+    expect(mac.ask()).toBeUndefined();
+
+    work.calls("book");
+    expect(mac.ask()!.text).toContain('the "post" action "book" (answered)');
+    work.ends();
+    expect(mac.ask()?.text ?? "").toBe("");
+    expect(mac.ask()).toBeUndefined();
+  });
+
+  test("is not told again because there was no room for it among others", () => {
+    const all = Array.from({ length: 8 }, (_, index) => working(`cabin-${index}`));
+    for (const work of all) {
+      callsMany(work, 75);
+      work.fails();
+    }
+    const mac = threadOf(MAC);
+    const { text } = mac.ask()!;
+    expect(text).toContain("Not everything is here.");
+    expect(text).not.toContain("Book the cabin-0");
+    expect(mac.ask()).toBeUndefined();
+
+    all[0]!.calls("pay");
+    expect(mac.lines()).toEqual([expect.any(String), expect.stringContaining("Book the cabin-0")]);
+  });
+
+  test("leaves room for others when they are told again, and says how to read the rest", () => {
+    const all = Array.from({ length: 20 }, (_, index) => working(`cabin-${index}`));
+    for (const work of all) work.fails();
+    const mac = threadOf(MAC);
+    mac.ask();
+    for (const work of all) callsMany(work, 75);
+    const { text } = mac.ask()!;
+    for (const index of all.keys()) expect(text).toContain(`Book the cabin-${index} `);
+    expect(text).toMatch(
+      /seat-0.* more characters\. peek_context opens the whole message: said_\w+\)\)/,
+    );
+    expect(Buffer.byteLength(text)).toBeLessThan(SAID_BYTES * 1.2);
+    expect(mac.ask()).toBeUndefined();
+  });
 });
 
 test("a request that never arrived, or that Overseer stopped, says so elsewhere too", () => {

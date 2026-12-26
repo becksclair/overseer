@@ -4312,6 +4312,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           cardAlerts.asked(recipientId, {
             showsCards: url.searchParams.get("cards") === "1",
             idleMs: idle.data && idle.data * 1_000,
+            isLocked: url.searchParams.get("locked") === "1",
           });
           return json({
             ...inboxDelivery.fetch(recipientId),

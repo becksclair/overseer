@@ -75,8 +75,8 @@ export interface ChatTimelineOptions {
   /** Opens the search. It is hidden while there is nothing to find. */
   searchButton?: HTMLElement;
   onPinnedChange?: (pinned: boolean) => void;
-  /** The owner moved the chat with the wheel or a finger. */
-  onTouched?: () => void;
+  /** The chat scrolled, so that another part of it is in view. */
+  onMoved?: () => void;
   /** Submit an edited `editable-table` card back into the conversation, to the leg it came from. */
   onSubmitEditableTable?: (markdown: string, sessionId?: string) => void | Promise<void>;
   /**

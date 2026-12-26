@@ -38,7 +38,7 @@ function setup(history: string[] = [], saved: Alert[] = []) {
   const state = {
     allowed: true,
     receiptsArrive: true,
-    idleSeconds: 4,
+    presence: { idleSeconds: 4, isLocked: false, uptimeSeconds: 600 },
     reminders: [vet],
     current: ["reminder:vet"],
     extra: {} as object,
@@ -54,7 +54,7 @@ function setup(history: string[] = [], saved: Alert[] = []) {
     startDesktopAlerts({
       saved: { load: async () => saved, save: (alerts) => void (state.saved = alerts) },
       installationId: "mac",
-      idleSeconds: () => state.idleSeconds,
+      presence: () => state.presence,
       request: async (path, init) => {
         requests.push(path);
         if (init) {
@@ -100,6 +100,28 @@ async function pass(ms: number) {
   }
 }
 
+const results = (...jobs: [string, string][]) => ({
+  items: jobs.map(([itemId, job]) => ({ itemId, job })),
+});
+
+/** The daemon lists these jobs until the app has reported them. */
+async function ended(jobs: [string, string][], saved: Alert[] = []) {
+  const all = setup([], saved);
+  const { state, reported } = all;
+  state.reminders = [];
+  state.current = jobs.map(([id]) => `item:${id}`);
+  Object.defineProperty(state, "extra", {
+    get: () =>
+      results(
+        ...jobs.filter(
+          ([id]) => !reported.has(`item:${id}`) && state.current.includes(`item:${id}`),
+        ),
+      ),
+  });
+  await settle();
+  return all;
+}
+
 describe("desktop alerts", () => {
   test("shows an entry once, reports it, and takes it down once it is handled elsewhere", async () => {
     const { state, reported, created, removed, opened, requests } = setup();
@@ -120,6 +142,79 @@ describe("desktop alerts", () => {
     expect(removed).toEqual(["reminder:vet"]);
     await pass(5_000);
     expect(removed).toHaveLength(1);
+  });
+
+  test("says when nobody can be at the computer, or when it cannot know", async () => {
+    const { state, requests } = setup();
+    state.reminders = [];
+    for (const [presence, query] of [
+      [{ idleSeconds: 2, isLocked: true, uptimeSeconds: 600 }, "&cards=1&locked=1"],
+      // Locked just before the app started, which it is not told.
+      [{ idleSeconds: 30, isLocked: false, uptimeSeconds: 8 }, "&cards=1"],
+      [{ idleSeconds: 2, isLocked: false, uptimeSeconds: 13 }, "&cards=1&idle=2"],
+    ] as const) {
+      state.presence = presence;
+      await pass(5_000);
+      expect(requests.at(-1)).toBe(`/v1/alerts?desktop=mac${query}`);
+    }
+  });
+
+  describe("several jobs that ended while nobody was there", () => {
+    test("alert once, and the click opens one that is still unread", async () => {
+      const { state, created, reported, removed, opened } = await ended([
+        ["plan", "finished"],
+        ["ferry", "failed"],
+        ["menu", "finished"],
+      ]);
+      expect(created).toMatchObject([{ body: "3 jobs you handed over have ended." }]);
+      expect([...reported]).toEqual(["item:plan", "item:ferry", "item:menu"]);
+      state.current = ["item:ferry", "item:menu"];
+      await pass(10_000);
+      expect([created.length, removed]).toEqual([1, []]);
+      created[0]!.listeners.get("click")!();
+      expect(opened).toEqual([{ itemId: "ferry" }]);
+      state.current = [];
+      await pass(5_000);
+      expect(removed).toHaveLength(1);
+    });
+
+    test("have a decision beside them, which alerts by itself", async () => {
+      const { created } = await ended([
+        ["plan", "finished"],
+        ["tickets", "needs_decision"],
+        ["menu", "finished"],
+      ]);
+      expect(created.map(({ body }) => body).toSorted()).toEqual([
+        "2 jobs you handed over are finished.",
+        "A job you handed over needs your decision.",
+      ]);
+    });
+
+    test("wait in one alert again after the app was closed, without a sound", async () => {
+      const first = await ended([
+        ["plan", "finished"],
+        ["menu", "finished"],
+      ]);
+      const { created } = await ended([["menu", "finished"]], first.state.saved);
+      expect(created).toMatchObject([
+        { body: "2 jobs you handed over are finished.", silent: true },
+      ]);
+    });
+
+    test("are tried again together if the system refused the alert", async () => {
+      const all = setup();
+      all.state.reminders = [];
+      all.state.allowed = false;
+      all.state.current = ["item:plan", "item:menu"];
+      all.state.extra = results(["plan", "finished"], ["menu", "finished"]);
+      await settle();
+      await pass(60_000);
+      expect(all.created).toHaveLength(1);
+      all.state.allowed = true;
+      await pass(5 * 60_000);
+      expect(all.created).toHaveLength(2);
+      expect([...all.reported]).toEqual(["item:plan", "item:menu"]);
+    });
   });
 
   test("a receipt that was lost is sent again without another alert", async () => {
@@ -189,7 +284,6 @@ describe("desktop alerts", () => {
       items: [
         { itemId: "a", errandId: "e" },
         { itemId: "b", job: "finished" },
-        { itemId: "c", job: "failed" },
         { itemId: "d", job: "needs_decision" },
         // Neither an errand nor a job, such as a device that needs the owner.
         { itemId: "e" },
@@ -201,10 +295,15 @@ describe("desktop alerts", () => {
       ["card:card:1:3", "Overseer", "A phone errand needs your decision."],
       ["item:a", "Overseer", "A phone errand has a result for you."],
       ["item:b", "Overseer", "A job you handed over is finished."],
-      ["item:c", "Overseer", "A job you handed over could not be finished."],
       ["item:d", "Overseer", "A job you handed over needs your decision."],
       ["item:e", "Overseer", "Open Overseer to review this update."],
     ]);
+    state.extra = { current: ["x"], items: [{ itemId: "c", job: "failed" }] };
+    await pass(5_000);
+    expect(created.at(-1)).toMatchObject({
+      id: "item:c",
+      body: "A job you handed over could not be finished.",
+    });
     expect(alertTarget("card:card:1:3")).toEqual({ cardId: "card:1" });
     expect(alertTarget("item:a")).toEqual({ itemId: "a" });
   });
