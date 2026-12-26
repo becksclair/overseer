@@ -486,7 +486,12 @@ test("a judge that is too late holds the last word back for one turn at most", a
 
 /** Of what she reads in several parts, all that is quoted. */
 const quoted = (notes: string[]) =>
-  notes.map((note) => /^They may not have heard this from you: “(.*)”$/su.exec(note)?.[1]).join("");
+  notes
+    .map(
+      (note) =>
+        /^They may not have heard this from you, or not all of it: “(.*)”$/su.exec(note)?.[1],
+    )
+    .join("");
 
 /** An answer of about 8,000 characters. */
 const manyWords = (name: string) => `${name} sells tulips. ${"They are red. ".repeat(600)}`.trim();
@@ -1051,8 +1056,50 @@ test("what she has probably told is not called unheard later, however unsure the
   await longSilence();
   expect([readings, silences]).toEqual([[], 0]);
   expect([c.notes(), c.lastNotes(), c.cues()]).toEqual([[], [], []]);
-  expect(c.compact()).toContain(TULIPS);
-  expect(c.compact()).not.toMatch(/not have heard/u);
+  // That is no more than likely, so nothing states it as a fact either.
+  expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+});
+
+test("one that she told in part after a note is told of once more before it is let go", async () => {
+  // She read that it was open, or it was brought up in a silence. Then she told two of three things.
+  for (const isInSilence of [false, true]) {
+    let isTold = false;
+    const c = await call(() => (isTold ? "likely_told" : "awaited"));
+    await c.result(TULIPS, 1_000);
+    c.owner(2_000, 3_000, "So.");
+    await (isInSilence ? longSilence() : turnEnds());
+    expect([c.notes(), c.cues()].map(({ length }) => length)).toEqual([1, isInSilence ? 1 : 0]);
+    isTold = true;
+    c.she(30_000, 31_000, "Most of it.");
+    await turnEnds();
+    await c.talk(8, 32_000);
+    expect(c.lastNotes()).toEqual([]);
+    await c.talk(8, 48_000);
+    expect(c.lastNotes()).toEqual([expect.stringContaining(TULIPS)]);
+    expect(c.notes()).toHaveLength(1);
+  }
+});
+
+test("what was unclear once is not a fact later, and she reads it once", async () => {
+  const readings = ["awaited", "unclear", "awaited", "awaited", "awaited"] as const;
+  let asked = 0;
+  const c = await call(() => readings[asked++]);
+  await c.result(TULIPS, 1_000);
+  c.owner(2_000, 3_000, "So.");
+  await turnEnds();
+  expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([1, 0]);
+  // She tells a part of it, which she has not read of yet. The next reading is surer again.
+  for (const at of [6_000, 10_000, 14_000]) {
+    c.owner(at, at + 1_000, "And now?");
+    await turnEnds();
+    expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([1, 1]);
+  }
+  expect(asked).toBe(2);
+  // A silence brings it up once, and does not state it as a fact either.
+  await longSilence();
+  await longSilence();
+  expect(c.cues()).toEqual([]);
+  expect(c.contents("commentary").slice(1)).toEqual([expect.stringMatching(/may not have heard/u)]);
 });
 
 test("the judge can still find that she has told it, or she reads once that it may be open", async () => {
@@ -1074,10 +1121,10 @@ test("she reads as a fact only what is sure, and of the rest that they may not h
   await turnEnds();
   expect(c.notes()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
   expect(c.lastNotes()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
-  // It is as open as the other one, and is brought up as well.
+  // One note is enough for it.
   c.owner(6_000, 7_000, "And now?");
   await turnEnds();
-  expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([2, 2]);
+  expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([2, 1]);
 });
 
 test("a silence brings up what is sure and what is not with one cue", async () => {

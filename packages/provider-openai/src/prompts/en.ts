@@ -85,7 +85,7 @@ export type FunctionOutputPrompts = {
   readonly lastPart: (parts: number, text: string) => string;
   readonly cameWhileTalking: (about: string) => string;
   readonly notHeardYet: (about: string) => string;
-  /** The conversation no longer shows whether she told it. */
+  /** Nothing shows for certain whether she told it, or all of it. */
   readonly maybeNotHeard: (about: string) => string;
   /** Stands for a long result that she has read, by what was asked for. */
   readonly startOfResult: (start: string, request?: string) => string;
@@ -553,7 +553,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cameWhileTalking: (about) => `This reached you while they were still talking: “${about}”`,
     notHeardYet: (about) =>
       `As far as this call shows, they have not heard this from you yet: “${about}”`,
-    maybeNotHeard: (about) => `They may not have heard this from you: “${about}”`,
+    maybeNotHeard: (about) => `They may not have heard this from you, or not all of it: “${about}”`,
     startOfResult: (start, request) =>
       `${request ? `About “${request}”: ` : ""}${start}… (This is only its start. You have already read all of it.)`,
     completedAlreadyHeard:
