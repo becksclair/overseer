@@ -3,12 +3,15 @@
  * request, so what the owner writes meanwhile ends it and runs at once. Real sockets against the
  * real daemon, with scripted models and a made-up plugin that counts what reached it.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { BrainOperatorManager } from "@overseer/brain-operator";
+import type { OperatorContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
-import { enrollPhone, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
-import { openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -34,12 +37,28 @@ const WAITS: Step = (request) => [
   { targets: [[...request.matchAll(/agentId\W+(ag_\w+)/gu)].at(-1)![1]] },
 ];
 
+/** The provider names each call. */
+class Calls extends FakePhoneRealtime {
+  next = "rtc_mac";
+  override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
+    const call = await super.createCall(input);
+    return input.voiceSessionId === "mac" ? { ...call, providerSessionId: this.next } : call;
+  }
+  override isCallActive(input: { voiceSessionId: string; providerSessionId: string }) {
+    return input.voiceSessionId === "mac"
+      ? this.active.has("mac") && input.providerSessionId === this.next
+      : super.isCallActive(input);
+  }
+}
+
 async function conversation(
   judge: () => Promise<"partial" | "complete"> = async () => "partial",
   isAlways = false,
 ) {
   let isJudged = false;
+  const realtime = new Calls();
   const work = await startTypedWork({
+    openAiRealtime: realtime,
     // Unless it is always so, only the first request is found to lack something.
     judgeReply: async ({ asked }) => {
       if ((isJudged && !isAlways) || asked[0] !== "Show me the message for Ana") return "complete";
@@ -112,11 +131,24 @@ async function conversation(
             : [],
         ),
     onCall: {
-      start: () => openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" }),
-      say: (name: "steer_operator" | "delegate_to_operator", instruction: string) =>
+      async start(providerSessionId = "rtc_mac") {
+        realtime.next = providerSessionId;
+        await openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
+      },
+      async hangUp() {
+        const { epoch: connectionEpoch } = desk.socket;
+        expect(
+          (await openAiCall(runtime, "DELETE", { sessionId: "mac", connectionEpoch })).ok,
+        ).toBe(true);
+      },
+      say: (
+        name: "steer_operator" | "delegate_to_operator",
+        instruction: string,
+        sessionId = "mac",
+      ) =>
         runtime.handleOpenAiFunctionCall({
-          voiceSessionId: "mac",
-          providerSessionId: "rtc_mac",
+          voiceSessionId: sessionId,
+          providerSessionId: `rtc_${sessionId}`,
           providerCallId: instruction,
           name,
           instruction,
@@ -125,6 +157,32 @@ async function conversation(
   };
   return at;
 }
+
+/** Keeps her at work after she was told to stop, until the returned function runs. */
+const holdStops = () => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  let isStopping = false;
+  for (const name of ["create", "bind"] as const) {
+    const open = BrainOperatorManager.prototype[name] as (...args: unknown[]) => Promise<unknown>;
+    const spy = spyOn(BrainOperatorManager.prototype, name).mockImplementation(async function (
+      this: BrainOperatorManager,
+      ...args: unknown[]
+    ) {
+      const operator = (await open.apply(this, args)) as OperatorContract;
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = async (action, context) => {
+        if (action.kind === "abort") {
+          isStopping = true;
+          await promise;
+        }
+        return dispatch(action, context);
+      };
+      return operator;
+    });
+    onCleanup(() => spy.mockRestore());
+  }
+  return { isStopping: () => isStopping, letGo: resolve };
+};
 
 describe("a message of the owner while the check waits at a card", () => {
   test.each([
@@ -469,6 +527,30 @@ describe("the owner stops it themself", () => {
 });
 
 describe("on a call", () => {
+  test.each(["stays", "hangs up", "hangs up and calls again"] as const)(
+    "a new request is taken up with its tools if the owner %s while the check lets go",
+    async (then) => {
+      const stop = holdStops();
+      const at = await conversation();
+      await at.onCall.start();
+      at.follow([ASKS, () => (void at.keepBusy(), LIST)]);
+      await at.onCall.say("delegate_to_operator", "Show me the message for Ana");
+      await until(() => at.asked().some((text) => text.includes(CHECK)));
+
+      const asked = at.onCall.say("delegate_to_operator", "Delete the reminder");
+      await until(stop.isStopping);
+      if (then !== "stays") await at.onCall.hangUp();
+      if (then === "hangs up and calls again") await at.onCall.start("rtc_next");
+      stop.letGo();
+      await asked;
+      const taken = () => at.requests.find(({ text }) => text.includes("Delete the reminder"));
+      await until(() => taken() !== undefined);
+      const request = taken()!;
+      expect(request.tools).toContain("list_reminders");
+      expect(request.tools).toContain("spawn_agent");
+    },
+  );
+
   test("an addition does not wait at the card", async () => {
     const at = await conversation();
     await at.onCall.start();

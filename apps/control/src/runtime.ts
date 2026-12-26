@@ -12308,12 +12308,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+    let isLastWords = call.afterHangUp;
     if (call.name === "delegate_to_operator" && isPrivateConversation(call.voiceSessionId)) {
-      if (!call.afterHangUp) assertOpenAiCall(call);
-      await makeWayForCall();
+      if (!isLastWords) assertOpenAiCall(call);
+      if (isOwnCheck(slot.task)) {
+        await makeWayForCall();
+        // If they hung up meanwhile, this was their last request on that call.
+        if (hungUpCalls.has(call.providerSessionId)) isLastWords = true;
+      }
     }
-    return call.afterHangUp
-      ? handleLastWords(call)
+    return isLastWords
+      ? handleLastWords({ ...call, afterHangUp: true })
       : actOnFunctionCall(call, assertOpenAiCall(call));
   };
 
