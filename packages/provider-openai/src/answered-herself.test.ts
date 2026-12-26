@@ -140,6 +140,28 @@ test("a result that says what she has just said is not given to her to say again
   expect(c.errors).toEqual([]);
 });
 
+test("the log names the request of every result that is with her, spoken or only noted", async () => {
+  for (const [heard, spoken] of [
+    ["told", []],
+    ["awaited", [RESULT]],
+  ] as const) {
+    const events: Record<string, unknown>[] = [];
+    const c = await asked({ heard: () => heard }, HERS, {
+      onDiagnostic: (event) => void events.push(event),
+    });
+    await handedOver();
+    const named = () => events.filter(({ type }) => type === "call.result_given");
+    expect(named()).toEqual([]);
+    await c.answer({ summary: RESULT });
+    expect(c.spoken()).toEqual([...spoken]);
+    expect(named()).toMatchObject([
+      { delegationId: c.calls[0]!.providerCallId, status: "completed" },
+    ]);
+    // What was in it stays out of this entry.
+    expect(JSON.stringify(named())).not.toContain(RESULT);
+  }
+});
+
 test("what she is still saying when the result comes counts as well", async () => {
   const c = await asked({}, "Let me think.");
   await handedOver();

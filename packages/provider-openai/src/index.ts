@@ -11046,6 +11046,8 @@ export class OpenAiLiveGateway {
       }
       call.results.push(kept);
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
+      // One that is only noted goes out without an ID, so nothing else says whose it was.
+      this.diagnose(call, "call.result_given", { delegationId: id, status: output.status });
     };
     const deliverFailure = (failure: string) => {
       const before = finishedParts && outputPrompts.finishedBefore(finishedParts);

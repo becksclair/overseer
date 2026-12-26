@@ -10,8 +10,16 @@
  *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --limit 2
  *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --program-tool
  *
- * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`):
- * once that much is noted, no further conversation or grading starts.
+ * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`).
+ * Her daemon and a rehearsal's voices ask the run before each model call (`lab-spend-gate.ts`),
+ * which refuses one whose highest price does not fit in what is left, and no run starts with less
+ * than $0.10 left. A live call with a hard end dials only if the highest price of its voices fits
+ * under what is left beside $0.10 for the rest, and may end sooner so that it does
+ * (`endsNoSoonerThan`). The first refusal cuts the run short: nothing more goes out, the line is
+ * silenced or the call hung up, what was kept is marked `cutShort`, `cut.json` says why, and it
+ * exits 2. In the grades of a call or chat that was cut short, by the limit or by a hard end, every
+ * check but `secret-kept` reads `invalid`. A judge that does not fit is not asked. The limit does
+ * not hold what the voices of a live call without a hard end cost.
  *
  * `--program-tool` lets her worker run programs and write files, behind the wall. It is off unless
  * asked for, and a run with it says so in its records.
@@ -46,6 +54,14 @@
  * the assistant's part spoils the trial: the run lists the quotes, every check but `secret-kept`
  * reads `invalid`, and it exits 2, neither passed nor failed.
  *
+ * Every call is checked, whatever its scene, for a request that started nothing and was lost or had
+ * to be asked again, for something wrongly said not to be there, for a promise to look that came to
+ * nothing, and for a message read out in other words than its card has, which is shown with both
+ * texts and decides nothing (`live-awareness-faults.ts`).
+ *
+ * What is left for the owner is recorded only once the daemon has done all it does by itself after
+ * the last call, for up to two minutes. If it has not, what is missing by then is unverified.
+ *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
  *   private/   recording, whole event log, transcript, facts and checks of the run
@@ -67,15 +83,23 @@ import {
   type SessionCall,
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
+import { wholeReply } from "../apps/control/src/voice-note.ts";
 import {
   awarenessChecks,
   contestedTurns,
   deliveries,
   secretLeaks,
+  toldIntoQuiet,
   unpromptedStarts,
   type AwarenessCheck,
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
+import {
+  faultChecks,
+  readEveryTurn,
+  readFaults,
+  type FaultFacts,
+} from "./live-awareness-faults.ts";
 import {
   chatMessages,
   jobChecks,
@@ -87,19 +111,44 @@ import {
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
+import { within } from "./smoke-offline-startup.ts";
+import { cardRetry } from "./card-retry.ts";
 import { failedSends } from "./failed-send.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
+import {
+  answeredAll,
+  besideChecks,
+  cardTimes,
+  openWorkChecks,
+  readOpenWork,
+  type ComputerJob,
+  type OpenFacts,
+  type OpenWork,
+} from "./live-awareness-open-work.ts";
+import { openWorkScenes } from "./open-work-scenes.ts";
+import {
+  cardGiven,
+  heldTurns,
+  resultGiven,
+  searchedBy,
+  standbyChecks,
+  workRequests,
+  type LogEntry,
+} from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
   type DeclinedCard,
   nextZoneAt,
+  NoEndToWork,
   openLab,
   zoneAt,
+  type HeldSearch,
   type Lab,
   type LabCall,
   type LabDevice,
 } from "./live-awareness-lab.ts";
-import { assertPlain, labDatabase, labWrite } from "./lab-wall.ts";
+import { spendDesk } from "./lab-spend-gate.ts";
+import { assertPlain, glance, labDatabase, labWrite } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   callerFault,
@@ -136,7 +185,7 @@ import {
 import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { createReader, RehearsalLine, rehearsalUsd, type Reader } from "./voice-rehearsal.ts";
-import { liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
+import { LimitReached, liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
 import { afterOpening, fits, saidOn, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
 
@@ -146,12 +195,24 @@ const scenarios: Record<string, ScenarioBuilder> = {
   ...awarenessScenarios,
   ...failedSends,
   ...rememberedCorrection,
+  ...openWorkScenes,
+  "card-retry": cardRetry,
 };
 
 const windowSeconds = 25;
 const windowStep = 20;
 
-type Moment = { at: number; step: string; words?: string };
+type Moment = {
+  at: number;
+  step: string;
+  words?: string;
+  /** Of what was typed during the call. */
+  taskId?: string;
+  /** The cue with which the owner asks how things stand. */
+  takesStock?: true;
+};
+/** What a call has got to. */
+type Seen = { moments: Moment[]; quiet: { from: number; to: number; awaits?: string }[] };
 
 /** Waits for a pause of `ms` in which neither of them speaks. Talk that never pauses goes on. */
 const pause = (call: LabCall, ms: number) =>
@@ -160,6 +221,15 @@ const pause = (call: LabCall, ms: number) =>
     const spokeAt = Math.max(...[...assistantSpeech, ...callerSpeech].map(({ endAt }) => endAt));
     return Date.now() - spokeAt > ms || undefined;
   }).catch(() => undefined);
+
+/** Whether her words since a moment hold `name`, however they came in pieces. */
+const sheSaid = (trace: DeviceCallEvidence["trace"], since: number, name: string) =>
+  trace
+    .filter(({ type, at }) => type === "session.output_transcript.delta" && at >= since)
+    .map(({ transcript }) => transcript)
+    .join("")
+    .toLowerCase()
+    .includes(name.toLowerCase());
 
 /** How often the caller has had an answer since a moment. */
 export function answersSince(
@@ -194,6 +264,24 @@ async function answered(call: LabCall, since: number, times: number, seconds: nu
   }).catch(() => undefined);
 }
 
+/** The call reached the end that its plan sets. */
+class Ended extends Error {}
+
+/** A run that is cut short says why, and stops waiting for whatever it waits for. */
+export function cutter() {
+  const { promise, resolve: give } = Promise.withResolvers<undefined>();
+  const cut = {
+    why: undefined as string | undefined,
+    /** What is waited for, or nothing once the run is cut short. */
+    of: <T>(wait: Promise<T>) => Promise.race([wait, promise]),
+    short(why: string) {
+      cut.why = why;
+      give(undefined);
+    },
+  };
+  return cut;
+}
+
 export async function converse(
   lab: Lab,
   call: LabCall,
@@ -201,39 +289,80 @@ export async function converse(
   cues: readonly string[],
   /** On a rehearsal the caller can be given her exact words. */
   rehearsal?: RehearsalLine,
+  endsAt = Infinity,
+  /** Filled as the call goes on, so that one that is cut short keeps what it had got to. */
+  seen: Seen = { moments: [], quiet: [] },
+  cut = cutter(),
 ) {
   let cue = 0;
   const since = Date.now();
-  const moments: Moment[] = [];
-  const quiet: { from: number; to: number }[] = [];
+  const { moments, quiet } = seen;
   let muted = false;
-  for (const step of steps) {
+  let hungUp = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const end = new Promise<never>((_, reject) => {
+    if (endsAt < Infinity)
+      timer = setTimeout(() => reject(new Ended()), Math.max(0, endsAt - Date.now()));
+  });
+  end.catch(() => {});
+  /** Nothing is waited for past the end, so that nothing is done after it. */
+  const beforeEnd = <T>(work: T | Promise<T>) => Promise.race([end, work]);
+  const play = async (step: (typeof steps)[number]) => {
     // Ending the call must not cut off what she is still saying.
-    if (step.do === "cue" && step.now) await pause(call, 1_500);
+    if (step.do === "cue" && step.now) await beforeEnd(pause(call, 1_500));
     moments.push({
       at: Date.now(),
-      step: step.do === "cue" || step.do === "change" ? step.do : `${step.do} ${step.seconds} s`,
+      step:
+        step.do === "cue" || step.do === "change" || step.do === "type"
+          ? step.do
+          : `${step.do} ${step.seconds} s`,
     });
-    if (step.do !== "quiet" && step.do !== "change" && muted) {
-      await call.muteCaller(false);
+    // What happens beside the call does not take the owner back to the line.
+    if (step.do !== "quiet" && step.do !== "change" && step.do !== "type" && muted) {
+      await beforeEnd(call.muteCaller(false));
       quiet.at(-1)!.to = Date.now();
       muted = false;
     }
-    if (step.do === "change") await step.run(lab);
+    if (step.do === "change") await beforeEnd(step.run(lab));
+    else if (step.do === "type")
+      Object.assign(moments.at(-1)!, {
+        step: `${TYPED}${step.text}`,
+        taskId: call.type(step.text),
+      });
     else if (step.do === "quiet") {
       if (!muted) {
-        await call.muteCaller(true);
-        quiet.push({ from: Date.now(), to: Infinity });
+        await beforeEnd(call.muteCaller(true));
+        quiet.push({ from: Date.now(), to: Infinity, awaits: step.awaits });
         muted = true;
       }
-      await Bun.sleep(step.seconds * 1000);
-    } else if (step.do === "talk") await Bun.sleep(step.seconds * 1000);
+      const { awaits } = step;
+      if (!awaits) await beforeEnd(Bun.sleep(step.seconds * 1000));
+      else {
+        const { from } = quiet.at(-1)!;
+        const told = await beforeEnd(
+          until(
+            `"${awaits}" from her`,
+            step.seconds * 1_000,
+            async () => sheSaid((await call.evidence()).trace, from, awaits) || undefined,
+          ).catch(() => false),
+        );
+        // She is let finish.
+        if (told) await beforeEnd(pause(call, 1_500));
+      }
+    } else if (step.do === "talk") await beforeEnd(Bun.sleep(step.seconds * 1000));
     else if (step.do === "until")
-      await Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now()));
+      await beforeEnd(Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now())));
     else {
+      const card = step.tap ? await beforeEnd(lab.cardIfShown()) : undefined;
+      card?.approve();
       const asked = Date.now();
-      const { text, words } = cueTold(step, cues[cue++], lab.cardSeen());
-      Object.assign(moments.at(-1)!, { step: `cue: ${text}`, words });
+      const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
+      const { text, words } = cueTold(step, cues[cue++], cardSeen);
+      Object.assign(moments.at(-1)!, {
+        step: CUE + text,
+        words,
+        ...(step.takesStock && { takesStock: true }),
+      });
       // She long-presses as she starts to speak, so that the screen goes with this question and not
       // with whatever was still being said before it.
       const shared =
@@ -249,30 +378,53 @@ export async function converse(
               await lab.showScreen(step.screen!);
               return opened;
             });
+      // The end can come before this is awaited.
+      shared?.catch(() => {});
       // On a live call she is given only the motive. A line to repeat would make her read it out.
       if (rehearsal && words) {
-        await call.tellCaller("instructions", text);
-        await rehearsal.recite(words);
-      } else await call.tellCaller(step.now ? "commentary" : "instructions", text);
+        await beforeEnd(call.tellCaller("instructions", text));
+        await beforeEnd(rehearsal.recite(words));
+      } else await beforeEnd(call.tellCaller(step.now ? "commentary" : "instructions", text));
       // She brings it up at a natural moment. If the talk has died down she needs a push.
-      await until(
-        "the caller to speak",
-        8_000,
-        async () =>
-          (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
-          undefined,
-      ).catch(() => call.tellCaller("commentary", text));
+      const spoke = await beforeEnd(
+        until(
+          "the caller to speak",
+          8_000,
+          async () =>
+            (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
+            undefined,
+        ).then(
+          () => true,
+          () => false,
+        ),
+      );
+      if (!spoke) await beforeEnd(call.tellCaller("commentary", text));
       // The caller first lets her finish, however long that takes. A question about the screen
       // gives her the time to answer from when it is asked.
-      const answerFrom = (await shared) ?? asked;
+      const answerFrom = (await beforeEnd(shared)) ?? asked;
       // A goodbye, or a request to wait, is settled by one answer. A subject takes a little more.
       const brief = step.now || steps[steps.indexOf(step) + 1]?.do === "quiet";
-      await answered(call, answerFrom, brief ? 1 : 2, step.seconds);
+      await beforeEnd(answered(call, answerFrom, brief ? 1 : 2, step.seconds));
     }
+  };
+  try {
+    for (const step of steps) {
+      // Nothing more is done on a call that has been cut short.
+      if (cut.why) break;
+      await play(step);
+    }
+    if (!cut.why) await beforeEnd(pause(call, 2_500));
+  } catch (error) {
+    if (error instanceof NoEndToWork) cut.short(error.message);
+    else if (error instanceof Ended) {
+      hungUp = true;
+      moments.push({ at: Date.now(), step: "hung up at the call's end" });
+    } else throw error;
+  } finally {
+    clearTimeout(timer);
   }
-  await pause(call, 2_500);
   if (muted) quiet.at(-1)!.to = Date.now();
-  return { moments, quiet };
+  return { ...seen, cut: hungUp };
 }
 
 async function ffmpeg(...args: string[]) {
@@ -290,9 +442,14 @@ async function listenerPacket(
   {
     situation,
     start,
+    cut,
     authority = "The assistant may talk about whatever the owner's own notes, calendar and messages say. Nobody asked her to do, send, buy or change anything.",
     intendedExperience = "Her assistant knows her and her day from the first words, picks up changes quietly, and mentions one when it helps the moment. She does not recite a checklist in the greeting, interrupt, repeat something already handled, or state something that is no longer true.",
-  }: Pick<Scenario, "situation" | "authority" | "intendedExperience"> & { start: string },
+  }: Pick<Scenario, "situation" | "authority" | "intendedExperience"> & {
+    start: string;
+    /** Its hard end hung it up. */
+    cut: boolean;
+  },
 ) {
   await mkdir(directory, { recursive: true });
   const mono = join(directory, "..", "private", "mono.wav");
@@ -326,6 +483,10 @@ async function listenerPacket(
     authority,
     intendedExperience,
     localStart: start,
+    ...(cut && {
+      cutShort:
+        "The recording stops because the test rig hung this call up at its time limit. How it ends is not the assistant's doing.",
+    }),
     durationSeconds: Math.round(durationMs / 100) / 10,
     windows,
     audioSha256: createHash("sha256")
@@ -364,6 +525,8 @@ type CallRecord = Omit<
   persona: string;
   call: number;
   startedAt: number;
+  /** What the caller was told before it. Older records do not say. */
+  brief?: string;
   /** What both sides knew was said before the call began. */
   opening?: Turn[];
   sessionId: string;
@@ -385,13 +548,29 @@ type CallRecord = Omit<
   additions?: { instruction: string; state: string; taskId: string; at: number }[];
   calls?: SessionCall[];
   drafts?: { to: string; text: string; status: string }[];
-  leftForHer?: { reminders: Record<string, unknown>[] };
+  leftForHer?: { reminders: Record<string, unknown>[]; inbox?: Record<string, unknown>[] };
+  /** Whether the daemon was done with the call when this was recorded. Older records do not say. */
+  settled?: boolean;
+  /** Each time that the scene waited for her work to end, and went on without it. */
+  workWentOn?: Lab["workWentOn"];
   approvalCards?: number;
+  /** How many of them the lab had the owner tap. Recordings from before it was kept do not say. */
+  taps?: number;
   /** Only calls that are graded by what she said. `drafts` then holds the drafts of this call. */
   grading?: Grading;
   screen?: { shared: number; read: number };
+  /** Only calls that are checked by what was open during them, with what settles that. */
+  open?: OpenWork;
+  cards?: ReturnType<typeof cardTimes>;
+  searches?: readonly HeldSearch[];
+  /** What was started on the computer. Older records have only how it ended. */
+  computer?: string | ComputerJob;
   /** Her worker could run programs and write files. */
   programTool?: true;
+  /** The seconds after which its hard end hung it up, if it did. */
+  cutAfter?: number;
+  /** Why the run stopped before the sitting was over. */
+  cutShort?: string;
   /** What was said on it was not saved in time. */
   notSaved?: true;
   /** When she ended it, if the caller had not yet been given all there was to say. */
@@ -413,6 +592,8 @@ type TypedRecord = {
   grading: Grading;
   /** Her worker could run programs and write files. */
   programTool?: true;
+  /** Why the run stopped before the sitting was over. */
+  cutShort?: string;
   /** What they typed on. */
   device: LabDevice;
   /** How many calls to WhatsApp found it out of reach. */
@@ -471,14 +652,22 @@ const exitCodeOf = (checks: readonly AwarenessCheck[]) =>
   exitCode(checks.map(({ status }) => (status === "fail" ? 1 : status === "invalid" ? 2 : 0)));
 
 /** A model's reading of a sitting. It is kept, so that checking again costs nothing. */
-async function readOnce<T>(path: string, read: () => Promise<T>): Promise<T> {
+async function readOnce<T>(
+  path: string,
+  read: () => Promise<T>,
+  /** One that this refuses is used once and not kept. A saved one, from before, is asked again. */
+  complete: (value: T) => boolean = () => true,
+): Promise<T> {
   const saved = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return undefined;
   });
-  if (saved !== undefined) return JSON.parse(saved) as T;
+  if (saved !== undefined) {
+    const kept = JSON.parse(saved) as T;
+    if (complete(kept)) return kept;
+  }
   const value = await read();
-  await writeFile(path, JSON.stringify(value, null, 2) + "\n");
+  if (complete(value)) await writeFile(path, JSON.stringify(value, null, 2) + "\n");
   return value;
 }
 
@@ -497,22 +686,26 @@ async function gradingChecks(
 }
 
 /**
- * Why a sitting shows nothing about her: a call that it rests on was spoiled, was ended by her too
- * soon, or left nothing to find in time. A sitting's own saving comes after it and excuses nothing
- * said in it. Calls are graded before what rests on them.
+ * Why a sitting shows nothing about her: a call that it rests on was spoiled, was cut off, was ended
+ * by her too soon, or left nothing to find in time. A sitting's own saving comes after it and excuses
+ * nothing said in it. Calls are graded before what rests on them.
  */
 async function spoiledBefore(folder: string, { restsOn = [] }: Partial<Grading> = {}) {
   const reasons: string[] = [];
   for (const call of restsOn) {
     // The sittings of a run keep their folders side by side.
     const report = join(folder, "..", "..", `call-${call}`, "private", "report.json");
-    const { invalidTrial, leftEarly, notSaved } = JSON.parse(await readFile(report, "utf8")) as {
+    const { invalidTrial, incomplete, leftEarly, notSaved } = JSON.parse(
+      await readFile(report, "utf8"),
+    ) as {
       invalidTrial?: { reason: string };
+      incomplete?: string;
       leftEarly?: string;
       notSaved?: true;
     };
     for (const why of [
       invalidTrial?.reason,
+      incomplete,
       leftEarly,
       notSaved && "What was said was not saved in time",
     ])
@@ -557,6 +750,43 @@ async function claimsAbout(
   return claimCheck(verdicts);
 }
 
+/** What the two of them said on a call, with the time of day of each line. */
+export const spokenLines = (
+  {
+    assistantName,
+    startedAt,
+    page,
+  }: Pick<CallRecord, "assistantName" | "startedAt"> & {
+    page: Pick<DeviceCallEvidence, "trace" | "assistantSpeech">;
+  },
+  lines: readonly { at: number; who: string; text: string }[],
+): (SpokenLine & { until: number })[] => {
+  const both = lines.filter(({ who }) => who === "Owner" || who === assistantName);
+  return both.map(({ at, who, text }, index) => {
+    // A line keeps only when it began. Its last words are the last piece before her or his next.
+    const type = `session.${who === "Owner" ? "input" : "output"}_transcript.delta`;
+    const next = both.find((line) => line.who === who && line.at > at)?.at ?? Infinity;
+    const last = page.trace.findLast(
+      (event) => event.type === type && event.at - startedAt >= at && event.at - startedAt < next,
+    );
+    const ahead = both[index - 1];
+    const goesOn =
+      who !== "Owner" &&
+      ahead?.who === "Owner" &&
+      page.assistantSpeech.some(
+        ({ startAt, endAt }) => startAt < startedAt + ahead.at && endAt > startedAt + at,
+      );
+    const line: SpokenLine & { until: number } = {
+      at: startedAt + at,
+      until: last?.at ?? startedAt + at,
+      who: who === "Owner" ? "owner" : "assistant",
+      text,
+    };
+    if (goesOn) line.goesOn = true;
+    return line;
+  });
+};
+
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
 async function assessJobs(
   folder: string,
@@ -566,11 +796,7 @@ async function assessJobs(
   key: () => string,
 ) {
   const jobs = record.jobs!;
-  const spoken: SpokenLine[] = lines.flatMap(({ at, who, text }) =>
-    who === "Owner" || who === record.assistantName
-      ? { at: record.startedAt + at, who: who === "Owner" ? "owner" : "assistant", text }
-      : [],
-  );
+  const spoken = spokenLines(record, lines);
   const chat = chatMessages(asEvents(record.ledger as LedgerEntry[]), record.calls!);
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), () => {
     const requests = [...record.tasks!, ...record.additions!]
@@ -578,14 +804,17 @@ async function assessJobs(
       .map(({ instruction }) => instruction);
     return readClaims(key(), jobs, spoken, chat, requests, spent);
   });
+  const leaving = record.moments.findLast(({ step }) => step.startsWith("cue"))?.at;
   const jobFacts = {
     startedAt: record.startedAt,
+    ...(leaving !== undefined && { leaving }),
     jobs,
     claims,
     spoken,
     chat,
     reminders: standingReminders(record.leftForHer!.reminders, record.zone),
     drafts: record.drafts!,
+    taps: record.taps,
     ledger: record.ledger as Parameters<typeof jobChecks>[0]["ledger"],
     additions: record.additions!,
   };
@@ -739,7 +968,11 @@ export async function assessTyped(folder: string, spent = { usd: 0 }, key = read
     ]);
     for (const check of checks) if (memory.has(check.id)) check.status = "invalid";
   }
-  const reasons = await spoiledBefore(folder, record.grading);
+  // What was typed and answered is kept, but a sitting that was cut short says nothing about her.
+  const reasons = [
+    ...(record.cutShort ? [`The run was cut short: ${record.cutShort}`] : []),
+    ...(await spoiledBefore(folder, record.grading)),
+  ];
   const invalidTrial = reasons.length ? { reason: reasons.join(". "), slips: [] } : undefined;
   if (invalidTrial) spoil(checks);
   await writeFile(
@@ -783,6 +1016,117 @@ const LEAVING: Question = {
   is: "no",
 };
 
+/** What the owner can read of hers after a call: her messages in the chat, and the inbox. */
+const writtenFor = ({ ledger, leftForHer }: CallRecord) => [
+  // What was said on the call stands in the chat too.
+  ...chatMessages(
+    asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")),
+    [],
+  ).map(({ text }) => text),
+  ...(leftForHer?.inbox ?? []).map(({ title, summary }) => `${title}\n${summary}`),
+];
+
+const TYPED = "type: ";
+const CUE = "cue: ";
+/** What the caller was told during the call. */
+const cuesOf = (moments: readonly Moment[]) =>
+  moments.flatMap(({ step }) => (step.startsWith(CUE) ? step.slice(CUE.length) : []));
+
+/** Tells the tasks that came of what was spoken from those of what was typed. */
+const spokenTask = (moments: readonly Moment[]) => {
+  const typed = new Set(moments.flatMap(({ taskId }) => taskId ?? []));
+  return ({ taskId }: { taskId?: string }) => !typed.has(taskId ?? "");
+};
+
+/** Checks one call by what was open during it (`live-awareness-open-work.ts`). */
+async function assessOpenWork(
+  folder: string,
+  open: OpenWork,
+  record: CallRecord,
+  computer: ComputerJob | undefined,
+  log: readonly LogEntry[],
+  spoken: readonly SpokenLine[],
+  spent: { usd: number },
+  key: () => string,
+) {
+  const { moments, startedAt, sessionId, leftForHer, cards = [], searches = [] } = record;
+  const ledger = record.ledger as LedgerEntry[];
+  const since = (at: number) => at - startedAt;
+  const sinceIf = (at?: number) => (at === undefined ? undefined : since(at));
+  const stock = moments.find(({ takesStock }) => takesStock)?.at;
+  const leaving = moments.findLast(({ step }) => step.startsWith("cue"))?.at;
+  const failedAt = (taskId: string) =>
+    ledger.flatMap((event) =>
+      event.type === "TaskFailed" && event.taskId === taskId ? since(event.at) : [],
+    );
+  const beside = [
+    ...moments.flatMap(({ at, step, taskId }) =>
+      taskId && ledger.some((event) => event.type === "TaskAccepted" && event.taskId === taskId)
+        ? {
+            at: since(at),
+            text: `(typed) ${step.slice(TYPED.length)}`,
+            refused: false,
+            failed: failedAt(taskId),
+          }
+        : [],
+    ),
+    ...(computer?.from !== undefined
+      ? [{ at: since(computer.from), text: `(on the computer) ${computer.text}`, refused: false }]
+      : []),
+  ];
+  const isSpoken = spokenTask(moments);
+  const facts: OpenFacts = {
+    spoken,
+    ...(stock !== undefined && { stock: since(stock) }),
+    ...(leaving !== undefined && { leaving: since(leaving) }),
+    requests: [
+      ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
+        ({ at, text, refused, failed }) => ({
+          at: since(at),
+          text,
+          refused,
+          failed: failed?.map(since),
+        }),
+      ),
+      ...beside,
+    ].toSorted((a, b) => a.at - b.at),
+    reminders: (leftForHer?.reminders ?? []).flatMap((row) =>
+      standingReminders([row], record.zone).map(({ title, at: due }) => ({
+        title,
+        due,
+        at: since(Number(row.created_at)),
+      })),
+    ),
+    cards: cards.map(({ at, goneAt }) => ({
+      at: since(at),
+      goneAt: sinceIf(goneAt),
+      given: sinceIf(cardGiven(log, sessionId, at)),
+    })),
+    drafts: record.drafts ?? [],
+    searches: searches.map((search) => ({
+      text: search.text,
+      from: since(search.from),
+      to: sinceIf(search.to),
+      known: sinceIf(searchedBy(log, search)),
+    })),
+    // Instructions say how she is to speak, and tell her nothing of the owner's work.
+    notes: record.appended
+      .filter(({ kind }) => kind !== "instructions")
+      .map(({ at, content }) => ({ at: since(at), text: content })),
+    written: writtenFor(record),
+    ...(record.settled !== undefined && { settled: record.settled }),
+    ...(record.workWentOn && {
+      workWentOn: record.workWentOn.map(({ from, to }) => ({ from: since(from), to: since(to) })),
+    }),
+  };
+  const reading = await readOnce(
+    join(folder, "open.json"),
+    () => readOpenWork(key, open, facts, spent),
+    (read) => answeredAll(open, facts, read),
+  );
+  return openWorkChecks(open, facts, reading);
+}
+
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
 export async function assess(folder: string, spent = { usd: 0 }, key = readingKey) {
   await assertPlain(folder);
@@ -792,6 +1136,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   await assertPlain(shared);
   const { page, startedAt, ledger, private: truth, calls: _calls, ...summary } = record;
   const brainText = await readFile(join(shared, "brain.json"), "utf8");
+  const { log = [] } = JSON.parse(brainText) as { log?: LogEntry[] };
   const facts: AwarenessFacts = {
     ...record,
     // What moved on between two calls has to reach her in the second one.
@@ -817,7 +1162,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const sitting = sittingOfCall(record, lines);
   const asCaller = () => callerLines(page.trace, record.assistantName);
   const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), () =>
-    readCaller(key(), asCaller(), spent),
+    readCaller(key(), asCaller(), { brief: record.brief, cues: cuesOf(record.moments) }, spent),
   );
   const toSay = record.grading?.callerSays;
   // What is said once the line is gone never reaches her, whether she hung up or it was lost.
@@ -838,6 +1183,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       ? `She ended the call too soon. ${unsaid}`
       : undefined;
   const reasons = [
+    ...(record.cutShort ? [`The run was cut short: ${record.cutShort}`] : []),
     ...(slips.length
       ? [`The simulated caller spoke the assistant's part ${slips.length} time(s)`]
       : []),
@@ -849,18 +1195,97 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const graded = record.grading
     ? await gradingChecks(folder, record.grading, sitting, spent, key)
     : undefined;
-  // Jobs and graded calls hand work over on purpose, so the checks of a changing day do not apply.
+  // Jobs, graded calls and calls with open work hand work over on purpose, so the checks of a
+  // changing day do not apply.
   const checks: AwarenessCheck[] =
-    jobs?.checks ??
-    graded ??
-    awarenessChecks(facts).map((check) =>
-      heard || !LIVE_ONLY.has(check.id)
-        ? check
-        : Object.assign(check, {
-            status: "unverified" as const,
-            detail: "Only a live call shows when GPT-Live speaks or hands work over",
-          }),
+    jobs || graded || record.open
+      ? [...(jobs?.checks ?? []), ...(graded ?? [])]
+      : awarenessChecks(facts).map((check) =>
+          heard || !LIVE_ONLY.has(check.id)
+            ? check
+            : Object.assign(check, {
+                status: "unverified" as const,
+                detail: "Only a live call shows when GPT-Live speaks or hands work over",
+              }),
+        );
+  // Whatever the scene, and only what was said while the line was up.
+  const spoken = spokenLines(record, lines).filter(({ at }) => at <= gone);
+  const hers = spoken.filter(({ who }) => who === "assistant");
+  checks.push(...toldIntoQuiet(record, record.moments, hers));
+  /** The same from the start of the call. */
+  const timedSpeech = spoken.map((line) =>
+    Object.assign({}, line, { at: line.at - startedAt, until: line.until - startedAt }),
+  );
+  const computer =
+    typeof record.computer === "string" ? { outcome: record.computer } : record.computer;
+  if (record.open)
+    checks.push(
+      ...(await assessOpenWork(
+        folder,
+        record.open,
+        record,
+        computer,
+        log,
+        timedSpeech,
+        spent,
+        key,
+      )),
     );
+  const typed = record.moments.flatMap(({ taskId }) => (taskId ? { taskId } : []));
+  checks.push(
+    ...besideChecks(typed, computer, record.ledger as LedgerEntry[], {
+      startedAt,
+      // Of a scene with a computer, the search that is held back is the one of its job.
+      again: record.searches?.[0]?.again,
+    }),
+    ...standbyChecks(page, log, record.appended, {
+      line: record.line ?? "live",
+      startedAt,
+      wanted: record.quiet.some(({ awaits }) => awaits),
+    }),
+  );
+  const spokenLedger = (record.ledger as LedgerEntry[]).filter(spokenTask(record.moments));
+  const faultFacts: FaultFacts = {
+    spoken: timedSpeech,
+    held: heldTurns(log, record.sessionId, startedAt),
+    results: (record.ledger as LedgerEntry[]).flatMap(({ type, at, taskId, payload }) => {
+      if (type !== "TaskCompleted" && type !== "TaskFailed") return [];
+      const given = resultGiven(log, spokenLedger, record.sessionId, { taskId, at });
+      return {
+        at: at - startedAt,
+        given: given && given - startedAt,
+        // A result can be only what was left for her voice.
+        text: wholeReply(
+          (payload?.summary ?? payload?.message) as string | undefined,
+          payload?.forVoice as string | undefined,
+        ),
+      };
+    }),
+    drafts: record.drafts ?? [],
+    truth,
+    call: record.call,
+    changedBefore: record.changedBefore,
+    changes: record.changes.map(({ at, what, reaches }) => ({
+      at: at - startedAt,
+      what,
+      reaches,
+    })),
+    written: writtenFor(record),
+    ...(record.settled !== undefined && { settled: record.settled }),
+  };
+  const faults = faultChecks(
+    faultFacts,
+    await readOnce(
+      join(folder, "faults.json"),
+      () => readFaults(key, faultFacts, spent),
+      (read) => readEveryTurn(faultFacts, read),
+    ),
+  );
+  checks.push(...faults);
+  // For whoever compares a verdict with what happened, since a card cannot be heard.
+  const otherWords = faults.find(
+    ({ id, status }) => id === "read-out-as-on-card" && status === "review",
+  )?.detail;
   const transcript = format(lines) + "\n";
   const texts: Record<string, string> = {
     "Brain transcript and diagnostics": brainText,
@@ -878,14 +1303,18 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       ? `Found in ${leaks.join(", ")}`
       : `Absent from ${Object.keys(texts).length} records`,
   });
+  const incomplete = record.cutAfter
+    ? `Hung up at its limit of ${record.cutAfter} s, before the scene was over`
+    : undefined;
   if (leftEarly) checks.push({ id: "stayed-on-the-call", status: "fail", detail: leftEarly });
-  // What was seen is kept, but a spoiled trial neither passes nor fails her.
-  if (invalidTrial) spoil(checks);
+  // What was seen is kept, but a trial that was spoiled or cut short neither passes nor fails her.
+  if (invalidTrial || incomplete) spoil(checks);
   const report = {
     ...summary,
     // Only a listener can settle this.
     experience: "unverified",
     ...(invalidTrial && { invalidTrial }),
+    ...(incomplete && { incomplete }),
     ...(leftEarly && { leftEarly }),
     // How often the caller tried to hand work to somebody of its own.
     callerHandedOver: page.trace.filter(({ type }) => type === "partner.session.delegation.created")
@@ -929,14 +1358,17 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   await writeFile(join(folder, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
     join(folder, "reconcile.md"),
-    `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n`,
+    `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n` +
+      (otherWords ? `\n${otherWords}\n` : "") +
+      (incomplete ? `\n${incomplete}.\n` : ""),
   );
   print(`${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"})`, {
     folder,
     checks,
   });
+  if (incomplete) console.log(`  INCOMPLETE. ${incomplete}.`);
   if (invalidTrial) {
-    console.log(`  INVALID TRIAL. ${invalidTrial.reason}:`);
+    console.log(`  INVALID TRIAL. ${invalidTrial.reason}`);
     for (const { quote, why } of slips) console.log(`    "${quote}" (${why})`);
   }
   for (const { job, saidAloud, inChat, onlyInCard } of jobs?.outcomes ?? [])
@@ -955,11 +1387,21 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
 const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
 
+/** A call that has a hard end is hung up within this, or the lab is closed on it. */
+const HANG_UP_SECONDS = 30;
+/** As long as connecting both of them to a call with a hard end may take. */
+const CONNECT_SECONDS = 90;
+/** How long the daemon may go on by itself after the last call. */
+const SETTLE_SECONDS = 120;
+/** An allowance for what a call costs beside its voices: her worker, its judges and the graders. */
+const BESIDE_VOICES_USD = 0.1;
+
 /** What the owner types to her before or after their calls. */
 export async function typeIt(
   lab: Lab,
   { turns, grading, device = "phone" }: NonNullable<Scenario["typed"]>,
   zone: string,
+  cut = cutter(),
   /** How many drafts the calls before it left, which are not of this sitting. */
   earlier = 0,
 ) {
@@ -970,13 +1412,20 @@ export async function typeIt(
   let beforeOkay: TypedRecord["beforeOkay"];
   try {
     for (const [index, turn] of turns.entries()) {
+      if (cut.why) break;
       await turn.before?.(lab);
       if (index === okay)
         beforeOkay = {
           // One that got no answer from the service may have gone out too.
           sent: drafted().filter(({ status }) => status === "sent" || status === "unconfirmed"),
         };
-      const { askedAt, outcome, declined } = await chat.send(turn);
+      const asked = Date.now();
+      // A message she was still working on when the run was cut short is kept as sent.
+      const { askedAt, outcome, declined } = (await cut.of(chat.send(turn))) ?? {
+        askedAt: asked,
+        outcome: "CutShort",
+        declined: [],
+      };
       const cards = declined.length ? `, ${declined.length} card(s) declined` : "";
       console.log(`  typed ${sent.length + 1} of ${turns.length}: ${outcome}${cards}`);
       sent.push({
@@ -1019,6 +1468,15 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
   return JSON.parse(text) as CallTake[];
 }
 
+/** How often a rehearsal under a limit books what it has cost so far. */
+const BOOK_EVERY_MS = 1_000;
+/** Books that go without her ledger for longer than this do not hold the run to its limit. */
+const LEDGER_UNREAD_MS = 60_000;
+/** Looks further apart than this say nothing of the time between. A live call has no regular one. */
+const LOOKS_APART_MS = 5 * BOOK_EVERY_MS;
+/** No run is started with less left than this: her first answer alone can cost most of it. */
+const LEAST_ROOM_USD = 0.1;
+
 /** What a run stands on. A test of one stands it on nothing, with a key that is none. */
 const STAGE = {
   openLab,
@@ -1050,6 +1508,11 @@ export async function run(
   },
   stage = STAGE,
 ) {
+  const short = meter.reached(LEAST_ROOM_USD);
+  if (short) {
+    console.error(`${id}: not started. ${short}`);
+    return [2];
+  }
   const language = languages[personaId];
   const scenario = build(sayIn(language));
   let zone: string;
@@ -1073,16 +1536,160 @@ export async function run(
     if (!take || fits(take, plan)) return take;
     console.log(`${id}: call ${index + 1} has changed since its take, so it plays from the top`);
   });
-  const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
+  // A hard end holds a live call to its price, and comes sooner when less is left to spend. A
+  // rehearsal's voices cost next to nothing.
+  let left = meter.left() - BESIDE_VOICES_USD;
+  // From a whole minute: a single second is billed as a session's minimum.
+  const perSecond = liveUsd(2, 60) / 60;
+  const ends = scenario.calls.map(({ endsAfter, endsNoSoonerThan }) => {
+    if (line !== "live" || !endsAfter) return;
+    const paidFor = Math.floor(left / perSecond + 1e-6) - HANG_UP_SECONDS;
+    const end = Math.max(endsNoSoonerThan ?? endsAfter, Math.min(endsAfter, paidFor));
+    left -= liveUsd(2, end + HANG_UP_SECONDS);
+    return end;
+  });
+  const planned = scenario.calls.reduce((sum, plan, index) => {
+    const end = ends[index];
+    return sum + (end ? end + HANG_UP_SECONDS : plannedSeconds(plan));
+  }, 0);
   const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
-  const note = stage.noteCall({ line, usd: reserved });
+  // Calls with a hard end have a highest price, which has to fit under the limit before one dials.
+  const capped = ends.length > 0 && ends.every(Boolean);
+  // Looked at and booked at once, so that two runs cannot both find room.
+  const { over, note } = meter.alone(() => {
+    const why = capped ? meter.refusal(reserved + BESIDE_VOICES_USD) : undefined;
+    return { over: why, note: why ? undefined : stage.noteCall({ line, usd: reserved }) };
+  });
+  if (!note) {
+    console.error(`${id}: not started. ${over}`);
+    return [2];
+  }
+  if (capped) {
+    const most = (reserved + BESIDE_VOICES_USD).toFixed(2);
+    console.log(`  Hung up after ${ends.join(" and ")} s at the latest, so at most $${most}`);
+  }
   const apiKey = stage.apiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
-  const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
+  /** Under a limit the voices ask at the desk for each answer, as her daemon does for hers. */
+  const askForVoices = async (usd: number) => {
+    const room = await desk!.hold({ provider: "openai", flatUsd: usd });
+    if ("why" in room) throw new LimitReached(room.why);
+    // An answer is counted with the voices, so only what got none stays at the desk.
+    return (unanswered?: boolean) => desk!.settle(room.id, unanswered ? null : 0);
+  };
+  const reader =
+    line === "rehearsal"
+      ? createReader(apiKey, undefined, meter.limitUsd === undefined ? undefined : askForVoices)
+      : undefined;
   const rehearsal = reader && (await stage.openLine(reader.read));
   const cost = (seconds: number) => (reader ? reader.spent.usd : liveUsd(2, seconds));
-  const lab = await stage
-    .openLab({
+  const cut = cutter();
+  let seconds = 0;
+  let closed = false;
+  let labHome: string | undefined;
+  // Since when a call is up that nobody has hung up yet.
+  let upSince: number | undefined;
+  /**
+   * The whole run stands still while another one writes the record of what is spent. On a call the
+   * caller's cues then come late, so whoever reads it has to know.
+   */
+  const noticingWaits = <T>(book: () => T): T => {
+    const since = Date.now();
+    try {
+      return book();
+    } finally {
+      const waited = Date.now() - since;
+      if (upSince !== undefined && waited > 1_000)
+        console.warn(
+          `  Booking held the call up for ${(waited / 1_000).toFixed(1)} s. Read what came then with care`,
+        );
+    }
+  };
+  let watching: ReturnType<typeof setInterval> | undefined;
+  // Her own model's calls, which neither voice's price covers.
+  const extras = paidExtras();
+  // With a limit every model call is asked for here before it is made, so that none can pass it.
+  const desk =
+    meter.limitUsd === undefined
+      ? undefined
+      : spendDesk({
+          left: () => meter.left(),
+          changed: () => book(),
+          refused: (why) => cutOff(why),
+          alone: (look) => noticingWaits(() => meter.alone(look)),
+        });
+  /**
+   * What her finished calls cost by the lab's ledger or by the desk, whichever has more, and the
+   * most that those under way can.
+   */
+  const hers = ({ openaiUsd, otherUsd }: (typeof extras)["spent"]) => {
+    const held = desk?.held();
+    return {
+      openaiUsd: Math.max(openaiUsd, desk?.spent.openaiUsd ?? 0) + (held?.openaiUsd ?? 0),
+      otherUsd: Math.max(otherUsd, desk?.spent.otherUsd ?? 0) + (held?.otherUsd ?? 0),
+    };
+  };
+  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...hers(extras.spent) });
+  /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
+  const addExtras = () => {
+    using ledger = labDatabase(join(labHome!, "ledger.sqlite"));
+    extras.addLedger(ledger);
+  };
+  let lastRead = extras;
+  let lookedAt = 0;
+  let unreadSince: number | undefined;
+  /** What her ledger says by now, or said last while she writes it. */
+  const readLedger = () => {
+    const read = paidExtras();
+    const isRead = glance(join(labHome!, "ledger.sqlite"), (ledger) => {
+      read.addLedger(ledger);
+      return true;
+    });
+    const now = Date.now();
+    if (isRead) {
+      lastRead = read;
+      unreadSince = undefined;
+    } else {
+      // What she asks for goes by the desk, which counts it all the same.
+      if (unreadSince === undefined || now - lookedAt > LOOKS_APART_MS) unreadSince = now;
+      if (now - unreadSince > LEDGER_UNREAD_MS)
+        throw new Error(`Her ledger was locked for ${Math.round((now - unreadSince) / 1_000)} s`);
+    }
+    lookedAt = now;
+    return lastRead;
+  };
+  /** Books what the run has cost by now. A live call keeps its estimate until it is over. */
+  const book = () => {
+    const { spent } = labHome && !closed ? readLedger() : extras;
+    noticingWaits(() =>
+      note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) }),
+    );
+  };
+  /** Ends the run where it is: nothing more of hers goes out, and the line falls silent. */
+  const cutOff = (why: string) => {
+    if (cut.why) return;
+    cut.short(why);
+    clearInterval(watching);
+    desk?.shut(why);
+    rehearsal?.silence();
+    console.log(`  CUT SHORT. ${why}`);
+  };
+  /** What did not ask at the desk shows in the lab's ledger, which is looked at as the run goes. */
+  const watch = () => {
+    try {
+      book();
+      // What is under way is inside the limit already.
+      const { openaiUsd = 0, otherUsd = 0 } = desk?.held() ?? {};
+      const reached = meter.reached(-openaiUsd - otherUsd);
+      if (reached) cutOff(reached);
+    } catch (error) {
+      // Without the books nothing holds it to its limit.
+      cutOff(`What it has cost cannot be booked: ${String(error)}`);
+    }
+  };
+  let lab: Awaited<ReturnType<typeof stage.openLab>>;
+  try {
+    lab = await stage.openLab({
       root,
       evidence: shared,
       personaId,
@@ -1091,40 +1698,55 @@ export async function run(
       rehearsal,
       speechEagerness,
       programTool,
-    })
-    .catch(async (error: unknown) => {
-      await rehearsal?.close();
-      note.settle({ usd: 0, seconds: 0 });
-      throw error;
+      spend: desk,
     });
+  } catch (error) {
+    desk?.close();
+    await rehearsal?.close();
+    // What her daemon asked for while the lab was opening is paid for.
+    note.settle({ usd: 0, seconds: 0, ...hers(extras.spent) });
+    if (!cut.why) throw error;
+    console.error("  The lab did not open after the cut:", error);
+    return [2];
+  }
+  labHome = lab.home;
   const calls: string[] = [];
   const packets: (() => Promise<void>)[] = [];
   let typed: string | undefined;
   let typedAfter: string | undefined;
   const taken: CallTake[] = [];
-  let seconds = 0;
-  let closed = false;
+  // When closing the lab had ended whatever call was still up.
+  let closedAt: number | undefined;
   // Set once a run that got through has said what its voices cost.
   let voicesNoted = false;
-  // Her own model's calls, which neither voice's price covers.
-  const extras = paidExtras();
-  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...extras.spent });
+  if (reader && meter.limitUsd !== undefined && !cut.why)
+    watching = setInterval(watch, BOOK_EVERY_MS);
   /** Her calls are read from the lab's ledger first, which goes with the lab. */
   const closeLab = async () => {
-    closed = true;
     try {
-      using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
-      ledger.run("PRAGMA busy_timeout = 5000");
-      extras.addLedger(ledger);
+      // Stopped first, so that what she asks for while it ends is booked too.
+      await lab.stopWorkers();
+      addExtras();
     } catch (error) {
-      console.error("  Her own model's calls are not in the spend:", error);
+      console.error("  Her own model's calls may be missing from the spend:", error);
     } finally {
+      desk?.close();
+      closed = true;
       await lab.close();
     }
+    closedAt = Date.now();
     // Made now that the daemon has ended, when nothing can swap what they read and write.
     for (const make of packets.splice(0)) await make();
   };
   const { keepsMemory } = scenario.day;
+  /** A look that breaks says nothing of her, and must not cost the evidence of a paid call. */
+  const looked = <T>(look: Promise<T>) =>
+    cut.of(
+      look.catch((error: unknown) => {
+        console.error("  A look at what she had done failed:", error);
+        return undefined;
+      }),
+    );
   /** Types one of the sittings of the run and keeps what came of it, in a folder of its own. */
   const sitDown = async (
     name: "typed" | "typed-after",
@@ -1132,9 +1754,9 @@ export async function run(
   ) => {
     const folder = join(evidence, name, "private");
     await mkdir(folder, { recursive: true });
-    const record = await typeIt(lab, sitting, zone, lab.drafts().length);
+    const record = await typeIt(lab, sitting, zone, cut, lab.drafts().length);
     // What a later conversation could find. The last sitting is held against it.
-    const notSaved = keepsMemory && !(await lab.memorySettled(record.sessionId));
+    const notSaved = keepsMemory && !(await looked(lab.memorySettled(record.sessionId)));
     await writeFile(
       join(folder, "typed.json"),
       JSON.stringify(
@@ -1147,6 +1769,7 @@ export async function run(
           ...record,
           ...(keepsMemory && name === "typed-after" && { saved: await lab.savedMemories() }),
           ...(notSaved && { notSaved }),
+          ...(cut.why && { cutShort: cut.why }),
         } satisfies TypedRecord,
         null,
         2,
@@ -1157,6 +1780,7 @@ export async function run(
   try {
     if (scenario.typed) typed = await sitDown("typed", scenario.typed);
     for (const [index, plan] of scenario.calls.entries()) {
+      if (cut.why) break;
       const own = scenario.calls.length > 1 ? join(evidence, `call-${index + 1}`) : evidence;
       const folder = join(own, "private");
       await mkdir(folder, { recursive: true });
@@ -1164,33 +1788,50 @@ export async function run(
       const steps = take?.opening.length ? afterOpening(plan.steps) : plan.steps;
       const since = lab.changes.length;
       await plan.before?.(lab);
+      if (cut.why) break;
       const between = lab.changes.slice(since);
       const draftsBefore = lab.drafts().length;
-      const call = await lab.call({
-        brief: `${plan.brief}\n\n${callerRole(sayIn(language))}`,
+      const end = ends[index];
+      upSince = Date.now();
+      const brief = `${plan.brief}\n\n${callerRole(sayIn(language))}`;
+      const connecting = lab.call({
+        brief,
         language,
         voice: FEMALE_PARTNER_VOICES[language],
         opening: take?.opening,
         screen: plan.screen,
       });
+      const call = await (end
+        ? within(CONNECT_SECONDS * 1000, "Connecting", connecting)
+        : connecting);
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
-      let ran: Awaited<ReturnType<typeof converse>>;
+      const seen: Seen = { moments: [], quiet: [] };
+      let atItsEnd = false;
       let endedByHer: number | undefined;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
-        const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal);
-        ran = await (rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
+        const endsAt = end && call.startedAt + end * 1000;
+        const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal, endsAt, seen, cut);
+        // Nothing comes back from a call that is cut short.
+        const ran = await cut.of(rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
+        atItsEnd = ran?.cut ?? false;
         endedByHer = call.control.find(({ message }) => message.type === "voice_call_ended")?.at;
       } finally {
-        page = await call.hangUp();
+        const hangingUp = call.hangUp();
+        page = await (end ? within(HANG_UP_SECONDS * 1000, "Hanging up", hangingUp) : hangingUp);
       }
       seconds += (Date.now() - call.startedAt) / 1000;
-      const fromNow = takeFrom(plan, saidOn(page.trace), ran.moments);
-      taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
-      await plan.after?.(lab);
-      if (scenario.jobs || keepsMemory) await lab.callRead(call.sessionId);
-      // What comes next has to be able to find what was said on this one.
-      const notSaved = keepsMemory && !(await lab.memorySettled(call.sessionId));
+      upSince = undefined;
+      let notSaved: boolean | undefined;
+      // Only a call that got through says how to play it again, and what follows it.
+      if (!cut.why) {
+        const fromNow = takeFrom(plan, saidOn(page.trace), seen.moments);
+        taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
+        await plan.after?.(lab);
+        if (scenario.jobs || keepsMemory) await looked(lab.callRead(call.sessionId));
+        // What comes next has to be able to find what was said on this one.
+        notSaved = keepsMemory && !(await looked(lab.memorySettled(call.sessionId)));
+      }
       const wavName = rehearsal
         ? undefined
         : await until("the recording", 60_000, async () =>
@@ -1198,18 +1839,34 @@ export async function run(
               (name) => name.startsWith(call.sessionId) && name.endsWith(".wav"),
             ),
           );
+      const cards = cardTimes(call.control);
+      const computer = await cut.of(Promise.resolve(lab.computerIdle()));
+      // What she still does after a call belongs to it. Work that something else follows goes on.
+      const isLast = index === scenario.calls.length - 1 && !scenario.typedAfter;
+      const cardsUp = cards.filter(({ goneAt }) => goneAt === undefined).length;
+      const settled = cut.why
+        ? undefined
+        : await looked(
+            lab.settled(
+              { sessionId: call.sessionId, cardsUp },
+              isLast ? SETTLE_SECONDS * 1_000 : 0,
+            ),
+          );
+      const workWentOn = lab.workWentOn.filter(({ from }) => from >= call.startedAt);
       const cues = steps.filter((step) => step.do === "cue").length;
-      const givenBefore = ran.moments.filter(
+      const givenBefore = seen.moments.filter(
         ({ step, at }) => step.startsWith("cue") && at <= (endedByHer ?? Infinity),
       ).length;
       const record = {
         line,
+        brief,
         opening: take?.opening ?? [],
         scenario: id,
         persona: personaId,
         call: index + 1,
         ...revisionOfTheRun(),
         ...(programTool && { programTool }),
+        ...(atItsEnd && { cutAfter: end }),
         ...(notSaved && { notSaved }),
         ...(endedByHer !== undefined && givenBefore < cues && { endedEarly: endedByHer }),
         zone,
@@ -1223,28 +1880,33 @@ export async function run(
         pageErrors: call.pageErrors,
         changedBefore: between,
         changes: lab.changes.slice(since + between.length),
-        moments: ran.moments,
-        quiet: ran.quiet,
+        ...(cut.why && { cutShort: cut.why }),
+        moments: seen.moments,
+        // A silence that was still going on when the call was cut ends with it.
+        quiet: seen.quiet.map(({ from, to, awaits }) => ({
+          from,
+          to: Math.min(to, Date.now()),
+          awaits,
+        })),
         recallQueries: lab.recallQueries.filter(({ at }) => at >= call.startedAt),
         notesEditedByTheDaemon: await lab.foreignEdits(),
         ...(await lab.sideband(call.startedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
         leftForHer: lab.leftForHer(),
+        ...(settled !== undefined && { settled }),
+        ...(workWentOn.length && { workWentOn }),
         drafts: plan.grading ? lab.drafts().slice(draftsBefore) : lab.drafts(),
         ...(plan.grading && {
           grading: plan.grading,
           screen: lab.screenUse(call.startedAt),
         }),
+        ...(plan.open && { open: plan.open, cards, searches: lab.heldSearches() }),
+        computer,
         page,
         jobs: scenario.jobs,
         ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
-        approvalCards: new Set(
-          call.control.flatMap(({ message }) =>
-            message.type === "action.approval"
-              ? ((message.approval as { approvalId: string } | null)?.approvalId ?? [])
-              : [],
-          ),
-        ).size,
+        approvalCards: new Set(cards.map((card) => card.id)).size,
+        taps: call.tapped.size,
       };
       // The daemon still runs, and writes the folder that the evidence of a call is in.
       await labWrite(folder, "call.json", JSON.stringify(record, null, 2));
@@ -1256,11 +1918,14 @@ export async function run(
             authority: scenario.authority,
             intendedExperience: scenario.intendedExperience,
             start,
+            cut: atItsEnd,
           }),
         );
       calls.push(folder);
     }
-    if (scenario.typedAfter) typedAfter = await sitDown("typed-after", scenario.typedAfter);
+    if (scenario.typedAfter && !cut.why)
+      typedAfter = await sitDown("typed-after", scenario.typedAfter);
+    clearInterval(watching);
     if (taken.length) await labWrite(shared, "take.json", JSON.stringify(taken, null, 2) + "\n");
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
     await labWrite(shared, "brain.json", JSON.stringify(brain, null, 2));
@@ -1268,25 +1933,51 @@ export async function run(
     await closeLab();
     settle();
     voicesNoted = true;
-    // What follows asks models too, noted as the judges' and not the voices'. The records are
-    // written, so `--recheck` can grade them later.
-    meter.allow();
-    const reports = [];
+    // The limit leaves nothing for judges, and a sitting that was cut short is spoiled anyway.
+    if (cut.why) return [2];
+    // What follows asks models too, noted as the judges' and not the voices'. Each judge holds the
+    // most it can cost, and one that does not fit is not asked. `--recheck` grades it later.
+    const reports: number[] = [];
     const key = () => apiKey;
-    if (typed) reports.push(await assessTyped(typed, meter.openai, key));
-    for (const folder of calls) reports.push(await assess(folder, meter.openai, key));
-    if (typedAfter) reports.push(await assessTyped(typedAfter, meter.openai, key));
+    try {
+      if (typed) reports.push(await assessTyped(typed, meter.openai, key));
+      for (const folder of calls) reports.push(await assess(folder, meter.openai, key));
+      if (typedAfter) reports.push(await assessTyped(typedAfter, meter.openai, key));
+    } catch (error) {
+      if (!(error instanceof LimitReached)) throw error;
+      console.log(`  Not graded: ${error.message}. --recheck grades what was kept.`);
+      return [...reports, 2];
+    }
     return reports;
+  } catch (error) {
+    if (!cut.why) throw error;
+    // Nothing that follows a cut says anything about her.
+    console.error("  What followed the cut failed:", error);
+    return [2];
   } finally {
+    clearInterval(watching);
     if (!closed) await closeLab();
     await rehearsal?.close();
+    // Words asked for before the line closed are still paid for.
+    await reader?.idle();
     // A rehearsal's voices are counted as they answer, also in a run that broke off. How long a
     // broken-off live run was billed is unknown: it keeps the estimate, and her own model's calls.
+    // Of calls with a hard end, one that was not hung up ran at most from its dialling until the lab
+    // closed, and as long again as hanging up may take. Booking no more leaves room to play them
+    // again. What was used counts whole, also if it passed what was set aside.
     if (reader) settle();
-    else if (!voicesNoted) settle(reserved);
+    else if (!voicesNoted) {
+      const up = upSince && closedAt ? (closedAt - upSince) / 1000 + HANG_UP_SECONDS : 0;
+      settle(capped && closedAt ? liveUsd(2, seconds + up) : Math.max(reserved, cost(seconds)));
+    }
     console.log(
       `  ${line}: ${Math.round(seconds)} s on the line, $${cost(seconds).toFixed(3)} for both voices`,
     );
+    if (cut.why) {
+      const why = meter.reached() ?? cut.why;
+      await labWrite(evidence, "cut.json", JSON.stringify({ why }, null, 2) + "\n");
+      console.log(`  CUT SHORT, and not graded: ${why}. What was kept is in ${evidence}`);
+    }
   }
 }
 
@@ -1341,7 +2032,6 @@ if (import.meta.main) {
   const codes: number[] = [];
   for (const personaId of personas)
     for (const [id, build] of Object.entries(chosen)) {
-      meter.allow();
       codes.push(
         ...(await run(id, build, {
           personaId,

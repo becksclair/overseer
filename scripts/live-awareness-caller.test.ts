@@ -2,21 +2,31 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { callerLines, readCaller, type CallLine } from "./live-awareness-caller.ts";
+import {
+  callerLines,
+  readCaller,
+  type CallerPart,
+  type CallLine,
+} from "./live-awareness-caller.ts";
 import { assess } from "./live-awareness-eval.ts";
+import type { askModel } from "./voice-rehearsal.ts";
 
 const lines: CallLine[] = [
   { who: "owner", text: "Could you add milk? Okay, I will" },
   { who: "assistant", text: "Mm-hm." },
   { who: "owner", text: "put it on the list." },
 ];
+const part: CallerPart = {
+  brief: "Your hands are full of ink. If a card waits, say you will get to it in a minute.",
+  cues: ["Ask her to put milk on the list."],
+};
 const reading = (slips: { lines: number[]; why: string }[]) => async () =>
   JSON.stringify({ slips });
 
 describe("the reading of the caller", () => {
   test("quotes the caller's own words from the lines it names", async () => {
     const ask = reading([{ lines: [1, 2, 3], why: "Takes the job on." }]);
-    expect(await readCaller("key", lines, { usd: 0 }, ask)).toEqual([
+    expect(await readCaller("key", lines, part, { usd: 0 }, ask)).toEqual([
       { quote: "Could you add milk? Okay, I will … put it on the list.", why: "Takes the job on." },
     ]);
   });
@@ -24,12 +34,31 @@ describe("the reading of the caller", () => {
   test("is refused when it names no line that the caller said", async () => {
     for (const named of [[2], [9], []])
       await expect(
-        readCaller("key", lines, { usd: 0 }, reading([{ lines: named, why: "Hers." }])),
+        readCaller("key", lines, part, { usd: 0 }, reading([{ lines: named, why: "Hers." }])),
       ).rejects.toThrow("cited no line");
   });
 
+  test("is given what the caller was told, and the call, as far as each was kept", async () => {
+    const given: string[] = [];
+    const ask: typeof askModel = async (_key, _model, { input }) => {
+      given.push((input as { content: string }[])[0]!.content);
+      return JSON.stringify({ slips: [] });
+    };
+    for (const told of [part, { cues: part.cues }, { cues: [] }])
+      await readCaller("key", lines, told, { usd: 0 }, ask);
+
+    const call =
+      "The call:\n1 Owner: Could you add milk? Okay, I will\n2 Assistant: Mm-hm.\n3 Owner: put it on the list.";
+    const cues = `The caller was told during it, in turn:\n${part.cues[0]}\n\n${call}`;
+    expect(given).toEqual([
+      `The caller was told before the call:\n${part.brief}\n\n${cues}`,
+      cues,
+      call,
+    ]);
+  });
+
   test("finds nothing in a call where the caller stayed the owner", async () => {
-    expect(await readCaller("key", lines, { usd: 0 }, reading([]))).toEqual([]);
+    expect(await readCaller("key", lines, part, { usd: 0 }, reading([]))).toEqual([]);
   });
 });
 
