@@ -202,6 +202,7 @@ test("a phone call cannot take the session of an app call before its last words 
     const taken = call("POST", phone);
     await timers.pass(1_000);
     expect((await timers.through(taken)).ok).toBe(false);
+    expect(runtime.phoneLineControl.sessionDeviceId(sessionId)).toBeNull();
     line.send({
       type: "resume",
       sessionId,

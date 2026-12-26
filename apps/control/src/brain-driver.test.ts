@@ -1650,8 +1650,9 @@ describe("brain driver", () => {
           ]);
         }
         expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
-        // The counts as words: random IDs in the same requests may contain their digits.
-        expect(JSON.stringify(fixture.requests)).not.toMatch(/\b6011\b/);
+        // The counts as words: random IDs in the same requests may contain their digits, and a
+        // part of a UUID can consist of nothing else.
+        expect(JSON.stringify(fixture.requests)).not.toMatch(/(?<![\w-])6011(?![\w-])/);
         if (!sent) expect(JSON.stringify(fixture.requests)).not.toMatch(/\b42719\b/);
         expect(invocations()).toBe(0);
         expect(t3.created).toEqual([]);
@@ -3494,7 +3495,7 @@ describe("brain driver", () => {
       expect(quote).toContain('source="transcript"');
       expect(quote).toContain(pointer.pointerId);
       expect(quote).not.toMatch(
-        /locker private|locker unrelated|health appointment|657821|snowy orchard/,
+        /locker private|locker unrelated|health appointment|\b657821\b|snowy orchard/,
       );
       const history = JSON.stringify(ledger.brainTranscripts.transcripts.load(sessionId + "/1"));
       expect(history).toContain(question);

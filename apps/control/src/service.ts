@@ -5562,9 +5562,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? authenticated.deviceId
                 : (phoneLineControl.fullLineDeviceId() ?? "admin")
               : undefined;
-          if (phoneLineDeviceId) {
-            phoneLineControl.bindSessionDevice(body.sessionId, phoneLineDeviceId);
-          }
           const allowPhoneCallRecording =
             process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
           const forkPointerId = body.forkPointerId;
