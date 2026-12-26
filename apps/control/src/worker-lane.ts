@@ -48,6 +48,7 @@ type JobRow = {
   send_id: string | null;
   send_text: string | null;
   send_task: string | null;
+  stop_id: string | null;
   delivery_unknown: 0 | 1;
 };
 
@@ -91,6 +92,9 @@ const SWEEP_MS = 30_000;
 
 class LaneClosed extends Error {}
 class StaleInstruction extends Error {}
+const rethrowClosed = (error: unknown): undefined => {
+  if (error instanceof LaneClosed) throw error;
+};
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 
 // Preserve existing job identities when the owner leaves effort at the provider default.
@@ -103,8 +107,17 @@ const jobTarget = (current: CodingWorkerBinding) => ({
   instance_id: current.instanceId,
   model: current.model,
 });
+const stopIdOf = (job: JobRow, part: string) => `overseer-worker:${job.job_id}:cancel:${part}`;
+/** The interrupt of one run. A run ID can be longer than T3 lets a request ID be. */
+const stopOfRun = (job: JobRow, runId: string) =>
+  stopIdOf(job, new Bun.CryptoHasher("sha256").update(runId).digest("hex"));
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
+const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
+/** Whether its run ends because somebody stopped it. */
+const isStopping = (job: JobRow, worker?: CodingWorkerState) =>
+  job.state === "cancelling" ||
+  (!!worker?.running && !!worker.runId && job.stop_id === stopOfRun(job, worker.runId));
 const threadOf = (job: JobRow) =>
   ({ sessionId: job.session_id, kind: "t3_thread", refId: job.thread_id! }) as const;
 function sameTarget(expected: ReturnType<typeof jobTarget>, current: CodingWorkerBinding) {
@@ -230,14 +243,18 @@ export function createCodingWorkerLane(options: {
       }
     }
     // A stopped job is settled; only one still outstanding is handed to T3.
-    if (job.state === "open" || job.state === "cancelling") unreachable(job);
+    if (isOutstanding(job)) unreachable(job);
     return undefined;
   }
   /** Dropping a pending send prevents replay but cannot establish whether T3 received it. */
-  function discardPending(job: JobRow, state: "open" | "manual" | "cancelling") {
+  function discardPending(
+    job: JobRow,
+    state: "open" | "manual" | "cancelling",
+    fields: Partial<JobRow> = {},
+  ) {
     inOneTransaction(database, () => {
       if (job.send_id !== null) dropPendingSend(database, job);
-      update(job.job_id, { state });
+      update(job.job_id, { state, ...fields });
     });
   }
   function tellHandedOff() {
@@ -307,6 +324,8 @@ export function createCodingWorkerLane(options: {
                 send_id: fresh.id,
                 send_text: fresh.text,
                 send_task: fresh.dispatchId,
+                // An earlier stop is not about this.
+                stop_id: null,
               });
             });
         }),
@@ -337,20 +356,26 @@ export function createCodingWorkerLane(options: {
     return outcome;
   }
 
-  /** Interrupts a job. Its thread stays. The owner hears of it unless that was forgotten before. */
+  /** Interrupts a job because somebody asked for just that. Its thread stays. */
   async function stop(job: JobRow): Promise<"stopped" | "stopping" | "manual"> {
-    discardPending(job, "cancelling");
+    // A retry is still the same stop, which T3 does not carry out twice. Any other is a new one.
+    const stopId =
+      job.state === "cancelling"
+        ? (job.stop_id ?? `overseer-worker:${job.job_id}:cancel`)
+        : stopIdOf(job, randomUUID());
+    discardPending(job, "cancelling", { stop_id: stopId });
+    // Whoever stops it knows.
+    forgetCodingEnd(database, job.job_id);
     const current = await binding();
     if (!current) return "stopping";
     if (current === "rejected" || !boundTo(job, current)) {
       unreachable(job);
       return "manual";
     }
-    let worker: CodingWorkerState | undefined;
     try {
-      await settle(host.interrupt(job.thread_id!, `overseer-worker:${job.job_id}:cancel`));
+      await settle(host.interrupt(job.thread_id!, stopId));
       // T3 accepts the request before the run ends; keep retrying until a read shows it settled.
-      worker = await readBound(job);
+      const worker = await readBound(job);
       if (!worker) return row(job.job_id)!.state === "manual" ? "manual" : "stopping";
       if (worker.running) return "stopping";
     } catch (error) {
@@ -363,20 +388,47 @@ export function createCodingWorkerLane(options: {
       return "stopping";
     }
     update(job.job_id, { state: "stopped" });
-    if (awaitsCodingEnd(database, job.job_id)) {
-      const status = STOPPED_WITH_REQUEST;
-      saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, { ...worker, status });
-      options.onEnded?.(job.session_id);
-    }
     return "stopped";
   }
 
-  /** Whether a job has to end with its request: it is still at that, and not at what the owner told it. */
-  async function endsWithRequest(job: JobRow): Promise<boolean> {
-    const threadId = job.thread_id!;
-    if (!isStoppedWithRequest(database, { ...job, thread_id: threadId })) return false;
+  /**
+   * Interrupts what a job still does for requests that the owner has stopped. That is the run it is
+   * at now. Once that one is over, or the owner has written in the thread, it is left alone.
+   */
+  async function interruptForRequest(job: JobRow): Promise<void> {
+    const started = { ...job, thread_id: job.thread_id! };
     const worker = await readBound(job);
-    return !!worker?.running && !(await settle(host.hasOwnerMessage(threadId)));
+    if (!worker?.running || !worker.runId) return;
+    const stopId = stopOfRun(job, worker.runId);
+    if (job.stop_id !== null && job.stop_id !== stopId) return;
+    const commit = () => {
+      if (disposed) throw new LaneClosed();
+      inOneTransaction(database, () => {
+        // It runs, so it got its task, even if T3 never confirmed that.
+        awaitCodingEnd(database, started);
+        update(job.job_id, { stop_id: stopId });
+      });
+    };
+    await settle(host.interrupt(started.thread_id, stopId, { runId: worker.runId, commit }));
+  }
+
+  /** Saves how the job's run ended, if it has, for an owner who still has to hear of it. */
+  async function settleEnd(jobId: string, isStopped: boolean): Promise<void> {
+    const job = row(jobId)!;
+    const isAwaited = awaitsCodingEnd(database, jobId);
+    if (!isAwaited && !isStopped) return;
+    const worker = await readBound(job);
+    if (!worker || worker.running || worker.status === "idle") return;
+    const wasCutOff =
+      worker.status === "interrupted" &&
+      worker.runId !== undefined &&
+      job.stop_id === stopOfRun(job, worker.runId);
+    const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
+    inOneTransaction(database, () => {
+      if (isStopped) update(jobId, { state: "stopped" });
+      if (isAwaited) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
+    });
+    if (isAwaited) options.onEnded?.(job.session_id);
   }
 
   /** Settles what a restart, an outage or a reset left open. */
@@ -384,23 +436,16 @@ export function createCodingWorkerLane(options: {
     // A launch whose receipt never arrived has no task; its thread, if any, stays idle.
     if (job.state === "launching")
       return update(job.job_id, { state: "stopped", send_id: null, send_text: null });
-    // Whoever cleared the conversation is not told.
-    if (!isCurrent(job)) forgetCodingEnd(database, job.job_id);
     if (job.state === "cancelling" || !isCurrent(job)) {
       await stop(job);
       return;
     }
     if (offered && !boundTo(job, offered)) return unreachable(job);
-    if (await endsWithRequest(job)) {
-      await stop(job);
-      return;
-    }
+    const isStopped = isStoppedWithRequest(database, { ...job, thread_id: job.thread_id! });
+    if (isStopped) await interruptForRequest(job);
     // T3 knows the run of an instruction as soon as it has it, so one that is settled has ended.
-    if ((await deliver(job)) !== "sent" || !awaitsCodingEnd(database, job.job_id)) return;
-    const worker = await readBound(job);
-    if (!worker || worker.running || worker.status === "idle") return;
-    saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, worker);
-    options.onEnded?.(job.session_id);
+    else if ((await deliver(job)) !== "sent") return;
+    await settleEnd(job.job_id, isStopped);
   }
 
   const outstanding = "FROM coding_worker_jobs WHERE state IN ('launching', 'open', 'cancelling')";
@@ -703,9 +748,7 @@ export function createCodingWorkerLane(options: {
             job = row(job.job_id)!;
             const worker =
               job.stock_full_access && job.state !== "manual"
-                ? await readBound(job, mayAct).catch((error: unknown) => {
-                    if (error instanceof LaneClosed) throw error;
-                  })
+                ? await readBound(job, mayAct).catch(rethrowClosed)
                 : undefined;
             if (!mayAct()) return denied("Tool binding is no longer active");
             job = row(job.job_id)!;
@@ -714,7 +757,7 @@ export function createCodingWorkerLane(options: {
               source: "coding-worker",
               data: {
                 ...worker,
-                job: job.state === "cancelling" ? "stopping" : job.state,
+                job: isStopping(job, worker) ? "stopping" : job.state,
                 ...(job.send_id ? { lastInstruction: "unconfirmed" } : {}),
                 ...(job.delivery_unknown ? { earlierInstruction: "unknown" } : {}),
               },
@@ -744,8 +787,6 @@ export function createCodingWorkerLane(options: {
             if (!job || job.state === "launching") return denied("No such coding job");
             if (job.state === "stopped" || job.state === "manual")
               return { kind: "result", status: job.state };
-            // Whoever stops it knows.
-            forgetCodingEnd(database, job.job_id);
             return { kind: "result", status: await stop(job) };
           }
         }

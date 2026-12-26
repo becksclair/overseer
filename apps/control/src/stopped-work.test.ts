@@ -561,7 +561,7 @@ test("the coding job that a request started is stopped with it", async () => {
     codingWorkers: codingLane(ledger, jobs, async () => {
       // It runs until it is stopped.
       hasEnded ||= jobs.includes("stopped");
-      return { status: hasEnded ? "interrupted" : "running", running: !hasEnded };
+      return { status: hasEnded ? "interrupted" : "running", running: !hasEnded, runId: "run-1" };
     }),
   }));
   const release = all.holdAnswers();

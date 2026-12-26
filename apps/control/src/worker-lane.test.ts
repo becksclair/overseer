@@ -94,6 +94,7 @@ function fixture() {
     );
   };
   const calls: unknown[][] = [];
+  const interrupts = new Set<string>();
   const fail: Partial<Record<keyof CodingWorkerHost, "ambiguous" | "definite" | "unreachable">> =
     {};
   /** Runs once inside the named host call, after it is recorded: a racing event. */
@@ -101,6 +102,10 @@ function fixture() {
   const state = {
     binding: workerBinding as CodingWorkerBinding | undefined,
     running: true,
+    /** How many runs its thread has had. Without one, reads do not name it. */
+    run: 0,
+    endedAs: "interrupted",
+    isStopAsked: false,
     /** The worker keeps running after an interrupt request. */
     stuck: false,
     /** They wrote to its thread themselves. */
@@ -131,15 +136,29 @@ function fixture() {
       commit?.();
       await record("send", () => undefined)(threadId, message, requestId);
     },
-    read: record("read", () => ({
-      status: state.running ? "running" : "interrupted",
-      running: state.running,
-      latest: "Working on it",
-    })),
-    hasOwnerMessage: record("hasOwnerMessage", () => state.ownerWrote),
-    interrupt: record("interrupt", () => {
-      if (!state.stuck) state.running = false;
+    read: record("read", () => {
+      if (state.isStopAsked && !state.stuck) {
+        Object.assign(state, { isStopAsked: false, running: false, endedAs: "interrupted" });
+      }
+      return {
+        status: state.running ? "running" : state.endedAs,
+        running: state.running,
+        latest: "Working on it",
+        ...(state.run > 0 && { runId: `run-${state.run}` }),
+      };
     }),
+    async interrupt(threadId, requestId, only) {
+      during.preflight?.();
+      if (only) {
+        const isAtIt = state.running && only.runId === `run-${state.run}`;
+        if (!isAtIt || state.ownerWrote) return;
+        only.commit();
+      }
+      await record("interrupt", () => undefined)(threadId, requestId);
+      // T3 carries out a request once, on what runs then.
+      if (!interrupts.has(requestId)) state.isStopAsked ||= state.running;
+      interrupts.add(requestId);
+    },
   } as CodingWorkerHost;
   const lanes: ReturnType<typeof createCodingWorkerLane>[] = [];
   const lane = async (
@@ -183,10 +202,13 @@ function fixture() {
 }
 
 const call = (toolCallId: string) => ({ toolCallId });
+/** Each stop has an ID of its own. */
+const stopOf = (launchId: string): unknown =>
+  expect.stringMatching(new RegExp(`^${launchId}:cancel:[-\\w]+$`, "u"));
 type Started = { kind: "result"; jobId: string; status: string };
 
 /** The running request that the lane's tools are bound to, as `scope()` names it. */
-function runningRequest(local: ReturnType<typeof fixture>) {
+function runningRequest(local: ReturnType<typeof fixture>, number = 1) {
   const { ledger } = local;
   const { connectionEpoch } = local.scope();
   const commit = (commandId: string, fields: object, on = ledger) =>
@@ -197,22 +219,24 @@ function runningRequest(local: ReturnType<typeof fixture>) {
       connectionEpoch,
       eventId: `event-${commandId}`,
       commandId,
-      taskId: "task-1",
+      taskId: `task-${number}`,
       source: "desktop",
       ingestionPolicy: "eligible",
       createdAt: "2026-12-12T10:00:00.000Z",
       ...fields,
     });
-  commit("dispatch-1", { type: "TaskSteer", payload: { instruction: "Fix it" } });
-  ledger.claimTaskDispatch("dispatch-1");
-  ledger.transitionTaskDispatch("dispatch-1", "dispatching", "active");
-  const cancel = (on = ledger) => commit("cancel-1", { type: "TaskCancel", payload: {} }, on);
+  const dispatch = `dispatch-${number}`;
+  commit(dispatch, { type: "TaskSteer", payload: { instruction: "Fix it" } });
+  ledger.claimTaskDispatch(dispatch);
+  ledger.transitionTaskDispatch(dispatch, "dispatching", "active");
+  const cancel = (on = ledger) =>
+    commit(`cancel-${number}`, { type: "TaskCancel", payload: {} }, on);
   return {
     cancel,
     /** The operator has accepted that, too. */
     stop() {
       cancel();
-      ledger.transitionTaskDispatch("dispatch-1", "active", "cancelled");
+      ledger.transitionTaskDispatch(dispatch, "active", "cancelled");
     },
   };
 }
@@ -395,7 +419,7 @@ test("a job runs under its own ids and only its session generation can reach it"
     status: "stopped",
   });
   expect(local.calls.slice(-2)).toEqual([
-    ["interrupt", "worker-thread", `${launchId}:cancel`],
+    ["interrupt", "worker-thread", stopOf(launchId)],
     ["read", "worker-thread"],
   ]);
   expect(
@@ -822,7 +846,7 @@ test("a lost cancellation response survives restart without replaying the pendin
       kind: "result",
       status: "stopping",
     });
-    const cancel = ["interrupt", "worker-thread", `overseer-worker:${jobId}:cancel`];
+    const cancel = ["interrupt", "worker-thread", stopOf(`overseer-worker:${jobId}`)];
     expect(local.calls.at(-1)).toEqual(cancel);
     lane[Symbol.dispose]();
     local.ledger.close();
@@ -1063,7 +1087,7 @@ test("a reset stops the previous generation's jobs, retrying until T3 confirms",
   expect(local.calls.at(-1)).toEqual([
     "interrupt",
     "worker-thread",
-    `overseer-worker:${jobId}:cancel`,
+    stopOf(`overseer-worker:${jobId}`),
   ]);
   expect(local.outstanding()).toBe(true);
   local.fail.interrupt = undefined;
@@ -1550,6 +1574,33 @@ test("an instruction that waited through the schema 84 upgrade is still sent", a
   }
 });
 
+test("a stop that was under way through the schema 91 upgrade is still the same one", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const { invoke } = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await invoke("delegate_coding", { task: "Fix it" }, call("start"))) as Started;
+  local.fail.interrupt = "ambiguous";
+  await invoke("coding_cancel", { jobId }, call("cancel"));
+  lane[Symbol.dispose]();
+  local.ledger.database.exec(
+    "ALTER TABLE coding_worker_jobs DROP COLUMN stop_id; PRAGMA user_version = 90",
+  );
+  local.ledger.close();
+  delete local.fail.interrupt;
+  const upgraded = new Ledger(local.path);
+  try {
+    await local.lane(upgraded);
+    expect(local.calls.findLast(([name]) => name === "interrupt")).toEqual([
+      "interrupt",
+      "worker-thread",
+      `overseer-worker:${jobId}:cancel`,
+    ]);
+    expect(local.outstanding(upgraded)).toBe(false);
+  } finally {
+    upgraded.close();
+  }
+});
+
 test("a coding thread is hidden from other sessions once any task that instructed it is private", async () => {
   using local = fixture();
   const { ledger } = local;
@@ -1955,6 +2006,7 @@ const waitingEnds = ({ database }: Ledger) =>
 const RUN = `run:thread:delegated-task:${"x".repeat(230)}:ordinal:1`;
 
 const startedFor = async (local: ReturnType<typeof fixture>, from = local.scope()) => {
+  local.state.run = 1;
   const ended: string[] = [];
   const lane = await local.lane(local.ledger, {}, (sessionId) => ended.push(sessionId));
   const tools = (scope: DaemonToolScope) => lane.bind(scope, () => true)!;
@@ -2051,6 +2103,76 @@ describe("a stop of the request that started a job", () => {
       expect(local.outstanding()).toBe(true);
     },
   );
+
+  test.each(["wrote to it", "wrote as the stop went out", "began another run"])(
+    "is not tried again once the owner %s",
+    async (what) => {
+      using local = fixture();
+      const request = runningRequest(local);
+      const { lane } = await startedFor(local);
+      const isFirst = what === "wrote as the stop went out";
+      if (!isFirst) {
+        local.fail.interrupt = "unreachable";
+        request.stop();
+        await lane.afterStop();
+        delete local.fail.interrupt;
+        expect(stopsSent(local)).toBe(1);
+        if (what === "wrote to it") local.state.ownerWrote = true;
+        else local.state.run = 2;
+      } else {
+        local.during.preflight = () => void (local.state.ownerWrote = true);
+        request.stop();
+        await lane.afterStop();
+      }
+      await lane.start();
+      expect(stopsSent(local)).toBe(isFirst ? 0 : 1);
+      expect(local.outstanding()).toBe(true);
+    },
+  );
+
+  test("leaves the result to one that ends just before the stop", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane } = await startedFor(local);
+    local.during.preflight = () =>
+      void Object.assign(local.state, { running: false, endedAs: "completed" });
+    request.stop();
+    await lane.afterStop();
+    expect(stopsSent(local)).toBe(0);
+    expect(savedEnds(local.ledger)).toMatchObject([
+      { summary: expect.stringContaining("The coding job is done.") },
+    ]);
+  });
+
+  test("is told even if T3 never confirmed that the job had its task", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    local.fail.send = "ambiguous";
+    const { lane } = await startedFor(local);
+    request.stop();
+    await lane.afterStop();
+    await lane.start();
+    expect(stopsSent(local)).toBe(1);
+    expect(savedEnds(local.ledger)).toMatchObject([
+      { summary: expect.stringContaining("stopped along with") },
+    ]);
+  });
+
+  test("is told later if that could not be saved at once", async () => {
+    using local = fixture();
+    const { database } = local.ledger;
+    const request = runningRequest(local);
+    const { lane } = await startedFor(local);
+    request.stop();
+    database.run(`CREATE TRIGGER full BEFORE INSERT ON phone_inbox_items
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    await lane.afterStop();
+    expect([local.outstanding(), savedEnds(local.ledger)]).toEqual([true, []]);
+    database.run("DROP TRIGGER full");
+    await lane.start();
+    expect(local.outstanding()).toBe(false);
+    expect(savedEnds(local.ledger)).toHaveLength(1);
+  });
 
   test("stops nothing if that stop was refused", async () => {
     using local = fixture();

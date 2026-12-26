@@ -265,7 +265,6 @@ export class LazyT3OperatorManager {
       launch: async (...args) => current().launch(...args),
       send: async (...args) => current().send(...args),
       read: async (...args) => current().read(...args),
-      hasOwnerMessage: async (...args) => current().hasOwnerMessage(...args),
       interrupt: async (...args) => current().interrupt(...args),
     };
   }

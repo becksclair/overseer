@@ -22,6 +22,12 @@ export type CodingWorkerState = {
   runId?: string;
 };
 
+export type InterruptOnly = {
+  runId: string;
+  /** Runs once nothing but the request itself is left to do. */
+  commit: () => void;
+};
+
 export interface CodingWorkerHost {
   /** The current connection and target, provided T3 still permits the requested mode. */
   binding(): Promise<CodingWorkerBinding | undefined>;
@@ -38,10 +44,12 @@ export interface CodingWorkerHost {
     commit?: () => void,
   ): Promise<void>;
   read(threadId: string): Promise<CodingWorkerState>;
-  /** Whether the owner has written to this thread themselves, in T3 Code. */
-  hasOwnerMessage(threadId: string): Promise<boolean>;
-  /** Asks T3 to stop the thread. Only a later read showing it settled proves it stopped. */
-  interrupt(threadId: string, clientRequestId: string): Promise<void>;
+  /**
+   * Asks T3 to stop the thread. Only a later read showing it settled proves it stopped. With
+   * `only`, nothing is asked if that run is over or the owner has written to the thread themselves,
+   * in T3 Code.
+   */
+  interrupt(threadId: string, clientRequestId: string, only?: InterruptOnly): Promise<void>;
 }
 
 /** The request may have taken effect; reconcile with the same client request id. */
@@ -203,6 +211,39 @@ export function codingWorkerHost(
     return { thread, items };
   }
 
+  /** Whether the owner has written to a thread themselves. What Overseer sends is from an agent. */
+  async function readMessages(threadId: string, isNewestOnly = false) {
+    let beforePosition: number | undefined;
+    for (;;) {
+      const { thread, items, earlierPosition } = await client
+        .call<{
+          thread?: Record<string, unknown>;
+          items?: { type?: string; createdBy?: string }[];
+          earlierPosition?: number | null;
+        }>("t3_thread_read", {
+          threadId,
+          view: "messages",
+          limit: 100,
+          maxCharsPerItem: 1,
+          ...(beforePosition !== undefined && { beforePosition }),
+        })
+        .catch(readFailure);
+      const hasOwner = !!items?.some(
+        (item) => item.type === "user_message" && item.createdBy === "user",
+      );
+      if (
+        hasOwner ||
+        isNewestOnly ||
+        !items?.length ||
+        typeof earlierPosition !== "number" ||
+        // The next page has to be an earlier one.
+        earlierPosition >= (beforePosition ?? Infinity)
+      )
+        return { thread, hasOwner };
+      beforePosition = earlierPosition;
+    }
+  }
+
   return {
     async binding() {
       launchOptions = undefined;
@@ -285,36 +326,15 @@ export function codingWorkerHost(
         ...(isId(thread.latestRunId) && { runId: thread.latestRunId }),
       };
     },
-    async hasOwnerMessage(threadId) {
-      let beforePosition: number | undefined;
-      for (;;) {
-        const { items, earlierPosition } = await client
-          .call<{
-            items?: { type?: string; createdBy?: string }[];
-            earlierPosition?: number | null;
-          }>("t3_thread_read", {
-            threadId,
-            view: "messages",
-            limit: 100,
-            maxCharsPerItem: 1,
-            ...(beforePosition !== undefined && { beforePosition }),
-          })
-          .catch(readFailure);
-        // What Overseer sends is from an agent.
-        if (items?.some((item) => item.type === "user_message" && item.createdBy === "user"))
-          return true;
-        // The next page has to be an earlier one.
-        if (
-          !items?.length ||
-          typeof earlierPosition !== "number" ||
-          earlierPosition >= (beforePosition ?? Infinity)
-        )
-          return false;
-        beforePosition = earlierPosition;
-      }
-    },
-    async interrupt(threadId, clientRequestId) {
+    async interrupt(threadId, clientRequestId, only) {
+      if (only && (await readMessages(threadId)).hasOwner) return;
       await readThread(threadId);
+      if (only) {
+        // T3 stops whatever runs when it gets the request, even if that names an earlier run.
+        const { thread, hasOwner } = await readMessages(threadId, true);
+        if (hasOwner || thread?.activeRunId === null || thread?.latestRunId !== only.runId) return;
+        only.commit();
+      }
       const ack = await client.call("t3_thread_interrupt", {
         threadId,
         clientRequestId,

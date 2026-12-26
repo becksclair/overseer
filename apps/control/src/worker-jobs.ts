@@ -40,13 +40,22 @@ export function migrateCodingWorkerJobs(database: Database): void {
   `);
 }
 
-/** Names the request that wrote a waiting instruction, so that its Cancel can call it off. */
-export function addCodingSendTask(database: Database): void {
-  const marked = database
+const hasJobColumn = (database: Database, column: string): boolean =>
+  database
     .query<{ name: string }, []>("PRAGMA table_info(coding_worker_jobs)")
     .all()
-    .some(({ name }) => name === "send_task");
-  if (!marked) database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN send_task TEXT");
+    .some(({ name }) => name === column);
+
+/** Names the request that wrote a waiting instruction, so that its Cancel can call it off. */
+export function addCodingSendTask(database: Database): void {
+  if (!hasJobColumn(database, "send_task"))
+    database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN send_task TEXT");
+}
+
+/** Keeps the id of the interrupt that is under way, or was last. T3 answers a repeated one only once. */
+export function addCodingStopId(database: Database): void {
+  if (!hasJobColumn(database, "stop_id"))
+    database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN stop_id TEXT");
 }
 
 const IS_OPEN = "state IN ('launching', 'open', 'cancelling')";
@@ -79,8 +88,8 @@ export function openCodingJobs(database: Database, sessionId: string, generation
 }
 
 /**
- * Whether the owner stopped the request that started this job. A job that another request has also
- * written to is that one's work too, so it goes on.
+ * Whether the owner stopped every request that this job has worked for. One that another request
+ * has written to is that one's work too, so it goes on.
  */
 export const isStoppedWithRequest = (
   database: Database,
@@ -88,18 +97,16 @@ export const isStoppedWithRequest = (
 ): boolean =>
   tableExists(database, "work_sources") &&
   database
-    .query(
-      `SELECT 1 FROM work_sources link
-       JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
-       JOIN operator_actions stop ON stop.session_id = task.session_id AND stop.task_id = task.task_id
-       WHERE link.session_id = ?1 AND link.kind = 't3_thread' AND link.ref_id = ?2
-         AND task.state = 'cancelled' AND stop.kind = 'abort' AND stop.state != 'failed'
-         AND NOT EXISTS (SELECT 1 FROM work_sources other
-           WHERE other.session_id = ?1 AND other.kind = 't3_thread' AND other.ref_id = ?2
-             AND other.source != link.source)
-       LIMIT 1`,
+    .query<{ isStopped: 0 | 1 | null }, [string, string]>(
+      `SELECT min(EXISTS (
+         SELECT 1 FROM task_dispatches task JOIN operator_actions stop
+           ON stop.session_id = task.session_id AND stop.task_id = task.task_id
+         WHERE task.session_id = link.session_id AND task.task_id = link.source
+           AND task.state = 'cancelled' AND stop.kind = 'abort' AND stop.state != 'failed')
+       ) AS isStopped FROM work_sources link
+       WHERE link.session_id = ? AND link.kind = 't3_thread' AND link.ref_id = ?`,
     )
-    .get(job.session_id, job.thread_id) !== null;
+    .get(job.session_id, job.thread_id)?.isStopped === 1;
 
 /** The sessions with such a job. */
 export const sessionsWithCodingJobs = (database: Database): string[] =>
@@ -311,11 +318,7 @@ export function dropCancelledSends(database: Database, sessionId: string, taskId
 
 /** Full access is granted only to new jobs. Retire restricted work even with T3 offline. */
 export function migrateStockCodingJobs(database: Database): void {
-  const marked = database
-    .query<{ name: string }, []>("PRAGMA table_info(coding_worker_jobs)")
-    .all()
-    .some(({ name }) => name === "stock_full_access");
-  if (marked) return;
+  if (hasJobColumn(database, "stock_full_access")) return;
   database.exec(`
     ALTER TABLE coding_worker_jobs ADD COLUMN stock_full_access INTEGER NOT NULL
       DEFAULT 0 CHECK (stock_full_access IN (0, 1));

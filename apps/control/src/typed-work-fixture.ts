@@ -489,8 +489,10 @@ export function codingLane(
         commit?.();
         jobs.push(text.replace(codingTask(""), ""));
       },
-      hasOwnerMessage: async () => false,
-      interrupt: async () => void jobs.push("stopped"),
+      async interrupt(_thread, _id, only) {
+        only?.commit();
+        jobs.push("stopped");
+      },
       read,
     },
   });

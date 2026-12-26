@@ -116,7 +116,6 @@ async function everything(from: From) {
           reached.push("send");
         },
         read: async () => ({ status: "running", running: true }),
-        hasOwnerMessage: async () => false,
         interrupt: noted("interrupt"),
       } as CodingWorkerHost,
     });

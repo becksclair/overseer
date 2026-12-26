@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { T3McpError } from "./mcp-client.ts";
 import { CodingThreadChanged, codingWorkerHost, type CodingWorkerTarget } from "./worker-host.ts";
 
@@ -335,8 +335,8 @@ test("a mismatched read never yields a job, exposes a reply, sends or stops", as
   }
 });
 
-const messagePage = (createdBy: string, earlierPosition: number | null) => ({
-  thread,
+const page = (createdBy: string, earlierPosition: number | null = null, latestRunId = "run-1") => ({
+  thread: { ...thread, status: "running", activeRunId: latestRunId, latestRunId },
   items: [
     { type: "user_message", createdBy, text: "D" },
     { type: "assistant_message", createdBy: "agent", text: "D" },
@@ -344,16 +344,35 @@ const messagePage = (createdBy: string, earlierPosition: number | null) => ({
   earlierPosition,
 });
 
-test("a message of the owner's own is found however far back it is", async () => {
-  const { host, calls } = fakeT3([
-    messagePage("agent", 40),
-    messagePage("user", 10),
-    messagePage("agent", 40),
-    messagePage("agent", null),
-  ]);
-  expect(await host.hasOwnerMessage(threadId)).toBe(true);
-  expect(calls.map(({ args }) => args["beforePosition"])).toEqual([undefined, 40]);
-  expect(await host.hasOwnerMessage(threadId)).toBe(false);
+describe("an interrupt of one run only", () => {
+  const ours = page("agent");
+  const over = { ...ours, thread: { ...ours.thread, activeRunId: null, status: "completed" } };
+
+  test.each<[string, unknown[], boolean]>([
+    ["goes out while that runs and only Overseer has written", [ours, ours, ours, stop], true],
+    ["stays back if the owner wrote long ago", [page("agent", 40), page("user", 10)], false],
+    ["stays back if the owner writes just then", [ours, ours, page("user")], false],
+    ["stays back if that has just ended", [ours, ours, over], false],
+    ["stays back if another run has just begun", [ours, ours, page("agent", null, "run-2")], false],
+  ])("%s", async (_what, replies, isSent) => {
+    const { host, calls } = fakeT3(replies);
+    let committed = 0;
+    const commit = () => {
+      committed += 1;
+      // Nothing is awaited between this and the request.
+      expect(calls).toHaveLength(3);
+    };
+    await host.interrupt(threadId, "stop-id", { runId: "run-1", commit });
+    expect(committed).toBe(isSent ? 1 : 0);
+    expect(calls.some(({ tool }) => tool === "t3_thread_interrupt")).toBe(isSent);
+    expect(replies).toEqual([]);
+  });
+
+  test("reads back through all messages", async () => {
+    const { host, calls } = fakeT3([page("agent", 40), page("user", 10)]);
+    await host.interrupt(threadId, "stop-id", { runId: "run-1", commit() {} });
+    expect(calls.map(({ args }) => args["beforePosition"])).toEqual([undefined, 40]);
+  });
 });
 
 test("a deleted thread is no longer a valid job for reads, sends or cancellation", async () => {
