@@ -219,6 +219,24 @@ describe("an action without a card that a stop cut off", () => {
     expect(all.told()).not.toContain("may have gone through");
   });
 
+  test("is told with the answer that the worker had filed before", async () => {
+    const all = await owner();
+    const release = all.holdAnswers();
+    const found = { outcome: "answered", decision: "I found the shop", reference: "its page" };
+    await all.delegate(
+      "Open the shop",
+      spawn("Shop"),
+      ["report_result", found],
+      script(["browser.click", "Basket"]),
+    );
+    await until(() => all.notes.includes("click Basket"));
+    await all.say("cancel_operator_task");
+    release();
+    await all.settled();
+    await until(() => all.told().includes("I found the shop"));
+    expect(all.told()).toContain('begun the "browser" action "click", so that may have gone');
+  });
+
   test("belongs to that instruction, and not to the next one of the worker", async () => {
     const all = await owner();
     const release = all.holdAnswers();

@@ -137,7 +137,7 @@ export type WorkerResult = {
   supersededBy?: string;
   /** What the owner was asked about its calls and answered, as Overseer itself saw it. */
   cards?: readonly WorkerCard[];
-  /** Actions that its latest run had begun without a card when it was stopped, by their names. */
+  /** Actions that its latest run had begun without a card when it was stopped, whatever it filed. */
   cutOff?: readonly WorkerAction[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
@@ -853,17 +853,18 @@ export class WorkerResultStore {
     return cards;
   }
 
-  /** What a worker had begun since its last instruction and got no answer to. */
-  #unsettled(agentId: string): WorkerAction[] {
+  /** What a worker had begun since its last instruction, if it was stopped before the answer. */
+  #cutOff(agentId: string, isCancelled: boolean): WorkerAction[] {
     return this.#db()
-      .query<WorkerAction, [string]>(
-        `SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool
-         FROM brain_subagent_events e
-         WHERE agent_id = ?1 AND event_type = 'mcp_call' AND detail_json ->> 'isUnsettled'
-           AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
-             WHERE agent_id = ?1 AND event_type = 'input'), 0)`,
+      .query<WorkerAction, [string, boolean]>(
+        `WITH turn AS (SELECT event_type, detail_json FROM brain_subagent_events
+           WHERE agent_id = ?1 AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
+             WHERE agent_id = ?1 AND event_type = 'input'), 0))
+         SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool
+         FROM turn WHERE event_type = 'mcp_call' AND detail_json ->> 'isUnsettled'
+           AND (?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type = 'cancelled'))`,
       )
-      .all(agentId);
+      .all(agentId, isCancelled);
   }
 
   /** Every worker of these threads of a session that has finished something, oldest first. */
@@ -907,7 +908,8 @@ export class WorkerResultStore {
       const asked = cards.get(run.agent_id);
       const drafts = this.pendingDrafts?.(run.agent_id);
       const used = filed(outcome) && usesOf(run, runs);
-      const cutOff = last === "cancelled" ? this.#unsettled(run.agent_id) : [];
+      // The state of a run that had filed its result does not say that it was stopped afterwards.
+      const cutOff = this.#cutOff(run.agent_id, last === "cancelled");
       const result: WorkerResult = {
         handle: run.agent_id,
         taskName: scrubOwnerPointerText(run.task_name),
@@ -1201,10 +1203,8 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   }
   if (source) body.push(w.source(source.project, source.revision));
   if (result.profile) body.push(w.profile + sentence(result.profile));
-  if (result.followUp) {
-    body.push(w.followUp[result.followUp.state](result.followUp.number));
-    if (result.cutOff) body.push(w.cutOff(result.cutOff));
-  }
+  if (result.followUp) body.push(w.followUp[result.followUp.state](result.followUp.number));
+  if (result.cutOff && outcome !== "cancelled") body.push(w.cutOff(result.cutOff));
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
 
