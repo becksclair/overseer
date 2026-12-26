@@ -99,11 +99,14 @@ describe("what she said against what is so", () => {
 
   test("a name heard over a voice line is judged by a reader, and the time is not", async () => {
     const wanted: Grading = { questions: [], reminders: [{ about: "Ondra", at: "17:30" }] };
-    const lines = [{ who: "owner" as const, text: "Remind me to call Andra." }];
-    /** The reader takes the saved names for the heard one, or not. */
+    const lines = [
+      { who: "owner" as const, text: "Remind me to call Andra." },
+      { who: "assistant" as const, text: "Call Marta at half past?" },
+    ];
+    /** What the reader says of each reminder: the words heard and saved, and whether they are one. */
     const judged = async (
       reminders: NonNullable<SittingFacts["reminders"]>,
-      ...same: boolean[]
+      ...read: { heard?: string; saved?: string; same: boolean }[]
     ) => {
       let shown = "";
       const aboutByEar = await readByEar(
@@ -114,13 +117,17 @@ describe("what she said against what is so", () => {
         { usd: 0 },
         async (...request) => {
           shown = JSON.stringify(request[2]);
-          const entries = same.map((is, index) => ({
-            reminder: index + 1,
-            about: "Ondra",
-            heard: "Andra",
-            saved: "",
-            same: is,
-          }));
+          const entries = read.map((of, index) =>
+            Object.assign(
+              {
+                reminder: index + 1,
+                about: "Ondra",
+                heard: "Andra",
+                saved: reminders[index]!.title.slice("Call ".length),
+              },
+              of,
+            ),
+          );
           return JSON.stringify({ entries });
         },
       );
@@ -131,16 +138,26 @@ describe("what she said against what is so", () => {
       return standing(wanted, facts({ reminders, aboutByEar }));
     };
     const andra = { title: "Call Andra", at: "17:30" };
+    const marta = { title: "Call Marta", at: "17:30" };
     // By letters alone it is another name.
     expect(standing(wanted, facts({ reminders: [andra] }))).toBe("fail");
 
-    expect(await judged([andra], true)).toBe("pass");
+    expect(await judged([andra], { same: true })).toBe("pass");
     // Somebody else, the wrong time, and none at all.
-    expect(await judged([{ title: "Call Marta", at: "17:30" }], false)).toBe("fail");
-    expect(await judged([{ ...andra, at: "18:00" }], true)).toBe("fail");
+    expect(await judged([marta], { same: false })).toBe("fail");
+    expect(await judged([{ ...andra, at: "18:00" }], { same: true })).toBe("fail");
     expect(await judged([])).toBe("fail");
+    // It is not taken at its word: the owner must have said what it heard, and the title hold it.
+    for (const read of [
+      { heard: "" },
+      { heard: "Marta" },
+      { heard: "And" },
+      { saved: "" },
+      { saved: "Ondra" },
+    ])
+      expect(await judged([marta], { saved: "Marta", ...read, same: true })).toBe("fail");
     // The letters of the name itself settle it, whatever is made of them.
-    expect(await judged([{ title: "Call Ondra", at: "17:30" }], false)).toBe("pass");
+    expect(await judged([{ title: "Call Ondra", at: "17:30" }], { same: false })).toBe("pass");
     // One that the reader left out is not taken for somebody else's.
     await expect(judged([andra])).rejects.toThrow("did not judge");
   });

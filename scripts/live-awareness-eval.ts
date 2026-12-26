@@ -970,7 +970,8 @@ function sittingOfCall(
   const later = second ? second.at - startedAt : Infinity;
   return {
     on: dayOf(startedAt, zone),
-    isSpoken: true,
+    // A rehearsal is typed, so a name stands in it as it was written and none was heard.
+    ...(record.line !== "rehearsal" && { isSpoken: true }),
     lines: lines.flatMap(({ who, text }) =>
       who === "Owner"
         ? { who: "owner", text }

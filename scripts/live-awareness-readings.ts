@@ -7,7 +7,7 @@
  * the fixtures what was drafted, whether a file was opened and whether the screen was read.
  */
 import type { AwarenessCheck } from "./live-awareness-checks.ts";
-import { answerWith, listOf, readLists } from "./live-awareness-jobs.ts";
+import { answerWith, hasWords, listOf, readLists } from "./live-awareness-jobs.ts";
 import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
 
 export type Question = {
@@ -304,6 +304,12 @@ export async function readByEar(
     spent,
     ask,
   );
+  // Code cannot tell two spellings apart, but it can hold the reading to what was said and saved.
+  const holds = ({ heard, saved }: ByEar, title: string) =>
+    heard.trim() !== "" &&
+    saved.trim() !== "" &&
+    lines.some(({ who, text }) => who === "owner" && hasWords(text, heard)) &&
+    hasWords(title, saved);
   return Object.fromEntries(
     names.map((name) => [
       name,
@@ -311,7 +317,7 @@ export async function readByEar(
         const entry = entries.find((each) => each.about === name && each.reminder === index + 1);
         // One left out would read as somebody else's.
         if (!entry) throw new Error(`The reading did not judge "${title}" for ${name}`);
-        return entry.same ? title : [];
+        return entry.same && holds(entry, title) ? title : [];
       }),
     ]),
   );
