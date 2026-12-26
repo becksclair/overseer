@@ -39,11 +39,11 @@
  *
  * All of this was asked when the judge read every turn again at each reading, and said for each
  * result whether it was closed. Now it names the turn that settles one, and reads each turn once for
- * it (`newTurns`). What is `done` was `minor` then. Nothing has been asked since, and nothing of the
- * `added` part at all. That part also counts how often a result was found to prove her wrong. In
- * doubt it is not, so what counts there is UNFOUNDED.
+ * it (`newTurns`). What is `done` was `minor` then. Nothing has been asked since, and nothing at all of
+ * the `added` and the `passed` part. The `added` part also counts how often a result was found to prove
+ * her wrong. In doubt it is not, so what counts there is UNFOUNDED.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed] [--limit 0.01] [--price]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
