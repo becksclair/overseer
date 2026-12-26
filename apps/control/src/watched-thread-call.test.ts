@@ -107,6 +107,7 @@ test("a request does not take the place of an earlier one that waits for a pause
 const open = { questions: ["branch"], approvals: ["push"] };
 test.each<[string, Look, string[]]>([
   ["answered", { approvals: ["push"] }, ["permission approval"]],
+  ["answered out of sight", { questions: ["branch"] }, ["Which branch"]],
   ["left behind by a run that ended", { status: "interrupted" }, ["interrupted"]],
   ["of a thread that moved", { ...open, moved: true }, ["moved"]],
 ])("a request is not told once it is %s", async (_, later, expected) => {

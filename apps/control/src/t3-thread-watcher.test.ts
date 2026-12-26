@@ -578,10 +578,14 @@ type Look = {
   approvals?: string[];
   lastItem?: string;
   status?: string;
-  /** The latest run. Approvals belong to the run called "run". */
+  /** The run that works or waits. */
   run?: string;
+  /** A message that is queued behind it, and so is the latest run. */
+  queued?: string;
   /** A question whose text cannot be read. */
   unreadable?: string;
+  /** The questions cannot be listed. */
+  unlistable?: boolean;
   movedTo?: T3MovedTo;
 };
 
@@ -590,6 +594,7 @@ function watchThread(database: Database) {
   let look: Look = {};
   let now = 0;
   const told: string[] = [];
+  const errors: unknown[] = [];
   const broker = new WatchRulesBroker({
     store: new WatchRuleStore(database),
     now: () => now,
@@ -601,6 +606,7 @@ function watchThread(database: Database) {
   const subjects = new Set<string>();
   const watcher = new T3ThreadWatcher({
     now: () => now,
+    onError: (error) => errors.push(error),
     onEvent: (event) => {
       subjects.add(event.subjectId);
       return broker.ingest({ ...event, source: "t3" });
@@ -612,7 +618,8 @@ function watchThread(database: Database) {
           threadId,
           title: "Test",
           status: look.status ?? "running",
-          latestRunId: look.run ?? "run",
+          latestRunId: look.queued ?? look.run ?? "run",
+          activeRunId: look.status ? null : (look.run ?? "run"),
           pendingRequestCount: look.counted ?? 0,
           ...(look.movedTo && { movedTo: look.movedTo }),
         },
@@ -621,12 +628,15 @@ function watchThread(database: Database) {
             itemId,
             type: "approval_request",
             status: "in_progress",
-            runId: "run",
+            runId: look.run ?? "run",
           })),
           ...(look.lastItem ? [{ itemId: look.lastItem, type: "command_execution" }] : []),
         ],
       }),
-      listPendingQuestions: async () => ({ requestIds: look.questions ?? [] }),
+      listPendingQuestions: async () => {
+        if (look.unlistable) throw new Error("T3 unavailable");
+        return { requestIds: look.questions ?? [] };
+      },
       readPendingQuestion: async (_, requestId) => {
         if (requestId === look.unreadable) throw new Error("T3 unavailable");
         return { prompt: "Which branch?" };
@@ -637,6 +647,7 @@ function watchThread(database: Database) {
   return {
     broker,
     watcher,
+    errors,
     subjects,
     /** The kinds told at each of these looks. */
     async see(...looks: Look[]) {
@@ -762,13 +773,23 @@ describe("what a watched thread needs always reaches the owner", () => {
     expect(
       await watchThread(database).see(
         open,
-        { ...open, run: "queued" },
-        { ...open, run: "queued" },
-        { ...open, run: "queued", approvals: [] },
-        { ...open, run: "queued too" },
-        { ...open, run: "queued too" },
+        { ...open, queued: "message" },
+        { ...open, queued: "message", approvals: [] },
+        { ...open, queued: "another", approvals: [] },
+        { ...open, queued: "another", approvals: [] },
       ),
-    ).toEqual([["waiting_question", "waiting_approval"], [], [], [], [], []]);
+    ).toEqual([["waiting_question", "waiting_approval"], [], [], [], []]);
+    // The same for one that is only counted.
+    const counted = { counted: 1, run: "next", lastItem: "command" };
+    expect(
+      await watchThread(database).see(
+        counted,
+        counted,
+        { ...counted, queued: "message" },
+        { ...counted, queued: "message" },
+        { ...counted, queued: "message" },
+      ),
+    ).toEqual([[], ["waiting_approval"], [], [], []]);
   });
 
   test("a question that cannot be read does not hold back the other requests", async () => {
@@ -781,6 +802,93 @@ describe("what a watched thread needs always reaches the owner", () => {
       [],
       ["waiting_question"],
     ]);
+  });
+
+  test("approvals without an item that open together are each told", async () => {
+    using database = watchDatabase();
+    const look = { counted: 2, lastItem: "command" };
+    expect(await watchThread(database).see(look, look, look)).toEqual([
+      [],
+      ["waiting_approval", "waiting_approval"],
+      [],
+    ]);
+  });
+
+  test("a stop while a question is read does not lose the approvals of that look", async () => {
+    const reading = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<object>();
+    const told: string[] = [];
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        ...approvalInspector(),
+        listPendingQuestions: async () => ({ requestIds: ["question"] }),
+        readPendingQuestion: () => {
+          reading.resolve();
+          return answer.promise;
+        },
+      },
+      onEvent: ({ kind }) => told.push(kind),
+    });
+    watcher.watch("thread");
+    const look = watcher.pollOnce();
+    await reading.promise;
+    watcher.stop();
+    answer.resolve({});
+    await look;
+    expect(told).toEqual([]);
+    await watcher.pollOnce();
+    expect(told).toEqual(["waiting_question", "waiting_approval"]);
+  });
+
+  test("a question that can never be read is reported once and told without its text", async () => {
+    using database = watchDatabase();
+    const { broker, errors, see } = watchThread(database);
+    const look = { counted: 1, questions: ["question"], unreadable: "question" };
+    expect(await see(look, look, look, look, look)).toEqual([[], [], ["waiting_question"], [], []]);
+    expect(errors).toHaveLength(1);
+    expect(broker.unreadBadges()[0]?.summary).toContain("is waiting on your answer");
+  });
+
+  test("a run is told as over when its questions cannot be listed", async () => {
+    using database = watchDatabase();
+    const { errors, see } = watchThread(database);
+    const open = { counted: 1, questions: ["question"] };
+    const over = { ...open, status: "interrupted" };
+    expect(await see(open, { ...over, unlistable: true }, over)).toEqual([
+      ["waiting_question"],
+      ["stopped"],
+      [],
+    ]);
+    expect(errors).toHaveLength(1);
+  });
+
+  test("an approval that a run left behind does not hide one of the next run", async () => {
+    using database = watchDatabase();
+    const next = { counted: 1, run: "next" };
+    expect(
+      await watchThread(database).see(
+        { counted: 1, approvals: ["approval"] },
+        { counted: 1, approvals: ["approval"], status: "interrupted" },
+        next,
+        next,
+        next,
+      ),
+    ).toEqual([["waiting_approval"], ["stopped"], [], ["waiting_approval"], []]);
+  });
+
+  test("an approval that was answered out of sight is no longer open", async () => {
+    using database = watchDatabase();
+    const { broker, watcher, see } = watchThread(database);
+    const question = { counted: 1, questions: ["question"] };
+    await see({ ...question, counted: 2, approvals: ["approval"] });
+    const approval = broker.unreadBadges().find(({ kind }) => kind === "waiting_approval")!;
+    await see({ ...question, counted: 2 });
+    expect(watcher.isOpen(approval.eventId)).toBe(true);
+    await see(question);
+    expect(watcher.isOpen(approval.eventId)).toBe(false);
+    // The next one is not taken for it.
+    const another = { ...question, counted: 2 };
+    expect(await see(another, another)).toEqual([[], ["waiting_approval"]]);
   });
 
   test.each([
