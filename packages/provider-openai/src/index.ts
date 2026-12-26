@@ -1844,6 +1844,19 @@ function splitBrief(brief: string, maxBytes: number): string[] {
   return [...parts, part];
 }
 
+/**
+ * The appends that carry a watch update, in order. Only the last is spoken. The earlier ones are
+ * silent, and the last says that they are its beginning.
+ */
+function nudgeAppends(update: string, prompts: OpenAiLivePrompts) {
+  const { watchIdleNudgeHeader: header, watchFooter } = prompts;
+  const wrapping = Math.max(byteLength(header(1, 999)), byteLength(header(999, 999)));
+  const room = MAX_APPEND_CHARS - wrapping - byteLength(watchFooter);
+  return splitBrief(update.replace(/>{3,}/gu, ">"), room).map(
+    (text, index, { length }) => `${header(index + 1, length)}${text}${watchFooter}`,
+  );
+}
+
 /** Quotes the start of untrusted text. Its size is fixed, so a label leaves room for its report. */
 function quoted(text: string, maxBytes: number) {
   const plain = text
@@ -9958,10 +9971,17 @@ export class OpenAiLiveGateway {
       call.idleNudges.shift();
     if (!words) return;
     const { sources } = call.idleNudges[0]!;
-    const { watchIdleNudgeHeader, watchFooter } = openAiPrompts(call.locale);
-    const update = words.slice(0, 800).replace(/>{3,}/gu, ">");
-    const text = `${watchIdleNudgeHeader}${update}${watchFooter}`;
-    if (!this.append(call, "commentary", undefined, text, sources)) {
+    const appends = nudgeAppends(words, openAiPrompts(call.locale));
+    const isSent = appends.every((text, index) =>
+      this.append(
+        call,
+        index < appends.length - 1 ? "thinking" : "commentary",
+        undefined,
+        text,
+        sources,
+      ),
+    );
+    if (!isSent) {
       // Back off instead of retrying a failing sideband in a zero-delay loop.
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;

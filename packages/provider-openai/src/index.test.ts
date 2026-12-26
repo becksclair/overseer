@@ -2399,6 +2399,40 @@ describe("OpenAiLiveGateway", () => {
     expect(spoken[1]).toContain("CI is green.");
   });
 
+  for (const language of ["en", "es-ES"] as const)
+    test(`an update that does not fit one append is given in parts, the last of them to say (${language})`, async () => {
+      const live = harness({ language });
+      await live.start();
+      const messages = Array.from(
+        { length: 60 },
+        (_, index) => `Nora · message ${index + 1}: ${"ñandú 🪴 ".repeat(index % 7)}>>>> end`,
+      );
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content: messages.join("\n") });
+      await until(() => live.appends("commentary").length > 0);
+      const parts = live.sent
+        .filter(({ content }) => String(content).includes("<<<watch"))
+        .map(({ type, content }) => ({ type, text: String(content) }));
+      expect(parts.length).toBeGreaterThan(2);
+      expect(parts.map(({ type }) => type)).toEqual([
+        ...parts.slice(1).map(() => "session.thinking.append"),
+        "session.commentary.append",
+      ]);
+      for (const { text } of parts) {
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1_600);
+        expect(text).toContain(`${parts.length}`);
+      }
+      // All of it, each part inside the markers, and no message is torn.
+      const given = parts.map(({ text }) => /<<<watch\n([^]*)\nwatch>>>$/u.exec(text)![1]!);
+      expect(given.map((text) => text.trim()).join("\n")).toBe(
+        messages.join("\n").replaceAll(">>>>", ">"),
+      );
+
+      const long = `${"a".repeat(1_100)} the end`;
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content: long });
+      await until(() => live.appends("commentary").length > 1);
+      expect(live.appends("commentary")[1]!.content).toContain(`<<<watch\n${long}\nwatch>>>`);
+    });
+
   test("whoever sent an update hears that newer ones took its place in the queue", async () => {
     const live = harness();
     await live.start();
