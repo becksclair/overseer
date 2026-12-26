@@ -354,6 +354,58 @@ test("the end of a memory that was cut at the start of a call is told when it is
   }
 });
 
+test.each(["lost media", "Analysis"])(
+  "a memory is told again to the connection that comes after %s",
+  async (why) => {
+    const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(20);
+    const found = [7, 8].map((id) => ({
+      text: `Talk ${id}. ${chat}The flight of talk ${id} moved.`,
+    }));
+    const told: { providerSessionId: string; brief: string }[] = [];
+    let legs = 0;
+    const daemon = await liveCalls(ledger, HOME, {
+      recallBackground: async (query) => (query === STARTUP_HINDSIGHT_DOSSIER_QUERY ? [] : found),
+      createCall: async ({ analysisSwap }) => ({
+        answerSdp: "v=0\r\nanswer",
+        providerSessionId: `leg-${++legs}`,
+        ...(analysisSwap && { replacedProviderSessionId: `leg-${legs - 1}` }),
+      }),
+      addBackground: (note) => void told.push(note),
+    });
+    /** Both are cut at first, and the best match is whole once it is found again. */
+    const hearsAll = async () => {
+      const providerSessionId = `leg-${legs}`;
+      const heard = (words: string) =>
+        told.some(
+          (note) => note.providerSessionId === providerSessionId && note.brief.includes(words),
+        );
+      const ask = (question: string) =>
+        daemon.runtime.handleOpenAiMemoryRecall({
+          voiceSessionId: HOME,
+          providerSessionId,
+          conversation: `Her: ${question}`,
+        });
+      ask("What was in Talk 7?");
+      await until(() => heard("cut short, there is more) Talk 7."));
+      ask("And how did Talk 7 end?");
+      await until(() => heard("The flight of talk 7 moved."));
+    };
+    try {
+      expect((await daemon.start()).status).toBe(200);
+      await hearsAll();
+      if (why === "lost media") {
+        expect((await daemon.end("media-recovery")).ok).toBe(true);
+        expect((await daemon.start()).status).toBe(200);
+      } else
+        for (const analysisSwap of ["enter", "exit"] as const)
+          expect((await daemon.start({ analysisSwap })).status).toBe(200);
+      await hearsAll();
+    } finally {
+      await daemon.close();
+    }
+  },
+);
+
 test("a search of memory that ignores its signal does not hold up the next one", async () => {
   const limits: AbortController[] = [];
   const timeout = spyOn(AbortSignal, "timeout").mockImplementation(() => {

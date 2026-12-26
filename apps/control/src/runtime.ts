@@ -8443,7 +8443,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         recoveringMediaConnection?.startedAtIso ?? new Date().toISOString(),
                       lastTurnAtMs: recoveringMediaConnection?.lastTurnAtMs,
                       ambient,
-                      briefedFingerprints: new Set(recoveringMediaConnection?.briefedFingerprints),
                       privateStartup,
                       spoken: recoveringMediaConnection?.spoken ?? new ContextSources(),
                       ...(recoveringMediaConnection?.lastKnownRegister
@@ -8451,6 +8450,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         : {}),
                       surroundings,
                     };
+                // What only an earlier connection was told, this one does not know.
+                nextConnection.briefedFingerprints = new Set();
+                delete nextConnection.pointerSnapshot;
+                delete nextConnection.deliveredPeeks;
                 if (call.replacedProviderSessionId) {
                   closedOpenAiCalls.set(call.replacedProviderSessionId, {
                     connectionEpoch: owner.connectionEpoch,
