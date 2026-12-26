@@ -2556,7 +2556,9 @@ export class BrainSubagentCoordinator {
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
-          if (!entry.activeRun || !this.#outlivesWait.has(entry.activeRun))
+          // One that an earlier request gave its instruction goes on, and so does its card.
+          const isOfThis = (entry.taskId ?? taskId) === taskId;
+          if (isOfThis && (!entry.activeRun || !this.#outlivesWait.has(entry.activeRun)))
             void this.#abortTurn(entry);
         }
       }

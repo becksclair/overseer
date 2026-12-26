@@ -832,7 +832,7 @@ test("a job only waits for the owner once none of its workers can go on without 
 });
 
 /** A worker whose email waits on its card, and a way to use the helper tools on it. */
-async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>) {
+async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>, taskId?: string) {
   const found = `<untrusted_data_${"a".repeat(32)} source="portable-mcp">"Found"`;
   const read = {
     role: "toolResult",
@@ -848,7 +848,7 @@ async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>) {
     if (turn === 1) await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
     return "done";
   });
-  const binding = coordinator.bind(mail.binding);
+  const binding = coordinator.bind({ ...mail.binding, ...(taskId && { taskId }) });
   const call = async (name: string, args: Record<string, unknown>) =>
     (await binding.invoke(name, args, { toolCallId: crypto.randomUUID() })) as {
       kind: string;
@@ -970,6 +970,29 @@ test("a call that took the card away and then could not go on still says that it
     expect(result.reason).toContain("no longer active");
     expect(result.reason).toContain("was withdrawn before the owner answered");
     expect(result.reason).not.toContain("Mara");
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a cancelled request that only waited for a worker leaves it and its card alone", async () => {
+  await using mail = await mailbox();
+  const { coordinator, target, card } = await waitingSender(mail, "task-1");
+  const cancelled = new AbortController();
+  try {
+    const waiting = coordinator
+      .bind({ ...mail.binding, taskId: "task-2" })
+      .invoke(
+        "wait_agent",
+        { targets: [target] },
+        { toolCallId: "wait", signal: cancelled.signal },
+      );
+    cancelled.abort();
+    expect(await waiting).toMatchObject({ data: { agents: [{ status: "running" }] } });
+    mail.answer(card.approvalId, "approve");
+    await coordinator.whenDone("task-1");
+    expect(mail.changes.map((change) => change.state)).not.toContain("withdrawn");
+    expect(mail.state.sent).toEqual(["v1"]);
   } finally {
     await coordinator.close();
   }
