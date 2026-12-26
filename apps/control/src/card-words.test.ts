@@ -41,13 +41,12 @@ class Voice extends FakePhoneRealtime {
 const isUnseen = ({ brief }: { brief: string }) => brief.startsWith("You have not seen");
 
 /** `call` starts once the card waits if it is "later". */
-async function onCall(call: "standard" | "phone_call" | "later" = "standard") {
+async function onCall(call: "standard" | "later" = "standard") {
   const voice = new Voice();
   const work = await startTypedWork({ openAiRealtime: voice });
   const desk = await work.owner("mac", undefined, CARD);
   const { epoch } = desk.socket;
-  const starts = () =>
-    openCall(work.runtime, "mac", epoch, call === "phone_call" ? { sessionChannel: call } : {});
+  const starts = () => openCall(work.runtime, "mac", epoch);
   if (call !== "later") await starts();
   const about = () =>
     voice.backgrounds.filter(({ brief }) => brief.includes("on the approval card"));
@@ -310,9 +309,12 @@ describe("a message that waits for the owner's approval during a call", () => {
     expect(texts()).toHaveLength(2);
   });
 
-  test("is not told to a caller", async () => {
-    const { work, voice, asks, texts, unseen } = await onCall("phone_call");
+  test("is not told to a caller who takes the line while it waits", async () => {
+    const { work, desk, voice, asks, texts, unseen } = await onCall("later");
     asks(WRITTEN);
+    const card = await desk.card();
+    await openCall(work.runtime, "mac", desk.socket.epoch, { sessionChannel: "phone_call" });
+    desk.approve(card);
     await until(() => work.state("send") === "completed");
     expect([...texts(), ...unseen()]).toEqual([]);
     expect(JSON.stringify([voice.noted, voice.backgrounds])).not.toContain("Juniper");
