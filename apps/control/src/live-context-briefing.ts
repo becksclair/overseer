@@ -838,13 +838,14 @@ export function formatHindsightMemories(
   const left: Close[] = [];
   const untold = [...close.values()].filter(({ fp }) => !exclude.has(fp));
   const cutBefore = untold.filter(({ fp }) => exclude.has(CUT + fp));
-  // These have the same room once more, and the best match always comes. Each comes back only once.
-  const [best] = close.values();
+  // These have the same room once more, and the best one left always comes. Each comes back once.
+  const [best] = untold;
   const whole = new Map<Close, { words: string; part?: string; toldAs?: string }>();
   let wholeBytes = 0;
   for (const item of cutBefore) {
     const parts = statements(item.body, MEMORY_PART_BYTES, true);
-    const partAs = (index: number) => `${CUT}${index} ${item.fp}`;
+    // In other words or signs the parts can end elsewhere, so they start again.
+    const partAs = (index: number) => `${CUT}${index} ${item.body}`;
     const next = parts.findIndex((_, index) => !exclude.has(partAs(index)));
     const words = parts[next]!.text.trim();
     const size = Buffer.byteLength(words);
@@ -883,12 +884,15 @@ export function formatHindsightMemories(
     bytes += size;
     kept.push(item);
   }
-  const missing = [...left, ...waiting];
+  const isCut = (item: Close) => !whole.has(item) && clean(item.body, maxChars) !== item.body;
+  const toldAsOf = (item: Close) => (isCut(item) ? CUT + item.fp : whole.get(item)?.toldAs);
+  // What was said later can also be in a part that is still to come.
+  const isPartial = (item: Close) => (toldAsOf(item) ?? item.fp) !== item.fp;
+  const missing = [...left, ...waiting, ...kept.filter(isPartial)];
   return kept.map((item) => {
     const { sources, domainTag, eventTime = "" } = item;
     const retold = whole.get(item);
     const body = retold?.words ?? clean(item.body, maxChars);
-    const isCut = !retold && body !== item.body;
     // The name comes from outside, and a bracket would end the tags.
     const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
     const kinds = (isCarried: boolean) => [
@@ -929,7 +933,7 @@ export function formatHindsightMemories(
         body,
         date && item.derived ? `${newest} ${date}` : date,
         retold?.part,
-        isCut && (isEs ? "recortado, sigue" : "cut short, there is more"),
+        isCut(item) && (isEs ? "recortado, sigue" : "cut short, there is more"),
         missing.some((later) => saidLater(later, item)) &&
           (isEs
             ? "algo que Bex dijo después no cabía aquí"
@@ -937,7 +941,7 @@ export function formatHindsightMemories(
       ),
     };
     if (sources) told.sources = sources;
-    const toldAs = isCut ? CUT + item.fp : retold?.toldAs;
+    const toldAs = toldAsOf(item);
     if (toldAs) told.toldAs = toldAs;
     return told;
   });

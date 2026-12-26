@@ -439,6 +439,60 @@ test("on a call, a very long memory is told in parts, and says so until the last
   expect(texts([item], { locale: "es-ES", exclude: new Set() })[0]).toContain("recortado, sigue");
 });
 
+test("on a call, a long memory comes back although a better match was told before", () => {
+  const items = ["Bex likes tea.", "We talked about the shelves. ".repeat(75).trim()].map(
+    (text) => ({ text }),
+  );
+  const tell = teller();
+  expect(tell(items)).toEqual([
+    "(memory) Bex likes tea.",
+    expect.stringContaining("(memory; cut short, there is more) "),
+  ]);
+  expect(tell(items)).toEqual([`(memory) ${items[1]!.text}`]);
+  expect(tell(items)).toEqual([]);
+});
+
+test("on a call, an older memory says so while what was said later is only partly told", () => {
+  const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(200);
+  const items = [
+    { ...said("The flight is on Friday.", 0), eventTime: "2026-03-01T10:00:00Z" },
+    { ...said(`${chat}The flight moved to Monday.`, 0), eventTime: "2026-03-05T10:00:00Z" },
+  ];
+  const [older, later] = items as [HindsightBackgroundItem, HindsightBackgroundItem];
+  const warned =
+    "(memory; 2026-03-01 10:00:00; something Bex said later did not fit here) The flight is on Friday.";
+  // Beside the beginning of it, and beside a part from the middle.
+  const [first, cut] = teller()(items);
+  expect(first).toBe(warned);
+  expect(cut).toContain("cut short");
+  const tell = teller();
+  tell([later]);
+  tell([later]);
+  expect(tell([later, older])).toEqual([expect.stringContaining("part 2 of 4"), warned]);
+  // Beside its last part, nothing is missing.
+  tell([later]);
+  const same = { ...older, text: "The flight leaves on Friday." };
+  expect(tell([later, same])).toEqual([
+    expect.stringContaining("part 4 of 4"),
+    "(memory; 2026-03-01 10:00:00) The flight leaves on Friday.",
+  ]);
+});
+
+test("on a call, a memory in parts starts again when its signs change", () => {
+  const sentences = Array.from({ length: 300 }, (_, id) => `Sentence ${id} is about the garden`);
+  const before = { text: `${sentences.join(" ... ... ... ")}.` };
+  const after = { text: `${sentences.join(". ")}.` };
+  const tell = teller();
+  tell([before]);
+  const parts = Number(/part 1 of (\d+)/.exec(tell([before])[0]!)![1]);
+  for (let part = 2; part < parts; part++) tell([before]);
+
+  const again: string[] = [];
+  for (let told = tell([after]); told.length; told = tell([after])) again.push(told[0]!);
+  expect(again.length).toBeLessThan(parts);
+  expect(again.map((part) => part.slice(part.indexOf(") ") + 2)).join(" ")).toBe(after.text);
+});
+
 const readPage = async (results: HindsightBackgroundItem[]) => {
   const memory = { recall: async () => ({ results }) } as unknown as HindsightMemory;
   return (await new RecallPages(memory).read({ query: "Who rang?" }, isCurrent))!;
