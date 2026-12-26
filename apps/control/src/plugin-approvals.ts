@@ -535,6 +535,9 @@ export class PluginApprovals {
           same.what.state === "declined"
             ? " You declined exactly this before, in the same request."
             : " The same request already did exactly this once.";
+      if (acted.isOwnerSilent)
+        candidate.reason +=
+          " This comes from a check after the last reply. You have not said anything since.";
       const parsedCard = pluginMcpApprovalSchema.safeParse(candidate);
       const card: PluginMcpApproval = parsedCard.success
         ? parsedCard.data
@@ -637,13 +640,14 @@ export class PluginApprovals {
     };
     return Object.assign(authorize, {
       forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),
-      repeats(call: ToolOfServer & { arguments: Record<string, unknown> }) {
+      followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown> }) {
         const calls = madeEarlier(call);
         const same = calls.findLast(({ what }) =>
           shareOne(what.matches, [{ args: call.arguments }]),
         );
         if (same?.repeat === "unclear") return "ask" as const;
-        if (calls.some(({ what }) => what.state !== "declined")) return "used" as const;
+        if (acted.isOwnerSilent || calls.some(({ what }) => what.state !== "declined"))
+          return "low_risk" as const;
       },
     });
   }

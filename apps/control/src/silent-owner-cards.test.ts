@@ -1,0 +1,187 @@
+/**
+ * What acts at once and has no card of its own gets one in a follow-up that Overseer starts while the
+ * owner has said nothing since the last reply. Real service and sockets, made-up tools.
+ */
+import { expect, test } from "bun:test";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { until } from "@overseer/test-support";
+import { z } from "zod";
+import { command } from "./brain-driver-fixture.ts";
+import { toolService } from "./control-service-fixture.ts";
+import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
+import type { RequestProgress } from "./request-progress.ts";
+
+const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1 };
+const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
+const errand = { venueName: "Bakery", phoneNumber: "+34910000000", goal: "Order a cake" };
+
+/** Made-up tools that note what reached them. */
+function tools(names: string[], reached: string[]): OperatorToolBinding {
+  return {
+    tools: names.map((name) => ({ name, description: name, inputSchema: z.looseObject({}) })),
+    invoke: async (name) => ({ kind: "result", value: reached.push(name) }),
+  };
+}
+
+async function owner(from: "desktop" | "android", isPhoneCall = false) {
+  const reached: string[] = [];
+  let askOnCard: Parameters<OutboundErrandToolBindingFactory>[0]["refusedOnCard"];
+  const fixture = toolService(
+    {
+      nodeRepl: { available: true, bind: () => tools(["js"], reached) } as never,
+      isPhoneCallSession: () => isPhoneCall,
+      phoneCallBinding: () => tools(["send_dtmf"], reached),
+      outboundErrandTool: (input) => {
+        askOnCard = input.refusedOnCard;
+        return tools([], reached);
+      },
+    },
+    "Do both things",
+  );
+  const client = await fixture.connect("owner", from, from === "android" ? PHONE : CARDS);
+  const progress: RequestProgress = { run: 1, additions: 0, isOwnerSilent: true };
+  const bound = fixture.service.bindOperatorTools(
+    fixture.scope("owner"),
+    "user",
+    Promise.resolve(true),
+    () => true,
+    undefined,
+    undefined,
+    false,
+    false,
+    isPhoneCall ? { trustTier: "owner" } : undefined,
+    { progress: () => progress },
+  )!;
+  const sent = (type: string) => client.messages.filter((message) => message.type === type);
+  let answered = 0;
+  const decided = new Set<string>();
+  const pending = () =>
+    sent("action.approval").findLast(
+      ({ approval }) => approval?.state === "pending" && !decided.has(approval.approvalId),
+    );
+  return {
+    ...fixture,
+    reached,
+    progress,
+    offers: (name: string) => bound.tools.some((tool) => tool.name === name),
+    invoke: (name: string, args: object) =>
+      Promise.resolve(bound.invoke(name, args, { toolCallId: crypto.randomUUID() })),
+    askOnCard: () => askOnCard!(errand),
+    /** The card on the screen, once it is there. */
+    async card() {
+      await until(() => pending() !== undefined, "a card");
+      return pending()!.approval as { approvalId: string; taskId: string };
+    },
+    answer({ approvalId, taskId }: { approvalId: string; taskId: string }, decision: string) {
+      decided.add(approvalId);
+      client.socket.send(
+        JSON.stringify({
+          ...command("owner", client.connectionEpoch, `${decision}-${approvalId}`),
+          source: from,
+          type: "ApprovalRespond",
+          taskId,
+          payload: { approvalId, decision },
+        }),
+      );
+    },
+    /** Answers the next thing that the phone is asked to do. */
+    async phoneDoes(result: object) {
+      await until(() => sent("phone.action").length > answered, "an action on the phone");
+      const { connectionEpoch, requestId, action } = sent("phone.action")[answered++]!;
+      client.socket.send(
+        JSON.stringify({
+          type: "phone.result",
+          sessionId: "owner",
+          connectionEpoch,
+          requestId,
+          result,
+        }),
+      );
+      return action as object;
+    },
+    asked: () => sent("phone.action").length,
+  };
+}
+
+const DENIED = { kind: "denied", reason: expect.stringContaining("Nothing was done.") };
+
+test.each(["deny", "approve"] as const)("a script needs a card (%s)", async (decision) => {
+  await using at = await owner("desktop");
+  const call = at.invoke("js", { code: "await postMessage()" });
+  const card = await at.card();
+  expect(JSON.stringify(card)).toContain("await postMessage()");
+  expect(at.reached).toEqual([]);
+  at.answer(card, decision);
+  const result = await call;
+  if (decision === "deny") expect(result).toMatchObject(DENIED);
+  expect(at.reached).toEqual(decision === "deny" ? [] : ["js"]);
+});
+
+test("the owner's word lets it run", async () => {
+  await using at = await owner("desktop");
+  at.progress.isOwnerSilent = false;
+  await at.invoke("js", { code: "1 + 1" });
+  expect(at.reached).toEqual(["js"]);
+});
+
+test("deleting a standing instruction needs a card that says which", async () => {
+  await using at = await owner("desktop");
+  const { standingInstructions } = at.ledger;
+  standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "owner");
+  const { id, revision } = standingInstructions.list()[0]!;
+  const call = at.invoke("delete_standing_instruction", { id, revision });
+  const card = await at.card();
+  expect(JSON.stringify(card)).toContain("Standing instruction: Greet me in Spanish");
+  at.answer(card, "deny");
+  expect(await call).toMatchObject(DENIED);
+  expect(standingInstructions.list()).toHaveLength(1);
+});
+
+test("a link or an app on the phone needs a card, and looking for apps does not", async () => {
+  await using at = await owner("android");
+  const link = at.invoke("open_link", { url: "https://example.test/confirm" });
+  const first = await at.card();
+  expect(JSON.stringify(first)).toContain("https://example.test/confirm");
+  at.answer(first, "deny");
+  expect(await link).toMatchObject(DENIED);
+  expect(at.asked()).toBe(0);
+
+  const id = crypto.randomUUID();
+  const candidate = {
+    id,
+    app: "Music",
+    label: "Play",
+    action: "play_from_search",
+    description: "Request playback",
+  };
+  const found = at.invoke("find_android_intents", { app: "Music" });
+  await at.phoneDoes({ status: "intents", candidates: [candidate] });
+  expect(await found).toMatchObject({ kind: "untrusted" });
+
+  const run = at.invoke("run_android_intent", { candidateId: id, query: "My Mix" });
+  const second = await at.card();
+  // The owner reads what the ID stands for.
+  expect(JSON.stringify(second)).toContain("App: Music (Play)");
+  at.answer(second, "approve");
+  expect(await at.phoneDoes({ status: "requested" })).toMatchObject({ kind: "run_intent" });
+  expect(await run).toMatchObject({ data: { status: "requested" } });
+});
+
+test("keypad tones on a phone call need a card too", async () => {
+  await using at = await owner("desktop", true);
+  expect(at.offers("send_dtmf")).toBeTrue();
+  const call = at.invoke("send_dtmf", { digits: "1" });
+  const card = await at.card();
+  at.answer(card, "deny");
+  expect(await call).toMatchObject(DENIED);
+  expect(at.reached).toEqual([]);
+});
+
+test("a phone errand asks on a card that names whom it calls", async () => {
+  await using at = await owner("desktop");
+  const refused = at.askOnCard();
+  const card = await at.card();
+  for (const value of Object.values(errand)) expect(JSON.stringify(card)).toContain(value);
+  at.answer(card, "approve");
+  expect(await refused).toBeUndefined();
+});

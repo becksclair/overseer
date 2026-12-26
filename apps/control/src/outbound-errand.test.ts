@@ -2650,6 +2650,63 @@ describe("strict owner-only security invariant", () => {
     },
   );
 
+  test("a follow-up calls nobody without a card while the owner has said nothing", async () => {
+    const control = new FakePhoneLineControl();
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({}),
+      phoneLineControl: control,
+      researchSources: {},
+    });
+    const progress = { run: 1, additions: 0, isOwnerSilent: true };
+    const shown: object[] = [];
+    let answer: string | undefined = "The owner chose not to go ahead.";
+    const bind = (isCardOffered = true) =>
+      orchestrator.bindOwnerTool({
+        sessionId: "owner-session",
+        isCurrent: () => true,
+        getPolicyContext: () => ({ trustTier: "owner" }),
+        progress: () => ({ ...progress }),
+        ...(isCardOffered && {
+          refusedOnCard: async (call) => {
+            shown.push(call);
+            return answer;
+          },
+        }),
+      });
+    const call = (binding: ReturnType<typeof bind>) =>
+      binding.invoke(
+        placeOutboundPhoneErrandToolName,
+        {
+          mandate: { action: "status" },
+          goal: "Confirm dinner",
+          venueName: "Kebab El Sol",
+          phoneNumber: KEBAB_NUMBER,
+        },
+        { toolCallId: crypto.randomUUID() },
+      );
+    const request = bind();
+    // Whatever they say while it is on its way has not been read when it was decided on.
+    const placing = call(request);
+    progress.isOwnerSilent = false;
+    expect(await placing).toEqual({ kind: "unavailable", reason: answer });
+    progress.isOwnerSilent = true;
+    expect(await call(bind(false))).toMatchObject({ kind: "unavailable" });
+    expect(control.placeCalls).toEqual([]);
+
+    answer = undefined;
+    await call(request);
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+    const card = { venueName: "Kebab El Sol", phoneNumber: KEBAB_NUMBER, goal: "Confirm dinner" };
+    expect(shown).toEqual([card, card]);
+
+    // A call that the request already placed is refused without asking them.
+    progress.run += 1;
+    expect(await call(request)).toMatchObject({
+      reason: expect.stringContaining("No second call was placed"),
+    });
+    expect(shown).toHaveLength(2);
+  });
+
   test("bindOwnerTool hard-denies invocation in external_phone and owner_locked contexts even without policy wrapping", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({

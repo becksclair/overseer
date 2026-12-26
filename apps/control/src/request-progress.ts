@@ -4,6 +4,11 @@ export type RequestProgress = {
   run: number;
   /** How often the owner has added something to it. */
   additions: number;
+  /**
+   * This run follows a reply, and no word of the owner has reached it since. Overseer started it by
+   * itself, so whatever that reply asked them is still open.
+   */
+  isOwnerSilent?: boolean;
 };
 
 /**
@@ -30,8 +35,13 @@ export class RequestRecord<T> {
 
   /** The same record for work that this run starts, and that stays its work once it is over. */
   forThisRun(): RequestRecord<T> {
-    const { run } = this.now();
-    return new RequestRecord(() => ({ ...this.now(), run }), this.done);
+    const { run, isOwnerSilent = false } = this.now();
+    return new RequestRecord(() => ({ ...this.now(), run, isOwnerSilent }), this.done);
+  }
+
+  /** Nobody has asked for what this run does, so what leaves or destroys something needs a card. */
+  get isOwnerSilent(): boolean {
+    return this.now().isOwnerSilent === true;
   }
 
   add(what: T) {

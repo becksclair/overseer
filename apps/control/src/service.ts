@@ -126,7 +126,14 @@ import {
   type RoutineTandems,
 } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
-import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
+import type { ActionDetails } from "./action-review.ts";
+import {
+  createDeviceActions,
+  deviceTools,
+  type CallMotion,
+  type IntentCandidate,
+  type PhoneResult,
+} from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
   handleBtwHttpRequest,
@@ -376,6 +383,7 @@ import {
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
 import { changeReminder, reminderChangeTools } from "./reminder-changes.ts";
+import { actsAtOnce, cardLine, refusedOnCard } from "./silent-owner-cards.ts";
 import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
@@ -7346,6 +7354,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const intents = deviceAway
         ? deviceSupport.get(awayId) !== "actions"
         : !!device?.socket?.data.intentActions;
+      /** What the phone offered, for the owner to read on a card. The model names it by its ID. */
+      const foundIntents = new Map<string, IntentCandidate>();
       const actions: OperatorToolBinding = {
         tools:
           device?.session && (device.socket || deviceAway)
@@ -7372,6 +7382,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           if (!active()) return denied;
           turnTainted = true;
+          const { candidates = [] } = result.structuredContent as Pick<PhoneResult, "candidates">;
+          for (const candidate of candidates) foundIntents.set(candidate.id, candidate);
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
@@ -7704,6 +7716,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
               isCurrent: isOwnerCurrent,
               isTurnTainted: () => turnTainted,
+              isOwnerSilent: () => progress?.().isOwnerSilent === true,
               authorizePluginCall,
             })
           : undefined;
@@ -7756,6 +7769,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId,
               isCurrent,
               progress,
+              refusedOnCard: (args, signal) =>
+                refusedOnCard(approve, { tool: placeOutboundPhoneErrandToolName, args, signal }),
               getPolicyContext: () =>
                 readPhoneContext?.() ??
                 (options.isPhoneCallSession?.(sessionId) === true ||
@@ -7774,6 +7789,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
       const saveTool = ownCall ? saveReminderTool : undefined;
+      /** What the card of a tool that acts at once says beside its arguments, which only have IDs. */
+      const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
+        const { reminderId, id, candidateId } = (args ?? {}) as Record<string, unknown>;
+        if (tool === "run_android_intent") {
+          const found = foundIntents.get(String(candidateId));
+          return cardLine("App", found && `${found.app} (${found.label})`, "candidateId");
+        }
+        if (tool === "delete_reminder") {
+          const { reminders: scheduled, pausedReminders } = reminders.list();
+          const all = [...scheduled, ...pausedReminders];
+          return cardLine(
+            "Reminder",
+            all.find((one) => one.id === reminderId)?.title,
+            "reminderId",
+          );
+        }
+        if (tool === "delete_standing_instruction")
+          return cardLine(
+            "Standing instruction",
+            ledger.standingInstructions.list().find((one) => one.id === id)?.text,
+            "id",
+          );
+      };
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
       const answeredCreates = new RequestRecord<string>(progress);
@@ -7837,6 +7875,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
+          if (actsAtOnce(name) && progress?.().isOwnerSilent) {
+            const reason = await refusedOnCard(approve, {
+              tool: name,
+              args,
+              details: cardDetails(name, args),
+              signal: call.signal,
+            });
+            if (reason) return { kind: "denied", reason };
+            if (call.signal?.aborted || !runs()) return denied;
+          }
           if (saveTool && name === saveTool.name) {
             if (!jobContinues()) return denied;
             const result = saveReminder(

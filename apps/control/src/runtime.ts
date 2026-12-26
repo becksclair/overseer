@@ -476,6 +476,10 @@ type ActiveTask = TaskDispatch & {
   isJustSentBack?: boolean;
   /** How often Overseer has sent it back, for the rest of it or for another try. */
   sentBack?: number;
+  /** The operator has replied, and nothing that the owner said has reached it since. */
+  hasLastWord?: boolean;
+  /** It was sent back like that, so what the reply asked the owner is still open. */
+  isOwnerSilent?: boolean;
   /** The latest step the operator described, and when it began. */
   step?: { text: string; at: number };
   /** The operator's reply so far. */
@@ -5245,6 +5249,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       progress: () => ({
                         run: claimed.sentBack ?? 0,
                         additions: claimed.additionCount ?? 0,
+                        isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
@@ -5901,7 +5906,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           news?.accepted(action.commandId);
           facts?.accepted();
           (task.acceptedFollowups ??= []).push(action.commandId);
-          if (!isSteer) task.sentBack = (task.sentBack ?? 0) + 1;
+          if (isSteer) task.hasLastWord = task.isOwnerSilent = false;
+          else task.sentBack = (task.sentBack ?? 0) + 1;
           if (tools) task.foregroundToolsClosed = false;
         }
       }
@@ -9356,6 +9362,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   function acceptReply(task: ActiveTask, reply: Reply, keepAll: boolean, isCurrent = true) {
     if (isCurrent) task.hasAnswered = true;
+    task.hasLastWord = true;
     const { text } = reply;
     // A reply that was all for the voice takes nothing from what the owner reads.
     if (text || task.replyText === undefined)
@@ -9539,6 +9546,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
+      if (kind === "rest" || task.hasLastWord || task.pendingReplyChecks) task.isOwnerSilent = true;
       const sendBackOwner = sessionTrustTier(task.sessionId) === "owner";
       result = await dispatchFollowup(operator, task, {
         kind: "prompt",

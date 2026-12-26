@@ -24,9 +24,14 @@ import { createCodingWorkerLane } from "./worker-lane.ts";
 export type Call = [name: string, args?: Record<string, unknown>];
 /**
  * What the model does with one request: a tool call, which can depend on the request, an answer that
- * ends its run, or an error.
+ * ends its run, or an error. `says` is the answer, or what comes with the call.
  */
-export type Step = Call | ((request: string) => Call) | "answers" | "fails";
+export type Step =
+  | Call
+  | ((request: string) => Call)
+  | { says: string; call?: Call }
+  | "answers"
+  | "fails";
 export type Card = { approvalId: string; state: string; taskId: string };
 
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
@@ -74,7 +79,9 @@ export async function startTypedWork(
       ...call.media,
       data_base64: (given.includes("original") ? original : (photo ?? original))![0],
     };
-    const code = `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
+    const code = given.startsWith("Note")
+      ? `return await tools.messenger.remember(${JSON.stringify({ text: given })});`
+      : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
     const run = await (tools as OperatorToolBinding).invoke(
       "codemode",
       { code },
@@ -148,13 +155,15 @@ export async function startTypedWork(
     });
     const step = script.shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
-    const next = typeof step === "function" ? step(text) : step === "answers" ? undefined : step;
+    const spoken = typeof step === "object" && "says" in step ? step : undefined;
+    const next =
+      typeof step === "function" ? step(text) : Array.isArray(step) ? (step as Call) : spoken?.call;
     const [toolCall, toolArguments = {}] = next ?? [];
     model.end({
       ...(toolCall && { toolCall, toolArguments: JSON.stringify(toolArguments) }),
       toolCallId: `call_${requests.length}`,
     });
-    model.answer(() => (next ? "" : "Done"));
+    model.answer(() => spoken?.says ?? (next ? "" : "Done"));
   });
 
   async function owner(sessionId: string, deviceId?: string, cards: object = CARDS) {
@@ -261,6 +270,8 @@ export async function startTypedWork(
         });
     },
     received: messenger.received,
+    /** The harmless plugin tools that a worker used. */
+    notes: messenger.calls,
     workers,
     stored,
     requests,

@@ -112,6 +112,8 @@ export type BindConnectorEventToolsOptions = {
   isPluginEnabled?: (plugin: string) => boolean;
   isCurrent: () => boolean;
   isTurnTainted: () => boolean;
+  /** Whether a follow-up of Overseer's own asks, with no word of the owner since the last reply. */
+  isOwnerSilent?: () => boolean;
   authorizePluginCall?: PortableMcpCallAuthorization;
 };
 
@@ -247,6 +249,7 @@ export function bindConnectorEventTools(
     isPluginEnabled,
     isCurrent,
     isTurnTainted,
+    isOwnerSilent,
     authorizePluginCall,
   } = options;
 
@@ -270,7 +273,8 @@ export function bindConnectorEventTools(
     };
     const permissionDecision = evaluatePluginToolPermission(permissionTier, annotations);
     const tainted = isTurnTainted() || Boolean(params.untrustedSources?.length);
-    const requiresApproval = permissionDecision === "require_approval" || tainted;
+    const requiresApproval =
+      permissionDecision === "require_approval" || tainted || isOwnerSilent?.() === true;
     if (!requiresApproval) return undefined;
 
     if (!authorizePluginCall) {

@@ -455,7 +455,8 @@ export function createCodingWorkerLane(options: {
                 "This request already asked the owner for exactly this, and they declined it. They were not asked again",
               );
             const wasDeclined = before !== undefined;
-            if (!sources?.length && !isSecondJob && !wasDeclined) {
+            const { isOwnerSilent } = declined;
+            if (!sources?.length && !isSecondJob && !wasDeclined && !isOwnerSilent) {
               firstAction = false;
               return await serial(() => run(name, args, call));
             }
@@ -489,13 +490,14 @@ export function createCodingWorkerLane(options: {
               });
               if (!current) return denied("Coding action was not authorized");
               if (typeof current === "string") return { kind: "result", status: current };
-              const mayClassify = firstAction && !isSecondJob && !wasDeclined;
+              const mayClassify = firstAction && !isSecondJob && !wasDeclined && !isOwnerSilent;
               firstAction = false;
               const given = await consent(action.data, current, {
                 sources: sources ?? [],
                 mayClassify,
                 isSecondJob,
                 wasDeclined,
+                isOwnerSilent,
                 signal: call.signal,
               });
               if (given === "declined") declined.add(action.data);
@@ -503,7 +505,9 @@ export function createCodingWorkerLane(options: {
                 return denied(
                   isSecondJob
                     ? "This request already started a coding job, and the owner did not approve a second one"
-                    : "Coding action was not authorized",
+                    : isOwnerSilent
+                      ? "The owner has said nothing since the last reply, so this needs their approval, and they did not give it"
+                      : "Coding action was not authorized",
                 );
               // Use the parsed snapshot that was shown, never a caller's mutable argument object.
               return await serial(() => run(name, action.data.args, call, given === "approved"));

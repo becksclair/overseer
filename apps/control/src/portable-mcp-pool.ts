@@ -362,8 +362,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   arguments: Record<string, unknown>;
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
-  /** Only a follow-up needs approval for it, because an earlier run of its request used the tool. */
-  isCardForRepeat?: boolean;
+  /** Only a follow-up needs approval for it. The owner's settings alone would not ask. */
+  isCardForFollowUp?: boolean;
   tainted?: boolean;
   /** The exact message this call would send, for the owner to read before approving. */
   message?: OutgoingMessage;
@@ -385,18 +385,18 @@ export type PortableMcpCallAuthorization = ((invocation: {
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**
-   * For a follow-up in which Overseer asks for the rest of a request. `used`: an earlier run acted
-   * with this tool, so full access does not cover what would need approval without it. `ask`: it
-   * made exactly this call, and the owner has said something since, so only they know whether they
-   * want it again.
+   * For a follow-up in which Overseer asks for the rest of a request. `low_risk`: full access does
+   * not cover what would need approval without it, because an earlier run acted with this tool or
+   * the owner has said nothing since the last reply. `ask`: an earlier run made exactly this call,
+   * and the owner has said something since, so only they know whether they want it again.
    */
-  repeats?:
+  followUpLimit?:
     | ((call: {
         plugin: string;
         server: string;
         tool: CachedMcpTool;
         arguments: Record<string, unknown>;
-      }) => "ask" | "used" | undefined)
+      }) => "ask" | "low_risk" | undefined)
     | undefined;
   /**
    * The same for a worker that starts now. It works for this run also once Overseer asks for the
@@ -1239,17 +1239,17 @@ export class PortableMcpPool {
       tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints
         ? "require_approval"
         : evaluatePluginToolPermission(tier, tool.annotations);
-    const repeats = options.authorize?.repeats?.({ ...id, tool, arguments: args.shown });
+    const limit = options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
     const decision =
-      repeats === "ask"
+      limit === "ask"
         ? "require_approval"
         : permission(
-            repeats === "used" && installation.permissionTier === "full_access"
+            limit === "low_risk" && installation.permissionTier === "full_access"
               ? "allow_low_risk"
               : installation.permissionTier,
           );
     const needsApproval = decision === "require_approval";
-    const isCardForRepeat =
+    const isCardForFollowUp =
       needsApproval && permission(installation.permissionTier) !== "require_approval";
     /** What the plugin has for the owner to read before this call. */
     const readCard = async (over: PooledConnection) => {
@@ -1281,7 +1281,7 @@ export class PortableMcpPool {
             arguments: structuredClone(args.shown),
             permissionTier: installation.permissionTier,
             decision,
-            ...(isCardForRepeat && { isCardForRepeat }),
+            ...(isCardForFollowUp && { isCardForFollowUp }),
             ...card.reviewed,
             ...(card.details && { details: card.details }),
             ...(card.subject && { subject: card.subject }),

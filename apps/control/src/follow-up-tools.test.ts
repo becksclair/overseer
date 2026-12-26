@@ -6,6 +6,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { DraftMessage } from "@overseer/protocol";
+import type { ReplyJudge, ReplyVerdict } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
 import {
@@ -56,15 +57,17 @@ const APPOINTMENT: Call = [
   { title: "Haircut", start: "2099-01-03T18:00:00+01:00", end: "2099-01-03T18:30:00+01:00" },
 ];
 
-async function conversation() {
+async function conversation(judgeReply?: ReplyJudge) {
   const sentDrafts: DraftMessage[] = [];
   const jobs: string[] = [];
   const appointments: unknown[] = [];
-  const verdicts: ("partial" | "complete")[] = [];
+  const verdicts: ReplyVerdict[] = [];
   const work = await startTypedWork((ledger) => ({
     codingWorkers: codingLane(ledger, jobs),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
-    judgeReply: async () => verdicts.shift() ?? "complete",
+    // A judge that finds every coding job in the owner's own words.
+    judgeToolIntent: async () => "aligned" as const,
+    judgeReply: judgeReply ?? (async () => verdicts.shift() ?? "complete"),
     phoneCalendar: () => ({
       tools: [{ name: APPOINTMENT[0], description: "Save it", inputSchema: z.looseObject({}) }],
       invoke: async (_name, args) => ({ kind: "saved", number: appointments.push(args) }),
@@ -116,13 +119,13 @@ async function conversation() {
     startCall: () => openCall(runtime, "mac", epoch, { sessionChannel: "standard" }),
     /** Asks for something of which the first run does `first`, and the follow-up `then`. */
     async ask(
-      ending: "answers" | "fails",
+      ending: "answers" | "fails" | { says: string },
       first: Step[],
       then: Step[],
       from: "typed" | "spoken" | "phone" = "typed",
     ) {
       [asked, before] = [work.requests.length, ended()];
-      if (ending === "answers") verdicts.push("partial");
+      if (ending !== "fails") verdicts.push("partial");
       work.follow([...first, ending, ...then]);
       const instruction = "Do both things";
       if (from === "spoken")
@@ -156,13 +159,20 @@ async function conversation() {
         return LIST;
       };
     },
-    /** From here on, the owner lets the messenger send without a card. */
-    letSend: () =>
+    /** From here on, the owner lets the messenger send without a card, or as they choose. */
+    letSend: (permissionTier: "ask" | "allow_low_risk" | "full_access" = "full_access") =>
       void ledger.plugins.upsertInstallation({
         plugin: "messenger",
         enabled: true,
-        permissionTier: "full_access",
+        permissionTier,
       }),
+    /** What the owner got to read in this conversation. */
+    replies: () =>
+      ledger
+        .replay("mac", 0)
+        .events.flatMap((event) =>
+          event.type === "AssistantTurnFinal" ? [event.payload.text] : [],
+        ),
     /** What the model was asked for this request, once it is over. */
     async over() {
       await until(
@@ -237,7 +247,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       expect(requests.at(-1)!.text).toContain("already");
       expect(at.received).toEqual([FILE]);
       expect(approved()).toBe(1);
-      expect(at.approvals()[0]).not.toHaveProperty("isCardForRepeat");
+      expect(at.approvals()[0]).not.toHaveProperty("isCardForFollowUp");
     });
 
     test("a send that needed no approval", async () => {
@@ -253,7 +263,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       await at.over();
       expect(at.received).toEqual([FILE]);
       // Only the follow-up made that card necessary, so it can be counted. The refusal had none.
-      expect(at.approvals().map(({ isCardForRepeat }) => isCardForRepeat)).toEqual([
+      expect(at.approvals().map(({ isCardForFollowUp }) => isCardForFollowUp)).toEqual([
         undefined,
         true,
       ]);
@@ -551,4 +561,144 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     for (const fact of told) expect(news).toContain(fact);
     for (const fact of untold) expect(news).not.toContain(fact);
   });
+});
+
+// The owner wrote "Send it once I've okayed it". She showed the draft and asked, and a wrong verdict
+// had her go on. They had said nothing.
+describe("while the owner has said nothing since the reply", () => {
+  const ASKS = { says: "Here is the draft for Amparo. Say the word and it goes." };
+
+  test.each(["allow_low_risk", "ask", "full_access"] as const)(
+    "a message that they have yet to approve needs a card (%s)",
+    async (tier) => {
+      const at = await conversation();
+      const menu = await at.menu();
+      at.letSend(tier);
+      await at.ask(ASKS, [], [send("Amparo", menu)]);
+      const card = await at.screen.sees();
+      expect(card).toMatchObject({ kind: "action", card: { tool: "plugin_mcp_call" } });
+      expect(JSON.stringify(card)).toContain("You have not said anything since.");
+      expect(at.received).toEqual([]);
+      at.screen.elsewhere(at.screen.approval(card, "deny"));
+      await at.over();
+      expect(at.received).toEqual([]);
+      const [approval] = at.approvals();
+      expect(approval!.isCardForFollowUp).toBe(tier === "full_access" ? true : undefined);
+    },
+  );
+
+  test("the same goes for another try, if she had replied before the first one failed", async () => {
+    const at = await conversation();
+    const menu = await at.menu();
+    at.letSend();
+    await at.ask("fails", [{ ...ASKS, call: LIST }], [send("Amparo", menu)]);
+    at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
+    await at.over();
+    expect(at.received).toEqual([]);
+  });
+
+  test("and for another try of the follow-up", async () => {
+    const at = await conversation();
+    const menu = await at.menu();
+    at.letSend();
+    await at.ask(ASKS, [], ["fails", send("Amparo", menu)]);
+    at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
+    await at.over();
+    expect(at.received).toEqual([]);
+  });
+
+  test("another try after a failure without a reply sends as the request could", async () => {
+    const at = await conversation();
+    const menu = await at.menu();
+    at.letSend();
+    await at.ask("fails", [], [send("Amparo", menu)]);
+    await at.over();
+    expect(at.received).toEqual([FILE]);
+    expect(at.approvals()).toEqual([]);
+  });
+
+  test("a worker that it starts keeps asking, also once they have said something", async () => {
+    const at = await conversation();
+    await at.startCall();
+    const menu = await at.menu();
+    at.letSend();
+    const [name, args] = send("Amparo", menu);
+    let release: (() => void) | undefined;
+    await at.ask(
+      ASKS,
+      [],
+      [
+        () => {
+          release = at.holdWorkers();
+          return [name, { ...args, wait: false }];
+        },
+        at.whileOwnerAdds("What is the weather like?"),
+        (request) => {
+          release!();
+          return waits(request) as Call;
+        },
+      ],
+      "spoken",
+    );
+    const card = await at.screen.sees();
+    expect(at.received).toEqual([]);
+    at.screen.elsewhere(at.screen.approval(card, "deny"));
+    await at.over();
+    expect(at.received).toEqual([]);
+  });
+
+  test("their word in the follow-up lets it send", async () => {
+    const at = await conversation();
+    await at.startCall();
+    const menu = await at.menu();
+    at.letSend();
+    await at.ask(ASKS, [], [at.whileOwnerAdds("Yes, send it"), send("Amparo", menu)], "spoken");
+    await at.over();
+    expect(at.received).toEqual([FILE]);
+    expect(at.approvals()).toEqual([]);
+  });
+
+  test("a part that was really left out is finished, and harmless work needs no card", async () => {
+    const at = await conversation();
+    at.saveTulips();
+    at.letSend();
+    const [name, args] = send("Note the frame", await at.menu());
+    await at.ask("answers", [], [LIST, [name, args], { says: "You also have the tulips." }]);
+    await at.over();
+    expect(at.notes).toEqual(["remember Note the frame"]);
+    expect(at.approvals()).toEqual([]);
+    expect(at.replies().slice(-2)).toEqual(["Done", "You also have the tulips."]);
+    expect(outcomes(at.ledger, "mac").at(-1)).toMatchObject({
+      payload: { summary: "Done\n\nYou also have the tulips." },
+    });
+  });
+
+  test("a first coding job needs a card", async () => {
+    const at = await conversation();
+    await at.ask(ASKS, [], [codingJob("Do both things")]);
+    const card = await at.screen.sees();
+    expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
+    expect(JSON.stringify(card)).toContain("You have not said anything since.");
+    at.screen.elsewhere(at.screen.approval(card, "deny"));
+    const requests = await at.over();
+    expect(requests.at(-1)!.text).toContain("said nothing since the last reply");
+    expect(at.jobs).toEqual([]);
+  });
+
+  test.each(["deny", "approve"] as const)(
+    "deleting a reminder needs a card (%s)",
+    async (decision) => {
+      const at = await conversation();
+      at.saveTulips();
+      const [{ id, revision } = { id: "", revision: 0 }] = at.ledger.reminders.scheduled();
+      await at.ask(ASKS, [], [["delete_reminder", { reminderId: id, revision }]]);
+      const card = await at.screen.sees();
+      expect(JSON.stringify(card)).toContain("Reminder: Water the tulips");
+      expect(at.titles()).toEqual(["Water the tulips"]);
+      at.screen.elsewhere(at.screen.approval(card, decision));
+      const requests = await at.over();
+      expect(at.titles()).toEqual(decision === "approve" ? [] : ["Water the tulips"]);
+      if (decision === "deny") expect(requests.at(-1)!.text).toContain("Nothing was done");
+    },
+  );
 });

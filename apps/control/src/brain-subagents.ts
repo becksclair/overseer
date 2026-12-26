@@ -504,8 +504,8 @@ function authorizeWorker(
     }
   };
   return Object.assign(authorize, {
-    repeats: (call: Parameters<NonNullable<typeof authorize.repeats>>[0]) =>
-      (live()?.currentAuthorize ?? spawnedWith)?.repeats?.(call),
+    followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
   });
 }
 

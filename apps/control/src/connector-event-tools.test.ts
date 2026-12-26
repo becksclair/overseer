@@ -1394,6 +1394,40 @@ test("liveness and abort checks deny before and after execution without mutating
   ).toMatchObject({ kind: "denied" });
 });
 
+test.each([true, false])(
+  "a subscription under full access needs approval while the owner is silent (%s)",
+  async (isOwnerSilent) => {
+    const asked: string[] = [];
+    let removed = 0;
+    const binding = bindConnectorEventTools({
+      connectorEvents: {
+        getSubscriptionSummary: () => ({
+          plugin: "whatsapp",
+          server: "connector",
+          eventName: "chat",
+        }),
+        unsubscribe: async () => void removed++,
+      } as never,
+      getPermissionTier: () => "full_access",
+      isCurrent: () => true,
+      isTurnTainted: () => false,
+      isOwnerSilent: () => isOwnerSilent,
+      authorizePluginCall: async ({ tool }) => {
+        asked.push(tool.name);
+        return false;
+      },
+    });
+    await binding.invoke(
+      UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
+      { id: crypto.randomUUID() },
+      { toolCallId: "silent" },
+    );
+    expect([asked, removed]).toEqual(
+      isOwnerSilent ? [[UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME], 0] : [[], 1],
+    );
+  },
+);
+
 test("R1 security hardening: DeferredToolRegistry tool_search taint, mid-approval downgrade, schema/id clamping, card summary priority, pre-flight gates, and error scrubbing", async () => {
   const portableRead: ControlServiceOptions["portableRead"] = {
     bind: () => ({

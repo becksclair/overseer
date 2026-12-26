@@ -847,7 +847,7 @@ export async function createPluginSubagentRuntime(
                         invocation.tool.annotations?.destructiveHint !== false,
                       permissionTier: invocation.permissionTier,
                       approved,
-                      ...(answer && invocation.isCardForRepeat && { isCardForRepeat: true }),
+                      ...(answer && invocation.isCardForFollowUp && { isCardForFollowUp: true }),
                       ...(refusal && { refusal }),
                     });
                     store.appendEvent(agentId, voiceSessionId, "approval", approvalDetail);
@@ -861,7 +861,8 @@ export async function createPluginSubagentRuntime(
                 }
               : undefined;
             const wrappedAuthorize =
-              authorize && Object.assign(authorize, { repeats: options.authorize?.repeats });
+              authorize &&
+              Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
 
             let outcome;
             try {

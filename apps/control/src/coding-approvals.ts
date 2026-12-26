@@ -27,6 +27,8 @@ export type CodingConsent = (
     isSecondJob?: boolean;
     /** They declined exactly this for the same request, and have said something since. */
     wasDeclined?: boolean;
+    /** It comes from a follow-up of Overseer's own, and they have said nothing since the reply. */
+    isOwnerSilent?: boolean;
     signal?: AbortSignal;
   },
 ) => Promise<"approved" | "asked" | "declined" | undefined>;
@@ -138,7 +140,7 @@ export class CodingApprovals {
     return async (
       action,
       { projectId, instanceId, model, reasoningEffort },
-      { sources, mayClassify, isSecondJob, wasDeclined, signal: callSignal },
+      { sources, mayClassify, isSecondJob, wasDeclined, isOwnerSilent, signal: callSignal },
     ) => {
       const session = scope.sessionId;
       const signal = callSignal
@@ -170,6 +172,8 @@ export class CodingApprovals {
               : sources.length > 0 &&
                 "Kate saw outside content. Confirm this exact action before it goes to T3.",
           wasDeclined && "You declined exactly this before, in the same request.",
+          isOwnerSilent &&
+            "This comes from a check after the last reply. You have not said anything since.",
         ]
           .filter(Boolean)
           .join(" "),
