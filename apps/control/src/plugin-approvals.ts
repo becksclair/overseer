@@ -646,8 +646,8 @@ export class PluginApprovals {
           shareOne(what.matches, [{ args: call.arguments }]),
         );
         if (same?.repeat === "unclear") return "ask" as const;
-        if (acted.isOwnerSilent || calls.some(({ what }) => what.state !== "declined"))
-          return "low_risk" as const;
+        if (acted.isOwnerSilent) return "harmless" as const;
+        if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;
       },
     });
   }

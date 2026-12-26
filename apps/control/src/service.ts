@@ -382,8 +382,15 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { changeReminder, reminderChangeTools } from "./reminder-changes.ts";
-import { actsAtOnce, cardLine, refusedOnCard } from "./silent-owner-cards.ts";
+import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
+import {
+  aboutCall,
+  NEEDS_OWNERS_WORDS,
+  refusedOnCard,
+  SILENT_OWNER_RULES,
+  silentOwnerRule,
+  UnjudgedToolError,
+} from "./silent-owner-cards.ts";
 import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
@@ -7317,6 +7324,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
+      /** Outside content was read, so nothing after it counts as the owner's own rule. */
+      const mayChangeStanding = ({
+        untrustedSources = [],
+      }: Parameters<OperatorToolBinding["invoke"]>[2]) =>
+        !turnTainted &&
+        untrustedSources.every(
+          (source) => source === "transcript" || source === "standing-instructions",
+        );
       const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged);
       const standing: OperatorToolBinding = {
         tools: ownerToolsAllowed ? standingTools : [],
@@ -7327,11 +7342,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             call.signal?.aborted ||
             !isOwnerCurrent() ||
             options.isPhoneCallSession?.(sessionId) ||
-            (name !== "list_standing_instructions" &&
-              (turnTainted ||
-                call.untrustedSources?.some(
-                  (source) => source !== "transcript" && source !== "standing-instructions",
-                )))
+            (name !== "list_standing_instructions" && !mayChangeStanding(call))
           )
             return {
               kind: "denied",
@@ -7581,6 +7592,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       )
         ? undefined
         : offered;
+      const isPortable = (name: string) =>
+        portable?.tools.some((tool) => tool.name === name) === true;
+      /** The owner chose the portable reads one by one, and they cannot do anything else. */
+      const ruleOf = (name: string) => (isPortable(name) ? "free" : silentOwnerRule(name));
       function refreshCards() {
         cardsChanged(sessionId);
       }
@@ -7789,28 +7804,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
       const saveTool = ownCall ? saveReminderTool : undefined;
-      /** What the card of a tool that acts at once says beside its arguments, which only have IDs. */
+      /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
-        const { reminderId, id, candidateId } = (args ?? {}) as Record<string, unknown>;
-        if (tool === "run_android_intent") {
-          const found = foundIntents.get(String(candidateId));
-          return cardLine("App", found && `${found.app} (${found.label})`, "candidateId");
+        const { reminderId, id, candidateId, text } = (args ?? {}) as Record<string, unknown>;
+        switch (tool) {
+          case "run_android_intent": {
+            const found = foundIntents.get(String(candidateId));
+            return aboutCall(["candidateId"], { App: found && `${found.app} (${found.label})` });
+          }
+          case deleteReminderTool.name: {
+            const { reminders: scheduled, pausedReminders } = reminders.list();
+            const all = [...scheduled, ...pausedReminders];
+            return aboutCall(["reminderId", "revision"], {
+              Reminder: all.find((one) => one.id === reminderId)?.title,
+            });
+          }
+          case "add_standing_instruction":
+            return aboutCall(["text"], { "New standing instruction": text });
+          case "update_standing_instruction":
+          case "delete_standing_instruction": {
+            const now = ledger.standingInstructions.list().find((one) => one.id === id)?.text;
+            return tool === "update_standing_instruction"
+              ? aboutCall(["id", "revision", "text"], {
+                  "The instruction now": now,
+                  "Would become": text,
+                })
+              : aboutCall(["id", "revision"], { "Standing instruction": now });
+          }
         }
-        if (tool === "delete_reminder") {
-          const { reminders: scheduled, pausedReminders } = reminders.list();
-          const all = [...scheduled, ...pausedReminders];
-          return cardLine(
-            "Reminder",
-            all.find((one) => one.id === reminderId)?.title,
-            "reminderId",
-          );
-        }
-        if (tool === "delete_standing_instruction")
-          return cardLine(
-            "Standing instruction",
-            ledger.standingInstructions.list().find((one) => one.id === id)?.text,
-            "id",
-          );
       };
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
@@ -7875,7 +7896,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
-          if (actsAtOnce(name) && progress?.().isOwnerSilent) {
+          const rule = progress?.().isOwnerSilent ? ruleOf(name) : "free";
+          if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
+          const asks = rule === "card" || rule === "destroys";
+          // A change that is refused in any case is not worth a question.
+          const isPointless =
+            standingTools.some((tool) => tool.name === name) && !mayChangeStanding(call);
+          if (asks && !isPointless) {
             const reason = await refusedOnCard(approve, {
               tool: name,
               args,
@@ -8173,6 +8200,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         },
       };
+      for (const { name } of registry.tools)
+        if (!SILENT_OWNER_RULES.has(name) && !isPortable(name))
+          options.onError?.(new UnjudgedToolError(name));
       bindOptions?.onBound?.(new Set(registry.tools.map(({ name }) => name)), () => {
         if (heldByAsker(expected) || bindOptions.afterCall?.ownerHolds()) return "held";
         return sameOwner() ? "suspended" : "over";

@@ -79,8 +79,9 @@ export async function startTypedWork(
       ...call.media,
       data_base64: (given.includes("original") ? original : (photo ?? original))![0],
     };
-    const code = given.startsWith("Note")
-      ? `return await tools.messenger.remember(${JSON.stringify({ text: given })});`
+    const tool = { Note: "remember", Post: "post" }[given.split(" ", 1)[0]!];
+    const code = tool
+      ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
       : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
     const run = await (tools as OperatorToolBinding).invoke(
       "codemode",

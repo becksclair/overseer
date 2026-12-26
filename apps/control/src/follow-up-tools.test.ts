@@ -588,6 +588,21 @@ describe("while the owner has said nothing since the reply", () => {
     },
   );
 
+  test.each(["allow_low_risk", "ask", "full_access"] as const)(
+    "so does a tool that leaves out whether it reaches other people (%s)",
+    async (tier) => {
+      const at = await conversation();
+      const menu = await at.menu();
+      at.letSend(tier);
+      await at.ask(ASKS, [], [send("Post that we are open", menu)]);
+      const card = await at.screen.sees();
+      expect(at.notes).toEqual([]);
+      at.screen.elsewhere(at.screen.approval(card, "deny"));
+      await at.over();
+      expect(at.notes).toEqual([]);
+    },
+  );
+
   test("the same goes for another try, if she had replied before the first one failed", async () => {
     const at = await conversation();
     const menu = await at.menu();

@@ -111,6 +111,14 @@ export function evaluatePluginToolPermission(
 }
 
 /**
+ * Whether a tool says that it only reads, or that it neither destroys anything nor reaches beyond
+ * its plugin. A hint that is missing says the opposite, as in the MCP specification.
+ */
+const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
+  hints?.readOnlyHint === true ||
+  (hints?.destructiveHint === false && hints.openWorldHint === false);
+
+/**
  * Filter out MCP Apps UI-only tools (`_meta.ui.visibility` contains `"app"` without `"model"`),
  * such as widget internal helpers that the model must not invoke directly.
  */
@@ -385,10 +393,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**
-   * For a follow-up in which Overseer asks for the rest of a request. `low_risk`: full access does
-   * not cover what would need approval without it, because an earlier run acted with this tool or
-   * the owner has said nothing since the last reply. `ask`: an earlier run made exactly this call,
-   * and the owner has said something since, so only they know whether they want it again.
+   * For a follow-up in which Overseer asks for the rest of a request. `harmless`: the owner has
+   * said nothing since the last reply, so only a tool that says it is harmless goes without a card,
+   * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
+   * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
+   * the owner has said something since, so only they know whether they want it again.
    */
   followUpLimit?:
     | ((call: {
@@ -396,7 +405,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
         server: string;
         tool: CachedMcpTool;
         arguments: Record<string, unknown>;
-      }) => "ask" | "low_risk" | undefined)
+      }) => "ask" | "harmless" | "low_risk" | undefined)
     | undefined;
   /**
    * The same for a worker that starts now. It works for this run also once Overseer asks for the
@@ -1241,10 +1250,10 @@ export class PortableMcpPool {
         : evaluatePluginToolPermission(tier, tool.annotations);
     const limit = options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
     const decision =
-      limit === "ask"
+      limit === "ask" || (limit === "harmless" && !isHarmless(tool.annotations))
         ? "require_approval"
         : permission(
-            limit === "low_risk" && installation.permissionTier === "full_access"
+            limit && installation.permissionTier === "full_access"
               ? "allow_low_risk"
               : installation.permissionTier,
           );

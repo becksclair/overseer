@@ -47,6 +47,16 @@ function startMessenger() {
         },
         async ({ text }) => done("remember", text),
       );
+      // Says that it destroys nothing, and leaves out that it reaches other people.
+      server.registerTool(
+        "post",
+        {
+          description: "Post a status.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false },
+        },
+        async ({ text }) => done("post", text),
+      );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>
         done("next"),

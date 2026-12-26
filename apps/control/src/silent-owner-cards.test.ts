@@ -137,6 +137,38 @@ test("deleting a standing instruction needs a card that says which", async () =>
   expect(standingInstructions.list()).toHaveLength(1);
 });
 
+test("a new standing instruction needs a card with its words, and a changed one with both", async () => {
+  await using at = await owner("desktop");
+  const { standingInstructions } = at.ledger;
+  const add = at.invoke("add_standing_instruction", { text: "Greet me in Spanish" });
+  const first = await at.card();
+  expect(JSON.stringify(first)).toContain("New standing instruction: Greet me in Spanish");
+  expect(standingInstructions.list()).toEqual([]);
+  at.answer(first, "approve");
+  await add;
+  const { id, revision } = standingInstructions.list()[0]!;
+
+  const changed = { id, revision, text: "Greet me in Galician" };
+  const update = at.invoke("update_standing_instruction", changed);
+  const second = await at.card();
+  expect(JSON.stringify(second)).toContain("The instruction now: Greet me in Spanish");
+  expect(JSON.stringify(second)).toContain("Would become: Greet me in Galician");
+  at.answer(second, "deny");
+  expect(await update).toMatchObject(DENIED);
+  expect(standingInstructions.list()).toMatchObject([{ text: "Greet me in Spanish" }]);
+});
+
+test("a reminder changes without a card", async () => {
+  await using at = await owner("desktop");
+  const { reminder } = at.ledger.reminders.create(
+    { title: "Water the tulips", dueAt: "2099-01-01T09:00:00Z" },
+    Date.now(),
+  );
+  const { id: reminderId, revision } = reminder;
+  await at.invoke("change_reminder", { reminderId, revision, title: "Water the roses" });
+  expect(at.ledger.reminders.scheduled()).toMatchObject([{ title: "Water the roses" }]);
+});
+
 test("a link or an app on the phone needs a card, and looking for apps does not", async () => {
   await using at = await owner("android");
   const link = at.invoke("open_link", { url: "https://example.test/confirm" });
