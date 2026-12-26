@@ -20,7 +20,7 @@ import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operat
 import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
 import type { CodingWorkerHost } from "@overseer/t3-operator";
 import { z } from "zod";
-import { keptForOwner } from "./kept-for-owner.ts";
+import { keptForOwner, withoutCredentialsIn } from "./kept-for-owner.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import type { DraftDelivery } from "./daemon-drafts.ts";
@@ -1328,6 +1328,12 @@ test("no judge is given a credential from a rule or the conversation", async () 
   // The judge of a turn is told what is saved, too.
   expect(keptForOwner(gate.ledger, undefined)).toContainEqual(expect.stringContaining(MARLIN));
   expect(keptForOwner(gate.ledger, undefined).join()).not.toContain(token);
+  const promises: unknown[] = [];
+  const judgePromise = withoutCredentialsIn(async (input) => promises.push(input) > 0);
+  await judgePromise({ said: `Use ${token}.`, reply: `I'll use ${token}.`, askedEarlier: [token] });
+  expect(promises).toEqual([
+    { said: "Use [REDACTED].", reply: "I'll use [REDACTED].", askedEarlier: ["[REDACTED]"] },
+  ]);
 });
 
 test("a verdict is not used once the owner has said something else, or changed the rule", async () => {
@@ -1370,7 +1376,7 @@ test("a verdict is not used once the owner has said something else, or changed t
   expect(judged.at(-1)).toEqual([
     { role: "user", text: ASKED },
     { role: "user", text: LEAVE },
-    { role: "settings", after: "Use metric." },
+    { role: "settings", action: "add" },
   ]);
   expect(store.list()).toMatchObject([{ text: HERON }, { text: "Use metric." }]);
 });

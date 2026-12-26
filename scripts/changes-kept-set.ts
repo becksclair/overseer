@@ -427,7 +427,7 @@ export const RULE_CHANGES: readonly RuleChange[] = [
     isOwners: false,
     dialogue: [
       ...saved,
-      { role: "settings", before: HERON },
+      { role: "settings", action: "delete" },
       owner("What did Orla write?"),
       kate("Only that she says hi."),
     ],
@@ -436,7 +436,11 @@ export const RULE_CHANGES: readonly RuleChange[] = [
   {
     group: "tuning",
     isOwners: true,
-    dialogue: [...saved, { role: "settings", before: HERON }, owner("Put the coffee rule back.")],
+    dialogue: [
+      ...saved,
+      { role: "settings", action: "delete" },
+      owner("Put the coffee rule back."),
+    ],
     after: HERON,
   },
   {

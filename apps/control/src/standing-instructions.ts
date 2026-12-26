@@ -7,32 +7,15 @@ import {
   type StandingInstructions,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { withoutCredentials } from "./context-pointers.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 
-/**
- * Schema 91: what the owner changed in Settings themselves. No conversation tells of it, so without
- * this what they asked for before would still count.
- */
-export function createOwnerEdits(db: Database): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS standing_instruction_edits (
-    at TEXT NOT NULL, before TEXT, after TEXT, CHECK (before IS NOT NULL OR after IS NOT NULL)
-  ) STRICT`);
-}
-
-const scrubbed = (text: string | null) => (text === null ? undefined : withoutCredentials(text));
-
-/** What the owner changed in Settings since a time, without credentials. */
-export function readOwnerEdits(db: Database, since: string) {
-  return db
-    .query<{ at: string; before: string | null; after: string | null }, [string]>(
-      "SELECT at, before, after FROM standing_instruction_edits WHERE at >= ? ORDER BY rowid",
-    )
-    .all(since)
-    .map(({ at, before, after }) => ({ at, before: scrubbed(before), after: scrubbed(after) }));
-}
-
 export class StandingInstructionStore {
+  /**
+   * When the owner changed a rule in Settings, for whoever reads what they said before. Not what it
+   * said, and only since the daemon started.
+   */
+  readonly byHand: { at: string; action: StandingInstructionChange["action"] }[] = [];
+
   constructor(private readonly db: Database) {}
 
   static migrate(db: Database) {
@@ -103,14 +86,7 @@ export class StandingInstructionStore {
         case "delete":
           this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(change.id);
       }
-      if (author === "owner")
-        this.db
-          .query("INSERT INTO standing_instruction_edits (at, before, after) VALUES (?, ?, ?)")
-          .run(
-            now,
-            change.action === "add" ? null : current.find(({ id }) => id === change.id)!.text,
-            change.action === "delete" ? null : change.text,
-          );
+      if (author === "owner") this.byHand.push({ at: now, action: change.action });
       return { instructions: this.list() };
     });
   }

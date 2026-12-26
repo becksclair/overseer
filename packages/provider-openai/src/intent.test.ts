@@ -1126,16 +1126,14 @@ test("the judge of a rule is told what changed outside the conversation, and onl
   expect(await ruleQuestion([said])).not.toContain("settings");
   const told = await ruleQuestion([
     said,
-    { role: "settings", before: "Order the Heron.", after: "Order the Finch." },
-    { role: "settings", before: "Order the Finch." },
-    { role: "settings", after: "Use metric." },
+    { role: "settings", action: "update" },
+    { role: "settings", action: "delete" },
     { role: "not_shown" },
   ]);
   for (const line of [
     "A line that begins with settings is a change that the user made",
-    'settings: the user changed the rule "Order the Heron." to "Order the Finch."',
-    'settings: the user deleted the rule "Order the Finch."',
-    'settings: the user added the rule "Use metric."',
+    "settings: the user changed a rule by hand",
+    "settings: the user deleted a rule by hand",
     "user: (words that are not shown here)",
   ])
     expect(told).toContain(line);

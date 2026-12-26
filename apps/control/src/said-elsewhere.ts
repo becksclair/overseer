@@ -41,6 +41,7 @@ import {
   type ThreadOf,
   threadKey,
 } from "./operator-lanes.ts";
+import type { StandingInstructionStore } from "./standing-instructions.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
@@ -50,9 +51,9 @@ import {
   lentSources,
   recordedSources,
   REPLY_NOT_SHOWN,
+  SAID_IN_PRIVATE,
 } from "./source-labels.ts";
 import { shownTurns } from "./spoken-order.ts";
-import { readOwnerEdits } from "./standing-instructions.ts";
 import { IS_WORKED_ON, workOnRecord } from "./work-on-record.ts";
 
 /*
@@ -155,6 +156,8 @@ type Entry = {
   at: string;
   /** Where it was said, as a heading. */
   place: string;
+  /** Stands on a line of its own before it, for what is not among the messages. */
+  lead?: string;
   /** Scrubbed, with who said it. */
   text: string;
   /**
@@ -563,6 +566,7 @@ function toEntries(
       taskId,
       at: message.createdAt,
       ...placeOf(event),
+      ...(message.hiddenReplyBefore && { lead: `You: ${SAID_IN_PRIVATE}` }),
       sources: [] as Sources,
       note: "",
       isGiven: true,
@@ -646,6 +650,7 @@ function render(entries: readonly Entry[], clock: Clock) {
     const next = `[${entry.place}, ${clock.day(entry.at)}]`;
     if (next !== heading) add((heading = next));
     const from = at;
+    if (entry.lead) add(`${clock.time(entry.at)} ${entry.lead}`);
     add(`${clock.time(entry.at)} ${entry.text}${entry.note}`);
     spans.push({ entry, from, to: at - 1 });
   }
@@ -717,7 +722,7 @@ const spanning = (a: Stretch, b: Stretch): Stretch => ({
 });
 
 const hashOf = (note: string) => Bun.hash(note).toString(36);
-const sizeOf = ({ text, note }: Entry) => bytes(text) + bytes(note);
+const sizeOf = ({ lead = "", text, note }: Entry) => bytes(lead) + bytes(text) + bytes(note);
 
 /** Collects messages and keeps the newest that fit. */
 class Newest {
@@ -1423,7 +1428,11 @@ function ownersWordsSince(database: Database, conversationId: string, since: str
  * What the owner did to their standing rules in Settings is in its place too, as it can outdate what
  * they said before.
  */
-export function readConversation(database: Database, readerId: string): RuleChangeLine[] {
+export function readConversation(
+  database: Database,
+  readerId: string,
+  byHand: StandingInstructionStore["byHand"] = [],
+): RuleChangeLine[] {
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return [];
   let newest: { role: "user" | "assistant"; text: string; at: string }[] = [];
@@ -1457,10 +1466,9 @@ export function readConversation(database: Database, readerId: string): RuleChan
   const lines: { at: string; line: RuleChangeLine }[] = [
     ...newest.map(({ at, role, text }) => ({ at, line: { role, text } })),
     ...notShown.map(({ at }) => ({ at, line: { role: "not_shown" as const } })),
-    ...readOwnerEdits(database, since).map(({ at, ...edit }) => ({
-      at,
-      line: { role: "settings" as const, ...edit },
-    })),
+    ...byHand
+      .filter(({ at }) => at >= since)
+      .map(({ at, action }) => ({ at, line: { role: "settings" as const, action } })),
   ];
   return lines
     .toSorted((a, b) => compare(a.at, b.at))

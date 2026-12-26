@@ -7519,8 +7519,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       /** What decides on a change to a rule. `state` changes with it, but not with what she says. */
       const readRules = () => {
+        const { byHand } = ledger.standingInstructions;
         const rules = ledger.standingInstructions.list();
-        const dialogue = readConversation(ledger.database, sessionId);
+        const dialogue = readConversation(ledger.database, sessionId, byHand);
         const byOwner = dialogue.filter(({ role }) => role !== "assistant");
         return { rules, dialogue, byOwner, state: JSON.stringify([rules, byOwner]) };
       };
@@ -9045,7 +9046,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         pushSent: false,
       };
     },
-    /** Notify connected clients that `end_voice_call` ended the active Overseer voice call. */
+    /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,
       input: { connectionEpoch?: number; reason?: string } = {},

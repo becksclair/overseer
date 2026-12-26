@@ -7,7 +7,12 @@ import type { Sources } from "@overseer/protocol";
 import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
-import { type FunctionCall, type LiveGatewayOptions, OpenAiLiveGateway } from "./index.ts";
+import {
+  type FunctionCall,
+  type LiveGatewayOptions,
+  OpenAiLiveGateway,
+  type OpenWork,
+} from "./index.ts";
 import { createDecisionsClassifier } from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
 
@@ -149,7 +154,7 @@ async function call(
     hangsUp: () => gateway.closeCall("session", { hungUp: true }),
     resets: () => gateway.forgetConversation("session"),
     /** The line drops. The app comes back for the same call with `reconnects`. */
-    drops: () => gateway.closeCall("session"),
+    drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
     /** The service hears the owner begin, or stop, before any word of it is written. */
     hearsSpeech: (edge: "started" | "stopped") => push(`session.input_audio.speech_${edge}`, {}),
@@ -833,7 +838,12 @@ describe("what she promises to words that were taken for talk", () => {
 
   test.each([
     ["while nothing runs", {}, "delegate_to_operator", []],
-    ["while other work runs", running, "steer_operator", [LETTER]],
+    [
+      "while other work runs",
+      { ...running, openWork: (): OpenWork[] => [{ what: LETTER, state: "running", sources: [] }] },
+      "steer_operator",
+      [LETTER],
+    ],
   ] as const)("is done %s", async (_, work, name, askedEarlier) => {
     const judged: Judged[] = [];
     const c = await call(TALK, { ...work, ...promises(judged) });
@@ -1024,6 +1034,63 @@ describe("what she promises to words that were taken for talk", () => {
       { instruction: newer },
       { instruction: `${CORRECTION}\n(Said later and already seen to: ${newer})` },
     ]);
+  });
+
+  test.each([undefined, "out_of_credits"] as const)(
+    "is kept once if the call ends for good after the line dropped, %s",
+    async (code) => {
+      let work: OpenWork[] = [];
+      let isDown = false;
+      const c = await promised({
+        openWork: () => work,
+        judgePromise: async () => {
+          if (isDown) throw new Error("No credits");
+          return true;
+        },
+      });
+      await Bun.sleep(1_000);
+      c.says("Good, thanks.");
+      await Bun.sleep(8_000);
+      // Then the judge has none either, and other work does not take her word back.
+      isDown = code !== undefined;
+      work = [{ what: LETTER, state: "running", sources: [] }];
+      c.drops(code);
+      await Bun.sleep(30_000);
+      // The app closes what is left before it tries again, and then has a minute for that.
+      c.drops();
+      await Bun.sleep(60_000);
+      expect(c.calls).toEqual([]);
+      c.hangsUp();
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toMatchObject([
+        { instruction: `${CORRECTION}\nGood, thanks.`, afterHangUp: true },
+      ]);
+    },
+  );
+
+  test("is done if the same words were at work when it was read, also once that is over", async () => {
+    let work: OpenWork[] = [
+      { what: CORRECTION, state: "running", askedOn: { kind: "phone" }, sources: [] },
+    ];
+    const c = await promised({ openWork: () => work });
+    await Bun.sleep(20_000);
+    work = [];
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("is read without the words of work that the call may not have", async () => {
+    const judged: Judged[] = [];
+    const c = await promised({
+      ...promises(judged),
+      activeTask: () => "Something withheld",
+      openWork: () => [{ state: "running", sources: [] }],
+    });
+    await Bun.sleep(20_000);
+    expect(judged).toEqual([{ said: CORRECTION, reply: PROMISE, askedEarlier: [] }]);
+    expect(c.errors).toEqual([]);
   });
 
   test("starts nothing for words that other work has by then", async () => {

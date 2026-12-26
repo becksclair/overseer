@@ -23,7 +23,10 @@ import {
   createCodeEar,
   createCodeJudge,
   createLastWordsJudge,
+  createPromiseJudge,
   createDecisionsClassifier,
+  createOpenTurnJudge,
+  createScreenJudge,
   createJobJudge,
   createNarrationJudge,
   createCallEndJudge,
@@ -40,7 +43,7 @@ import {
 } from "@overseer/provider-openai";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
-import { keptForOwner } from "./kept-for-owner.ts";
+import { keptForOwner, withoutCredentialsIn } from "./kept-for-owner.ts";
 import { Ledger } from "./ledger.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
@@ -106,6 +109,7 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
+import { openAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
@@ -1122,13 +1126,17 @@ async function startDaemon(
       console.error("Usage event could not be recorded", errorMessage(error));
     }
   };
-  const classifier = createDecisionsClassifier({ apiKey: openAiApiKey, onUsage: onAuxiliaryUsage });
+  const checks = openAiChecks((line) => console.error(line));
   const decisions = {
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
-    fetch: notedJudgeFetch(),
-    onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
+    fetch: checks.wrap(notedJudgeFetch()),
+    onError: checks.report((error) =>
+      console.error("Decisions request failed", errorMessage(error)),
+    ),
   };
+  const liveDecisions = { ...decisions, fetch: checks.wrap() };
+  const classifier = createDecisionsClassifier(liveDecisions);
   const judgeToolIntent =
     codingWorkers && process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1"
       ? createToolIntentJudge(decisions)
@@ -1206,7 +1214,9 @@ async function startDaemon(
     log: (message) => console.log(message),
   });
   const openAiRealtime = new OpenAiLiveGateway({
-    onDecisionUsage: onAuxiliaryUsage,
+    classify: classifier,
+    judgeScreen: createScreenJudge(liveDecisions),
+    judgeOpenTurn: createOpenTurnJudge(liveDecisions),
     apiKey: openAiApiKey,
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
     async onFunctionCall(call) {
@@ -1214,6 +1224,7 @@ async function startDaemon(
       await voice.handleOpenAiFunctionCall(call);
     },
     judgeLastWords: createLastWordsJudge(decisions),
+    judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
@@ -1272,6 +1283,7 @@ async function startDaemon(
       ? {}
       : {
           codeEar: createCodeEar({
+            fetch: checks.wrap(),
             apiKey: openAiApiKey,
             isCode: createCodeJudge(decisions),
             onUsage: onAuxiliaryUsage,
@@ -1390,11 +1402,14 @@ async function startDaemon(
           console.error("Call recording could not be saved", errorMessage(error)),
         );
     },
-    onError(error) {
+    onError: checks.report((error) => {
       note("error", { source: "live", error });
       console.error("OpenAI Live call operation failed", errorMessage(error));
+    }),
+    onDiagnostic(event) {
+      if (event.type === "session.started") checks.recovered();
+      noteLive(event);
     },
-    onDiagnostic: noteLive,
   });
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
@@ -1410,10 +1425,11 @@ async function startDaemon(
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     model: process.env.OVERSEER_VISION_MODEL,
-    onError(error) {
+    fetch: checks.wrap(),
+    onError: checks.report((error) => {
       note("error", { source: "vision", error });
       console.error("Vision lane request failed", errorMessage(error));
-    },
+    }),
   });
   if (localDesktop)
     void sweepSkyCuaObservations().catch(() => {

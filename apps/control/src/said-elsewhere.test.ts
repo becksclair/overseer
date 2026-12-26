@@ -32,7 +32,7 @@ import {
   type SaidReader,
   readConversation,
 } from "./said-elsewhere.ts";
-import { clearTurn, recordSources } from "./source-labels.ts";
+import { clearTurn, recordSources, SAID_IN_PRIVATE } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 
 const MAC = "mac";
@@ -165,6 +165,49 @@ test("a request brings what was typed and said elsewhere, once and in order", ()
   expect(mac.lines().slice(1)).toEqual(["15:10 Owner: Who comes?", "15:10 You: Ada and Grace."]);
   // The other way round.
   expect(threadOf(PHONE).lines()).toContain("15:00 Owner: Water the ferns");
+});
+
+test("where the voice said something private is told, once and in its place", async () => {
+  const mac = threadOf(MAC);
+  const LINE = `You: ${SAID_IN_PRIVATE}`;
+  /** Words of the owner since then. `first` is the turn that came first after it. */
+  const since = (text: string, first?: string) => {
+    const turnId = `voice:first:user:${++spoken}`;
+    append(ledger, PHONE, {
+      eventId: turnId,
+      source: "openai",
+      type: "UserTurnFinal",
+      payload: {
+        turnId,
+        text,
+        afterHiddenQuestion: true,
+        ...(first && { hiddenBefore: first }),
+      },
+    });
+    return turnId;
+  };
+  say(PHONE, "first", "assistant", "Shall I book the table for eight?");
+  const first = since("Let me think.");
+  since("Yes, do that.", first);
+  const said = [
+    "15:00 You: Shall I book the table for eight?",
+    `15:00 ${LINE}`,
+    "15:00 Owner: Let me think.",
+    "15:00 Owner: Yes, do that.",
+  ];
+  expect(mac.lines().slice(1)).toEqual(said);
+  // The thread has the place, so later words do not bring it again.
+  since("And the wine.", first);
+  expect(mac.lines().slice(1)).toEqual(["15:00 Owner: And the wine."]);
+
+  // Once the first turn may not be shown, the line stands before the next.
+  ledger.setEventIngestionPolicy(first, "exclude");
+  expect(threadOf(MAC).lines().slice(1)).toEqual([
+    said[0]!,
+    `15:00 ${LINE}`,
+    said[3]!,
+    "15:00 Owner: And the wine.",
+  ]);
 });
 
 test("a mark whose text is gone has that text told again, and nothing else", () => {
@@ -1502,6 +1545,7 @@ describe("the conversation as a judge reads it", () => {
 
   test("tells what the owner changed in Settings since, and where their words are not shown", () => {
     const store = ledger.standingInstructions;
+    const read = () => readConversation(ledger.database, MAC, store.byHand);
     store.change({ action: "add", text: "Use metric." }, "owner");
     minutes(1);
     connect(MAC, "call");
@@ -1519,17 +1563,19 @@ describe("the conversation as a judge reads it", () => {
     // A secret was opened there, so no other session is shown what was said in it.
     ledger.conversation.withhold(PHONE);
     sayHidden(MAC, "call", "What is on my screen?");
-    expect(readConversation(ledger.database, MAC)).toEqual([
+    expect(read()).toEqual([
       { role: "user", text: "Order the Heron from now on." },
-      { role: "settings", before: "Order the Heron.", after: "Order the Finch." },
+      { role: "settings", action: "update" },
       { role: "user", text: "Good morning." },
-      { role: "settings", before: "Order the Finch.", after: undefined },
+      { role: "settings", action: "delete" },
       { role: "not_shown" },
     ]);
+    // What the rules said is kept nowhere.
+    expect(JSON.stringify(store.byHand)).not.toContain("Order");
     // What a Reset cleared is not even hinted at.
     reset(ledger, PHONE);
     reset(ledger, MAC);
-    expect(readConversation(ledger.database, MAC)).toEqual([]);
+    expect(read()).toEqual([]);
   });
 
   test("leaves out what no model is shown, and of too much what is oldest", () => {

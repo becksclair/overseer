@@ -431,6 +431,25 @@ test("what she asked for just before hanging up starts afterwards, for the same 
   expect(accepted()).toHaveLength(3);
 });
 
+/** The gateway kept what she promised for the next connection, and hands it over with the hang-up. */
+test.each(["the owner hangs up", "nobody came back in time"])(
+  "what a dropped call left to do starts once %s",
+  async (end) => {
+    await using job = await delegatedJob();
+    await job.finish();
+    const timers = spyOn(globalThis, "setTimeout");
+    expect((await job.dropMedia()).ok).toBeTrue();
+    const [giveUp] = timers.mock.calls.find(([, delay]) => delay === 60_000)!;
+    timers.mockRestore();
+    const closed = spyOn(job.realtime, "closeCall");
+    if (end === "the owner hangs up") await job.hangUp();
+    else (giveUp as () => void)();
+    expect(closed.mock.calls as unknown[]).toEqual([["voice-1", { hungUp: true }]]);
+    await job.lastWords("The Marlin, not the Heron.");
+    expect(job.accepted()).toHaveLength(2);
+  },
+);
+
 /** What she promised as the call ended is done by work that begins once it is over. */
 test.each(["nothing", "a Reset", "a withdrawal of the access", "another owner"])(
   "a rule corrected as the owner hung up is saved afterwards, unless ended by %s",

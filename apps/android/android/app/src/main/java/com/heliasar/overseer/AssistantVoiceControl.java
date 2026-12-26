@@ -16,6 +16,33 @@ import org.json.JSONObject;
 
 /** One authenticated daemon connection and its fenced media negotiation. Callbacks run on the main looper. */
 final class AssistantVoiceControl extends WebSocketListener {
+    static final String OUT_OF_CREDITS =
+        "Calls stopped because your OpenAI account is out of credits. Top it up to call again. You can still type.";
+
+    static String startupFailure(Exception error) {
+        if (error instanceof SecureCredentialPlugin.HttpStatusException status && status.code == 402)
+            return OUT_OF_CREDITS;
+        return "Could not connect to GPT-Live voice.";
+    }
+
+    static String controlEndReason(JSONObject frame) {
+        // Other reasons are internal notes from the assistant.
+        return OUT_OF_CREDITS.equals(frame.optString("reason")) ? OUT_OF_CREDITS : "Voice call ended.";
+    }
+
+    static String mediaEndReason(JSONObject event) {
+        String type = event.optString("type");
+        if (!"error".equals(type) && !"session.closed".equals(type)) return null;
+        JSONObject error = event.optJSONObject("error");
+        if (error != null) {
+            String code = error.optString("code");
+            if ("credit_balance_exhausted".equals(code) || "insufficient_quota".equals(code) ||
+                (!"rate_limit_exceeded".equals(code) && "insufficient_quota".equals(error.optString("type"))))
+                return OUT_OF_CREDITS;
+        }
+        return "session.closed".equals(type) ? "Voice call ended." : null;
+    }
+
     private static final String CALLS = "/v1/openai/calls";
     private static final int DCID = 4;
     private static final int MAX_CONTROL_BYTES = 256 * 1024;

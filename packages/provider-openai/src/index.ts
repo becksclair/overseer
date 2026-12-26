@@ -107,13 +107,14 @@ import {
   LiveCreditsExhausted,
   LiveSessionRateLimit,
   liveSessionRefusal,
+  isOutOfCredits,
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { withMarkedCodes, withSpokenCodes };
 export type { HeardState, LookKind, StoredAnswer };
-export { LiveCreditsExhausted, LiveSessionRateLimit };
+export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {
   evaluateForkEligibility,
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
@@ -138,9 +139,12 @@ export {
   createCallEndJudge,
   type CallEndJudge,
   createReplyJudge,
+  createOpenTurnJudge,
   createScreenJudge,
   type ScreenJudge,
   createTandemPicker,
+  createPromiseJudge,
+  type PromiseJudge,
   createRuleChangeJudge,
   type RuleChangeJudge,
   type RuleChangeLine,
@@ -355,6 +359,8 @@ export type FunctionCall = {
   endsLook?: string;
 };
 
+/** A spoken turn on record, by where and when it began. */
+export type TurnPlace = Pick<LiveTurn, "providerSessionId" | "role" | "startMs">;
 /** A finished spoken turn. Times are milliseconds into the Live session. */
 export type LiveTurn = {
   voiceSessionId: string;
@@ -374,7 +380,7 @@ export type LiveTurn = {
   /** The assistant said something before this that stays with the call, and may have asked. */
   afterHiddenQuestion?: true;
   /** What was said first after that, if it is not this turn. */
-  hiddenBefore?: Pick<LiveTurn, "role" | "startMs">;
+  hiddenBefore?: TurnPlace;
   /** The outside sources it may draw on. */
   sources: Sources;
 };
@@ -556,8 +562,11 @@ export type VisualQuestion = {
 export const DEFAULT_TIMING = {
   startupMs: 8_000,
   closeDrainMs: 5_000,
-  /** How long after the provider ended a call the app's hang-up can still arrive. */
-  lateHangUpMs: 60_000,
+  /**
+   * How long after the provider ended a call the app's hang-up can still arrive. The app has a minute
+   * to come back, and only then the call counts as hung up.
+   */
+  lateHangUpMs: 70_000,
   /** Grace window keeping a single-peer outgoing call parked after `session.closed` while awaiting its Analysis Mode swap POST. */
   swapParkTimeoutMs: 15_000,
   /** A clarification may hold the existing run for at most one native frame lifetime. */
@@ -905,6 +914,8 @@ type DialogueTurn = {
   withheld?: boolean;
   /** Something was said after this, in an earlier call, that is kept out of memory. */
   laterWordsNotShown?: true | undefined;
+  /** She said something private before this, in an earlier call, and no model is shown it. */
+  hiddenReplyBefore?: true | undefined;
   /** Written in the app before this call. */
   typed?: true | undefined;
   /** They spoke over it on an earlier connection, whose times mean nothing on this one. */
@@ -925,6 +936,8 @@ type DialogueTurn = {
   hiddenReplies?: readonly DialogueTurn[];
   /** The first turn on record after this private reply. The conversation may not reach back to it. */
   nextOnRecord?: DialogueTurn;
+  /** The same turn, where it was said on an earlier connection. */
+  placeLeft?: TurnPlace;
   /** She has said something since that they are shown, so she can have asked something else. */
   isSpokenSince?: boolean;
   /** What the judge takes these words to be about, if they come after such a reply. */
@@ -1239,11 +1252,19 @@ type HeldTurn = {
   judged?: { reading: Parameters<PromiseJudge>[0]; promised: boolean };
   timer?: Timer;
 };
+/** What a call that is over left to do, for as long as the owner's hang-up can still arrive. */
+type LastWords = {
+  call: ActiveCall;
+  unrouted: UnroutedTurn[];
+  settled?: Promise<void>;
+  timer: Timer;
+};
 const isSameReading = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 type UnroutedTurn = { turn: DialogueTurn; context: Dialogue; handedOff: boolean };
 
 type PreAnalysisSnapshot = {
   dialogue: Dialogue;
+  replies: readonly DialogueTurn[];
   tasks?: ContextSnapshot["tasks"];
   register: Register;
   asked?: Asked;
@@ -1364,6 +1385,8 @@ type ActiveCall = {
   }>;
   closed: boolean;
   providerEnded?: boolean;
+  /** A refusal can arrive on the socket before attach returns to createCall. */
+  startupRefusal?: LiveCreditsExhausted;
   inputClockOrigin?: number;
   outputPlayoutUntil?: number;
   lastAssistantTranscriptAt?: number;
@@ -1576,6 +1599,7 @@ const cloneDialogueTurn = (entry: DialogueTurn, isSpokenOver: boolean): Dialogue
   if (entry.visual) copy.visual = true;
   if (entry.withheld) copy.withheld = true;
   if (entry.laterWordsNotShown) copy.laterWordsNotShown = true;
+  if (entry.hiddenReplyBefore) copy.hiddenReplyBefore = true;
   if (entry.typed) copy.typed = true;
   if (isSpokenOver) copy.spokenOver = true;
   return copy;
@@ -1597,17 +1621,34 @@ const developerMessage = (text: string) => ({
 export function formatLiveDialogueHistory(
   dialogue: readonly Pick<
     DialogueTurn,
-    "role" | "text" | "visual" | "withheld" | "analysis" | "laterWordsNotShown" | "typed"
+    | "role"
+    | "text"
+    | "visual"
+    | "withheld"
+    | "analysis"
+    | "laterWordsNotShown"
+    | "hiddenReplyBefore"
+    | "typed"
   >[],
   locale: VoiceLocale,
+  /** The last thing she said was private, and nothing on record came after it. */
+  isHiddenLast = false,
 ): string | undefined {
   const prompts = openAiPrompts(locale);
   const turns: { role: DialogueTurn["role"]; text: string; typed?: true; note?: string }[] = [];
   let lastOfOwner: (typeof turns)[number] | undefined;
-  for (const { role, text, laterWordsNotShown, typed, ...turn } of dialogue) {
+  // Without the line, words that answer her private question read like the answer to the one before.
+  let isLineDue = false;
+  const hiddenLine = { role: "assistant", text: prompts.hiddenReply } as const;
+  for (const { role, text, laterWordsNotShown, hiddenReplyBefore, typed, ...turn } of dialogue) {
+    isLineDue ||= hiddenReplyBefore === true;
     if (turn.analysis || text === "[REDACTED_PASSPHRASE]") continue;
     const isShown = isKept(turn);
-    if (isShown) turns.push({ role, text, ...(typed && { typed }) });
+    if (isShown) {
+      if (isLineDue) turns.push(hiddenLine);
+      isLineDue = false;
+      turns.push({ role, text, ...(typed && { typed }) });
+    }
     if (role !== "user") continue;
     if (isShown) lastOfOwner = turns.at(-1);
     // What is missing can correct what came before it.
@@ -1615,6 +1656,7 @@ export function formatLiveDialogueHistory(
       lastOfOwner.note = prompts.laterWordsNotShown;
   }
   if (!turns.length) return;
+  if (isLineDue || isHiddenLast) turns.push(hiddenLine);
   const typedNote = turns.some(({ typed }) => typed) ? ` ${prompts.typedDialogue}` : "";
   return `${prompts.dialogueHistory}${typedNote}\n${JSON.stringify(turns)}`;
 }
@@ -1661,14 +1703,14 @@ const unclearAddition = (
 ): Pick<FunctionCall, "isUnclear"> =>
   name === "steer_operator" && (mayBeWork || handedOverAgain) ? { isUnclear: true } : {};
 /** For the record of a turn, which has it whatever the words are about. */
-const recordedAfterHidden = (turn: DialogueTurn): Partial<LiveTurn> => {
+const recordedAfterHidden = (turn: DialogueTurn, providerSessionId: string): Partial<LiveTurn> => {
   const hidden = hiddenReply(turn);
   if (!hidden) return {};
   const { role, startMs } = hidden.nextOnRecord ?? turn;
-  return {
-    afterHiddenQuestion: true,
-    ...(startMs !== turn.startMs && startMs !== undefined && { hiddenBefore: { role, startMs } }),
-  };
+  const isOther = startMs !== turn.startMs && startMs !== undefined;
+  const hiddenBefore =
+    hidden.placeLeft ?? (isOther ? { providerSessionId, role, startMs } : undefined);
+  return { afterHiddenQuestion: true, ...(hiddenBefore && { hiddenBefore }) };
 };
 const noop = () => {};
 const defaultSocketFactory: SocketFactory = async (url, options) => {
@@ -2339,8 +2381,14 @@ export class OpenAiLiveGateway {
     DialogueTurn,
     { sink: CausalSink; attempt: number; routed: boolean }
   >();
-  private closedObserver?: (sessionId: string, providerSessionId: string) => void;
-  setCallClosedObserver(observer?: (sessionId: string, providerSessionId: string) => void) {
+  private closedObserver?: (
+    sessionId: string,
+    providerSessionId: string,
+    code?: "out_of_credits",
+  ) => void;
+  setCallClosedObserver(
+    observer?: (sessionId: string, providerSessionId: string, code?: "out_of_credits") => void,
+  ) {
     this.closedObserver = observer;
   }
   private memoryObserver?: MemoryObserver;
@@ -2401,10 +2449,7 @@ export class OpenAiLiveGateway {
     >
   >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
-  private readonly lastWords = new Map<
-    string,
-    { call: ActiveCall; unrouted: UnroutedTurn[]; settled?: Promise<void>; timer: Timer }
-  >();
+  private readonly lastWords = new Map<string, LastWords>();
   private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
@@ -2595,15 +2640,16 @@ export class OpenAiLiveGateway {
           : snapshot?.tasks;
       // The snapshot lists dialogue newest first; a Live session wants it oldest first.
       const dialogue: Dialogue = swapMode
-        ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
-            (entry) => cloneDialogueTurn(entry, this.isTalkedOver(swapFrom!, entry)),
+        ? (preSnapshot?.dialogue ?? this.dialogueLeft(swapFrom!)).map((entry) =>
+            Object.assign({}, entry),
           )
         : (snapshot?.dialogue ?? [])
             .toReversed()
-            .map(({ role, text, laterWordsNotShown, typed, spokenOver }) => ({
+            .map(({ role, text, laterWordsNotShown, hiddenReplyBefore, typed, spokenOver }) => ({
               role,
               text,
               laterWordsNotShown,
+              hiddenReplyBefore,
               typed,
               spokenOver,
             }));
@@ -2619,7 +2665,11 @@ export class OpenAiLiveGateway {
         dialogue.length && effectiveCallDevice
           ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
           : "";
-      const history = formatLiveDialogueHistory(dialogue, locale);
+      const before = reconnected
+        ? (this.leftOver.get(input.voiceSessionId)?.replies ?? [])
+        : (preSnapshot?.replies ?? (swapFrom ? this.repliesLeft(swapFrom) : []));
+      const isHiddenLast = before.some((reply) => !isKept(reply) && !reply.placeLeft);
+      const history = formatLiveDialogueHistory(dialogue, locale, isHiddenLast);
       return { effectiveTasks, dialogue, reconnected, deviceNote, history };
     };
     let { effectiveTasks, dialogue, reconnected, deviceNote, history } = readConversation();
@@ -2967,6 +3017,7 @@ export class OpenAiLiveGateway {
         if (exitCapabilitiesNote) call.lastCapabilitiesNote = exitCapabilitiesNote;
       }
       await this.attach(call, signal);
+      if (call.startupRefusal) throw call.startupRefusal;
       signal.throwIfAborted();
       if (!call.connected) throw new Error("Live call closed during startup");
       // A Reset came while it connected.
@@ -3408,6 +3459,12 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  private endForCredits(call: ActiveCall) {
+    if (this.calls.get(call.voiceSessionId) === call)
+      this.closeCall(call.voiceSessionId, { code: "out_of_credits" });
+    else call.startupRefusal = new LiveCreditsExhausted();
+  }
+
   private handleMessage(call: ActiveCall, socket: Socket, raw: string): void {
     if (call.providerEnded || (call.closed && !this.closeDrains.has(socket))) return;
     let event: Record<string, any>;
@@ -3427,8 +3484,10 @@ export class OpenAiLiveGateway {
         return;
       if (typeof event.event_id === "string" && call.seen.has(event.event_id)) return;
       call.providerEnded = true;
-      const swapping = this.isPendingSwapActive(call);
+      const exhausted = isOutOfCredits(event.error);
+      const swapping = !exhausted && this.isPendingSwapActive(call);
       if (call.closed) this.finishCloseDrain(socket);
+      else if (exhausted) this.endForCredits(call);
       else if (swapping) this.parkSwappingOutgoingCall(call, socket);
       else this.closeCall(call.voiceSessionId);
       if (event.usage) this.usage(call, event);
@@ -3634,6 +3693,10 @@ export class OpenAiLiveGateway {
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
     else if (event.type === "error") {
+      if (isOutOfCredits(event.error)) {
+        if (socket === call.socket) this.endForCredits(call);
+        return;
+      }
       if (socket === call.socket) {
         const muteResult = call.muteController.handleServerEvent(event);
         if (muteResult.handled) {
@@ -4600,18 +4663,44 @@ export class OpenAiLiveGateway {
     ));
   }
 
+  private placeOf(call: ActiveCall, reply: DialogueTurn): TurnPlace | undefined {
+    if (reply.placeLeft) return reply.placeLeft;
+    const { role, startMs } = this.notePlace(call, reply) ?? {};
+    const { providerSessionId } = call;
+    return role && startMs !== undefined ? { providerSessionId, role, startMs } : undefined;
+  }
+
+  /** What another connection starts with of what was said on this one. */
+  private dialogueLeft(call: ActiveCall): DialogueTurn[] {
+    const isAfterHidden = new Set(
+      call.dialogue.map((turn) => {
+        const hidden = hiddenReply(turn);
+        return hidden && !hidden.placeLeft ? (hidden.nextOnRecord ?? turn) : undefined;
+      }),
+    );
+    return call.dialogue
+      .filter((entry) => !entry.analysis)
+      .map((entry) =>
+        Object.assign(
+          cloneDialogueTurn(entry, this.isTalkedOver(call, entry)),
+          isAfterHidden.has(entry) && { hiddenReplyBefore: true as const },
+        ),
+      );
+  }
+
   /** What the next connection has to know of it. Her words stay here. */
-  private repliesLeft({ replies }: ActiveCall): DialogueTurn[] {
-    return replies.every(isKept) ? [] : [{ ...HIDDEN_REPLY }];
+  private repliesLeft(call: ActiveCall): DialogueTurn[] {
+    const hidden = call.replies.findLast((reply) => !isKept(reply));
+    if (!hidden) return [];
+    const placeLeft = this.placeOf(call, hidden);
+    return [{ ...HIDDEN_REPLY, ...(placeLeft && { placeLeft }) }];
   }
 
   /**
    * What she said last on this call that whoever reads the owner's words is not shown, with the turn
    * that came first on record after it. For words that were not spoken, and so are no turn.
    */
-  lastHiddenReply(
-    voiceSessionId: string,
-  ): { next?: Pick<LiveTurn, "providerSessionId" | "role" | "startMs"> } | undefined {
+  lastHiddenReply(voiceSessionId: string): { next?: TurnPlace } | undefined {
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     // What she is saying comes after all that is on record.
@@ -4620,9 +4709,8 @@ export class OpenAiLiveGateway {
     if (visualAnswer || analysis || isKeptBack) return {};
     const hidden = call.replies.findLast((reply) => !isKept(reply));
     if (!hidden) return;
-    const { role, startMs } = this.notePlace(call, hidden) ?? {};
-    const { providerSessionId } = call;
-    return role && startMs !== undefined ? { next: { providerSessionId, role, startMs } } : {};
+    const next = this.placeOf(call, hidden);
+    return next ? { next } : {};
   }
 
   /**
@@ -5616,7 +5704,7 @@ export class OpenAiLiveGateway {
         endMs: turn.endMs,
         ...(finished.visual ? { visual: true } : {}),
         ...(isAnalysisTurn ? { analysis: true } : {}),
-        ...recordedAfterHidden(finished),
+        ...recordedAfterHidden(finished, call.providerSessionId),
         sources: finished.sources ?? "unknown",
       });
     }
@@ -6454,21 +6542,14 @@ export class OpenAiLiveGateway {
 
   /**
    * What tells whether she took something on: her answers to these words, and the work that they can
-   * be about as well.
+   * be about as well. Work whose words the call may not have is in the list without them.
    */
   private readPromise(call: ActiveCall, turn: DialogueTurn): Parameters<PromiseJudge>[0] {
-    const askedEarlier = new Set(
-      (this.opts.openWork?.(call.voiceSessionId) ?? []).flatMap(({ what, state, sources }) =>
-        what && state !== "offered" && sources !== "kept-out" ? [what] : [],
-      ),
+    const work = this.opts.openWork?.(call.voiceSessionId) ?? [];
+    const askedEarlier = work.flatMap(({ what, state, sources }) =>
+      what && state !== "offered" && sources !== "kept-out" ? [what] : [],
     );
-    const running = this.opts.activeTask?.(call.voiceSessionId);
-    if (running !== undefined) askedEarlier.add(running);
-    return {
-      said: turn.text,
-      reply: this.replyForJudge(turn),
-      askedEarlier: [...askedEarlier],
-    };
+    return { said: turn.text, reply: this.replyForJudge(turn), askedEarlier };
   }
 
   /**
@@ -6481,12 +6562,14 @@ export class OpenAiLiveGateway {
     try {
       for (;;) {
         const reading = this.readPromise(call, turn);
-        // The same words are being worked on, or were since.
-        const isDone =
-          turn.isHandled ||
+        // Once the same words were seen at work, they are done, also when that work is over.
+        if (
           reading.askedEarlier.includes(turn.text) ||
-          held.later.some(({ isHandled, text }) => isHandled && text === turn.text);
-        if (!reading.reply || isDone || this.isForgotten(call, turn)) return false;
+          this.opts.activeTask?.(voiceSessionId) === turn.text ||
+          held.later.some(({ isHandled, text }) => isHandled && text === turn.text)
+        )
+          turn.isHandled = true;
+        if (!reading.reply || turn.isHandled || this.isForgotten(call, turn)) return false;
         if (held.judged && isSameReading(reading, held.judged.reading)) return held.judged.promised;
         const promised = await this.judgePromise(reading, { voiceSessionId, providerSessionId });
         held.judged = { reading, promised };
@@ -6494,7 +6577,9 @@ export class OpenAiLiveGateway {
       }
     } catch (error) {
       this.opts.onError?.(error);
-      return false;
+      // Other work since does not take back what she was already found to have promised.
+      const { judged } = held;
+      return judged?.reading.reply === this.replyForJudge(turn) && judged.promised;
     }
   }
 
@@ -7146,7 +7231,7 @@ export class OpenAiLiveGateway {
       visual: visual || turn.isNotShown === true,
       ...(turn.isNotShown && { isNotShown: true }),
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
-      ...recordedAfterHidden(turn),
+      ...recordedAfterHidden(turn, call.providerSessionId),
       sources: turn.sources ?? "unknown",
     });
   }
@@ -10008,9 +10093,8 @@ export class OpenAiLiveGateway {
         call.preAnalysisAsked = call.asked;
         call.preAnalysisResults = [...call.results];
         call.preAnalysisSnapshot = {
-          dialogue: call.dialogue
-            .filter((entry) => !entry.analysis)
-            .map((entry) => cloneDialogueTurn(entry, this.isTalkedOver(call, entry))),
+          dialogue: this.dialogueLeft(call),
+          replies: this.repliesLeft(call),
           tasks: call.initialTasks,
           register: call.register.current,
           asked: call.asked,
@@ -12009,7 +12093,7 @@ export class OpenAiLiveGateway {
    */
   closeCall(
     voiceSessionId: string,
-    { hungUp = false }: { hungUp?: boolean } = {},
+    { hungUp = false, code }: { hungUp?: boolean; code?: "out_of_credits" } = {},
   ): Promise<void> | undefined {
     this.creating.get(voiceSessionId)?.abort(new Error("Live call creation was cancelled"));
     this.creating.delete(voiceSessionId);
@@ -12018,7 +12102,10 @@ export class OpenAiLiveGateway {
     const ended = this.takeLastWords(voiceSessionId);
     if (!call) {
       if (!ended) return;
-      return hungUp ? this.finishCall(ended.call, ended.unrouted, true) : ended.settled;
+      if (hungUp) return this.finishCall(ended.call, ended.unrouted, true);
+      // The app also closes a lost call before it comes back, and a promise waits for that too.
+      if (ended.call.held.size) this.keepLastWords({ ...ended, unrouted: [] });
+      return ended.settled;
     }
     // A pause can have shown meanwhile that she had told all of it.
     this.reportLooks(call);
@@ -12036,7 +12123,7 @@ export class OpenAiLiveGateway {
       held: call.held,
     });
     this.clearPrivateExit(call);
-    this.closedObserver?.(voiceSessionId, call.providerSessionId);
+    this.closedObserver?.(voiceSessionId, call.providerSessionId, code);
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
@@ -12073,11 +12160,10 @@ export class OpenAiLiveGateway {
       routable.some(({ turn }) => this.needsScreenJudge(call, turn));
     const settling = this.finishCall(call, routable, hungUp);
     const settled = pending ? settling : undefined;
-    if (!hungUp && call.providerEnded && (settled || routable.length || call.held.size)) {
-      const timer = setTimeout(() => this.takeLastWords(voiceSessionId), this.timing.lateHangUpMs);
-      timer.unref?.();
-      this.lastWords.set(voiceSessionId, { call, unrouted: routable, settled, timer });
-    }
+    // A promise also waits out a drop of the line, until the call is over or goes on.
+    const isEnded = call.providerEnded || code;
+    if (!hungUp && (call.held.size || (isEnded && (settled || routable.length))))
+      this.keepLastWords({ call, unrouted: routable, settled });
     if (!hungUp && settled) this.memoryObserver?.lastWords(call, settled);
     call.closed = true;
     call.pendingSwap = undefined;
@@ -12140,6 +12226,13 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  private keepLastWords(ended: Omit<LastWords, "timer">): void {
+    const { voiceSessionId } = ended.call;
+    const timer = setTimeout(() => this.takeLastWords(voiceSessionId), this.timing.lateHangUpMs);
+    timer.unref?.();
+    this.lastWords.set(voiceSessionId, { ...ended, timer });
   }
 
   private takeLastWords(voiceSessionId: string) {
