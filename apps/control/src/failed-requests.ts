@@ -7,12 +7,14 @@ import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { ASKED_BY_CALLER, EVENT_TASK } from "./main-conversation.ts";
 import {
   beginning,
+  CANCELLED_BY_OWNER,
   clockIn,
   drawsOnOutside,
   END_REASON,
   endOf,
   type Failure,
   MESSAGE_BYTES,
+  openableOwn,
   requestsInThread,
   SAID_BYTES,
   STOPPED,
@@ -114,8 +116,7 @@ export function readFailedRequests(
                   WHERE receipt.command_id = answered.command_id AND (${IS_LOOKUP}))
               ORDER BY answered.sequence DESC LIMIT 1), 0))
           AND e.sequence NOT IN (SELECT value FROM json_each(?2))
-          AND NOT EXISTS (SELECT 1 FROM operator_actions
-            WHERE session_id = ?1 AND task_id = ${EVENT_TASK("e")} AND kind = 'abort')
+          AND NOT ${CANCELLED_BY_OWNER("e")}
       ) WHERE requestSequence IS NOT NULL OR call IS NOT NULL ORDER BY sequence
     `)
     .all(sessionId, JSON.stringify(known));
@@ -130,13 +131,14 @@ export function readFailedRequests(
   const ends = failures.map((failure) => endOf(database, sessionId, failure, false, workersToldOf));
   const inThread = requestsInThread(database, sessionId);
   const has = (failure: Failure) => wasSent(failure) && inThread.has(failure.taskId ?? "");
+  const openable = openableOwn(database, sessionId, requests);
   const unsent = failures.filter((failure) => !has(failure)).length;
   const limit = Math.min(MESSAGE_BYTES, Math.floor(SAID_BYTES / (unsent || 1)));
   /** When each of these happened, so that the same one is told once. */
   const lines = new Map<string, string[]>();
   const drawn = ends.map((end) => end.sources);
   const nameOf = (failure: (typeof failures)[number]) => {
-    const { taskId, request, at, askedAt, call } = failure;
+    const { taskId, request, requestSequence, at, askedAt, call } = failure;
     const isTyped = askedAt !== null;
     if (!isTyped) {
       // Her voice wrote what a call asked for, so that can repeat what the call drew on.
@@ -149,9 +151,10 @@ export function readFailedRequests(
     const words = scrubOwnerPointerText(request, { preserveNewlines: true });
     const left = words.length - NAMED_BY;
     // The chat keeps the whole of what was typed. Only what the thread does not have has to be
-    // opened to read it.
+    // opened to read it, and what is kept from later models does not open.
+    const opens = requestSequence !== null && openable.has(requestSequence);
     const { text, more } = !has(failure)
-      ? beginning(words, limit, askedAt ?? at, isTyped ? undefined : moreCharacters)
+      ? beginning(words, limit, askedAt ?? at, opens ? undefined : moreCharacters)
       : left > 0
         ? { text: words.slice(0, NAMED_BY), more: moreCharacters(left) }
         : { text: words };

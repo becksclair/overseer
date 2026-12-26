@@ -248,6 +248,10 @@ function placesOf(database: Database, { sessionId, isPhone }: Pick<Leg, "session
 export const STOPPED = (event: string) =>
   `(${event}.event_type = 'TaskCancelled' AND ${event}.envelope_json ->> '$.payload.reason' IS NOT NULL)`;
 
+/** The owner cancelled the task of this event, however it ended after that. */
+export const CANCELLED_BY_OWNER = (event: string) => `EXISTS (SELECT 1 FROM operator_actions
+  WHERE session_id = ${event}.session_id AND task_id = ${EVENT_TASK(event)} AND kind = 'abort')`;
+
 /** How a request ended, or that it has not. */
 function requestState(database: Database, sessionId: string, taskId: string) {
   const ended = database
@@ -275,14 +279,8 @@ const STATE_NOTES = {
 /** `code` is null for work that Overseer stopped. */
 export type Failure = { taskId: string; code: string | null; message: string };
 /** The codes of requests that Overseer ended before the Brain had anything of them. */
-const UNSENT = ["operator_unavailable", "operator_rejected"];
-export const wasSent = ({ code }: Pick<Failure, "code">) => code === null || !UNSENT.includes(code);
-/** The words of a typed request that its own thread does not have. */
-const NEVER_ARRIVED = (event: string) => `(${event}.event_type = 'TaskAccepted' AND EXISTS (
-  SELECT 1 FROM session_events failed INDEXED BY session_events_task_projection
-  WHERE failed.session_id = ${event}.session_id AND failed.event_type = 'TaskFailed'
-    AND ${EVENT_TASK("failed")} = ${EVENT_TASK(event)}
-    AND failed.envelope_json ->> '$.payload.code' IN (${UNSENT.map((code) => `'${code}'`).join(", ")})))`;
+const UNSENT = new Set(["operator_unavailable", "operator_rejected"]);
+export const wasSent = ({ code }: Pick<Failure, "code">) => code === null || !UNSENT.has(code);
 /** What the chat told the owner of an end without an answer. */
 export const END_REASON = (event: string) =>
   `coalesce(${event}.envelope_json ->> '$.payload.message', ${event}.envelope_json ->> '$.payload.reason')`;
@@ -1228,21 +1226,33 @@ function requestsToldAgain(database: Database, sessionId: string): number[] {
 
 /**
  * The requests typed in a session that ended without an answer and that its own thread does not
- * have, or no longer. It is told of their ends with their words, or the beginning of them.
+ * have, or no longer. It is told of their ends with their words, or the beginning of them. What the
+ * owner cancelled is not among them, as in `readFailedRequests`.
  */
 function failedOutsideThread(database: Database, sessionId: string): number[] {
   const inThread = requestsInThread(database, sessionId);
   return database
-    .query<{ sequence: number; taskId: string }, [string]>(`
-      SELECT DISTINCT e.sequence, ${EVENT_TASK("e")} AS taskId
+    .query<Pick<Failure, "taskId" | "code"> & { sequence: number }, [string]>(`
+      SELECT DISTINCT e.sequence, ${EVENT_TASK("e")} AS taskId,
+        ended.envelope_json ->> '$.payload.code' AS code
       FROM session_events ended INDEXED BY session_events_type
       JOIN session_events e INDEXED BY session_events_task_projection
         ON e.session_id = ended.session_id AND e.event_type = 'TaskAccepted'
           AND ${EVENT_TASK("e")} = ${EVENT_TASK("ended")}
       WHERE ended.session_id = ? AND (ended.event_type = 'TaskFailed' OR ${STOPPED("ended")})
+        AND NOT ${CANCELLED_BY_OWNER("ended")}
     `)
     .all(sessionId)
-    .flatMap(({ sequence, taskId }) => (inThread.has(taskId) ? [] : sequence));
+    .flatMap(({ sequence, taskId, code }) =>
+      wasSent({ code }) && inThread.has(taskId) ? [] : sequence,
+    );
+}
+
+/** Which of these messages of a session `openSaid` may open for its own thread. */
+export function openableOwn(database: Database, sessionId: string, sequences: Iterable<number>) {
+  if (conversationOf(database, sessionId) === undefined) return new Set<number>();
+  const { turns } = readSharedTurns(database, sessionId, { sequences });
+  return new Set(turns.map(({ event }) => event.sequence));
 }
 
 /** Opens a handle from the text above, for a thread that asks. Undefined if there is nothing. */
@@ -1276,7 +1286,7 @@ export function openSaid(
     WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
-      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${NEVER_ARRIVED("e")}
+      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*'
         OR e.sequence IN (SELECT value FROM json_each(?)))
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}

@@ -137,6 +137,41 @@ test("a request that is too long to give whole can be opened once a summary has 
   });
 });
 
+test("a long request names a handle only if that opens it", async () => {
+  const long = `Sort this list: ${"kayak ".repeat(3_000)}the end`;
+  const at = Date.now().toString(36);
+  const { peek } = pointerTools(ledger, MAC);
+  // Its answer is kept from later models. The words of the owner are not.
+  const taskId = fails(long, { sources: "kept-out" });
+  expect(read()!.text).toContain(`peek_context opens the whole message: said_${at}_${at}`);
+  expect(await peek(`said_${at}_${at}`)).toMatchObject({ kind: "ok" });
+
+  const { events } = ledger.replay(MAC, 0);
+  const asked = events.find((event) => event.taskId === taskId && event.type === "TaskAccepted")!;
+  ledger.excludeEvent(asked.eventId);
+  expect(await peek(`said_${at}_${at}`)).toMatchObject({ kind: "denied" });
+  expect(read()!.text).toMatch(/kayak[^"]*…" \(\d+ more characters\)\. The work/u);
+});
+
+test("a long request that ended as never sent opens, though the thread has a record of it", async () => {
+  const long = `Sort this list: ${"kayak ".repeat(3_000)}the end`;
+  sendRequest(ledger, MAC, fails(long, { code: "operator_unavailable" }), long);
+  const [, handle] = /opens the whole message: (\w+)\)/u.exec(read()!.text)!;
+  expect(await pointerTools(ledger, MAC).peek(handle!, "the end")).toMatchObject({ kind: "ok" });
+});
+
+test("a long request in the work on an objective names no handle, since that opens nothing", async () => {
+  fails(`Sort this list: ${"kayak ".repeat(3_000)}the end`);
+  ledger.database.run("UPDATE conversation_legs SET kind = 'objective' WHERE session_id = ?", [
+    MAC,
+  ]);
+  const at = Date.now().toString(36);
+  expect(await pointerTools(ledger, MAC).peek(`said_${at}_${at}`)).toMatchObject({
+    kind: "denied",
+  });
+  expect(read()!.text).toMatch(/kayak[^"]*…" \(\d+ more characters\)\. The work/u);
+});
+
 test("words that are not shown and followed the request leave their sign, and are named", () => {
   const taskId = fails("Book the ferry");
   const { requests, signed } = read()!;
@@ -239,7 +274,7 @@ test("one that was asked for on a call says so, and is named if all that the cal
   expect(read()!.requests).toEqual(new Set());
 });
 
-test("nothing of one that a caller asked for, or that the owner cancelled", () => {
+test("nothing of one that a caller asked for", () => {
   const called = fails("Book the ferry", { isTyped: false });
   sendRequest(ledger, MAC, called, "Book the ferry");
   delegate(ledger, MAC, "call", called);
@@ -251,12 +286,27 @@ test("nothing of one that a caller asked for, or that the owner cancelled", () =
        '{"source":"openai","payload":{"includeTranscriptTail":false}}', 'succeeded', '{}', '', '')`,
     [called, MAC],
   );
-  const cancelled = fails("Print the map");
-  expect(lines()).toEqual([expect.stringContaining("Print the map")]);
-  ledger.database.run(
-    `INSERT INTO operator_actions (command_id, session_id, task_id, kind, state, created_at, updated_at)
-     VALUES ('cancel', ?, ?, 'abort', 'completed', '', '')`,
-    [MAC, cancelled],
-  );
   expect(read()).toBeUndefined();
 });
+
+test.each(["operator_failed", "operator_unavailable"])(
+  "nothing of one that the owner cancelled, though it ended as a failure with %s",
+  async (code) => {
+    const taskId = fails("Print the map", { code });
+    const at = Date.now().toString(36);
+    const { peek } = pointerTools(ledger, MAC);
+    expect(lines()).toEqual([expect.stringContaining("Print the map")]);
+    expect(await peek(`said_${at}_${at}`)).toMatchObject({
+      kind: "ok",
+      excerpt: expect.stringContaining("Print the map"),
+    });
+    ledger.database.exec("PRAGMA foreign_keys = OFF");
+    ledger.database.run(
+      `INSERT INTO operator_actions (command_id, session_id, task_id, kind, state, created_at, updated_at)
+       VALUES ('cancel', ?, ?, 'abort', 'completed', '', '')`,
+      [MAC, taskId],
+    );
+    expect(read()).toBeUndefined();
+    expect(await peek(`said_${at}_${at}`)).toMatchObject({ kind: "denied" });
+  },
+);
