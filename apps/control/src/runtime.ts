@@ -5422,7 +5422,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const callWeather =
       foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
     let result: OperatorResult | undefined;
-    let attachments: Awaited<ReturnType<typeof service.attachments.resolve>>;
+    let attachments: Awaited<ReturnType<typeof service.attachments.resolve>> = [];
     let uploads: OperatorUploads["files"];
     try {
       attachments = await service.attachments.resolve(claimed.commandId);
@@ -5468,7 +5468,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !native.signal.aborted &&
       !lookup &&
       background === undefined &&
-      !attachments!.length &&
+      !attachments.length &&
       !claimed.queuedAt &&
       !claimed.transcriptTail &&
       claimed.ingestionPolicy === "eligible" &&
@@ -5538,7 +5538,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         effectiveTrustTier === "owner" &&
         foregroundTools?.trigger === "user" &&
         background === undefined &&
-        !attachments!.length &&
+        !attachments.length &&
         !claimed.transcriptTail &&
         claimed.ingestionPolicy === "eligible"
       ) {
@@ -5567,13 +5567,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         foregroundTools?.trigger === "user" &&
         effectiveTrustTier === "owner" &&
         !lookup &&
-        attachments!.length > 0;
-      const inline = attachments!.length > 0 && !byReference;
+        attachments.length > 0;
+      const inline = attachments.length > 0 && !byReference;
       let preparedAttachments: OperatorAttachment[] = [];
       if (operator && !result && inline) {
         try {
           preparedAttachments = await fitImageAttachments(
-            attachments!,
+            attachments,
             driverOf(operator.target) === "brain",
           );
         } catch (error) {
@@ -5637,7 +5637,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const allowVoicePlugins = Boolean(
               currentTrustTier === "owner" &&
               foregroundTools?.allowVoicePlugins &&
-              !attachments!.length,
+              !attachments.length,
             );
             const runs = () =>
               !closing &&
@@ -5723,7 +5723,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (
                 driverOf(operator.target) === "brain" &&
                 effectiveTrigger === "read-only" &&
-                !attachments!.length &&
+                !attachments.length &&
                 !lookup &&
                 foregroundTools?.isCurrent
               )
@@ -5777,7 +5777,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? askedSources(ledger.database, claimed.sessionId, asked.providerSessionId)
                   : [],
                 sent?.transcriptTail?.sources ?? [],
-                attachments!.length ? [{ kind: "files" }] : [],
+                attachments.length ? [{ kind: "files" }] : [],
                 currentTrustTier === "owner" ? (background?.sources ?? []) : [],
                 sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
@@ -5801,7 +5801,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(byReference && {
                   uploads: {
                     files: uploads!,
-                    open: () => fitImageAttachments(attachments!, true),
+                    open: () => fitImageAttachments(attachments, true),
                   },
                 }),
               });
