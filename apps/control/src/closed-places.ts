@@ -177,6 +177,7 @@ const plain = (path: string) =>
     .toLowerCase()
     .replace(/^\/system\/volumes\/data(?=\/)/u, "");
 const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}:${ino}`;
+const statOf = (path: string) => stat(path, { bigint: true }).catch(() => undefined);
 /** The data of another app. macOS can ask the owner when one app looks at it, so nothing here does. */
 const isContainer = (path: string) => /\/Library\/(?:Group )?Containers\/[^/]+$/u.test(path);
 /** Where a path leads, also if the last part of it does not exist. */
@@ -284,17 +285,21 @@ export class ClosedPlaces {
           .map((name) => join(folder, name)),
       ),
     );
-    const identities = await Promise.all(
-      [...closed.flatMap(({ paths }) => paths), ...tokens.flat()]
-        .filter((path) => !isContainer(path))
-        .map((path) => stat(path, { bigint: true }).then(identity, () => undefined)),
-    );
+    const looks = await Promise.all([
+      ...closed.flatMap(({ paths }) => paths.filter((path) => !isContainer(path)).map(statOf)),
+      // A name like that can also lead to a folder, which holds other things.
+      ...tokens.flat().map(async (path) => {
+        const info = await statOf(path);
+        return info?.isFile() ? info : undefined;
+      }),
+    ]);
+    const identities = looks.flatMap((info) => (info ? identity(info) : []));
     const written = await Promise.all(
       [...closed, ...names].map(async ({ paths, rest }) =>
         (await spellings(paths)).map((path) => ({ path, rest })),
       ),
     );
-    return new ClosedPlaces(written.flat(), new Set(identities.filter((id) => id !== undefined)));
+    return new ClosedPlaces(written.flat(), new Set(identities));
   }
 
   /** Whether a path as it is written leads into a closed place. It does not look at the disk. */

@@ -413,6 +413,12 @@ describe("other ways to a closed place", () => {
     const ledger = put("projects/kate/ledger.sqlite", "");
     linkSync(put("projects/kate/my-account.token"), join(home, "same.txt"));
     await expectClosed(join(home, "same.txt"), { ledger });
+    // A link with such a name can lead to a file, but an ordinary folder stays open.
+    symlinkSync(put("dotfiles/account"), join(home, "projects/kate/other.token"));
+    await expectClosed(join(home, "dotfiles/account"), { ledger });
+    const plan = put("Documents/plan.txt");
+    symlinkSync(dirname(plan), join(home, "projects/kate/papers.token"));
+    await expectOpen(plan, { ledger });
     await expectOpen(put("projects/kate/oak.txt"), { ledger });
   });
 
