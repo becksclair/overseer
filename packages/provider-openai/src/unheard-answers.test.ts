@@ -400,6 +400,13 @@ describe("a result that answers several requests", () => {
       return { silent, said: c.contents("commentary").at(-1)! };
     };
 
+    test("is not said of one that fits into one append", async () => {
+      const c = await call(() => "awaited");
+      await c.result(DRAFT, 1_000, { request: REQUESTS.join("\n") });
+      expect(c.contents("commentary")).toEqual([DRAFT]);
+      expect(c.contents("thinking")).not.toContain(DRAFT);
+    });
+
     test("is given silently as a whole, and what makes her speak names the requests", async () => {
       const { silent, said } = await told({ request: REQUESTS.join("\n") });
       expect(silent.length).toBeGreaterThan(1);
@@ -2470,6 +2477,23 @@ describe("a result that came after her last words", () => {
     },
   );
 
+  test("stays hers to leave out if she promised it and nobody would miss it", async () => {
+    const c = await call(() => "likely_told", {
+      judgeHeard: async () => ({
+        verdicts: ["likely_told"],
+        settledIn: [1],
+        doubtful: [[1]],
+        isMissed: [false],
+        mayBegin: true,
+      }),
+    });
+    await exchange(c, 0, "Water the tulips.", "I'll see to it.");
+    await c.result(TULIPS, 5_000);
+    await exchange(c, 6, "And how is the hedge?", "It is fine.");
+    await longSilence();
+    expect(counts(c)).toEqual([0, 0, 0]);
+  });
+
   test("is not said to be asked for if nothing waits on it", async () => {
     const c = await justIn("minor");
     expect(c.notes()[0]).toStartWith(`It ${AFTER}`);
@@ -3499,6 +3523,14 @@ describe("as they are leaving", () => {
     // They stay a little, and it is not pressed on her again.
     await exchange(c, 35, BYE);
     await longSilence();
+    expect(c.cues()).toHaveLength(2);
+  });
+
+  test("one that Live did not take then is hers to say at the next goodbye", async () => {
+    const c = await goodbye();
+    expect(c.cues()).toHaveLength(1);
+    c.refuse(c.ids("commentary").at(-1));
+    await exchange(c, 10, BYE);
     expect(c.cues()).toHaveLength(2);
   });
 
