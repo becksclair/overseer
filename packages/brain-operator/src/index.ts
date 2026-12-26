@@ -139,7 +139,6 @@ import {
   CLAUDE_FAILURES,
   claudeBrainRoute,
   claudeFailure,
-  claudeLater,
   claudeWait,
   isClaudeBrainModel,
   isClaudeBrainSelection,
@@ -159,6 +158,7 @@ export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
+import { ANSWER_LOST, mayHaveActed, NO_SUCH_TOOL, toolFailure } from "./tool-failure.ts";
 import {
   OLLAMA_CLOUD_BASE_URL,
   OLLAMA_CLOUD_PROVIDER,
@@ -1412,8 +1412,8 @@ type ClaudeStandIn = {
 /** Why another model is taking a run over, and what Claude answered. */
 type Takeover = {
   reason: string;
-  /** Follows the reason if it stands after all. */
-  later: string;
+  /** How long Claude asked to wait, for when its reason stands after all. */
+  tryAgainInSeconds: number | undefined;
   refusal: Extract<AssistantMessageEvent, { type: "error" }>;
 };
 
@@ -1604,8 +1604,8 @@ class BrainOperator implements OperatorContract {
   #takeover: Takeover | undefined;
   /** How long this run has waited for Anthropic. */
   #heldMs = 0;
-  /** Follows Claude's reason when it is known from when another request is worth trying. */
-  #tryLater = "";
+  /** Set if the run ends with a reason that passes, and Claude said how long that takes. */
+  #tryAgainInSeconds: number | undefined;
   #transcript: Batch["transcript"];
   #attachments: Batch["attachments"];
   readonly #pendingReviews = new Map<string, { text: string; review: string }>();
@@ -2609,7 +2609,7 @@ class BrainOperator implements OperatorContract {
     this.#standingIn = undefined;
     this.#takeover = undefined;
     this.#heldMs = 0;
-    this.#tryLater = "";
+    this.#tryAgainInSeconds = undefined;
     this.#transcript = transcript;
     this.#attachments = attachments;
     this.#outsideText.begin(reading.request);
@@ -2888,7 +2888,7 @@ class BrainOperator implements OperatorContract {
             observation.reportRejection(
               message.isError ? undefined : trustedAdapter ? "authority" : "tool_result",
             );
-            Object.assign(message, toolText(TOOL_FAILED, true));
+            Object.assign(message, toolText(toolFailure(), true));
           }
         }
         if (observation && message.role === "assistant" && !observation.current()) {
@@ -2909,7 +2909,7 @@ class BrainOperator implements OperatorContract {
           const refusal =
             this.#nonce && tools.some(({ name }) => name === message.toolName)
               ? fence(this.#nonce, DAEMON_SOURCE, argumentRefusal(message.content))
-              : TOOL_FAILED;
+              : NO_SUCH_TOOL;
           const reason = tools.length
             ? refusal
             : "No tools are available for this request. Do not retry tool calls.";
@@ -3072,16 +3072,14 @@ class BrainOperator implements OperatorContract {
           this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
           // The provider's own error text can echo the request, so it stays in the transcript.
-          const why = this.#isClaude ? claudeFailure(last.errorMessage) : undefined;
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : why
-                  ? why + this.#tryLater
-                  : BRAIN_FAILURES.provider,
+                : (this.#isClaude && claudeFailure(last.errorMessage)) || BRAIN_FAILURES.provider,
+            ...(this.#tryAgainInSeconds && { tryAgainInSeconds: this.#tryAgainInSeconds }),
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -3339,8 +3337,9 @@ class BrainOperator implements OperatorContract {
   }
 
   /**
-   * The complete answer to one part, or why there is none. While Anthropic refuses the account, the
-   * stand-in writes it for what the owner typed. `isPutOff` if it got none that way.
+   * The complete answer to one part, or why there is none. While Anthropic refuses the account, or
+   * what the owner typed meets a limit that passes, the stand-in writes it. `isPutOff` if it got
+   * none that way.
    */
   async #requestSummary(
     system: string,
@@ -3356,7 +3355,8 @@ class BrainOperator implements OperatorContract {
       if (signal.aborted) return answer;
       const error = typeof answer.error === "string" ? answer.error : undefined;
       const reason = await this.#claudeReason(error);
-      if (!reason || !refusesTheAccount(reason)) return answer;
+      if (!reason || !(refusesTheAccount(reason) || (standIn && passesInTime(reason))))
+        return answer;
       route = await standIn?.route();
       if (route) answer = await this.#summaryBy(route, system, turns, summary, signal);
     }
@@ -3727,12 +3727,10 @@ class BrainOperator implements OperatorContract {
         if (event.type !== "error") {
           if (event.type !== "start") this.#sayTakeover(standIn);
         } else if (this.#takeover && !options?.signal?.aborted) {
-          const { refusal, later } = this.#takeover;
           // The other model failed too, so Claude's reason stands: the owner can act on it.
           // A text too long for that model is not such a failure: it is condensed and sent again.
           if (!isContextOverflowError(event.error.errorMessage)) {
-            this.#standingIn = this.#takeover = undefined;
-            this.#tryLater = later;
+            const refusal = this.#refusalStands();
             wrapper.push(refusal);
             return wrapper.end(refusal.error);
           }
@@ -3742,6 +3740,14 @@ class BrainOperator implements OperatorContract {
       wrapper.end(await answer.result());
     })().catch(failInto(wrapper, model, options?.signal));
     return wrapper;
+  }
+
+  /** Gives up the takeover: the model that was to answer in Claude's place has failed too. */
+  #refusalStands() {
+    const { refusal, tryAgainInSeconds } = this.#takeover!;
+    this.#standingIn = this.#takeover = undefined;
+    this.#tryAgainInSeconds = tryAgainInSeconds;
+    return refusal;
   }
 
   /**
@@ -3775,24 +3781,28 @@ class BrainOperator implements OperatorContract {
     retryAfterMs: number | undefined,
     signal: AbortSignal | undefined,
   ): Promise<boolean> {
-    const reason = await this.#claudeReason(refusal.error.errorMessage);
+    const { errorMessage } = refusal.error;
+    const reason = await this.#claudeReason(errorMessage);
     if (!reason) return false;
+    // A missing key shows in no error text, and the run's end reads the reason from there.
+    if (!claudeFailure(errorMessage)) refusal.error.errorMessage = `${reason}: ${errorMessage}`;
     const isAccount = refusesTheAccount(reason);
     if (!isAccount && !passesInTime(reason)) return false;
     const wait = Math.max(1_000, retryAfterMs ?? (this.#heldMs || FIRST_HOLD_MS));
     const heldMs = this.#heldMs + wait;
-    const later = !isAccount && retryAfterMs !== undefined ? claudeLater(wait) : "";
+    const tryAgainInSeconds =
+      !isAccount && retryAfterMs !== undefined ? Math.ceil(wait / 1000) : undefined;
     if (isAccount || heldMs > HOLD_LIMIT_MS) {
       const route = await standIn.route();
       if (route) {
         this.#standingIn = route;
-        this.#takeover = { reason, later, refusal };
+        this.#takeover = { reason, tryAgainInSeconds, refusal };
         return true;
       }
       // Without another model, only a wait that Anthropic asks for is worth it, and not a long one.
       if (isAccount || retryAfterMs === undefined) return false;
       if (heldMs > ALONE_LIMIT_MS) {
-        this.#tryLater = later;
+        this.#tryAgainInSeconds = tryAgainInSeconds;
         return false;
       }
     }
@@ -3860,8 +3870,11 @@ class BrainOperator implements OperatorContract {
             return;
           }
           if (event.type === "error") {
-            wrapper.push(event);
-            wrapper.end(event.error);
+            // A stand-in that still finds the text too long never began to answer.
+            const last =
+              this.#takeover && !streamOptions?.signal?.aborted ? this.#refusalStands() : event;
+            wrapper.push(last);
+            wrapper.end(last.error);
             return;
           }
           wrapper.push(event);
@@ -3890,8 +3903,9 @@ class BrainOperator implements OperatorContract {
         });
         streamOptions?.signal?.throwIfAborted();
         if (!compacted) {
-          wrapper.push({ type: "error", reason: "error", error: overflowError });
-          wrapper.end(overflowError);
+          const error = this.#takeover ? this.#refusalStands().error : overflowError;
+          wrapper.push({ type: "error", reason: "error", error });
+          wrapper.end(error);
           return;
         }
         this.#agent.state.messages = compacted;
@@ -4651,7 +4665,7 @@ function splitActivity(args: unknown) {
   return { args: input, activity: caption(overseer_activity), review: caption(overseer_review) };
 }
 
-/** Pi's view of a dispatch's tools. Failures reach the model without their text. */
+/** Pi's view of a dispatch's tools. Failures reach the model without their own text. */
 function agentTools(
   binding: OperatorToolBinding,
   nonce: string,
@@ -4766,6 +4780,7 @@ function agentTools(
         // Pi's tool_execution_start also fires for invalid and truncated calls.
         const { args, activity, review } = captions ? splitActivity(raw) : { args: raw };
         let reviewing: string | undefined;
+        let hasEnded = false;
         progress(name, toolCallId, activity);
         try {
           const call = {
@@ -4785,17 +4800,18 @@ function agentTools(
             const reopened = name === PEEK && reopen?.(args);
             if (reopened) return reopened;
             const response = await binding.invoke(name, args, call);
+            hasEnded = true;
             if (isRecord(response) && response.kind === "untrusted" && response.data != null)
               reviewing = review;
             return toolResult(response, nonce);
           }, signal);
           if ("isError" in result && result.isError) reviewing = undefined;
           return result;
-        } catch {
+        } catch (error) {
           reviewing = undefined;
           if (signal?.aborted) observation?.reportRejection("authority");
-          // Includes a result that cannot be serialized: no failure's own text reaches the model.
-          return toolText(TOOL_FAILED, true);
+          // An answer that cannot be serialized fails here too, after the tool did its work.
+          return toolText(hasEnded ? ANSWER_LOST : toolFailure(error, signal?.aborted), true);
         } finally {
           if (activity || reviewing) progress(name, toolCallId, null, reviewing);
         }
@@ -4844,7 +4860,7 @@ function agentTools(
  * can still carry editable text such as a rule name. A denial is flagged as an error, fenced too.
  */
 function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<AgentToolResult> {
-  const claimed = consumeComputerObservation(result, async () => toolText(TOOL_FAILED, true));
+  const claimed = consumeComputerObservation(result, async () => toolText(ANSWER_LOST, true));
   if (claimed) return claimed;
 
   const tagged = typeof result === "object" && result !== null && "kind" in result;
@@ -4854,7 +4870,7 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
   if (tagged && result.kind === "untrusted" && "source" in result) {
     const source =
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
-    if (source === COMPUTER_SOURCE) return toolText(TOOL_FAILED, true);
+    if (source === COMPUTER_SOURCE) return toolText(ANSWER_LOST, true);
     const rawData = "data" in result ? result.data : null;
     if (source === "node-repl" && isRecord(rawData) && Array.isArray(rawData.images)) {
       const sanitizedImages: unknown[] = [];
@@ -4902,8 +4918,6 @@ export function fence(nonce: string, source: string, data: unknown): string {
   const tag = `untrusted_data_${nonce}`;
   return `<${tag} source="${source}">${text}</${tag}>`;
 }
-
-const TOOL_FAILED = "The tool failed";
 
 /** Why Pi did not run a call: the fields and what is wrong with them, without the arguments sent. */
 function argumentRefusal(content: AgentToolResult["content"]): string {
@@ -5146,11 +5160,12 @@ type Begun = {
 /** What the records of a thread have about a message. */
 type Origin = { record: number; commandId?: string | undefined; neverRan?: boolean };
 
-/** A refused call never ran. One that only broke off may have taken effect. */
+/** A refused call never ran. One that broke off may have taken effect, unless it is known not to. */
 function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>, neverRan: boolean) {
   const [first] = message.content;
-  const hasBrokenOff = !neverRan && first?.type === "text" && first.text === TOOL_FAILED;
-  const outcome: ToolOutcome = !message.isError ? "finished" : hasBrokenOff ? "unknown" : "failed";
+  const told = !neverRan && first?.type === "text" ? first.text : "";
+  const hasEnded = !message.isError || told === ANSWER_LOST;
+  const outcome: ToolOutcome = hasEnded ? "finished" : mayHaveActed(told) ? "unknown" : "failed";
   return { id: message.toolCallId, outcome };
 }
 

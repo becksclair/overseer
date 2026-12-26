@@ -80,6 +80,7 @@ export async function startTypedWork(
   const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     await mayStart;
+    if (given === "Break off") throw new Error("The worker's model broke off");
     if (given.startsWith("Write ")) {
       const message = JSON.stringify({ text: given.slice("Write ".length), proof: "v1" });
       const code = `return await tools.messenger.send_message(${message});`;
@@ -96,7 +97,16 @@ export async function startTypedWork(
       ...call.media,
       data_base64: (given.includes("original") ? original : (photo ?? original))?.[0],
     };
-    const tool = { Note: "remember", Post: "post", Look: "look" }[given.split(" ", 1)[0]!];
+    // This one files its result first and acts afterwards.
+    if (given.startsWith("Filed "))
+      await (tools as OperatorToolBinding).invoke(
+        "report_result",
+        { outcome: "unknown", decision: "Noting it", uncertain: "Whether it is kept" },
+        { toolCallId: "report" },
+      );
+    const tool = { Note: "remember", Filed: "remember", Post: "post", Look: "look" }[
+      given.split(" ", 1)[0]!
+    ];
     const code = tool
       ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
       : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
@@ -381,12 +391,17 @@ export async function startTypedWork(
 /** Deletes the part of the conversation that a device holds, or all of them, as its app does. */
 export async function deleteHistory(
   { runtime, ledger }: Pick<Awaited<ReturnType<typeof startTypedWork>>, "runtime" | "ledger">,
-  { sessionId, socket }: { sessionId: string; socket: Awaited<ReturnType<typeof connect>> },
+  {
+    sessionId,
+    socket,
+    deviceId,
+  }: { sessionId: string; socket: Awaited<ReturnType<typeof connect>>; deviceId?: string },
   kind: "session" | "all" = "session",
 ) {
+  const clientId = deviceId ? phoneClient(deviceId) : `client-${sessionId}`;
   const preview = await fetch(`http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "x-client-id": `client-${sessionId}` },
+    headers: { "Content-Type": "application/json", "x-client-id": clientId },
     body: JSON.stringify({
       scope: { kind, ...(kind === "session" && { sessionId }) },
     }),
@@ -394,6 +409,7 @@ export async function deleteHistory(
   const { confirmationToken } = await preview.json();
   socket.send({
     ...command(sessionId, socket.epoch, `delete-${sessionId}`),
+    ...(deviceId && { source: "android" }),
     ...(kind === "session"
       ? {
           type: "HistoryDeleteSession",

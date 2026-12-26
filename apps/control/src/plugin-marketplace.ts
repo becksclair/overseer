@@ -35,7 +35,7 @@ import type {
   PluginStateStore,
 } from "./plugin-state-store.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
-import { disconnectPortableMcpOAuth } from "./portable-mcp-oauth.ts";
+import { clearPortableMcpScopeRequest, disconnectPortableMcpOAuth } from "./portable-mcp-oauth.ts";
 import { resolvePortableMcpTarget, remoteTarget, fingerprint } from "./portable-mcp-target.ts";
 import { manifestPaths } from "./portable-plugins-schema.ts";
 import {
@@ -45,6 +45,20 @@ import {
   type DiscoveredPortablePluginPackage,
   type PortablePluginManifest,
 } from "./portable-plugins.ts";
+
+/** Whether a package comes from where the installed one did, so replacing it is an update. */
+export function isSameSource(
+  installed: PluginInstallSource | undefined,
+  next: PluginInstallSource,
+): boolean {
+  if (next.kind === "marketplace")
+    return (
+      installed?.kind === "marketplace" &&
+      installed.marketplaceId === next.marketplaceId &&
+      (!installed.url || installed.url === next.url)
+    );
+  return installed?.kind === next.kind && installed.path === next.path;
+}
 
 export class PluginMarketplaceError extends Error {
   constructor(message: string) {
@@ -822,6 +836,7 @@ export async function installFullPluginPackage(
       (exists ? options.stateStore.getInstallation(pluginName)?.enabled : undefined) ??
       true;
 
+    const changedServers: { name: string; url: string; sameAddress: boolean }[] = [];
     // Validate components inside staging, then swap atomically with rollback backup if replacing.
     const stagingVerifyRoot = await mkdtemp(join(realRoot, ".overseer-verify-"));
     try {
@@ -867,6 +882,19 @@ export async function installFullPluginPackage(
           unchanged,
           source: sourceMetadata,
         });
+        const current = options.stateStore.getInstallation(pluginName)?.source;
+        const sameSource = isSameSource(current, sourceMetadata);
+        for (const { name, declaration } of installed?.components.mcpServers ?? []) {
+          if (declaration.type !== "streamable-http") continue;
+          const next = stagedPkg.components.mcpServers.find((server) => server.name === name);
+          if (sameSource && next && fingerprint(declaration) === fingerprint(next.declaration))
+            continue;
+          const url = new URL(declaration.url).href;
+          const sameAddress =
+            next?.declaration.type === "streamable-http" &&
+            new URL(next.declaration.url).href === url;
+          changedServers.push({ name, url, sameAddress });
+        }
         backupDir = await mkdtemp(join(realRoot, BACKUP_PREFIX));
         options.stateStore.startReplacement(pluginName, basename(backupDir));
         await rename(destination, join(backupDir, pluginName));
@@ -897,6 +925,11 @@ export async function installFullPluginPackage(
         );
         resolvedServers.push({ name: server.name, revision });
       }
+    }
+
+    for (const { name, url, sameAddress } of changedServers) {
+      const clear = sameAddress ? clearPortableMcpScopeRequest : disconnectPortableMcpOAuth;
+      await clear(options.stateDirectory, { plugin: pluginName, server: name }, url);
     }
 
     // All async checks passed; update state store, stale cache, and grants cleanly.
@@ -1294,7 +1327,7 @@ export async function uninstallFullPluginPackage(
           await disconnectPortableMcpOAuth(
             options.stateDirectory,
             { plugin: pluginName, server: server.name },
-            server.declaration.url,
+            new URL(server.declaration.url).href,
           );
         }
       }

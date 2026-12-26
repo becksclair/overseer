@@ -6,6 +6,7 @@ import {
   heldTurns,
   isThinking,
   mayBringCard,
+  messageGiven,
   resultGiven,
   searchedBy,
   standbyChecks,
@@ -196,6 +197,26 @@ test("a result was given to her voice when it went out for the request that bega
   expect(given("first", 8_100)).toBe(START + 9_000);
   expect(given("first", 9_100)).toBeUndefined();
   expect(given("another", 8_100)).toBeUndefined();
+});
+
+test("what a message in the chat tells was given to her voice once its task was over", () => {
+  for (const over of ["TaskCompleted", "TaskFailed"]) {
+    const ledger = [
+      { type: "TaskAccepted", at: START + 1_050, taskId: "first" },
+      { type: "AssistantTurnFinal", at: START + 7_900, taskId: "first" },
+      { type: "TaskCompleted", at: START + 8_000, taskId: "another" },
+      { type: over, at: START + 8_100, taskId: "first" },
+    ];
+    const given = (at: number, events = ledger) =>
+      messageGiven(twoJobs, events, "this-call", START + at);
+
+    expect(given(7_900)).toBe(START + 9_000);
+    // A failure is its own message.
+    expect(given(8_100)).toBe(START + 9_000);
+    // It is not over, or nothing of any work stands there.
+    expect(given(7_900, ledger.slice(0, 3))).toBeUndefined();
+    expect(given(7_950)).toBeUndefined();
+  }
 });
 
 const word = (at: number, more: Partial<LogEntry>) =>

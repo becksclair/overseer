@@ -195,6 +195,8 @@ export type OperatorEvent =
       eventId: string;
       threadId: string;
       message: string;
+      /** For a reason that passes: how long the provider asked to be left alone. */
+      tryAgainInSeconds?: number;
       verbatim?: unknown;
       lastPromptId?: string;
       /** The prompts it closed never reached the model, so work that goes on does not cover them. */
@@ -592,6 +594,14 @@ export class OperatorUnavailableError extends OperatorBackendError {
     super(`The operator is unavailable (${unavailable})`, unavailable, options);
     this.name = "OperatorUnavailableError";
     this.reason = unavailable;
+  }
+}
+
+/** A host's tool broke off, and the host knows that it had done nothing by then. */
+export class NothingDoneError extends Error {
+  constructor(cause: unknown) {
+    super("The tool broke off before it did anything", { cause });
+    this.name = "NothingDoneError";
   }
 }
 

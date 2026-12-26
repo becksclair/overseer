@@ -9586,15 +9586,17 @@ export class Ledger {
           true,
         ),
       );
-      // A first attempt in another part was sent again from this one, and stays sent.
-      this.database
-        .query(`
-          UPDATE session_events
-          SET envelope_json = json_remove(envelope_json, '$.payload.sendAgain')
-          WHERE event_type = 'TaskFailed' AND json_extract(envelope_json, '$.taskId') IN (
-            SELECT envelope_json ->> '$.payload.repeats' FROM command_receipts WHERE session_id = ?)
-        `)
-        .run(expected.session_id);
+      // A first attempt in another part was sent again from this one, and stays sent. "All" from a
+      // phone takes only that phone's parts. Where every part goes, there is none to keep it in.
+      if (row.global_scope === 0)
+        this.database
+          .query(`
+            UPDATE session_events
+            SET envelope_json = json_remove(envelope_json, '$.payload.sendAgain')
+            WHERE event_type = 'TaskFailed' AND json_extract(envelope_json, '$.taskId') IN (
+              SELECT envelope_json ->> '$.payload.repeats' FROM command_receipts WHERE session_id = ?)
+          `)
+          .run(expected.session_id);
       this.database
         .query(`
           UPDATE command_receipts

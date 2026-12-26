@@ -290,6 +290,7 @@ export {
   marketplaceCatalogEntrySummarySchema,
   marketplaceIdSchema,
   marketplaceSummarySchema,
+  pluginAdditionalScopesSchema,
   pluginAppliedUpdateSchema,
   pluginEnableRequestSchema,
   pluginInstallRequestSchema,
