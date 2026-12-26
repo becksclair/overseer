@@ -30,11 +30,8 @@ const request = (at: number, providerCallId: string, more: Partial<LogEntry> = {
     instruction: `Do ${providerCallId}.`,
     ...more,
   });
-const onThisCall = (
-  log: LogEntry[],
-  ledger: Parameters<typeof workRequests>[1] = [],
-  appended: Parameters<typeof workRequests>[2] = [],
-) => workRequests(log, ledger, appended, "this-call");
+const onThisCall = (log: LogEntry[], ledger: Parameters<typeof workRequests>[1] = []) =>
+  workRequests(log, ledger, "this-call");
 
 const failedRequest = (at: number, providerCallId: string, message: string) =>
   entry(at, "request.failed", { session: "this-call", providerCallId, error: { message } });
@@ -83,61 +80,6 @@ const twoJobs = [
   request(10_000, "two"),
   entry(10_100, "brain.action", { task: "main-2", text: "Do two." }),
 ];
-
-test("a request has the result of the work it belongs to, written when it was", () => {
-  const results = [{ upTo: START + 7_000, at: START + 9_000 }];
-
-  expect(onThisCall(twoJobs)).toMatchObject([
-    { text: "Do one.", results },
-    { text: "Do more.", results },
-    { text: "Do two.", results: [] },
-  ]);
-});
-
-const resultGivenAt = (at: number, status: string, delegationId = "one") =>
-  entry(at, "call.result_given", { delegationId, status });
-const resultsOf = (log: LogEntry[], appended: Parameters<typeof onThisCall>[2] = []) =>
-  onThisCall(log, [], appended).map((each) => each.results);
-
-test("a result that was only noted counts, and one of a failure or before the run ended does not", () => {
-  // Nothing was said to her with the ID of the request.
-  const silent = twoJobs.filter(({ type }) => type !== "told" && type !== "brain.run_end");
-  const named = (...statuses: string[]) =>
-    resultsOf([...silent, ...statuses.map((status) => resultGivenAt(9_000, status))])[0];
-
-  const results = [{ upTo: START + 7_000, at: START + 9_000 }];
-  expect(named("completed")).toEqual(results);
-  // An answer on the way, while the run goes on.
-  expect(named("partial")).toEqual(results);
-  expect(named("failed")).toEqual([]);
-  // Once results are named, what is said beside them with the ID is none.
-  expect(resultsOf([...twoJobs, resultGivenAt(9_500, "completed", "two")])[0]).toEqual([]);
-});
-
-test("a result holds nothing of what the model was only just asked", () => {
-  const asksAgain = entry(8_900, "model.start", { task: "main-1", request: 3 });
-  const log = [...twoJobs, asksAgain, resultGivenAt(9_000, "partial")];
-
-  expect(resultsOf(log)[0]).toEqual([{ upTo: START + 7_000, at: START + 9_000 }]);
-});
-
-test("what a worker found was with her once the note that names it went out", () => {
-  const found = entry(5_000, "subagent.completed", { task: "main-1", agentId: "ag" });
-  const note = (at: number, content: string) => ({ at: START + at, content });
-  const results = (...notes: ReturnType<typeof note>[]) =>
-    resultsOf([...twoJobs.slice(0, 8), found], notes);
-
-  const about = note(6_000, "In the background: [ag] The kiln is free.");
-  expect(results(about)).toEqual([
-    [{ upTo: START + 5_000, at: START + 6_000 }],
-    [{ upTo: START + 5_000, at: START + 6_000 }],
-  ]);
-  // One from before it was done, and one about another worker.
-  expect(results(note(4_000, "[ag] is at it."), note(6_000, "[other] It is done."))).toEqual([
-    [],
-    [],
-  ]);
-});
 
 const end = (outcome: string, more: Partial<LogEntry>) =>
   entry(11_000, "brain.run_end", { outcome, ...more });

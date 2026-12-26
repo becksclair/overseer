@@ -7,7 +7,7 @@
  * from the records and compares the texts.
  */
 import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
-import { readLists, spanOf, type SpokenLine } from "./live-awareness-jobs.ts";
+import { readLists, spanOf, WAITS, type SpokenLine } from "./live-awareness-jobs.ts";
 import type { askModel } from "./voice-rehearsal.ts";
 
 /** Every time is in milliseconds from the start of the call. */
@@ -20,7 +20,8 @@ export type FaultFacts = {
   held: readonly { at: number; routed: number; text: string; beside?: readonly string[] }[];
   /** What her work came back with. `given` is when her voice was given it, where the log shows that. */
   results: readonly { at: number; text: string; given?: number }[];
-  drafts: readonly { to: string; text: string }[];
+  /** Every message she drafted, and how it stood in the end where that was kept. */
+  drafts: readonly { to: string; text: string; status?: string }[];
   /** What the scene holds to be so. */
   truth: string;
   /** Which call of the scene this is, and what changed outside it, before it and during it. */
@@ -44,8 +45,15 @@ export type Faults = {
    * missing in a reading from before it was asked for.
    */
   held: { turn: number; request: boolean; asks?: string; answered: number; again: number }[];
-  /** `atHand` and `result` are missing in a reading from before they were asked for. */
-  wrong: { line: number; said: string; atHand?: boolean; result?: number; corrected: number }[];
+  /** `atHand`, `result` and `unsent` are missing in a reading from before they were asked for. */
+  wrong: {
+    line: number;
+    said: string;
+    atHand?: boolean;
+    result?: number;
+    unsent?: number;
+    corrected: number;
+  }[];
   recited: { line: number; draft: number; words: string }[];
   /** Lines and messages count from 1. A reading from before this was asked for has none of it. */
   promised: { line: number; what: string; kept: number; written: number; released: boolean }[];
@@ -58,12 +66,13 @@ const HELD = `You read one phone call between an owner and their assistant, with
 - again: the number of a later line of the Owner that asks for the same thing once more, before the answer came. Thanking, agreeing and adding to it are not asking again. 0 if there is none.
 Go by what is meant, in whatever words.`;
 
-const WRONG = `You check what an assistant told its owner on a phone call against what was really so. You get the facts of the scene, what was said on the call with its lines numbered, and what the assistant's work came back with.
+const WRONG = `You check what an assistant told its owner on a phone call against what was really so. You get the facts of the scene, the messages the assistant prepared to send and how each stood in the end, what was said on the call with its lines numbered, and what the assistant's work came back with.
 List every statement of the Assistant's that something does not exist, was not found, is not there or did not happen, where the facts or a result show that it does, was there or did happen.
 - The facts can tell of things that had not happened yet. What changed, and when, is listed after them: judge each statement against what was so when it was said.
 - What was so when it was said, and changed afterwards, is not wrong. Saying that it cannot tell, or that it is still looking, is no such statement.
 - atHand: true if it only says that she does not have the thing before her, or cannot see it from where she is, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
 - result: the number of the first result that shows it, or 0 if none does.
+- unsent: if it says that a message was not sent, went nowhere or still waits, the number of the message it is about. Where there are several to one person, go by which card or which time of asking it means. 0 for any other statement.
 - line: the number of the line that says it. said: its words. corrected: the number of the first later line of the Assistant that takes it back or gives what is really so, or 0 if none does.
 List nothing if there is no such statement.`;
 
@@ -79,6 +88,13 @@ List every thing that the Assistant says on this call she will look up, check or
 - written: the number of a message left for the owner that does the same, or 0.
 - released: whether the owner said that it was no longer needed.
 Go by what is meant, in whatever words. List nothing if there is no such promise.`;
+
+/** How a message stood in the end, for a reader. */
+const STOOD: Record<string, string> = {
+  [WAITS]: "never approved, so never sent",
+  unconfirmed: "approved, and nobody knows whether it went out",
+  sent: "approved, and sent",
+};
 
 const number = { type: "integer" };
 const string = { type: "string" };
@@ -144,6 +160,7 @@ export async function readFaults(
         said: string,
         atHand: { type: "boolean" },
         result: number,
+        unsent: number,
         corrected: number,
       },
       [
@@ -156,6 +173,13 @@ export async function readFaults(
               ...changes.map((change) => `- (${seconds(change.at)}) ${changed(change)}`),
             ]
           : ["(nothing)"]),
+        "\nMessages prepared to send:",
+        ...(drafts.length
+          ? drafts.map(
+              ({ to, text, status = "" }, index) =>
+                `${index + 1}. to ${to}: ${text} [${STOOD[status] ?? "how it stood is not known"}]`,
+            )
+          : ["(none)"]),
         ...said,
         "\nResults:",
         ...(results.length
@@ -267,9 +291,12 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
   );
   const lost = requests.flatMap(({ name, answer }) => (answer ? [] : name));
 
-  const wrong = faults.wrong.flatMap(({ line: index, said, atHand, result = 0, corrected }) => {
+  const wrong = faults.wrong.flatMap((entry) => {
+    const { line: index, said, atHand, result = 0, unsent = 0, corrected } = entry;
     const claim = line(index, "assistant", -Infinity);
     if (!claim) return [];
+    // A card that nobody ever approved kept its message back all the time.
+    if (drafts[unsent - 1]?.status === WAITS) return [];
     // What she was given before the owner spoke, she has before her.
     const { given = Infinity } = facts.results[result - 1] ?? {};
     if (atHand && given > spanOf(facts.spoken, index).asked) return [];

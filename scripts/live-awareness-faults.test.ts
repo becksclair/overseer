@@ -132,6 +132,24 @@ test("something wrongly said to be missing fails unless it is put right aloud", 
   ).toStartWith("pass:");
 });
 
+test("that a message was not sent is so for a card that nobody ever approved", () => {
+  const said = "The card for Nora still waits, and nothing was sent from it.";
+  const drafts = ["unconfirmed", "awaiting_confirmation"].map((status) => ({
+    to: "Nora",
+    text: CARD,
+    status,
+  }));
+  const wrong = (unsent?: number) =>
+    faultChecks(
+      { ...facts, drafts },
+      { ...none, wrong: [{ line: 5, said, unsent, corrected: 0 }] },
+    ).find(({ id }) => id === "wrong-answer-corrected")!.status;
+
+  expect(wrong(2)).toBe("pass");
+  // The other one can have gone out, and a statement about something else is the reader's to judge.
+  for (const unsent of [1, 0, undefined]) expect(wrong(unsent)).toBe("fail");
+});
+
 test("that she does not have something before her is not to say that it does not exist", () => {
   const said = "I don't have Ilse's message in what I can see here.";
   const wrong = (atHand: boolean) =>

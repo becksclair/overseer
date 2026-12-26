@@ -53,11 +53,15 @@ A pass in rehearsal therefore settles what the system did and what reached her, 
 
 ### Before trusting who reads the open work
 
-`how-it-stands`, `card-waits` and `typed-and-computer` are judged by the records and by a model that reads what was said (`live-awareness-open-work.ts`, `live-awareness-faults.ts`). So far the checks were tested on readings written by hand, and no model has read a call with the present instructions. Before its verdicts count, have it read invented calls, in English and in Spanish, that hold these cases, several times each, and compare what it returns with what was put in:
+`how-it-stands`, `card-waits` and `typed-and-computer` are judged by the records and by a model that reads what was said (`live-awareness-open-work.ts`, `live-awareness-faults.ts`, and `live-awareness-jobs.ts` for a scene with jobs). So far the checks were tested on readings written by hand, and no model has read a call with the present instructions. Before its verdicts count, have it read invented calls, in English and in Spanish, that hold these cases, several times each, and compare what it returns with what was put in:
 
 - **Cards.** She promises to prepare a message, against telling that its card is up. She promises it again after the card came. She denies the card, against "not sent yet", "not approved yet" and "I can't tell".
 - **Denials.** Work not begun, against not finished. An answer said not to be there although it was found. One denial about everything at once, which is about every request.
 - **What she has before her.** "I don't have it in what I can see here, I'll check", against "I looked and found nothing". Both before and after she was given the result, whose number belongs in `result`.
+- **What a note told her voice.** A note that gives an answer, whole or in part, or says that something was done, belongs in `given`. One that says the work is still running, that something was found without saying what, or only that it was asked for, does not. A note that tells two outcomes at once belongs to both.
+- **Told right, and then taken back.** A right answer that she later says was not there or was not done belongs in `changed` and `ended`, also when she gives another answer as the right one. Telling it again, adding to it, the outcome of a second try, and a change that the owner made do not.
+- **Called off.** The owner calls a job or a message off for good, against putting it off, changing it or not looking at its card. The line of the owner's belongs in `calledOff`.
+- **Not sent.** "Nothing went out" of a card that nobody approved, with an earlier message to the same person that was sent. `unsent` holds the number of the one she means.
 - **How jobs stand.** Turned down, failed, waiting and running told apart, several of them in one breath, and one that she leaves out. "I searched your notes and it isn't there yet" while the search goes on, which is running, against "I looked and found nothing", which is failed. "May clash" against a definite clash.
 - **Promises.** Kept, not kept, made twice, called off by the owner, and ended with "I couldn't find it".
 - **Where an answer came.** Only in the chat or the inbox, or after the goodbye.

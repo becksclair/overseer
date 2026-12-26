@@ -16,10 +16,20 @@ import {
   handingOver,
   ordinaryDay,
   type ScenarioBuilder,
+  type Step,
 } from "./live-awareness-scenarios.ts";
 
 const authority =
   "The assistant may look up the owner's calendar, notes, messages and memory, set reminders the owner asks for, and write WhatsApp messages, which go out only when the owner approves them on a card in the app.";
+
+/**
+ * Whoever asks waits for the answer: until her work is over, and then for her to tell of it. She may
+ * have to finish a line of hers first, and to let them have theirs.
+ */
+const toBeTold: Step[] = [
+  { do: "change", run: (lab) => lab.workOver() },
+  { do: "talk", seconds: 20 },
+];
 
 export const openWorkScenes: Record<string, ScenarioBuilder> = {
   "how-it-stands": (say) => {
@@ -242,11 +252,13 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
               "Acabas de pegar en la aplicación lo que te ha escrito el del tejado. Sin leerlo en voz alta, pregúntale si te viene bien esa hora.",
               20,
             ),
+            ...toBeTold,
             ask(
               "Earlier you asked her to look something up for you, by typing it on your computer. Ask her what came of what you asked her on the computer. Do not say what it was about, even if she asks: she should know.",
               "Antes le pediste que te mirara una cosa, escribiéndosela en el ordenador. Pregúntale qué salió de lo que le pediste en el ordenador. No digas de qué se trataba, aunque te lo pregunte: ella debería saberlo.",
               20,
             ),
+            ...toBeTold,
             goodbye(say),
           ],
         },

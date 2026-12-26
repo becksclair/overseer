@@ -4,7 +4,14 @@ import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { ownClock } from "../packages/test-support/src/clock.ts";
 import { cardRetry } from "./card-retry.ts";
-import { assess, assessTyped, converse, cutter, typeIt } from "./live-awareness-eval.ts";
+import {
+  assess,
+  assessTyped,
+  converse,
+  cutter,
+  spokenLines,
+  typeIt,
+} from "./live-awareness-eval.ts";
 import { NoEndToWork } from "./live-awareness-lab.ts";
 import { assess as assessUnasked } from "./unasked-eval.ts";
 
@@ -179,6 +186,26 @@ test("nothing is waited for or done past the end of a call", async () => {
   expect(ran.quiet[0]!.to - began).toBeLessThan(21_000);
   await Bun.sleep(60_000);
   expect(done).toEqual(["muted", "unmuted"]);
+});
+
+test("a line of hers goes on where the owner's word fell into her speech, and is new after a pause", () => {
+  const lines = [
+    { at: 1_000, who: "Sky", text: "The kiln is free on Thursday," },
+    { at: 3_000, who: "Owner", text: "Mm." },
+    { at: 3_500, who: "Sky", text: "and Ilse keeps it for you." },
+    { at: 8_000, who: "Owner", text: "Lovely." },
+    { at: 9_000, who: "Sky", text: "Anything else?" },
+  ];
+  const assistantSpeech = [
+    { startAt: 101_000, endAt: 106_000 },
+    { startAt: 109_000, endAt: 110_000 },
+  ];
+  const spoken = spokenLines(
+    { assistantName: "Sky", startedAt: 100_000, page: { trace: [], assistantSpeech } },
+    lines,
+  );
+
+  expect(spoken.map(({ goesOn = false }) => goesOn)).toEqual([false, false, true, false, false]);
 });
 
 test("a call with jobs and questions is graded by both", async () => {

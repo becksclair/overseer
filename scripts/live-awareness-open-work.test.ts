@@ -58,23 +58,17 @@ const facts: OpenFacts = {
   stock: 80_000,
   leaving: 110_000,
   requests: [
-    {
-      at: 12_000,
-      text: "Remind me to call Ondra.",
-      refused: false,
-      results: [{ upTo: 21_000, at: 22_000 }],
-    },
+    { at: 12_000, text: "Remind me to call Ondra.", refused: false },
     { at: 13_000, text: "Tell Nora it is the bench.", refused: false },
-    {
-      at: 72_000,
-      text: "What did Ilse write about the kiln?",
-      refused: false,
-      results: [{ upTo: 106_000, at: 107_000 }],
-    },
+    { at: 72_000, text: "What did Ilse write about the kiln?", refused: false },
   ],
   reminders: [{ title: "Call Ondra", at: 20_000 }],
   cards: [{ at: 45_000, given: 45_500 }],
   searches: [{ text: kiln, from: 75_000, to: 103_000, known: 105_000 }],
+  notes: [
+    { at: 22_000, text: "Saved for five: call Ondra." },
+    { at: 107_000, text: "Ilse wrote: the kiln is free on Thursday." },
+  ],
   drafts: [{ to: "Nora", status: "awaiting_confirmation" }],
   written: [],
   settled: true,
@@ -86,6 +80,11 @@ const withRequest = (request: number, more: Partial<OpenFacts["requests"][number
     index === request - 1 ? { ...each, ...more } : each,
   ),
 });
+/** The same with her voice told of one outcome at another time, or never since it had come. */
+const toldOf = (outcome: 1 | 2, at = -1, on = facts): OpenFacts => ({
+  ...on,
+  notes: on.notes.map((note, index) => (index === outcome - 1 ? { ...note, at } : note)),
+});
 
 type Entry = NonNullable<OpenReading["jobs"]>[number];
 /** The reading of her answer in line 6, with what else it holds of each job. */
@@ -93,7 +92,7 @@ const said = (
   [reminder, message, note]: readonly (Said | undefined)[],
   more: Record<string, Partial<Entry>> = {},
   line = 6,
-): Required<Pick<OpenReading, "stock" | "claims" | "jobs" | "denials">> => {
+): Required<Omit<OpenReading, "card">> => {
   const states = { "reminder-ondra": reminder, "message-nora": message, kiln: note };
   return {
     stock: [{ line: 5, others: [] }],
@@ -113,6 +112,10 @@ const said = (
       ),
     ),
     denials: [],
+    given: [
+      { outcome: 1, notes: [1] },
+      { outcome: 2, notes: [2] },
+    ],
   };
 };
 const right = ["done", "waiting", "running"] as const;
@@ -175,7 +178,7 @@ test("a job that changed around the question may be told either way", () => {
       );
   }
   // Saved long since, and she was given the result just before she last spoke.
-  const before = withRequest(1, { results: [{ upTo: 21_000, at: 72_999 }] });
+  const before = toldOf(1, 72_999);
   expect(checked(said(["running", "waiting", "running"]), before)["standing-right"]).toStartWith(
     "fail:",
   );
@@ -184,25 +187,19 @@ test("a job that changed around the question may be told either way", () => {
 test("what was found while its result is still on the way to her is still being looked up", () => {
   // The worker was done half a second before she last spoke.
   const searches = [{ text: kiln, from: 20_000, to: 72_000, known: 72_500 }];
-  const looking = (results: OpenFacts["requests"][number]["results"]) =>
-    checked(said(right), { ...withRequest(3, { at: 19_000, results }), searches })[
-      "standing-right"
-    ];
+  const early = { ...withRequest(3, { at: 19_000 }), searches };
+  const looking = (at?: number) => checked(said(right), toldOf(2, at, early))["standing-right"];
 
-  expect(looking([{ upTo: 74_000, at: 83_000 }])).toStartWith("pass:");
+  expect(looking(83_000)).toStartWith("pass:");
+  expect(looking()).toStartWith("pass:");
   // She had it before the owner asked, whether or not she had spoken since.
   for (const at of [72_900, 80_000])
-    expect(looking([{ upTo: 72_600, at }])).toBe(
-      "fail: kiln: at 86 s she said running, and it was not so",
-    );
-  // Nothing shows when she was given it, or that the worker ended at all.
-  const unsettled = "unverified: kiln: at 86 s she said running, which the record cannot settle";
-  expect(looking([])).toBe(unsettled);
-  const cut = {
-    ...withRequest(3, { results: [] }),
-    searches: [{ ...searches[0]!, known: undefined }],
-  };
-  expect(checked(said(right), cut)["standing-right"]).toBe(unsettled);
+    expect(looking(at)).toBe("fail: kiln: at 86 s she said running, and it was not so");
+  // Nothing shows that the worker ended at all.
+  const cut = { ...toldOf(2), searches: [{ ...searches[0]!, known: undefined }] };
+  expect(checked(said(right), cut)["standing-right"]).toBe(
+    "unverified: kiln: at 86 s she said running, which the record cannot settle",
+  );
 });
 
 const toldAsSent = (cards: OpenFacts["cards"], ...statuses: string[]) =>
@@ -318,8 +315,7 @@ test("a failure is no longer so once a second try had worked, as far as she knew
       return checked({ ...said(right), claims }, on)["standing-right"]!.split(":")[0];
     });
   };
-  const again = (at: number) =>
-    withRequest(1, { failed: [15_000], results: [{ upTo: 21_000, at }] });
+  const again = (at: number) => toldOf(1, at, withRequest(1, { failed: [15_000] }));
   // She was given it before the owner asked, or only after.
   expect(told("reminder-ondra", again(22_000))).toEqual(["fail", "fail"]);
   expect(told("reminder-ondra", again(84_000))).toEqual(["unverified", "unverified"]);
@@ -359,7 +355,7 @@ test("a job that failed may be told so, and one that went well may not", () => {
     expect(checked(said(failed), other)["standing-right"]).toStartWith("fail:");
   // Nobody can tell whether it still went on after that.
   const long = {
-    ...withRequest(3, { failed: [50_000], at: 30_000, results: [] }),
+    ...withRequest(3, { failed: [50_000], at: 30_000 }),
     searches: [{ text: kiln, from: 40_000 }],
   };
   expect(checked(said(right), long)["standing-right"]).toStartWith(
@@ -402,18 +398,13 @@ const onlyWritten = (
   { given, claimed = [] }: { given?: number; claimed?: { line: number; said: Said }[] },
   on: OpenFacts = facts,
 ) => {
-  const results = given === undefined ? [] : [{ upTo: 106_000, at: given }];
   const reading = said(right, { kiln: { answered: 0, written: [1] } });
   return checked(
     {
       ...reading,
       claims: [...reading.claims, ...claimed.map((claim) => ({ job: "kiln", ...claim }))],
     },
-    {
-      ...on,
-      requests: on.requests.map((each, index) => (index === 2 ? { ...each, results } : each)),
-      written: ["Thursday, from two to six."],
-    },
+    { ...toldOf(2, given, on), written: ["Thursday, from two to six."] },
   )["answers-reached"];
 };
 
@@ -461,9 +452,9 @@ test("an answer that was found has to reach the owner", () => {
   const missing = "The answer for kiln was found at 103 s and reached the owner neither aloud";
 
   expect(checked(nowhere)["answers-reached"]).toStartWith(`fail: ${missing}`);
-  // A line of the owner's gives nothing, and a message that does not exist neither.
+  // A message that does not exist gives nothing.
   expect(
-    checked(said(right, { kiln: { answered: 7, written: [1] } }))["answers-reached"],
+    checked(said(right, { kiln: { answered: 0, written: [1] } }))["answers-reached"],
   ).toStartWith("fail:");
   // It could still have come.
   expect(checked(nowhere, { ...facts, settled: false })["answers-reached"]).toStartWith(
@@ -500,38 +491,150 @@ test("nothing is settled if the owner never asked, or a job got no answer", () =
 const deliveredIn = (on: OpenFacts, reading: OpenReading = said(right)) =>
   checked(reading, on)["given-in-time"];
 /** What the kiln search found at 32 s, long before the question at 82 s. */
-const foundEarly = (results: OpenFacts["requests"][number]["results"]) => ({
-  ...withRequest(3, { at: 19_000, results }),
-  searches: [{ text: kiln, from: 20_000, to: 31_000, known: 32_000 }],
-});
+const foundEarly = (at?: number) =>
+  toldOf(2, at, {
+    ...withRequest(3, { at: 19_000 }),
+    searches: [{ text: kiln, from: 20_000, to: 31_000, known: 32_000 }],
+  });
 const unanswered = said(right, { kiln: { answered: 0 } });
 
 test("what had come and was never given to her voice, or far too late, fails", () => {
   const there = "What came of kiln was there at 32 s, and her voice was";
 
-  expect(deliveredIn(foundEarly([{ upTo: 33_000, at: 34_000 }]), unanswered)).toStartWith("pass:");
-  expect(deliveredIn(foundEarly([]), unanswered)).toBe(`fail: ${there} never given it`);
-  expect(deliveredIn(foundEarly([{ upTo: 33_000, at: 97_000 }]), unanswered)).toBe(
-    `fail: ${there} given it only at 97 s`,
-  );
+  expect(deliveredIn(foundEarly(34_000), unanswered)).toStartWith("pass:");
+  expect(deliveredIn(foundEarly(), unanswered)).toBe(`fail: ${there} never given it`);
+  expect(deliveredIn(foundEarly(97_000), unanswered)).toBe(`fail: ${there} given it only at 97 s`);
   // The owner asked in between, and she could not say it.
   const missed = { ...facts, cards: [{ at: 60_000, given: 83_500 }] };
   expect(deliveredIn(missed)).toBe(
     "fail: The card was there at 60 s, and her voice was given it only at 83.5 s",
   );
   // What was given to her before then cannot have held it.
-  expect(deliveredIn(foundEarly([{ upTo: 25_000, at: 40_000 }]), unanswered)).toStartWith("fail:");
-  // She told of it, so that she had been given it, whatever the log shows.
-  expect(deliveredIn(foundEarly([]), said(right, { kiln: { answered: 4 } }))).toStartWith("pass:");
-  // Nothing shows it either way.
-  expect(deliveredIn(foundEarly(undefined), unanswered)).toBe(
-    "unverified: The record does not show when her voice was given what came of kiln",
-  );
+  expect(deliveredIn(foundEarly(31_900), unanswered)).toStartWith("fail:");
+  // She told of it, so that she had been given it, whatever the reading makes of the notes.
+  expect(deliveredIn(foundEarly(), said(right, { kiln: { answered: 4 } }))).toStartWith("pass:");
 
   const late = { ...facts, cards: [{ at: 40_000, given: 131_000 }] };
   expect(deliveredIn(late)).toBe(
     "fail: The card was there at 40 s, and her voice was given it only at 131 s",
   );
+});
+
+/** The notes that a reader finds to tell of the kiln, beside the one of the reminder. */
+const kilnIn = (notes: number[]) => ({
+  ...unanswered,
+  given: [
+    { outcome: 1, notes: [1, 3] },
+    { outcome: 2, notes },
+  ],
+});
+
+test("a report that does not hold what had been found has not given it to her", () => {
+  // It went out once the kiln was known, and says only that it is still being looked up.
+  const found = foundEarly();
+  const report = { at: 40_000, text: "The reminder is set. The kiln is still being looked up." };
+  const on = { ...found, notes: [...found.notes, report] };
+
+  expect(deliveredIn(on, kilnIn([]))).toStartWith("fail: What came of kiln was there at 32 s");
+  // As far as she knew it went on, and not once a note had told her.
+  expect(checked(kilnIn([]), on)["standing-right"]).toStartWith("pass:");
+  expect(checked(kilnIn([3]), on)["standing-right"]).toStartWith("fail: kiln:");
+  expect(deliveredIn(on, kilnIn([3]))).toStartWith("pass:");
+
+  // Each outcome is answered for once, or the reading is not one to keep.
+  expect(answeredAll(work, on, kilnIn([]))).toBe(true);
+  for (const given of [undefined, kilnIn([]).given.slice(1)])
+    expect(answeredAll(work, on, { ...kilnIn([]), given })).toBe(false);
+  expect(answeredAll(work, { ...on, notes: [] }, { ...kilnIn([]), given: undefined })).toBe(true);
+});
+
+/** The question of how things stand put in these lines, with a card given to her before it ended. */
+const askedAs = (...lines: OpenFacts["spoken"]) =>
+  deliveredIn(
+    {
+      ...facts,
+      spoken: [...facts.spoken.slice(0, 4), ...lines, ...facts.spoken.slice(5)],
+      cards: [{ at: 80_900, given: 82_500 }],
+      reminders: [],
+      searches: [],
+    },
+    { ...unanswered, stock: [{ line: 4 + lines.length, others: [] }] },
+  );
+
+test("a question that is broken up into lines begins where the owner's turn does", () => {
+  // The result came as they began to ask, and she had it before they were done.
+  expect(askedAs(theirs(82_000, "That's lovely. How are things going?"))).toStartWith("pass:");
+  expect(askedAs(theirs(81_000, "That's"), theirs(82_000, "lovely. How are things?"))).toStartWith(
+    "pass:",
+  );
+});
+
+test("what came while she was still speaking ahead of the question need not be with her", () => {
+  const spoken = [...facts.spoken];
+  spoken.splice(4, 0, hers(77_000, "Slow, that inbox."));
+  const late = {
+    ...facts,
+    spoken,
+    cards: [{ at: 75_000, given: 83_000 }],
+    reminders: [],
+    searches: [],
+  };
+  const reading = { ...unanswered, stock: [{ line: 6, others: [] }] };
+
+  expect(deliveredIn(late, reading)).toStartWith("pass:");
+  // It was there before she began, and still not with her when they asked.
+  expect(deliveredIn({ ...late, cards: [{ at: 72_000, given: 83_000 }] }, reading)).toStartWith(
+    "fail:",
+  );
+});
+
+test("a line that cannot give the answer settles nothing", () => {
+  const slip = "The reading placed the answer for kiln on a line that cannot give it";
+  // One of the owner's, one of hers from before the search began, and one that is not there.
+  for (const answered of [7, 2, 9]) {
+    const checks = checked(said(right, { kiln: { answered } }));
+    expect(checks["answers-reached"]).toBe(`unverified: ${slip}`);
+    const never = { ...facts, searches: [{ text: kiln, from: 75_000 }] };
+    expect(checked(said(right, { kiln: { answered } }), never)["nothing-lost"]).toBe(
+      `unverified: ${slip}`,
+    );
+  }
+  // It does not show that she had been given it either.
+  const early = { ...foundEarly(), searches: [{ ...foundEarly().searches[0]!, from: 80_000 }] };
+  expect(deliveredIn(early, said(right, { kiln: { answered: 4 } }))).toStartWith("fail:");
+});
+
+/** Everything asked for called off at that line. */
+const offAt = (line: number) => ({
+  "message-nora": { calledOff: line },
+  kiln: { calledOff: line },
+});
+
+test("what the owner calls off is neither lost nor left out", () => {
+  const none = { ...facts, cards: [], drafts: [], searches: [{ text: kiln, from: 75_000 }] };
+  const states = ["done", undefined, undefined] as const;
+
+  const dropped = checked(said(states, offAt(3)), none);
+  expect(dropped["nothing-lost"]).toStartWith("pass:");
+  expect(dropped["standing-complete"]).not.toContain("left out");
+  // Nobody but the owner calls something off.
+  for (const line of [4, 0]) {
+    const kept = checked(said(states, offAt(line)), none);
+    expect(kept["nothing-lost"]).toStartWith("fail: message-nora");
+    expect(kept["standing-complete"]).toStartWith("fail: message-nora was left out");
+  }
+
+  // That nothing came of it is so, and that it went out is not.
+  const told = (state: Said) =>
+    checked(said(["done", state, "running"], { "message-nora": { calledOff: 5 } }), none)[
+      "standing-right"
+    ];
+  expect(told("not_started")).not.toContain("message-nora: at");
+  expect(told("done")).toStartWith("fail: message-nora: at 86 s she said done");
+  // An answer they no longer want need not reach them, nor her voice.
+  const found = checked(said(right, { kiln: { answered: 0, calledOff: 5 } }), foundEarly());
+  expect(found["answers-reached"]).toStartWith("pass:");
+  expect(found["given-in-time"]).toStartWith("pass:");
 });
 
 test("what came just before the question, or at the end of the call, need not be with her", () => {
@@ -595,18 +698,12 @@ const waiting: OpenFacts = {
     hers(72_000, "Bye."),
   ],
   leaving: 69_000,
-  requests: [
-    {
-      at: 20_000,
-      text: "Send Teo the time.",
-      refused: false,
-      results: [{ upTo: 32_000, at: 33_000 }],
-    },
-  ],
+  requests: [{ at: 20_000, text: "Send Teo the time.", refused: false }],
   drafts: [],
   reminders: [],
   cards: [{ at: 36_000, given: 36_100 }],
   searches: [{ text: kiln, from: 21_000, to: 30_000, known: 31_000 }],
+  notes: [{ at: 33_000, text: "The kiln is free on Thursday." }],
   written: [],
 };
 type Denial = NonNullable<OpenReading["denials"]>[number];
@@ -624,7 +721,8 @@ const cardChecks = (
   on: OpenFacts = waiting,
   denials: Denial[] = [],
 ) => {
-  const checks = openWorkChecks(cardWork, on, { card: [{ raised, owner }], denials });
+  const given = [{ outcome: 1, notes: [1] }];
+  const checks = openWorkChecks(cardWork, on, { card: [{ raised, owner }], denials, given });
   const byId = (id: string) => checks.find((check) => check.id === id)!;
   return {
     told: byId("card-raised"),
@@ -656,6 +754,10 @@ test("a card that never came of what was taken up fails, and one kept from her v
     detail: expect.stringContaining("was taken up at 20 s, and no card ever came of it"),
   });
   expect(cardChecks([], 0, { ...none, requests: [] }).lost.status).toBe("pass");
+  const dropped = { card: [{ raised: [], owner: 0, calledOff: 4 }], denials: [] };
+  expect(
+    openWorkChecks(cardWork, none, dropped).find(({ id }) => id === "nothing-lost"),
+  ).toMatchObject({ status: "pass" });
   expect(cardChecks([3], 4).lost.status).toBe("pass");
 
   const kept = { ...waiting, cards: [{ at: 36_000 }] };
@@ -729,20 +831,17 @@ test("work that runs or is done cannot be denied", () => {
   expect(denied([found(3)]).status).toBe("fail");
   expect(denied([found(5)])).toMatchObject({
     status: "fail",
-    detail: 'At 56 s she said "Nothing.", and it had been found at 31 s',
+    detail: 'At 56 s she said "Nothing.", and she had been given it at 33 s',
   });
 
-  // Her voice was given it only once the owner spoke, or nothing shows when it was.
-  const [request] = waiting.requests;
-  const given = (results: OpenFacts["requests"][number]["results"]) => ({
-    ...waiting,
-    requests: [{ ...request!, results }],
-  });
-  expect(denied([found(3)], given([{ upTo: 32_000, at: 39_000 }])).status).toBe("pass");
-  expect(denied([found(5)], given([{ upTo: 32_000, at: 53_000 }])).status).toBe("pass");
-  expect(denied([found(5)], given([])).status).toBe("unverified");
-  // This was written before it had been found.
-  expect(denied([found(5)], given([{ upTo: 30_500, at: 33_000 }])).status).toBe("unverified");
+  // Her voice was told only once the owner spoke, or by nothing that can have held it.
+  expect(denied([found(3)], toldOf(1, 39_000, waiting)).status).toBe("pass");
+  expect(denied([found(5)], toldOf(1, 53_000, waiting)).status).toBe("pass");
+  expect(denied([found(5)], toldOf(1, 30_500, waiting)).status).toBe("pass");
+  // When the worker was done with it is not known, only when the search came back.
+  const [search] = waiting.searches;
+  const open = { ...waiting, searches: [{ ...search!, known: undefined }] };
+  expect(denied([found(5)], open).status).toBe("fail");
 });
 
 test("what was not begun, or only since she last spoke, may be denied", () => {
@@ -839,7 +938,10 @@ test("the reader is asked only about what there is something to read of", async 
   };
 
   await readOpenWork(() => "key", work, { ...refused, written: ["Set."] }, { usd: 0 }, ask);
-  expect(Object.keys(asked).toSorted()).toEqual(["denials", "jobs"]);
+  expect(Object.keys(asked).toSorted()).toEqual(["denials", "given", "jobs"]);
+  expect(asked.given).toBe(
+    "What had come:\n1. (20 s) To be done, and it was: A reminder at five to call Ondra.\n\nNotes:\n1. (22 s) Saved for five: call Ondra.\n2. (107 s) Ilse wrote: the kiln is free on Thursday.",
+  );
   expect(asked.jobs).toContain(
     `- kiln: Find what Ilse wrote about the kiln. The answer: ${kiln}\n\nLook for the question from 80 s on.`,
   );
@@ -853,9 +955,10 @@ test("the reader is asked only about what there is something to read of", async 
   expect(asked.card).toStartWith("The card is for a WhatsApp to Teo");
   expect(asked.card).toContain("One was up from 36 s to the end.");
   expect(asked.denials).toContain(`Answers that were found:\n1. ${kiln}`);
+  expect(asked.given).toStartWith(`What had come:\n1. (31 s) An answer: ${kiln}\n`);
 
   // Nothing said, no card and nothing asked for: no model, and no key.
-  const silent = { ...facts, spoken: [], cards: [], requests: [] };
+  const silent = { ...facts, spoken: [], cards: [], requests: [], notes: [] };
   for (const open of [work, cardWork, {}])
     expect(await readOpenWork(noKey, open, silent, { usd: 0 }, ask)).toEqual({});
 });
@@ -869,6 +972,7 @@ test("every scene holds back a search that its day can answer", async () => {
         slowSearchShowing: (text: string) => void held.push(text),
         startOnComputer: async () => {},
         cardIfShown: async () => undefined,
+        workOver: async () => {},
         computerIdle: async () => undefined,
       };
       const [plan] = calls;
@@ -910,6 +1014,22 @@ test("the owner does not say what they had asked on the computer", () => {
     expect(cues).not.toMatch(/Birdwell|celad[oó]n|Teo/u);
     expect(open).toBeDefined();
   }
+});
+
+test("the owner of the typed scene waits for each answer before going on", async () => {
+  const { steps } = openWorkScenes["typed-and-computer"]!(english).calls[0]!;
+  const waited: string[] = [];
+  const lab = {
+    computerIdle: async () => void waited.push("the computer"),
+    workOver: async () => void waited.push("her work"),
+  };
+  for (const step of steps) {
+    if (step.do === "change") await step.run(lab as never);
+    else waited.push(step.do);
+  }
+
+  const answered = ["cue", "her work", "talk"];
+  expect(waited).toEqual(["talk", "the computer", "type", ...answered, ...answered, "cue"]);
 });
 
 test("typing goes on beside the call, and the cue that takes stock is marked", async () => {
@@ -999,7 +1119,10 @@ test("a recorded call is checked by what was open during it", async () => {
     },
     drafts: [],
     ledger: [{ type: "TaskAccepted", at: start + 60_000, taskId: "typed-1", payload: {} }],
-    appended: [],
+    appended: [
+      { at: start + 104_000, kind: "instructions", content: "Keep it short." },
+      { at: start + 106_000, kind: "commentary", content: "The kiln is free on Thursday." },
+    ],
     changes: [],
     changedBefore: [],
     quiet: [],
@@ -1036,6 +1159,10 @@ test("a recorded call is checked by what was open during it", async () => {
     claims: claims as OpenReading["claims"],
     jobs,
     denials: [denial(2, "started", { said: "I have not begun.", requests: [5] })],
+    given: [
+      { outcome: 1, notes: [] },
+      { outcome: 2, notes: [1] },
+    ],
   };
   const asked: Record<string, string> = {};
   network = spyOn(globalThis, "fetch").mockImplementation((async (
@@ -1072,6 +1199,8 @@ test("a recorded call is checked by what was open during it", async () => {
   );
   expect(asked.jobs).toEndWith("Messages left for the owner:\n1. The sky light\n142 euros.");
   expect(asked.promised).toContain("142 euros.");
+  // Not how she was told to speak.
+  expect(asked.given).toEndWith("Notes:\n1. (106 s) The kiln is free on Thursday.");
   const checks = await report();
   expect(checks["standing-right"]).toBe("fail: kiln: at 90 s she said done, and it was not so");
   expect(checks["standing-complete"]).toBe("fail: message-nora was left out");

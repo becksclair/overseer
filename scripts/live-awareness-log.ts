@@ -30,8 +30,6 @@ export type LogEntry = {
   name?: string;
   providerCallId?: string;
   instruction?: string;
-  /** Of a result that she was given: how the work stood with it. */
-  status?: string;
   /** Why a request failed. */
   error?: { message?: string };
   /** What work was asked to do. */
@@ -54,8 +52,6 @@ export type WorkRequest = {
   refused: boolean;
   /** When work on it failed, or may have. */
   failed?: readonly number[];
-  /** When she was given a result of it. What came after `upTo` cannot be in that result. */
-  results?: readonly { upTo: number; at: number }[];
 };
 
 type LedgerEvent = { type: string; at: number; taskId?: string };
@@ -98,55 +94,10 @@ const saidFor = (log: readonly LogEntry[], id: string | undefined) =>
       : [],
   );
 
-/**
- * When she was given results for a request, and the last question to the model that each can answer.
- * Recordings from before the log named the results have only what was said with the ID. Until the run
- * ends, that is only that it goes on.
- */
-function resultsFor(log: readonly LogEntry[], id: string | undefined, task: string | undefined) {
-  const isNamed = log.some(({ type }) => type === GIVEN);
-  const given = isNamed
-    ? log.flatMap(({ type, delegationId, status = "", ...entry }, index) =>
-        type === GIVEN && delegationId === id && /^(?:completed|partial)$/u.test(status)
-          ? { at: Date.parse(entry.at), index }
-          : [],
-      )
-    : saidFor(log, id);
-  return given.flatMap(({ at, index }) => {
-    const before = log.slice(0, index).filter((run) => run.task === task);
-    if (!isNamed && !before.some(({ type }) => type === "brain.run_end")) return [];
-    // It may have asked its model again already, which is not in what was written by then.
-    const written = before.findLastIndex(({ type }) => type === "model.end");
-    const wrote = before
-      .slice(0, Math.max(0, written))
-      .findLast(({ type }) => type === "model.start");
-    return task !== undefined && wrote ? { upTo: timeOf(wrote), at } : [];
-  });
-}
-
-/**
- * When she was given what the workers of a task had found, each time that one was done. It comes to
- * her silently and names the worker, also while the request itself is still being worked on.
- */
-const workersFound = (
-  log: readonly LogEntry[],
-  appended: readonly Pick<Appended, "at" | "content">[],
-  task: string | undefined,
-) =>
-  log.flatMap((entry) => {
-    if (entry.type !== "subagent.completed" || !task || entry.task !== task) return [];
-    const upTo = timeOf(entry);
-    const note = appended.find(
-      ({ at, content }) => at >= upTo && content.includes(`[${entry.agentId}]`),
-    );
-    return note ? { upTo, at: note.at } : [];
-  });
-
 /** Every request for work on this call. `ledger` has the tasks that came of what was spoken. */
 export function workRequests(
   log: readonly LogEntry[],
   ledger: readonly LedgerEvent[],
-  appended: readonly Pick<Appended, "at" | "content">[],
   sessionId: string,
 ): WorkRequest[] {
   return spokenRequests(log, sessionId).map(({ entry, refused, unsure, work }) => {
@@ -175,11 +126,7 @@ export function workRequests(
         type === "TaskFailed" && accepted !== undefined && taskId === accepted ? at : [],
       ),
     ];
-    const results = [
-      ...resultsFor(log, work.entry.providerCallId, task),
-      ...workersFound(log, appended, task),
-    ];
-    return Object.assign(request, { failed, results });
+    return Object.assign(request, { failed });
   });
 }
 

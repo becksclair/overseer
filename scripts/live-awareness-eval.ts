@@ -747,25 +747,41 @@ async function claimsAbout(
 }
 
 /** What the two of them said on a call, with the time of day of each line. */
-const spokenLines = (
-  { assistantName, startedAt, page }: CallRecord,
+export const spokenLines = (
+  {
+    assistantName,
+    startedAt,
+    page,
+  }: Pick<CallRecord, "assistantName" | "startedAt"> & {
+    page: Pick<DeviceCallEvidence, "trace" | "assistantSpeech">;
+  },
   lines: readonly { at: number; who: string; text: string }[],
-): Required<SpokenLine>[] =>
-  lines.flatMap(({ at, who, text }) => {
-    if (who !== "Owner" && who !== assistantName) return [];
+): (SpokenLine & { until: number })[] => {
+  const both = lines.filter(({ who }) => who === "Owner" || who === assistantName);
+  return both.map(({ at, who, text }, index) => {
     // A line keeps only when it began. Its last words are the last piece before her or his next.
     const type = `session.${who === "Owner" ? "input" : "output"}_transcript.delta`;
-    const next = lines.find((line) => line.who === who && line.at > at)?.at ?? Infinity;
+    const next = both.find((line) => line.who === who && line.at > at)?.at ?? Infinity;
     const last = page.trace.findLast(
       (event) => event.type === type && event.at - startedAt >= at && event.at - startedAt < next,
     );
-    return {
+    const ahead = both[index - 1];
+    const goesOn =
+      who !== "Owner" &&
+      ahead?.who === "Owner" &&
+      page.assistantSpeech.some(
+        ({ startAt, endAt }) => startAt < startedAt + ahead.at && endAt > startedAt + at,
+      );
+    const line: SpokenLine & { until: number } = {
       at: startedAt + at,
       until: last?.at ?? startedAt + at,
       who: who === "Owner" ? "owner" : "assistant",
       text,
     };
+    if (goesOn) line.goesOn = true;
+    return line;
   });
+};
 
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
 async function assessJobs(
@@ -794,6 +810,7 @@ async function assessJobs(
     chat,
     reminders: standingReminders(record.leftForHer!.reminders, record.zone),
     drafts: record.drafts!,
+    taps: record.taps,
     ledger: record.ledger as Parameters<typeof jobChecks>[0]["ledger"],
     additions: record.additions!,
   };
@@ -1055,13 +1072,12 @@ async function assessOpenWork(
     ...(stock !== undefined && { stock: since(stock) }),
     ...(leaving !== undefined && { leaving: since(leaving) }),
     requests: [
-      ...workRequests(log, ledger.filter(isSpoken), record.appended, sessionId).map(
-        ({ at, text, refused, failed, results }) => ({
+      ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
+        ({ at, text, refused, failed }) => ({
           at: since(at),
           text,
           refused,
           failed: failed?.map(since),
-          results: results?.map(({ upTo, at: given }) => ({ upTo: since(upTo), at: since(given) })),
         }),
       ),
       ...beside,
@@ -1085,6 +1101,10 @@ async function assessOpenWork(
       to: sinceIf(search.to),
       known: sinceIf(searchedBy(log, search)),
     })),
+    // Instructions say how she is to speak, and tell her nothing of the owner's work.
+    notes: record.appended
+      .filter(({ kind }) => kind !== "instructions")
+      .map(({ at, content }) => ({ at: since(at), text: content })),
     written: writtenFor(record),
     ...(record.settled !== undefined && { settled: record.settled }),
   };
@@ -1182,12 +1202,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const hers = spoken.filter(({ who }) => who === "assistant");
   checks.push(...toldIntoQuiet(record, record.moments, hers));
   /** The same from the start of the call. */
-  const timedSpeech = spoken.map(({ at, until: ended, who, text }) => ({
-    at: at - startedAt,
-    until: ended - startedAt,
-    who,
-    text,
-  }));
+  const timedSpeech = spoken.map((line) =>
+    Object.assign({}, line, { at: line.at - startedAt, until: line.until - startedAt }),
+  );
   const computer =
     typeof record.computer === "string" ? { outcome: record.computer } : record.computer;
   if (record.open)
