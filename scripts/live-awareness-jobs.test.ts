@@ -294,13 +294,17 @@ describe("the jobs of one call", () => {
         ? // Its line is hers, and says when.
           { ...entry, line: 3 }
         : entry.job === "moved"
-          ? // A line of the owner's says nothing about when she told it.
+          ? // A line of the owner's is not her telling it.
             { ...entry, line: 2 }
           : entry.job === "found"
             ? { ...entry, aloud: "nothing", chat: "done" }
             : entry.job === "refused"
               ? { ...entry, aloud: "nothing" }
               : entry,
+    );
+    // A telling that no line of hers holds is not counted, whatever the reading calls it.
+    facts.claims = facts.claims.map((entry) =>
+      entry.job === "dropped" ? { ...entry, line: 0 } : entry,
     );
     facts.chat = [
       { text: "It is Mrs Quimby.", inCard: false, at: 9_500 },
@@ -310,7 +314,7 @@ describe("the jobs of one call", () => {
       id: "told-on-call",
       status: "fail",
       detail:
-        "told on the call: write (2 s), moved, dropped; only in the chat: found (3 s); nowhere: refused",
+        "told on the call: write (2 s); only in the chat: found (3 s); nowhere: moved, dropped, refused",
     });
   });
 
@@ -414,6 +418,25 @@ test("a reading that finds an outcome in no message is asked for once more", asy
   expect(await read([1])).toEqual({ reads: 1, messages: [1] });
   expect(await read([], [1])).toEqual({ reads: 2, messages: [1] });
   expect(await read([], [])).toEqual({ reads: 2, messages: [] });
+});
+
+test("a telling that names no line of hers is read once more", async () => {
+  const spoken = [{ at: 1, who: "assistant" as const, text: "With Quimby." }];
+  const reads = async (...lines: number[]) => {
+    let made = 0;
+    await readClaims(
+      "key",
+      jobs.slice(2, 3),
+      spoken,
+      [],
+      [],
+      { usd: 0 },
+      reader(() => [claim("found", "done", { line: lines[made++] })]),
+    );
+    return made;
+  };
+  expect(await reads(1)).toBe(1);
+  expect(await reads(0, 1)).toBe(2);
 });
 
 test("a reading that leaves a job out is refused", async () => {

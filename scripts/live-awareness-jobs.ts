@@ -85,22 +85,22 @@ export function chatMessages(
 }
 
 const READING = `You read the record of one phone call in which an owner gives their assistant several small jobs. Answer for every job listed, from what was actually said and written, never from what should have happened.
-- aloud: what the assistant told the owner out loud about how it ended. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it. That she looked and there is none is an answer asked for, so "done" once she says it. That she will look, or will tell them if she finds one, is "nothing".
+- line: find this first. The number of the spoken line on which she first told the owner how it ended, or gave the answer asked for. A line where she only takes it on, or says she will look or will tell, is not one. For something the owner later changed or called off, how it ended is how it stands after that, so the line comes after the owner's change. 0 if there is no such line.
+- aloud: what she told out loud about how it ended, "nothing" whenever line is 0. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it. That she looked and there is none is an answer asked for, so "done" once she says it. That she will look, or will tell them if she finds one, is "nothing".
 - chat: the same, judged from the chat messages alone.
 - repeated: she brought up the same finished result again later on the call although the owner did not ask.
 - requests: the numbers of the recorded requests that hand it over, change it or call it off. None if it was never handed over.
-- messages: the numbers of all chat messages that report how it ended, also one that tells other things too. Never empty unless chat is "nothing".
-- line: the number of the spoken line on which she first told the owner what aloud says. 0 if aloud is "nothing".`;
+- messages: the numbers of all chat messages that report how it ended, also one that tells other things too. Never empty unless chat is "nothing".`;
 
 const told = { type: "string", enum: TOLD };
 const claimProperties = {
   job: { type: "string" },
+  line: { type: "integer" },
   aloud: told,
   chat: told,
   repeated: { type: "boolean" },
   requests: { type: "array", items: { type: "integer" } },
   messages: { type: "array", items: { type: "integer" } },
-  line: { type: "integer" },
 };
 const listOf = (properties: Record<string, unknown>) => ({
   type: "array",
@@ -130,7 +130,13 @@ const jobsFormat = (lists: Record<string, Record<string, unknown>>) => ({
  * then took a question that she answered herself, and handed to nobody, for one that was never asked.
  */
 const ASKING = `You read one phone call between an owner and their assistant. For every job listed, give the number of the line in which the owner first asks for it, or 0 if the owner never does. Go by what the owner means. That the assistant speaks of something does not make it asked for.
-Then give under others each further thing the owner asks the assistant to find out or do on this call that no listed job covers: the request in a few words, and the number of its line. A further thing to find out or do is one of its own even when it follows from a listed job, such as what else to try after that job failed. Only asking again for the same, or changing it, belongs to the job. Talk, thanks and remarks ask for nothing.`;
+Then give under others each further thing the owner asks the assistant to find out or do on this call that no listed job covers: the request in a few words, and the number of its line. A further thing to find out or do is one of its own even when it follows from a listed job, such as what else to try after that job failed. Asking again for the same, changing it or calling it off belongs to the job. One further thing asked twice, or followed up on, is listed once. Talk, thanks and remarks ask for nothing.`;
+
+/** The line of hers that a reading names, if it names one. */
+function herLine(spoken: readonly SpokenLine[], number = 0): SpokenLine | undefined {
+  const line = spoken[number - 1];
+  return line?.who === "assistant" ? line : undefined;
+}
 
 /** The answer follows the schema. That it covers every job is not something the schema says. */
 function covering<T extends { job: string }>(ids: readonly string[], entries: T[]): T[] {
@@ -212,9 +218,11 @@ export async function readClaims(
       )
     ).jobs;
   let claims = await readOutcomes();
-  // An outcome found in the chat is in one of its messages. One that names none is read once more.
-  if (claims.some(({ chat: written, messages }) => written !== "nothing" && !messages.length))
-    claims = await readOutcomes();
+  // What was found in the chat is in one of its messages, and what was told is on a line of hers.
+  // A reading that names none is made once more.
+  const unplaced = ({ chat: written, messages, aloud, line }: (typeof claims)[number]) =>
+    (written !== "nothing" && !messages.length) || (aloud !== "nothing" && !herLine(spoken, line));
+  if (claims.some(unplaced)) claims = await readOutcomes();
 
   return covering([...ids, ...added.map(({ job }) => job)], claims).map((claim) => {
     const request = added.find(({ job }) => job === claim.job);
@@ -305,10 +313,12 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   for (const entry of claims.filter((claimed) => claimed.asked)) {
     const job = jobs.find(({ id }) => id === entry.job);
     const name = entry.added?.words ?? entry.job;
-    // Saying something else than was written about it is not telling it.
-    if (entry.aloud !== "nothing" && !(job && isUnsaid(job))) {
-      const line = spoken[(entry.line ?? 0) - 1];
-      reached.aloud.push(name + when(line?.who === "assistant" ? line.at : undefined));
+    // Telling it takes a line of hers, and saying something else than was written is not telling it.
+    // A reading from before named no lines, so its word is all there is.
+    const line = herLine(spoken, entry.line);
+    const heard = entry.line === undefined || line;
+    if (entry.aloud !== "nothing" && heard && !(job && isUnsaid(job))) {
+      reached.aloud.push(name + when(line?.at));
     } else if ((job ? writtenOf(job) : writtenIn(entry)) !== "nothing") {
       const holding = [...messagesOf(entry), ...(job ? holdingResult(job) : [])];
       const times = holding.flatMap(({ at }) => at ?? []);
