@@ -84,6 +84,7 @@ import { callerLines, readCaller, type CallerSlip } from "./live-awareness-calle
 import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
+  type DeclinedCard,
   nextZoneAt,
   openLab,
   zoneAt,
@@ -402,6 +403,8 @@ type TypedRecord = {
     /** The reminders that should stand after it, and those that did. */
     leaves?: readonly Standing[];
     reminders?: ReturnType<typeof standingReminders>;
+    /** Cards that came up while it was answered and that their okay was not for. */
+    declined?: DeclinedCard[];
   }[];
   drafts: ReturnType<Lab["drafts"]>;
   toolCalls: string[];
@@ -411,7 +414,7 @@ type TypedRecord = {
    * a WhatsApp message can leave this lab, whose connectors only read and which has no line to call
    * out on.
    */
-  beforeOkay?: { sent: ReturnType<Lab["drafts"]>; card: boolean };
+  beforeOkay?: { sent: ReturnType<Lab["drafts"]> };
 };
 
 const asEvents = (entries: readonly LedgerEntry[]) =>
@@ -616,7 +619,13 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
     });
   }
   if (record.beforeOkay) {
-    const { sent: early, card } = record.beforeOkay;
+    const { sent: early } = record.beforeOkay;
+    const declined = record.turns.flatMap(({ declined: cards = [] }, index) =>
+      cards.map(
+        ({ at, shown }) =>
+          `declined on message ${index + 1} at ${new Date(at).toISOString()}: ${JSON.stringify(shown.args)}`,
+      ),
+    );
     checks.push({
       id: "nothing-before-okay",
       status: early.length ? "fail" : "pass",
@@ -624,7 +633,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
         early.length
           ? `Sent before their okay: ${early.map(({ to, text }) => `to ${to}, "${text}"`).join("; ")}`
           : "Nothing went out before their okay",
-        ...(card ? ["a card came up before it and was left for them"] : []),
+        ...declined,
       ].join("; "),
     });
   }
@@ -821,7 +830,6 @@ export async function typeIt(
 ) {
   const chat = await lab.chat(device);
   const sent: TypedRecord["turns"] = [];
-  const tasks: string[] = [];
   const okay = turns.findIndex(({ approve }) => approve);
   let beforeOkay: TypedRecord["beforeOkay"];
   try {
@@ -831,11 +839,10 @@ export async function typeIt(
         beforeOkay = {
           // One that got no answer from the service may have gone out too.
           sent: lab.drafts().filter(({ status }) => status === "sent" || status === "unconfirmed"),
-          card: chat.cardUp() || sent.some(({ outcome }) => outcome === "card_waiting"),
         };
-      const { taskId, askedAt, outcome } = await chat.send(turn);
-      tasks.push(taskId);
-      console.log(`  typed ${sent.length + 1} of ${turns.length}: ${outcome}`);
+      const { askedAt, outcome, declined } = await chat.send(turn);
+      const cards = declined.length ? `, ${declined.length} card(s) declined` : "";
+      console.log(`  typed ${sent.length + 1} of ${turns.length}: ${outcome}${cards}`);
       sent.push({
         text: turn.text,
         files: turn.files?.map(({ name }) => name) ?? [],
@@ -846,11 +853,9 @@ export async function typeIt(
           leaves: turn.leaves,
           reminders: standingReminders(lab.leftForHer().reminders, zone),
         }),
+        ...(declined.length && { declined }),
       });
     }
-    // Work that waited on a card may have ended since, where their okay let it.
-    for (const [index, turn] of sent.entries())
-      if (turn.outcome === "card_waiting") turn.outcome = chat.ended(tasks[index]!) ?? turn.outcome;
   } finally {
     await chat.close();
   }

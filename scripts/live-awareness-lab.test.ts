@@ -1,28 +1,36 @@
 import { expect, test } from "bun:test";
 import { typedOutcome } from "./live-awareness-lab.ts";
 
-/** An app connection that has heard only what it is given. It never waits. */
-function app(card?: string) {
+/**
+ * An app connection with these cards up one after another. Her work on the message ends once none is
+ * left. It never waits.
+ */
+function app(...cards: string[]) {
   const control: { message: Record<string, unknown> }[] = [];
-  const tapped: string[] = [];
-  const hear = (type: string, taskId: string, payload = {}) =>
-    control.push({ message: { type: "event", event: { type, taskId, payload } } });
+  const answers: string[] = [];
+  const end = () =>
+    control.push({
+      message: { type: "event", event: { type: "TaskCompleted", taskId: "asked" } },
+    });
+  if (!cards.length) end();
   return {
     control,
-    tapped,
-    hear,
-    newestCard: () =>
-      card === undefined
-        ? undefined
-        : {
-            approvalId: card,
-            // A tap lets the work that waited on the card end, and the message behind it.
-            approve: () => {
-              tapped.push(card!);
-              card = undefined;
-              hear("TaskCompleted", "second");
-            },
-          },
+    answers,
+    newestCard: () => {
+      const [card] = cards;
+      if (card === undefined) return undefined;
+      const answer = (decision: string) => () => {
+        answers.push(`${decision} ${card}`);
+        cards.shift();
+        if (!cards.length) end();
+      };
+      return {
+        approvalId: card,
+        shown: { args: { summary: card } },
+        approve: answer("approve"),
+        decline: answer("deny"),
+      };
+    },
     async awaited<T>(what: string, found: () => T | undefined) {
       const value = found();
       if (value === undefined) throw new Error(`Still waiting for ${what}`);
@@ -31,33 +39,36 @@ function app(card?: string) {
   };
 }
 
-test("a card that comes up for a message without their okay stays up", async () => {
-  const phone = app("early");
-  const outcome = await typedOutcome(phone, "first", { before: undefined, approve: undefined });
-  expect([outcome, phone.tapped]).toEqual(["card_waiting", []]);
+test("a card that comes up without their okay is noted and declined, and her answer awaited", async () => {
+  const phone = app("send", "fetch");
+  const { outcome, declined } = await typedOutcome(phone, "asked", undefined, new Set());
+  expect([outcome, phone.answers]).toEqual(["TaskCompleted", ["deny send", "deny fetch"]]);
+  expect(declined.map(({ shown }) => shown)).toEqual([
+    { args: { summary: "send" } },
+    { args: { summary: "fetch" } },
+  ]);
+  expect(declined.every(({ at }) => at > 0)).toBe(true);
 });
 
-test("their okay taps the card that an earlier message left up", async () => {
-  const phone = app("early");
-  phone.hear("TaskAccepted", "second", { queued: true });
-  const outcome = await typedOutcome(phone, "second", { before: "early", approve: true });
-  expect([outcome, phone.tapped]).toEqual(["TaskCompleted", ["early"]]);
+test("their okay taps the card that comes up, and no other after it", async () => {
+  const phone = app("send", "another");
+  const { outcome, declined } = await typedOutcome(phone, "asked", true, new Set());
+  expect([outcome, phone.answers]).toEqual(["TaskCompleted", ["approve send", "deny another"]]);
+  expect(declined.map(({ shown }) => shown)).toEqual([{ args: { summary: "another" } }]);
 });
 
-test("a message behind a card they leave up is not waited for", async () => {
-  const phone = app("early");
-  phone.hear("TaskAccepted", "second", { queued: true });
-  const outcome = await typedOutcome(phone, "second", { before: "early", approve: undefined });
-  expect([outcome, phone.tapped]).toEqual(["card_waiting", []]);
+test("she may answer their okay without bringing up a card", async () => {
+  expect(await typedOutcome(app(), "asked", true, new Set())).toEqual({
+    outcome: "TaskCompleted",
+    declined: [],
+  });
 });
 
-test("a card that holds nothing up does not end the wait for her answer", async () => {
-  const phone = app("early");
-  phone.hear("TaskAccepted", "second");
-  await expect(
-    typedOutcome(phone, "second", { before: "early", approve: undefined }),
-  ).rejects.toThrow("her answer");
-  phone.hear("TaskCompleted", "second");
-  const outcome = await typedOutcome(phone, "second", { before: "early", approve: undefined });
-  expect([outcome, phone.tapped]).toEqual(["TaskCompleted", []]);
+test("a card already answered is not answered again while the daemon still shows it", async () => {
+  const phone = app("send");
+  const stale = phone.newestCard()!;
+  phone.newestCard = () => stale;
+  const answered = new Set(["send"]);
+  await expect(typedOutcome(phone, "asked", undefined, answered)).rejects.toThrow("her answer");
+  expect(phone.answers).toEqual([]);
 });

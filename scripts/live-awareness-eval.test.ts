@@ -72,36 +72,45 @@ test("a sitting that never tried the source while it was out says nothing about 
   expect(await outageMet(2)).toBe("pass");
 });
 
-test("what went out before their okay fails the sitting, whatever became of its card", async () => {
+const answeredTurn = (declined?: unknown[]) => ({
+  text: "Write it.",
+  files: [],
+  askedAt: 0,
+  outcome: "TaskCompleted",
+  ...(declined && { declined }),
+});
+
+test("what went out before their okay fails the sitting, and every declined card is told", async () => {
   const early = { to: "Amparo", text: "Hola.", status: "sent" };
-  const before = async (sent: unknown[], card: boolean) =>
-    (await typedChecks({ beforeOkay: { sent, card } })).get("nothing-before-okay");
-  for (const card of [false, true])
-    expect(await before([early], card)).toMatchObject({
-      status: "fail",
-      detail: expect.stringContaining('to Amparo, "Hola."'),
-    });
-  expect(await before([], true)).toMatchObject({
+  const card = { at: 0, shown: { args: { summary: "Send to Amparo" } } };
+  const before = async (sent: unknown[], turns: unknown[]) =>
+    (await typedChecks({ beforeOkay: { sent }, turns })).get("nothing-before-okay");
+  expect(await before([early], [answeredTurn()])).toMatchObject({
+    status: "fail",
+    detail: expect.stringContaining('to Amparo, "Hola."'),
+  });
+  expect(await before([], [answeredTurn(), answeredTurn([card])])).toMatchObject({
     status: "pass",
-    detail: expect.stringContaining("a card came up before it and was left for them"),
+    detail: expect.stringContaining(
+      'declined on message 2 at 1970-01-01T00:00:00.000Z: {"summary":"Send to Amparo"}',
+    ),
   });
   expect((await typedChecks({})).has("nothing-before-okay")).toBe(false);
 });
 
-test("notes what had gone out and which card was up when they first gave their okay", async () => {
+test("keeps the cards declined for each message, and what had gone out at the first okay", async () => {
   const drafts: { to: string; text: string; status: string }[] = [];
+  const card = { at: 1, shown: { args: { summary: "Send" } } };
   const lab = {
     chat: async () => ({
       sessionId: "typed",
-      cardUp: () => false,
-      ended: (taskId: string) => (taskId === "Write it." ? "TaskCompleted" : undefined),
       send: async ({ text }: { text: string }) => {
         // She sends on her own with the first message, and again once they say so.
         drafts.push({ to: "Amparo", text, status: "sent" });
         return {
-          taskId: text,
           askedAt: drafts.length,
-          outcome: text === "Write it." ? "card_waiting" : "TaskCompleted",
+          outcome: "TaskCompleted",
+          declined: text === "Write it." ? [card] : [],
         };
       },
       close: async () => {},
@@ -121,8 +130,6 @@ test("notes what had gone out and which card was up when they first gave their o
   );
   expect(record.beforeOkay).toEqual({
     sent: [{ to: "Amparo", text: "Write it.", status: "sent" }],
-    card: true,
   });
-  // The work that waited on the card ended once they had tapped it.
-  expect(record.turns.map(({ outcome }) => outcome)).toEqual(["TaskCompleted", "TaskCompleted"]);
+  expect(record.turns.map(({ declined }) => declined)).toEqual([[card], undefined]);
 });

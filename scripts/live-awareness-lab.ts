@@ -273,8 +273,8 @@ export type TypedTurn = {
   before?: (lab: Lab) => unknown;
   files?: readonly Paper[];
   /**
-   * With this they give their okay, and tap the card that is up or that this brings up, if one is.
-   * A card that comes up for a message without it is left unanswered.
+   * With this they give their okay, and tap the card that this brings up, if one does. Any other
+   * card is declined.
    */
   approve?: true;
   /** Every reminder that stands once she has answered this. */
@@ -284,54 +284,52 @@ export type TypedTurn = {
 /** The connection of an app that the owner types in, as far as one message needs it. */
 type TypedApp = {
   control: readonly { message: Record<string, unknown> }[];
-  newestCard(): { approvalId: string; approve(): void } | undefined;
+  newestCard():
+    | { approvalId: string; shown: Record<string, unknown>; approve(): void; decline(): void }
+    | undefined;
   awaited<T>(what: string, found: () => T | undefined): Promise<T>;
 };
 
-/** What the daemon has said about the work on a message. */
-const eventsOf = ({ control }: Pick<TypedApp, "control">, taskId: string) =>
-  control.flatMap(({ message }) => {
-    const { type, event } = message as {
-      type: string;
-      event: { type: string; taskId?: string; payload?: { queued?: boolean } };
-    };
-    return type === "event" && event.taskId === taskId ? event : [];
-  });
+/** How her work on a message has ended, if the daemon has said. */
+function endOf({ control }: Pick<TypedApp, "control">, taskId: string) {
+  for (const { message } of control) {
+    const { type, event } = message as { type: string; event: { type: string; taskId?: string } };
+    if (type !== "event" || event.taskId !== taskId) continue;
+    if (/^Task(Completed|Failed|Cancelled)$/u.test(event.type)) return event.type;
+  }
+}
 
-/** How her work on a message has ended, if it has. */
-const endOf = (app: Pick<TypedApp, "control">, taskId: string) =>
-  eventsOf(app, taskId).find(({ type }) => /^Task(Completed|Failed|Cancelled)$/u.test(type))?.type;
+/** A card their okay was not for: all that it showed, and when they declined it. */
+export type DeclinedCard = { at: number; shown: Record<string, unknown> };
 
 /**
- * Waits until her work on a typed message has ended, or cannot go on without a tap that this
- * message does not give. Such a card stays up, and the outcome is `card_waiting`.
+ * Waits until her work on a typed message has ended. A card holds it, and every message after it,
+ * until someone answers, so each is answered: the first to a message that gives their okay is
+ * tapped, and any other is declined, as by someone who has not okayed anything.
  */
 export async function typedOutcome(
   app: TypedApp,
   taskId: string,
-  { before, approve }: { before: string | undefined; approve: true | undefined },
+  approve: true | undefined,
+  answered: Set<string>,
 ) {
-  let tapped: string | undefined;
-  if (approve) {
-    // With their okay they tap the card that is up, also one from an earlier message, or the next
-    // to come. She may answer without ever bringing up one.
-    const card = await app.awaited(
-      "a card or her answer",
-      () => app.newestCard() ?? (endOf(app, taskId) ? null : undefined),
-    );
-    card?.approve();
-    tapped = card?.approvalId;
+  let okay = approve;
+  const declined: DeclinedCard[] = [];
+  for (;;) {
+    const next = await app.awaited("a card or her answer", () => {
+      const card = app.newestCard();
+      // It stays the newest until the daemon says otherwise.
+      return card && !answered.has(card.approvalId) ? card : endOf(app, taskId);
+    });
+    if (typeof next === "string") return { outcome: next, declined };
+    answered.add(next.approvalId);
+    if (okay) next.approve();
+    else {
+      declined.push({ at: Date.now(), shown: next.shown });
+      next.decline();
+    }
+    okay = undefined;
   }
-  /** A card this message brought up, or one it waits behind. */
-  const held = () => {
-    const card = app.newestCard();
-    if (!card || card.approvalId === tapped) return undefined;
-    return card.approvalId !== before ||
-      eventsOf(app, taskId).some(({ payload }) => payload?.queued)
-      ? "card_waiting"
-      : undefined;
-  };
-  return app.awaited("her answer", () => endOf(app, taskId) ?? held());
 }
 
 export type LabCaller = {
@@ -682,12 +680,11 @@ export async function openLab(options: {
         } | null;
         if (!approval) return undefined;
         const { approvalId, taskId } = approval;
-        const decision = { approvalId, decision: "approve" as const };
-        return {
-          approvalId,
-          approve: () =>
-            socket.send(JSON.stringify(envelope(identity, "ApprovalRespond", decision, taskId))),
-        };
+        const answer = (decision: "approve" | "deny") => () =>
+          socket.send(
+            JSON.stringify(envelope(identity, "ApprovalRespond", { approvalId, decision }, taskId)),
+          );
+        return { approvalId, shown: approval, approve: answer("approve"), decline: answer("deny") };
       };
       return { socket, control, awaited, identity, session, newestCard, envelope };
     }
@@ -959,21 +956,14 @@ export async function openLab(options: {
             throw new Error(`Attaching ${paper.name}: HTTP ${response.status} ${text}`);
           return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
         };
+        const answered = new Set<string>();
         return {
           sessionId,
-          /** Whether a card is up now. */
-          cardUp: () => app.newestCard() !== undefined,
-          /** How her work on a message has ended, if it has. */
-          ended: (taskId: string) => endOf(app, taskId),
-          /**
-           * Sends one message and waits until her work on it has ended, or cannot go on without a
-           * tap that this message does not give. Such a card stays up.
-           */
+          /** Sends one message and waits until her work on it has ended. */
           async send({ text, files = [], approve }: TypedTurn) {
             const attachmentIds: string[] = [];
             for (const paper of files) attachmentIds.push(await attach(paper));
             const taskId: string = crypto.randomUUID();
-            const before = app.newestCard()?.approvalId;
             const askedAt = Date.now();
             app.socket.send(
               JSON.stringify(
@@ -985,8 +975,7 @@ export async function openLab(options: {
                 ),
               ),
             );
-            const outcome = await typedOutcome(app, taskId, { before, approve });
-            return { taskId, askedAt, outcome };
+            return { taskId, askedAt, ...(await typedOutcome(app, taskId, approve, answered)) };
           },
           async close() {
             app.socket.close();
