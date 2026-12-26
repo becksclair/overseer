@@ -506,15 +506,9 @@ export class WorkerResultStore {
 
   /**
    * Files what the worker concluded, with what it drew on. Whoever reads the one gets the other.
-   * Returns why not when it belongs to another project. `alsoDoes` is what the report does besides,
-   * only if it is filed, and it is not filed if that is refused.
+   * Returns why not when it belongs to another project.
    */
-  file(
-    seq: number,
-    report: WorkerReport,
-    sources: Sources,
-    alsoDoes?: () => string | undefined,
-  ): string | undefined {
+  file(seq: number, report: WorkerReport, sources: Sources): string | undefined {
     const run = this.#db()
       .query<Pick<RunRow, "state" | "project" | "asked_revision">, [number]>(
         "SELECT state, project, asked_revision FROM brain_worker_runs WHERE seq = ?",
@@ -524,8 +518,6 @@ export class WorkerResultStore {
     const { source } = report;
     if (source && run.project && source.project !== run.project)
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
-    const refused = alsoDoes?.();
-    if (refused) return refused;
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, decision = ?, reference = ?, uncertain = ?,
          sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,

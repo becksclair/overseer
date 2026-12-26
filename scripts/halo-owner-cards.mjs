@@ -1,6 +1,7 @@
 // The cards of the owner's other devices, in the built clients. A stand-in daemon says what waits.
 import assert from "node:assert/strict";
 import { PURCHASE_CARD_TOOL } from "../packages/protocol/src/index.ts";
+import { resizeTo } from "./halo-page.mjs";
 
 const MAC = { sessionId: "mac", kind: "desktop", name: "Studio Mac" };
 /** The same card of another device. */
@@ -50,7 +51,7 @@ const buyThis = waits(
     approvalId: "daemon:plugin:4f3c1c0e-7a52-4c8e-9d1b-2a6f0b7e5d19",
     tool: "plugin_mcp_call",
     reason:
-      "An order is about to be placed: EUR 27.80 at Paper & Twine. If you approve, the last button is clicked once. If you do not, nothing is bought. You already approved EUR 25.40 at Paper & Twine in the same request. If that went through, this is another order.",
+      "You already approved EUR 25.40 at Paper & Twine in the same request. If that went through, this is another order. An order is about to be placed: EUR 27.80 at Paper & Twine. If you approve, the last button is clicked once. If you do not, nothing is bought.",
     args: {
       plugin: "Overseer",
       server: "overseer",
@@ -69,6 +70,21 @@ const buyThis = waits(
     },
   }),
 );
+/** The same with as much to read as a shop can make of it. */
+const buyMuch = {
+  ...buyThis.card,
+  reason: buyThis.card.reason.replaceAll(
+    "Paper & Twine",
+    "Paper & Twine, the Stationery Department of the Port Sample Trading House (paper-and-twine.example)",
+  ),
+  args: {
+    ...buyThis.card.args,
+    summary: [
+      buyThis.card.args.summary,
+      ...Array.from({ length: 30 }, (_, item) => `Note ${item + 1}: Gift wrap in brown paper`),
+    ].join("\n"),
+  },
+};
 const lampQuestion = waits("question", "which-lamp", {
   questionId: "which-lamp",
   prompt: "Which lamp do you want?",
@@ -146,6 +162,34 @@ async function inReach(page, button) {
     },
     await button.elementHandle(),
   );
+}
+
+/** What the owner has to know before the button is read on the same screen as it, wherever it scrolls. */
+async function warnsAtTheButton(page, root) {
+  const reason = root.getByText("You already approved EUR 25.40");
+  const lines = () =>
+    reason.evaluate((element) => {
+      const { left, top, bottom } = element.getBoundingClientRect();
+      const text = document.createRange();
+      const end = element.textContent.indexOf("in the same request");
+      text.setStart(element.firstChild, 0);
+      text.setEnd(element.firstChild, end);
+      return [...text.getClientRects()].every((line) => {
+        const hit = document.elementFromPoint(left + 4, (line.top + line.bottom) / 2);
+        return line.top >= top - 1 && line.bottom <= bottom + 1 && element.contains(hit);
+      });
+    });
+  for (const [text, block] of [
+    ["Buy this?", "start"],
+    ["Note 30:", "center"],
+  ]) {
+    await root.getByText(text).evaluate((element, to) => {
+      element.scrollIntoView({ block: to });
+    }, block);
+    for (const name of ["Buy", "Don't buy"])
+      await inReach(page, root.getByRole("button", { name, exact: true }));
+    assert(await lines(), `The warning is hidden with "${text}" on the screen`);
+  }
 }
 
 /** A card can be answered on every device, and closes on all of them with what was decided. */
@@ -237,6 +281,22 @@ export async function proveCardsAnywhere(
   for (const text of ["Buy", "Don't buy"])
     await inReach(page, ownRoot.getByRole("button", { name: text, exact: true }));
   await shot("buy-here");
+  // Much to read, on this screen and on one as narrow as a small phone.
+  const { width, height } = page.viewportSize();
+  for (const wide of [width, 320]) {
+    await resizeTo(page, { width: wide, height: Math.min(height, 640) });
+    await showOwnCard(page, buyMuch);
+    await warnsAtTheButton(page, ownRoot);
+    await shot(`buy-much-${wide}`);
+    await showOwnCard(page, null);
+    await ownRoot.getByText("Buy this?").waitFor({ state: "hidden" });
+    await line.show([{ ...order, card: buyMuch }]);
+    await warnsAtTheButton(page, root);
+    await shot(`buy-much-there-${wide}`);
+    await line.show([]);
+    await root.waitFor({ state: "hidden" });
+  }
+  await resizeTo(page, { width, height });
   await showOwnCard(page, null);
   await ownRoot.getByText("Buy this?").waitFor({ state: "hidden" });
 

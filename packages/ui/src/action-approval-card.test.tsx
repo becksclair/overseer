@@ -222,7 +222,10 @@ test("asks about a purchase in plain words, with buttons that say what they do",
   expect(html).toContain(">Buy this?</h2>");
   expect(html).toContain("2 × Blue notebook, A5");
   expect(html).toContain("EUR 23.40");
-  expect(html).toContain("An order is about to be placed");
+  // With the buttons, which stay on the screen while the text above them scrolls.
+  const [, decision] = html.split('class="action-approval-card__decision"');
+  expect(decision).toContain("An order is about to be placed");
+  expect(decision).toContain(">Buy</button>");
   expect(html).toContain(">Buy</button>");
   expect(html).toContain(">Don&#x27;t buy</button>");
   for (const technical of ["ask_to_buy", "plugin", "MCP", "Allow once"])

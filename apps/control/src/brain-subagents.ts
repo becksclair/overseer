@@ -542,7 +542,9 @@ const withClick = (input: { message: string; [HAND_OVER_FIELD]?: string | undefi
 function handClick(live: LiveSubagent, approvalId: string): string | undefined {
   const handOver = live.pluginRuntime && live.currentAuthorize?.handOver;
   if (!handOver) return "Only a plugin worker of a request with approval cards can buy something.";
-  return handOver({ approvalId, to: live.agentId });
+  const hands = handOver({ approvalId, to: live.agentId });
+  if (typeof hands === "string") return hands;
+  hands();
 }
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
@@ -2609,13 +2611,16 @@ export class BrainSubagentCoordinator {
         : withReportTool(this.#reads(live), (report, read) => {
             if (live.activeAbort !== abort || live.closing) return "This turn is over.";
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
+            const hands = approvalId
+              ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
+              : undefined;
+            if (typeof hands === "string") return hands;
             // The instruction may repeat what its task had read.
             const sources = joinSources([read, ...this.#instructed(live)]);
-            return this.results.file(runId, result, sources, () =>
-              approvalId
-                ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
-                : undefined,
-            );
+            const refused = this.results.file(runId, result, sources);
+            // The click goes with a report that is on record, and with no other.
+            if (!refused) hands?.();
+            return refused;
           });
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
     this.#notifyChanged(live.voiceSessionId);

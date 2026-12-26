@@ -532,10 +532,14 @@ export function ActionApprovalCard({
         <section className="action-approval-card action-approval-card--whole" aria-label={ownTitle}>
           <h2 aria-live="polite">{ownTitle}</h2>
           <CallDetails summary={approval.args.summary} />
-          <p>{approval.reason}</p>
-          {approval.args.mcpTool === PURCHASE_CARD_TOOL
-            ? actionsWith({ deny: "Don't buy", approve: "Buy" })
-            : actions}
+          <div className="action-approval-card__decision">
+            <p className="action-approval-card__reason" tabIndex={0}>
+              {approval.reason}
+            </p>
+            {approval.args.mcpTool === PURCHASE_CARD_TOOL
+              ? actionsWith({ deny: "Don't buy", approve: "Buy" })
+              : actions}
+          </div>
         </section>
       );
     const heading = approval.args.destructive

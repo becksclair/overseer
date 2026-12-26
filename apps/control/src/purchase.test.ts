@@ -505,7 +505,7 @@ describe("she and a helper", () => {
         says: expect.stringContaining("Delivery: By post on Tuesday"),
       },
       { kind: "denied", reason: expect.stringContaining("the order may have gone through") },
-      { kind: "denied", reason: expect.stringContaining("say in `changed`") },
+      { kind: "denied", reason: expect.stringContaining("Say in `changed`") },
     ]);
     // In other words too, it hears what to do if the page hangs.
     expect(answers[2]!.reason).toContain("do not click again, reload");
@@ -641,6 +641,14 @@ describe("she and a helper", () => {
         reason: expect.stringContaining("no approval of a purchase"),
       });
       // A report that is not filed hands nothing over: the click is still the helper's.
+      const { database } = work.ledger;
+      database.run(
+        "CREATE TRIGGER full BEFORE UPDATE OF decision ON brain_worker_runs BEGIN SELECT RAISE(ABORT, 'The disk is full'); END",
+      );
+      const lost = tools.invoke("report_result", report, { toolCallId: "lost" });
+      expect(await Promise.resolve(lost).catch(String)).toContain("The disk is full");
+      database.run("DROP TRIGGER full");
+      await askWith(tools, WITH_SITE);
       const elsewhere = { ...report, source: { project: "beta", revision: "1" } };
       expect(
         await tools.invoke("report_result", elsewhere, { toolCallId: "elsewhere" }),
@@ -667,8 +675,8 @@ describe("she and a helper", () => {
     const { text } = (await said).at(-1)!;
     expect(text.includes("handed over to you")).toBe(givesBack);
     expect(text.includes("not for you")).toBe(!givesBack);
-    expect(answers[1]!.reason).toContain("still stands");
-    expect(answers[2]!.reason!.includes("not for you")).toBe(givesBack);
+    for (const at of [1, 2]) expect(answers[at]!.reason).toContain("still stands");
+    expect(answers[3]!.reason!.includes("not for you")).toBe(givesBack);
     expect(countCards(desk)).toBe(1);
   });
 
@@ -778,6 +786,36 @@ describe("she and a helper", () => {
     expect(answers[0]!.reason).not.toContain("Say that this was not bought");
     expect(shop.orders).toBe(1);
     expect(countCards(desk)).toBe(1);
+  });
+
+  test.each([
+    ["before they were given the approval", 0],
+    ["after it", 1],
+  ])("have the owner asked if they only say what has changed, twice, %s", async (_, given) => {
+    const { shop, work, mac, answers, askWith, buys } = await shopping();
+    const says = { ...WITH_SITE, changed: "It is the red one now." };
+    work.helpWith(async (tools) => {
+      if (given) await askWith(tools, WITH_SITE);
+      await askWith(tools, says);
+      await askWith(tools, says);
+      return buys(tools, says);
+    });
+    const desk = await mac();
+    const said = desk.say("buy", "Order two blue notebooks", [], [ASKS, handing, "answers"]);
+    const first = await desk.card();
+    desk.approve(first);
+    const second = await desk.card(first);
+    const told = answers.slice(given);
+    expect(told.map(({ kind }) => kind)).toEqual(["denied", "denied"]);
+    for (const { reason } of told)
+      for (const field of Object.keys(askToBuyTool.inputSchema.shape))
+        expect(reason).toContain(`\`${field}\``);
+    expect(shownOn(desk, second).args.summary).toContain("It is the red one now.");
+    expect(shownOn(desk, second).reason).toStartWith("You already approved EUR 23.40");
+    desk.approve(second);
+    await said;
+    expect(shop.orders).toBe(1);
+    expect(countCards(desk)).toBe(2);
   });
 
   test("are told of the order just as the card shows it", async () => {

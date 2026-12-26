@@ -449,10 +449,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
   /**
    * Gives the one click of an approved purchase to another job of the same request, once. Only the
    * job that the owner answered can, because nobody else knows that the click was not made. Without
-   * `from` or `to` that is the operator. Returns why it cannot be done.
+   * `from` or `to` that is the operator. Returns why it cannot be done, or what does it, so that
+   * whatever has to succeed first can be tried in between.
    */
   handOver?:
-    | ((purchase: { approvalId: string; from?: string; to?: string }) => string | undefined)
+    | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
     | undefined;
 };
 
