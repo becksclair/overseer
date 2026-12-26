@@ -232,6 +232,8 @@ type Change = {
   quotes: readonly AmbientItem[];
 };
 type ToldChange = Change & { atMs: number };
+/** What became of an item, with the change behind it unless the item is new. */
+type News = { line: string; changes: readonly Change[] };
 type Slot = {
   source: AmbientSource;
   state?: AmbientState;
@@ -1044,9 +1046,16 @@ export class AmbientSlots implements AmbientContext {
         // Nothing of another selection of calendars, or of one that was withdrawn, is told again.
         if (scope !== slot.scope || withdrawn.has(state.outcome)) slot.changes = [];
         if (calendars.has(slot.source)) {
-          slot.changes.push(...(since.inThisCall ? since.kept : since.earlier));
-          for (const change of [...since.changes, ...message.changes])
-            slot.changes.push({ ...change, atMs: observedAtMs });
+          const latest = message.changes.map((change) => ({ ...change, atMs: observedAtMs }));
+          const changes = [
+            ...slot.changes,
+            ...(since.inThisCall ? since.kept : since.earlier),
+            ...latest,
+          ];
+          // A plan that was put back and moved again changed once, as it did last.
+          slot.changes = changes.filter(
+            ({ gone }, index) => changes.findLastIndex((other) => other.gone === gone) === index,
+          );
         }
         slot.knownEmpty =
           !contents.size &&
@@ -1060,7 +1069,10 @@ export class AmbientSlots implements AmbientContext {
         slot.confirmedAtMs = isKnown ? observedAtMs : undefined;
         slot.scope = scope;
         for (const value of since.versions) this.#since.add(value);
-        for (const { gone } of since.earlier) {
+        for (const { gone } of [
+          ...since.earlier,
+          ...since.lines.flatMap(({ changes }) => changes),
+        ]) {
           this.#since.add(gone);
           this.#gone.set(gone, slot.source);
         }
@@ -1194,24 +1206,37 @@ export class AmbientSlots implements AmbientContext {
 
   /** What moved on since `earlier`, unless another source has said it. */
   #sinceEarlier({ source, earlier, delivered }: Slot, state: AmbientState, contents: Contents) {
-    const lines: string[] = [];
-    const changes: Change[] = [];
+    const lines: News[] = [];
     const since = new Set<string>();
     const { outcome, scope } = state;
     const isSilent = outcome === "overflow" || withdrawn.has(outcome) || inconclusive.has(outcome);
     const inThisCall = earlier?.inThisCall;
     if (!earlier || earlier.scope !== scope || isSilent)
-      return { lines, changes, earlier: [], kept: [], versions: since, quoted: [] };
+      return { lines, earlier: [], kept: [], versions: since, quoted: [] };
     const { changed, removed } = this.#difference(source, earlier, contents, scope);
     const quoted: AmbientItem[] = [];
+    // Another source has just told these. A move that led there, told again, must not outlast them.
+    const followed: ToldChange[] = [];
+    const movedTo = new Set(
+      earlier.changes?.flatMap(({ quotes: [, item] }) => (item ? fact(item) : [])),
+    );
+    const follow = (changes: readonly Change[]) => {
+      for (const change of changes)
+        if (movedTo.has(change.gone)) followed.push({ ...change, atMs: state.observedAtMs });
+    };
+    const elsewhere = this.#elsewhere(this.#slot(source));
     for (const { item, before, line } of changed) {
       if (item.isOwn) continue;
       // What was told again since the compaction is compared with that.
       if (inThisCall && delivered.size && !before) continue;
       const news = before ? [item, before] : [item];
-      if (news.some((one) => this.#since.has(version(one)))) continue;
-      lines.push(line);
-      if (before) changes.push(...changeOf(before, item, line));
+      const changes = before ? changeOf(before, item, line) : [];
+      const isTold = changes.some(({ gone }) => this.#gone.has(gone)) && elsewhere.has(fact(item));
+      if (isTold || news.some((one) => this.#since.has(version(one)))) {
+        follow(changes);
+        continue;
+      }
+      lines.push({ line, changes });
       quoted.push(...news);
       for (const value of statedBy(news)) since.add(value);
     }
@@ -1221,20 +1246,27 @@ export class AmbientSlots implements AmbientContext {
     const [heldFacts, heldKeys] = [statedBy(held), byKey(held)];
     for (const { item, line } of removed) {
       const value = fact(item);
-      if (this.#since.has(value) || vouched.has(value) || unread(state, item)) continue;
+      if (vouched.has(value) || unread(state, item)) continue;
       if (heldFacts.has(value) || heldKeys.has(item.key)) continue;
-      lines.push(line);
-      changes.push({ line, gone: value, quotes: [item] });
+      const change = { line, gone: value, quotes: [item] };
+      if (this.#since.has(value) || this.#gone.has(value)) {
+        follow([change]);
+        continue;
+      }
+      lines.push({ line, changes: [change] });
       quoted.push(item);
       for (const each of statements(item)) since.add(each);
     }
-    const kept = (earlier.changes ?? []).filter(({ gone }) => !listed.has(gone));
+    const again = new Set(lines.flatMap(({ changes }) => changes.map(({ gone }) => gone)));
+    const kept = [...(earlier.changes ?? []), ...followed].filter(
+      ({ gone }) => !listed.has(gone) && !again.has(gone),
+    );
     // What moved here in this call still did, though another calendar has yet to follow.
     const stands = ({ quotes: [, item] }: Change) =>
       inThisCall && item !== undefined && listed.has(version(item));
     const told = kept.filter((change) => !vouched.has(change.gone) || stands(change));
     quoted.push(...told.flatMap(({ quotes }) => quotes));
-    return { lines, changes, earlier: told, kept, versions: since, quoted, inThisCall };
+    return { lines, earlier: told, kept, versions: since, quoted, inThisCall };
   }
 
   #render(
@@ -1245,7 +1277,7 @@ export class AmbientSlots implements AmbientContext {
       restate: boolean;
       hidden: boolean;
       since: {
-        lines: readonly string[];
+        lines: readonly News[];
         earlier: readonly ToldChange[];
         quoted: readonly AmbientItem[];
         inThisCall?: true | undefined;
@@ -1278,8 +1310,9 @@ export class AmbientSlots implements AmbientContext {
             ...since.earlier.map(({ line }) => line),
           ]
         : []),
-      ...(since.lines.length ? [sinceWhen, ...since.lines] : []),
+      ...(since.lines.length ? [sinceWhen, ...since.lines.map(({ line }) => line)] : []),
     ];
+    const sinceChanges = since.lines.flatMap(({ changes }) => changes);
     const elsewhere = this.#elsewhere(slot);
     const vouched = this.#vouched(slot);
     const stands = (item: AmbientItem) => vouched.has(fact(item));
@@ -1293,6 +1326,7 @@ export class AmbientSlots implements AmbientContext {
       const lines = [lead, ...untold.map(({ text }) => "- " + text), ...sinceLines];
       return {
         ...whole(lines.join("\n")),
+        changes: sinceChanges,
         quoted: since.quoted,
         told: untold,
         shared: items.length - untold.length,
@@ -1310,14 +1344,28 @@ export class AmbientSlots implements AmbientContext {
       ({ item, before }) => !elsewhere.has(version(item)) || (before && over(version(before))),
     );
     const dropped = removed.filter(({ item }) => over(fact(item)));
-    const lines = [
-      ...news.map(({ item, line }) => (delivered.size ? line : "- " + item.text)),
-      ...dropped.map(({ line }) => line),
+    const lines: News[] = [
+      ...news.map(({ item, before, line }) => ({
+        line: delivered.size ? line : "- " + item.text,
+        changes: before ? changeOf(before, item, line) : [],
+      })),
+      ...dropped.map(({ item, line }) => ({
+        line,
+        changes: [{ line, gone: fact(item), quotes: [item] }],
+      })),
     ];
     const isEmpty = !contents.size && ![...delivered.values()].some(stands);
     const isChecked = [...contents.values()].every((item) => this.#usable(slot, item));
     // A plan that only came into range did not change.
     const isNews = dropped.length > 0 || news.some(({ item, line }) => line !== "- " + item.text);
+    // What she was told before and what she holds can differ from the read in the same way. It is
+    // told once, after the older changes that it follows on.
+    const told = new Set(
+      since.lines.flatMap(({ line, changes }) => [line, ...changes.map(({ gone }) => gone)]),
+    );
+    const isUntold = ({ line, changes }: News) =>
+      !told.has(line) && !changes.some(({ gone }) => told.has(gone));
+    const once = lines.filter(isUntold);
     // How far a calendar was read changes nothing about its plans.
     const isFirst =
       !isNews &&
@@ -1325,9 +1373,13 @@ export class AmbientSlots implements AmbientContext {
     const lead = isFirst
       ? `${title}:`
       : `${title}. ${isEmpty ? words.empty : isChecked ? words.changed : words.changedInPart}`;
-    const untold = isNews ? untoldPlans : "";
+    const untold = isNews && once.length ? untoldPlans : "";
     const parts = [
-      ...(lines.length ? [lead + untold, ...lines] : sinceLines.length ? [`${title}.`] : []),
+      ...(lines.length
+        ? [lead + untold, ...once.map(({ line }) => line)]
+        : sinceLines.length
+          ? [`${title}.`]
+          : []),
       ...sinceLines,
     ];
     return {
@@ -1339,10 +1391,7 @@ export class AmbientSlots implements AmbientContext {
         ...dropped.flatMap(({ item }) => statements(item)),
       ],
       withdraws: false,
-      changes: [
-        ...news.flatMap(({ item, before, line }) => (before ? changeOf(before, item, line) : [])),
-        ...dropped.map(({ item, line }) => ({ line, gone: fact(item), quotes: [item] })),
-      ],
+      changes: [...sinceChanges, ...lines.flatMap(({ changes }) => changes)],
       quoted: [
         ...news.flatMap(({ before }) => before ?? []),
         ...dropped.map(({ item }) => item),
