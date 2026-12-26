@@ -89,6 +89,8 @@ export type FunctionOutputPrompts = {
   readonly maybeNotHeard: (about: string) => string;
   /** Stands for a long result that she has read, by what was asked for. */
   readonly startOfResult: (start: string, request?: string) => string;
+  /** What came back on a question that she had answered herself by then. */
+  readonly answeredMeanwhile: (about: string) => string;
   readonly completedAlreadyHeard: string;
   readonly completedWrapUpThinking: string;
   readonly completedDefault: string;
@@ -556,6 +558,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     maybeNotHeard: (about) => `They may not have heard this from you: “${about}”`,
     startOfResult: (start, request) =>
       `${request ? `About “${request}”: ` : ""}${start}… (This is only its start. You have already read all of it.)`,
+    answeredMeanwhile: (about) =>
+      `You have answered this yourself on the call, so they need no repeat of it. What came back on it: “${about}” If that corrects or adds to your answer, tell them that.`,
     completedAlreadyHeard:
       "That work has now finished. She has already heard the whole answer. Do not repeat it.",
     completedWrapUpThinking:
