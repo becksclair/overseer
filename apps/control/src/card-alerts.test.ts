@@ -419,6 +419,20 @@ test("after a restart a question stays where it was, and a card that is gone ale
   ]);
 });
 
+test("a question that only the Mac showed goes on to a phone that can be woken later", async () => {
+  const { raise, showCards, phones, alerts, on, settle } = setup({ phones: [] });
+  showCards(MAC, 0);
+  raise("mac", question);
+  await Bun.sleep(SEEN + 21 * SECOND);
+  expect(on()).toEqual([MAC]);
+  phones.push("phone");
+  alerts.phonesChanged();
+  expect(on()).toEqual([MAC, "phone"]);
+  settle();
+  alerts.phonesChanged();
+  expect(on()).toEqual([]);
+});
+
 test("after a restart the Mac keeps a question that it showed, and the phone gets it later", async () => {
   const before = setup();
   before.showCards(MAC, 0);
@@ -579,11 +593,29 @@ describe("the result of a job alerts", () => {
     expect(on()).toEqual([MAC]);
   });
 
+  test("a phone that can be woken only later, but no second one", async () => {
+    const { finish, showCards, phones, alerts, on } = setup({ phones: [] });
+    showCards(MAC, 0);
+    finish();
+    await Bun.sleep(20 * SECOND);
+    showCards(MAC, 0);
+    phones.push("work-phone");
+    alerts.phonesChanged();
+    expect(on()).toEqual([MAC]);
+    phones.push("phone");
+    alerts.phonesChanged();
+    expect(on()).toEqual([MAC, "phone"]);
+    await Bun.sleep(60 * SECOND);
+    phones.push("tablet");
+    alerts.phonesChanged();
+    expect(on()).toEqual([MAC, "phone"]);
+  });
+
   describe("after a restart", () => {
     test.each([
       { shownBy: ["phone"] },
       { shownBy: [MAC, "phone"] },
-      { shownBy: [MAC], phones: [] },
+      { shownBy: ["phone"], phones: [] },
       { isRead: true },
     ])("nobody if %j", async (given) => {
       const { showCards, on } = await restarted(given);
@@ -601,6 +633,57 @@ describe("the result of a job alerts", () => {
       await Bun.sleep(20 * SECOND - 100);
       expect(changes).toEqual([]);
       await Bun.sleep(10 * 60 * SECOND);
+      expect(changes).toEqual([[MAC, "phone"]]);
+    });
+
+    test("a phone that can be woken only later, once, if only the Mac had shown it", async () => {
+      const { on, phones, alerts, showCards, changes } = await restarted({
+        shownBy: [MAC],
+        phones: [],
+      });
+      for (let asked = 0; asked < 60; asked++) {
+        showCards(MAC, 0);
+        await Bun.sleep(5 * SECOND);
+      }
+      alerts.phonesChanged();
+      expect(changes).toEqual([]);
+      phones.push("phone");
+      // The app of a phone tells its token each time it starts.
+      for (let start = 0; start < 3; start++) alerts.phonesChanged();
+      expect(changes).toEqual([[MAC, "phone"]]);
+      await Bun.sleep(10 * 60 * SECOND);
+      expect(changes).toHaveLength(1);
+      expect(on()).toEqual([MAC, "phone"]);
+    });
+
+    test("no phone that can be woken only later, if it was read by then", async () => {
+      const { read, phones, alerts, showCards, changes } = await restarted({
+        shownBy: [MAC],
+        phones: [],
+      });
+      showCards(MAC, 0);
+      await Bun.sleep(10 * SECOND);
+      showCards(MAC, 0);
+      await Bun.sleep(12 * SECOND);
+      read();
+      phones.push("phone");
+      alerts.phonesChanged();
+      await Bun.sleep(60 * SECOND);
+      expect(changes).toEqual([]);
+    });
+
+    test("a phone that can be woken at once, after the Mac had its time", async () => {
+      const { phones, alerts, showCards, changes } = await restarted({
+        shownBy: [MAC],
+        phones: [],
+      });
+      await Bun.sleep(5 * SECOND);
+      showCards(MAC, 90 * SECOND);
+      phones.push("phone");
+      alerts.phonesChanged();
+      await Bun.sleep(15 * SECOND - 100);
+      expect(changes).toEqual([]);
+      await Bun.sleep(200);
       expect(changes).toEqual([[MAC, "phone"]]);
     });
 
