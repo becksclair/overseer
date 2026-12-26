@@ -94,8 +94,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   (`done-so-far.ts`), so a refusal or a lookup gives none. A later change to the same thing replaces
   its note. A call that starts while the request goes on gets the notes too, but not after a restart
   of the daemon. The result of the request can name the same again. The note says so, and that it is
-  no news to an owner who has it from her. Something typed that is private is not noted, nor is a
-  secret on another device. What waits for a card is told with that card instead.
+  no news to an owner who has it from her. A note goes out only while the records still say the same,
+  as the owner can have changed the thing in the app. Something typed that is private is not noted,
+  nor is a secret on another device. If an earlier note was about the same thing, one that names
+  nothing takes its place. A change of a standing rule is always noted on a call that has the rules,
+  which is given each change of them anyway. What waits for a card is told with that card instead.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
