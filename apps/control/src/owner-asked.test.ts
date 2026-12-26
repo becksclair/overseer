@@ -1103,6 +1103,40 @@ test.each<[string, boolean]>([
   expect(differs === undefined).toBe(isIt);
 });
 
+test.each<[string, string, string, string, boolean]>([
+  ["the plugin that sends it", "chat", "Ilse", "Ilse", true],
+  ["another plugin", "other", "Ilse", "Ilse", false],
+  // A search for "jose" does not find José, so nobody knows whether there is one too.
+  ["a search without the accent", "chat", "José", "jose", false],
+  ["a search with other capitals", "chat", "José", "JOSé", true],
+  ["the whole list", "chat", "José", "", true],
+])("a chat in the list of %s", (_case, plugin, to, query, isIt) => {
+  const statement = asks({ to, text: "Hi" });
+  const chat = { name: `${to} Brandt`, phone: ILSE.phone, kind: "direct" };
+  statement.saw(plugin, "list_chats", { query }, { chats: [chat] });
+  expect(statement.match(messageOf("Hi") as OutgoingMessage, "chat").differs === undefined).toBe(
+    isIt,
+  );
+});
+
+test("the same words for two people do not say for whom an approved recipient was taken", async () => {
+  const at = await owner("Tell Mum and Dad that Tuesday works");
+  at.state.script = sends(ILSE);
+  const text = "Tuesday works.";
+  const sending = at.handOver({
+    messages: [
+      { to: "Mum", text },
+      { to: "Dad", text },
+    ],
+  });
+  const { approvalId } = await at.card();
+  at.answer(approvalId, "approve");
+  await sending;
+  expect(at.chat.sent).toHaveLength(1);
+  for (const name of ["mum", "dad"])
+    expect(at.ledger.plugins.knownRecipients.of("chat", name)).toEqual([]);
+});
+
 test("the words of a call are the owner's latest whole turns", () => {
   const turns = [
     { role: "user", text: "First" },

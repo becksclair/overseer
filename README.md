@@ -1452,6 +1452,9 @@ sender of a mail you answer. A first name is enough if nobody else in your chats
 else, such as "Mum", the card asks once. If you approve it, Overseer remembers that address for that
 name in that plugin, until you remove the plugin.
 
+A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
+that mail, your answer to Ilse goes to them without a card.
+
 "Read Ilse's mail and tell her: yes, Tuesday works" needs no card either, because you had said it
 before Kate read anything. If she only knows what to send after reading something by someone else, such
 as a mail, a page, a calendar or a worker's result, the card appears unless
