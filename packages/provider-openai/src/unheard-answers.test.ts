@@ -3009,7 +3009,8 @@ describe("only a turn that says it settles an answer", () => {
     expect(last).toMatchObject({ isReplyDue: true, dialogue: { length: 4 } });
     expect(newTo(TULIPS, last)).toEqual(["Hm."]);
     await c.speak(3, 1);
-    expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(["Hm."]);
+    const next = c.asked.findLast(({ isReplyDue }) => !isReplyDue)!;
+    expect(newTo(TULIPS, next)).toEqual(["Hm."]);
   });
 
   test("the second half settles it, since the first one stays known", async () => {
@@ -3414,6 +3415,43 @@ describe("as they are leaving", () => {
   test("one that is probably told stays with that if they are not leaving", async () => {
     const c = await goodbye(() => "likely_told", { isLeaving: () => false, mayAdd: () => true });
     expect(c.contents("commentary")).toHaveLength(1);
+  });
+
+  test("one that was brought up in a silence and that she passed over is hers to say then", async () => {
+    const c = await call(() => "awaited", { isLeaving });
+    await c.result(TULIPS, 1_000);
+    await longSilence();
+    expect(c.cues()).toHaveLength(1);
+    c.she(20_000, 21_000, "Mm.");
+    await turnEnds();
+    await exchange(c, 25, BYE, "Bye!");
+    expect(c.cues()).toHaveLength(2);
+    // They stay a little, and it is not pressed on her again.
+    await exchange(c, 35, BYE);
+    await longSilence();
+    expect(c.cues()).toHaveLength(2);
+  });
+
+  test("so is one that was hers to add to a reply and that she passed over there", async () => {
+    const c = await passedOverTwice(undefined, { isLeaving });
+    await exchange(c, 10, "And now?", "Now we wait.");
+    expect(c.cues()).toHaveLength(1);
+    await exchange(c, 20, BYE, "Bye!");
+    expect(c.cues()).toHaveLength(2);
+  });
+
+  test("word that something was done is not brought up again then", async () => {
+    const c = await call((text) => (text === ROSES ? "done" : "awaited"), { isLeaving });
+    for (const result of [TULIPS, ROSES]) await c.result(result, 1_000);
+    await longSilence();
+    const ofRoses = () => c.notes().filter((note) => note.includes(ROSES)).length;
+    expect([ofRoses(), c.cues().length]).toEqual([1, 1]);
+    c.she(20_000, 21_000, "Mm.");
+    await turnEnds();
+    await exchange(c, 25, BYE);
+    // She reads of it as they begin to speak, as at any turn, and not once more for the goodbye.
+    expect([ofRoses(), c.cues().length]).toEqual([2, 2]);
+    expect(c.cues().at(-1)).toContain(`“${TULIPS}”`);
   });
 
   test("one that she probably told once it was brought up is not brought up again", async () => {

@@ -1759,15 +1759,18 @@ type OpenAnswer = Pick<
 const isPerhapsTold = (answer: UnheardAnswer) => answer.isLikelyTold === true || isDoubted(answer);
 
 /**
- * Whether it is hers to say as they leave: open, theirs to hear, and not brought up yet. To hear
- * something twice costs them less than never to hear it. So one that she has perhaps told counts as
- * well if they would miss it, unless she did so after it had been brought up.
+ * Whether it is hers to say as they leave: open and theirs to hear. To hear something twice costs
+ * them less than never to hear it. So one that she has perhaps told counts as well if they would
+ * miss it, unless she did so after it had been brought up. One that she then passed over counts,
+ * except word that something was done.
  */
 const mayBeLast = (answer: UnheardAnswer) =>
   !answer.isForHer &&
-  !answer.isRaised &&
+  !answer.wasLast &&
   answer.sources !== "kept-out" &&
-  (!isPerhapsTold(answer) || (answer.isMissed === true && !answer.wasRaised));
+  (isPerhapsTold(answer)
+    ? answer.isMissed === true && !answer.isRaised && !answer.wasRaised
+    : !answer.isRaised || !answer.isDone);
 
 /** This had been said to its end when it came. She can have told it there only if she knew it. */
 const cameAfter = ({ atMs = -Infinity }: UnheardAnswer, turn?: DialogueTurn) =>
@@ -4975,6 +4978,7 @@ export class OpenAiLiveGateway {
         call.unheard.noted(answer, "soon");
         // One cue is enough, in a reply and in a silence.
         if (kind === "commentary") answer.isPressed = answer.isRaised = true;
+        if (kind === "commentary" && read?.isLeaving) answer.wasLast = true;
       });
     }
     turn.toAdd = toAdd.filter(isSettled);

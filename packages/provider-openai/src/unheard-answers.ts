@@ -179,6 +179,8 @@ export type UnheardAnswer = {
   wasRaised?: true;
   /** It was brought up in a silence, which is done once. */
   isRaised?: true | undefined;
+  /** It was hers to say as they were leaving, which it is once. */
+  wasLast?: true;
   /** Settles it on the later connection that goes on with it. */
   settleCopy?: () => void;
   /** Nothing waits on it and she knows of it, so it is hers to say or not. */
@@ -457,6 +459,7 @@ function forgetNote(answer: UnheardAnswer): void {
   delete answer.isNoteLast;
   delete answer.notes;
   delete answer.isRaised;
+  delete answer.wasLast;
   delete answer.isLeftToHer;
   if (answer.corrects) answer.corrects.isQuoted = false;
 }
