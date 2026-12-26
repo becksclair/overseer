@@ -4,6 +4,7 @@ import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operat
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
@@ -133,6 +134,7 @@ export async function startTypedWork(
         manager,
         model: DEFAULT_BRAIN_MODEL,
         foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+        alternatives: () => [{ provider: FIREWORKS_PROVIDER, model: FIREWORKS_GLM_MODEL }],
       },
       (id, generation) => ledger.operatorGenerationDriver(id, generation),
     );

@@ -5341,7 +5341,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const efforts = offered.effort?.values.map(String) ?? [];
     if (!choice.effort || !efforts.includes(choice.effort))
       throw new Error("Unsupported effort for this Brain model");
-    if (openAiConnections.has(sessionId)) throw new Error("End the call before changing the model");
+    if (openAiConnections.has(sessionId) || hasLiveCall(sessionId))
+      throw new Error("End the call before changing the model");
     if (
       choice.expectedThreadGeneration !== threadGeneration ||
       creatingThreads.has(`${sessionId}:${threadGeneration}`)
@@ -6061,7 +6062,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const checks = [...stoppedChecks].flatMap(([id, check]) =>
       id !== sessionId &&
       isOwnersLeg(id) &&
-      check.threadGeneration === ledger.operatorGeneration(id)?.threadGeneration &&
+      goesOnStill(ledger.database, id, check.threadGeneration) &&
       !heard.checks.includes(check.taskId)
         ? [{ ...check, sessionId: id }]
         : [],

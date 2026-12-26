@@ -5,8 +5,8 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, spyOn, test } from "bun:test";
-import { BrainOperatorManager } from "@overseer/brain-operator";
-import type { OperatorContract } from "@overseer/operator-contract";
+import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { FIREWORKS_GLM_MODEL, type OperatorContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import {
@@ -896,6 +896,38 @@ test("another device hears once what the check had done", async () => {
   expect(await at.ends("later")).toBe("completed");
   expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
   expect(at.received).toEqual([FILE]);
+});
+
+test.each([
+  ["goes on with another model", true],
+  ["was Reset", false],
+])("another device hears of the check if its session %s", async (_, isTold) => {
+  const at = await conversation();
+  at.letSend();
+  at.ask([at.sends]);
+  await at.onPhone.sees();
+  at.write("next", "Never mind");
+  expect(await at.ends("next")).toBe("completed");
+  const { epoch, send: write } = at.desk.socket;
+  if (isTold) {
+    const changed = await fetch(
+      `http://127.0.0.1:${at.runtime.port}/v1/sessions/mac/operator-model`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          instanceId: FIREWORKS_PROVIDER,
+          model: FIREWORKS_GLM_MODEL,
+          effort: "high",
+          expectedThreadGeneration: 1,
+        }),
+      },
+    );
+    expect([changed.status, await changed.text()]).toEqual([200, expect.any(String)]);
+  } else write(reset("mac", epoch, "reset", 1));
+  await until(() => at.ledger.operatorGeneration("mac")?.threadGeneration === 2);
+  at.write("there", "What is the weather like?", "pocket");
+  expect(await at.ends("there")).toBe("completed");
+  expect(at.latest().includes(STOPPED_ELSEWHERE)).toBe(isTold);
 });
 
 test("another device hears of more approvals than fit once, with all that nobody knows", async () => {
