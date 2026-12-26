@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, developmentCollective, task } from "./brain-driver-fixture.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
@@ -470,4 +470,19 @@ test("the app can tell a file she cannot take from an upload that went wrong", a
   const owner = await uploads.owner("types");
   expect((await owner.post("tool.bin", new Uint8Array([0, 1, 2, 3]))).status).toBe(415);
   expect((await owner.post("empty.txt", "")).status).toBe(400);
+});
+
+test("a request whose file cannot be read any more says so to the app", async () => {
+  const uploads = await startTypedWork();
+  const { ledger, requests } = uploads;
+  const owner = await uploads.owner("lost");
+  const input = task("lost", owner.socket.epoch, "lost", "Send this to Ana");
+  input.payload.attachmentIds.push(await owner.upload("menu.txt", "Menu"));
+  ledger.database.query("UPDATE attachments SET sha256 = ?").run("0".repeat(64));
+  owner.socket.send(input);
+  await until(() => outcomes(ledger, "lost").length > 0);
+  expect(outcomes(ledger, "lost")).toMatchObject([
+    { type: "TaskFailed", payload: { code: "operator_rejected", retryable: false } },
+  ]);
+  expect(requests).toEqual([]);
 });
