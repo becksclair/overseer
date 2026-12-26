@@ -22,6 +22,7 @@ import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import {
+  deleteHistory,
   type Call,
   type Card,
   codingLane,
@@ -107,21 +108,6 @@ async function ask(work: Work, on: Device, isWaitedFor = true) {
   input.payload.attachmentIds.push(id);
   on.socket.send({ ...input, source: on.sessionId === "mac" ? "desktop" : "android" });
   return (await on.card()) as Card;
-}
-/** Deletes the part of the conversation that a device holds, as its app does. */
-async function deletePart({ runtime, ledger }: Work, { socket, sessionId }: Device) {
-  const preview = await fetch(`http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-client-id": `client-${sessionId}` },
-    body: JSON.stringify({ scope: { kind: "session", sessionId } }),
-  });
-  const { confirmationToken } = await preview.json();
-  socket.send({
-    ...command(sessionId, socket.epoch, "delete"),
-    type: "HistoryDeleteSession",
-    payload: { targetSessionId: sessionId, confirmationToken },
-  });
-  await until(() => !ledger.actionSession(sessionId));
 }
 const isDone = (work: Work, id = "send") => until(() => work.state(id) === "completed");
 const quiet = () => Bun.sleep(150);
@@ -461,7 +447,7 @@ describe("an answer that comes after the card is over does nothing", () => {
     const { work, desk, pocket, answer } = await waiting();
     desk.cancel("send");
     await until(() => work.state("send") === "cancelled");
-    await deletePart(work, desk);
+    await deleteHistory(work, desk);
     pocket.elsewhere(answer);
     expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
     await quiet();

@@ -327,6 +327,32 @@ export async function startTypedWork(
   };
 }
 
+/** Deletes the part of the conversation that a device holds, or all of them, as its app does. */
+export async function deleteHistory(
+  { runtime, ledger }: Pick<Awaited<ReturnType<typeof startTypedWork>>, "runtime" | "ledger">,
+  { sessionId, socket }: { sessionId: string; socket: Awaited<ReturnType<typeof connect>> },
+  kind: "session" | "all" = "session",
+) {
+  const preview = await fetch(`http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-client-id": `client-${sessionId}` },
+    body: JSON.stringify({
+      scope: { kind, ...(kind === "session" && { sessionId }) },
+    }),
+  });
+  const { confirmationToken } = await preview.json();
+  socket.send({
+    ...command(sessionId, socket.epoch, `delete-${sessionId}`),
+    ...(kind === "session"
+      ? {
+          type: "HistoryDeleteSession",
+          payload: { targetSessionId: sessionId, confirmationToken },
+        }
+      : { type: "HistoryDeleteAll", payload: { confirmationToken } }),
+  });
+  await until(() => !ledger.actionSession(sessionId));
+}
+
 export const send = (to: string, reference: string): Call => [
   "spawn_agent",
   { task_name: "Send a file", message: to, plugins: ["messenger"], files: [reference] },

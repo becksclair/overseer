@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
+import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { startTypedWork } from "./typed-work-fixture.ts";
+import { deleteHistory, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -254,6 +255,51 @@ test("a request keeps the number and the side of its own call when another one f
   await left;
   expect(owners.notices()).toEqual([]);
   expect(outcomes(owners.ledger, "study").at(-1)?.type).toBe("TaskFailed");
+});
+
+/** Everything that the ledger holds. */
+const everything = ({ database }: Ledger) =>
+  JSON.stringify(
+    database
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all()
+      .map(({ name }) => database.query(`SELECT * FROM "${name}"`).all()),
+  );
+
+test("the number goes with the part that was called, and the owner still hears of the message", async () => {
+  const work = await call();
+  const { ledger, owner, leaveMessage, hangUp, restart } = work;
+  const phone = await owner("kitchen");
+  await phone.say("first", "Good evening", [], []);
+  await leaveMessage();
+  await hangUp();
+  await deleteHistory(work, { sessionId: "study", ...(await owner("study")) });
+  expect(ledger.database.query("SELECT number FROM caller_requests").all()).toEqual([
+    { number: null },
+  ]);
+  await restart();
+  const again = await owner("kitchen");
+  const [next] = await again.say("next", "Anything new?", [], []);
+  expect(next!.text).toContain(MESSAGE);
+
+  await deleteHistory(work, { sessionId: "kitchen", ...again });
+  expect(everything(ledger)).not.toContain(NUMBER);
+  await restart();
+  expect(everything(ledger)).not.toContain(NUMBER);
+});
+
+test("nothing of a caller is left once all history is deleted", async () => {
+  const work = await call();
+  const { ledger, owner, leaveMessage, hangUp, restart } = work;
+  await owner("kitchen");
+  await leaveMessage();
+  await hangUp();
+  expect(everything(ledger)).toContain(NUMBER);
+  await deleteHistory(work, { sessionId: "study", ...(await owner("study")) }, "all");
+  expect(everything(ledger)).not.toContain(NUMBER);
+  expect(everything(ledger)).not.toContain("lemon");
+  await restart();
+  expect(everything(ledger)).not.toContain(NUMBER);
 });
 
 test("why a request was passed on instead is noted", async () => {

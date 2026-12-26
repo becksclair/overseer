@@ -33,6 +33,11 @@ export function createCallerRequests(database: Database): void {
       -- The prompt or the call that brought it up with the owner.
       told_by TEXT
     ) STRICT;
+    -- Deleting the history keeps the receipt of a request and erases what it held. The number goes
+    -- with that. The rest stays: the owner may still have the message in another part.
+    CREATE TRIGGER IF NOT EXISTS caller_requests_erased
+      AFTER UPDATE OF content_erased_at ON command_receipts WHEN NEW.content_erased_at IS NOT NULL
+      BEGIN UPDATE caller_requests SET number = NULL WHERE command_id = NEW.command_id; END;
   `);
 }
 
