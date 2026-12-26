@@ -540,6 +540,53 @@ export function ConnectorEventsSection({
   );
 }
 
+type ScopeReview = NonNullable<PluginOAuthStartResponse["scopeReview"]>;
+
+export function PluginScopeReview({ review }: { review: ScopeReview }) {
+  return (
+    <>
+      <p>
+        {review.readOnly
+          ? "This connection is read-only. The extra permissions could allow changes."
+          : "The server requests these extra permissions, which could allow changes."}
+      </p>
+      <ul className="plugin-scope-list">
+        {review.additional.map((scope) => (
+          <li key={scope}>
+            <code>{scope}</code>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+export function PluginScopeActions({
+  disabled,
+  onChoice,
+}: {
+  disabled: boolean;
+  onChoice: (accept: boolean) => void;
+}) {
+  return (
+    <AlertDialogFooter>
+      <AlertDialogCancel asChild>
+        <Button variant="outline">Cancel</Button>
+      </AlertDialogCancel>
+      <AlertDialogAction asChild>
+        <Button variant="outline" disabled={disabled} onClick={() => onChoice(false)}>
+          Sign in without them
+        </Button>
+      </AlertDialogAction>
+      <AlertDialogAction asChild>
+        <Button disabled={disabled} onClick={() => onChoice(true)}>
+          Request these permissions
+        </Button>
+      </AlertDialogAction>
+    </AlertDialogFooter>
+  );
+}
+
 export function PluginsPanel({ active, onBack, api, className }: PluginsPanelProps) {
   const [snapshot, setSnapshot] = useState<PluginsSnapshot>();
   const [loading, setLoading] = useState(false);
@@ -547,6 +594,11 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   const [loadError, setLoadError] = useState<string>();
   const [actionError, setActionError] = useState<string>();
   const [statusMessage, setStatusMessage] = useState<string>();
+  const [pendingScopes, setPendingScopes] = useState<{
+    plugin: InstalledPluginSummary;
+    serverName: string;
+    review: ScopeReview;
+  }>();
   const [pendingUninstall, setPendingUninstall] = useState<InstalledPluginSummary>();
   const [uninstallError, setUninstallError] = useState<string>();
   const [installSource, setInstallSource] = useState("");
@@ -634,6 +686,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       setLoadError(undefined);
       setActionError(undefined);
       setStatusMessage(undefined);
+      setPendingScopes(undefined);
       setPendingUninstall(undefined);
       setUninstallError(undefined);
       setPendingAuthUrls({});
@@ -754,14 +807,24 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     plugin: InstalledPluginSummary,
     serverName: string,
     force = false,
+    choice?: Pick<PluginOAuthStartRequest, "scopeApproval" | "scopeDecline">,
   ) => {
     const key = `oauth:${plugin.name}:${serverName}`;
     addBusy(key);
     setActionError(undefined);
     setStatusMessage(undefined);
     try {
-      const result = await api.startOAuth({ plugin: plugin.name, server: serverName, force });
+      const result = await api.startOAuth({
+        plugin: plugin.name,
+        server: serverName,
+        force,
+        ...choice,
+      });
       if (!activeRef.current) return;
+      if (result.scopeReview) {
+        setPendingScopes({ plugin, serverName, review: result.scopeReview });
+        return;
+      }
       if (result.alreadyAuthorized) {
         setPendingAuthUrls((prev) => {
           if (!(key in prev)) return prev;
@@ -1412,6 +1475,37 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
           </form>
         </section>
       </div>
+
+      <AlertDialog
+        open={!!pendingScopes}
+        onOpenChange={(open) => {
+          if (!open) setPendingScopes(undefined);
+        }}
+      >
+        <AlertDialogContent className="plugin-scope-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Review permissions · {pendingScopes?.plugin.displayName} ({pendingScopes?.serverName})
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div>{pendingScopes && <PluginScopeReview review={pendingScopes.review} />}</div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <PluginScopeActions
+            disabled={anyBusy}
+            onChoice={(accept) => {
+              if (!pendingScopes) return;
+              const { plugin, serverName, review } = pendingScopes;
+              void handleConnect(
+                plugin,
+                serverName,
+                true,
+                accept ? { scopeApproval: review.approval } : { scopeDecline: review.approval },
+              );
+            }}
+          />
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog
         open={!!pendingUninstall}

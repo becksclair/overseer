@@ -600,6 +600,14 @@ export class OperatorUnavailableError extends OperatorBackendError {
   }
 }
 
+/** A host's tool broke off, and the host knows that it had done nothing by then. */
+export class NothingDoneError extends Error {
+  constructor(cause: unknown) {
+    super("The tool broke off before it did anything", { cause });
+    this.name = "NothingDoneError";
+  }
+}
+
 export type ProblemReportLaunch = {
   requestId: string;
   title: string;

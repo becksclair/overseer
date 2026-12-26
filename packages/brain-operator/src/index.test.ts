@@ -3112,7 +3112,7 @@ describe("brain tools", () => {
     expect(outputs).toEqual([
       `<${tag} source="daemon">${JSON.stringify({ kind: "result", rules: [rule] }).replace("<", "\\u003c")}</${tag}>`,
       `<${tag} source="daemon">"not in this call"</${tag}>`,
-      "The tool failed",
+      "The tool failed for an unknown reason. It is not known whether it did anything.",
       `<${tag} source="calendar">"\\u003cx>"</${tag}>`,
     ]);
     // Denials and failures are flagged as errors in the record too, with no details beside them.
@@ -3149,10 +3149,10 @@ describe("brain tools", () => {
     const refused = (text: string) =>
       expect.stringMatching(new RegExp(`^<${tag} source="daemon">".*${text}.*"</${tag}>$`));
     expect(fixture.requests.at(-1)?.toolOutputs).toEqual([
-      "The tool failed",
+      "The tool ran to its end, but its answer could not be passed on.",
       refused("model: missing"),
       refused("model: Invalid input"),
-      "The tool failed",
+      "There is no such tool here, so nothing was done.",
     ]);
     expect(toolResults(transcripts).map((m) => [m.isError, m.details])).toEqual(
       Array.from({ length: 4 }, () => [true, undefined]),

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
-import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { daemonParts, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { startBoundSession } from "./test-support.ts";
 import { CARDS, deleteHistory, startTypedWork, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -72,6 +73,74 @@ test("a typed message that failed is sent again with the same words and files, a
   await until(() => heard() || back.socket.errors.length > 0);
   expect([back.socket.errors, heard()]).toMatchObject([[], { duplicate: true }]);
 });
+
+test("a message sent again waits its turn if another one came while its files were copied", async () => {
+  const { work, mac, type, end, accepted } = await onTheMac();
+  const file = await mac.upload("menu.txt", "Soup and bread");
+  work.follow(["fails", "fails"]);
+  type("first", "Read the menu", {}, [file]);
+  await end(1);
+
+  type("again", "Read the menu", { repeats: "task-first" });
+  type("other", "And water the ferns");
+  await end(3);
+  expect(mac.socket.errors).toEqual([]);
+  expect(outcomes(work.ledger, "mac").map((outcome) => outcome.type)).toEqual([
+    "TaskFailed",
+    "TaskCompleted",
+    "TaskCompleted",
+  ]);
+  expect(accepted("again").submission.attachments.map(({ filename }) => filename)).toEqual([
+    "menu.txt",
+  ]);
+});
+
+test.each([
+  ["t3", "sent", "check-first"],
+  ["t3", "never sent", "safe"],
+  ["brain", "sent", "safe"],
+] as const)(
+  "without a record of what it did, a request to %s that was %s says %s",
+  async (driver, how, sendAgain) => {
+    const { openLedger } = await daemonParts();
+    const ledger = openLedger(driver);
+    onCleanup(() => ledger.close());
+    const epoch = startBoundSession(ledger, "mac", "openai", "desktop", {
+      voiceSessionId: "mac",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "thread",
+      directory: "/project",
+      agent: driver,
+      providerId: "codex",
+      modelId: "gpt-6.1-terra",
+      variant: "[]",
+    });
+    const typed = { ...task("mac", epoch, "first", "Water the ferns"), source: "desktop" } as const;
+    ledger.commitCommand(typed, () => [
+      {
+        type: "TaskAccepted",
+        source: "operator",
+        eventId: "accepted",
+        taskId: typed.taskId,
+        ingestionPolicy: "eligible",
+        payload: { title: "Water the ferns" },
+      },
+    ]);
+    if (how === "sent") {
+      ledger.claimTaskDispatch("first");
+      ledger.transitionTaskDispatch("first", "dispatching", "active");
+    }
+    const failed = ledger.appendTaskEvent("first", {
+      type: "TaskFailed",
+      source: "operator",
+      eventId: "failed",
+      ingestionPolicy: "eligible",
+      payload: { code: "failed", message: "It failed", retryable: true },
+    });
+    expect(failed.payload).toMatchObject({ sendAgain });
+  },
+);
 
 test("a request that sent a message before it failed asks the owner to check first", async () => {
   const { work, mac, type, end } = await onTheMac();

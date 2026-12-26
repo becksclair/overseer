@@ -1,3 +1,4 @@
+import { SQLiteError } from "bun:sqlite";
 import { z } from "zod";
 import { reminderDueAt, reminderInput } from "./reminder-input.ts";
 import {
@@ -116,6 +117,8 @@ export function changeReminder(
     });
     return { changed: true, was, now: asItIs(after) };
   } catch (error) {
+    // The records themselves failed. That says nothing about the reminder.
+    if (error instanceof SQLiteError) throw error;
     if (error instanceof ReminderNotFoundError) return refused(gone);
     if (error instanceof ReminderConflictError)
       return refused(`It has changed since you read it. It is now ${JSON.stringify(was)}.`);

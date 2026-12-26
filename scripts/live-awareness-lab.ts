@@ -442,6 +442,8 @@ export type TypedTurn = {
   text: string;
   /** Something that happens outside the chat before this message is sent. */
   before?: (lab: Lab) => unknown;
+  /** The owner resets the conversation before this message. */
+  startsOver?: true;
   files?: readonly Paper[];
   /**
    * With this they give their okay, and tap the card that this brings up, if one does. Any other
@@ -1021,12 +1023,26 @@ export async function openLab(options: {
         );
         return { taskId, askedAt };
       };
+      let thread: { threadGeneration: number; contextEpoch: number } = app.session;
       return {
         sessionId,
         /** Sends one message and leaves its cards to whoever asked. */
         async post(turn: TypedTurn) {
           const { taskId } = await post(turn);
           return { newestCard: app.newestCard, outcome: () => endOf(app, taskId) };
+        },
+        /** Resets the conversation, as the button in the app does. */
+        async startOver() {
+          const reset = app.envelope(app.identity, "SessionReset", {
+            expectedThreadGeneration: thread.threadGeneration,
+            expectedContextEpoch: thread.contextEpoch,
+          });
+          app.socket.send(JSON.stringify(reset));
+          thread = await app.awaited("the conversation to start over", (message) =>
+            message.type === "command" && message.commandId === reset.commandId
+              ? message.outcome.reset
+              : undefined,
+          );
         },
         /** Sends one message and waits until her work on it has ended. */
         async send(turn: TypedTurn) {
@@ -1274,6 +1290,16 @@ export async function openLab(options: {
       screenUse(since: number) {
         const after = (times: readonly number[]) => times.filter((at) => at >= since).length;
         return { shared: after(screensShown), read: after(screenReads) };
+      },
+      /** The models that her own runs in a session used since a moment, without her workers'. */
+      modelsUsed(sessionId: string, since: number) {
+        using ledger = labDatabase(database);
+        return ledger
+          .query<{ model: string }, [string, string]>(
+            "SELECT DISTINCT provider || '/' || coalesce(served_model, model) AS model FROM usage_events WHERE voice_session_id = ? AND created_at >= ? AND surface = 'brain' ORDER BY model",
+          )
+          .all(sessionId, new Date(since).toISOString())
+          .map(({ model }) => model);
       },
       /** The tools her own runs called in a session, in order. */
       toolCalls(sessionId: string) {

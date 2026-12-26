@@ -399,6 +399,7 @@ import { stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import {
+  brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
   refusedOnCard,
@@ -8407,8 +8408,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const whatWasDone = watchForDone(records, name, args);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
-        if (!whatWasDone || !options.onWorkDone) return result;
-        return result.then((outcome) => {
+        const told = result.catch((error: unknown) => {
+          throw isPortable(name) ? error : brokenOff(name, error);
+        });
+        if (!whatWasDone || !options.onWorkDone) return told;
+        return told.then((outcome) => {
           try {
             const what = whatWasDone(outcome);
             const { taskId } = expected;
