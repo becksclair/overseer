@@ -863,6 +863,8 @@ export async function voiceTask(
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
   onRuntime?: (runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>>) => void,
   start: Record<string, unknown> = {},
+  /** Names the app that connects, for requests that have to come from the same one. */
+  clientId?: string,
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
   const operators = options.operators ?? managerFor(operator);
@@ -873,7 +875,10 @@ export async function voiceTask(
     ...options,
   });
   onRuntime?.(runtime);
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const inbox = await Inbox.open(
+    `ws://127.0.0.1:${runtime.port}/v1/control`,
+    clientId ? { "x-client-id": clientId } : undefined,
+  );
   inbox.socket.send(
     JSON.stringify({
       type: "start",

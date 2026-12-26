@@ -9461,7 +9461,10 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     /** What the owner asked for. */
     request?: string;
-    /** For a question, or an answer to one that was refused: whether the question is still open. */
+    /**
+     * Whether it is still to be told or heard: a question while it is open, also if an answer to it
+     * was refused, and a part while what it rests on stands.
+     */
     isPending?: () => boolean;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
@@ -9572,7 +9575,7 @@ export class OpenAiLiveGateway {
         if (isEnd) this.endWork(call, id);
         return "dropped";
       }
-      if (output.status === "question" && input.isPending?.() === false) return "dropped";
+      if (input.isPending?.() === false) return "dropped";
       if (
         call.standby ||
         call.analysis ||
