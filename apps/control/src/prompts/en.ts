@@ -221,30 +221,33 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const undone = sendsMessage ? "It has not been sent." : "It has not run.";
-      const unseen = `If they say that they tapped ${sendsMessage ? "Send" : "it"}, it is this same tap and not another try: the card showed them nothing of this.`;
-      const once = `A card takes one tap and then closes. If they say that they tapped ${sendsMessage ? "Send" : "it"}, it is this same tap, and it ${sendsMessage ? "sends nothing" : "does nothing"} a second time.`;
+      const unseen = `If they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap and not another try: the card showed them nothing of this.`;
+      const once = `A card takes one tap and then closes, so another tap on this card does nothing. If they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap.`;
+      const unsure = "nobody knows whether that went through";
+      const before =
+        earlier &&
+        {
+          not_run: "that came to nothing before it reached the plugin",
+          refused: "the plugin answered with an error",
+          unreadable: unsure,
+          unknown: unsure,
+          done: "the plugin answered that without an error",
+        }[earlier];
+      const isRepeat = earlier === "done" || earlier === "unreadable" || earlier === "unknown";
+      const second = before
+        ? ` They approved an earlier card for the same too, and ${before}${isRepeat ? ", so this one can be the second time" : ""}.`
+        : "";
       const say = toSay
         ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard it from you, it is of use to them now, with what could be done, in your own words.`
         : "";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
-        case "waiting": {
-          const unsure =
-            "nobody knows whether that went through, so this one could do it a second time";
-          const before =
-            earlier &&
-            {
-              not_run: "that came to nothing before it reached the plugin",
-              refused: "the plugin answered with an error",
-              unreadable: unsure,
-              unknown: unsure,
-            }[earlier];
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.${before ? ` They approved an earlier card for the same, and ${before}. This is a new question: you hear of an answer at once. A tap they speak of was on the earlier card.` : ""}`;
-        }
+        case "waiting":
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.${before ? ` They approved an earlier card for the same, and ${before}${isRepeat ? ", so this one could do it a second time" : ""}. This is a new question: you hear of an answer at once. A tap they speak of was on the earlier card.` : ""}`;
         case "approved":
-          return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet. ${once}`;
+          return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${second} ${once}`;
         case "done":
-          return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result. ${once}`;
+          return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result.${second} ${once}`;
         case "not_run":
           return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It never reached the plugin. ${unseen} That approval is used up. If they want another try, you can have a new card put up for it.${say}`;
         case "refused":

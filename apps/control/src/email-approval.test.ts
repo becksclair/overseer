@@ -983,10 +983,10 @@ test("a second card says what became of the one the owner had approved", async (
 
     mail.answer(second.approvalId, "approve");
     await until(() => outcomes().at(-1) === "done" || mail.changes.at(-1)?.state === "done", "it");
-    // One that went out is nothing to warn about, and a Reset leaves nothing of either.
+    // One that went out counts as well, since this one is the second. A Reset leaves nothing.
     void spawn(false);
     await mail.card();
-    expect(mail.changes.at(-1)).not.toHaveProperty("earlier");
+    expect(mail.changes.at(-1)).toMatchObject({ state: "waiting", earlier: "done" });
     expect(mail.cards(1).map(({ state }) => state)).toEqual(["not_run", "done", "waiting"]);
     expect(mail.cards(2)).toEqual([]);
   } finally {
@@ -1360,20 +1360,34 @@ for (const locale of ["en", "es-ES"] as const) {
     sendsMessage: true,
   };
 
-  test(`a tap on an approved card is known to count once (${locale})`, () => {
-    const [tappedSend, tappedIt, oneTap] =
+  test(`a tap on an approved card is known to count once, for that card (${locale})`, () => {
+    const [tappedSend, tappedIt, oneTap, second] =
       locale === "en"
-        ? ["tapped Send, it is this same tap", "tapped it, it is this same tap", "one tap"]
+        ? [
+            "tapped Send, it may be this same tap",
+            "tapped it, it may be this same tap",
+            "another tap on this card does nothing",
+            "can be the second time",
+          ]
         : [
-            "dado a Enviar, es esta misma vez",
-            "dado a aprobar, es esta misma vez",
-            "un solo toque",
+            "dado a Enviar, puede que sea esta misma vez",
+            "dado a aprobar, puede que sea esta misma vez",
+            "otro toque en esta no hace nada",
+            "puede ser la segunda vez",
           ];
     for (const state of ["approved", "done"] as const) {
       const message = told({ ...card, state, to: "Nora" });
       expect(message).toContain(oneTap);
       expect(message).toContain(tappedSend);
       expect(told({ ...card, state, sendsMessage: false })).toContain(tappedIt);
+      expect(message).not.toContain(second);
+      for (const earlier of ["done", "unknown", "unreadable"] as const)
+        expect(told({ ...card, state, earlier })).toContain(second);
+      for (const earlier of ["not_run", "refused"] as const) {
+        const both = told({ ...card, state, earlier });
+        expect(both).toContain(locale === "en" ? "an earlier card" : "otra tarjeta");
+        expect(both).not.toContain(second);
+      }
     }
   });
 
@@ -1385,8 +1399,15 @@ for (const locale of ["en", "es-ES"] as const) {
       ["waiting", "refused"],
       ["waiting", "unreadable"],
       ["waiting", "unknown"],
+      ["waiting", "done"],
       ["approved", undefined],
+      ["approved", "not_run"],
+      ["approved", "unknown"],
+      ["approved", "done"],
       ["done", undefined],
+      ["done", "refused"],
+      ["done", "unknown"],
+      ["done", "done"],
       ["not_run", undefined],
       ["refused", undefined],
       ["unreadable", undefined],

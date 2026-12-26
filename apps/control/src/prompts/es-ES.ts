@@ -104,29 +104,33 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
       const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
-      const unseen = `Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, es esta misma vez y no otro intento: la tarjeta no le mostró nada de esto.`;
-      const once = `Una tarjeta admite un solo toque y se cierra. Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, es esta misma vez, y no ${sendsMessage ? "envía" : "hace"} nada por segunda vez.`;
+      const unseen = `Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez y no otro intento: la tarjeta no le mostró nada de esto.`;
+      const once = `Una tarjeta admite un solo toque y se cierra, así que otro toque en esta no hace nada. Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez.`;
+      const unsure = "no se sabe si llegó a hacerse";
+      const before =
+        earlier &&
+        {
+          not_run: "se quedó en nada antes de llegar al plugin",
+          refused: "el plugin respondió con un error",
+          unreadable: unsure,
+          unknown: unsure,
+          done: "el plugin respondió sin error",
+        }[earlier];
+      const isRepeat = earlier === "done" || earlier === "unreadable" || earlier === "unknown";
+      const second = before
+        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${before}${isRepeat ? ", así que esta puede ser la segunda vez" : ""}.`
+        : "";
       const say = toSay
         ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
         : "";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
-        case "waiting": {
-          const unsure = "no se sabe si llegó a hacerse, así que esta podría hacerlo dos veces";
-          const before =
-            earlier &&
-            {
-              not_run: "se quedó en nada antes de llegar al plugin",
-              refused: "el plugin respondió con un error",
-              unreadable: unsure,
-              unknown: unsure,
-            }[earlier];
-          return `A la espera de su respuesta: una tarjeta de aprobación con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before ? ` Ya aprobó otra tarjeta para lo mismo, y ${before}. Esta es una pregunta nueva: si responde, lo sabrás al momento. Si dice que ya le dio, fue a la anterior.` : ""}`;
-        }
+        case "waiting":
+          return `A la espera de su respuesta: una tarjeta de aprobación con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before ? ` Ya aprobó otra tarjeta para lo mismo, y ${before}${isRepeat ? ", así que esta podría hacerlo dos veces" : ""}. Esta es una pregunta nueva: si responde, lo sabrás al momento. Si dice que ya le dio, fue a la anterior.` : ""}`;
         case "approved":
-          return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien. ${once}`;
+          return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${second} ${once}`;
         case "done":
-          return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea. ${once}`;
+          return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea.${second} ${once}`;
         case "not_run":
           return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. No llegó al plugin. ${unseen} Esa aprobación ya está gastada. Si quiere otro intento, puedes hacer que le salga una tarjeta nueva.${say}`;
         case "refused":
