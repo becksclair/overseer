@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -42,6 +42,8 @@ import {
   modelBrainEffort,
   paidExtras,
   parseVoiceSelftestOptions,
+  copySignIns,
+  readBrainEvidence,
   partnerDelegationAnswer,
   partnerSessionPayload,
   partnerSilentSince,
@@ -1439,6 +1441,20 @@ test("phone tools telemetry records every event kind and scrubs passphrases befo
   }
 });
 
+test("a run that the environment can serve starts without a daemon.env", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-no-env-"));
+  try {
+    const envPath = join(dir, "daemon.env");
+    await expect(loadSelftestBrainEnv({ envPath })).rejects.toThrow("was not found");
+    expect(await loadSelftestBrainEnv({ envPath, optional: true })).toEqual({});
+    // One that is there but cannot be read is still an error.
+    await mkdir(envPath);
+    await expect(loadSelftestBrainEnv({ envPath, optional: true })).rejects.toThrow("EISDIR");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allowlisted Brain/Fireworks vars without leaking prod config", async () => {
   expect(parseVoiceSelftestOptions(["--say", "Hi"]).withBrain).toBe(false);
   expect(parseVoiceSelftestOptions(["--say", "Hi", "--with-brain"]).withBrain).toBe(true);
@@ -1710,5 +1726,47 @@ test("a run reads the spoken turns that the chat keeps inside a call card", asyn
     ledger.close();
   } finally {
     await rm(folder, { recursive: true });
+  }
+});
+
+test("real sign-ins are copied only for the plugins a run names", async () => {
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--seed-plugins-from", "/somewhere"]),
+  ).toThrow("--seed-plugin");
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-signins-"));
+  try {
+    const [from, into] = [join(dir, "from"), join(dir, "into")];
+    await mkdir(join(from, "oauth"), { recursive: true });
+    for (const plugin of ["asked-for", "another"])
+      await writeFile(join(from, "oauth", `${plugin}.json`), JSON.stringify({ plugin }), {
+        mode: 0o600,
+      });
+    await copySignIns(from, into, ["asked-for", "with-none-kept"]);
+    expect(await readdir(join(into, "oauth"))).toEqual(["asked-for.json"]);
+    // The daemon reads a sign-in only where nobody else can.
+    expect((await stat(join(into, "oauth", "asked-for.json"))).mode & 0o077).toBe(0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a link a daemon left where its evidence is read is not followed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-links-"));
+  try {
+    const [home, outside] = [join(dir, "home"), join(dir, "outside")];
+    await mkdir(home);
+    await mkdir(outside);
+    await writeFile(join(outside, "diagnostics-1.jsonl"), '{"seq":1}\n');
+    const database = join(home, "ledger.sqlite");
+    using ledger = new Database(database);
+    ledger.run("CREATE TABLE brain_transcript_entries (kind, payload, committed_at)");
+    ledger.run("CREATE TABLE usage_events (id)");
+    await expect(readBrainEvidence(home, database)).resolves.toMatchObject({
+      log: [],
+    });
+    await symlink(outside, join(home, "diagnostics"));
+    await expect(readBrainEvidence(home, database)).rejects.toThrow("is not followed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

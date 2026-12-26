@@ -10,11 +10,11 @@
  * The product cannot wake by itself yet and exports no connected trace, so no scene can pass here.
  * See docs/testing/unasked-help-scenes.md.
  */
-import { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { shiftClock } from "./lab-clock.ts";
+import { assertPlain, labDatabase } from "./lab-wall.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
@@ -200,7 +200,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     // Her own model's calls are in the lab's ledger, which goes with the lab.
     const own = paidExtras();
     try {
-      using ledger = new Database(join(lab.home, "ledger.sqlite"), { readonly: true });
+      using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
       own.addLedger(ledger);
     } catch (error) {
       console.error("  Her own model's calls are not in the spend:", error);
@@ -248,7 +248,9 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
 }
 
 /** Writes the report and the judge's packet of a saved run, and says whether a check failed. */
-async function assess(folder: string) {
+export async function assess(folder: string) {
+  // The daemon wrote this folder, and a lab that was killed did not clean it.
+  await assertPlain(folder);
   const saved = JSON.parse(await readFile(join(folder, "run.json"), "utf8")) as {
     scene: string;
     run: Run;
@@ -285,7 +287,7 @@ if (import.meta.main) {
       throw new Error(`The lab cannot set up ${scene.id} yet: it needs ${missing.join(", ")}`);
     const stamp = new Date().toISOString().replaceAll(":", "-").slice(0, 19);
     const folder = join(values.root, "runs", `${stamp}-${scene.id}`);
-    await mkdir(folder, { recursive: true });
+    await mkdir(folder, { recursive: true, mode: 0o700 });
     const result = await play(scene, folder, values.root, Number(values.wait));
     await writeFile(
       join(folder, "run.json"),

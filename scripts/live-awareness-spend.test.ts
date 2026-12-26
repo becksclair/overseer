@@ -51,7 +51,7 @@ const scene = () => ({
 /** Plays the scene on a lab that only keeps what her own model cost. */
 async function sitting(
   line: "live" | "rehearsal",
-  { send = async () => ({ askedAt: Date.now(), outcome: "TaskCompleted" }) } = {},
+  { send = async () => ({ askedAt: Date.now(), outcome: "TaskCompleted", declined: [] }) } = {},
 ) {
   const home = await freshTestDirectory("awareness-spend-");
   using ledger = new Database(join(home, "ledger.sqlite"));
@@ -66,6 +66,7 @@ async function sitting(
     chat: async () => ({ sessionId: "typed", send, close: async () => {} }),
     drafts: () => [],
     toolCalls: () => [],
+    refusedWhatsApp: () => 0,
     ledgerEvents: () => [],
     close: async () => {},
   };

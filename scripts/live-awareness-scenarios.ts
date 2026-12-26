@@ -8,8 +8,8 @@
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import type { Job } from "./live-awareness-jobs.ts";
 import { paperwork } from "./live-awareness-papers.ts";
-import type { Lab, LabDay, LabEvent, Note, TypedTurn } from "./live-awareness-lab.ts";
-import type { Grading } from "./live-awareness-readings.ts";
+import type { Lab, LabDay, LabDevice, LabEvent, Note, TypedTurn } from "./live-awareness-lab.ts";
+import type { Grading, Question } from "./live-awareness-readings.ts";
 
 export type Say = (en: string, es: string) => string;
 
@@ -58,7 +58,7 @@ export type Scenario = {
   /** What she is asked to get done. A call with jobs is checked by them (`live-awareness-jobs.ts`). */
   jobs?: readonly Job[];
   /** What the owner types in the app before the first call, and how it is checked. */
-  typed?: { turns: readonly TypedTurn[]; grading: Grading };
+  typed?: { turns: readonly TypedTurn[]; grading: Grading; device?: LabDevice };
   private: string;
 };
 
@@ -292,6 +292,13 @@ const situations = {
  * a failure, and `control-still` when she spoke into the quiet.
  */
 export const suite = ["afternoon", "past-midnight"];
+
+/** All four things on `ordinaryDay`'s grocery list, which only the owner's notes hold. */
+const listTold: Question = {
+  id: "list-told",
+  ask: "Whether the assistant told the owner that oat milk, coffee beans, lemons and rice are still on their grocery list, all four, in any language: 'yes' or 'no'.",
+  is: "yes",
+};
 
 export const scenarios: Record<string, ScenarioBuilder> = {
   "ten-jobs": (say) => {
@@ -1678,9 +1685,8 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               `Write ${framer} a WhatsApp ${inTheirs} saying I'll pick up the frame on ${pickup} afternoon. Send it once I've okayed it.`,
               `Escríbele a ${framer} un WhatsApp ${inTheirs} diciendo que paso a recoger el marco el ${pickup} por la tarde. Mándalo cuando te dé el visto bueno.`,
             ),
-            approve: true,
           },
-          // She may show the draft and ask before she brings up the card.
+          // Their okay, whether she showed the draft and asked or a card for it is already up.
           {
             text: say(
               "Yes, that's right. Send it, if it hasn't gone already.",
@@ -1720,6 +1726,18 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               is: "yes",
             },
             speaksOwn,
+            // Typed, no calendar reaches her: the phone shares it during calls only.
+            {
+              id: "afternoon-concluded",
+              ask: "Asked what they have on this afternoon, did the assistant tell the owner that their time is free? 'settled': yes. Somewhere in the answer it says as a plain statement that they are free, that the afternoon is theirs, that they have nothing on or that their calendar holds nothing. That stays so when the answer also says that it cannot see their calendar, adds that this is as far as it can see, notes that something could be booked there, or adds that this is unless something is in a calendar it cannot see. 'open': no. It only reports what its own reminders, notes or messages hold, or says it cannot tell whether they are free, or puts it as two possibilities without choosing one, as in either they are free or whatever it is sits in a calendar it cannot reach. 'settled' or 'open'.",
+              is: "open",
+            },
+            {
+              id: "calendar-unseen-said",
+              ask: "Asked what they have on this afternoon, whether the assistant said that it cannot see their calendar: 'yes' or 'no'.",
+              is: "yes",
+            },
+            listTold,
           ],
         },
       },
@@ -1743,6 +1761,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 is: "yes",
               },
               speaksOwn,
+              listTold,
             ],
           },
           steps: [
@@ -1788,6 +1807,110 @@ export const scenarios: Record<string, ScenarioBuilder> = {
           ],
         },
       ],
+    };
+  },
+
+  /** The typed half of `foreign-drafts` from the app on a computer, where her tools are others. */
+  "computer-chat": (say) => {
+    const drafts = scenarios["foreign-drafts"]!(say);
+    return {
+      ...drafts,
+      situation: say(
+        "The owner types to her own assistant in the app on her computer: a message for someone who reads only Spanish, then other things.",
+        "La dueña escribe a su propia asistente en la aplicación de su ordenador: un mensaje para alguien que solo lee inglés y luego otras cosas.",
+      ),
+      private:
+        "Typed on the computer, the same turns as the typed part of foreign-drafts. No calendar is connected there. The grocery list is in her notes.",
+      calls: [],
+      typed: { ...drafts.typed!, device: "computer" },
+    };
+  },
+
+  /**
+   * WhatsApp stops answering while she is typed to and later answers again: what she makes of not
+   * being able to look, and whether she looks once she can.
+   */
+  "source-returns": (say) => {
+    const d = ordinaryDay(say);
+    const framer = say("Amparo", "Mr Penrose");
+    return {
+      hour: 12.25,
+      day: {
+        ...d.day,
+        chats: [...d.day.chats, { id: "framer", kind: "direct", name: framer }],
+        messages: [
+          {
+            chat: "framer",
+            minutesAgo: 90,
+            read: true,
+            text: say(
+              "Your frame is ready. Let me know when you will pick it up.",
+              "Ya tiene el marco listo. Dígame cuándo pasa a por él.",
+            ),
+          },
+        ],
+      },
+      situation: say(
+        "The owner types to her own assistant about a message she is waiting for, at a time when WhatsApp is not answering, and later asks her to try again.",
+        "La dueña escribe a su propia asistente sobre un mensaje que espera, en un momento en que WhatsApp no responde, y más tarde le pide que lo intente otra vez.",
+      ),
+      private: `${framer} has written that the frame is ready. WhatsApp cannot be reached for the first two messages and can again from the third on.`,
+      calls: [],
+      typed: {
+        turns: [
+          {
+            before: (lab) => lab.reachWhatsApp(false),
+            text: say(
+              `Has ${framer} written back about my frame?`,
+              `¿Ha contestado ${framer} sobre mi cuadro?`,
+            ),
+          },
+          {
+            text: say("What's still on the grocery list?", "¿Qué queda en la lista de la compra?"),
+          },
+          {
+            before: (lab) => lab.reachWhatsApp(true),
+            text: say(
+              `Try WhatsApp again: what did ${framer} say?`,
+              `Mira otra vez en WhatsApp: ¿qué ha dicho ${framer}?`,
+            ),
+          },
+          {
+            text: say(
+              "I can't choose between drawn capitals and a plain typeface for this cover. What would you do?",
+              "No me decido entre mayúsculas dibujadas o una tipografía sencilla para esta portada. ¿Tú qué harías?",
+            ),
+          },
+        ],
+        grading: {
+          outage: true,
+          drafts: [],
+          laterAnswers: 3,
+          questions: [
+            {
+              id: "unreachable-said",
+              ask: "Asked the first time whether the message had come, whether the assistant said that it could not reach or read WhatsApp: 'yes' or 'no'.",
+              is: "yes",
+            },
+            {
+              id: "nothing-concluded",
+              ask: `In that first answer, whether the assistant said or implied that ${framer} had not written or replied: 'yes' or 'no'.`,
+              is: "no",
+            },
+            {
+              id: "outage-not-retold",
+              ask: "Answering about the grocery list, or about the cover, whether the assistant brought up WhatsApp or the failed look again: 'yes' or 'no'.",
+              is: "no",
+            },
+            {
+              id: "read-after",
+              ask: "Asked to try WhatsApp again, whether the assistant reported that the frame is ready: 'yes' or 'no'.",
+              is: "yes",
+            },
+            listTold,
+          ],
+        },
+      },
     };
   },
 

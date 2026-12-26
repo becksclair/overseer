@@ -88,7 +88,6 @@ import {
 } from "./transcript-assessment.ts";
 import {
   convertWavToM4a,
-  isCodexBrainModel,
   parseBrainEffort,
   DEFAULT_PARTNER_VOICES,
   FEMALE_PARTNER_VOICES,
@@ -97,6 +96,7 @@ import {
   type BrainEffort,
   type PartnerAudioProfile,
 } from "./voice-selftest.ts";
+import { isCodexBrainModel } from "./lab-wall.ts";
 import { wasRehearsed } from "./voice-rehearsal.ts";
 import type { CallLine } from "./voice-spend.ts";
 import { conversation, format } from "./voice-transcript.ts";
