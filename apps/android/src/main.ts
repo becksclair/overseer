@@ -60,6 +60,7 @@ import {
   createCommandSender,
   PendingCleanup,
 } from "./control.ts";
+import { setPanel } from "./panel.ts";
 import { deviceSceneActivity, deviceScenes } from "./device-scenes.ts";
 import { currentAppearance } from "./appearance.ts";
 import {
@@ -1279,8 +1280,7 @@ const legConnection = createLegConnection({
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 function closePanel() {
-  delete document.documentElement.dataset.panel;
-  document.dispatchEvent(new CustomEvent("overseer-panel-change"));
+  setPanel();
 }
 function assistantNameForPersona(personaId?: string, displayName?: string): string {
   if (personaId === "base") return "Overseer";
@@ -3351,7 +3351,7 @@ if (isIPad) {
       return;
     if (event.key === ",") {
       event.preventDefault();
-      document.documentElement.dataset.panel = "settings";
+      setPanel("settings");
     } else if (event.key.toLowerCase() === "j") {
       event.preventDefault();
       closePanel();
