@@ -290,9 +290,10 @@ describe("when she answers herself", () => {
     const openWork = jest.fn((): OpenWork[] | undefined => []);
     const c = await call({ openWork });
     expect(await c.asks("Morning!", "none")).toContain(NOTHING);
-    openWork.mockReturnValueOnce(undefined);
+    // Each time it is looked at for what a stop could mean, and then for what she is told.
+    openWork.mockReturnValue(undefined);
     const unknown = await c.asks("Morning!", "unknown");
-    openWork.mockImplementationOnce(() => {
+    openWork.mockImplementation(() => {
       throw new Error("The ledger is busy");
     });
     const failed = await c.asks("Morning!", "failed");
@@ -300,7 +301,7 @@ describe("when she answers herself", () => {
       expect(told).toContain(UNKNOWN);
       expect(told).not.toContain(NOTHING);
     }
-    expect(c.errors).toEqual([new Error("The ledger is busy")]);
+    expect(new Set(c.errors.map(String))).toEqual(new Set(["Error: The ledger is busy"]));
   });
 
   test("she reads it once for the same words, however many handoffs they had", async () => {
@@ -563,8 +564,9 @@ describe("when she answers herself", () => {
       { isExternalPhoneSession: () => true, channel: "phone_call", activeTask: () => FERRY },
       0,
     ],
-    // Looked at only for whether anything is open, so that the note is not taken for it.
-    ["a request that is only wished for", { classify: async () => "offer" as const }, 1],
+    // Looked at only for what a stop could mean, and for whether anything is open, so that the note
+    // is not taken for it.
+    ["a request that is only wished for", { classify: async () => "offer" as const }, 2],
   ] as const)("%s gets none of it", async (_name, options, looks) => {
     let looked = 0;
     const c = await call({

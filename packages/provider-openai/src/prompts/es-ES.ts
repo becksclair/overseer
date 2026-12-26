@@ -266,6 +266,10 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "No ha dado un sí claro a guardar la petición para más tarde. No se ha reservado nada. Pide una aclaración una vez.",
+  stopUnclear:
+    "Quiere que se pare algo y no está claro a cuál de las cosas de abajo se refiere. No se ha parado nada y todo sigue en marcha. Pregúntale cuál, o si se refiere a todo.",
+  stopElsewhere: (canCancelThere) =>
+    `Al menos una de las cosas que quiere parar la pidió en otro dispositivo, como muestra la lista de abajo. Esta llamada no puede pararla, así que sigue en marcha. Díselo${canCancelThere ? ", y dile que puede pararla con Cancelar en la aplicación de Overseer de ese dispositivo" : ""}. Nunca digas que se ha parado.`,
   acknowledged: {
     steered: "Su añadido se ha pasado al trabajo en curso.",
     steer_refused:
@@ -282,6 +286,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "El trabajo que te ha pedido cancelar ya ha terminado. Cómo ha terminado se te comunica aparte, y esa es toda la respuesta. No hace falta una respuesta aparte.",
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
+    helper_stopped: "El ayudante al que se refería ha parado. Lo que ya había hecho, hecho queda.",
   },
   notWork:
     "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",

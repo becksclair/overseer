@@ -70,13 +70,27 @@ async function open() {
   };
 }
 
+/** Can be stopped from the call, as the work that it talks to. */
+const asRunning = ({ taskId, askedAt }: { taskId: string; askedAt: number }) => ({
+  what: REQUEST,
+  state: "running" as const,
+  at: askedAt,
+  job: { id: taskId, request: REQUEST, isCalls: true as const },
+  sources: [],
+});
+
+/** Another session has it, and this call may not know its words. */
+const unnamed = (id: string) => ({
+  job: { id, isElsewhere: true as const },
+  sources: [],
+  askedOn: {},
+});
+
 describe("what is open for the owner", () => {
   test("the running request, its step and since when", async () => {
     const c = await open();
     try {
-      expect(c.works()).toEqual([
-        { what: REQUEST, state: "running", at: c.askedAt, step: undefined, sources: [] },
-      ]);
+      expect(c.works()).toEqual([{ ...asRunning(c), step: undefined }]);
       recordSources(c.ledger.database, SESSION, c.taskId, MAIL);
       const before = Date.now();
       c.operator.emit({
@@ -108,7 +122,7 @@ describe("what is open for the owner", () => {
         activity: "Reading a password",
       });
       await until(() => c.runtime.activeWork(SESSION)?.step !== undefined);
-      expect(c.works()).toEqual([{ what: REQUEST, state: "running", at: c.askedAt, sources: [] }]);
+      expect(c.works()).toEqual([asRunning(c)]);
     } finally {
       await c.close();
     }
@@ -125,6 +139,8 @@ describe("what is open for the owner", () => {
         at: c.askedAt,
         askedOn: { kind: "desktop" },
       });
+      // A call there can be told of it, and it is not what that call talks to.
+      expect(running!.job).toEqual({ id: c.taskId, request: REQUEST, isElsewhere: true });
       expect(held).toMatchObject({ what: "Find the ferry", state: "held" });
       expect(rest).toEqual([]);
       await c.asks();
@@ -147,7 +163,7 @@ describe("what is open for the owner", () => {
       c.ledger.conversation.withhold(SESSION);
       expect(c.works()[0]!.what).toBeUndefined();
       expect(c.elsewhere()).toEqual([
-        { state: "running", at: c.askedAt, sources: [], askedOn: { kind: "desktop" } },
+        { ...unnamed(c.taskId), state: "running", at: c.askedAt, askedOn: { kind: "desktop" } },
       ]);
     } finally {
       await c.close();
@@ -161,8 +177,8 @@ describe("what is open for the owner", () => {
       const heldAt = c.works()[1]!.at;
       c.ledger.conversation.leave(SESSION);
       expect(c.elsewhere()).toEqual([
-        { state: "running", at: c.askedAt, sources: [], askedOn: {} },
-        { state: "held", at: heldAt, sources: [], askedOn: {} },
+        { ...unnamed(c.taskId), state: "running", at: c.askedAt },
+        { ...unnamed("task-second"), state: "held", at: heldAt },
       ]);
     } finally {
       await c.close();
@@ -186,8 +202,8 @@ describe("what is open for the owner", () => {
       expect(c.runtime.openWork("kitchen")![1]).toMatchObject({ what: "Report readiness" });
       ledger.conversation.leave("kitchen");
       expect(c.runtime.openWork("kitchen")).toEqual([
-        { state: "running", at: c.askedAt, sources: [], askedOn: {} },
-        { state: "held", at: expect.any(Number), sources: [], askedOn: {} },
+        { ...unnamed(c.taskId), state: "running", at: c.askedAt },
+        { ...unnamed("task-later"), state: "held", at: expect.any(Number) },
       ]);
     } finally {
       await c.close();

@@ -3,6 +3,7 @@ import {
   isUnconfirmedJob,
   type ActiveWork,
   type AskedOn,
+  type Job,
   type OpenWork,
   type OpenWorkState,
 } from "@overseer/provider-openai";
@@ -35,7 +36,7 @@ export function isVisualTask(task: Pick<TaskDispatch, "requiredLookup">) {
 
 type Request = Pick<TaskDispatch, "taskId" | "instruction" | "requiredLookup" | "ingestionPolicy">;
 type Running = Request &
-  Pick<TaskDispatch, "sessionId" | "commandId" | "state" | "createdAt"> & {
+  Pick<TaskDispatch, "sessionId" | "commandId" | "state" | "createdAt" | "lane"> & {
     cancelledBy?: unknown;
     /** What it asks them now. */
     question?: string | undefined;
@@ -53,6 +54,8 @@ type Options = {
   /** Not of somebody who called here. Their session is the owner's again once they hang up. */
   isOwnersTask: (task: Pick<TaskDispatch, "sessionId" | "commandId">) => boolean;
   isHelperAwaitingApproval: (agentId: string) => boolean;
+  /** The request that a helper is at work for. Undefined if nobody can tell. */
+  helpsWith: (agentId: string) => string | undefined;
   /** By the owner's calendar. */
   isToday: (atMs: number) => boolean;
 };
@@ -92,7 +95,13 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
     // runs or waits.
     for (const work of workOf(id, options, {}))
       if (!isUnconfirmedJob(work))
-        works.push({ askedOn: {}, state: work.state, at: work.at, sources: [] });
+        works.push({
+          askedOn: {},
+          state: work.state,
+          at: work.at,
+          ...(work.job && { job: { id: work.job.id, isElsewhere: true } }),
+          sources: [],
+        });
   }
   return works;
 }
@@ -139,8 +148,16 @@ export function helperNameSources(
 
 /** The same of one session. `askedOn` is its device, unless the call is in this session. */
 function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefined): OpenWork[] {
-  const { ledger, service, activeWork, offered, isOwnersTask, isHelperAwaitingApproval, isToday } =
-    options;
+  const {
+    ledger,
+    service,
+    activeWork,
+    offered,
+    isOwnersTask,
+    isHelperAwaitingApproval,
+    helpsWith,
+    isToday,
+  } = options;
   const { database } = ledger;
   // Nobody has worked on it yet, or only its request is named, and that is the owner's own.
   const own: Sources = [];
@@ -151,6 +168,12 @@ function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefine
     ...(since && { at: Date.parse(since) }),
     sources: own,
   });
+
+  /** On a call of another session it has only the words that the call may have. */
+  const jobOf = (id: string, request: string, what: string | undefined, more?: Partial<Job>): Job =>
+    isElsewhere
+      ? { id, ...(what !== undefined && { request: what }), ...more, isElsewhere: true }
+      : { id, request, ...more };
 
   const works: OpenWork[] = [];
   const listed = new Set<string>();
@@ -168,6 +191,12 @@ function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefine
             ? "unconfirmed"
             : "starting";
     const work = requested(running, state, running.createdAt);
+    work.job = jobOf(
+      running.taskId,
+      running.instruction,
+      work.what,
+      running.lane === "work" && !isElsewhere ? { isCalls: true } : {},
+    );
     const { question } = running;
     if (work.what !== undefined && sources && areNamed(sources) && (question || step)) {
       work.sources = sources;
@@ -189,15 +218,26 @@ function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefine
     if (offered !== undefined) works.push({ what: offered, state: "offered", sources: own });
   }
   for (const task of ledger.queuedTaskDispatches())
-    if (task.sessionId === sessionId && !listed.has(task.taskId) && isOwnersTask(task))
-      works.push(requested(task, "held", task.queuedAt ?? task.createdAt));
+    if (task.sessionId === sessionId && !listed.has(task.taskId) && isOwnersTask(task)) {
+      const work = requested(task, "held", task.queuedAt ?? task.createdAt);
+      work.job = jobOf(task.taskId, task.instruction, work.what, { isHeld: true });
+      works.push(work);
+    }
 
   const generations = ledger.currentGenerations(sessionId);
   const helpers = generations.flatMap((it) => ledger.subagents.atWork(sessionId, it));
   for (const { agentId, taskName, since } of helpers) {
     const sources = helperNameSources(options, sessionId, agentId, isElsewhere);
+    const helped = helpsWith(agentId);
+    // One whose request still runs is stopped with that.
+    const isAlone = !options.running.some(
+      (task) => task.sessionId === sessionId && task.taskId === helped,
+    );
     works.push({
       ...(sources && { what: taskName }),
+      ...(isAlone && {
+        job: jobOf(agentId, taskName, sources && taskName, { by: "helper" }),
+      }),
       by: "helper",
       state: isHelperAwaitingApproval(agentId) ? "waits_for_approval" : "running",
       at: Date.parse(since),

@@ -55,7 +55,9 @@ export type AcknowledgedStatus =
   | "cancellation_requested"
   /** The work ended before the receipt for the cancel was written. */
   | "cancellation_settled"
-  | "cancellation_refused";
+  | "cancellation_refused"
+  /** A helper that had outlived its request. It is not at work any more. */
+  | "helper_stopped";
 
 export type WaitingStatus = "offered" | "queued";
 
@@ -235,6 +237,10 @@ export type OpenAiLivePrompts = {
   readonly contextSnapshotHeader: string;
   readonly waitingState: Readonly<Record<WaitingStatus, string>>;
   readonly offerUnclear: string;
+  /** She wants something stopped, and several things run. Followed by what is open. */
+  readonly stopUnclear: string;
+  /** What she wants stopped was asked for on another device. Followed by what is open. */
+  readonly stopElsewhere: (canCancelThere: boolean) => string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
   readonly notWork: string;
   /** Stands for `notWork` where nothing was asked for, so it claims nothing about any work. */
@@ -595,6 +601,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
+  stopUnclear:
+    "She wants something stopped, and it is not clear which of the things below she means. Nothing was stopped, and all of it goes on. Ask her which one, or whether she means all of it.",
+  stopElsewhere: (canCancelThere) =>
+    `At least one thing she wants stopped was asked for on another device, as the list below shows. This call cannot stop it, so it goes on. Tell her that${canCancelThere ? ", and that Cancel in the Overseer app on that device stops it" : ""}. Never say that it was stopped.`,
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
     steer_refused:
@@ -611,6 +621,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "The work she asked you to cancel has already ended. How it ended is told to you separately, and that is the whole answer. No separate reply.",
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
+    helper_stopped: "The helper she meant has stopped. What it had already done stays done.",
   },
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",

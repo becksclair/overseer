@@ -3,6 +3,7 @@ import { until } from "@overseer/test-support";
 import { outcomes } from "./brain-driver-daemon.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { CARDS, type Step, startTypedWork } from "./typed-work-fixture.ts";
 
@@ -23,14 +24,26 @@ export const working = (text: string): Step => [
   { task_name: text, message: `Note ${text}`, plugins: ["messenger"] },
 ];
 
-export async function session({ isOn = true, isWithheld = false } = {}) {
+export async function session({
+  isOn = true,
+  isWithheld = false,
+  ownsMac = false,
+  ...options
+}: {
+  isOn?: boolean;
+  isWithheld?: boolean;
+  ownsMac?: boolean;
+} & Partial<OperatorRuntimeOptions> = {}) {
   const chatLane = { isOn };
+  const realtime = new FakePhoneRealtime();
   const work = await startTypedWork(
     {
-      openAiRealtime: new FakePhoneRealtime(),
+      openAiRealtime: realtime,
       isSessionExcludedFromHindsight: () => isWithheld,
+      ...options,
     },
     chatLane,
+    ownsMac,
   );
   /** On an app that can show every card. */
   const owner = () => work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
@@ -57,6 +70,7 @@ export async function session({ isOn = true, isWithheld = false } = {}) {
   return {
     ...work,
     work,
+    realtime,
     chatLane,
     helpers,
     begin,

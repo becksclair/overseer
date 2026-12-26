@@ -55,12 +55,14 @@ import {
   type HangupJudge,
   type HeardJudge,
   type HeardVerdict,
+  type Job,
   type LastWordsJudge,
   type OwnerBriefingArea,
   type Register,
   type RegisterJudge,
   type OpenTurnJudge,
   type ScreenJudge,
+  type Stops,
   type TurnAnswer,
   type TurnClassifier,
   type TurnIntent,
@@ -161,6 +163,7 @@ export {
   type ToolIntentJudge,
   type TurnClassifier,
   type TurnIntent,
+  type Job,
   type WaitingTask,
   type WatchDelivery,
   type WatchTriage,
@@ -920,6 +923,8 @@ type DialogueTurn = {
   isSpokenSince?: boolean;
   /** What the judge takes these words to be about, if they come after such a reply. */
   about?: { isShown: boolean; isSure: boolean };
+  /** What the judge heard these words stop, where more than one thing could be meant. */
+  stops?: Stops;
   /** The judge heard that these words do not ask how things stand with what was asked for. */
   asksNoState?: true;
   /**
@@ -1058,6 +1063,8 @@ export type ActiveWork = {
 export { isUnconfirmedJob, type AskedOn, type OpenWorkState } from "./prompts/index.ts";
 /** One thing the owner asked for. `sources` are those of all its words. */
 export type OpenWork = Omit<OpenWorkLine, "seconds" | "step"> & {
+  /** Given if it can be stopped by itself, on this call or where it was asked for. */
+  job?: Job;
   at?: number;
   step?: ActiveWork["step"];
   sources: Sources;
@@ -1394,6 +1401,8 @@ type ActiveCall = {
    * replies that followed on ended.
    */
   heldAgain?: { request: Request; noteId: string; since?: number };
+  /** The words that wanted something stopped and did not tell what. She was to ask which. */
+  unclearStop?: DialogueTurn;
   /** User turns whose words have not been acted on or let go yet. */
   unrouted?: Map<DialogueTurn, UnroutedTurn>;
   /** A delegation whose words have not arrived yet. */
@@ -1414,7 +1423,7 @@ type ActiveCall = {
   heldBack: WeakMap<DialogueTurn, string | HeldNote>;
   /** What held-back delegations must still be told, once the sideband is back. */
   untold: Array<{
-    delegationId: string;
+    delegationId: string | undefined;
     note: string | HeldNote;
     kind: "conclude" | "commentary";
     analysis?: boolean;
@@ -6263,6 +6272,7 @@ export class OpenAiLiveGateway {
     turn.offeredScreen = undefined;
     turn.about = undefined;
     turn.asksNoState = undefined;
+    turn.stops = undefined;
     const input: TurnIntentRequest = {
       ...request,
       onKnownPlans: () => {
@@ -6295,7 +6305,7 @@ export class OpenAiLiveGateway {
         onDesktopPhrase: (named: DesktopPhrase) => (phrase = named),
       }),
     };
-    const intent = await this.track(call, turn, async (earlier) => {
+    const judged = await this.track(call, turn, async (earlier) => {
       let verdict: TurnIntent | undefined;
       try {
         verdict = await this.judgeOnce(call, turn, input);
@@ -6315,6 +6325,7 @@ export class OpenAiLiveGateway {
       return verdict;
     });
     if (this.isForgotten(call, turn)) return "none";
+    const intent = this.settleStop(call, turn, input, judged);
     turn.isOnlyTalk = answer?.asked?.choice === "no";
     // Whether it takes her computer is not for the judge to overrule: she says so by handing it over.
     // Held back is what asked for nothing, and what she can answer from what she has. With the Mac's
@@ -6336,6 +6347,55 @@ export class OpenAiLiveGateway {
       if (accepted) turn.desktopPhrase = accepted;
     }
     return intent;
+  }
+
+  /** What the owner can stop, if that is more than the work or the held request on this call. */
+  private stoppable(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    { activeTask, waitingTask }: Pick<TurnIntentRequest, "activeTask" | "waitingTask">,
+  ): Pick<TurnIntentRequest, "stoppable"> {
+    if (!this.isOwnersCall(call)) return {};
+    let jobs: Job[] = [];
+    try {
+      jobs = (this.opts.openWork?.(call.voiceSessionId) ?? []).flatMap(({ job, state }) =>
+        job && state !== "stopping" ? [job] : [],
+      );
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+    const { unclearStop: asked } = call;
+    const unclear = asked && !this.isForgotten(call, asked) ? asked.text : undefined;
+    const isKnown = ({ id, isCalls }: Job) =>
+      activeTask !== undefined
+        ? isCalls
+        : waitingTask?.state === "queued" && waitingTask.taskId === id;
+    if (!jobs.length || (unclear === undefined && jobs.every(isKnown))) return {};
+    return {
+      stoppable: { jobs, unclear, onStops: (stops) => void (turn.stops = stops) },
+    };
+  }
+
+  /** The verdict together with which job is meant, where that was asked. */
+  private settleStop(
+    call: ActiveCall,
+    { stops }: DialogueTurn,
+    { stoppable, waitingTask, desktopMode }: TurnIntentRequest,
+    intent: TurnIntent,
+  ): TurnIntent {
+    if (!stoppable) return intent;
+    const isAside = intent === "none" || intent === "unsure" || intent === "desktop_comment";
+    // A bare name answers her question which one, whatever it would be taken for by itself.
+    const isAnswer = stoppable.unclear !== undefined && isAside && Array.isArray(stops);
+    if (!isAside || isAnswer) call.unclearStop = undefined;
+    if (isAnswer) return "cancel";
+    // It calls off something else, so the work goes on. Her no to an offer stays one.
+    return intent === "cancel" &&
+      stops === "nothing" &&
+      waitingTask?.state !== "offered" &&
+      !desktopMode
+      ? "none"
+      : intent;
   }
 
   /** Words already placed on the screen are looked into, and never handed over as work. */
@@ -7149,7 +7209,7 @@ export class OpenAiLiveGateway {
         const judged = await this.judgeTurn(
           call,
           request.turn,
-          { activeTask, ...inspection },
+          { activeTask, ...inspection, ...this.stoppable(call, request.turn, { activeTask }) },
           delegationId,
           folded,
         );
@@ -7158,6 +7218,7 @@ export class OpenAiLiveGateway {
         const intent = delegationId ? asHandedOver(request.turn, judged.intent) : judged.intent;
         if (superseded()) return;
         if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
+        if (await this.routeStop(call, request.turn, intent, delegationId, folded)) return;
         // A foreground completion cannot give a Mac turn a second authorization vote.
         const running =
           inspection.desktopActive || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
@@ -7220,7 +7281,7 @@ export class OpenAiLiveGateway {
         const judged = await this.judgeTurn(
           call,
           request.turn,
-          { ...waiting, ...inspection },
+          { ...waiting, ...inspection, ...this.stoppable(call, request.turn, waiting) },
           delegationId,
           folded,
         );
@@ -7232,6 +7293,7 @@ export class OpenAiLiveGateway {
             : asHandedOver(request.turn, judged.intent);
         this.passOffer(call, intent, waiting);
         if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
+        if (await this.routeStop(call, request.turn, intent, delegationId, folded)) return;
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
         if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
           return;
@@ -7513,7 +7575,7 @@ export class OpenAiLiveGateway {
       const { intent, delegationId } = await this.judgeTurn(
         call,
         request.turn,
-        { ...waiting, ...inspection },
+        { ...waiting, ...inspection, ...this.stoppable(call, request.turn, waiting) },
         undefined,
         folded,
       );
@@ -7522,6 +7584,7 @@ export class OpenAiLiveGateway {
       if (call.closed || call.claimed.has(request.turn)) return;
       this.passOffer(call, intent, waiting);
       if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
+      if (await this.routeStop(call, request.turn, intent, delegationId, folded)) return;
       if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
       if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
         return;
@@ -7627,6 +7690,65 @@ export class OpenAiLiveGateway {
           : {},
     );
     return true;
+  }
+
+  /**
+   * With several jobs open, stops those that her words name. If they leave open which, nothing is
+   * stopped and she is given the list to ask. Returns whether the turn is dealt with.
+   */
+  private async routeStop(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    intent: TurnIntent,
+    delegationId: string | undefined,
+    folded: string[],
+  ): Promise<boolean> {
+    const { stops } = turn;
+    if (intent !== "cancel" || !stops || stops === "nothing") return false;
+    const { stopUnclear, stopElsewhere } = openAiPrompts(call.locale);
+    const answer = (text: string, ids: (string | undefined)[]) => {
+      const note: HeldNote = { text, saysState: true, about: turn };
+      call.heldBack.set(turn, note);
+      const handed = ids.filter((id) => id !== undefined);
+      if (!handed.length) this.tell(call, undefined, note, "commentary");
+      for (const id of handed) this.tell(call, id, note);
+    };
+    if (stops === "unclear") {
+      // What moves on the Mac stops at once.
+      if (call.desktopWork) return false;
+      this.recordRoute(turn, "STOP_UNCLEAR", "withheld");
+      call.unclearStop = turn;
+      answer(stopUnclear, [delegationId, ...folded]);
+      return true;
+    }
+    const here = stops.filter(({ isElsewhere }) => !isElsewhere);
+    if (here.length < stops.length) {
+      const isOnly = !here.length;
+      if (isOnly) this.recordRoute(turn, "STOP_ELSEWHERE", "withheld");
+      const canCancelThere = stops.every(({ isElsewhere, by }) => !isElsewhere || !by);
+      answer(stopElsewhere(canCancelThere), isOnly ? [delegationId, ...folded] : []);
+      if (isOnly) return true;
+    }
+    // Work on the Mac has a way of its own to stop.
+    const isOnMac = ({ isCalls }: Job) => !!call.desktopWork && !!isCalls;
+    const jobs = here.filter((job) => !isOnMac(job));
+    const isAll = jobs.length === here.length;
+    if (isAll) for (const id of folded) this.fold(call, id);
+    if (jobs.length) call.claimed.add(turn);
+    await Promise.all(
+      jobs.map(({ id }, index) =>
+        this.emit(
+          call,
+          turn,
+          "cancel_operator_task",
+          isAll && !index ? delegationId : undefined,
+          undefined,
+          [],
+          { taskId: id },
+        ),
+      ),
+    );
+    return isAll;
   }
 
   private currentDesktopOwner(call: ActiveCall, state: DesktopSpeech | VisualTurnState) {
@@ -10920,7 +11042,7 @@ export class OpenAiLiveGateway {
   /** Close a held-back delegation with `note`, now or once the sideband is back. */
   private tell(
     call: ActiveCall,
-    delegationId: string,
+    delegationId: string | undefined,
     note: string | HeldNote,
     kind: "conclude" | "commentary" = "conclude",
     analysis = call.analysis === true,
@@ -11299,7 +11421,8 @@ export class OpenAiLiveGateway {
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||
       output.status === "cancellation_settled" ||
-      output.status === "cancellation_refused"
+      output.status === "cancellation_refused" ||
+      output.status === "helper_stopped"
     )
       deliver("conclude", prompts.acknowledged[output.status]);
     else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
@@ -12057,6 +12180,8 @@ export class OpenAiLiveGateway {
           // She already did.
           allowHangup: false,
           ...(activeTask !== undefined ? { activeTask } : waitingTask && { waitingTask }),
+          // What was only just asked for is not on the list.
+          ...(asked === undefined && this.stoppable(call, turn, { activeTask, waitingTask })),
         });
         if (this.isForgotten(call, turn)) continue;
         const offered = waitingTask?.state === "offered";
@@ -12076,7 +12201,18 @@ export class OpenAiLiveGateway {
           (intent === "unsure" && isPlaced(turn))
         )
           drop();
-        else if (intent === "cancel") {
+        else if (
+          intent === "cancel" &&
+          (turn.stops === "unclear" ||
+            (Array.isArray(turn.stops) && turn.stops.some(({ isElsewhere }) => isElsewhere)))
+        )
+          drop();
+        else if (intent === "cancel" && Array.isArray(turn.stops)) {
+          this.promoteNonVisualTurn(call, turn);
+          this.recordRoute(turn, "cancel_operator_task", "after_hang_up");
+          for (const { id: taskId } of turn.stops)
+            await send({ name: "cancel_operator_task", instruction: text, taskId });
+        } else if (intent === "cancel") {
           const retracted = asked !== undefined;
           this.promoteNonVisualTurn(call, turn);
           this.recordRoute(turn, "cancel_operator_task", "after_hang_up");

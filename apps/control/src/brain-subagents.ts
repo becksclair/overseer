@@ -992,6 +992,12 @@ export class BrainSubagentCoordinator {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
+  /** The request that gave a worker what it is at now, if it is at work and that is known. */
+  requestOf(agentId: string): string | undefined {
+    const live = this.#live.get(agentId);
+    return live?.activeRun && live.taskId;
+  }
+
   /** The request does something else first, or is over. Returns whether it had waited for any. */
   goesOn(taskId: string): boolean {
     return this.#awaited.delete(taskId);
@@ -1348,6 +1354,19 @@ export class BrainSubagentCoordinator {
         !except.has(activeRun),
     );
     if (active.length === 0) return 0;
+    await this.#stop(voiceSessionId, active);
+    return active.length;
+  }
+
+  /** Stops one worker by itself, as its request has ended. Returns whether it was at work. */
+  async stop(voiceSessionId: string, agentId: string): Promise<boolean> {
+    const live = this.#live.get(agentId);
+    if (live?.voiceSessionId !== voiceSessionId || live.closing || !live.activeRun) return false;
+    await this.#stop(voiceSessionId, [live]);
+    return true;
+  }
+
+  async #stop(voiceSessionId: string, active: readonly LiveSubagent[]): Promise<void> {
     await Promise.allSettled(
       active.map(async (entry) => {
         await this.#abortTurn(entry);
@@ -1355,7 +1374,6 @@ export class BrainSubagentCoordinator {
       }),
     );
     this.#notifyChanged(voiceSessionId);
-    return active.length;
   }
 
   /** Close any live subagents belonging to a session (e.g. session reset/delete) or one plugin (disable/uninstall). */

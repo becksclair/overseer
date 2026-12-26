@@ -94,6 +94,8 @@ What she says without a call, such as a tip before a lunch, has [scenes of its o
 
 `bun scripts/forget-reminder-eval.ts` does the same for calling off a reminder, in English and Spanish. It counts how often that is not taken as a request, and how often a real stop or a remark is.
 
+`bun scripts/which-job-eval.ts` counts, with several jobs at work, how often a turn stops the one that is meant, one that is not, or leads to a question which one, in English and Spanish. Stopping the wrong one is the serious mistake.
+
 `bun scripts/told-answers-eval.ts` asks the real question after a call, whether she told an answer, about invented transcripts in English and Spanish. It counts answers taken for told that the owner never heard, which would hide them in the call card, and told ones that the chat repeats. Hiding one is the serious mistake. Run it after any change to that request, also with `--long`, which makes one long call of them. The groups work as above.
 
 ## Replies that end too early, or rightly wait

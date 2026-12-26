@@ -8,12 +8,15 @@ import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { MAC, note, session, working } from "./chat-lane-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
+import { openCall, toolDefinition } from "./phone-runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { resetCommand } from "./runtime-fixture.ts";
 import { write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
-async function both() {
-  const all = await session();
+async function both(options: Parameters<typeof session>[0] = {}) {
+  const all = await session(options);
   const { work } = all;
   /** The requests that have not ended, by lane. */
   const open = () =>
@@ -42,6 +45,45 @@ async function both() {
   };
   const states = () => Object.fromEntries(all.helpers().map(({ name, status }) => [name, status]));
   return { ...all, work, open, ends, typeWorking, states };
+}
+
+/** A call, and what it can stop: the ID of each by its request or name. */
+async function calling(all: Awaited<ReturnType<typeof both>>) {
+  const { runtime } = all.work;
+  const { hangUp } = await all.begin();
+  const jobs = () =>
+    Object.fromEntries(
+      runtime.openWork(MAC)!.flatMap(({ job }) => (job?.request ? [[job.request, job.id]] : [])),
+    );
+  const send = (name: "cancel_operator_task" | "delegate_to_operator", more: object) =>
+    runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      providerCallId: crypto.randomUUID(),
+      name,
+      ...more,
+    });
+  return {
+    hangUp,
+    jobs,
+    delegate: (instruction: string) => send("delegate_to_operator", { instruction }),
+    stop: (taskId?: string) => send("cancel_operator_task", { taskId }),
+    heard: () => all.realtime.outputs.map(({ output }) => (output as { status: string }).status),
+  };
+}
+
+/** One request of the chat and one of the call, each with a helper at it. */
+async function twoJobs() {
+  const all = await both();
+  const release = all.work.holdWorkers();
+  await all.typeWorking("ferns", "Ferns");
+  const call = await calling(all);
+  all.work.follow([working("Cat")]);
+  await call.delegate("Note Cat");
+  await until(() => all.helpers().length === 2);
+  expect(all.open()).toEqual({ chat: "active", work: "active" });
+  expect(Object.keys(call.jobs()).toSorted()).toEqual(["Note Cat", "Note Ferns"]);
+  return { ...all, ...call, release };
 }
 
 test("a typed question is answered while a job that a call left is at work", async () => {
@@ -112,6 +154,186 @@ describe("a Cancel", () => {
     release();
     await until(() => states().Cat === "completed");
   });
+
+  test("stops a helper that it uses again, whoever started that", async () => {
+    const { work, ledger, helpers, owner: device, typed, ends, states } = await both();
+    await typed("Note the cat", "Noted.", [working("Cat")]);
+    const [cat] = helpers();
+    const release = work.holdWorkers();
+    const owner = await device();
+    // She does not wait for it, so nothing but its request leads to it.
+    work.follow([
+      ["send_input", { target: cat!.id, message: "Note the dog", timeout_ms: 1_000 }],
+      working("Ferns"),
+    ]);
+    owner.socket.send({
+      ...task(MAC, owner.socket.epoch, "dog", "And the dog"),
+      source: "desktop",
+    });
+    await until(() => states().Ferns === "running");
+    expect(states().Cat).toBe("running");
+    owner.cancel("dog");
+    await until(() => states().Cat === "cancelled");
+    expect(ends()).toEqual(["TaskCompleted", "TaskCancelled"]);
+    release();
+    expect(ledger.subagents.sessionsAtWork()).toEqual([]);
+  });
+});
+
+test("the chat ends when its provider refuses it, and the job goes on", async () => {
+  const { work, leaveWorking, owner: device, typed, open, ends, states } = await both();
+  const release = await leaveWorking("Cat");
+  const { socket } = await device();
+  work.follow(["fails", "fails"]);
+  socket.send({
+    ...task(MAC, socket.epoch, "lost", "Do the ferns need water?"),
+    source: "desktop",
+  });
+  await until(() => ends().length === 1);
+  expect(ends()).toEqual(["TaskFailed"]);
+  expect([open(), states()]).toEqual([{ work: "active" }, { Cat: "running" }]);
+  await typed("Do the ferns need water?", "They do.");
+  release();
+  await until(() => ends().length === 3);
+  expect(ends()).toEqual(["TaskFailed", "TaskCompleted", "TaskCompleted"]);
+});
+
+test("each lane has a kernel of its own, and ends only that with its turn", async () => {
+  const used: string[] = [];
+  const kernel = (lane: string) => ({
+    available: true,
+    getStatus: () => ({ available: true, running: false }),
+    bind: () => ({
+      tools: [toolDefinition("node_repl")],
+      async invoke() {
+        used.push(`${lane} runs`);
+        return { kind: "completed", data: "1" };
+      },
+    }),
+    endTurn: async () => void used.push(`${lane} ends`),
+    closeSession: async () => {},
+    close: async () => {},
+  });
+  const nodeRepl = { chat: kernel("chat"), work: kernel("work") } as unknown as NonNullable<
+    OperatorRuntimeOptions["nodeRepl"]
+  >;
+  const { leaveWorking, typed, ends } = await both({ nodeRepl });
+  const release = await leaveWorking("Cat");
+  await typed("What is one?", "One.", [["node_repl"]]);
+  expect(used).toEqual(["chat runs", "chat ends"]);
+  release();
+  await until(() => ends().length === 2);
+  await until(() => used.length === 3);
+  expect(used.at(-1)).toBe("work ends");
+});
+
+test("taking the Mac back leaves the chat and its helper at work", async () => {
+  const { typeWorking, open, ends, states, work } = await both({
+    ownsMac: true,
+    desktop: {
+      installed: () => true,
+      open: () => {
+        throw new Error("Nothing opens the Mac here");
+      },
+      preview: { start: () => {}, stop: () => {}, latest: () => undefined },
+    },
+  });
+  const release = work.holdWorkers();
+  const { socket } = await typeWorking("ferns", "Ferns");
+  const isOn = () => socket.messages.findLast(({ type }) => type === "computer-use.state")?.enabled;
+  for (const enabled of [true, false]) {
+    socket.send({
+      type: "client.computer-use",
+      sessionId: MAC,
+      connectionEpoch: socket.epoch,
+      enabled,
+    });
+    await until(() => isOn() === enabled);
+  }
+  expect([open(), states(), ends()]).toEqual([{ chat: "active" }, { Ferns: "running" }, []]);
+  release();
+  await until(() => ends().length === 1);
+  expect(ends()).toEqual(["TaskCompleted"]);
+});
+
+describe("by voice", () => {
+  test("a call begins work while a typed request is at work, and stops either", async () => {
+    for (const [request, helper, lane] of [
+      ["Note Ferns", "Ferns", "work"],
+      ["Note Cat", "Cat", "chat"],
+    ] as const) {
+      const c = await twoJobs();
+      await c.stop(c.jobs()[request]);
+      await until(() => c.states()[helper] === "cancelled");
+      expect(c.ends()).toEqual(["TaskCancelled"]);
+      expect(c.open()).toEqual({ [lane]: "active" });
+      expect(Object.values(c.states()).toSorted()).toEqual(["cancelled", "running"]);
+      c.release();
+      await until(() => c.ends().length === 2);
+      expect(c.ends()).toEqual(["TaskCancelled", "TaskCompleted"]);
+      expect(Object.values(c.states()).toSorted()).toEqual(["cancelled", "completed"]);
+    }
+  });
+
+  test("it stops both, one after the other", async () => {
+    const c = await twoJobs();
+    await Promise.all(Object.values(c.jobs()).map((id) => c.stop(id)));
+    await until(() => c.ends().length === 2);
+    expect(c.ends()).toEqual(["TaskCancelled", "TaskCancelled"]);
+    await until(() => Object.values(c.states()).every((state) => state === "cancelled"));
+    expect(c.jobs()).toEqual({});
+  });
+
+  test("a stop that names nothing is for the work of the call alone", async () => {
+    const c = await twoJobs();
+    await c.stop();
+    await until(() => c.ends().length === 1);
+    expect(c.open()).toEqual({ chat: "active" });
+    // The chat goes on, and is not what a call means without naming it.
+    await expect(c.stop()).rejects.toThrow("No matching active task to cancel");
+    expect(c.runtime.activeTaskInstruction(MAC)).toBeUndefined();
+    c.release();
+  });
+
+  test("a job of another device is told of, and a stop from here does nothing to it", async () => {
+    const c = await twoJobs();
+    const { socket } = await c.work.owner("kitchen");
+    const told = c.runtime.openWork("kitchen")!.flatMap(({ job }) => job ?? []);
+    expect(told.map(({ id }) => id).toSorted()).toEqual(Object.values(c.jobs()).toSorted());
+    expect(told.every(({ isElsewhere }) => isElsewhere)).toBe(true);
+    await openCall(c.runtime, "kitchen", socket.epoch);
+    for (const { id } of told) {
+      const stop = c.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "kitchen",
+        providerSessionId: "rtc_kitchen",
+        providerCallId: id,
+        name: "cancel_operator_task",
+        taskId: id,
+      });
+      await expect(stop).rejects.toThrow("No matching active task to cancel");
+    }
+    expect(c.open()).toEqual({ chat: "active", work: "active" });
+    c.release();
+  });
+
+  test("a helper that outlived its request is stopped by itself, and only it", async () => {
+    const all = await both();
+    const release = all.work.holdWorkers();
+    await all.typed("Note the cat", "On it.", [note("Cat")]);
+    await all.typeWorking("ferns", "Ferns");
+    const { jobs, stop, heard } = await calling(all);
+    // That of the ferns goes with its request.
+    expect(Object.keys(jobs()).toSorted()).toEqual(["Cat", "Note Ferns"]);
+
+    await stop(jobs().Cat);
+    expect(heard()).toEqual(["helper_stopped"]);
+    expect(all.states()).toEqual({ Cat: "cancelled", Ferns: "running" });
+    expect(all.open()).toEqual({ chat: "active" });
+    release();
+    await until(() => all.ends().length === 2);
+    expect(all.states()).toEqual({ Cat: "cancelled", Ferns: "completed" });
+    expect(all.work.notes).toHaveLength(1);
+  });
 });
 
 test("each goes on by itself after a kill, and none is done twice", async () => {
@@ -172,4 +394,24 @@ test("a Reset waits until neither has anything open", async () => {
   await until(() => ends().length === 2);
   await until(() => !work.ledger.operatorSettling());
   expect(() => reset(work.ledger, MAC)).not.toThrow();
+});
+
+test("a Reset stops what nobody knows the state of, in both", async () => {
+  const c = await both();
+  c.work.loseReceipts();
+  c.work.keepBusy();
+  const { hangUp, delegate } = await calling(c);
+  await delegate("Find the ferry");
+  await until(() => c.open().work === "indeterminate");
+  await hangUp();
+  c.work.keepBusy();
+  const { socket } = await c.owner();
+  socket.send({ ...task(MAC, socket.epoch, "ferns", "Water the ferns"), source: "desktop" });
+  await until(() => c.open().chat === "indeterminate");
+  expect(c.open()).toEqual({ chat: "indeterminate", work: "indeterminate" });
+  socket.send(resetCommand(MAC, socket.epoch));
+  await until(() => c.ends().length === 2 || socket.errors.length > 0);
+  expect(socket.errors).toEqual([]);
+  expect(c.ends()).toEqual(["TaskCancelled", "TaskCancelled"]);
+  await until(() => c.work.ledger.operatorGeneration(MAC)!.contextEpoch > 1);
 });

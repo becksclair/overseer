@@ -5766,12 +5766,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
-  /** The running task that a call means: the one it names, or else what the operator does for it. */
+  /** The running task that a call means: the one it names, or else the work that calls ask for. */
   const meantTask = (
     sessionId: string,
     id?: string,
     fits: (task: ActiveTask) => boolean = () => true,
-  ) => runningIn(sessionId).find((task) => (id === undefined || task.taskId === id) && fits(task));
+  ) =>
+    runningIn(sessionId).find(
+      (task) => (id === undefined ? task.lane === "work" : task.taskId === id) && fits(task),
+    );
 
   /** The session's task with this id if it is held until T3 answers, or its newest held task. */
   const queuedTask = (sessionId: string, id?: string, lane?: OperatorLane) =>
@@ -14971,6 +14974,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // A cancel of the held request names it: it may have started, or another held one may run.
       const task =
         meantTask(call.voiceSessionId, call.taskId) ?? queuedTask(call.voiceSessionId, call.taskId);
+      // A helper goes on after its request has ended, and then has an ID of its own.
+      if (!task && call.taskId !== undefined && isOwnersSession(call.voiceSessionId)) {
+        const hasStopped = await options.brainSubagents?.stop(call.voiceSessionId, call.taskId);
+        if (hasStopped) {
+          await delivered("helper_stopped", () =>
+            options.openAiRealtime!.sendFunctionOutput({
+              voiceSessionId: call.voiceSessionId,
+              providerSessionId: call.providerSessionId,
+              providerCallId: call.providerCallId,
+              output: { status: "helper_stopped" },
+              restsOn: NOTHING,
+            }),
+          );
+          return;
+        }
+      }
       if (!task || !isKnownToCall(task)) throw new Error("No matching active task to cancel");
       const outcome = await commitVoiceControl(call, connection.connectionEpoch, task, {
         type: "TaskCancel",
@@ -15394,7 +15413,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return next;
   };
 
-  /** The task that the operator is at for a call: the one named, or else the first. */
+  /** The task that the operator is at for a call: the one named, or else its own work. */
   const workKnownToCall = (sessionId: string, id?: string) =>
     meantTask(sessionId, id, (task) => task.state === "active" && isKnownToCall(task));
 
@@ -15457,6 +15476,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId),
         isHelperAwaitingApproval: (agentId) =>
           options.brainSubagents?.isAwaitingApproval(agentId) === true,
+        helpsWith: (agentId) => options.brainSubagents?.requestOf(agentId),
       });
     },
     activeTaskInstruction(sessionId: string): string | undefined {
