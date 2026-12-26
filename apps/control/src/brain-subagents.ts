@@ -180,7 +180,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(200)
     .optional()
     .describe(
-      "What this job is to find or do for the owner, in a few words that they would recognize. Give jobs that look for the same thing in different places the same words, and every other job its own. A result that comes after your answer is told under these words.",
+      "Only for a job that looks something up: what it is to find for the owner, in a few words that they would recognize. Give jobs that look for the same thing in different places the same words, and every other one its own. A result that comes after your answer is told under these words. Once one job has found it, the owner hears no more of another with the same words that finds nothing or fails.",
     ),
   source: workerSourceSchema
     .optional()
