@@ -34,12 +34,15 @@ const WAITS: Step = (request) => [
   { targets: [[...request.matchAll(/agentId\W+(ag_\w+)/gu)].at(-1)![1]] },
 ];
 
-async function conversation(judge: () => Promise<"partial" | "complete"> = async () => "partial") {
+async function conversation(
+  judge: () => Promise<"partial" | "complete"> = async () => "partial",
+  isAlways = false,
+) {
   let isJudged = false;
   const work = await startTypedWork({
-    // Only the first request is found to lack something.
+    // Unless it is always so, only the first request is found to lack something.
     judgeReply: async ({ asked }) => {
-      if (isJudged || asked[0] !== "Show me the message for Ana") return "complete";
+      if ((isJudged && !isAlways) || asked[0] !== "Show me the message for Ana") return "complete";
       isJudged = true;
       return judge();
     },
@@ -235,6 +238,120 @@ test("a send that they approved for the check is not made again, and its outcome
   expect(at.received).toEqual([FILE]);
 });
 
+/** She has done these steps of the check, and is at work on what comes next. */
+const busyAfter = async (at: Awaited<ReturnType<typeof conversation>>, steps: Step[]) => {
+  let release: (() => void) | undefined;
+  at.ask([
+    ...steps,
+    () => {
+      release = at.keepBusy();
+      return LIST;
+    },
+  ]);
+  for (const step of steps)
+    if (step !== LIST) at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+  await until(() => release !== undefined);
+  return () => release!();
+};
+const approvals = (text: string) => text.match(/the owner approved the [^.]*\./gu) ?? [];
+
+describe("what the owner had approved in the check", () => {
+  const DONE = "The plugin answered it without an error.";
+
+  test.each(["mac", "pocket"] as const)("is told once with its outcome (%s)", async (from) => {
+    const at = await conversation();
+    at.letSend();
+    const release = await busyAfter(at, [at.sends]);
+    expect(at.received).toEqual([FILE]);
+    at.write("next", "Yes, send it", from);
+    expect(await at.ends("ask")).toBe("completed");
+    release();
+    expect(await at.ends("next")).toBe("completed");
+
+    expect(approvals(at.latest())).toHaveLength(1);
+    expect(at.latest()).toMatch(/approved the [^.]*attach[^.]*\. The plugin answered it without/u);
+    expect(at.latest()).not.toContain("the worker reports");
+    // Nobody has answered from the worker's result, so it is still there and nothing says otherwise.
+    const { text } = at.requests.at(-1)!;
+    expect(text).not.toContain("you read it in full");
+    expect(text).not.toContain("ptr_tool_");
+
+    at.write("later", "What is the weather like?", from);
+    expect(await at.ends("later")).toBe("completed");
+    expect(approvals(at.latest())).toEqual([]);
+  });
+
+  test("stays apart from a card that was still open", async () => {
+    const at = await conversation();
+    at.letSend();
+    const [name, args] = at.sends;
+    at.ask([at.sends, [name, { ...args, message: "Ben" }]]);
+    const first = await at.onPhone.sees();
+    at.onPhone.elsewhere(at.onPhone.approval(first));
+    await until(() => at.received.length === 1);
+    await until(() => at.onPhone.shown().open.some(({ cardId }) => cardId !== first.cardId));
+    at.write("next", "Yes, send it");
+    expect(await at.ends("next")).toBe("completed");
+    await at.onPhone.noneOpen();
+    expect(approvals(at.latest())).toHaveLength(1);
+    expect(at.latest()).toContain(DONE);
+    expect(at.latest()).toContain("A card that was still open was withdrawn");
+  });
+
+  test.each(["mac", "pocket"] as const)("also covers Overseer's own tools (%s)", async (from) => {
+    const at = await conversation();
+    at.ledger.reminders.saveOnce(
+      {
+        title: "Tulips",
+        runAt: Date.parse("2099-01-03T18:00:00Z"),
+        timezone: "Europe/Madrid",
+        requestId: "earlier",
+      },
+      Date.now(),
+    );
+    const { id, revision } = at.ledger.reminders.scheduled()[0]!;
+    const release = await busyAfter(at, [["delete_reminder", { reminderId: id, revision }]]);
+    at.write("next", "Yes, delete it", from);
+    expect(await at.ends("ask")).toBe("completed");
+    release();
+    expect(await at.ends("next")).toBe("completed");
+    expect(approvals(at.latest())).toHaveLength(1);
+    expect(at.latest()).toMatch(/delete_reminder[^.]*\. The plugin answered it without an error/u);
+  });
+
+  test("is told as well when the owner cancels it", async () => {
+    const at = await conversation();
+    at.letSend();
+    const release = await busyAfter(at, [at.sends]);
+    at.desk.cancel("ask");
+    expect(await at.ends("ask")).toBe("cancelled");
+    release();
+    at.write("next", "Send it to Ana");
+    expect(await at.ends("next")).toBe("completed");
+    expect(approvals(at.latest())).toHaveLength(1);
+    expect(at.latest()).toContain(DONE);
+    expect(at.requests.at(-1)!.text).not.toContain("you read it in full");
+  });
+
+  test("is told after a restart", async () => {
+    const at = await conversation();
+    at.letSend();
+    const release = await busyAfter(at, [at.sends]);
+    at.outages.add("mac");
+    at.write("next", "Yes, send it");
+    expect(await at.ends("ask")).toBe("completed");
+    release();
+    await until(() => !at.ledger.operatorSettling());
+    await at.restart(() => at.outages.delete("mac"));
+    await at.owner("mac", undefined, CARDS);
+    expect(await at.ends("next")).toBe("completed");
+    expect(at.latest()).toContain(STOPPED_HERE);
+    expect(approvals(at.latest())).toHaveLength(1);
+    expect(at.latest()).toContain(DONE);
+    expect(at.requests.at(-1)!.text).not.toContain("you read it in full");
+  });
+});
+
 test("a worker that the request itself started goes on", async () => {
   const at = await conversation();
   at.letSend();
@@ -268,6 +385,32 @@ test.each([
   expect(await at.ends("next")).toBe("completed");
   expect(at.received).toEqual([FILE]);
   expect(at.onPhone.shown().decided).toMatchObject([{ outcome: "approved" }]);
+});
+
+test("another device hears of several checks at once, and of every approval", async () => {
+  const at = await conversation(async () => "partial", true);
+  at.letSend();
+  const checks = 4;
+  for (let n = 0; n < checks; n++) {
+    at.follow([ASKS, at.sends]);
+    at.write(`ask-${n}`, "Show me the message for Ana");
+    const card = await at.onPhone.sees();
+    if (n % 2) {
+      const sent = at.received.length;
+      const answer = at.holdAnswers();
+      at.onPhone.elsewhere(at.onPhone.approval(card));
+      await until(() => at.received.length > sent);
+      at.write(`next-${n}`, "Never mind");
+      answer();
+    } else at.write(`next-${n}`, "Never mind");
+    expect(await at.ends(`next-${n}`)).toBe("completed");
+  }
+  at.write("late", "Hello", "pocket");
+  expect(await at.ends("late")).toBe("completed");
+  expect(at.latest().split(STOPPED_ELSEWHERE)).toHaveLength(2);
+  expect(at.latest()).toContain("This happened 4 times");
+  expect(at.latest()).toContain("spawn_agent (was cut off) 4 times.");
+  expect(at.latest().match(/the owner approved the /gu)).toHaveLength(2);
 });
 
 test("another device hears once what the check had done", async () => {

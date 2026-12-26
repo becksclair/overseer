@@ -1401,6 +1401,8 @@ class BrainOperator implements OperatorContract {
   #aborts = 0;
   /** Why the latest request was cut off while it ran, if no prompt has said so yet. */
   #cutOff: CutOff | undefined;
+  /** What the owner had approved in it, if the daemon that knows has ended since. */
+  #approvedBeforeRestart: string | undefined;
   /** Set once close has settled the run and published its terminal event. */
   #ended = false;
   /** Whether the current run produced any assistant text. */
@@ -1525,6 +1527,7 @@ class BrainOperator implements OperatorContract {
     this.#runs = restored?.runs ?? 0;
     this.#run = restored?.run ?? [];
     this.#cutOff = restored?.cutOff;
+    this.#approvedBeforeRestart = restored?.approved;
     if (restored) {
       this.#drawnOn = restored.drawnOn;
       this.#told = restored.told;
@@ -2238,7 +2241,13 @@ class BrainOperator implements OperatorContract {
             ? undefined
             : (action.deviceContext ?? this.#deps.localClock?.());
         const cutOff =
-          effectiveTrustTier === "owner" && this.#cutOff ? CUT_OFF_NOTES[this.#cutOff] : undefined;
+          effectiveTrustTier === "owner" && this.#cutOff
+            ? joined(
+                CUT_OFF_NOTES[this.#cutOff],
+                this.#approvedBeforeRestart &&
+                  `As it stood when that check was stopped:\n${this.#approvedBeforeRestart}`,
+              )
+            : undefined;
         const message = userMessage(
           promptText,
           deviceContext,
@@ -2310,7 +2319,7 @@ class BrainOperator implements OperatorContract {
           if (pointerCue) this.#deps.pointerIndex?.reset();
           return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
         }
-        this.#cutOff = undefined;
+        this.#cutOff = this.#approvedBeforeRestart = undefined;
         this.#commands.set(message, commandId);
         this.#requests.set(message, request);
         if (isOwnText) this.#ownText.add(message);
@@ -2367,7 +2376,7 @@ class BrainOperator implements OperatorContract {
             commandId,
             ...(cancelled && { event: cancelled }),
             ...(byOwner && { byOwner }),
-            ...(madeWay && { madeWay }),
+            ...(madeWay && { madeWay, approved: action.approved }),
           });
         } catch {
           return { kind: "rejected", commandId, reason: "the brain could not record the abort" };
@@ -4091,19 +4100,31 @@ function outsideSource(message: ToolResult, nonce: string) {
   return sources.size ? match[2] : undefined;
 }
 
+/** Whether a run ended with this, rather than going on with a tool or being cut off. */
+const isAnswer = (message: AgentMessage) =>
+  message.role === "assistant" &&
+  (message.stopReason === "stop" || message.stopReason === "length") &&
+  !message.content.some(({ type }) => type === "toolCall");
+
 /**
  * The outside results that a context holds in full, with the run that read each. A stub takes the
  * place of one when a run begins that belongs neither to the same request nor to the same call. A
  * retry, an addition or a prompt sent again after a restart goes on with its request, so it still
- * has them. Authority and memory go by the result itself, so for them nothing changes.
+ * has them. So does the request after a run that was cut off: nobody has answered from them yet, and
+ * they can say what was already done. Authority and memory go by the result itself, so for them
+ * nothing changes.
  */
 class ResultsInFull {
-  readonly #results = new Map<ToolResult, { source: string; nonce: string; during: Reading }>();
+  readonly #results = new Map<
+    ToolResult,
+    { source: string; nonce: string; during: Reading; isAnswered?: true }
+  >();
   #run: Reading = {};
 
   add(message: AgentMessage, nonce?: string) {
     const source = message.role === "toolResult" && nonce && outsideSource(message, nonce);
     if (source) this.#results.set(message, { source, nonce, during: this.#run });
+    if (isAnswer(message)) for (const result of this.#results.values()) result.isAnswered = true;
   }
 
   /** A run begins. Without a way to open a stub, all stays as it is. */
@@ -4111,7 +4132,8 @@ class ResultsInFull {
     this.#run = run;
     const taken = new Map<AgentMessage, AgentMessage>();
     if (!run.stubs) return taken;
-    for (const [message, { source, nonce, during }] of this.#results) {
+    for (const [message, { source, nonce, during, isAnswered }] of this.#results) {
+      if (!isAnswered) continue;
       const isSame = (key: "callId" | "request") =>
         during[key] !== undefined && during[key] === run[key];
       if (isSame("callId") || isSame("request")) continue;
@@ -4558,7 +4580,7 @@ const CUT_OFF_NOTES = {
   byOwner:
     "[System update: the owner cancelled the request before this one while it was under way, so they already know that it was stopped. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]",
   madeWay:
-    "[System update: Overseer had started the last check of your reply by itself. The owner has now written something new, so that check was stopped, and your reply before it stands. Its unfinished calls were cut off for that reason, not because they failed. A card that was still open was withdrawn, so the owner did not decline it. What the calls above report as done is done.]",
+    "[System update: Overseer had started the last check of your reply by itself. The owner has now written something new, so that check was stopped, and your reply before it stands. Its unfinished calls were cut off for that reason, not because they failed. A card that was still open was withdrawn, so the owner did not decline it. What the calls above report as done is done. One that was cut off may still have had its effect.]",
 };
 type CutOff = keyof typeof CUT_OFF_NOTES;
 
@@ -4933,6 +4955,7 @@ function restore(
       : "kept-out";
   const removedSources: string[] = [];
   let cutOff: CutOff | undefined;
+  let approved: string | undefined;
   let runs = 0;
   let run: OperatorEvent[] = [];
   /** Record number of the latest run while it has no terminal event, and what it took up. */
@@ -5058,7 +5081,7 @@ function restore(
             ? sourcesSchema.safeParse(payload.sources).data
             : [];
         if (sources) promptSources.set(commandId, sources);
-        cutOff = undefined;
+        cutOff = approved = undefined;
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number")
           startRun(index + 1, payload.run, [commandId], payload as Reading);
@@ -5073,7 +5096,10 @@ function restore(
       case "abort":
         aborts.push(payload.commandId as string);
         if (payload.byOwner) cutOff = "byOwner";
-        else if (payload.madeWay) cutOff = "madeWay";
+        else if (payload.madeWay) {
+          cutOff = "madeWay";
+          approved = payload.approved as string | undefined;
+        }
         // An abort clears everything still waiting; the run it stops reports its own end.
         for (const id of admitted.keys()) consumed.add(id);
         if (payload.event) {
@@ -5197,6 +5223,7 @@ function restore(
     drawnOn,
     sourcesOf,
     cutOff,
+    approved,
     runs,
     run,
     open: closing ? open : 0,

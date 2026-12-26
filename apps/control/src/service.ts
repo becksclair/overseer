@@ -393,9 +393,11 @@ import {
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
+import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import {
   aboutCall,
   NEEDS_OWNERS_WORDS,
+  ownOutcome,
   refusedOnCard,
   SILENT_OWNER_RULES,
   silentOwnerRule,
@@ -7907,6 +7909,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
             group?.tools.some((tool) => tool.name === name),
           ));
+      /** How each tool call under way ends, for the card it may show first. */
+      const outcomes = new WeakMap<object, Promise<AllowedCallOutcome>>();
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
@@ -7969,6 +7973,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               args,
               details: cardDetails(name, args),
               signal: call.signal,
+              outcome: outcomes.get(call),
             });
             if (reason) return { kind: "denied", reason };
             if (call.signal?.aborted || !runs()) return denied;
@@ -8261,6 +8266,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         },
       };
+      const { invoke } = registry;
+      registry.invoke = (name, args, call) => {
+        const ended = Promise.withResolvers<AllowedCallOutcome>();
+        outcomes.set(call, ended.promise);
+        const result = Promise.resolve(invoke(name, args, call));
+        ended.resolve(ownOutcome(result, call.signal));
+        return result;
+      };
       for (const { name } of registry.tools)
         if (!SILENT_OWNER_RULES.has(name) && !isPortable(name))
           options.onError?.(new UnjudgedToolError(name));
@@ -8551,6 +8564,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     ownerCardNews: (sessionId: string, threadGeneration: number) =>
       pluginApprovals.news(sessionId, threadGeneration),
+    /** What the owner had approved for a task whose work was cut off is told with its outcome. */
+    cutOff: (sessionId: string, taskId: string, since: number) =>
+      pluginApprovals.cutOff(sessionId, taskId, since),
     approvedSince: (sessionId: string, threadGeneration: number, taskId: string, since: number) =>
       pluginApprovals.approvedSince(sessionId, threadGeneration, taskId, since),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>

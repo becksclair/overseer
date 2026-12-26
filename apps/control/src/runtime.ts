@@ -4086,6 +4086,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const cancelActive = (task: ActiveTask, commandId: string, settle = false) => {
     effortChoicesInFlight.get(task.commandId)?.abort();
+    service.cutOff(task.sessionId, task.taskId, 0);
     void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
     append(
       task,
@@ -4972,34 +4973,69 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string;
     threadGeneration: number;
     taskId: string;
-    text: () => string;
-    /** The sessions that have heard of it. */
-    told: Set<string>;
+    at: string;
+    calls: { name: string; hasEnded: boolean }[];
+    /** What the owner had approved in it, and what has become of that so far. */
+    approved: () => string;
+    /** By session that has heard of it, what it heard of those approvals. */
+    told: Map<string, string>;
   }[] = [];
-  const untoldChecks = (sessionId: string) =>
-    stoppedChecks.filter(
-      ({ sessionId: other, threadGeneration, told }) =>
-        other !== sessionId &&
-        !told.has(sessionId) &&
-        ledger.operatorGeneration(other)?.threadGeneration === threadGeneration &&
-        canPeekContext(other) &&
-        canPeekContext(sessionId),
-    );
+
+  /** What this session has not heard of checks on other devices, once for all of them. */
+  const newsOfChecks = (sessionId: string) => {
+    if (!canPeekContext(sessionId)) return;
+    const checks = stoppedChecks.flatMap((check) => {
+      const isOther =
+        check.sessionId !== sessionId &&
+        ledger.operatorGeneration(check.sessionId)?.threadGeneration === check.threadGeneration &&
+        canPeekContext(check.sessionId);
+      const approved = isOther && check.approved();
+      return approved === false || check.told.get(sessionId) === approved
+        ? []
+        : [{ ...check, approved }];
+    });
+    if (!checks.length) return;
+    const fresh = checks.filter(({ told }) => !told.has(sessionId));
+    const calls = new Map<string, number>();
+    for (const { name, hasEnded } of fresh.flatMap((check) => check.calls)) {
+      const call = `${name} (${hasEnded ? "had ended" : "was cut off"})`;
+      calls.set(call, (calls.get(call) ?? 0) + 1);
+    }
+    const which =
+      fresh.length > 1
+        ? `This happened ${fresh.length} times, last at ${fresh.at(-1)!.at}: the owner wrote something new`
+        : `At ${fresh.at(-1)?.at} the owner wrote something new`;
+    const text = [
+      fresh.length > 0 &&
+        `${which} while Overseer, by itself, had you check your last reply to them on another device. That check was stopped for it, and the reply stands. A card that was still open was withdrawn, so the owner did not decline it.`,
+      calls.size > 0 &&
+        `Tool calls of ${fresh.length > 1 ? "those checks" : "that check"}, whose results are not shown here: ${[...calls].map(([call, times]) => (times > 1 ? `${call} ${times} times` : call)).join(", ")}.`,
+      ...checks.map(({ approved }) => approved),
+    ];
+    return {
+      text: text.filter(Boolean).join("\n"),
+      sources: checks.map((check) =>
+        recordedSources(ledger.database, check.sessionId, check.taskId),
+      ),
+      accepted: () => {
+        for (const { approved, told } of checks) told.set(sessionId, approved);
+      },
+    };
+  };
 
   const newsForOperator = (sessionId: string, forOwner: boolean) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
     const results = options.brainSubagents?.nextResults(sessionId, generation);
     const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
-    const checks = forOwner ? untoldChecks(sessionId) : [];
-    if (!results && !cards && !checks.length) return;
-    const kept =
-      [...checks.map(({ text }) => text()), cards?.text].filter(Boolean).join("\n") || undefined;
+    const checks = forOwner ? newsOfChecks(sessionId) : undefined;
+    if (!results && !cards && !checks) return;
+    const kept = [checks?.text, cards?.text].filter(Boolean).join("\n") || undefined;
     return {
       text: [kept, results?.text].filter(Boolean).join("\n"),
       kept,
       sources: joinSources([
-        ...checks.map((check) => recordedSources(ledger.database, check.sessionId, check.taskId)),
+        ...(checks?.sources ?? []),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
       ]),
@@ -5007,7 +5043,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       accepted(by: string) {
         cards?.accepted(by);
         results?.accepted();
-        for (const { told } of checks) told.add(sessionId);
+        checks?.accepted();
       },
     };
   };
@@ -9407,7 +9443,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     while (slot.state === "sending" && isActive(task)) await slot.afterSends();
     if (!operator || !isOwnCheck(task) || !canStillSend(task, operator)) return;
     task.replyText ??= postedReplies(task);
-    noteStoppedCheck(task);
+    const approved = noteStoppedCheck(task);
     completeTask(
       task,
       {
@@ -9424,31 +9460,27 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       kind: "abort",
       commandId: `${task.commandId}:rest:abort`,
       madeWay: true,
+      ...(approved && { approved }),
     });
   }
 
-  function noteStoppedCheck(task: ActiveTask) {
+  /** Returns what the owner had approved in it until now. */
+  function noteStoppedCheck(task: ActiveTask): string {
     const { sessionId, checkCalls = [], checkedSince = 0 } = task;
-    const calls = checkCalls.map(
-      ({ name, hasEnded }) => `${name} (${hasEnded ? "had ended" : "was cut off"})`,
-    );
     const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
-    const at = new Date().toISOString();
+    service.cutOff(sessionId, task.taskId, checkedSince);
+    const approved = () =>
+      service.approvedSince(sessionId, threadGeneration, task.taskId, checkedSince);
     stoppedChecks.push({
       sessionId,
       threadGeneration,
       taskId: task.taskId,
-      told: new Set(),
-      text: () =>
-        [
-          `At ${at} the owner wrote something new while Overseer, by itself, had you check your last reply to them on another device. That check was stopped for it, and the reply stands. A card that was still open was withdrawn, so the owner did not decline it.`,
-          calls.length > 0 &&
-            `Tool calls of that check, whose results are not shown here: ${calls.join(", ")}.`,
-          service.approvedSince(sessionId, threadGeneration, task.taskId, checkedSince),
-        ]
-          .filter(Boolean)
-          .join("\n"),
+      at: new Date().toISOString(),
+      calls: structuredClone(checkCalls),
+      approved,
+      told: new Map(),
     });
+    return approved();
   }
 
   /** The same for a request on a call, which cannot wait in the queue. */
@@ -10140,6 +10172,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         break;
       }
       case "cancelled":
+        service.cutOff(task.sessionId, task.taskId, 0);
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(
           task,

@@ -46,7 +46,7 @@ import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-
 import { OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
-import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 import { changeReminderTool, deleteReminderTool } from "./reminder-changes.ts";
 import {
@@ -194,6 +194,8 @@ export async function refusedOnCard(
     /** What the call is about, when its arguments alone do not say. */
     details?: ActionDetails | undefined;
     signal?: AbortSignal | undefined;
+    /** How the call ended, once it was approved. */
+    outcome?: Promise<AllowedCallOutcome> | undefined;
   },
 ): Promise<string | undefined> {
   let reason = "No approval card can be shown for it.";
@@ -214,6 +216,7 @@ export async function refusedOnCard(
     decision: "require_approval",
     ...(call.details && { details: call.details }),
     ...(call.signal && { signal: call.signal }),
+    ...(call.outcome && { ownOutcome: call.outcome }),
     refuse(why) {
       reason = why;
     },
@@ -221,4 +224,18 @@ export async function refusedOnCard(
   return isApproved
     ? undefined
     : `Nothing was done. The owner had said nothing since the last reply, so this needed their approval. ${reason}`;
+}
+
+/** How a tool of Overseer's own ended. One that was cut off may have had its effect all the same. */
+export async function ownOutcome(
+  result: Promise<unknown>,
+  signal: AbortSignal | undefined,
+): Promise<AllowedCallOutcome> {
+  try {
+    const answer = (await result) as { kind?: unknown } | null | undefined;
+    if (answer?.kind !== "denied") return "done";
+    return signal?.aborted ? "unknown" : "refused";
+  } catch {
+    return "unknown";
+  }
 }
