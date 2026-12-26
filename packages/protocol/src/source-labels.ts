@@ -19,6 +19,8 @@ export const SOURCE_KINDS = [
   "phone",
   /** Any other plugin or connected service. */
   "connector",
+  /** Words of someone else, where nobody recorded which of these they came by. */
+  "outside",
 ] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 

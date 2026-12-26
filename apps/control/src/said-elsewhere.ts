@@ -666,10 +666,7 @@ export function readSaidElsewhere(
     told: mark,
     // The owner's own words and what came from nowhere else count as they do in the thread itself.
     untrusted: [
-      ...(drawsOnOutside(drawn) ||
-      given.some(({ pointer }) => isUntrustedPointerTrust(pointer.trust))
-        ? (["background"] as const)
-        : []),
+      ...(drawsOnOutside(drawn) ? (["background"] as const) : []),
       ...(given.length > 0 || entries.some(({ isSpoken }) => isSpoken)
         ? (["transcript"] as const)
         : []),

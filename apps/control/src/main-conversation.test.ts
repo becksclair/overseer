@@ -728,15 +728,32 @@ describe("the prompt index", () => {
     );
     expect(line(shown, calls.own)).toEndWith("] kayaking — They talked about the kayaking.");
     expect(line(shown, calls.old)).toContain("[UNTRUSTED external] beekeeping");
+    // What the call was only given is not named, or most recaps would name the same.
+    const given = { kind: "calendar", isCarried: true } as const;
+    const chat = { kind: "whatsapp" } as const;
+    const unnamed = "may repeat something from outside that is not named here";
+    for (const [topic, trusted, labels, note] of [
+      ["sailing", false, [given, chat], " (from whatsapp)"],
+      ["rowing", false, [given], ` (${unnamed})`],
+      ["diving", false, [{ kind: "memory" }, given], ` (from memory; ${unnamed})`],
+      ["fishing", false, [chat, { kind: "outside" }], ` (from whatsapp; ${unnamed})`],
+      ["skating", true, [{ kind: "memory", isCarried: true }], ""],
+    ] as const) {
+      const call = saveCall(ledger, "monday", topic, { trusted, sources: labels });
+      expect(line(index("monday"), call)).toEndWith(`They talked about the ${topic}.${note}`);
+      // It says less, and still counts as what it is.
+      expect(ledger.contextPointers.getPointer(call.pointerId)!).toMatchObject({
+        trust: trusted ? "owner_memory" : "untrusted_external",
+        sources: labels,
+      });
+    }
     // One that is outside text without naming anything outside says that much.
     const vague = saveCall(ledger, "monday", "weaving", { trusted: false, sources: [] });
     expect(line(index("monday"), vague)).toEndWith(
-      "They talked about the weaving. (may repeat something from outside whose source was not recorded)",
+      "They talked about the weaving. (may repeat something from outside that is not named here)",
     );
     const spanish = renderLivePointerIndex([vague], { locale: "es-ES" });
-    expect(line(spanish, vague)).toEndWith(
-      "(puede repetir algo de fuera cuya fuente no quedó registrada)",
-    );
+    expect(line(spanish, vague)).toEndWith("(puede repetir algo de fuera que no se nombra aquí)");
     expect(shown.hasUntrusted).toBe(true);
     // The Brain still gets no words of it, only the handle.
     const brain = brainPointerIndex(ledger, "monday/1", () => true).consume()!;

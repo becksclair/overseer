@@ -28,7 +28,7 @@ import {
   type AmbientSource,
   type AmbientState,
 } from "./ambient-context.ts";
-import { isUntrustedPointerTrust, type ContextPointer } from "./context-pointers.ts";
+import { recapNote, type Origin } from "./context-pointers.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { statements } from "./hindsight-collective.ts";
 import { saidLater, WHOLE_MEMORY_CHARS } from "./hindsight-recall.ts";
@@ -424,8 +424,8 @@ export type OwnerBriefingSources = {
     limit?: number;
     sessionId?: string;
   }) => readonly CallEpisodeSummary[];
-  /** The pointer of a recap, which says whose words it can hold. */
-  recapPointer?: (episode: CallEpisodeSummary) => Pick<ContextPointer, "trust"> | undefined;
+  /** The pointer of a recap, which says whose words it can hold and what it draws on. */
+  recapPointer?: (episode: CallEpisodeSummary) => Origin | undefined;
   /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */
   isEpisodeShown?: (sessionId: string, episode: CallEpisodeSummary) => boolean;
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
@@ -900,9 +900,13 @@ export function formatHindsightMemories(
     const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
     const kinds = (isCarried: boolean) => [
       ...new Set(
-        sources?.flatMap(({ kind, ...label }) =>
-          !!label.isCarried !== isCarried || (kind === "memory" && author) ? [] : kind,
-        ),
+        sources?.flatMap(({ kind, ...label }) => {
+          // The author says it already.
+          const isSaid = author && (kind === "memory" || kind === "outside");
+          if (!!label.isCarried !== isCarried || isSaid) return [];
+          if (kind !== "outside") return kind;
+          return isEs ? "palabras de otra persona" : "someone else's words";
+        }),
       ),
     ];
     const read = kinds(false);
@@ -1186,6 +1190,9 @@ type Read = Required<Pick<BriefingCall, "sessionId" | "locale">> & {
   /** Ask remote sources again instead of trusting a recent answer. */
   fresh: boolean;
 };
+
+/** What a fixture says of earlier calls is the owner's own. */
+const SEEDED_RECAP: Origin = { kind: "episode", trust: "owner_memory", sources: [] };
 
 const disabled: Loaded = { outcome: "disabled", items: [] };
 /** Without a lifetime, a copy is only as good as its moment and is read again before it is reused. */
@@ -1520,7 +1527,7 @@ export class LiveContextBriefingBuilder {
       ([source, items]) => `${source}=${included.get(source)?.length ?? 0}/${items.length}`,
     );
 
-    const greetingHint = this.#greeting(call, sections.length > 0);
+    const greetingHint = this.#greeting(call, sections.length > 0, included);
     return {
       included,
       coveredAreas: covered,
@@ -1554,7 +1561,11 @@ export class LiveContextBriefingBuilder {
     };
   }
 
-  #greeting(call: BriefingCall, hasContext: boolean): string | undefined {
+  #greeting(
+    call: BriefingCall,
+    hasContext: boolean,
+    included: OwnerBriefing["included"],
+  ): string | undefined {
     const { locale = "en" } = call;
     const isEs = locale === "es-ES";
     const clock = this.#clock(call);
@@ -1566,10 +1577,10 @@ export class LiveContextBriefingBuilder {
         : `It is ${clock.formatted}. She has not spoken yet—greet her briefly and naturally for the time of day without listing her calendar or tasks.`;
     }
     const age = formatRelativeAge(latestEpisode.endedAt, this.#now(), locale);
+    const [openLoop] = latestEpisode.openLoops;
     // The greeting is an instruction, so nothing that someone else may have written belongs in it.
-    const recap = this.sources.recapPointer?.(latestEpisode);
-    const openLoop =
-      recap && isUntrustedPointerTrust(recap.trust) ? undefined : latestEpisode.openLoops[0];
+    const isOwn = this.#recapPointer(latestEpisode)?.trust === "owner_memory";
+    const isBriefed = included.get("episodes")?.some(({ key }) => key === latestEpisode.episodeId);
     if (isEs) {
       const toneNote =
         latestEpisode.registerArc === "upset"
@@ -1577,7 +1588,11 @@ export class LiveContextBriefingBuilder {
           : latestEpisode.registerArc === "flirting"
             ? " La última llamada fue juguetona y con tonteo."
             : "";
-      const loopHint = openLoop ? ` Hilo pendiente de entonces: ${clean(openLoop, 90)}.` : "";
+      const loopHint = !openLoop
+        ? ""
+        : isOwn
+          ? ` Hilo pendiente de entonces: ${clean(openLoop, 90)}.`
+          : ` De entonces queda algo pendiente${isBriefed ? "; está en tu contexto privado" : ""}.`;
       return `Es ${clock.formatted}. Tu última llamada con Bex fue ${age}.${toneNote}${loopHint} Todavía no ha hablado: no comentes cómo suena su voz ahora mismo; abre breve y cercana dejándole hueco, sin soltar la agenda ni enumerar tareas en el saludo.`;
     }
     const toneNote =
@@ -1586,8 +1601,19 @@ export class LiveContextBriefingBuilder {
         : latestEpisode.registerArc === "flirting"
           ? " The last call was playful and flirty."
           : "";
-    const loopHint = openLoop ? ` Unfinished thread from then: ${clean(openLoop, 90)}.` : "";
+    const loopHint = !openLoop
+      ? ""
+      : isOwn
+        ? ` Unfinished thread from then: ${clean(openLoop, 90)}.`
+        : ` Something from then is still open${isBriefed ? "; it is in your briefing" : ""}.`;
     return `It is ${clock.formatted}. Your last call with Bex was ${age}.${toneNote}${loopHint} She has not spoken yet—do not comment on how she sounds right now; keep your opening brief and warm and leave space for her, without reciting an agenda or listing tasks.`;
+  }
+
+  #recapPointer(episode: CallEpisodeSummary): Origin | undefined {
+    const isSeeded = this.sources.fixture?.seededEpisodes.some(
+      ({ episodeId }) => episodeId === episode.episodeId,
+    );
+    return isSeeded ? SEEDED_RECAP : this.sources.recapPointer?.(episode);
   }
 
   #recentEpisodes(sessionId: string): readonly CallEpisodeSummary[] {
@@ -1608,17 +1634,19 @@ export class LiveContextBriefingBuilder {
     const isShown = this.sources.fixture ? undefined : this.sources.isEpisodeShown;
     return {
       ...found(
-        episodes.flatMap((episode) =>
-          formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
+        episodes.flatMap((episode) => {
+          const recap = this.#recapPointer(episode);
+          const note = recap ? recapNote(recap, locale) : "";
+          return formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
             key: episode.episodeId,
-            text: line.replace(/^- /u, ""),
+            text: line.replace(/^- /u, "") + note,
             label:
               (locale === "es-ES" ? "la llamada de " : "the call from ") +
               describeEpisodeCall(episode, nowMs, locale),
             // Its age is part of the line and changes by itself.
             version: "episode:" + episode.episodeId,
-          })),
-        ),
+          }));
+        }),
       ),
       ...(isShown && {
         isCurrent: () => episodes.every((episode) => isShown(sessionId, episode)),

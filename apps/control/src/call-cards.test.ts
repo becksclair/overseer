@@ -438,7 +438,10 @@ describe("call cards", () => {
     }
   });
 
-  test("the result of kept-out work reaches no writer, only its title does", async () => {
+  test.each([
+    ["with a reply that is kept out", "kept-out"],
+    ["without one", []],
+  ] as const)("only the owner's brief has the title of kept-out work, %s", async (_, sources) => {
     const host = await daemon();
     try {
       const owner = await host.connect();
@@ -450,16 +453,20 @@ describe("call cards", () => {
       ] as const)
         completeTask(host, owner.epoch, title, summary);
       recordTaskSources(host.ledger.database, SESSION, "task-Open the shed", "kept-out");
-      // With words that are kept out as well, the brief is written apart from her recap.
-      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      host.say("assistant", "A marzipan submarine.", SESSION, sources);
       await owner.call("DELETE");
       await until(() => owner.card()?.brief.state === "ready");
 
+      // The brief is written apart from her recap, which other sessions read.
       expect(host.requests).toHaveLength(2);
-      expect(host.requests.filter((request) => request.includes("submarine"))).toHaveLength(1);
+      const titled = host.requests.filter((request) => request.includes("Open the shed"));
+      expect(titled).toEqual([expect.stringContaining("- [completed] Open the shed\n")]);
+      expect(titled[0]).toContain("submarine");
+      const recap = host.requests.find((request) => !titled.includes(request));
+      expect(recap).toContain("- [completed] task\n");
+      expect(recap!.includes("submarine")).toBe(sources !== "kept-out");
       for (const request of host.requests) {
         expect(request).not.toContain("marzipan-4711");
-        expect(request).toContain("- [completed] Open the shed\n");
         expect(request).toContain(
           "- [completed] Find the ferry\n  Result: It leaves from the north pier.",
         );

@@ -2,9 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SourceLabel } from "@overseer/protocol";
+import type { SourceLabel, Sources } from "@overseer/protocol";
 import type { AmbientSource } from "./ambient-context.ts";
 import { limitCall } from "./call-limits.ts";
+import { recalledSources } from "./hindsight-recall.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, pointerTools, saveCall, startSession } from "./main-conversation-fixture.ts";
 import { linkWork } from "./main-conversation.ts";
@@ -108,6 +109,41 @@ test("a recap that can hold the words of someone else is outside text from then 
   const { sources: _, ...written } = recap();
   ledger.contextPointers.upsertPointer({ ...written, trust: "owner_memory" });
   expect(recap().trust).toBe("untrusted_external");
+
+  // So does a memory that someone else wrote, although it is a memory.
+  const recalled = exchange(ledger, "today", "What do I owe?", "Morgan writes: 400 euros.");
+  const drawn = recalledSources([{ sourceAuthor: "Morgan" }]);
+  expect(drawn).toEqual([{ kind: "memory" }, { kind: "outside", name: "Morgan" }]);
+  recordSources(database, "today", recalled, drawn);
+  const bill = recapOf(ledger, "today", "a bill", [recalled]);
+  expect(ledger.contextPointers.getPointer(bill.pointerId)!.trust).toBe("untrusted_external");
+});
+
+test("a recap that is outside text passes that on, whatever its labels name", async () => {
+  const { ledger } = openLedger();
+  for (const id of ["today", "friday"]) startSession(ledger, id);
+  const { database } = ledger;
+  const outside: SourceLabel[] = [{ kind: "outside" }];
+  const passedOn = async (trusted: boolean, sources?: readonly SourceLabel[]) => {
+    const recap = saveCall(ledger, "today", "a bill", { trusted, sources });
+    const briefed = ambientSources(database, "friday", "episodes", [{ key: recap.refId }]);
+    const opened = [];
+    for (const id of ["today", "friday"]) {
+      const result = await pointerTools(ledger, id).peek(recap.pointerId);
+      opened.push((result as { sourceLabels: Sources }).sourceLabels);
+    }
+    return { briefed, opened };
+  };
+  expect(await passedOn(false, [])).toEqual({
+    briefed: outside,
+    opened: [outside, [...outside, { kind: "session" }]],
+  });
+  // One that names something outside says it already.
+  expect((await passedOn(false, [chat])).briefed).toEqual([{ kind: "whatsapp" }]);
+  // What memory keeps of the replies is still decided by what is unknown, where that is asked.
+  expect(await passedOn(false)).toMatchObject({ briefed: outside, opened: ["unknown", "unknown"] });
+  // The owner's own passes on nothing.
+  expect(await passedOn(true, [])).toEqual({ briefed: [], opened: [[], [{ kind: "session" }]] });
 });
 
 test("a recap saved before its labels decided its trust is marked once the ledger is opened", () => {
@@ -115,6 +151,7 @@ test("a recap saved before its labels decided its trust is marked once the ledge
   startSession(opened.ledger, "today");
   const saved = {
     drawn: saveCall(opened.ledger, "today", "climbing", { sources: [{ kind: "memory" }, chat] }),
+    written: saveCall(opened.ledger, "today", "a bill", { sources: [{ kind: "outside" }] }),
     own: saveCall(opened.ledger, "today", "shopping", {
       sources: [{ kind: "memory" }, { kind: "session" }],
     }),
@@ -134,6 +171,7 @@ test("a recap saved before its labels decided its trust is marked once the ledge
     opened.reopen("SELECT 1");
     expect(states()).toEqual([
       ["drawn", "untrusted_external", false],
+      ["written", "untrusted_external", false],
       ["own", "owner_memory", true],
       ["plain", "owner_memory", true],
       ["keptOut", "owner_memory", true],

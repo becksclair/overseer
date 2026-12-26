@@ -308,6 +308,27 @@ describe("changes", () => {
     });
   });
 
+  test("someone else's words behind it are stored so that an older version can read it", () => {
+    const world = open();
+    const outside: SourceLabel[] = [
+      { kind: "outside", name: "Morgan" },
+      { kind: "outside", isCarried: true },
+    ];
+    const objective = world.create(
+      world.asked("Return the lamp.", [{ kind: "memory" }, ...outside]),
+    );
+    expect(objective.plan.sources).toEqual([
+      { kind: "memory" },
+      { kind: "memory", name: "Morgan" },
+      { kind: "memory", name: "someone else", isCarried: true },
+    ]);
+    expect(world.pointer(objective).sources).toEqual([
+      { kind: "memory" },
+      { kind: "outside", name: "Morgan" },
+      { kind: "outside", name: "someone else", isCarried: true },
+    ]);
+  });
+
   test("a text has the turns behind it of the evidence that it cites", () => {
     const world = open();
     const start = world.asked("Follow the return");
