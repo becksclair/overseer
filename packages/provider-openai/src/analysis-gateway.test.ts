@@ -2695,7 +2695,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
   });
 });
 
-test("what she still has to say goes over to a new connection, and is said once", async () => {
+/** A call that goes to Analysis Mode and back, each time on a new connection. */
+function swappingCall() {
   const sockets: FakeSocket[] = [];
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
@@ -2725,6 +2726,11 @@ test("what she still has to say goes over to a new connection, and is said once"
     gateway.setAnalysisMode("sess-say", active, { source: "ui" });
     await connect(active ? "enter" : "exit", swapGeneration);
   };
+  return { sockets, gateway, connect, goToAnalysis };
+}
+
+test("what she still has to say goes over to a new connection, and is said once", async () => {
+  const { sockets, gateway, connect, goToAnalysis } = swappingCall();
   /** The connections on which she was given the words to say, one entry for each time. */
   const saidOn = () =>
     sockets.flatMap((socket, index) =>
@@ -2765,5 +2771,71 @@ test("what she still has to say goes over to a new connection, and is said once"
   await goToAnalysis(false, 4);
   await Bun.sleep(300);
   expect(saidOn()).toEqual([2]);
+  gateway.closeAll();
+});
+
+test("whoever noted a fact hears if it is forgotten before she was sent it", async () => {
+  const { sockets, gateway, connect, goToAnalysis } = swappingCall();
+  await connect();
+  await Bun.sleep(10);
+  const dropped: string[] = [];
+  const note = (key: string, providerSessionId: string) =>
+    gateway.noteWatch({
+      voiceSessionId: "sess-say",
+      providerSessionId,
+      key,
+      brief: `Card ${key} is open.`,
+      bare: true,
+      onDropped: () => dropped.push(key),
+    });
+  expect(note("given", "live_1")).toBeTrue();
+  const given = () => sockets[0]!.sent.find(({ content }) => content === "Card given is open.");
+  await until(() => given() !== undefined);
+  sockets[0]!.emit({ type: "session.thinking.appended", client_event_id: given()!.event_id });
+  await goToAnalysis(true, 1);
+  for (const key of ["pushed", "replaced", "replaced"]) note(key, "live_2");
+  for (let other = 0; other < 15; other++) note(`other ${other}`, "live_2");
+  // What she was sent before is history, and one with a newer note is not missing.
+  expect(dropped).toEqual(["pushed"]);
+  gateway.forgetConversation("sess-say");
+  expect(dropped.slice(1)).toEqual([
+    "replaced",
+    ...Array.from({ length: 15 }, (_, other) => `other ${other}`),
+  ]);
+  gateway.closeAll();
+});
+
+test("what waits out Analysis Mode is dropped if it may not be told any more by then", async () => {
+  const { sockets, gateway, connect, goToAnalysis } = swappingCall();
+  await connect();
+  await Bun.sleep(10);
+  await goToAnalysis(true, 1);
+  let isSecret = false;
+  const note = (key: string, brief: string, more: object = {}) =>
+    gateway.noteWatch({
+      voiceSessionId: "sess-say",
+      providerSessionId: "live_2",
+      key,
+      brief,
+      bare: true,
+      ...more,
+    });
+  const isCurrent = () => !isSecret;
+  expect(note("card:1", "A card to Nora is open.", { isCurrent })).toBeTrue();
+  expect(
+    note("card:3", "The one to Nora came to nothing.", {
+      isCurrent,
+      toSay: () => "The message to Nora was not sent.",
+    }),
+  ).toBeTrue();
+  expect(note("card:2", "Another card is open.")).toBeTrue();
+  isSecret = true;
+  await goToAnalysis(false, 2);
+  const sent = () => JSON.stringify(sockets.map((socket) => socket.sent));
+  await until(() => sent().includes("Another card is open."));
+  // What she is to say aloud is tried every tenth of a second.
+  await Bun.sleep(250);
+  expect(sent()).not.toContain("Nora");
+  expect(gateway.reachOf("sess-say", "card:1")).toBeUndefined();
   gateway.closeAll();
 });

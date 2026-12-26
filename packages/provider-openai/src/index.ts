@@ -221,6 +221,10 @@ const COMPACTION_RATIO = 0.9;
 /** The most a call can hold at its start: instructions and earlier dialogue. */
 const STARTUP_TOKENS = 16_384 + 8_192;
 const MAX_DIALOGUE_TURNS = 12;
+/** Updates that can wait to be spoken. For the oldest beyond that, its sender finds another way. */
+const MAX_IDLE_NUDGES = 8;
+/** A longer update keeps its start and its end, and says what is missing in between. */
+const MAX_NUDGE_PARTS = 8;
 /** Room for a source prefix on the broker's 200-character subject id. */
 const MAX_WATCH_KEY_CHARS = 256;
 /** Watched things whose latest update is kept for the call. */
@@ -1008,6 +1012,9 @@ type WatchFact = {
   isTakenIn?: boolean;
   /** She was given it to say. "heard" once a judge found it in what she said. */
   said?: "unsure" | "heard";
+  /** Whether she may still be given it. Asked right before each time. */
+  isCurrent?: () => boolean;
+  onDropped?: () => void;
 };
 /**
  * For a new connection, which has been given none of them. It names its appends from the start
@@ -1019,6 +1026,8 @@ function forNewConnection(facts: ReadonlyMap<string, WatchFact>): Map<string, Wa
     kept.set(key, { ...fact, append: undefined, takenAt: undefined });
   return kept;
 }
+/** She was not sent it yet. */
+const isWaiting = ({ givenAt, append }: WatchFact) => givenAt === undefined && !append;
 /** When somebody spoke, on the clock of the connection. */
 type Spoken = Pick<OpenTurn, "startMs" | "endMs">;
 const areOver = (one: Spoken, other: Spoken) =>
@@ -1508,6 +1517,9 @@ type ActiveCall = {
     words: () => string;
     sources: Sources;
     onSent?: () => void;
+    onDropped?: () => void;
+    /** She has this many parts of it on that connection, and the next one did not go out. */
+    begun?: { on: object; words: string; sent: number } | undefined;
   }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
@@ -1961,6 +1973,29 @@ function splitBrief(brief: string, maxBytes: number): string[] {
     parts.push(...pieces.map((piece) => label + piece));
   }
   return [...parts, part];
+}
+
+/**
+ * The appends that carry a watch update, in order. Only the last is spoken. The earlier ones are
+ * silent, and the last says that they are its beginning, and how much of it is left out.
+ */
+function nudgeAppends(update: string, prompts: OpenAiLivePrompts) {
+  const { watchIdleNudgeHeader: header, watchFooter } = prompts;
+  const whole = update.replace(/>{3,}/gu, ">");
+  const split = (missing = 0) => {
+    const wrapping = Math.max(byteLength(header(1, 999)), byteLength(header(999, 999, missing)));
+    return splitBrief(whole, MAX_APPEND_CHARS - wrapping - byteLength(watchFooter));
+  };
+  let parts = split();
+  let leftOut = 0;
+  if (parts.length > MAX_NUDGE_PARTS) {
+    parts = split(whole.length);
+    const between = parts.splice(MAX_NUDGE_PARTS - 1, parts.length - MAX_NUDGE_PARTS);
+    leftOut = between.join("").length;
+  }
+  return parts.map(
+    (text, index, { length }) => `${header(index + 1, length, leftOut)}${text}${watchFooter}`,
+  );
 }
 
 /** Quotes the start of untrusted text. Its size is fixed, so a label leaves room for its report. */
@@ -3700,6 +3735,7 @@ export class OpenAiLiveGateway {
    * what is minor. Of each kind the newer goes ahead of the older. A passing one is over by then.
    */
   private restatedUpdates(call: ActiveCall): string {
+    this.dropOutdated(call);
     const prompts = openAiPrompts(call.locale);
     const facts = [...call.watchFacts.values()].filter(
       ({ standing, isPassing }) => !standing && !isPassing,
@@ -9034,11 +9070,14 @@ export class OpenAiLiveGateway {
     of: Pick<ActiveCall, "watchFacts" | "watchPending" | "watchDropped">,
   ): void {
     for (const [key, { bare }] of of.watchDropped) if (bare) of.watchDropped.delete(key);
-    for (const [key, { bare }] of of.watchFacts)
-      if (bare) {
-        of.watchFacts.delete(key);
-        of.watchPending.delete(key);
-      }
+    for (const [key, { bare }] of of.watchFacts) if (bare) this.dropFact(of, key);
+  }
+
+  private dropFact(of: Pick<ActiveCall, "watchFacts" | "watchPending">, key: string): void {
+    const fact = of.watchFacts.get(key);
+    of.watchFacts.delete(key);
+    of.watchPending.delete(key);
+    if (fact && isWaiting(fact)) fact.onDropped?.();
   }
 
   /**
@@ -9128,7 +9167,7 @@ export class OpenAiLiveGateway {
     const isAckDue = Date.now() < (call.ackDueUntil ?? 0);
     if (!isAway && !isAckDue && !this.isOwnerSpeaking(call)) {
       const { toSay } = fact;
-      const content = toSay();
+      const content = fact.isCurrent?.() === false ? undefined : toSay();
       const isSent = content && this.append(call, "commentary", undefined, content, fact.sources);
       if (isSent) {
         fact.said = "unsure";
@@ -9151,6 +9190,8 @@ export class OpenAiLiveGateway {
    * about what is happening: it goes as it is, with no word on what to do with it. `toSay` is for
    * one she should not keep to herself: she has it silently at once, and is given this once they
    * are not speaking. `isMinor` ones have a limit of their own, so that they push out nothing else.
+   * One that waits, as in Analysis Mode, is dropped if it is not `isCurrent` once it could go out.
+   * `onDropped` is told if newer ones or a Reset take one away that was never sent to her.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -9165,6 +9206,8 @@ export class OpenAiLiveGateway {
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
+    isCurrent?: () => boolean;
+    onDropped?: () => void;
   }): boolean {
     const live = this.calls.get(input.voiceSessionId);
     // Between two connections of a call, it is kept for the next one.
@@ -9188,6 +9231,8 @@ export class OpenAiLiveGateway {
       ...(input.toSay && { toSay: input.toSay }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
       ...(input.isPassing && { isPassing: true }),
+      ...(input.isCurrent && { isCurrent: input.isCurrent }),
+      ...(input.onDropped && { onDropped: input.onDropped }),
     });
     for (;;) {
       // What she still has to say is no history, so it takes no room there and is not pushed out.
@@ -9202,8 +9247,7 @@ export class OpenAiLiveGateway {
         const { bare, thisConnectionOnly } = gone;
         call.watchDropped.set(oldest, { bare, thisConnectionOnly });
       }
-      call.watchFacts.delete(oldest);
-      call.watchPending.delete(oldest);
+      this.dropFact(call, oldest);
     }
     call.watchPending.add(key);
     if (live) this.flushWatch(live);
@@ -9216,7 +9260,8 @@ export class OpenAiLiveGateway {
     const fact = (live ?? this.leftOver.get(voiceSessionId))?.watchFacts.get(key);
     if (!fact) return;
     const line = live?.connected ? {} : { isDown: true as const };
-    if (fact.givenAt === undefined) return { ...line, state: fact.append ? "sent" : "waiting" };
+    if (isWaiting(fact)) return { ...line, state: "waiting" };
+    if (fact.givenAt === undefined) return { ...line, state: "sent" };
     const said = fact.toSay ? "not_yet" : fact.said;
     return { ...line, state: "given", at: fact.givenAt, ...(said && { said }) };
   }
@@ -10387,10 +10432,24 @@ export class OpenAiLiveGateway {
     return told;
   }
 
-  /** Drop updates about `key` that have not reached the voice model yet: a newer one is here. */
+  /**
+   * Drop updates about `key` that have not reached the voice model yet: a newer one is here. One of
+   * which she has a part on this connection is finished first.
+   */
   private supersedeWatch(call: Pick<ActiveCall, "watchPending" | "idleNudges">, key: string): void {
     call.watchPending.delete(key);
-    call.idleNudges = call.idleNudges.filter((nudge) => nudge.key !== key);
+    call.idleNudges = call.idleNudges.filter(
+      (nudge) => nudge.key !== key || nudge.begun?.on === call,
+    );
+  }
+
+  /** Forget what waits and may not be told any more. */
+  private dropOutdated(call: ActiveCall): void {
+    for (const key of call.watchPending)
+      if (call.watchFacts.get(key)?.isCurrent?.() === false) {
+        call.watchPending.delete(key);
+        call.watchFacts.delete(key);
+      }
   }
 
   /**
@@ -10446,6 +10505,7 @@ export class OpenAiLiveGateway {
     call.watchTimer = undefined;
     if (call.closed || call.analysis || call.privateExit || call.watchPending.size === 0) return;
     const ackDue = call.ackDueUntil !== undefined && Date.now() < call.ackDueUntil;
+    if (!ackDue) this.dropOutdated(call);
     if (!ackDue && this.restateTakenIn(call)) {
       const prompts = openAiPrompts(call.locale);
       for (const key of call.watchPending) {
@@ -10499,20 +10559,28 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     /** Called once she was given it to say. */
     onSent?: () => void;
+    /** Newer updates took its place in the queue, so she will not say it though it still holds. */
+    onDropped?: () => void;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const { content, onSent } = input;
+    const { content, onSent, onDropped } = input;
     const words = () => trimmed(typeof content === "string" ? content : content());
     if (!words()) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
-    while (call.idleNudges.length >= 8) call.idleNudges.shift();
-    call.idleNudges.push({ key, words, sources: input.sources ?? "unknown", onSent });
+    call.idleNudges.push({ key, words, sources: input.sources ?? "unknown", onSent, onDropped });
+    if (call.idleNudges.length > MAX_IDLE_NUDGES)
+      call.idleNudges = call.idleNudges.filter((nudge) => nudge.words());
+    const dropped = call.idleNudges
+      .filter(({ begun }) => begun?.on !== call)
+      .slice(0, Math.max(0, call.idleNudges.length - MAX_IDLE_NUDGES));
+    call.idleNudges = call.idleNudges.filter((nudge) => !dropped.includes(nudge));
     this.scheduleIdleNudge(call);
+    for (const nudge of dropped) nudge.onDropped?.();
     return true;
   }
 
@@ -10572,11 +10640,22 @@ export class OpenAiLiveGateway {
     while (call.idleNudges.length && !(words = call.idleNudges[0]!.words()))
       call.idleNudges.shift();
     if (!words) return;
-    const { sources } = call.idleNudges[0]!;
-    const { watchIdleNudgeHeader, watchFooter } = openAiPrompts(call.locale);
-    const update = words.slice(0, 800).replace(/>{3,}/gu, ">");
-    const text = `${watchIdleNudgeHeader}${update}${watchFooter}`;
-    if (!this.append(call, "commentary", undefined, text, sources)) {
+    const nudge = call.idleNudges[0]!;
+    const appends = nudgeAppends(words, openAiPrompts(call.locale));
+    // After a failure it goes on from there. What reads otherwise by then begins again.
+    const { begun } = nudge;
+    let sent = begun?.on === call && begun.words === words ? begun.sent : 0;
+    const sendNext = () =>
+      this.append(
+        call,
+        sent < appends.length - 1 ? "thinking" : "commentary",
+        undefined,
+        appends[sent]!,
+        nudge.sources,
+      );
+    while (sent < appends.length && sendNext()) sent++;
+    if (sent < appends.length) {
+      nudge.begun = sent ? { on: call, words, sent } : undefined;
       // Back off instead of retrying a failing sideband in a zero-delay loop.
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;

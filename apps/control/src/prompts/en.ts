@@ -57,12 +57,12 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /**
    * State of an approval card, for a voice model that cannot see it. Every device of the owner with
-   * the app open shows it, or `onlyHere` just the one that asked, because of a secret. `toSay`:
-   * worded for her to say once they are not speaking, when what the owner approved did not come
-   * about. With "new card", another one for the same is up by then.
+   * the app open shows it, or because of a secret just the one that asked. `keptTo` says whether
+   * the call is on that one. `toSay`: worded for her to say once they are not speaking, when what
+   * the owner approved did not come about. With "new card", another one for the same is up by then.
    */
   readonly approvalCardBrief: (
-    change: PluginApprovalChange & { onlyHere?: boolean },
+    change: PluginApprovalChange & { keptTo?: "this device" | "another device" },
     toSay?: "no card" | "new card",
   ) => string;
   /** What came of a request from the chat. Without `request` its words are private. */
@@ -340,7 +340,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, to, state, earlier, onlyHere } = change;
+      const { sendsMessage, to, state, earlier, keptTo } = change;
       const subject = sendsMessage
         ? `the message ${to ? `to ${name} ` : ""}through ${plugin}`
         : `the ${plugin} action ${name}`;
@@ -348,6 +348,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       const tapped = `if they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap`;
       const unseen = ` This card showed them nothing of this: ${tapped}.`;
       const once = `A card takes one tap and then closes, so another tap on this card does nothing: ${tapped}.`;
+      // A spoken "I tapped it" must not outweigh what she would have been told.
+      const saysTapped = `even if they say that they tapped ${sendsMessage ? "Send" : "it"}`;
+      const none = `An approval would have reached you as a note like this one, and none has, ${saysTapped}.`;
       const unsure = "nobody knows whether that went through";
       const became =
         earlier &&
@@ -365,16 +368,17 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? ", so this one can be a repeat" : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " A new card is up, not answered yet." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
+        ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
         : "";
       // What she is to say comes after the same note without it, which has all of this.
       const rest = (more: string) => say || `${unseen} ${more}`;
-      // She needs this one again there, since she then speaks of what could be done.
-      const twice = " It is not tried again by itself: it could happen twice.";
+      // She may remember only this note, so it says for itself what can and cannot repeat it. The
+      // one that she is to say has it as well, since she then speaks of what could be done.
+      const repeats = ` Only a new card could ${sendsMessage ? "send" : "do"} it ${canBeRepeat(change) ? "again" : "twice"}, not a tap on this card.`;
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before}${before && " You hear at once of an answer to this one, so a tap they speak of was on an earlier card."}`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, because of a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before} You hear at once of an answer to this one${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${sendsMessage ? "sent" : "done"}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -385,13 +389,13 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The owner approved it and the plugin answered with an error: ${subject}.${before}${rest("What the plugin said is in the task's result.")}`;
         case "unreadable":
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${twice}${say || unseen}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, though the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${repeats}${say || unseen}`;
         case "declined":
           return `The owner declined the card with ${subject}. ${nothing}.${before}`;
         case "unanswered":
-          return `The card with ${subject} closed without an answer. ${nothing}.${before}`;
+          return `The card with ${subject} closed without an answer. ${nothing}. ${none}${before}`;
         default:
-          return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}.${before}`;
+          return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}. ${none}${before}`;
       }
     }),
   typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {

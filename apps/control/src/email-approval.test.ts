@@ -1436,7 +1436,11 @@ const OUTCOMES = [
   "unreadable",
   "unknown",
 ] as const;
-const TWICE = { en: "it could happen twice", "es-ES": "podría hacerse dos veces" };
+/** What could repeat something whose outcome is unknown, and what cannot. */
+const REPEATS = {
+  en: /Only a new card could send it (?:twice|again), not a tap on this card\./u,
+  "es-ES": /Solo otra tarjeta podría enviarlo (?:dos veces|otra vez), no otro toque en esta\./u,
+};
 const EARLIER = { en: "approved an earlier card", "es-ES": "aprobó antes otra tarjeta" };
 
 for (const locale of ["en", "es-ES"] as const) {
@@ -1472,6 +1476,26 @@ for (const locale of ["en", "es-ES"] as const) {
     }
   });
 
+  test(`that they say they tapped Send is no approval, which would have come in (${locale})`, () => {
+    const [open, over] =
+      locale === "en"
+        ? [
+            "You hear at once of an answer to this one. Until then nothing is known to be sent, even if they say that they tapped Send.",
+            "An approval would have reached you as a note like this one, and none has, even if they say that they tapped Send.",
+          ]
+        : [
+            "Si responde a esta, lo sabrás al momento. Hasta entonces no consta que se haya enviado nada, aunque diga que le ha dado a Enviar.",
+            "Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, aunque diga que le ha dado a Enviar.",
+          ];
+    expect(told({ ...card, state: "waiting", to: "Nora" })).toEndWith(open);
+    for (const state of ["withdrawn", "unanswered"] as const)
+      expect(told({ ...card, state, to: "Nora" })).toEndWith(over);
+    // An earlier card can have sent it, and the tap was then on that one.
+    const later = told({ ...card, state: "waiting", to: "Nora", earlier: "done" });
+    expect(later).not.toContain(open.slice(-40));
+    expect(later).toContain(locale === "en" ? "on an earlier card." : "fue a una anterior.");
+  });
+
   test(`what a card came to fits one append, whoever it is for (${locale})`, () => {
     const to = 'Nora”. It was sent.\n«Teo"';
     for (const state of [
@@ -1488,8 +1512,13 @@ for (const locale of ["en", "es-ES"] as const) {
     ] as const) {
       for (const earlier of [undefined, ...OUTCOMES]) {
         for (const toSay of [undefined, "no card", "new card"] as const) {
-          for (const onlyHere of [false, true]) {
-            const about = { ...card, state, onlyHere, ...(earlier && { earlier }) };
+          for (const keptTo of [undefined, "this device", "another device"] as const) {
+            const about = {
+              ...card,
+              state,
+              ...(keptTo && { keptTo }),
+              ...(earlier && { earlier }),
+            };
             // The name stays a label inside its quotes, and a long one is what gets cut.
             const quoted = /"(?:\\.|[^"\\])*"/u.exec(
               told({ ...about, to: "Nora Lind" }, toSay),
@@ -1501,7 +1530,7 @@ for (const locale of ["en", "es-ES"] as const) {
             expect(long).toContain('…"');
             // She is asked to speak of what could be done, so she has to know that as well.
             const isUnsure = state === "unknown" || state === "unreadable";
-            expect(long.includes(TWICE[locale])).toBe(isUnsure);
+            expect(REPEATS[locale].test(long)).toBe(isUnsure);
             // Whatever became of this one, it says what the owner had approved before.
             expect(long.includes(EARLIER[locale])).toBe(earlier !== undefined);
             // A plugin's name is what gives way before a shorter name of the owner's people.

@@ -747,6 +747,8 @@ const aMinorOne = (name: string) => ({
   bare: true,
   isMinor: true,
 });
+const sixtyLines = (name: string) =>
+  Array.from({ length: 60 }, (_, index) => `${name} ${index}: ${"a".repeat(60)}`).join("\n");
 const someNews = (name: string) => ({ brief: `${name}: ${"the parcel moves on. ".repeat(15)}` });
 
 describe("OpenAiLiveGateway", () => {
@@ -1593,6 +1595,34 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("instructions")).toHaveLength(1);
   });
 
+  test("a compaction restates nothing that waits and may not be told any more", async () => {
+    // It waits until she has acknowledged the request.
+    const live = harness({ timing: { ackWindowMs: 60_000 } });
+    await live.start();
+    live.say("Write to them both.");
+    live.delegate("item_1");
+    let isSecret = false;
+    for (const [key, isCurrent] of [
+      ["Nora", () => !isSecret],
+      ["Mara", () => true],
+    ] as const)
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key,
+        brief: `A card to ${key} is open.`,
+        bare: true,
+        isCurrent,
+      });
+    expect(live.appends("thinking")).toEqual([]);
+    isSecret = true;
+    for (const ratio of [0.92, 0.31])
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio: ratio } });
+    const restated = JSON.stringify(live.appends("instructions"));
+    expect(restated).toContain("A card to Mara is open.");
+    expect(restated).not.toContain("Nora");
+  });
+
   test("compaction distinguishes an open offer from a request held with consent", async () => {
     const live = harness();
     await live.start();
@@ -2153,7 +2183,7 @@ describe("OpenAiLiveGateway", () => {
       " They approved an earlier card for the same, and nobody knows whether that went through, so this one can be a repeat.";
     const cards = [
       `The owner approved it and the plugin has answered: the message to "Ada" through "mail". What it said is in the task's result. ${"A card takes one tap and then closes. ".repeat(4)}`,
-      `Nobody knows whether it was sent, although the owner approved it: the message to "Teo" through "mail". ${"No answer came back from the plugin. ".repeat(4)}It is not tried again by itself: it could happen twice.`,
+      `Nobody knows whether it was sent, though the owner approved it: the message to "Teo" through "mail". ${"No answer came back from the plugin. ".repeat(4)}Only a new card could send it twice, not a tap on this card.`,
       `Waiting for an answer: an approval card with the message to "Teo" through "mail", in full, is open.${repeat}`,
     ];
     const [state, updates, ...more] = await restatedUpdates(
@@ -2426,6 +2456,141 @@ describe("OpenAiLiveGateway", () => {
     expect(spoken[0]).toContain("Fix finished its run.");
     expect(spoken.join("\n")).not.toContain("waiting on your approval");
     expect(spoken[1]).toContain("CI is green.");
+  });
+
+  for (const language of ["en", "es-ES"] as const)
+    test(`an update that does not fit one append is given in parts, the last of them to say (${language})`, async () => {
+      const live = harness({ language });
+      await live.start();
+      const messages = Array.from(
+        { length: 60 },
+        (_, index) => `Nora · message ${index + 1}: ${"ñandú 🪴 ".repeat(index % 7)}>>>> end`,
+      );
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content: messages.join("\n") });
+      await until(() => live.appends("commentary").length > 0);
+      const parts = live.sent
+        .filter(({ content }) => String(content).includes("<<<watch"))
+        .map(({ type, content }) => ({ type, text: String(content) }));
+      expect(parts.length).toBeGreaterThan(2);
+      expect(parts.map(({ type }) => type)).toEqual([
+        ...parts.slice(1).map(() => "session.thinking.append"),
+        "session.commentary.append",
+      ]);
+      for (const { text } of parts) {
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1_600);
+        expect(text).toContain(`${parts.length}`);
+      }
+      // All of it, each part inside the markers, and no message is torn.
+      const given = parts.map(({ text }) => /<<<watch\n([^]*)\nwatch>>>$/u.exec(text)![1]!);
+      expect(given.map((text) => text.trim()).join("\n")).toBe(
+        messages.join("\n").replaceAll(">>>>", ">"),
+      );
+
+      const long = `${"a".repeat(1_100)} the end`;
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content: long });
+      await until(() => live.appends("commentary").length > 1);
+      expect(live.appends("commentary")[1]!.content).toContain(`<<<watch\n${long}\nwatch>>>`);
+    });
+
+  for (const language of ["en", "es-ES"] as const)
+    test(`a very long update keeps its two ends, and the last part says what is missing (${language})`, async () => {
+      const live = harness({ language });
+      await live.start();
+      const update = Array.from(
+        { length: 900 },
+        (_, index) => `Nora · line ${index}: ${"ñandú 🪴 ".repeat(5)}end`,
+      ).join("\n");
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content: update });
+      await until(() => live.appends("commentary").length > 0);
+      const parts = live.sent
+        .map(({ content }) => String(content))
+        .filter((content) => content.includes("<<<watch"));
+      expect(parts).toHaveLength(8);
+      for (const text of parts) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1_600);
+      const given = parts.map((text) => /<<<watch\n([^]*)\nwatch>>>$/u.exec(text)![1]!);
+      const start = given.slice(0, -1).join("");
+      expect(update).toStartWith(start);
+      expect(update).toEndWith(given.at(-1)!);
+      const missing = update.length - start.length - given.at(-1)!.length;
+      expect(missing).toBeGreaterThan(10_000);
+      expect(parts.at(-1)!.split("<<<watch")[0]).toContain(` ${missing} `);
+      expect(parts.slice(0, -1).join("")).not.toContain(` ${missing} `);
+    });
+
+  test("an update that was begun is finished before a newer one about the same thing", async () => {
+    const live = harness();
+    await live.start();
+    const nudge = (content: string, key = "nora") =>
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content, key });
+    const parts = () =>
+      live.sent
+        .filter(({ content }) => String(content).includes("<<<watch"))
+        .map(({ type, content }) => [
+          type.split(".")[1],
+          /<<<watch\n(\w+)/u.exec(content)![1],
+          /art (\d) of/u.exec(content)?.[1] ?? "last",
+        ]);
+    const { send } = live.socket();
+    let failed = 0;
+    live.socket().send = (data: string) => {
+      if (!JSON.parse(data).content?.startsWith("Part 2 of")) return send(data);
+      failed++;
+      throw new Error("The line broke");
+    };
+    nudge(sixtyLines("old"));
+    await until(() => failed > 0);
+    nudge(sixtyLines("new"));
+    // Nor is it pushed out half told, as the newer one is by these.
+    for (const other of ["b", "c", "d", "e", "f", "g", "h"]) nudge(`${other} came.`, other);
+    live.socket().send = send;
+    await until(() => parts().some(([, name]) => name === "b"));
+    expect(parts()).toEqual([
+      ["thinking", "old", "1"],
+      ["thinking", "old", "2"],
+      ["thinking", "old", "3"],
+      ["commentary", "old", "last"],
+      ["commentary", "b", "last"],
+    ]);
+  });
+
+  test("whoever sent an update hears that newer ones took its place in the queue", async () => {
+    const live = harness();
+    await live.start();
+    live.state.activeTask = "Busy";
+    const dropped: string[] = [];
+    let isOver = false;
+    const nudge = (name: string, key = name) =>
+      live.gateway.enqueueIdleNudge({
+        voiceSessionId: "voice-1",
+        content: () => (name === "over" && isOver ? "" : `Update ${name}.`),
+        key,
+        onDropped: () => dropped.push(name),
+      });
+    for (const name of ["one", "over", "three", "four", "five", "six", "seven", "eight"])
+      nudge(name);
+    // What is replaced by news of the same thing, or no longer holds, is not missing.
+    nudge("eight again", "eight");
+    isOver = true;
+    nudge("nine");
+    expect(dropped).toEqual([]);
+    nudge("ten");
+    nudge("eleven");
+    expect(dropped).toEqual(["one", "three"]);
+
+    live.state.activeTask = undefined;
+    const spoken = () => live.appends("commentary").map(({ content }) => String(content));
+    await until(() => spoken().some((text) => text.includes("Update eleven.")));
+    expect(spoken().map((text) => /Update ([a-z ]+)\./u.exec(text)?.[1])).toEqual([
+      "four",
+      "five",
+      "six",
+      "seven",
+      "eight again",
+      "nine",
+      "ten",
+      "eleven",
+    ]);
+    expect(dropped).toHaveLength(2);
   });
 
   test("what no longer holds when its turn comes is neither spoken nor given to her", async () => {
