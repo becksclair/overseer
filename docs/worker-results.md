@@ -370,10 +370,11 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   since the interruption, with the same omissions and sources as chat history. If the separate
   chat received the report after the job ended, she knows she may have told the owner there.
 - **An answer while a result waits.** Before a writing turn, the job judge checks any new visible
-  answers to typed requests after the result arrived. Only if they clearly convey every outstanding
-  outcome does the job go straight to the quiet unread inbox. Decisions and failures, including a
-  worker's failure on a completed job, skip this check. In doubt or on an error, she still
-  gets the writing turn. The check leaves the operator free for another request or a call.
+  answers to typed requests after the result arrived, across the owner's devices in the same
+  conversation. Only if they clearly convey every outstanding outcome does the job go straight to
+  the quiet unread inbox. Decisions and failures, including a worker's failure on a completed job,
+  skip this check. In doubt or on an error, she still gets the writing turn. The check leaves the
+  operator free for another request or a call.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one
