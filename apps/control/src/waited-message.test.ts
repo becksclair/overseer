@@ -115,7 +115,18 @@ test("a result of a call in the same session counts once as well", () => {
   at("14:05");
   delegated(MAC, "here", "Where is the ladder?", "In the shed.");
   say(MAC, "here", "It is in the shed.");
-  expect(wait()).toContain("When they wrote it, your last reply here was not finished yet.");
+  // Or was that something else, and the result was only written?
+  expect(wait()).toContain("When they wrote it, at least your last reply here was not finished");
+  delegated(MAC, "here", "And the brushes?", "In the garage.");
+  expect(wait()).toContain("When they wrote it, about your last 2 replies here were not finished");
+});
+
+test("a result of a call in the same session is counted exactly if nothing was spoken there", () => {
+  const wait = type();
+  at("14:05");
+  delegated(MAC, "here", "Where is the ladder?", "In the shed.");
+  say(MAC, "earlier", "Shall I write that down?");
+  expect(wait()).toContain("When they wrote it, your last reply here and at least your last reply");
 });
 
 test("words that are not shown and followed the message leave their sign", () => {

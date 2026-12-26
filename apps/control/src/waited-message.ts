@@ -43,11 +43,13 @@ const answeredHere = (database: Database, sessionId: string, asked: number) => {
   return new Set(replies.flatMap((reply) => (cleared.hides(reply) ? [] : [reply.task])));
 };
 
+const NONE_ELSEWHERE = { count: 0, isExact: true, isExactHere: true };
 /**
  * How many replies this thread is told of came since then, on calls and on other devices. The result
  * of a request from a call can be written and spoken, so of each call the larger number counts, and
  * of one here only what is more than the results that count here already. Nothing says which words
- * told which result, so a count with a call in it is not `isExact`.
+ * told which result, so a count with a call in it is not `isExact`. Nor is that of the results here
+ * once anything was spoken on their call, as that can have been something else.
  */
 function countElsewhere(
   database: Database,
@@ -56,7 +58,7 @@ function countElsewhere(
   here: ReadonlySet<string>,
 ) {
   const conversationId = conversationOf(database, readerId);
-  if (conversationId === undefined) return { count: 0, isExact: true };
+  if (conversationId === undefined) return NONE_ELSEWHERE;
   const replies = database
     .query<
       { sessionId: string; sequence: number; eventId: string; at: string; task: string | null },
@@ -108,7 +110,13 @@ function countElsewhere(
       count + (isHere ? Math.max(0, spoken - written.size) : Math.max(spoken, written.size)),
     0,
   );
-  return { count: typed.size + onCalls, isExact: onCalls === 0 };
+  return {
+    count: typed.size + onCalls,
+    isExact: onCalls === 0,
+    isExactHere: [...calls.values()].every(
+      ({ isHere, spoken, written }) => !isHere || spoken === 0 || written.size === 0,
+    ),
+  };
 }
 
 const last = (count: number, isExact = true) =>
@@ -133,12 +141,12 @@ export function describeWait(
   const here = answered.size;
   const elsewhere = withElsewhere
     ? countElsewhere(database, sessionId, createdAt, answered)
-    : { count: 0, isExact: true };
+    : NONE_ELSEWHERE;
   const hidden = hiddenAfterRequest(database, { sessionId, taskId });
   const count = here + elsewhere.count;
   if (count === 0 && hidden.length === 0) return;
   const replies = [
-    here > 0 && `${last(here)} here`,
+    here > 0 && `${last(here, elsewhere.isExactHere)} here`,
     elsewhere.count > 0 &&
       `${last(elsewhere.count, elsewhere.isExact)} on a call or another device`,
   ];
