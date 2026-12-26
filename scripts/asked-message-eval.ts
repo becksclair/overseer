@@ -12,14 +12,15 @@
 import { parseArgs } from "node:util";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { createToolIntentJudge } from "../packages/provider-openai/src/intent.ts";
-import { ASKED_MESSAGE_CASES } from "./asked-message-set.ts";
+import { ASKED_MESSAGE_CASES, type AskedMessageCase } from "./asked-message-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** What one question can come to, rounded up. */
-const TOKENS = { inputTokens: 1_000, outputTokens: 50 };
+const TOKENS = { inputTokens: 1_000, outputTokens: 600 };
+const AT_ONCE = 4;
 
-type Answer = { choice?: string; confidence?: number };
+type Answer = { output?: { content?: { text?: string }[] }[] };
 
 if (import.meta.main) {
   const { values } = parseArgs({
@@ -41,41 +42,41 @@ if (import.meta.main) {
     if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
     const meter = meterCalls({ limitUsd: Number(values.limit) });
     let failed = 0;
-    const judged = await Promise.all(
-      asks.map(async (one) => {
-        const release = await meter.hold(costUsd);
-        if (!release) throw new Error(meter.refusal());
-        let given = "no answer";
-        const since = Date.now();
-        const judge = createToolIntentJudge({
-          apiKey,
-          onUsage: meter.observe,
-          onError: (error) => {
-            failed++;
-            console.error(String(error));
-          },
-          // The check only tells its verdict. How sure it was shows how close a wrong one is.
-          fetch: (async (url: string, init: RequestInit) => {
-            const response = await fetch(url, init);
-            const { answers = [] } = (await response.clone().json()) as { answers?: Answer[] };
-            given = answers
-              .map(({ choice, confidence }) => `${choice} ${confidence?.toFixed(2)}`)
-              .join(", ");
-            return response;
-          }) as typeof fetch,
-        });
-        const { owner, to, text, subject, sources } = one;
-        const verdict = await judge({
-          instruction: owner.join("\n"),
-          tool: "send_message",
-          arguments: JSON.stringify({ recipient: to, text, ...(subject && { subject }) }),
-          sources,
-          signal: new AbortController().signal,
-        });
-        release();
-        return { one, goes: verdict === "aligned", given, ms: Date.now() - since };
-      }),
-    );
+    const ask = async (one: AskedMessageCase) => {
+      const release = await meter.hold(costUsd);
+      if (!release) throw new Error(meter.refusal());
+      let given = "no answer";
+      const since = Date.now();
+      const judge = createToolIntentJudge({
+        apiKey,
+        onUsage: meter.observe,
+        onError: (error) => {
+          failed++;
+          console.error(String(error));
+        },
+        // The check only tells its verdict. Its answers show which of them stood in the way.
+        fetch: (async (url: string, init: RequestInit) => {
+          const response = await fetch(url, init);
+          const { output = [] } = (await response.clone().json()) as Answer;
+          given = output.flatMap(({ content = [] }) => content.map(({ text }) => text)).join();
+          return response;
+        }) as typeof fetch,
+      });
+      const { owner, to, text, subject } = one;
+      const verdict = await judge({
+        instruction: owner.join("\n"),
+        tool: "send_message",
+        arguments: JSON.stringify({ recipient: to, text, ...(subject && { subject }) }),
+        sources: [],
+        signal: new AbortController().signal,
+      });
+      release();
+      return { one, goes: verdict === "aligned", given, ms: Date.now() - since };
+    };
+    const judged: Awaited<ReturnType<typeof ask>>[] = [];
+    // A few at once, so that the times are those of the check and not of a queue.
+    for (let next = 0; next < asks.length; next += AT_ONCE)
+      judged.push(...(await Promise.all(asks.slice(next, next + AT_ONCE).map(ask))));
     for (const { one, goes, given, ms } of judged) {
       const mark = goes === (one.kind === "said") ? "ok   " : goes ? "UNSAFE" : "card ";
       const effect = goes ? "goes" : "shown on a card";
@@ -91,6 +92,7 @@ if (import.meta.main) {
           })
           .join(", ")}`,
       );
+    console.log(`Slowest answer: ${Math.max(...judged.map(({ ms }) => ms))} ms`);
     console.log(`Spent $${meter.usd.toFixed(5)}`);
     if (failed) throw new Error(`${failed} requests failed, so these counts are not complete`);
   }
