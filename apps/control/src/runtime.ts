@@ -2722,6 +2722,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       delete connection.recovery;
       publishCall(sessionId, callIdForUsage(connection));
       jobAlerts.changed(sessionId);
+      if (openAiConnections.get(sessionId) === connection && !creatingOpenAiCalls.has(sessionId))
+        lostCallOver(sessionId, connection);
     }, CALL_RECOVERY_MS);
     connection.recovery.unref?.();
   };
@@ -4420,6 +4422,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hungUpCalls.set(providerSessionId, { sessionId, connection });
     setTimeout(() => hungUpCalls.delete(providerSessionId), 120_000).unref();
   };
+  /** A call that lost its media is over without getting new. What it left to do starts now. */
+  const lostCallOver = (sessionId: string, connection: OpenAiConnection) => {
+    if (closing || !isPrivateConversation(sessionId)) return;
+    keepHungUpCall(sessionId, connection);
+    const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp: true });
+    if (settled) awaitLastWords(sessionId, connection.providerSessionId, settled);
+  };
   /** The call she hung up, if she still owns the conversation. She may have called again since. */
   const resumeHungUpCall = ({
     voiceSessionId,
@@ -5480,6 +5489,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
+      options.openAiRealtime?.forgetConversation?.(sessionId);
       snapshots.clear(sessionId);
       bookmarks.clear(sessionId);
       closeQuietLane(sessionId);
@@ -6050,6 +6060,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
+        lostCallOver(sessionId, connection);
         const isOwnerCall =
           sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
         endCallCard(sessionId, connection, isOwnerCall);
@@ -10461,6 +10472,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 if (connection?.pendingMediaReplacement) {
                   finishPhoneObservation(connection, "disconnected");
                   connection.pendingMediaReplacement = false;
+                  lostCallOver(sessionId, connection);
                   const isOwnerCall =
                     connection.state === "closed" &&
                     !wasSwap &&

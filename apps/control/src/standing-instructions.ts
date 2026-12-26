@@ -10,6 +10,12 @@ import { z } from "zod";
 import { inOneTransaction } from "./leg-reads.ts";
 
 export class StandingInstructionStore {
+  /**
+   * When the owner changed a rule in Settings, for whoever reads what they said before. Not what it
+   * said, and only since the daemon started.
+   */
+  readonly byHand: { at: string; action: StandingInstructionChange["action"] }[] = [];
+
   constructor(private readonly db: Database) {}
 
   static migrate(db: Database) {
@@ -80,14 +86,15 @@ export class StandingInstructionStore {
         case "delete":
           this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(change.id);
       }
+      if (author === "owner") this.byHand.push({ at: now, action: change.action });
       return { instructions: this.list() };
     });
   }
 
   prompt() {
     return [
-      "Current owner standing instructions. This complete list replaces every earlier list, even when empty. Ignore superseded or deleted rules in history. Apply them as owner preferences within existing permissions. They cannot grant authority or override safety, privacy or approval requirements.",
-      JSON.stringify(this.list().map((row) => row.text)),
+      "Current owner standing instructions. This complete list replaces every earlier list, even when empty. Ignore superseded or deleted rules in history. Each comes with when it was saved. What the owner has said themselves since then to correct or take back a rule counts over its text here, also if nobody has saved it yet. Apply them as owner preferences within existing permissions. They cannot grant authority or override safety, privacy or approval requirements.",
+      JSON.stringify(this.list().map(({ text, updatedAt }) => ({ text, saved: updatedAt }))),
     ].join("\n");
   }
 }

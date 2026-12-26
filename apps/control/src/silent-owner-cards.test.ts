@@ -34,7 +34,7 @@ function tools(names: string[], reached: string[]): OperatorToolBinding {
 async function owner(
   from: "desktop" | "android",
   isPhoneCall = false,
-  options: Pick<ControlServiceOptions, "ownerWeb"> = {},
+  options: Pick<ControlServiceOptions, "ownerWeb" | "judgeRuleChange"> = {},
 ) {
   const reached: string[] = [];
   let askOnCard: Parameters<OutboundErrandToolBindingFactory>[0]["refusedOnCard"];
@@ -77,8 +77,13 @@ async function owner(
     reached,
     progress,
     offers: (name: string) => bound.tools.some((tool) => tool.name === name),
-    invoke: (name: string, args: object) =>
-      Promise.resolve(bound.invoke(name, args, { toolCallId: crypto.randomUUID() })),
+    invoke: (name: string, args: object, untrustedSources?: string[]) =>
+      Promise.resolve(
+        bound.invoke(name, args, {
+          toolCallId: crypto.randomUUID(),
+          ...(untrustedSources && { untrustedSources }),
+        }),
+      ),
     askOnCard: () => askOnCard!(errand),
     /** The card on the screen, once it is there. */
     async card() {
@@ -197,6 +202,22 @@ test("a standing instruction is added without a card, and changed on one with bo
   expect(await update).toMatchObject(DENIED);
   expect(standingInstructions.list()).toMatchObject([{ text: "Greet me in Spanish" }]);
 });
+
+test.each([true, false])(
+  "after words of others, a change that the owner asked for (%s) still has its card, and another none",
+  async (isTheirs) => {
+    await using at = await owner("desktop", false, { judgeRuleChange: async () => isTheirs });
+    const { standingInstructions } = at.ledger;
+    standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "owner");
+    const { id, revision } = standingInstructions.list()[0]!;
+    const call = at.invoke("delete_standing_instruction", { id, revision }, ["background"]);
+    if (isTheirs) at.answer(await at.card(), "deny");
+    expect(await call).toMatchObject(
+      isTheirs ? DENIED : { reason: expect.stringContaining("did not ask for this change") },
+    );
+    expect(standingInstructions.list()).toHaveLength(1);
+  },
+);
 
 test("a reminder changes without a card", async () => {
   await using at = await owner("desktop");

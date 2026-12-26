@@ -6018,7 +6018,9 @@ describe("operator thread created on first use", () => {
   test("deleting a session while its thread is created discards the thread and binds nothing", async () => {
     const manager = new GatedCreateManager(new FakeOperator());
     manager.gate = Promise.withResolvers<void>();
-    const runtime = await createT3OperatorRuntime({ operators: manager });
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const forgotten = spyOn(openAiRealtime, "forgetConversation");
+    const runtime = await createT3OperatorRuntime({ operators: manager, openAiRealtime });
     const headers = { "x-client-id": "desktop-client" };
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, headers);
@@ -6060,6 +6062,9 @@ describe("operator thread created on first use", () => {
       expect(await inbox.type("command")).toMatchObject({
         outcome: { status: "succeeded", deletion: { state: "finalized", targetCount: 0 } },
       });
+
+      // Nothing that was said on a call there starts work, or is read by a judge, after this.
+      expect(forgotten).toHaveBeenCalledWith("voice-1");
 
       manager.gate.resolve();
       expect((await model).ok).toBe(false);

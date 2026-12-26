@@ -3806,7 +3806,10 @@ describe("operator runtime", () => {
         expect(ended.status).toBe(200);
         expect(await ended.json()).toEqual({ closed: !recovering });
         expect(openAiRealtime.activeSessions.has("voice-1")).toBeFalse();
-        expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+        // The drop keeps what the call left to do, and the hang-up asks for it.
+        expect(openAiRealtime.closedCalls).toEqual(
+          recovering ? ["voice-1", "voice-1"] : ["voice-1"],
+        );
         // Hanging up settles the session's operator thread (settle_on_hangup defaults on).
         expect(manager.settled).toEqual(["operator-session"]);
       } finally {

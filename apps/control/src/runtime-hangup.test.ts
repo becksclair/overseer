@@ -32,9 +32,12 @@ async function delegatedJob(
   } = {},
 ) {
   let tools: OperatorToolBinding | undefined;
+  /** Of the request that was started last. */
+  let latest: OperatorToolBinding | undefined;
   const operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
-      tools ??= context?.tools;
+      latest = context?.tools ?? latest;
+      tools ??= latest;
       return super.dispatch(action);
     }
   })();
@@ -134,6 +137,8 @@ async function delegatedJob(
         asksFor: "new",
       }),
     invoke,
+    change: (name: string, args: unknown = {}) =>
+      latest!.invoke(name, args, { toolCallId: crypto.randomUUID() }),
     offered: () => tools!.tools.map(({ name }) => name),
     /** One request is worked on at a time. */
     async finish() {
@@ -203,18 +208,21 @@ test("what needs a card, a screen or the call itself ends with the call", async 
     if (!JSON.stringify(result).includes("no longer active")) usable.push(name);
   }
   expect(usable.toSorted()).toEqual([
+    "add_standing_instruction",
     "change_reminder",
     "delete_reminder",
+    "delete_standing_instruction",
     "list_reminders",
+    "list_standing_instructions",
     "peek_context",
     "save_reminder",
     "search_pointers",
+    "update_standing_instruction",
   ]);
   expect(job.offered()).toContain("end_voice_call");
   // Their cards would be on no other device.
   for (const retired of ["pause_reminder", "move_reminder"])
     expect(job.offered()).not.toContain(retired);
-  expect(job.offered()).toContain("add_standing_instruction");
 });
 
 test("news of a watched thread is kept for a call that waits for new media", async () => {
@@ -422,6 +430,66 @@ test("what she asked for just before hanging up starts afterwards, for the same 
   await lastWords("Look up the way there");
   expect(accepted()).toHaveLength(3);
 });
+
+/** The gateway kept what she promised for the next connection, and hands it over with the hang-up. */
+test.each(["the owner hangs up", "nobody came back in time"])(
+  "what a dropped call left to do starts once %s",
+  async (end) => {
+    await using job = await delegatedJob();
+    await job.finish();
+    const timers = spyOn(globalThis, "setTimeout");
+    expect((await job.dropMedia()).ok).toBeTrue();
+    const [giveUp] = timers.mock.calls.find(([, delay]) => delay === 60_000)!;
+    timers.mockRestore();
+    const closed = spyOn(job.realtime, "closeCall");
+    if (end === "the owner hangs up") await job.hangUp();
+    else (giveUp as () => void)();
+    expect(closed.mock.calls as unknown[]).toEqual([["voice-1", { hungUp: true }]]);
+    await job.lastWords("The Marlin, not the Heron.");
+    expect(job.accepted()).toHaveLength(2);
+  },
+);
+
+/** What she promised as the call ended is done by work that begins once it is over. */
+test.each(["nothing", "a Reset", "a withdrawal of the access", "another owner"])(
+  "a rule corrected as the owner hung up is saved afterwards, unless ended by %s",
+  async (ending) => {
+    await using job = await delegatedJob();
+    const store = job.ledger.standingInstructions;
+    const { id, revision } = store.change({ action: "add", text: "Order the Heron." }, "assistant")
+      .instructions[0]!;
+    await job.hangUp();
+    await job.finish();
+    job.inbox.socket.close();
+    await Bun.sleep(20);
+    await job.lastWords("The Marlin, not the Heron.");
+    expect(job.accepted()).toHaveLength(2);
+    expect(await job.change("list_standing_instructions")).toMatchObject({
+      instructions: [{ id, text: "Order the Heron." }],
+    });
+
+    if (ending === "a withdrawal of the access")
+      job.ledger.database.run("UPDATE sessions SET status = 'revoked'");
+    if (ending === "another owner")
+      await job.connect({ type: "resume", lastEventSequence: 0, owner: "android" });
+    if (ending === "a Reset") {
+      // Work under way refuses one until it is over or stopped.
+      await job.finish();
+      const { inbox, connectionEpoch } = await job.connect({
+        type: "resume",
+        lastEventSequence: 0,
+      });
+      inbox.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+      await until(() => job.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+    }
+    const text = "Order the Marlin.";
+    const isSaved = ending === "nothing";
+    expect(await job.change("update_standing_instruction", { id, revision, text })).toMatchObject(
+      isSaved ? { saved: true } : { kind: "denied" },
+    );
+    expect(store.list()).toMatchObject([{ text: isSaved ? text : "Order the Heron." }]);
+  },
+);
 
 test("calling straight back does not lose what she asked for as she hung up", async () => {
   await using job = await delegatedJob();

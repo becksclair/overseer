@@ -3139,6 +3139,7 @@ describe("brain driver", () => {
           if (text === "Inspect the fixture") return "visual";
           return text === "Run the fixture" ? "delegate" : "none";
         },
+        judgePromise: async () => false,
         onVisualQuestion: () => {
           inspected++;
         },

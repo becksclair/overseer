@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { LateBackground, OperatorLane } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
+import type { RuleChangeLine } from "@overseer/provider-openai";
 import { z } from "zod";
 import { endedSentence } from "./call-episodes.ts";
 import type { EndedWork } from "./ended-work.ts";
@@ -14,6 +15,7 @@ import {
   scrubOwnerPointerText,
   scrubPointerText,
   type ContextPointer,
+  withoutCredentials,
 } from "./context-pointers.ts";
 import {
   IS_PART,
@@ -39,6 +41,7 @@ import {
   type ThreadOf,
   threadKey,
 } from "./operator-lanes.ts";
+import type { StandingInstructionStore } from "./standing-instructions.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
@@ -1400,6 +1403,77 @@ export function readTypedSince(database: Database, readerId: string, since: stri
       ),
     given: givenIn(typed),
   };
+}
+
+/** When the owner said or wrote something in a conversation since a time, shown to a model or not. */
+function ownersWordsSince(database: Database, conversationId: string, since: string) {
+  return database
+    .query<{ sessionId: string; sequence: number; at: string }, [string, string]>(`
+      SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at
+      FROM session_events e INDEXED BY session_events_history
+      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
+        AND (e.event_type = 'UserTurnFinal' OR e.event_type = 'TaskAccepted'
+          AND trim(json_extract(e.envelope_json, '$.payload.submission.text')) <> '')
+        AND leg.conversation_id = ? AND leg.kind <> 'objective'
+        AND e.sequence > leg.cleared_through_sequence
+    `)
+    .all(since, conversationId);
+}
+
+/**
+ * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
+ * more than `SAID_BYTES` it is the newest that fit. A Reset, and what is kept out of memory, hide here
+ * what they hide from every model, but it is told where the owner said something that is not shown.
+ * What the owner did to their standing rules in Settings is in its place too, as it can outdate what
+ * they said before.
+ */
+export function readConversation(
+  database: Database,
+  readerId: string,
+  byHand: StandingInstructionStore["byHand"] = [],
+): RuleChangeLine[] {
+  const conversationId = conversationOf(database, readerId);
+  if (conversationId === undefined) return [];
+  let newest: { role: "user" | "assistant"; text: string; at: string }[] = [];
+  const shown = new Set<string>();
+  let isFull = false;
+  const reader = new Newest(database, SAID_BYTES);
+  for (const leg of readLegs(database, conversationId)) {
+    if (isFull && leg.lastAt < newest[0]!.at) break;
+    const turns = reader.read(leg, [0, leg.last], {});
+    for (const { event } of turns) shown.add(`${leg.sessionId}:${event.sequence}`);
+    const all = [
+      ...newest,
+      ...turns.map(({ message: { role, text, isHidden, createdAt: at } }) => ({
+        role,
+        text: isHidden ? REPLY_NOT_SHOWN : withoutCredentials(text),
+        at,
+      })),
+    ].toSorted((a, b) => compare(a.at, b.at));
+    let room = SAID_BYTES;
+    let first = all.length;
+    while (first > 0 && (room -= bytes(all[first - 1]!.text)) >= 0) first -= 1;
+    isFull = first > 0;
+    // A last message that is too long alone still counts.
+    newest = all.slice(Math.min(first, all.length - 1));
+  }
+  const since = newest[0]?.at;
+  if (since === undefined) return [];
+  const notShown = ownersWordsSince(database, conversationId, since).filter(
+    ({ sessionId, sequence }) => !shown.has(`${sessionId}:${sequence}`),
+  );
+  const lines: { at: string; line: RuleChangeLine }[] = [
+    ...newest.map(({ at, role, text }) => ({ at, line: { role, text } })),
+    ...notShown.map(({ at }) => ({ at, line: { role: "not_shown" as const } })),
+    ...byHand
+      .filter(({ at }) => at >= since)
+      .map(({ at, action }) => ({ at, line: { role: "settings" as const, action } })),
+  ];
+  return lines
+    .toSorted((a, b) => compare(a.at, b.at))
+    .map(({ line }) => line)
+    .filter(({ role }, index, all) => role !== "not_shown" || all[index - 1]?.role !== role);
 }
 
 /** What a thread was told by the history of another one that it began with. */

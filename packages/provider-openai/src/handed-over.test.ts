@@ -3,10 +3,16 @@
  * the judge to overrule: what asks for something goes on. A handoff that is held back as talk goes on
  * when she raises it once more, knowing that. Otherwise she says that she will check, and nobody does.
  */
-import { expect, test } from "bun:test";
+import type { Sources } from "@overseer/protocol";
+import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
-import { type FunctionCall, type LiveGatewayOptions, OpenAiLiveGateway } from "./index.ts";
+import {
+  type FunctionCall,
+  type LiveGatewayOptions,
+  OpenAiLiveGateway,
+  type OpenWork,
+} from "./index.ts";
 import { createDecisionsClassifier } from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
 
@@ -57,6 +63,7 @@ async function call(
     asked = YES,
     state,
     calledOff = verdict("nothing", 0.9),
+    changesKept = NO,
     channel,
     judged,
     ...options
@@ -64,6 +71,8 @@ async function call(
     asked?: Verdict;
     state?: Verdict;
     calledOff?: Verdict;
+    /** Whether something that is saved for the owner is wrong now. Asked only with `kept`. */
+    changesKept?: Verdict;
     channel?: "phone_call";
     /** Holds the judge's answer until it settles. */
     judged?: Promise<void>;
@@ -103,23 +112,29 @@ async function call(
                 ? asked
                 : name === "asks_state"
                   ? state
-                  : calledOff,
+                  : name === "changes_kept"
+                    ? changesKept
+                    : calledOff,
           ),
         });
       }) as unknown as typeof fetch,
     }),
     onFunctionCall: async (input) => void calls.push(input),
     onError: (error) => errors.push(error),
+    judgePromise: async () => false,
     workingNudges: "off",
     ...(state && { openWork: () => [] }),
     ...options,
   });
-  await gateway.createCall({
-    voiceSessionId: "session",
-    sdp: "v=0\r\n",
-    ...(channel && { sessionChannel: channel }),
-    persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
-  });
+  const connect = (isMediaReconnect = false) =>
+    gateway.createCall({
+      voiceSessionId: "session",
+      sdp: "v=0\r\n",
+      ...(isMediaReconnect && { isMediaReconnect }),
+      ...(channel && { sessionChannel: channel }),
+      persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+    });
+  await connect();
   const push = (type: string, data: object) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
   const given = (kind: "thinking" | "commentary", id: string) =>
@@ -136,7 +151,11 @@ async function call(
         start_ms: (atMs += 5_000),
         end_ms: atMs + 500,
       }),
+    hangsUp: () => gateway.closeCall("session", { hungUp: true }),
     resets: () => gateway.forgetConversation("session"),
+    /** The line drops. The app comes back for the same call with `reconnects`. */
+    drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
+    reconnects: () => connect(true),
     /** The service hears the owner begin, or stop, before any word of it is written. */
     hearsSpeech: (edge: "started" | "stopped") => push(`session.input_audio.speech_${edge}`, {}),
     standsBy() {
@@ -170,13 +189,13 @@ async function call(
       gateway.desktopSpeechEnded(ids);
     },
     /** The service confirms that she has what was last given to her to say. */
-    async result() {
+    async result(sources: Sources = []) {
       await gateway.sendFunctionOutput({
         voiceSessionId: "session",
         providerSessionId: "provider",
         providerCallId: "earlier",
         output: { status: "completed", summary: "The ferry leaves at nine." },
-        sources: [],
+        sources,
       });
     },
     sheHasIt: () =>
@@ -744,4 +763,480 @@ test("nothing is looked up beside the work that a second handoff starts", async 
   look.resolve(true);
   await Bun.sleep(1_000);
   expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator"]);
+});
+
+const HERON = "Order the Heron beans on Fridays.";
+const CORRECTION =
+  "I named the wrong coffee a moment ago. What I want is the Marlin, not the Heron.";
+const PROMISE = "Marlin it is. I'll update your standing rule.";
+
+const kept = () => [HERON];
+
+describe("a correction of what is saved for the owner", () => {
+  test.each([
+    ["though she handed it over and it sounds like talk", true, running, "steer_operator"],
+    ["though she only answers it", false, running, "steer_operator"],
+    ["with nothing running", true, {}, "delegate_to_operator"],
+    ["with nothing running, though she only answers it", false, {}, "delegate_to_operator"],
+  ] as const)("is work %s", async (_, isHandedOver, work, name) => {
+    const c = await call(TALK, { ...work, kept, asked: NO, changesKept: YES });
+    c.says(CORRECTION);
+    if (isHandedOver) c.sheHandsOver();
+    await Bun.sleep(6_000);
+    expect(c.questions.at(-1)).toContain("changes_kept");
+    expect(c.calls).toMatchObject([{ name, instruction: CORRECTION }]);
+    expect(c.told()).not.toContain(answerHer);
+  });
+
+  test("is work when the call ends right after it", async () => {
+    const c = await call(TALK, { kept, asked: NO, changesKept: YES });
+    c.says(`${CORRECTION} Bye!`);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { name: "delegate_to_operator", instruction: `${CORRECTION} Bye!`, afterHangUp: true },
+    ]);
+  });
+
+  test("is work on a Mac call too", async () => {
+    const c = await call(TALK, { kept, asked: NO, changesKept: YES });
+    c.saysAtMac(CORRECTION);
+    await Bun.sleep(6_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+  });
+
+  test("is not what a plain remark is, and nothing starts for one", async () => {
+    const c = await call(TALK, { kept, asked: NO, changesKept: NO });
+    c.says("Heron is a lovely name.");
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays("Isn't it? Very stately.");
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("is asked about on no caller's words", async () => {
+    const c = await call(TALK, { kept, channel: "phone_call", isExternalPhoneSession: () => true });
+    c.says(CORRECTION);
+    await Bun.sleep(6_000);
+    expect(c.questions.flat()).not.toContain("changes_kept");
+  });
+});
+
+describe("what she promises to words that were taken for talk", () => {
+  type Judged = Parameters<NonNullable<LiveGatewayOptions["judgePromise"]>>[0];
+  /** Reads her reply as the judge would, and keeps what it was given. */
+  const promises = (judged: Judged[] = []) => ({
+    asked: NO,
+    judgePromise: async (input: Judged) => {
+      judged.push(input);
+      return input.reply.includes(PROMISE);
+    },
+  });
+
+  test.each([
+    ["while nothing runs", {}, "delegate_to_operator", []],
+    [
+      "while other work runs",
+      { ...running, openWork: (): OpenWork[] => [{ what: LETTER, state: "running", sources: [] }] },
+      "steer_operator",
+      [LETTER],
+    ],
+  ] as const)("is done %s", async (_, work, name, askedEarlier) => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, { ...work, ...promises(judged) });
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheHasIt();
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(judged).toEqual([{ said: CORRECTION, reply: PROMISE, askedEarlier: [...askedEarlier] }]);
+    expect(c.calls).toMatchObject([{ name, instruction: CORRECTION }]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test("is done though she never handed the words over", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+  });
+
+  test("is done after the call if that ends first", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays(PROMISE);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { name: "delegate_to_operator", instruction: CORRECTION, afterHangUp: true },
+    ]);
+    await Bun.sleep(20_000);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test("is done on a Mac call too", async () => {
+    const c = await call(TALK, promises());
+    c.saysAtMac(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+  });
+
+  test("is not lost if the call ends while other work is still starting", async () => {
+    const started = Promise.withResolvers<void>();
+    const calls: FunctionCall[] = [];
+    const c = await call(() => (calls.length ? TALK : verdict("delegate", 0.9)), {
+      ...promises(),
+      onFunctionCall: async (input) => {
+        calls.push(input);
+        if (calls.length === 1) await started.promise;
+      },
+    });
+    c.says(LETTER);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.says(CORRECTION);
+    await Bun.sleep(3_000);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    started.resolve();
+    await Bun.sleep(100);
+    expect(calls.map(({ instruction }) => instruction)).toEqual([LETTER, CORRECTION]);
+  });
+
+  test("is done if the call ends before the words were judged at all", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+
+  test("is left to her while she can still hand the words over herself, and done once", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheHasIt();
+    c.sheSays(PROMISE);
+    await Bun.sleep(2_000);
+    c.sheHandsOver("again");
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, providerCallId: "again" }]);
+  });
+
+  test("is read whole, once she has said all of it", async () => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, promises(judged));
+    c.says(TALK_WORDS);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays("Let me look. ");
+    await Bun.sleep(4_000);
+    c.sheSays("Ha, it always is.");
+    await Bun.sleep(20_000);
+    expect(judged.map(({ reply }) => reply)).toEqual(["Let me look. Ha, it always is."]);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("is not read once a Reset has cleared it", async () => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, promises(judged));
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays(PROMISE);
+    c.resets();
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect([judged, c.calls]).toEqual([[], []]);
+  });
+
+  test("is not read where it drew on something that no other model is shown", async () => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, promises(judged));
+    await c.result("kept-out");
+    c.sheHasIt();
+    c.says(CORRECTION);
+    c.sheSays(`${PROMISE} The gate opens with 4711.`);
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect([judged, c.calls, c.errors]).toEqual([[], [], []]);
+  });
+
+  const TAKEN_BACK = "Oh, leave it. The Heron was right.";
+  const promised = async (
+    options: Parameters<typeof call>[1] = {},
+    intent: () => Verdict = () => TALK,
+  ) => {
+    const c = await call(intent, { ...promises(), ...options });
+    c.says(CORRECTION);
+    await Bun.sleep(5_000);
+    c.sheSays(PROMISE);
+    return c;
+  };
+
+  test.each([
+    ["before it was read", 2_000],
+    ["while it is read", 8_000],
+  ])(
+    "starts nothing once the owner has gone on %s, and then goes with all they said",
+    async (_, ms) => {
+      const read = Promise.withResolvers<void>();
+      const c = await promised({
+        judgePromise: async ({ reply }) => {
+          await read.promise;
+          return reply.includes(PROMISE);
+        },
+      });
+      await Bun.sleep(ms);
+      c.says(TAKEN_BACK);
+      await Bun.sleep(3_000);
+      read.resolve();
+      await Bun.sleep(20_000);
+      expect(c.calls).toEqual([]);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toMatchObject([
+        { name: "delegate_to_operator", instruction: `${CORRECTION}\n${TAKEN_BACK}` },
+      ]);
+    },
+  );
+
+  test("comes with what newer work was started for, which is not to be done again", async () => {
+    const newer = "Sorry, make that the Finch.";
+    let intent: Verdict = TALK;
+    const c = await promised({}, () => intent);
+    await Bun.sleep(1_000);
+    intent = verdict("delegate", 0.9);
+    c.says(newer);
+    c.sheHandsOver();
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ instruction: newer }]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { instruction: newer },
+      { instruction: `${CORRECTION}\n(Said later and already seen to: ${newer})` },
+    ]);
+  });
+
+  test.each([undefined, "out_of_credits"] as const)(
+    "is kept once if the call ends for good after the line dropped, %s",
+    async (code) => {
+      let work: OpenWork[] = [];
+      let isDown = false;
+      const c = await promised({
+        openWork: () => work,
+        judgePromise: async () => {
+          if (isDown) throw new Error("No credits");
+          return true;
+        },
+      });
+      await Bun.sleep(1_000);
+      c.says("Good, thanks.");
+      await Bun.sleep(8_000);
+      // Then the judge has none either, and other work does not take her word back.
+      isDown = code !== undefined;
+      work = [{ what: LETTER, state: "running", sources: [] }];
+      c.drops(code);
+      await Bun.sleep(30_000);
+      // The app closes what is left before it tries again, and then has a minute for that.
+      c.drops();
+      await Bun.sleep(60_000);
+      expect(c.calls).toEqual([]);
+      c.hangsUp();
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toMatchObject([
+        { instruction: `${CORRECTION}\nGood, thanks.`, afterHangUp: true },
+      ]);
+    },
+  );
+
+  test("is done if the same words were at work when it was read, also once that is over", async () => {
+    let work: OpenWork[] = [
+      { what: CORRECTION, state: "running", askedOn: { kind: "phone" }, sources: [] },
+    ];
+    const c = await promised({ openWork: () => work });
+    await Bun.sleep(20_000);
+    work = [];
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("is read without the words of work that the call may not have", async () => {
+    const judged: Judged[] = [];
+    const c = await promised({
+      ...promises(judged),
+      activeTask: () => "Something withheld",
+      openWork: () => [{ state: "running", sources: [] }],
+    });
+    await Bun.sleep(20_000);
+    expect(judged).toEqual([{ said: CORRECTION, reply: PROMISE, askedEarlier: [] }]);
+    expect(c.errors).toEqual([]);
+  });
+
+  test("starts nothing for words that other work has by then", async () => {
+    let work: string | undefined;
+    const c = await promised({
+      activeTask: () => work,
+      judgePromise: async () => {
+        work = CORRECTION;
+        return true;
+      },
+    });
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
+  });
+
+  /** On a Mac nobody may read her answer before the words are known not to be about the screen. */
+  test.each([
+    ["in the call, once they are taken for talk", 30_000, "unsure", [CORRECTION]],
+    ["after it, if they were ordinary", 0, "ordinary", [CORRECTION]],
+    ["not after it, if they were about the screen", 0, "screen", []],
+  ] as const)("is read where a screen can be seen %s", async (_, ms, seen, started) => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, {
+      ...promises(judged),
+      onVisualQuestion: () => {},
+      judgeScreen: async () => seen,
+    });
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(ms);
+    c.hangsUp();
+    await Bun.sleep(1_000);
+    expect(c.calls.map(({ instruction }) => instruction)).toEqual([...started]);
+    expect(judged).toHaveLength(started.length);
+  });
+
+  test("is not kept if she has said something else by the time it is read", async () => {
+    const read = Promise.withResolvers<void>();
+    const judged: Judged[] = [];
+    const c = await promised({
+      judgePromise: async (input) => {
+        judged.push(input);
+        await read.promise;
+        return !input.reply.includes("can't");
+      },
+    });
+    await Bun.sleep(8_000);
+    c.sheSays("Hm, no, I can't change that one.");
+    await Bun.sleep(3_000);
+    read.resolve();
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(judged.map(({ reply }) => reply)).toEqual([
+      PROMISE,
+      `${PROMISE} Hm, no, I can't change that one.`,
+    ]);
+    expect(c.calls).toEqual([]);
+  });
+
+  test.each([
+    ["after the words were taken for talk", 5_000],
+    ["before anybody judged them", 0],
+  ])("is kept once if the line drops and comes back %s", async (_, ms) => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    await Bun.sleep(ms);
+    c.sheSays(PROMISE);
+    await Bun.sleep(1_000);
+    c.drops();
+    await Bun.sleep(1_000);
+    await c.reconnects();
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test("is kept after the call if nobody could tell what was running", async () => {
+    let isBusy = false;
+    const c = await promised({
+      openWork: () => {
+        if (isBusy) throw new Error("The ledger is busy");
+        return [];
+      },
+    });
+    isBusy = true;
+    await Bun.sleep(20_000);
+    expect([c.calls, c.errors.length > 0]).toEqual([[], true]);
+    isBusy = false;
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+
+  test("is kept after the call though the line dropped and the owner went on", async () => {
+    const c = await promised();
+    c.says(TAKEN_BACK);
+    await Bun.sleep(1_000);
+    c.drops();
+    await c.reconnects();
+    c.says("Good night.");
+    await Bun.sleep(20_000);
+    expect(c.calls).toEqual([]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { instruction: `${CORRECTION}\n${TAKEN_BACK}\nGood night.`, afterHangUp: true },
+    ]);
+  });
+
+  test.each(["while the line is down", "once it is back"])(
+    "is gone if a Reset or a deletion comes %s",
+    async (when) => {
+      const c = await promised();
+      await Bun.sleep(1_000);
+      c.drops();
+      if (when === "while the line is down") c.resets();
+      await c.reconnects();
+      if (when !== "while the line is down") c.resets();
+      await Bun.sleep(20_000);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toEqual([]);
+    },
+  );
+
+  test("is asked about once more after the call if nobody could tell", async () => {
+    let isDown = true;
+    const c = await call(TALK, {
+      asked: NO,
+      judgePromise: async () => {
+        if (isDown) throw new Error("Decisions is down");
+        return true;
+      },
+    });
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(c.calls).toEqual([]);
+    isDown = false;
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
 });

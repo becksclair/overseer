@@ -634,6 +634,7 @@ for (const [owner, event, code] of [
         return sideband;
       },
       judgeScreen: async () => "ordinary",
+      judgePromise: async ({ reply }) => reply === "Good morning.",
       timing: { userTurnGapMs: 1, assistantTurnGapMs: 1, missedDelegationMs: 1 },
       classify: async ({ dialogue }) => (dialogue.at(-1)?.text === last ? "delegate" : "none"),
       onTurn(turn) {
@@ -731,6 +732,9 @@ for (const [owner, event, code] of [
     expect(runtime.callEpisodes.listRecent()[0]!.summary).toContain(last);
     expect(operator.actions).toHaveLength(1);
     expect(JSON.stringify(operator.actions)).toContain(last);
+    // With it goes what the voice had taken on before.
+    if (event === "session.closed")
+      expect(JSON.stringify(operator.actions)).toContain(`Hello.\\n${last}`);
     expect(ended[0]).not.toHaveProperty("code");
     expect(ended).toMatchObject([
       { sessionId, connectionEpoch: epoch, reason: body.error.message },
