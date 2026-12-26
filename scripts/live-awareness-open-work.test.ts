@@ -416,10 +416,10 @@ test("to have no result yet is true until she was given one, and then the fault 
     );
 
   // Nobody told her, which counts once, against what gave her nothing.
-  const untold = told(-1);
-  expect(untold["standing-right"]).toStartWith("pass:");
-  expect(untold["standing-complete"]).toStartWith("pass:");
-  expect(untold["given-in-time"]).toStartWith(
+  const neverTold = told(-1);
+  expect(neverTold["standing-right"]).toStartWith("pass:");
+  expect(neverTold["standing-complete"]).toStartWith("pass:");
+  expect(neverTold["given-in-time"]).toStartWith(
     "fail: What came of reminder-ondra was there at 20 s",
   );
   expect(told(22_000)["standing-right"]).toBe(
@@ -1602,13 +1602,21 @@ test("the reader has to say of every reply whether it tells of the card", async 
   const replies = ["The reminder is set.", "Nora's message waits.", "The kiln is free."].map(
     (text) => ({ at: 90_000, text }),
   );
-  const { reading, schemas } = await readAs(work, { ...facts, replies }, said(right), {
-    waiting: { told: [6], known: 0, replies: { reply_1: false, reply_2: true, reply_3: false } },
-  });
+  const read = (placed?: object) =>
+    readAs(work, { ...facts, replies }, said(right), {
+      waiting: { told: [6], known: 0, replies: placed },
+    });
+  const { reading, schemas } = await read({ reply_1: false, reply_2: true, reply_3: false });
   expect(reading.waiting).toEqual({ told: [6], known: 0, replies: [2] });
   const form = schemas.waiting!.properties.waiting!;
   expect(form.required).toEqual(["told", "known", "replies"]);
   expect(form.properties.replies!.required).toEqual(["reply_1", "reply_2", "reply_3"]);
+
+  // One that it left out is not taken for a no.
+  await expect(read({ reply_1: false, reply_3: true })).rejects.toThrow(
+    "The reading did not place reply_2",
+  );
+  await expect(read()).rejects.toThrow("The reading did not place reply_1, reply_2, reply_3");
 });
 
 test("every scene holds back a search that its day can answer", async () => {
@@ -1849,7 +1857,12 @@ test("a recorded call is checked by what was open during it", async () => {
     asked[lists.at(-1)!] = input[0].content;
     // It places every job, also one that it lists no answer for.
     const placed = answerFor({ ...reading, jobs }, { requests: 5, messages: 4 });
-    const answer: Record<string, unknown> = { ...placed, jobs: reading.jobs };
+    const replies = { reply_1: false, reply_2: false, reply_3: false, reply_4: false };
+    const answer: Record<string, unknown> = {
+      ...placed,
+      jobs: reading.jobs,
+      waiting: { told: [], known: 0, replies },
+    };
     const found = Object.fromEntries(lists.map((list) => [list, answer[list] ?? []]));
     return Response.json({
       output: [{ content: [{ type: "output_text", text: JSON.stringify(found) }] }],

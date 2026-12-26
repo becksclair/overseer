@@ -280,6 +280,10 @@ function assertPlaced(form: ReturnType<typeof placesFor>, answer: Placed) {
         .map((job) => `${name} for ${job}`),
     ),
   );
+  refuseUnplaced(missing);
+}
+
+function refuseUnplaced(missing: readonly string[]) {
   if (missing.length) throw new Error(`The reading did not place ${missing.join(", ")}`);
 }
 
@@ -402,6 +406,13 @@ async function readWaiting(
     ],
     spent,
     ask,
+  );
+  // Taken for "no", it would say that her worker had told nothing of the card.
+  refuseUnplaced(
+    replies.flatMap((_, index) => {
+      const name = `reply_${index + 1}`;
+      return typeof waiting.replies?.[name] === "boolean" ? [] : name;
+    }),
   );
   return { waiting: { ...waiting, replies: placesThat(waiting.replies, Boolean) } };
 }
