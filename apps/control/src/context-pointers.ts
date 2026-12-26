@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
+import type { OperatorLane } from "@overseer/operator-contract";
 import {
   REDACTED_PASSPHRASE_MARKER,
   areNamed,
@@ -8,7 +9,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { brainThreadId } from "./brain-transcript-store.ts";
+import { currentThread } from "./operator-lanes.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
 import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
 import { recordLegReads } from "./leg-reads.ts";
@@ -2020,16 +2021,10 @@ export class ContextPointerStore {
     return undefined;
   }
 
-  /** The Brain thread that this session has now. */
-  threadOf(sessionId: string): string | undefined {
+  /** The Brain thread that this session has now in one of its lanes. */
+  threadOf(sessionId: string, lane: OperatorLane = "work"): string | undefined {
     if (!tableExists(this.#database, "operator_thread_bindings")) return undefined;
-    const thread = this.#database
-      .query<{ thread_generation: number }, [string]>(`
-        SELECT thread_generation FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
-      `)
-      .get(sessionId);
-    return thread ? brainThreadId(sessionId, thread.thread_generation) : undefined;
+    return currentThread(this.#database, { sessionId, lane });
   }
 
   /** Notes what a thread of this session is about to be told, so that it can be taken back. */

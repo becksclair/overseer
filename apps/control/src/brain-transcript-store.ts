@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
+  isCallersThread,
   sourcesBeforeLabels,
   type BrainTranscriptRecord,
   type BrainTranscripts,
@@ -181,6 +182,17 @@ export class BrainTranscriptStore {
         )
         .get(voiceSessionId, threadGeneration) !== null
     );
+  }
+
+  /** Whether this Brain thread was made for somebody who called, and not for the owner. */
+  isCallers({ voiceSessionId, threadGeneration }: BrainCaptureScope): boolean {
+    const first = this.#database
+      .query<BrainTranscriptRecord, [string, number]>(`
+        SELECT kind, payload FROM brain_transcript_entries
+        WHERE voice_session_id = ? AND thread_generation = ? ORDER BY sequence LIMIT 1
+      `)
+      .get(voiceSessionId, threadGeneration);
+    return first !== null && isCallersThread(first);
   }
 
   /**

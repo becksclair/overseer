@@ -42,6 +42,7 @@ import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { createBookingReader } from "./booking-reader.ts";
 import { BusinessCallModels } from "./business-calls.ts";
@@ -134,6 +135,7 @@ import {
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
+import { LANES } from "./operator-lanes.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { fcmHandoffPush, fcmPhoneInboxPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
@@ -604,14 +606,21 @@ async function startDaemon(
     listPhoneErrands: (sessionId, generation) =>
       ledger.phoneErrands.listWorkItems(sessionId, generation),
     getForegroundTask: (sessionId) => voice?.foregroundTaskSnapshot(sessionId) ?? null,
+    // The owner sees one session, whichever of its threads started a worker.
     listSubagents: (sessionId, threadGeneration) =>
-      ledger.subagents
-        .listForSession(sessionId, { threadGeneration, includeClosed: false })
+      ledger
+        .currentGenerations(sessionId)
+        .flatMap((generation) =>
+          ledger.subagents.listForSession(sessionId, {
+            threadGeneration: generation,
+            includeClosed: false,
+          }),
+        )
         .map((record) => ({
           agentId: record.agentId,
           taskName: record.taskName,
           status: record.status,
-          threadGeneration: record.threadGeneration,
+          threadGeneration,
           summary: record.summary ?? undefined,
           plugins: record.plugins,
           startedAt: record.createdAt,
@@ -619,47 +628,27 @@ async function startDaemon(
           waitingReason: record.lastError ?? undefined,
         })),
     listCodingThreads: (sessionId) => {
-      const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-      const rows =
-        generation === undefined
-          ? ledger.database
-              .query<
-                {
-                  job_id: string;
-                  namespace: string;
-                  project_id: string;
-                  model: string;
-                  thread_id: string | null;
-                  state: string;
-                  created_at: number;
-                },
-                [string]
-              >(
-                `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
-                 FROM coding_worker_jobs
-                 WHERE session_id = ? AND state IN ('launching', 'open', 'cancelling')
-                 ORDER BY created_at ASC`,
-              )
-              .all(sessionId)
-          : ledger.database
-              .query<
-                {
-                  job_id: string;
-                  namespace: string;
-                  project_id: string;
-                  model: string;
-                  thread_id: string | null;
-                  state: string;
-                  created_at: number;
-                },
-                [string, number]
-              >(
-                `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
-                 FROM coding_worker_jobs
-                 WHERE session_id = ? AND thread_generation = ? AND state IN ('launching', 'open', 'cancelling')
-                 ORDER BY created_at ASC`,
-              )
-              .all(sessionId, generation);
+      const generations = ledger.currentGenerations(sessionId);
+      const rows = ledger.database
+        .query<
+          {
+            job_id: string;
+            namespace: string;
+            project_id: string;
+            model: string;
+            thread_id: string | null;
+            state: string;
+            created_at: number;
+          },
+          [string, string | null]
+        >(
+          `SELECT job_id, namespace, project_id, model, thread_id, state, created_at
+           FROM coding_worker_jobs
+           WHERE session_id = ?1 AND state IN ('launching', 'open', 'cancelling')
+             AND (?2 IS NULL OR thread_generation IN (SELECT value FROM json_each(?2)))
+           ORDER BY created_at ASC`,
+        )
+        .all(sessionId, generations.length ? JSON.stringify(generations) : null);
       return rows.map((row) => ({
         threadId: row.thread_id ?? row.job_id,
         label: `${row.namespace} (${row.model})`,
@@ -827,7 +816,13 @@ async function startDaemon(
         // Compaction drops worker results together with the pointers, so both are told again.
         reset() {
           index.reset();
-          brainSubagents.forgetTold(threadId);
+          const slash = threadId.lastIndexOf("/");
+          const sessionId = threadId.slice(0, slash);
+          const other = ledger.otherGeneration(sessionId, Number(threadId.slice(slash + 1)));
+          brainSubagents.forgetTold(
+            threadId,
+            other === undefined ? undefined : brainThreadId(sessionId, other),
+          );
         },
       };
     },
@@ -1038,8 +1033,13 @@ async function startDaemon(
     (voiceSessionId, threadGeneration) =>
       ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
     (id, generation) => {
-      const current = ledger.operatorBinding(id);
-      if (current?.threadGeneration === generation) return current.providerId;
+      for (const lane of LANES) {
+        const current = ledger.operatorBinding(id, lane);
+        if (current?.threadGeneration === generation) return current.providerId;
+      }
+      // It has begun, but no request has been sent to it yet.
+      if (ledger.operatorGeneration(id, "chat")?.threadGeneration === generation)
+        return chatLane.model?.instanceId;
       return businessCalls.model(id)?.instanceId;
     },
     savedOperatorOptions,

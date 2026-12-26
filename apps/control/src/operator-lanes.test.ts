@@ -71,6 +71,7 @@ const reset = (epoch: number, id: string, generation: number) => ({
 /** The ledger as schema 89 had it, with one slot and one thread per session. */
 function removeLanes(database: Database) {
   database.exec(`
+    DROP INDEX task_dispatches_chat;
     DROP INDEX task_dispatches_one_nonterminal;
     ALTER TABLE task_dispatches DROP COLUMN lane;
     CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches ((1))

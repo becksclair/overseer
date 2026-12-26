@@ -109,12 +109,14 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
 /**
  * Records what a thread is about to open, together with what that work was given by others. Of what is
  * the session's own, only recaps and the words of its calls are recorded, which can be found to be
- * kept out later. What the work may never have been given stays uncertain.
+ * kept out later. What the work may never have been given stays uncertain. `beside` is the other
+ * thread of the session, if its answers are among what is opened: they can repeat what that one read.
  */
 export function recordLegReads(
   database: Database,
   { sessionId, threadId }: Thread,
   opened: readonly Opened[],
+  beside?: string,
 ): void {
   const slash = threadId.lastIndexOf("/");
   const { after } = database
@@ -144,6 +146,15 @@ export function recordLegReads(
         Number(isRecorded),
       );
     }
+    if (beside)
+      database
+        .query(`
+          INSERT INTO leg_reads
+          SELECT session_id, ?, ?, source_session_id, pointer_id, uncertain FROM leg_reads
+          WHERE thread_id = ?
+          ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
+        `)
+        .run(threadId, after, beside);
   })();
 }
 

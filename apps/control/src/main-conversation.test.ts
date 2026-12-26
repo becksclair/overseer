@@ -310,7 +310,7 @@ describe("pointers across legs", () => {
         model: { instanceId: "brain", model: "test", options: [] },
         taskId,
       });
-      refreshScopedPointers(ledger, "monday", 1);
+      refreshScopedPointers(ledger, "monday");
     };
     const seen = async (agentId: string, words: string) => {
       const { pointerId } = ledger.contextPointers.getByRef("monday", "subagent", agentId)!;
@@ -327,7 +327,7 @@ describe("pointers across legs", () => {
     const reused = { agentId: "reused", voiceSessionId: "monday", threadGeneration: 1 };
     ledger.subagents.contribute(reused, "private");
     ledger.subagents.updateStatus("reused", "completed", { summary: "Marzipan gloves" });
-    refreshScopedPointers(ledger, "monday", 1);
+    refreshScopedPointers(ledger, "monday");
     excludeTask(ledger, "monday", "private");
     start("late", "Sort marzipan messages", "private");
 
@@ -417,7 +417,7 @@ describe("pointers across legs", () => {
       CREATE TEMP TRIGGER stopped BEFORE UPDATE OF kept_out ON main.context_pointers
       BEGIN SELECT RAISE(IGNORE); END
     `);
-    refreshScopedPointers(ledger, "monday", 1);
+    refreshScopedPointers(ledger, "monday");
     ledger.database.run("DROP TRIGGER stopped");
     refreshOpenPointers(ledger);
     expect(ledger.contextPointers.listPointers("monday")).toHaveLength(3);
@@ -440,7 +440,7 @@ describe("pointers across legs", () => {
       say("toolResult", [{ type: "text", text: "A page" }]);
     }
     say("assistant", [{ type: "text", text: "The white suit is lighter" }]);
-    refreshScopedPointers(ledger, "monday", 1);
+    refreshScopedPointers(ledger, "monday");
     const open = async (kind: "subagent" | "episode", refId: string) => {
       const { pointerId } = ledger.contextPointers.getByRef("monday", kind, refId)!;
       const answer = (await pointerTools(ledger, "friday").peek(pointerId)) as Record<string, any>;
@@ -528,7 +528,7 @@ describe("pointers across legs", () => {
       plugins: [],
       model: { instanceId: "brain", model: "test", options: [] },
     });
-    refreshScopedPointers(ledger, "desk", 1);
+    refreshScopedPointers(ledger, "desk");
     const { search } = pointerTools(ledger, "pocket");
     expect(JSON.stringify(await search("beekeeping"))).toContain("suits");
 
@@ -847,7 +847,7 @@ describe("the prompt index", () => {
       model: { instanceId: "brain", model: "test", options: [] },
     });
     ledger.subagents.updateStatus("helper", "running");
-    refreshScopedPointers(ledger, "monday", 1);
+    refreshScopedPointers(ledger, "monday");
     expect(ledger.contextPointers.listPointers("friday")[0]?.state).toBe("active");
     ledger.subagents.abandonUnsettled();
     refreshOpenPointers(ledger);

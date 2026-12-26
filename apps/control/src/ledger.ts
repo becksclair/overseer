@@ -221,6 +221,7 @@ import {
 import {
   type ContinueRecords,
   moveOpenWork,
+  shareHistory,
   whatHoldsThread,
   writeHistory,
 } from "./continued-thread.ts";
@@ -3367,6 +3368,41 @@ export class Ledger {
     );
   }
 
+  /** The current thread of the session's other lane, for one that is current itself. */
+  otherGeneration(sessionId: string, generation: number): number | undefined {
+    return this.database
+      .query<{ other: number }, [string, number]>(`
+        SELECT other.thread_generation AS other
+        FROM operator_thread_bindings own JOIN operator_thread_bindings other
+          ON other.voice_session_id = own.voice_session_id AND other.lane <> own.lane
+            AND other.status = 'active'
+        WHERE own.voice_session_id = ? AND own.thread_generation = ? AND own.status = 'active'
+      `)
+      .get(sessionId, generation)?.other;
+  }
+
+  /** The current threads of a session, which are one conversation. */
+  currentGenerations(sessionId: string): number[] {
+    return this.database
+      .query<{ generation: number }, [string]>(`
+        SELECT thread_generation AS generation FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND status = 'active' ORDER BY thread_generation
+      `)
+      .all(sessionId)
+      .map(({ generation }) => generation);
+  }
+
+  /** The lane of a saved request. Everything that is no request of its own belongs to the work. */
+  laneOf(commandId: string): OperatorLane {
+    return (
+      this.database
+        .query<{ lane: OperatorLane }, [string]>(
+          "SELECT lane FROM task_dispatches WHERE command_id = ?",
+        )
+        .get(commandId)?.lane ?? "work"
+    );
+  }
+
   /** The driver a generation was pinned to when it was created, if the generation exists. */
   operatorGenerationDriver(
     voiceSessionId: string,
@@ -3563,6 +3599,28 @@ export class Ledger {
         throw new Error("The new thread could not be recorded");
       this.setEffortInside(sessionId, begun.threadGeneration, effort);
       return begun;
+    });
+  }
+
+  /** Whether the work of this session goes on in a thread that was made for somebody who called. */
+  isCallersThread(sessionId: string): boolean {
+    const threadGeneration = this.operatorGeneration(sessionId)?.threadGeneration;
+    return (
+      threadGeneration !== undefined &&
+      this.brainTranscripts.isCallers({ voiceSessionId: sessionId, threadGeneration })
+    );
+  }
+
+  /**
+   * Gives the chat's new thread the history of the work, before anything is sent to it. It gets
+   * none from a thread that was made for somebody who called.
+   */
+  shareHistoryWithChat(sessionId: string, continueRecords: ContinueRecords): void {
+    this.transaction(() => {
+      const from = this.operatorGeneration(sessionId)?.threadGeneration;
+      const to = this.operatorGeneration(sessionId, "chat")?.threadGeneration;
+      if (from && to && !this.isCallersThread(sessionId))
+        shareHistory(this.database, { sessionId, from, to }, continueRecords);
     });
   }
 

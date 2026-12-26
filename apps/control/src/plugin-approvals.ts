@@ -590,10 +590,11 @@ export class PluginApprovals {
   #everywhere(sessionId: string): OwnerCard[] {
     return [...this.#cards.keys()]
       .filter((other) => this.#isTogether(sessionId, other))
-      .flatMap((other) => {
-        const generation = this.ledger.operatorGeneration(other)?.threadGeneration;
-        return generation ? this.cards(other, generation) : [];
-      })
+      .flatMap((other) =>
+        this.ledger
+          .currentGenerations(other)
+          .flatMap((generation) => this.cards(other, generation)),
+      )
       .toSorted((one, other) => one.at - other.at);
   }
 
@@ -615,13 +616,14 @@ export class PluginApprovals {
   }
 
   /**
-   * What the owner approved on their other devices and this one cannot know: what nobody knows the
-   * outcome of, and what was approved in work that a new message or a Cancel ended.
+   * What the owner approved outside this thread and it cannot know: what nobody knows the outcome
+   * of, and what was approved in work that a new message or a Cancel ended.
    */
-  elsewhere(sessionId: string) {
+  elsewhere(sessionId: string, threadGeneration: number) {
     return this.#everywhere(sessionId).flatMap((card, _, all) => {
       const isEnded = card.cutOff === "check" || card.cutOff === "cancel";
-      return card.sessionId !== sessionId &&
+      const isHere = card.sessionId === sessionId && card.threadGeneration === threadGeneration;
+      return !isHere &&
         card.state !== "waiting" &&
         (isEnded || (isUnclear(card) && !isSettled(card, all)))
         ? [

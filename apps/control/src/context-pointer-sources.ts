@@ -29,7 +29,8 @@ const workerStates = {
 
 /** Project only durable, session-bound handles. No global watch list, plugin discovery,
  * remote reads, caller content or transcript scan on the synchronous recall path. */
-export function refreshScopedPointers(ledger: Ledger, sessionId: string, generation: number) {
+export function refreshScopedPointers(ledger: Ledger, sessionId: string) {
+  const generations = JSON.stringify(ledger.currentGenerations(sessionId));
   const db = ledger.database;
   const store = ledger.contextPointers;
   const project = (
@@ -62,10 +63,11 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
         updated_at: string;
         task_name: string;
       },
-      [string, number]
+      [string, string]
     >(`SELECT agent_id,status,created_at,updated_at,task_name FROM brain_subagents
-    WHERE voice_session_id=? AND thread_generation=? AND agent_type='general' AND plugins_json='[]'`)
-    .iterate(sessionId, generation)) {
+    WHERE voice_session_id=? AND thread_generation IN (SELECT value FROM json_each(?))
+      AND agent_type='general' AND plugins_json='[]'`)
+    .iterate(sessionId, generations)) {
     project(
       {
         kind: "subagent",
@@ -87,10 +89,11 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
         state: keyof typeof workerStates;
         created_at: number;
       },
-      [string, number]
+      [string, string]
     >(`SELECT thread_id,project_id,job_id,state,created_at FROM coding_worker_jobs
-    WHERE session_id=? AND thread_generation=? AND thread_id IS NOT NULL`)
-    .iterate(sessionId, generation)) {
+    WHERE session_id=? AND thread_generation IN (SELECT value FROM json_each(?))
+      AND thread_id IS NOT NULL`)
+    .iterate(sessionId, generations)) {
     project(
       {
         kind: "t3_thread",
@@ -111,11 +114,12 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
         completed_at: number | null;
         task_id: string | null;
       },
-      [string, number]
+      [string, string]
     >(`SELECT r.run_id,r.claimed_at,r.completed_at,json_extract(c.scope_key,'$[1]') AS task_id
     FROM daemon_reminder_creates c JOIN routine_runs r ON r.routine_id=c.reminder_id
-    WHERE c.session_id=? AND c.status='created' AND json_extract(c.scope_key,'$[3]')=?`)
-    .iterate(sessionId, generation)) {
+    WHERE c.session_id=? AND c.status='created'
+      AND json_extract(c.scope_key,'$[3]') IN (SELECT value FROM json_each(?))`)
+    .iterate(sessionId, generations)) {
     if (row.task_id && !store.getByRef(sessionId, "routine_run", row.run_id))
       linkWork(db, { sessionId, kind: "routine_run", refId: row.run_id }, [row.task_id]);
     project(
@@ -138,11 +142,11 @@ const stateOf = (column: string, states: Record<string, ContextPointerState>) =>
     .join(" ")} END`;
 
 /**
- * Threads of legs with work whose pointer is missing or no longer says how the work stands. The database works
+ * Legs with work whose pointer is missing or no longer says how the work stands. The database works
  * that out alone, so the cost of a start does not grow with the sessions that have nothing to do.
  */
 const LAGGING_LEGS = `
-  SELECT DISTINCT work.session_id AS sessionId, work.thread_generation AS threadGeneration FROM (
+  SELECT DISTINCT work.session_id AS sessionId FROM (
     SELECT voice_session_id AS session_id, thread_generation, 'subagent' AS kind,
       agent_id AS ref_id, ${stateOf("status", agentStates)} AS state, updated_at AS changed_at
     FROM brain_subagents WHERE agent_type = 'general' AND plugins_json = '[]'
@@ -169,14 +173,11 @@ const LAGGING_LEGS = `
  */
 export function refreshOpenPointers(ledger: Ledger) {
   if (!ledger.conversation.id) return;
-  const threads = ledger.database
-    .query<{ sessionId: string; threadGeneration: number }, []>(LAGGING_LEGS)
-    .all();
-  if (threads.length === 0) return;
+  const legs = ledger.database.query<{ sessionId: string }, []>(LAGGING_LEGS).all();
+  if (legs.length === 0) return;
   // The first start after an update can find thousands of them. One commit writes them all.
   inOneTransaction(ledger.database, () => {
-    for (const { sessionId, threadGeneration } of threads)
-      refreshScopedPointers(ledger, sessionId, threadGeneration);
+    for (const { sessionId } of legs) refreshScopedPointers(ledger, sessionId);
   });
 }
 
@@ -195,7 +196,7 @@ export function brainPointerIndex(
         tracker.reset(threadId);
         return;
       }
-      refreshScopedPointers(ledger, id, threadGeneration);
+      refreshScopedPointers(ledger, id);
       // Raw untrusted text belongs only in an explicit nonce-fenced, capture-excluding peek.
       const listed = ledger.contextPointers.listPointers(id);
       const cue = tracker.consumePointerDeltaCue(

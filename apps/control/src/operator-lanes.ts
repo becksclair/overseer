@@ -1,5 +1,35 @@
 import type { Database } from "bun:sqlite";
 import type { OperatorLane } from "@overseer/operator-contract";
+import { brainThreadId } from "./brain-transcript-store.ts";
+import { EVENT_TASK } from "./main-conversation.ts";
+
+export const LANES = ["work", "chat"] as const satisfies readonly OperatorLane[];
+
+/** One of the two current threads of a session. */
+export type ThreadOf = { sessionId: string; lane: OperatorLane };
+
+export const threadKey = ({ sessionId, lane }: ThreadOf) => `${lane}:${sessionId}`;
+export const otherLane = (lane: OperatorLane): OperatorLane => (lane === "chat" ? "work" : "chat");
+
+/** The Brain thread that a session has now in one of its lanes. */
+export function currentThread(
+  database: Database,
+  { sessionId, lane }: ThreadOf,
+): string | undefined {
+  const thread = database
+    .query<{ generation: number }, [string, OperatorLane]>(`
+      SELECT thread_generation AS generation FROM operator_thread_bindings
+      WHERE voice_session_id = ? AND lane = ? AND status = 'active'
+    `)
+    .get(sessionId, lane);
+  return thread ? brainThreadId(sessionId, thread.generation) : undefined;
+}
+
+/** Whether an event belongs to a request of this lane. One without a request belongs to the work. */
+export const IS_IN_LANE = (event: string, lane: OperatorLane) =>
+  `${lane === "chat" ? "" : "NOT "}EXISTS (SELECT 1 FROM task_dispatches request
+    WHERE request.lane = 'chat' AND request.session_id = ${event}.session_id
+      AND request.task_id = ${EVENT_TASK(event)})`;
 
 /**
  * Why a thread of a session began:
@@ -97,6 +127,8 @@ export function addOperatorLanes(database: Database): void {
     CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches (lane)
       WHERE quarantined_session_id IS NULL
         AND state IN ('pending', 'dispatching', 'active', 'indeterminate');
+    CREATE INDEX IF NOT EXISTS task_dispatches_chat ON task_dispatches (session_id, task_id)
+      WHERE lane = 'chat';
     DROP INDEX IF EXISTS operator_thread_bindings_one_active;
     CREATE UNIQUE INDEX operator_thread_bindings_one_active
       ON operator_thread_bindings (voice_session_id, lane) WHERE status = 'active';

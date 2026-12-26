@@ -3,6 +3,8 @@ import type { BrainOperatorManager, BrainTranscriptRecord } from "@overseer/brai
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { hasLegReads } from "./leg-reads.ts";
 import { tableExists } from "./main-conversation.ts";
+import { knownFromHistory } from "./said-elsewhere.ts";
+import { WorkerResultStore } from "./worker-results.ts";
 
 /** What a thread begins with to go on from these records of another one. */
 export type ContinueRecords = BrainOperatorManager["continuedRecords"];
@@ -49,6 +51,36 @@ export function writeHistory(
   `);
   for (const { after } of reads)
     copy.run(threadId, placeOf(after), brainThreadId(sessionId, from), after);
+}
+
+/**
+ * Lets the first thread of the chat begin with the history of the work, which goes on beside it. The
+ * chat also knows what the work was told of its helpers. All that is open stays with the work, and
+ * the session keeps its one plan. Done once, however often the thread is then created.
+ */
+export function shareHistory(
+  database: Database,
+  generations: Generations,
+  continueRecords: ContinueRecords,
+): void {
+  const { sessionId, from, to } = generations;
+  const isWritten = database
+    .query(
+      "SELECT 1 FROM brain_transcript_entries WHERE voice_session_id = ? AND thread_generation = ?",
+    )
+    .get(sessionId, to);
+  if (isWritten) return;
+  writeHistory(database, generations, (old, threadId) => {
+    const { records, placeOf } = continueRecords(old, threadId);
+    const [first, ...others] = records;
+    if (!first) return { records, placeOf };
+    const payload = JSON.parse(first.payload);
+    const known = { [threadId]: knownFromHistory(database, { sessionId, lane: "chat" }) };
+    Object.assign(payload, { toldBefore: { ...payload.toldBefore, ...known } });
+    return { records: [{ ...first, payload: JSON.stringify(payload) }, ...others], placeOf };
+  });
+  if (tableExists(database, "brain_worker_runs"))
+    new WorkerResultStore(database).shareTold(sessionId, from);
 }
 
 /** Why a thread has to stay the current one for now: something still acts in its name. */

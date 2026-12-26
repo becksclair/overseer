@@ -443,7 +443,7 @@ describe("a card for what the owner approved before", () => {
     const at = conversation();
     const { send, approvals } = at.start();
     const pocket = conversation(at.ledger, "pocket").start(approvals);
-    const elsewhere = () => approvals.elsewhere("pocket").map(({ state }) => state);
+    const elsewhere = () => approvals.elsewhere("pocket", 1).map(({ state }) => state);
     const done = Promise.resolve("done" as const);
     const isDone = (count: number) =>
       until(() => approvals.cards(SESSION, 1).filter((c) => c.state === "done").length === count);
@@ -494,7 +494,7 @@ test.each([
     await approve({ isOwnTool: true, ownOutcome: Promise.resolve(state as OwnCallOutcome) });
     await until(() => approvals.cards(SESSION, 1)[0]?.state === state);
     approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
-    expect(approvals.elsewhere("pocket")).toMatchObject([{ state, isKnown }]);
+    expect(approvals.elsewhere("pocket", 1)).toMatchObject([{ state, isKnown }]);
   },
 );
 
@@ -503,9 +503,9 @@ test("another device is told of an unknown send until a later one was done", asy
   const pocket = conversation(at.ledger, "pocket");
   await at.start().send(never);
   const next = pocket.start();
-  const told = () => next.approvals.elsewhere("pocket").map(({ state }) => state);
+  const told = () => next.approvals.elsewhere("pocket", 1).map(({ state }) => state);
   expect(told()).toEqual(["unknown"]);
-  expect(next.approvals.elsewhere(SESSION)).toEqual([]);
+  expect(next.approvals.elsewhere(SESSION, 1)).toEqual([]);
   await next.send(Promise.resolve("done"));
   await until(() => next.approvals.cards("pocket", 1)[0]?.state === "done");
   expect(told()).toEqual([]);

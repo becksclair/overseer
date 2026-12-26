@@ -1,8 +1,8 @@
 # A lane of her own
 
-Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far is her prompt for what the owner types outside a call, and steps 1 and 2 of the [order](#order-each-step-shipping-alone) below: the ledger knows both lanes, and everything still runs in `work`. A session can go on with another model.
+Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far are her prompt for what the owner types outside a call, and steps 1, 2, 3 and 6 of the [order](#order-each-step-shipping-alone) below: the chat has its own thread and its own model once `OVERSEER_CHAT_LANE=1` is set. Without that, everything runs in `work`.
 
-Today one foreground task may be unfinished in the whole daemon. One `OperatorSlot` and one event subscription enforce that. Typed requests and work from a call share the session's one Brain thread. So a job left over from a call holds up every chat.
+One foreground task may still be unfinished in the whole daemon. One `OperatorSlot` and one event subscription enforce that. So a job left over from a call holds up every chat until step 4.
 
 ## Two lanes
 
@@ -11,15 +11,24 @@ Today one foreground task may be unfinished in the whole daemon. One `OperatorSl
 | `chat` | What the owner types outside a call                           | A new one, Kate's own                                |
 | `work` | Everything else: work from a call, phone errands, Mac control | The session's present one, with its prompt and cache |
 
+Some of what is typed belongs to the work as well: while a call is up or the owner has handed the Mac over in that session, and a request that comes with a window, a chosen Drive document or a contact, as only `work` can look at those. A session that somebody else called first stays one thread, with the limits of a caller. Where the owner has a chat, a caller is refused and the owner is told.
+
 A lane has one thread per session and one unfinished task. **No thread ever serves two lanes.** Everything below rests on that.
 
-**The lane is settled when the request is committed, and stored with it.** `isOwnerChat` gives the rule, but today it looks at the call that is up when the request is sent, which only memory knows. The daemon will pass the lane into `commitCommand`, as it does `needsOwner`. Then neither a later call nor a restart changes who answers.
+**The lane is settled when the request is committed, and stored with it.** The daemon passes it into `commitCommand`, as it does `needsOwner`. So neither a later call nor a restart changes who answers.
 
 **Both lanes share the session's one count of generations.** Transcripts, plans, capture positions, effort and helper results name a thread by session and generation, so they and the thread ID stay as they are. Only the binding has the lane, with one active row for each. A new thread takes the session's highest generation plus one, and the next context epoch. The binding also names the thread it replaces or began from, since that need not be `generation - 1`.
 
 **Clients know a session by its `work` thread.** There is always one, and Reset, the session list and what is said on a call go by its numbers. The `chat` thread begins with the first typed request, in the same transaction, and starts at the same event as the `work` thread. A Reset ends both, so the generations between two Resets are one conversation. A secret read in any of them withholds all.
 
-**Knowing what the other lane did.** What was said in other sessions and on calls already reaches a typed request this way, and so does why an earlier typed one failed: see [Said on other devices](source-labels.md#said-on-other-devices). Before each run, a lane gets what happened in the session since its last one: what was said, finished or is still running. It is fenced as data with its source labels, and recent calls come word for word. What does not fit is named, with its pointer.
+**Knowing what the other lane did.** Before each run, a lane gets what happened in the session since its last one, fenced as data with its source labels:
+
+- **What was said,** in the way that it hears of [other devices](source-labels.md#said-on-other-devices): what the other lane was asked and answered, and how a request there ended. What does not fit is named, with its pointer. A session that is withheld, or that somebody else called on, has no pointers, so there the text says that only the owner can see the rest.
+- **What its helpers found.** Each result is told once in each lane, with a mark of its own.
+- **What became of approvals,** once they are answered. A card that still waits in the other lane is not told.
+- **What is open:** requests, helpers, coding jobs and phone errands of both.
+
+The `chat` thread begins with the history of `work`, so none of that is news to it.
 
 **A long job of her own.** She hands it to a helper, which already runs outside the slot, and ends her turn. When to do that is her judgment. A message typed while she still works joins that run at its next step, as an addition from a call does today.
 
@@ -29,9 +38,9 @@ A lane has one thread per session and one unfinished task. **No thread ever serv
 
 If it is unclear, nothing is stopped or added to. Kate gets the list and asks, and the judge reads the answer together with her question. After a hang-up nobody can ask, so the owner is told that nothing was done, through `onRequestDropped`.
 
-**Helpers.** Today a Cancel stops every running helper of the session. A helper belongs to the task that gave its present instruction, because `send_input` reuses it, and a Cancel stops only those of its task. `brain_worker_runs` has that `task_id`, but only for helpers that file results, so the live helper keeps it too. One whose task has ended is a job of its own, stopped by its own ID.
+**Helpers.** Today a Cancel stops every running helper of its own thread, and none of the other one. A helper belongs to the task that gave its present instruction, because `send_input` reuses it, and a Cancel stops only those of its task. `brain_worker_runs` has that `task_id`, but only for helpers that file results, so the live helper keeps it too. One whose task has ended is a job of its own, stopped by its own ID.
 
-**Neither lane may instruct, interrupt or close a helper of the other.** `send_input` and `close_agent` already refuse one of another generation. She sees it among the running jobs, and only the owner's Cancel reaches across.
+**Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across. Built.
 
 ## What else depends on the single slot
 
@@ -48,9 +57,9 @@ If it is unclear, nothing is stopped or added to. Kate gets the list and asks, a
 ## What changes where
 
 - **`ledger.ts`:** `lane` on `task_dispatches`, `operator_thread_bindings` and the settling state, with one index each per lane. One schema step, 90, in `operator-lanes.ts`. Existing rows are `work`. Built.
-- **`runtime.ts`:** most of the work. The daemon makes two of the unchanged `OperatorSlot`. `handleOperatorEvent` finds the lane by thread ID. Queue, recovery and subscription run per lane.
+- **`runtime.ts`:** most of the work. Each request goes to the thread of its lane. Built. For step 4 the daemon makes two of the unchanged `OperatorSlot`. `handleOperatorEvent` finds the lane by thread ID. Queue, recovery and subscription run per lane.
 - **`intent.ts` and `index.ts` in `provider-openai`:** the judge's list of jobs and its question which one is meant, and the ID on a stop or addition.
-- **`brain-subagents.ts`, `node-repl-worker.ts`, `service.ts`:** Cancel by task, kernels by lane, tool scope and cards by task.
+- **`brain-subagents.ts`, `node-repl-worker.ts`, `service.ts`:** tool scope by lane, and helpers of the other lane to look at. Built. Still to come are Cancel by task, kernels by lane and cards by task.
 - **`brain-operator`:** opens a thread from saved history. Additions to a run also for typed messages.
 - **`specs/task-dispatch`:** a second lane in the model, a broken version in which both share a thread, and one in which recovery looks for the other lane's thread. Built.
 
@@ -70,16 +79,16 @@ All of it is saved in one transaction with the new binding (`continued-thread.ts
 
 **The binding records why it began:** with the session, a Reset, the owner unlocking a phone call, a move from T3, a model change or the first `chat` thread. Only the last two go on from the conversation before. An unlock counts as a Reset, and so does a reason that was never recorded. If a model change did too, it would forget the conversation and lift a block on memory.
 
-The `chat` thread of an existing session begins in the same way, from its present thread.
+The `chat` thread of an existing session begins in the same way, from its present thread, which goes on beside it. So what is open stays where it is, and the session keeps its **one plan**, which either lane can change, the owner sees and a call is told of. A copy for each would drift apart.
 
 ## Order, each step shipping alone
 
 1. **Lanes in the data, one slot in use.** Built. Nothing visible changes. _Tests:_ migration with a row in every state, `verify:task-dispatch` with two lanes, all present tests unchanged.
 2. **Start a thread from saved history,** used for changing model. Built, for the `work` thread, which has every request until step 3. The apps cannot choose a model for an existing session yet, only `PATCH /v1/sessions/<id>/operator-model` can. _Tests:_ names, plans and open loops survive. A finished action is not repeated. A kept-out source stays out, and a web page read before still blocks `node_repl`. A helper's result arrives once. A stop before and after the change, which is one commit.
-3. **The `chat` thread, still one task at a time.** _Tests:_ something agreed on a call is known in text and the other way round. In rehearsal calls, work is no worse without the typed history in its thread.
+3. **The `chat` thread, still one task at a time.** Built. _Tests:_ something agreed on a call is known in text and the other way round. Each thing is told once, also after a stop at any commit. Still open: in rehearsal calls, work is no worse without the typed history in its thread.
 4. **Both lanes at once.** _Tests:_ a typed question is answered while a job from a call runs. A Cancel, crash, lost connection or waiting approval in one lane leaves the other and its helpers alone. The owner stops either job or both by voice, and an unclear stop leads to a question. Mac control turned off during a chat.
 5. **Joining a run, and handing over.** _Tests:_ a second question during her own long job. A reused helper stops with its present task only. One that finishes after a restart is reported once.
-6. **The model for the chat:** Claude Sonnet 5.6 at medium effort, set apart from the work's model ([ADR 0002](adr/0002-model-routing-and-fail-closed-auth.md)). The setting exists and step 3 puts it to use. The lane is off until `OVERSEER_CHAT_LANE=1`, and stays off without a usable Anthropic key, so a release can ship without it. `scripts/chat-model-lab.ts` tries the model against a stand-in.
+6. **The model for the chat:** Claude Sonnet 5.6 at medium effort, set apart from the work's model ([ADR 0002](adr/0002-model-routing-and-fail-closed-auth.md)). Built. The lane is off until `OVERSEER_CHAT_LANE=1`, and stays off without a usable Anthropic key, so a release can ship without it. `scripts/chat-model-lab.ts` tries the model against a stand-in.
 
 ## Waits for "one chat on every device"
 

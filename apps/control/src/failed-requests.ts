@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
-import type { LateBackground } from "@overseer/operator-contract";
+import type { LateBackground, OperatorLane } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources } from "@overseer/protocol";
 import { z } from "zod";
 import { readCleared } from "./call-limits.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { ASKED_BY_CALLER, EVENT_TASK } from "./main-conversation.ts";
+import { IS_IN_LANE } from "./operator-lanes.ts";
 import {
   beginning,
   CANCELLED_BY_OWNER,
@@ -13,6 +14,7 @@ import {
   END_REASON,
   endOf,
   type Failure,
+  historyThrough,
   MESSAGE_BYTES,
   openableOwn,
   requestsInThread,
@@ -59,15 +61,19 @@ const IS_LOOKUP = ["Contact", "Drive", "Window"]
   .join(" OR ");
 
 /**
- * The requests of a session that failed or were stopped, and that its thread has not heard of. One
- * that the owner cancelled is not among them. Undefined if there is none. `stated` are the approvals
- * of which it says what became, or the results of `workersToldOf` beside it do. `requests` are the
- * typed ones it names, and `signed` the words that are not shown and of which it says that they
- * followed one of them.
+ * The requests that a thread of a session had, itself or in the history that it began with, that
+ * failed or were stopped, and that it has not heard of. One that the owner cancelled is not among
+ * them. Undefined if there is none. `stated` are the approvals of which it says what became, or the
+ * results of `workersToldOf` beside it do. `requests` are the typed ones it names, and `signed` the
+ * words that are not shown and of which it says that they followed one of them.
  */
 export function readFailedRequests(
   database: Database,
-  { sessionId, timeZone }: { sessionId: string; timeZone?: string | undefined },
+  {
+    sessionId,
+    lane = "work",
+    timeZone,
+  }: { sessionId: string; lane?: OperatorLane; timeZone?: string | undefined },
   told: readonly unknown[],
   workersToldOf?: ReadonlySet<string>,
 ):
@@ -78,6 +84,7 @@ export function readFailedRequests(
     })
   | undefined {
   const known = told.flatMap((mark) => markSchema.safeParse(mark).data?.failed ?? []);
+  const isHeard = (event: string) => `(${event}.sequence <= ?3 OR ${IS_IN_LANE(event, lane)})`;
   // A typed request that was answered since has told of the failures before it, or an older version
   // left them out and they are long past. A lookup has a prompt of its own and tells nothing.
   const failures = database
@@ -91,7 +98,7 @@ export function readFailedRequests(
         requestSequence: number | null;
         call: string | null;
       },
-      [string, string]
+      [string, string, number]
     >(`
       SELECT * FROM (
         SELECT e.sequence, e.created_at AS at, ${EVENT_TASK("e")} AS taskId,
@@ -105,13 +112,14 @@ export function readFailedRequests(
           ${askedOnCall("e")} AS call
         FROM session_events e INDEXED BY session_events_type
         WHERE e.session_id = ?1 AND (e.event_type = 'TaskFailed' OR ${STOPPED("e")})
+          AND ${isHeard("e")}
           AND e.sequence > max(
             coalesce((SELECT context_start_sequence FROM operator_thread_bindings
               WHERE voice_session_id = ?1 AND lane = 'work' AND status = 'active'), 0),
             coalesce((SELECT answered.sequence
               FROM session_events answered INDEXED BY session_events_type
               WHERE answered.session_id = ?1 AND answered.event_type = 'TaskCompleted'
-                AND ${typedRequest("answered")} IS NOT NULL
+                AND ${typedRequest("answered")} IS NOT NULL AND ${isHeard("answered")}
                 AND NOT EXISTS (SELECT 1 FROM command_receipts receipt
                   WHERE receipt.command_id = answered.command_id AND (${IS_LOOKUP}))
               ORDER BY answered.sequence DESC LIMIT 1), 0))
@@ -119,7 +127,7 @@ export function readFailedRequests(
           AND NOT ${CANCELLED_BY_OWNER("e")}
       ) WHERE requestSequence IS NOT NULL OR call IS NOT NULL ORDER BY sequence
     `)
-    .all(sessionId, JSON.stringify(known));
+    .all(sessionId, JSON.stringify(known), historyThrough(told));
   if (failures.length === 0) return;
 
   const requests = new Set(failures.flatMap(({ requestSequence }) => requestSequence ?? []));
@@ -129,7 +137,7 @@ export function readFailedRequests(
   });
   const clock = clockIn(timeZone, true);
   const ends = failures.map((failure) => endOf(database, sessionId, failure, false, workersToldOf));
-  const inThread = requestsInThread(database, sessionId);
+  const inThread = requestsInThread(database, sessionId, lane);
   const has = (failure: Failure) => wasSent(failure) && inThread.has(failure.taskId ?? "");
   const openable = openableOwn(database, sessionId, requests);
   const unsent = failures.filter((failure) => !has(failure)).length;

@@ -48,6 +48,11 @@ export async function startTypedWork(
   runtimeOptions:
     | Partial<OperatorRuntimeOptions>
     | ((ledger: Ledger) => Partial<OperatorRuntimeOptions>) = {},
+  /**
+   * Whether what the owner types gets a thread of its own, from the next start of the daemon on. It
+   * runs the same scripted model.
+   */
+  chatLane: { isOn: boolean } = { isOn: false },
 ) {
   const { directory, openLedger, start } = await daemonParts((request) => {
     const client = request.headers.get("x-client-id");
@@ -133,6 +138,13 @@ export async function startTypedWork(
         manager,
         model: DEFAULT_BRAIN_MODEL,
         foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+        ...(chatLane.isOn && {
+          chat: {
+            instanceId: FIREWORKS_PROVIDER,
+            model: FIREWORKS_BRAIN_MODEL,
+            options: [{ id: "reasoningEffort", value: "low" }],
+          },
+        }),
       },
       (id, generation) => ledger.operatorGenerationDriver(id, generation),
     );

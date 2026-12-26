@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type {
+  OperatorLane,
   OperatorToolBinding,
   TrustTier,
   VoiceQuote,
@@ -273,6 +274,8 @@ export type PhoneCallOnlyPluginsSource =
 export type ContextPointerToolBindingOptions = {
   store: ContextPointerStore;
   currentSessionId: string;
+  /** The lane of the request that asks, whose thread is told what is read. */
+  lane?: OperatorLane;
   trustTier?: TrustTier;
   isPhoneCallSession?: boolean;
   resolvers?: ContextPointerPeekResolvers;
@@ -1901,11 +1904,11 @@ export function createContextPointerToolBinding(
 
       const nowMs = options.now?.() ?? Date.now();
       const extraSecrets = getSecrets();
-      const threadId = options.store.threadOf(options.currentSessionId);
+      const threadId = options.store.threadOf(options.currentSessionId, options.lane);
       /** Whether nobody waits for the answer any more. It must not count as read then. */
       const isOver = () =>
         call.signal?.aborted === true ||
-        options.store.threadOf(options.currentSessionId) !== threadId;
+        options.store.threadOf(options.currentSessionId, options.lane) !== threadId;
       const over: ContextPointerDeniedResult = { kind: "denied", reason: "This request is over." };
 
       if (name === PEEK_CONTEXT_TOOL_NAME) {
@@ -1927,7 +1930,7 @@ export function createContextPointerToolBinding(
         if (isSaidHandle(pointerId)) {
           if (isOver()) return over;
           const said = options.resolvers?.openSaid?.(
-            { sessionId: options.currentSessionId, threadId },
+            { sessionId: options.currentSessionId, lane: options.lane, threadId },
             pointerId,
             (text) => cutPassage(text, { from, focus, maxChars }),
           );

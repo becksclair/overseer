@@ -3915,6 +3915,12 @@ function recordedTrustTier(
   return "owner";
 }
 
+/** Whether the thread that begins with this record was made for somebody who called. */
+export function isCallersThread(first: BrainTranscriptRecord): boolean {
+  const [lead] = restore([first]).allMessages;
+  return recordedTrustTier(lead, recordedNonce(lead)) === "external_phone";
+}
+
 /** Tells the model how tool output (and remote phone caller turns) are marked; the nonce keeps data from forging the end. */
 export function fenceInstruction(nonce: string, options?: { trustTier?: TrustTier }): string {
   if (!FENCE_NONCE_PATTERN.test(nonce)) {
