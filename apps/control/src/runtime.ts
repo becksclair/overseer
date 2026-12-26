@@ -305,6 +305,7 @@ import {
 import {
   callOf,
   ambientSources,
+  holdsOutsideText,
   lentSources,
   clearTurn,
   recordedSources,
@@ -8141,6 +8142,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
                 tellsOutsideRecap(ledger.database, ownerBriefing?.included.get("episodes")) ||
+                // What this session said before can repeat a recap that is no longer told.
+                snapshotSources(ledger.database, sessionId, captured.snapshot, later).some(
+                  holdsOutsideText,
+                ) ||
                 (typed && drawsOnOutside(typed.sources)) ||
                 existingConnection?.privateStartup ||
                 recoveringMediaConnection?.privateStartup ||

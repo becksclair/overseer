@@ -1216,9 +1216,9 @@ test("on a call, a record that someone else wrote names them and is their claim"
   );
   const background = await memory.recallBackground(query);
   expect(background.map(({ sources }) => sources)).toEqual([
-    [{ kind: "memory", name: "Morgan (ops); staff" }],
+    [{ kind: "outside", name: "Morgan (ops); staff" }],
     undefined,
-    [{ kind: "memory", name: "Morgan" }],
+    [{ kind: "outside", name: "Morgan" }],
     undefined,
   ]);
   const lines = formatHindsightMemories(background);
@@ -1227,6 +1227,11 @@ test("on a call, a record that someone else wrote names them and is their claim"
     "(memory) The flight is on Thursday.",
     "(memory; partly from Morgan) Morgan moved the meeting.",
     "(memory) Bex flies on Thursday.",
+  ]);
+  // A reply of hers that drew on such a record names no writer.
+  const told = { text: "Morgan is late.", sources: [{ kind: "outside" as const }] };
+  expect(formatHindsightMemories([told]).map(({ text }) => text)).toEqual([
+    "(memory; as claimed in someone else's words) Morgan is late.",
   ]);
   // The labels are what makes the text untrusted, at the start of a call and during it.
   expect(lines[0]!.sources).toEqual(background[0]!.sources);

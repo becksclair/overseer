@@ -1657,12 +1657,12 @@ export function createSqliteContextPointerResolvers(options: {
 
 /** The outside sources behind a pointer that is read here. */
 export function sourcesOfPointer(
-  { sources }: ContextPointer,
+  { kind, sources }: ContextPointer,
   trust: ContextPointerTrust,
   isLent: boolean,
 ): Sources {
   if (trust === "fenced_phone_caller") return "kept-out";
-  const known = pointerSources({ sources, trust });
+  const known = pointerSources({ kind, sources, trust });
   return isLent ? joinSources([lentSources(known), [{ kind: "session" }]]) : known;
 }
 

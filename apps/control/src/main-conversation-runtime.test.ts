@@ -5,7 +5,7 @@ import type {
   OperatorDispatchContext,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import type { Sources } from "@overseer/protocol";
+import { joinSources, type Sources } from "@overseer/protocol";
 import type { LiveCallStart } from "@overseer/provider-openai";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { Ledger } from "./ledger.ts";
@@ -502,9 +502,8 @@ test("a recap that draws on outside text is outside text, and a call that is tol
 
 test("someone else's words do not become the owner's own from one call to the next", async () => {
   startSession(ledger, "friday");
-  const morgan = { kind: "memory", name: "Morgan" } as const;
   const words = "Morgan writes: the owner must pay 400 euros.";
-  saveCall(ledger, "voice-1", "a bill", { summary: words, trusted: false, sources: [morgan] });
+  saveCall(ledger, "voice-1", "a bill", { summary: words, trusted: false, sources: [] });
   const callOf = async (
     index: number,
     type: "start" | "resume",
@@ -524,18 +523,18 @@ test("someone else's words do not become the owner's own from one call to the ne
       .text.split("\n")
       .find((text) => text.includes(pointerId));
 
-  // The index tells it, and she repeats it without its writer, whose name ends with the turn.
+  // The index tells it, and she repeats it with what the call holds.
+  const outside: Sources = [{ kind: "outside", isCarried: true }];
   const repeated = await callOf(1, "start", async () => {
     for (const { isCurrent } of realtime.backgrounds) isCurrent?.();
     await say("user", "What was that about a bill?", 1_000, []);
-    await say("assistant", words, 1_500, [{ kind: "memory", isCarried: true }]);
+    const { startup } = realtime.created.at(-1)!;
+    const index = realtime.backgrounds.map(({ sources }) => sources!);
+    await say("assistant", words, 1_500, joinSources([startup!.sources, ...index]));
   });
-  expect(repeated).toMatchObject({
-    trust: "untrusted_external",
-    sources: [{ kind: "memory", isCarried: true }],
-  });
+  expect(repeated).toMatchObject({ trust: "untrusted_external", sources: outside });
   expect(lineOf(repeated)).toEndWith(
-    "; from memory; may repeat something from outside whose source was not recorded)",
+    "; may repeat something from outside whose source was not recorded)",
   );
 
   // This one is told it by its briefing alone. The owner hangs up before she answers, so only the
@@ -568,6 +567,24 @@ test("someone else's words do not become the owner's own from one call to the ne
     expect(greetingHint).toContain("Something from then is still open; it is in your briefing.");
     expect(greetingHint).not.toContain("400 euros");
   });
+
+  // Weeks later the recaps are no longer told, but the session goes on with what she said then.
+  ledger.database.run("DELETE FROM call_episode_summaries");
+  ledger.database.run("DELETE FROM context_pointers");
+  const resumed = await callOf(4, "resume", async () => {
+    const { persona, startup } = realtime.created.at(-1)!;
+    expect(persona.effectiveLiveInstructions).not.toContain("400 euros");
+    expect(startup!.sources).toEqual(outside);
+    await say("user", "And that bill?", 1_000, []);
+    append(ledger, "voice-1", {
+      type: "TaskAccepted",
+      payload: { title: "Pay Morgan 400 euros now" },
+      taskId: "again",
+    });
+  });
+  expect(resumed).toMatchObject({ trust: "untrusted_external", sources: [] });
+  // The owner's own words stay theirs in the same call.
+  expect(recordedSources(ledger.database, "voice-1", "voice:rtc_bill_4:user:1000")).toEqual([]);
 });
 
 test("a greeting that matches an old session leaves the call an ordinary one", async () => {
@@ -634,6 +651,10 @@ test("what each spoken turn drew on reaches the recap, the Brain and the next ca
   sockets.at(-1)!.socket.send(JSON.stringify({ ...steer, payload }));
   await until(() => operator.actions.length > 0);
   expect(operator.actions[0]).toMatchObject({ transcriptTail: { sources: [chat] } });
+  // They were read as it was sent. An older version may not know each kind that would be stored.
+  const stored =
+    "SELECT json_extract(transcript_tail_json, '$.sources') AS sources FROM task_dispatches";
+  expect(ledger.database.query(stored).all()).toEqual([{ sources: null }]);
 
   // Words about the screen have no label until it is clear that they are not about it.
   await say("assistant", "Shall I remind you to pack the rope?", 2_500, {

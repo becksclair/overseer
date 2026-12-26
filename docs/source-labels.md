@@ -6,9 +6,13 @@ Design for the rest of the Foundation stage of [ADR 0005](adr/0005-one-continuou
 
 `{ kind, ref?, name?, isCarried? }`
 
-- `kind`: `calendar`, `notes`, `whatsapp`, `mail`, `contacts`, `location`, `web`, `files`, `coding`, `memory`, `session` (another session), `phone` (what an errand brought back) or `connector` (any other plugin).
+- `kind`: `calendar`, `notes`, `whatsapp`, `mail`, `contacts`, `location`, `web`, `files`, `coding`, `memory`, `session` (another session), `phone` (what an errand brought back), `connector` (any other plugin) or `outside` (words of someone else, where nobody recorded which of these they came by).
 - `ref`: a stable ID, such as a chat or thread. It never leaves the daemon. `name` says whose chat it is. It is outside text, so it is scrubbed and fenced.
 - `isCarried`: not read for this turn. An earlier one read it, or it came unasked, as in a briefing. Otherwise "so, one o'clock" a turn after a message would pass as the assistant's own knowledge. One turn later the label still has its name, and after that only its kind.
+
+**Someone else's words without a source of their own.** `outside` keeps them from turning into the owner's own on the way from one call to the next. Three places give it: a memory that someone else wrote, beside `memory` and with the writer's name, a recap that is outside text and names nothing outside, wherever its sources are handed on (`pointerSources`, `ambientSources`), and whatever was written from these. It ages like any label, so a reply has it however old it is. The owner's own turns have no labels and are quoted and saved as before.
+
+An older version does not know the kind. In the tables of labels and beside stored tool results it reads such a list as `kept-out`, beside a stored prompt as `unknown`, and the line of a memory as part of its text. It would not start with an objective or a waiting task that has the kind. So an objective stores a memory with a name instead, which `objectiveSources` reads back, and a waiting task stores no labels, because they are read as it is sent.
 
 The code that reads a source attaches the label: the fence name on every tool result gives the kind, and the tool adds the rest. No text is inspected.
 
@@ -126,10 +130,10 @@ Title and summary show on calls for the owner's own calls whose sources are know
 
 It stays outside text in every other way, so opening it fences it. Two things give a recap the trust `untrusted_external`:
 
-- **Its labels**, if they name anything except `memory` and `session` (`holdsOutsideText`). Recaps that were saved before this rule are marked when the ledger is opened.
-- **Its call**, if that was told outside text, also in the recap of an earlier call (`tellsOutsideRecap`). Labels alone would lose this. A memory that someone else wrote is still a `memory`, and its writer's name ends with the turn. The title of a job can repeat what a recap said before any reply has a label.
+- **Its labels**, if they name anything except `memory` and `session` (`holdsOutsideText`), such as `outside`. Recaps that were saved before this rule are marked when the ledger is opened.
+- **Its call**, if that was told outside text, also in the recap of an earlier call (`tellsOutsideRecap`). A call that goes on with what the session said before counts too, if those replies drew on something outside, because the recap they repeat may no longer be told. The labels of the new recap alone would lose this: the title of a job can repeat what a recap said before any reply has a label.
 
-So a recap can be outside text without naming anything outside. It then says "(may repeat something from outside whose source was not recorded)". A call that is told such a recap is no fork checkpoint either, because the recording holds what it was told. Recaps that are `kept-out` or `unknown`, from before labels, or of a call with someone else are handled as before. What the owner said on the last call of a session (`recallVoiceTurns`) is found whatever else that call heard, because nothing but the owner's own words is given.
+So a recap can be outside text without naming anything outside. It hands on `outside` then, and says "(may repeat something from outside whose source was not recorded)". A call that is told such a recap is no fork checkpoint either, because the recording holds what it was told. Recaps that are `kept-out` or `unknown`, from before labels, or of a call with someone else are handled as before. What the owner said on the last call of a session (`recallVoiceTurns`) is found whatever else that call heard, because nothing but the owner's own words is given.
 
 The Brain keeps today's handles, byte for byte. Its titles move to stage 3. Today it does legwork for the voice and has handles, peek and search. The index matters to it once it is the main thread, which gets its own shape then. Showing titles now would mean blanking inputs and reasoning run by run after a withdrawal, the piecemeal editing that #612 abandoned because it kept leaking. It would also add approval cards and block `node_repl`.
 

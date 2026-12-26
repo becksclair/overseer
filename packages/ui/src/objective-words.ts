@@ -26,6 +26,7 @@ const SOURCE_NAMES: Record<SourceKind, string> = {
   session: "Another conversation",
   phone: "Phone call",
   connector: "Connected service",
+  outside: "Someone else",
 };
 export const OUTPUT_NAMES: Record<ObjectiveOutput["kind"], string> = {
   message: "Message",

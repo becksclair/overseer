@@ -5,7 +5,7 @@ import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
-import { type Claim, RecallPages, type RecallPage } from "./hindsight-recall.ts";
+import { type Claim, claimSources, RecallPages, type RecallPage } from "./hindsight-recall.ts";
 import {
   hindsightRetainRequest,
   type HindsightReceipts,
@@ -351,11 +351,7 @@ export class HindsightIntegration {
       const text = entry.text.trim();
       if (!text) continue;
       const { domain, sourceRole, sourceAuthor, eventTime, derived, heard } = entry;
-      // Someone else's record is outside text, whatever it drew on itself.
-      const sources: SourceLabel[] = [
-        ...(entry.sources ?? []),
-        ...(sourceAuthor ? [{ kind: "memory" as const, name: sourceAuthor }] : []),
-      ];
+      const sources = claimSources(entry);
       items.push({
         text,
         ...(domain !== undefined && { domain }),

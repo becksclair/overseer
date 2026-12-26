@@ -900,9 +900,13 @@ export function formatHindsightMemories(
     const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
     const kinds = (isCarried: boolean) => [
       ...new Set(
-        sources?.flatMap(({ kind, ...label }) =>
-          !!label.isCarried !== isCarried || (kind === "memory" && author) ? [] : kind,
-        ),
+        sources?.flatMap(({ kind, ...label }) => {
+          // The author says it already.
+          const isSaid = author && (kind === "memory" || kind === "outside");
+          if (!!label.isCarried !== isCarried || isSaid) return [];
+          if (kind !== "outside") return kind;
+          return isEs ? "palabras de otra persona" : "someone else's words";
+        }),
       ),
     ];
     const read = kinds(false);
