@@ -5,6 +5,7 @@ import { enrollPhone } from "./brain-driver-daemon.ts";
 import { CardAlerts } from "./card-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { Ledger } from "./ledger.ts";
+import { recordSources } from "./source-labels.ts";
 
 ownClock();
 const cleanups: Array<() => unknown> = [];
@@ -111,6 +112,29 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
       all().forEach(({ itemId }) => ledger.phoneErrands.markInboxItemReviewed(itemId, "read")),
   };
 }
+
+test("a result on a withheld phone stays on that phone unless its sources are known", () => {
+  const { ledger, alerts, finish, on, showCards } = setup({ phones: ["phone", "tablet"] });
+  showCards(MAC);
+  ledger.conversation.withhold("pocket");
+  expect(ledger.conversation.isWithheld("pocket")).toBeTrue();
+  recordSources(ledger.database, "pocket", "plan", "kept-out");
+  finish("plan", "pocket");
+  const item = ledger.phoneErrands.listInboxItems()[0]!;
+  expect(alerts.mayShow(item, "phone")).toBeTrue();
+  expect(alerts.mayShow(item)).toBeFalse();
+  expect(alerts.mayShow(item, "tablet")).toBeFalse();
+  expect(on()).toEqual(["phone"]);
+  recordSources(ledger.database, "pocket", "tickets", []);
+  finish("tickets", "pocket");
+  const shared = ledger.phoneErrands
+    .listInboxItems()
+    .find(({ dedupeKey }) => dedupeKey === "job:tickets:12")!;
+  expect(alerts.mayShow(shared)).toBeTrue();
+  expect(alerts.mayShow(shared, "tablet")).toBeTrue();
+  ledger.conversation.clear("pocket", 0, new Date().toISOString());
+  expect(alerts.mayShow(item)).toBeFalse();
+});
 
 /** Overseer starts again after a result that may have been shown or read by then. */
 async function restarted(given: {

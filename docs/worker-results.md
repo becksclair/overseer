@@ -287,12 +287,78 @@ seconds after the start, when the devices have said whether the owner is at them
 already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
+A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
+answer to the job nor what the others found. What comes of it later is told by itself.
+
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call
 before the app reports the hang-up. If it may not have worked, or if it needed the screen, they get
 an item that says so. A call that is only lost starts nothing.
 
 Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
 workers answer in plain text, as they did before.
+
+## What she writes by herself
+
+An answer that the chat already shows needs no second message. A worker's result that came in after it
+does, and so does an errand or a coding job that ended. Kate writes those to the owner herself
+(`own-posts.ts`), and the message alerts them like any other result unless they have it in front of them.
+
+| What ended            | Where it waits until it is told                                         |
+| --------------------- | ----------------------------------------------------------------------- |
+| Background worker     | The `job_alerts` row of its job, and `brain_worker_runs`                |
+| Errand                | Its inbox item, and an `item:` row in `job_alerts`                      |
+| Coding job in T3 Code | A `coding:` row from its first instruction, then an inbox item as above |
+| Message from a caller | Not told by her. It reaches the chat with the caller's exact words      |
+
+- **One turn, no task.** Once the operator is free, she gets everything of that conversation that is
+  untold at that moment, so jobs that end close together share a turn. No waiting time decides that.
+  Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
+  owner knows something already, or leaves it in the inbox. What she writes outside the tool is not shown.
+- **Who knows the report.** She writes on the work thread, which receives the full reports it may
+  read, including references and corrections. Only those reports count as given to that thread.
+  When the chat has its own thread, it keeps its own record of which reports it has received.
+  If a typed request interrupts her, she answers it first. When she resumes, she gets a reference
+  to any unchanged report her thread still holds.
+- **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
+  the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
+  An outcome that changed is offered again. The post, its inbox item and the end of the row are one
+  transaction, so a restart neither loses the message nor sends a second one.
+- **Heard on a call.** A worker's result that she told on a call is not posted. One that they may have
+  heard only in part is still given to her, with a note that says so. Her last words are judged after
+  the hang-up, and a verdict that comes in while she writes counts too.
+- **A coding job that is also watched.** Its end is told once, as the end of the job, since a watch knows
+  only that the run is over. The watch leaves its event unread until then. If the job cannot be
+  followed any more, the watch tells it. If the owner had the end from a watch before, nothing is
+  posted, and what came of the job stays unread in the inbox without an alert.
+- **Two minutes at most.** An outcome waits no longer than that for other work, for a call on another
+  device or because she was interrupted, however often. The owner then gets it as it is, with an alert.
+  Nothing begins that time anew except a restart. A card can hold the operator for days, so nothing
+  waits with one at all, whichever came first.
+- **The owner comes first.** A message, a call, a Reset or the switch ends her turn, and so does a
+  request from somebody else who is on the line. What she has not posted stays untold.
+- **During a call.** A call in the conversation of the job is told of a worker's result in the
+  background, and what she did not say there follows after the hang-up. On a call on another device she
+  is given a worker's result, or how a coding job ended, to say in a pause. It counts as told only once
+  the owner has heard it. If they hang up before that, she writes, and knows that she had it to say.
+  If no pause comes within two minutes, it alerts them as it is. So does a coding job, at once, if no
+  call can be told: in standby, on the phone line, or if the outcome or its request may not be known
+  there. An errand that ends during any call of the owner's still alerts them as it is.
+- **It never tries forever.** If her turn fails, takes longer than two minutes or ends without a
+  decision, or if three of her messages are refused, the owner gets the outcome as it is, with an
+  alert. `own_post.failed` in the diagnostics log has the reason. The same happens if the switch is
+  off, or if no model may read the outcome.
+- **Data stays data.** The outcomes are outside background, fenced and one JSON line each. The message
+  has the sources of what she was given. The notification says only that a job is finished, failed or
+  needs a decision, as before. The inbox copy follows the same limits as the conversation on
+  other devices. A call checks the sources again at the pause when it can say the result.
+- **The switch** is one row in `own_writing`, read and changed through `GET` and
+  `PUT /v1/settings/own-writing`. A change made on another device in the meantime is refused with the
+  current value.
+
+**Adding a cause.** Something else that ends, such as a watch, needs no path of its own. If its outcome
+is an inbox item, save it with normal priority and call `JobAlerts.tellItem` with its key in the
+same transaction. Name its sources in `itemSources`, or no model reads it and it alerts the owner
+as it is.
 
 ## Which model does what
 

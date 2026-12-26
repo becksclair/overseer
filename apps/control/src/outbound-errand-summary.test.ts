@@ -31,10 +31,13 @@ async function finish(call: {
   asked?: string;
   /** The venue rings back about the same errand. */
   callback?: { turns: readonly string[]; review: ErrandReview | undefined };
+  /** She writes to the owner herself once an errand has ended. */
+  isHers?: true;
 }) {
   const ledger = new Ledger(":memory:");
   const messages: string[] = [];
   const dialed: string[] = [];
+  const hers: string[] = [];
   const asked: { callDate?: string }[] = [];
   const now = "2026-12-23T18:00:00.000Z";
   const errands = new OutboundErrandOrchestrator({
@@ -49,6 +52,10 @@ async function finish(call: {
       return call.review;
     },
     judgeCallback: async () => call.callback?.review,
+    ownPosts: {
+      mayTell: () => call.isHers === true,
+      tell: (_sessionId, dedupeKey) => hers.push(dedupeKey),
+    },
     deliverOwnerChat: async ({ text, turnId }) => {
       // A question asked during the call is delivered on its own, before the summary.
       if (/^errand-(summary|callback):/u.test(turnId ?? "")) messages.push(text);
@@ -131,7 +138,7 @@ async function finish(call: {
   const end = { phoneSessionId, connected: true, events: spoken(call.turns) };
   await errands.handlePhoneCallEnded(end);
   await errands.handlePhoneCallEnded(end);
-  expect(messages).toHaveLength(1);
+  expect(messages.length + hers.length).toBe(1);
   expect(dialed).toEqual([phoneNumber]);
   // The review needs the day of the call to check "mañana" against a date.
   expect(asked[0]?.callDate).toContain("Wednesday, 23 December 2026");
@@ -148,6 +155,9 @@ async function finish(call: {
   return {
     message: messages.at(call.callback ? 1 : 0) ?? "",
     inbox: inbox.summary,
+    priority: inbox.priority,
+    /** The inbox items that she was given to write about. */
+    hers: items.filter(({ dedupeKey }) => hers.includes(dedupeKey)),
     agreements: inbox.agreements,
     saves,
     errand: errands.getErrand(placed.errandId)!,
@@ -236,6 +246,22 @@ const booked = [
   "A A las nueve y media, por favor.",
   "V Anotada queda, mañana jueves 24 de diciembre a las nueve y media, dos personas.",
 ];
+
+test("an errand that has ended is hers to tell, with all of it in one inbox item", async () => {
+  const { message, inbox, priority, hers } = await finish({
+    goal: booking,
+    mandate: transaction,
+    turns: booked,
+    calendar: "saved",
+    review: { verdict: "agreed", evidence: 2, commitment: "made" },
+    isHers: true,
+  });
+  expect(message).toBe("");
+  expect(hers).toMatchObject([{ summary: inbox, errandId: expect.any(String) }]);
+  expect(inbox).toContain("Event saved for Thursday, 24 December 2026, 21:30–23:00.");
+  // Her own message is what alerts them.
+  expect(priority).toBe("normal");
+});
 
 test("a confirmed booking gives the saved time and exactly one event", async () => {
   const { message, inbox, saves } = await finish({

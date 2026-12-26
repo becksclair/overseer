@@ -8,6 +8,7 @@ import {
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
+import type { CodingWorkerState } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -431,9 +432,15 @@ export const write = (text: string): Call => [
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do. */
-export function codingLane(ledger: Ledger, jobs: string[]) {
+export function codingLane(
+  ledger: Ledger,
+  jobs: string[],
+  read = async (): Promise<CodingWorkerState> => ({ status: "idle", running: false }),
+  onEnded?: (sessionId: string) => void,
+) {
   const lane = createCodingWorkerLane({
     ledger,
+    ...(onEnded && { onEnded }),
     host: {
       binding: async () => ({
         instanceId: "claudeAgent",
@@ -448,7 +455,7 @@ export function codingLane(ledger: Ledger, jobs: string[]) {
         jobs.push(text);
       },
       interrupt: async () => {},
-      read: async () => ({ status: "idle", running: false }),
+      read,
     },
   });
   onCleanup(() => lane[Symbol.dispose]());

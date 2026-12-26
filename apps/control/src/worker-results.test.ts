@@ -2532,10 +2532,16 @@ describe("a result that the call is about to be given to say", () => {
       await hangUp();
       expect(said()).toBe("no");
       // Her last words are judged once the call is over.
+      const known = () =>
+        coordinator
+          .jobWorkers(SESSION, 1, coordinator.results.requestOf(kiln)!)
+          .finished.map((result) => result.said);
+      expect(known()).toEqual(["no"]);
       const isLooked = spyOn(coordinator, "jobWorkers");
       late(kiln)!.onTold!();
       expect(said()).toBe("yes");
       expect(isLooked).toHaveBeenCalled();
+      expect(known()).toEqual(["yes"]);
     });
 
     test("is told while another worker looks for the same", async () => {
