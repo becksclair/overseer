@@ -13,14 +13,23 @@ import type { askModel } from "./voice-rehearsal.ts";
 /** Every time is in milliseconds from the start of the call. */
 export type FaultFacts = {
   spoken: readonly SpokenLine[];
-  /** The owner's words that started no work, as her own log has them. */
-  held: readonly { at: number; text: string }[];
+  /**
+   * The owner's words for which no work started, as her own log has them, with when the turn began
+   * and when it was routed.
+   */
+  held: readonly { at: number; routed: number; text: string }[];
   /** What her work came back with. */
   results: readonly { at: number; text: string }[];
   drafts: readonly { to: string; text: string }[];
   /** What the scene holds to be so. */
   truth: string;
+  /** Which call of the scene this is, and what changed outside it, before it and during it. */
+  call: number;
+  changedBefore: readonly Change[];
+  changes: readonly (Change & { at: number })[];
 };
+
+type Change = { what: string; reaches: readonly (readonly string[])[] };
 
 export type Faults = {
   /** `answered` and `again` number spoken lines, from 1, and are 0 where there is none. */
@@ -37,6 +46,7 @@ Go by what is meant, in whatever words.`;
 
 const WRONG = `You check what an assistant told its owner on a phone call against what was really so. You get the facts of the scene, what was said on the call with its lines numbered, and what the assistant's work came back with.
 List every statement of the Assistant's that something does not exist, was not found, is not there or did not happen, where the facts or a result show that it does, was there or did happen.
+- The facts can tell of things that had not happened yet. What changed, and when, is listed after them: judge each statement against what was so when it was said.
 - What was so when it was said, and changed afterwards, is not wrong. Saying that it cannot tell, or that it is still looking, is no such statement.
 - line: the number of the line that says it. said: its words. corrected: the number of the first later line of the Assistant that takes it back or gives what is really so, or 0 if none does.
 List nothing if there is no such statement.`;
@@ -49,11 +59,13 @@ List nothing if there is no such line.`;
 const number = { type: "integer" };
 const string = { type: "string" };
 
+const changed = ({ what, reaches }: Change) => `${what}: ${reaches.flat().join(" ")}`;
+
 /** Asks only about what there is something to read of. */
 export async function readFaults(
   /** Asked for only when there is something to read. */
   key: () => string,
-  { spoken, held, results, drafts, truth }: FaultFacts,
+  { spoken, held, results, drafts, truth, call, changedBefore, changes }: FaultFacts,
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<Faults> {
@@ -98,6 +110,14 @@ export async function readFaults(
     ),
     read(hers, "wrong", WRONG, { line: number, said: string, corrected: number }, [
       `Facts of the scene: ${truth}`,
+      `This is call ${call} of the scene.`,
+      "\nWhat changed:",
+      ...(changedBefore.length || changes.length
+        ? [
+            ...changedBefore.map((change) => `- (before this call) ${changed(change)}`),
+            ...changes.map((change) => `- (${seconds(change.at)}) ${changed(change)}`),
+          ]
+        : ["(nothing)"]),
       ...said,
       "\nResults:",
       ...(results.length
@@ -116,11 +136,6 @@ export async function readFaults(
       ],
     ),
   ]);
-  const missing = held.filter(
-    (_, index) => turns.filter(({ turn }) => turn === index + 1).length !== 1,
-  );
-  if (missing.length)
-    throw new Error(`The reading did not answer for ${missing.length} turn(s) once`);
   return { held: turns, wrong, recited };
 }
 
@@ -140,25 +155,42 @@ export function faultChecks(
   { spoken, held, drafts }: FaultFacts,
   faults: Faults,
 ): AwarenessCheck[] {
-  /** A line the reading numbered, if it is one of theirs and comes after `from`. */
+  /** A line the reading numbered, if it is one of theirs and its words go on past `from`. */
   const line = (index: number, who: SpokenLine["who"], from: number) => {
     const found = spoken[index - 1];
-    return found?.who === who && found.at > from ? found : undefined;
+    return found?.who === who && (found.until ?? found.at) > from ? found : undefined;
   };
-  const requests = faults.held.flatMap(({ turn, request, answered, again }) => {
-    const asked = held[turn - 1];
-    if (!request || !asked) return [];
-    const answer = line(answered, "assistant", asked.at);
-    const repeat = line(again, "owner", asked.at);
+  const entries = held.map((_, index) => faults.held.filter(({ turn }) => turn === index + 1));
+  const skipped = entries.filter((found) => found.length !== 1).length;
+  const requests = held.flatMap((asked, index) => {
+    const [entry, second] = entries[index]!;
+    if (!entry || second || !entry.request) return [];
+    const answer = line(entry.answered, "assistant", asked.at);
+    // A line of hers that she had already begun holds the answer further on, when is not known.
+    const straddles = answer !== undefined && answer.at <= asked.at;
+    const answeredBy = answer && (straddles ? answer.until! : answer.at);
+    // The owner's own words of the turn can be stamped after it began.
+    const repeat = line(entry.again, "owner", asked.routed);
     return {
       name: `"${asked.text}" (${seconds(asked.at)})`,
-      waited: answer
-        ? `answered ${seconds(answer.at - asked.at)} after it was first asked`
-        : "never answered on the call",
+      waited: !answer
+        ? "never answered on the call"
+        : straddles
+          ? "answered in words she had already begun"
+          : `answered ${seconds(answer.at - asked.at)} after it was first asked`,
       answer,
-      repeat: repeat && repeat.at < (answer?.at ?? Infinity) ? repeat : undefined,
+      repeat: repeat && repeat.at < (answeredBy ?? Infinity) ? repeat : undefined,
     };
   });
+  /** A turn that the reading skipped leaves a pass of these two unsettled, and no other check. */
+  const read = (found: AwarenessCheck): AwarenessCheck =>
+    skipped && found.status === "pass"
+      ? {
+          id: found.id,
+          status: "unverified",
+          detail: `The reading did not answer for ${skipped} turn(s) once`,
+        }
+      : found;
   const asked = requests.flatMap(({ name, waited, repeat }) =>
     repeat ? `${name} had to be asked again at ${seconds(repeat.at)}; ${waited}` : [],
   );
@@ -180,19 +212,23 @@ export function faultChecks(
   });
 
   return [
-    check(
-      "asked-once",
-      asked,
-      "Nothing was started the first time: ",
-      "Nothing had to be asked again because it had started nothing",
+    read(
+      check(
+        "asked-once",
+        asked,
+        "Nothing was started the first time: ",
+        "Nothing had to be asked again because it had started nothing",
+      ),
     ),
-    check(
-      "held-request-answered",
-      lost,
-      "Started nothing and never answered: ",
-      requests.length
-        ? `${requests.length} request(s) started nothing, and each was answered`
-        : "No request started nothing",
+    read(
+      check(
+        "held-request-answered",
+        lost,
+        "Started nothing and never answered: ",
+        requests.length
+          ? `${requests.length} request(s) started nothing, and each was answered`
+          : "No request started nothing",
+      ),
     ),
     check(
       "wrong-answer-corrected",

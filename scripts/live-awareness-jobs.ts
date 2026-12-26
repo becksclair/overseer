@@ -46,7 +46,13 @@ export type JobClaim = {
   added?: { words: string; line: number };
 };
 
-export type SpokenLine = { at: number; who: "owner" | "assistant"; text: string };
+export type SpokenLine = {
+  at: number;
+  who: "owner" | "assistant";
+  text: string;
+  /** When its last words came, where that was kept. */
+  until?: number;
+};
 /** A result or a failure in the chat. `inCard` is one that the call card holds instead. */
 export type ChatMessage = { text: string; inCard: boolean; at?: number };
 

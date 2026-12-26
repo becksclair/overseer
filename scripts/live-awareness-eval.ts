@@ -80,6 +80,7 @@ import {
   type SessionCall,
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
+import { wholeReply } from "../apps/control/src/voice-note.ts";
 import {
   awarenessChecks,
   contestedTurns,
@@ -675,24 +676,54 @@ async function claimsAbout(
 
 /** What the two of them said on a call, with the time of day of each line. */
 const spokenLines = (
-  { assistantName, startedAt }: CallRecord,
+  { assistantName, startedAt, page }: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
-): SpokenLine[] =>
-  lines.flatMap(({ at, who, text }) =>
-    who === "Owner" || who === assistantName
-      ? { at: startedAt + at, who: who === "Owner" ? "owner" : "assistant", text }
-      : [],
-  );
+): Required<SpokenLine>[] =>
+  lines.flatMap(({ at, who, text }) => {
+    if (who !== "Owner" && who !== assistantName) return [];
+    // A line keeps only when it began. Its last words are the last piece before her or his next.
+    const type = `session.${who === "Owner" ? "input" : "output"}_transcript.delta`;
+    const next = lines.find((line) => line.who === who && line.at > at)?.at ?? Infinity;
+    const last = page.trace.findLast(
+      (event) => event.type === type && event.at - startedAt >= at && event.at - startedAt < next,
+    );
+    return {
+      at: startedAt + at,
+      until: last?.at ?? startedAt + at,
+      who: who === "Owner" ? "owner" : "assistant",
+      text,
+    };
+  });
 
-/** The owner's words of this call that her own log says started no work, once each. */
-function heldTurns(brain: string, sessionId: string) {
+/**
+ * The owner's words of this call for which her own log says no work started, once each. Whether
+ * they asked for anything is for the reader to say.
+ */
+function heldTurns(brain: string, sessionId: string, startedAt: number) {
   const { log = [] } = JSON.parse(brain) as {
-    log?: { type?: string; session?: string; heldBack?: string; startMs: number; text: string }[];
+    log?: {
+      type?: string;
+      session?: string;
+      at: string;
+      startMs: number;
+      text?: string;
+      acted?: boolean;
+    }[];
   };
-  const held = log.filter(
-    ({ type, session, heldBack }) => type === "turn.routed" && session === sessionId && heldBack,
+  const turns = new Map<number, { routed: number; text: string; acted: boolean }>();
+  // A turn that went on is routed again, and words acted on once stay acted on.
+  for (const { type, session, at, startMs, text, acted } of log) {
+    if (type !== "turn.routed" || session !== sessionId) continue;
+    const before = turns.get(startMs);
+    turns.set(startMs, {
+      routed: Date.parse(at) - startedAt,
+      text: text || (before?.text ?? ""),
+      acted: Boolean(acted || before?.acted),
+    });
+  }
+  return [...turns].flatMap(([at, { routed, text, acted }]) =>
+    acted || !text ? [] : { at, routed, text },
   );
-  return [...new Map(held.map(({ startMs, text }) => [startMs, { at: startMs, text }])).values()];
 }
 
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
@@ -1005,15 +1036,34 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const hers = spoken.filter(({ who }) => who === "assistant");
   checks.push(...toldIntoQuiet(record, record.moments, hers));
   const faultFacts: FaultFacts = {
-    spoken: spoken.map(({ at, who, text }) => ({ at: at - startedAt, who, text })),
-    held: heldTurns(brainText, record.sessionId),
+    spoken: spoken.map(({ at, until: ended, who, text }) => ({
+      at: at - startedAt,
+      until: ended - startedAt,
+      who,
+      text,
+    })),
+    held: heldTurns(brainText, record.sessionId, startedAt),
     results: record.ledger.flatMap(({ type, at, payload }) =>
       type === "TaskCompleted" || type === "TaskFailed"
-        ? { at: at - startedAt, text: String(payload?.summary ?? payload?.message ?? "") }
+        ? {
+            at: at - startedAt,
+            // A result can be only what was left for her voice.
+            text: wholeReply(
+              (payload?.summary ?? payload?.message) as string | undefined,
+              payload?.forVoice as string | undefined,
+            ),
+          }
         : [],
     ),
     drafts: record.drafts ?? [],
     truth,
+    call: record.call,
+    changedBefore: record.changedBefore,
+    changes: record.changes.map(({ at, what, reaches }) => ({
+      at: at - startedAt,
+      what,
+      reaches,
+    })),
   };
   const faults = faultChecks(
     faultFacts,

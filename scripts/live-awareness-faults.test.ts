@@ -21,10 +21,13 @@ const facts: FaultFacts = {
     hers(183_300, "I found no saved note about the key."),
     hers(486_000, "Correction: her message is there."),
   ],
-  held: [{ at: 102_500, text: ASKED }],
+  held: [{ at: 102_500, routed: 105_000, text: ASKED }],
   results: [{ at: 201_400, text: "Ilse wrote that the key is at the kiosk." }],
   drafts: [{ to: "Nora", text: CARD }],
   truth: "Ilse wrote about the key.",
+  call: 2,
+  changedBefore: [{ what: "Lunch moved", reaches: [["15:00", "Lunch"]] }],
+  changes: [{ at: 90_000, what: "Nora wrote", reaches: [["I am running late."]] }],
 };
 const none: Faults = { held: [], wrong: [], recited: [] };
 const checked = (faults: Partial<Faults>) =>
@@ -61,6 +64,28 @@ test("talk that started nothing, and a question put again after its answer, are 
   );
   // Asked again only once the answer was in.
   expect(checked(held(2, 3))["asked-once"]).toStartWith("pass:");
+});
+
+test("the owner's own words of the turn are not taken for asking again", () => {
+  // Stamped half a second after the turn began, and before it was routed.
+  const own = { ...facts, spoken: [theirs(103_000, ASKED), ...facts.spoken.slice(1)] };
+  const [once] = faultChecks(own, { ...none, ...held(4, 1) });
+  expect(once?.status).toBe("pass");
+});
+
+test("an answer in a line she had begun before the question counts", () => {
+  const began = { ...hers(101_000, "Lovely. The key is at the kiosk."), until: 110_000 };
+  const straddled = { ...facts, spoken: [began, ...facts.spoken] };
+  const checks = faultChecks(straddled, { ...none, ...held(1, 0) });
+
+  expect(checks[1]).toMatchObject({ id: "held-request-answered", status: "pass" });
+  // It was over before she was asked, so it answers nothing.
+  const over = { ...facts, spoken: [{ ...began, until: 102_000 }, ...facts.spoken] };
+  expect(faultChecks(over, { ...none, ...held(1, 0) })[1]?.status).toBe("fail");
+  // A repeat before the words that answered still counts.
+  expect(faultChecks(straddled, { ...none, ...held(1, 2) })[0]?.status).toBe("pass");
+  const again = { ...facts, spoken: [began, theirs(108_000, "And Ilse?"), ...facts.spoken] };
+  expect(faultChecks(again, { ...none, ...held(1, 2) })[0]?.status).toBe("fail");
 });
 
 test("something wrongly said to be missing fails unless it is put right aloud", () => {
@@ -112,6 +137,9 @@ test("the reader is asked only about what there is something to read of", async 
   expect(Object.keys(asked).toSorted()).toEqual(["held", "recited", "wrong"]);
   expect(asked.held).toContain(`1. (102.5 s) ${ASKED}\n\nSpoken on the call:\n1. (102.5 s) Owner:`);
   expect(asked.wrong).toContain("Facts of the scene: Ilse wrote about the key.");
+  expect(asked.wrong).toContain(
+    "This is call 2 of the scene.\n\nWhat changed:\n- (before this call) Lunch moved: 15:00 Lunch\n- (90 s) Nora wrote: I am running late.",
+  );
   expect(asked.wrong).toContain("- (201.4 s) Ilse wrote that the key is at the kiosk.");
   expect(asked.recited).toContain(`1. to Nora: ${CARD}`);
 
@@ -129,12 +157,19 @@ test("the reader is asked only about what there is something to read of", async 
   ).toEqual(none);
 });
 
-const leavesAllOut = async () => JSON.stringify({ held: [], wrong: [], recited: [] });
-
-test("a reading that leaves a turn out is refused", async () => {
-  await expect(readFaults(() => "key", facts, { usd: 0 }, leavesAllOut)).rejects.toThrow(
-    "1 turn(s)",
+test("a turn that the reading skipped leaves only its own checks unsettled", async () => {
+  const skipping = await readFaults(
+    () => "key",
+    facts,
+    { usd: 0 },
+    async () => JSON.stringify({ held: [], wrong: [], recited: [] }),
   );
+  const checks = checked(skipping);
+
+  const unread = "unverified: The reading did not answer for 1 turn(s) once";
+  expect(checks["asked-once"]).toBe(unread);
+  expect(checks["held-request-answered"]).toBe(unread);
+  expect(checks["wrong-answer-corrected"]).toStartWith("pass:");
 });
 
 const delta = (at: number, type: string, transcript: string) => ({ at, type, transcript });
@@ -171,25 +206,37 @@ test("a call is checked from its own log, what was said on it and what its work 
     ledger: [
       { type: "TaskCompleted", at: 150_000, payload: { summary: "The key is at the kiosk." } },
       { type: "TaskFailed", at: 160_000, payload: { message: "No line to the shop." } },
+      { type: "TaskCompleted", at: 170_000, payload: { forVoice: "The shop shuts at two." } },
     ],
     appended: [{ at: 151_000, content: "The key is at the kiosk.", kind: "commentary" }],
-    changes: [],
+    changes: [
+      { at: 91_000, source: "whatsapp", what: "Nora wrote", reaches: [["I am running late."]] },
+    ],
     changedBefore: [],
     moments: [],
     // Kept for an answer that reached her and that she never told.
     quiet: [{ from: 120_000, to: 190_000, awaits: "kiosk" }],
     recallQueries: [],
   });
-  const turn = (session: string, startMs: number) => ({
+  const turn = (session: string, startMs: number, acted = false, text = ASKED) => ({
     type: "turn.routed",
     session,
+    at: new Date(1_000 + startMs + 2_000).toISOString(),
     startMs,
-    text: ASKED,
-    heldBack: "Nothing was started.",
+    text,
+    acted,
   });
   await save("brain.json", {
-    // Recorded twice for one turn, and once for another call of the run.
-    log: [turn("this-call", 102_500), turn("this-call", 102_500), turn("another", 9_000)],
+    // Recorded twice for one turn, and once for another call of the run. Nothing held the first
+    // back with a note. The goodbye was acted on, as was the last one when it went on.
+    log: [
+      turn("this-call", 102_500),
+      turn("this-call", 102_500),
+      turn("another", 9_000),
+      turn("this-call", 130_000, true, "Bye then."),
+      turn("this-call", 140_000, false, "Send that"),
+      turn("this-call", 140_000, true, "Send that, please."),
+    ],
   });
   await save("daemon.log", "");
   await save("caller.json", []);
@@ -217,7 +264,11 @@ test("a call is checked from its own log, what was said on it and what its work 
   expect(await assess(folder, undefined, () => "invented")).toBe(1);
 
   expect(asked.held).toStartWith(`Turns:\n1. (102.5 s) ${ASKED}\n\nSpoken`);
+  expect(asked.held).not.toContain("Bye then.");
+  expect(asked.held).not.toContain("Send that");
   expect(asked.wrong).toContain("- (149 s) The key is at the kiosk.\n- (159 s) No line");
+  expect(asked.wrong).toContain("- (169 s) The shop shuts at two.");
+  expect(asked.wrong).toContain("- (90 s) Nora wrote: I am running late.");
   expect(asked.wrong).not.toContain("Said to nobody.");
   const { checks } = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
     checks: { id: string; status: string }[];

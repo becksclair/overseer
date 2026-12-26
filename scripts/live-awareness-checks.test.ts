@@ -306,6 +306,13 @@ describe("a silence kept for an answer", () => {
     expect(read([{ at: 120_000, text: "Corvid 240, by the way." }])).toBe(failed);
   });
 
+  test("does not blame her for an answer that reached her as the quiet ended", () => {
+    expect(read([], [{ ...note, at: 109_500 }])).toBe(
+      'unverified: "Corvid": It reached her only 0.5 s before the 90 s of quiet ended',
+    );
+    expect(read([], [{ ...note, at: 104_000 }])).toStartWith("fail:");
+  });
+
   test("shows nothing when it came too late or she had told it before", () => {
     expect(read([], [])).toBe(
       'unverified: "Corvid": It had not reached her by the end of the 90 s of quiet',
