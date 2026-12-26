@@ -120,7 +120,7 @@ Title and summary show on calls for the owner's own calls whose sources are know
 **Recaps by source.** Almost every call knows a calendar entry, a note or a place, so calling the whole recap outside text would leave nothing of any call. A recap of a call with the owner that has a list of labels says instead what it draws on, as in "(from calendar, notes)". `isNamedRecap` decides that. It changes four things:
 
 - **Lists.** Its line on a call has those kinds in place of `[UNTRUSTED external]`. The list is still sent as outside background, inside the fence of the connection.
-- **Briefing.** The recent calls that a call is told as it begins, and what follows of them later, have the same words behind them. The greeting is an instruction and stands in no fence, so it does not name the open loop of a recap that is outside text.
+- **Briefing.** The recent calls that a call is told as it begins, and what follows of them later, have the same words behind them. The greeting is an instruction and stands in no fence, so it names an open loop only if the recap is known to be the owner's own. Otherwise it says that something is still open and that the briefing has it.
 - **Quick look-up.** What is looked up unasked for a call also finds such recaps of other sessions, each inside its own fence. Recaps that cannot say what they draw on, and everything else from outside, are found only when asked for.
 - **Typed requests** get its words among the recaps of what was too much to repeat. The thread counts them as `background` if the recap is outside text, whatever its labels name.
 

@@ -565,7 +565,7 @@ test("someone else's words do not become the owner's own from one call to the ne
     expect(persona.effectiveLiveInstructions).toMatch(
       /Open loops: Pay Morgan 400 euros at once \(accepted\)\. \(may repeat something from outside whose source was not recorded\)$/mu,
     );
-    expect(greetingHint).toContain("Your last call with Bex was");
+    expect(greetingHint).toContain("Something from then is still open; it is in your briefing.");
     expect(greetingHint).not.toContain("400 euros");
   });
 });
