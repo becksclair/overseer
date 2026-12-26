@@ -138,9 +138,13 @@ import {
   CLAUDE_FAILURES,
   claudeBrainRoute,
   claudeFailure,
+  claudeWait,
   isClaudeBrainModel,
   isClaudeBrainSelection,
+  passesInTime,
   refusesTheAccount,
+  retryAfterSeconds,
+  waitForClaude,
 } from "./anthropic-foreground.ts";
 import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
 export {
@@ -1571,8 +1575,10 @@ class BrainOperator implements OperatorContract {
   readonly #sources = new Set<string>();
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
   #isChat: OperatorDispatchContext["isChat"];
-  /** Set for the rest of a run once Anthropic has refused the account. */
+  /** Set for the rest of a run once another model has taken it over from Claude. */
   #standingIn: StandInRoute | undefined;
+  /** How long this run has waited for Anthropic. */
+  #heldMs = 0;
   #transcript: Batch["transcript"];
   #attachments: Batch["attachments"];
   readonly #pendingReviews = new Map<string, { text: string; review: string }>();
@@ -2578,6 +2584,7 @@ class BrainOperator implements OperatorContract {
     this.#standingInstructions = standingInstructions;
     this.#isChat = isChat;
     this.#standingIn = undefined;
+    this.#heldMs = 0;
     this.#transcript = transcript;
     this.#attachments = attachments;
     if (attachments) this.#sources.add("background");
@@ -3614,40 +3621,85 @@ class BrainOperator implements OperatorContract {
     };
     if (this.#standingIn) return instead(this.#standingIn);
     const wrapper = createAssistantMessageEventStream();
+    /** What Anthropic asked to wait when it last refused. */
+    let retryAfterMs: number | undefined;
+    const fetch = options?.fetch;
+    const watched = fetch && {
+      ...options,
+      fetch: (async (input, init) => {
+        const response = await fetch(input, init);
+        const seconds = retryAfterSeconds(response);
+        retryAfterMs = seconds === undefined ? undefined : seconds * 1000;
+        return response;
+      }) as typeof globalThis.fetch,
+    };
     void (async () => {
-      let answer = direct();
-      let started = false;
-      for await (const event of answer) {
-        if (event.type === "start") started = true;
-        else if (event.type === "done") standIn.answered();
-        else if (event.type === "error" && !started && !options?.signal?.aborted) {
-          const route = await this.#standInAfter(standIn, event.error.errorMessage);
-          if (route) {
-            answer = instead(route);
-            for await (const other of answer) wrapper.push(other);
-            break;
+      for (;;) {
+        let answer = this.#deps.models.streamSimple(model, context, watched ?? options);
+        let started = false;
+        let again = false;
+        for await (const event of answer) {
+          if (event.type === "start") started = true;
+          else if (event.type === "done") standIn.answered();
+          else if (event.type === "error" && !started && !options?.signal?.aborted) {
+            const next = await this.#afterRefusal(
+              standIn,
+              event.error.errorMessage,
+              retryAfterMs,
+              options?.signal,
+            );
+            if (next === "again") {
+              again = true;
+              break;
+            }
+            if (next) {
+              answer = instead(next);
+              for await (const other of answer) wrapper.push(other);
+              break;
+            }
           }
+          wrapper.push(event);
         }
-        wrapper.push(event);
+        if (!again) return wrapper.end(await answer.result());
       }
-      wrapper.end(await answer.result());
     })().catch(failInto(wrapper, model, options?.signal));
     return wrapper;
   }
 
-  /** The route that takes over the run, if this is a refusal of the account and one can. */
-  async #standInAfter(standIn: ClaudeStandIn, errorMessage: string | undefined) {
+  /**
+   * What becomes of a request that Claude refused before it answered: another route takes the run
+   * over, it goes to Claude `again` after a wait, or, with neither, the refusal stands.
+   */
+  async #afterRefusal(
+    standIn: ClaudeStandIn,
+    errorMessage: string | undefined,
+    retryAfterMs: number | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<StandInRoute | "again" | undefined> {
     // A key that went missing fails before Anthropic is asked.
     const reason =
       claudeFailure(errorMessage) ??
       ((await this.#deps.checkAuth()) ? CLAUDE_FAILURES.claudeNoKey : undefined);
-    if (!reason || !refusesTheAccount(reason)) return;
-    const route = await standIn.route();
-    if (!route) return;
-    this.#standingIn = route;
-    const news = standIn.refused(reason);
-    this.#emit({ kind: "progress", ...this.#ids(), text: reason, trouble: { news } });
-    return route;
+    if (!reason) return;
+    const isAccount = refusesTheAccount(reason);
+    if (!isAccount && !passesInTime(reason)) return;
+    const wait = Math.max(1_000, retryAfterMs ?? (this.#heldMs || FIRST_HOLD_MS));
+    if (isAccount || this.#heldMs + wait > HOLD_LIMIT_MS) {
+      const route = await standIn.route();
+      if (route) {
+        this.#standingIn = route;
+        // That Anthropic is busy is no news to the owner: only the log counts it.
+        const news = isAccount && standIn.refused(reason);
+        this.#emit({ kind: "progress", ...this.#ids(), text: reason, trouble: { news } });
+        return route;
+      }
+      // Without another model, only a wait that Anthropic asks for is worth it.
+      if (isAccount || retryAfterMs === undefined) return;
+    }
+    this.#emit({ kind: "progress", ...this.#ids(), text: claudeWait(reason, wait) });
+    await waitForClaude(wait, signal);
+    this.#heldMs += wait;
+    return "again";
   }
 
   /** Notes what the request sent with `options` reports of its price and how it was served. */
@@ -4871,6 +4923,10 @@ function captureOf(
 
 /** First wait before recovery is tried again after the records could not be read or written. */
 const RECOVERY_RETRY_MS = 250;
+/** A typed request waits no longer for a busy or limited Anthropic, if another model can answer. */
+const HOLD_LIMIT_MS = 10_000;
+/** The first wait if Anthropic names none. The next is as long as all before it. */
+const FIRST_HOLD_MS = 2_000;
 
 const TERMINAL_KINDS = new Set(["completed", "failed", "cancelled"]);
 const isEnding = (

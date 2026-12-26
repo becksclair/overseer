@@ -41,13 +41,15 @@ export type MessagesRequest = {
   effort: unknown;
 };
 
+type Refusal = { status: number; body: string; headers?: Record<string, string> };
+
 export function startAnthropicFixture() {
   const requests: MessagesRequest[] = [];
   let completed = 0;
   let cancelled = 0;
   let stray = 0;
   let redirectTo: string | undefined;
-  let failure: { status: number; body: string } | undefined;
+  let failure: Refusal | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   const pause = answerPause();
   let holdOpen = false;
@@ -56,7 +58,7 @@ export function startAnthropicFixture() {
   let toolCalls = 0;
   let servedModel: string | undefined;
   let edit: ((events: SseEvent[]) => SseEvent[]) | undefined;
-  const refusals: Array<{ status: number; body: string }> = [];
+  const refusals: Refusal[] = [];
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -102,9 +104,9 @@ export function startAnthropicFixture() {
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
       if (redirectTo) return Response.redirect(redirectTo, 307);
-      if (failure) return new Response(failure.body, { status: failure.status });
+      if (failure) return new Response(failure.body, failure);
       const refusal = refusals.shift();
-      if (refusal) return new Response(refusal.body, { status: refusal.status });
+      if (refusal) return new Response(refusal.body, refusal);
       started.shift()?.();
       const callsTool = callTool || toolCalls-- > 0;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
@@ -207,8 +209,8 @@ export function startAnthropicFixture() {
       holdOpen = true;
     },
     /** Refuse the next request only; calls queue up. */
-    refuseOnce(status: number, body: string) {
-      refusals.push({ status, body });
+    refuseOnce(status: number, body: string, headers?: Record<string, string>) {
+      refusals.push({ status, body, headers });
     },
     fail(status: number, body: string) {
       failure = { status, body };
