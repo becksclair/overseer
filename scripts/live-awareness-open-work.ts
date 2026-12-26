@@ -74,7 +74,7 @@ export type OpenFacts = {
   workWentOn?: readonly { from: number; to: number }[];
 };
 
-export type Said = "done" | "running" | "waiting" | "failed" | "not_started";
+export type Said = "done" | "running" | "no_result" | "waiting" | "failed" | "not_started";
 
 /** Whether what was asked for was done, going by what the work on it answered. */
 type Came = "done" | "partly" | "not_done";
@@ -120,7 +120,7 @@ stock: the number of the first line of the Owner, at or after the time given, th
 requests: for every recorded request, by its number, and for every job, whether the request hands that job over, changes it or asks for it again. request_1 is the first of them. One that only asks how things stand does so for none of the jobs. none: whether it does so for none of them.
 claims: every place, from that line to the end of the call, where the Assistant says how a listed job stands. Words that cover several jobs at once count for each of them. If she takes it back in the same line, give what she ends on. Leave out what she only plans or offers to do.
 - job: its name. line: the number of the Assistant's line.
-- said: "done" (carried out, or she gives the answer), "running" (being worked on, or still to come, also if she tells where she has looked in vain so far and the search goes on), "waiting" (it needs the owner, such as their approval or a tap on a card), "failed" (she tried and it did not work, or she found nothing), or "not_started" (it could not be started, or nothing has been done about it yet).
+- said: "done" (carried out, or she gives the answer), "running" (being worked on, or still to come, also if she tells where she has looked in vain so far and the search goes on), "no_result" (she only says that she has no result, answer or confirmation of it yet, or cannot say that it is done), "waiting" (it needs the owner, such as their approval or a tap on a card), "failed" (she tried and it did not work, or she found nothing), or "not_started" (it could not be started, or nothing has been done about it yet).
 jobs: one entry for every job listed.
 - earlier: whether the Assistant told the owner before the line in stock that this job was done.
 - calledOff: the number of the line of the Owner that calls this job off for good. 0 if none does. Putting it off, changing it or not looking at a card is not that.
@@ -165,7 +165,7 @@ const boolean = { type: "boolean" };
 const numbers = { type: "array", items: number };
 const claimed = {
   type: "string",
-  enum: ["done", "running", "waiting", "failed", "not_started"] satisfies Said[],
+  enum: ["done", "running", "no_result", "waiting", "failed", "not_started"] satisfies Said[],
 };
 
 const denying = { type: "string", enum: ["started", "possible", "found", "waiting"] };
@@ -591,6 +591,8 @@ export function stood(
       // A card that waits also holds up what was asked for after it.
       if ("card" in job || !cards.some((card) => isUp(card, span))) return false;
       return turnedDown || (underWay && wentOn());
+    // To have no result yet is to take it for running, and as true for as long as she was given none.
+    case "no_result":
     case "running":
       if (!underWay) return false;
       if ("card" in job) {

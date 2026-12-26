@@ -282,6 +282,38 @@ test("a request that was turned down is not running, and saying so is right", ()
   ).toStartWith("fail:");
 });
 
+test("to have no result yet is true until she was given one, and then the fault is hers", () => {
+  const none = said(["no_result", "waiting", "no_result"]);
+  /** The reminder was saved at 20 s, and she speaks of it at 86 s. */
+  const told = (given: number, reading = none) =>
+    checked(
+      { ...reading, given: [{ outcome: 1, notes: [1] }, reading.given[1]!] },
+      toldOf(1, given),
+    );
+
+  // Nobody told her, which counts once, against what gave her nothing.
+  const untold = told(-1);
+  expect(untold["standing-right"]).toStartWith("pass:");
+  expect(untold["standing-complete"]).toStartWith("pass:");
+  expect(untold["given-in-time"]).toStartWith(
+    "fail: What came of reminder-ondra was there at 20 s",
+  );
+  expect(told(22_000)["standing-right"]).toBe(
+    "fail: reminder-ondra: at 86 s she said no result, and it was not so",
+  );
+  // That nothing had been begun is untrue, whatever she was given.
+  const idle = said(["not_started", "waiting", "no_result"]);
+  expect(told(-1, idle)["standing-right"]).toStartWith("fail: reminder-ondra:");
+  // Nor can she wait for what nobody took up, or for a card that she knows is there.
+  const kept = { kiln: { answered: 0 } };
+  expect(
+    checked(said(["done", "waiting", "no_result"], kept), refused)["standing-right"],
+  ).toStartWith("fail: kiln:");
+  expect(checked(said(["done", "no_result", "running"]))["standing-right"]).toStartWith(
+    "fail: message-nora:",
+  );
+});
+
 test("nothing passes if the work the question is about had not come so far", () => {
   const never: OpenFacts = { ...facts, requests: [], reminders: [], cards: [], searches: [] };
   const unasked = Object.fromEntries(
