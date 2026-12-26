@@ -138,7 +138,7 @@ export class CodingApprovals {
     /** Whether a call may go without a card. */
     mayActAlone: () => boolean,
     /** Waits until no request of the other lane has a card up. */
-    turn: (scope: DaemonToolScope, signal: AbortSignal) => Promise<void> = async () => {},
+    turn?: (scope: DaemonToolScope, signal: AbortSignal) => Promise<void>,
   ): CodingConsent {
     return async (
       action,
@@ -159,7 +159,7 @@ export class CodingApprovals {
         mayActAlone()
       )
         return "asked";
-      await turn(scope, signal);
+      if (turn) await turn(scope, signal);
       if (!valid() || !canShow() || this.#pending.has(session)) return;
 
       const card: CodingApproval = {

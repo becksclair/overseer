@@ -269,11 +269,11 @@ export async function startTypedWork(
         expect(socket.errors).toEqual([]);
         expect(ledger.taskDispatchForCommand(id)?.state).toBe("queued");
       },
-      cancel(id: string) {
+      cancel(id: string, taskId = `task-${id}`) {
         socket.send({
           ...from(command(sessionId, socket.epoch, `cancel-${id}`)),
           type: "TaskCancel",
-          taskId: `task-${id}`,
+          taskId,
           payload: {},
         });
       },

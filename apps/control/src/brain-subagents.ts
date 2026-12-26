@@ -427,6 +427,8 @@ type LiveSubagent = {
   files: boolean;
   /** The row of its last run, if it files results. */
   runId?: number | undefined;
+  /** The request that gave it its present instruction. It belongs to that one alone. */
+  taskId?: string | undefined;
   turnLock: Promise<void>;
   closing: boolean;
   closingPromise?: Promise<void>;
@@ -1325,19 +1327,22 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Abort the subagent turns that one thread of a session runs, without closing the subagents.
-   * Those in `except` go on, also if a tool call that waits for them is cut off.
+   * Abort the subagent turns that one thread of a session runs for a request, without closing the
+   * subagents. Those in `except` go on, also if a tool call that waits for them is cut off.
    */
   async abortActive(
     voiceSessionId: string,
     threadGeneration: number,
+    taskId: string,
     except: ReadonlySet<Promise<void>> = new Set(),
   ): Promise<number> {
     for (const run of except) this.#outlivesWait.add(run);
     const active = [...this.#live.values()].filter(
-      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation }) =>
+      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation, taskId: of }) =>
         session === voiceSessionId &&
         generation === threadGeneration &&
+        // One that nobody can tell the request of is stopped too.
+        (of ?? taskId) === taskId &&
         !closing &&
         activeRun &&
         !except.has(activeRun),
@@ -2568,6 +2573,7 @@ export class BrainSubagentCoordinator {
         : request;
     const runId = live.files ? this.results.begin(live, details) : undefined;
     live.runId = runId;
+    live.taskId = details.taskId;
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding

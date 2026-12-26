@@ -6461,7 +6461,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ) => {
     const claim = () => ledger.claimTaskDispatch(pending.commandId);
     const claimed: ActiveTask | null =
-      pending.state === "queued" ? queueLedgerAccess(claim) : claim();
+      pending.state === "queued"
+        ? queueLedgerAccess(claim, lineOf[pending.lane].queueHead?.id)
+        : claim();
     if (!claimed) return;
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
@@ -11371,12 +11373,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   }
 
-  /** Stops the helpers that work for the task's thread. Those of the other lane go on. */
-  function stopHelpers({ sessionId, lane }: ThreadOf, except?: ReadonlySet<Promise<void>>) {
+  /** Stops the helpers that work for this task. Those of another one go on, in either lane. */
+  function stopHelpers(
+    { sessionId, lane, taskId: of }: Pick<ActiveTask, "sessionId" | "lane" | "taskId">,
+    except?: ReadonlySet<Promise<void>>,
+  ) {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (generation)
       void options.brainSubagents
-        ?.abortActive(sessionId, generation, except)
+        ?.abortActive(sessionId, generation, of, except)
         .catch(() => undefined);
   }
 
@@ -12565,12 +12570,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return head;
   }
 
+  const readQueueHead = (line: Line) =>
+    queueLedgerAccess(() => currentQueueHead(line), line.queueHead?.id);
+
   /** Probe only the head. A different head need never wait for an old probe to finish. */
-  async function drainQueue(line: Line): Promise<void> {
-    if (closing || !line.slot.free) return;
-    const currentHead = () => queueLedgerAccess(() => currentQueueHead(line), line.queueHead?.id);
-    const head = currentHead();
-    if (!head || head.probing) return;
+  async function drainQueue(line: Line, head: QueueHead): Promise<void> {
+    if (head.probing) return;
     head.probing = true;
     let failure: { error: unknown } | undefined;
     try {
@@ -12584,7 +12589,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     // Cancel may already be committed even if its idle wake hasn't run yet.
     if (closing || line.queueHead !== head) return;
-    if (currentHead() !== head) return drainSoon();
+    if (readQueueHead(line) !== head) return drainSoon();
     if (failure) {
       if (!operatorUnreachable(failure.error)) options.onError?.(failure.error);
       retryQueue(head.id);
@@ -12656,8 +12661,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function drainQueues(): void {
-    for (const line of allLines)
-      drainQueue(line).catch((error: unknown) => options.onError?.(error));
+    if (closing) return;
+    const heads: [Line, QueueHead][] = [];
+    try {
+      for (const line of allLines) {
+        const head = line.slot.free && readQueueHead(line);
+        if (head) heads.push([line, head]);
+      }
+    } catch (error) {
+      // Both lanes read the same ledger, so they are tried again together.
+      return options.onError?.(error);
+    }
+    for (const of of heads) drainQueue(...of).catch((error: unknown) => options.onError?.(error));
   }
 
   /** Tries the queue once the current caller has let go of the operator. */

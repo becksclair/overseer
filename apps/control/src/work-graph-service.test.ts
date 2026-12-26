@@ -447,7 +447,7 @@ test("BrainSubagentCoordinator.abortActive cascades abort and triggers onChanged
     expect(spawned).toMatchObject({ kind: "untrusted" });
     await Bun.sleep(20);
 
-    const abortedCount = await coordinator.abortActive("sess-cascade", 1);
+    const abortedCount = await coordinator.abortActive("sess-cascade", 1, "task");
     expect(abortedCount).toBe(1);
     expect(abortDispatched).toBe(true);
     expect(changedSessions).toContain("sess-cascade");

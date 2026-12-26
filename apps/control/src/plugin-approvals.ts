@@ -857,7 +857,7 @@ export class PluginApprovals {
         const now = screen(display);
         return now === "no_screen" && options.ownerReturns?.() ? "ready" : now;
       };
-      await options.turn?.(signal);
+      if (options.turn) await options.turn(signal);
       const ready = this.#pending.has(session) ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);
