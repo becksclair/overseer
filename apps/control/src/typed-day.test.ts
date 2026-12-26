@@ -271,7 +271,14 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
   test.each(["no earlier post", "a post in this thread", "a post in the work thread"] as const)(
     "what a worker found counts as read when it comes with the request, with %s",
     async (delivery) => {
-      const { chat, opened, holdWorkers, ledger, follow } = await day(from, {
+      const {
+        chat,
+        opened,
+        holdWorkers,
+        ledger,
+        follow,
+        requests: modelRequests,
+      } = await day(from, {
         chatLane: delivery === "a post in the work thread",
       });
       const release = holdWorkers();
@@ -284,10 +291,16 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
       else follow([["write_to_owner", { message: "I made a note of it.", covers: ["task-job"] }]]);
       release();
       await until(() => endedSince(ledger.database, recap)[0]?.end === "completed");
-      if (delivery !== "no earlier post")
+      if (delivery !== "no earlier post") {
         await until(() =>
           ledger.replay("day", 0).events.some(({ eventId }) => eventId.startsWith("own-post:")),
         );
+        // After posting she asks the model once more with the tool result. Let that call
+        // take its answer before giving the model the next request's script.
+        await until(
+          () => modelRequests.filter(({ tools }) => tools.includes("write_to_owner")).length >= 2,
+        );
+      }
 
       const requests = await chat.say("ask", "What about it?", [], [open(CARRIES_WORDS)]);
       expect(requests[0]!.text).toContain("Note the soup");
