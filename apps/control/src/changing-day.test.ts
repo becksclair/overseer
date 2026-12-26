@@ -824,7 +824,7 @@ test("work she hands over knows what it cannot look at and what the voice was gi
   await day.told("Lunch with Nora");
   const told = await day.delegate("Am I free this afternoon?");
   expect(told).toContain(
-    "no tool, loaded or deferred, that searches the owner's calendar, mail, or notes. What is there is unknown here, not empty.",
+    "Out of reach: calendar, mail, and notes, so what is there is unknown here, not empty.",
   );
   expect(told).toContain(
     "The voice assistant on this call was given some of the owner's calendar and notes.",
@@ -843,7 +843,7 @@ test("work she hands over leaves a calendar that the call shares to the voice", 
   const told = await day.delegate("Am I free this afternoon?");
   expect(told).toContain("already has the calendar that this device shares");
   // One of them says who has the answer. The other must not say that nobody here does.
-  expect(told).toContain("that searches the owner's mail or notes. What is there is unknown here");
+  expect(told).toContain("Out of reach: mail and notes, so what is there is unknown here");
 });
 
 test("work from a public persona is not told where the owner's things are", async () => {
@@ -852,7 +852,8 @@ test("work from a public persona is not told where the owner's things are", asyn
   await day.call();
   const told = await day.delegate("Is there anything on this afternoon?");
   expect(told).toContain("Overseer conversation device: Android phone.");
-  expect(told).not.toContain("the owner's calendar");
+  expect(told).not.toContain("calendar");
+  expect(told).not.toContain("reach");
 });
 
 test("work she hands over learns that the call has a calendar, not what is in it", async () => {

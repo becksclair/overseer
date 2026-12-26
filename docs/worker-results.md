@@ -31,6 +31,16 @@ A result filed before a turn breaks off stands. A report may have any length, an
 One that lacks its evidence, or that names another project, is refused with the reason, so the worker
 can correct it.
 
+When a worker found nothing, or could not settle it, the line also says which sources answered its
+tools, such as `Sources it used: whatsapp-mcp.` That comes from its tool calls and not from its own
+account, so Kate can tell a place that was searched from one that was not. A source whose calls were all
+refused or failed follows as `Tried without success`, and one where only some did is marked. What the
+worker used only before its last instruction is named apart: that can be an earlier job, or the same one
+if the instruction came in the middle of it. A source that answered then and only failed since is named
+as both. The owner's notes are named as notes if the file or folder
+it asked for is in the notes folder. A search that starts above that folder counts as files. An answer
+names its records instead.
+
 A worker cannot see the owner's screen. If one of its calls needed an approval card, the line opens
 with Overseer's own record of it, ahead of what the worker says:
 

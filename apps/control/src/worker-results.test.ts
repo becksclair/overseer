@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
@@ -16,6 +16,7 @@ import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import {
   FakeOpenAiRealtime,
   FakeOperator,
@@ -70,6 +71,56 @@ function ledgerPath() {
   return join(dir, "ledger.sqlite");
 }
 
+const chatTool = (name: string, annotations: Record<string, boolean>) => ({
+  name,
+  annotations,
+  inputSchema: { type: "object" },
+});
+/** A chat plugin's server: one tool answers once `ready` is, one fails, and one sends. */
+function chatServer(ready?: Promise<void>) {
+  const calls: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const { id, method, params } = (await request.json()) as {
+        id: number;
+        method: string;
+        params?: { name: string };
+      };
+      if (method === "tools/call") {
+        calls.push(params!.name);
+        await ready;
+      }
+      const answers: Record<string, unknown> = {
+        initialize: {
+          protocolVersion: "2025-11-25",
+          capabilities: { tools: {} },
+          serverInfo: { name: "fixture", version: "1" },
+        },
+        "tools/list": {
+          tools: [
+            chatTool("search", { readOnlyHint: true }),
+            chatTool("broken", { readOnlyHint: true }),
+            chatTool("send", { destructiveHint: true }),
+          ],
+        },
+        "tools/call": {
+          content: [{ type: "text", text: "No match" }],
+          isError: params?.name === "broken",
+        },
+      };
+      return method in answers
+        ? Response.json({ jsonrpc: "2.0", id, result: answers[method] })
+        : new Response(null, { status: 202 });
+    },
+  });
+  const stop = () => void server.stop(true);
+  cleanups.push(stop);
+  return { url: server.url.href, calls, stop };
+}
+
 /** One daemon's worth of workers. Pass `path` to open the same ledger again, as a restart does. */
 function workers(
   handler: Handler,
@@ -78,6 +129,7 @@ function workers(
     isCurrent?: () => boolean;
     path?: string;
     onChanged?: () => void;
+    notesFolder?: string;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "overseer-worker-results-"));
@@ -121,6 +173,7 @@ function workers(
     resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     allowResults: options.allow ?? (() => true),
     onChanged: options.onChanged,
+    notesFolder: options.notesFolder,
   });
   cleanups.push(async () => {
     await coordinator.close();
@@ -144,7 +197,32 @@ function workers(
     call("spawn_agent", { task_name: "Oak hire", message, ...args });
   const results = () => coordinator.workerResults(SESSION, 1);
   const disable = () => manager.setEnabled({ plugin: "notes", enabled: false });
-  return { ledger, coordinator, brain, call, spawn, results, disable };
+  /** Installs the plugin whatsapp-mcp, whose server is at this address. */
+  async function installChats(url: string) {
+    const schemas = "https://agent-plugins.org/schemas/1.0.0";
+    const id = { plugin: "whatsapp-mcp", server: "whatsapp" };
+    const root = join(pluginsRoot, id.plugin);
+    mkdirSync(root);
+    writeFileSync(
+      join(root, "plugin.json"),
+      JSON.stringify({ $schema: `${schemas}/plugin.schema.json`, name: id.plugin }),
+    );
+    writeFileSync(
+      join(root, "mcp.json"),
+      JSON.stringify({
+        $schema: `${schemas}/mcp.schema.json`,
+        mcpServers: { [id.server]: { type: "streamable-http", url } },
+      }),
+    );
+    const { revision } = await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot]);
+    new PortableMcpGrants(ledger.database).enable(id, revision);
+    ledger.plugins.upsertInstallation({
+      plugin: id.plugin,
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+  }
+  return { ledger, coordinator, brain, call, spawn, results, disable, installChats };
 }
 
 /** Like `workers`, with the session the runtime would have started. */
@@ -203,6 +281,45 @@ function slot() {
   slots.started(new Map());
   return { sent, slots };
 }
+
+const EMPTY = { outcome: "empty", decision: "Looked everywhere" } as const;
+const FILES = "files on Overseer's computer";
+/** A folder with the owner's notes in it, and a file beside them. */
+function ownerFiles() {
+  const folder = mkdtempSync(join(tmpdir(), "overseer-worker-files-"));
+  cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+  const notes = join(folder, "Notes");
+  mkdirSync(notes);
+  writeFileSync(join(notes, "Keys.md"), "Nothing on a spare one.\n");
+  writeFileSync(join(folder, "bill.txt"), "Paid.\n");
+  symlinkSync(notes, join(folder, "Vault"));
+  return { folder, notes };
+}
+/** Looks where each instruction says, by one call a line, and files that nothing was there. */
+const looks: Handler = async (_id, prompt, _turn, tools) => {
+  for (const line of prompt.split("\n")) {
+    const [, name, args] = /^(\w+) (\{.*\})$/u.exec(line) ?? [];
+    if (name) await tools!.invoke(name, JSON.parse(args!), { toolCallId: line });
+  }
+  if (prompt.endsWith("stop")) return "Stopped";
+  // What it drew on has to name a source also when nothing came of the call.
+  const drawnOn = [{ kind: "whatsapp", ref: "whatsapp-mcp" }] as const;
+  await report(tools, prompt.endsWith("answer") ? answered : EMPTY, drawnOn);
+  return "done";
+};
+/** What the line of a new worker says after its own account. */
+const saidBy =
+  ({ call, spawn }: Pick<ReturnType<typeof session>, "call" | "spawn">, given = {}) =>
+  async (...lines: string[]) => {
+    const { data } = await spawn(lines.join("\n"), given);
+    await call("close_agent", { target: data.agentId });
+    return data.result!.split("Looked everywhere. ")[1];
+  };
+const readFile = (path: string) => `read_file ${JSON.stringify({ path })}`;
+const findIn = (folder: string) => `find_files ${JSON.stringify({ folder })}`;
+
+const searchChats = (tool: string) =>
+  `codemode ${JSON.stringify({ code: `return(await(tools.whatsapp.${tool}({})))` })}`;
 
 describe("what a worker delivers", () => {
   test("Kate gets the decision, its reference, what is open, the revision and the handle", async () => {
@@ -274,6 +391,122 @@ describe("what a worker delivers", () => {
     const { data } = await call("list_agents", { include_closed: true });
     const stopped = data.agents.find(({ agentId }) => agentId === running.data.agentId);
     expect(stopped?.result).toContain("Stopped before it had an answer.");
+  });
+
+  describe("one that found nothing", () => {
+    test("says what its tools reached, the owner's notes by their name", async () => {
+      const { folder, notes } = ownerFiles();
+      const made = session(looks, { notesFolder: notes });
+      const said = saidBy(made);
+      expect(await said("nowhere")).toBe("Sources it used: none.");
+      expect(await said(readFile(join(notes, "Keys.md")))).toBe("Sources it used: notes.");
+      expect(await said(findIn(notes))).toBe("Sources it used: notes.");
+      expect(await said(readFile(join(folder, "Vault/Keys.md")))).toBe("Sources it used: notes.");
+      expect(await said(readFile(join(folder, "bill.txt")))).toBe(`Sources it used: ${FILES}.`);
+      expect(await said(readFile(join(folder, "gone.txt")))).toBe(
+        `Sources it used: none. Tried without success: ${FILES}.`,
+      );
+      expect(await said(readFile(join(notes, "Gone.md")), findIn(notes), findIn(folder))).toBe(
+        `Sources it used: notes (some calls failed), ${FILES}.`,
+      );
+      expect((await made.spawn(`${findIn(notes)}\nanswer`)).data.result).not.toContain(
+        "Sources it used",
+      );
+    });
+
+    test("tells apart what it used before its last instruction", async () => {
+      const { folder, notes } = ownerFiles();
+      const path = ledgerPath();
+      const first = session(looks, { notesFolder: notes, path });
+      const { data } = await first.spawn(`${findIn(notes)}\n${readFile(join(folder, "gone.txt"))}`);
+      const ask = async ({ call }: Pick<typeof first, "call">, message: string) => {
+        await call("send_input", { target: data.agentId, message });
+        await call("wait_agent", { targets: [data.agentId] });
+      };
+      const said = ({ results }: Pick<typeof first, "results">) =>
+        workerResultText(results()![0]!).split("Looked everywhere. ")[1];
+      await ask(first, "Is that all?");
+      expect(said(first)).toBe(
+        `Sources it used: none. Tried without success: ${FILES}. Before its last instruction: notes.`,
+      );
+      // An instruction can come in the middle of a job, before anything was filed.
+      await ask(first, `${findIn(folder)}\nstop`);
+      await ask(first, findIn(notes));
+      expect(said(first)).toBe(
+        `Sources it used: notes. Before its last instruction: ${FILES} (some calls failed).`,
+      );
+      first.ledger.database.run("UPDATE brain_worker_runs SET used = NULL");
+      expect(first.results()![0]!.used).toBeUndefined();
+      // The first form of this column, which counted calls that failed, says nothing either.
+      first.ledger.database.run(`UPDATE brain_worker_runs SET used = '[{"kind":"files"}]'`);
+      expect(first.results()![0]!.used).toBeUndefined();
+    });
+
+    test("counts a plugin only if a call to it brought an answer", async () => {
+      const server = chatServer();
+      const { spawn, call, installChats } = session(looks);
+      await installChats(server.url);
+      const plugin = { plugins: ["whatsapp-mcp"] };
+      const said = saidBy({ call, spawn }, plugin);
+      const NOT = "Sources it used: none. Tried without success: whatsapp-mcp.";
+
+      expect(await said(searchChats("search"))).toBe("Sources it used: whatsapp-mcp.");
+      expect(await said("nothing")).toBe("Sources it used: none.");
+      expect(await said(searchChats("broken"))).toBe(NOT);
+      // It needs an approval card, and nobody is there to answer one.
+      expect(await said(searchChats("send"))).toBe(NOT);
+      expect(server.calls).toEqual(["search", "broken"]);
+      expect(await said(searchChats("search"), searchChats("broken"))).toBe(
+        "Sources it used: whatsapp-mcp (some calls failed).",
+      );
+
+      const { data } = await spawn(searchChats("search"), plugin);
+      server.stop();
+      await call("send_input", { target: data.agentId, message: searchChats("search") });
+      const waited = await call("wait_agent", { targets: [data.agentId] });
+      expect(JSON.stringify(waited)).toContain(
+        "Sources it used: none. Tried without success: whatsapp-mcp. Before its last instruction: whatsapp-mcp.",
+      );
+      // Nor does it answer a worker that never reached it.
+      expect(await said(searchChats("search"))).toBe(NOT);
+    });
+
+    test("does not count a plugin whose server was never there", async () => {
+      const server = chatServer();
+      const { spawn, installChats } = session(looks);
+      await installChats(server.url);
+      server.stop();
+      const code = 'return(await(api("whatsapp")))';
+      const { data } = await spawn(`codemode ${JSON.stringify({ code })}`, {
+        plugins: ["whatsapp-mcp"],
+      });
+      expect(data.result).toEndWith("Sources it used: none. Tried without success: whatsapp-mcp.");
+    });
+
+    test("counts a call for the instruction it was made for, however late it ends", async () => {
+      const ready = Promise.withResolvers<void>();
+      const server = chatServer(ready.promise);
+      let search: Promise<unknown> | undefined;
+      const { spawn, call, results, installChats } = session(async (_id, _prompt, turn, tools) => {
+        if (turn === 1) {
+          const code = "return(await(tools.whatsapp.search({})))";
+          search = tools!.invoke("codemode", { code }, { toolCallId: "late" });
+          await until(() => server.calls.length === 1);
+          return "Still looking";
+        }
+        ready.resolve();
+        await search;
+        await report(tools, EMPTY);
+        return "done";
+      });
+      await installChats(server.url);
+      const { data } = await spawn("Find it", { plugins: ["whatsapp-mcp"] });
+      await call("send_input", { target: data.agentId, message: "Hurry" });
+      await call("wait_agent", { targets: [data.agentId] });
+      expect(workerResultText(results()![0]!)).toContain(
+        "Sources it used: none. Before its last instruction: whatsapp-mcp.",
+      );
+    });
   });
 
   test("a report without its evidence or about another project is refused with the reason", async () => {

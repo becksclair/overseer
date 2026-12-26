@@ -290,15 +290,7 @@ import {
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
-import {
-  missingSources,
-  NO_TOOLS,
-  OWNER_SOURCES,
-  sourceFacts,
-  toolFacts,
-  type OwnerSource,
-  withoutSources,
-} from "./source-facts.ts";
+import { NO_TOOLS, sourceFacts, toolFacts, withoutSources } from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -3655,11 +3647,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
-  /** By session, what the last turn of its Brain thread had no tool for. Lost with the daemon. */
-  const lackedSources = new Map<
-    string,
-    { generation: number; sources: readonly OwnerSource[]; hadNoTools: boolean }
-  >();
+  /** By session, whether the last turn of its Brain thread had no tools. Lost with the daemon. */
+  const lastTools = new Map<string, { generation: number; hadNone: boolean }>();
   /**
    * What a turn can look at with the tools it can use. A public persona and an outside caller hear
    * only whether it has tools, and nothing of the owner's sources.
@@ -3679,22 +3668,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const tools = isAway ? withoutSources(bound) : bound;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
-    const known = lackedSources.get(sessionId);
+    const known = lastTools.get(sessionId);
     const last = known?.generation === generation ? known : undefined;
     const scope = { voiceSessionId: sessionId, threadGeneration: generation };
     // After a restart nobody knows what the turns before it had.
     const isUnknown = !last && ledger.brainTranscripts.hasTurns(scope);
-    const hasTools = { tools, isSuspended, hadNoToolsBefore: last?.hadNoTools ?? isUnknown };
-    const accepted = () =>
-      void lackedSources.set(sessionId, {
-        generation,
-        sources: missingSources(tools),
-        hadNoTools: !tools.size,
-      });
+    const hasTools = { tools, isSuspended, hadNoToolsBefore: last?.hadNone ?? isUnknown };
+    const accepted = () => void lastTools.set(sessionId, { generation, hadNone: !tools.size });
     if (!isPrivateConversation(sessionId)) return { text: toolFacts(hasTools), accepted };
     const text = sourceFacts({
       ...hasTools,
-      lackedBefore: last?.sources ?? (isUnknown ? OWNER_SOURCES : []),
       connected: {
         calendar: !!options.googleCalendarRead,
         mail: !!options.fastmailRead,
@@ -3704,7 +3687,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ?.bind(() => false)
           ?.tools.some(({ name }) => name === obsidianFindNotesToolName),
       },
-      workerReadsNotes: options.brainSubagents?.readsNotes(sessionId) === true,
+      workerReads: options.brainSubagents?.workerReads(sessionId) ?? { files: false, notes: false },
       listsInNotes: !!options.dashboardRead?.(),
       usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
       voiceHas: [...complete, ...partial],
@@ -4325,7 +4308,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const event of committed.events) service.publish(event);
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
-      lackedSources.delete(sessionId);
+      lastTools.delete(sessionId);
       openAiConnections.get(sessionId)?.ambient?.slots.close();
       lastCall.day.clear();
       openAiConnections.delete(sessionId);

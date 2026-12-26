@@ -65,6 +65,7 @@ import {
   withoutWords,
   workerResultText,
   workerSourceSchema,
+  type WorkerPlace,
   type WorkerResult,
 } from "./worker-results.ts";
 import type { JobWorkers } from "./job-alerts.ts";
@@ -396,6 +397,8 @@ type LiveSubagent = {
   isDeliverable?: boolean;
   /** Its results go through `report_result`. */
   files: boolean;
+  /** The row of its last run, if it files results. */
+  runId?: number | undefined;
   turnLock: Promise<void>;
   closing: boolean;
   closingPromise?: Promise<void>;
@@ -626,9 +629,10 @@ export class BrainSubagentCoordinator {
     return !isPhoneCallSession(context) && this.#options.allowResults?.(voiceSessionId) === true;
   }
 
-  /** Whether a general worker of the owner's private session is told where the notes are. */
-  readsNotes(voiceSessionId: string) {
-    return this.#options.notesFolder !== undefined && this.#filesResults(voiceSessionId, {});
+  /** What a general worker of this session can read. It is told where the notes are. */
+  workerReads(voiceSessionId: string) {
+    const files = this.#filesResults(voiceSessionId, {});
+    return { files, notes: files && this.#options.notesFolder !== undefined };
   }
 
   /** What a worker of the owner's private session is told on top of its own prompt. */
@@ -642,7 +646,25 @@ export class BrainSubagentCoordinator {
     if (live.pluginRuntime) return live.pluginRuntime.binding;
     return workerFiles(
       () => !live.closing && this.#options.allowResults?.(live.voiceSessionId) === true,
+      this.#options.notesFolder,
+      this.#noteUse(live),
     );
+  }
+
+  /** Records what comes of a call for the run that made it, however late that is known. */
+  #noteUse(live: LiveSubagent | undefined) {
+    const runId = live?.runId;
+    return (place: WorkerPlace, worked: boolean) => {
+      if (runId !== undefined) this.results.noteUse(runId, place, worked);
+    };
+  }
+
+  /** The same for the plugins of a worker that `live` returns once it has started. */
+  #notePluginUse(live: () => LiveSubagent | undefined) {
+    return () => {
+      const noteUse = this.#noteUse(live());
+      return (plugin: string, worked: boolean) => noteUse({ plugin }, worked);
+    };
   }
 
   /** The name of a plugin the worker read that is no longer installed and enabled. */
@@ -1691,6 +1713,7 @@ export class BrainSubagentCoordinator {
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
           authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
         });
         if (isSpawnInvalidated()) {
@@ -2128,6 +2151,7 @@ export class BrainSubagentCoordinator {
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
           authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          noteUse: this.#notePluginUse(() => liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
         });
@@ -2298,6 +2322,7 @@ export class BrainSubagentCoordinator {
         ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
         : request;
     const runId = live.files ? this.results.begin(live, details) : undefined;
+    live.runId = runId;
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding
