@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
 test("a test opens no key file of this machine", async () => {
@@ -12,14 +12,14 @@ test("a test opens no key file of this machine", async () => {
     await copyFile(join(import.meta.dir, "project-env.ts"), script);
     await Bun.write(join(root, ".env"), "OPENAI_API_KEY=invented-of-the-checkout\n");
     await Bun.write(join(root, ".overseer/daemon.env"), "OPENAI_API_KEY=invented-of-the-daemon\n");
-    const ask = async (env: Record<string, string>) => {
+    const ask = async (env: Record<string, string>, said = "projectOpenAiKey()") => {
       const child = Bun.spawn(
         [
           process.execPath,
           "--no-env-file",
           "--eval",
-          `const { projectOpenAiKey } = await import(${JSON.stringify(script)});
-           console.log(projectOpenAiKey());`,
+          `const { projectEnv, projectOpenAiKey } = await import(${JSON.stringify(script)});
+           console.log(${said});`,
         ],
         { env: { PATH: process.env.PATH, HOME: root, ...env }, stdout: "pipe", stderr: "pipe" },
       );
@@ -30,7 +30,12 @@ test("a test opens no key file of this machine", async () => {
       return { code: await child.exited, out: out.trim(), errors };
     };
 
-    expect((await ask({})).out).toBe("invented-of-the-checkout");
+    // The account's own shell reads the checkout's. Nothing here opens a file of its home.
+    const own = await ask({ HOME: userInfo().homedir }, "projectEnv().OPENAI_API_KEY");
+    expect(own.out).toBe("invented-of-the-checkout");
+
+    // A smoke run that gives itself a home, and does not say it is a test.
+    expect((await ask({})).out).toBe("invented-of-the-daemon");
 
     const refused = await ask({ NODE_ENV: "test" });
     expect(refused.code).toBe(1);

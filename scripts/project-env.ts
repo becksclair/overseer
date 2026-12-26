@@ -7,9 +7,10 @@
  *
  * A test opens neither: its key is one it invented, so that nothing it runs can reach a paid service.
  * A shell that only sets `NODE_ENV=test` gets no key at all, its own could be another project's.
+ * A run with a home of its own, as a smoke run has, opens no checkout's `.env` either.
  */
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 
@@ -17,6 +18,8 @@ const projectRoot = resolve(import.meta.dir, "..");
 
 // Set by `bun test`, and by the preload where a shell says otherwise. Spawned scripts inherit it.
 const underTest = () => process.env.NODE_ENV === "test";
+// `userInfo` tells the account's home, whatever `HOME` says.
+const otherHome = () => resolve(homedir()) !== resolve(userInfo().homedir);
 
 function read(file: string): NodeJS.Dict<string> {
   try {
@@ -28,7 +31,9 @@ function read(file: string): NodeJS.Dict<string> {
 }
 
 /** The checkout's own `.env`, or the one of the checkout it was made from. */
-export function projectEnv(checkout = underTest() ? undefined : projectRoot): NodeJS.Dict<string> {
+export function projectEnv(
+  checkout = underTest() || otherHome() ? undefined : projectRoot,
+): NodeJS.Dict<string> {
   if (!checkout) return {};
   const { success, stdout } = Bun.spawnSync(
     ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
