@@ -8928,6 +8928,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.waitingFor(sessionId, taskId),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
+    cardsChangedSince: (...asked: Parameters<PluginApprovals["changedSince"]>) =>
+      pluginApprovals.changedSince(...asked),
     isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),

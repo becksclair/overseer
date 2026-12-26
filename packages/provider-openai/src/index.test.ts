@@ -16,6 +16,7 @@ import {
   OpenAiLiveGateway,
   openAiPrompts,
   phoneHandoffDialogue,
+  roomWithin,
   type ActiveWork,
   type FunctionCall,
   type LiveGatewayOptions,
@@ -2833,7 +2834,10 @@ describe("OpenAiLiveGateway", () => {
       const quoted = parts.map((part) => /^This reached you while [^“]*“(.*)”$/su.exec(part)?.[1]);
       expect(quoted.length).toBeGreaterThan(1);
       expect(quoted.join("")).toBe(both);
-      expect(parts.every((part) => Buffer.byteLength(part) <= 500)).toBe(true);
+      for (const [index, part] of parts.entries())
+        expect(Buffer.byteLength(quoted[index]!)).toBeLessThanOrEqual(
+          roomWithin(part.replace(quoted[index]!, "")),
+        );
     });
 
     test("is let go when Live refuses it", async () => {
@@ -3802,6 +3806,10 @@ describe("OpenAiLiveGateway", () => {
           expect(cue).toContain(told);
           // An approval holds up one thing in it, an answer all of it.
           expect(cue.includes("timetable")).toBe(waitsFor === "approval");
+          // The latest step can be the very one that is held up.
+          expect(/can be the one that waits|puede ser el que espera/.test(cue)).toBe(
+            waitsFor === "approval",
+          );
           expect(cue).not.toMatch(/already given|ya lo recibiste/);
           expect(await call.cueSaid()).toMatch(/already given|ya lo recibiste/);
         } finally {

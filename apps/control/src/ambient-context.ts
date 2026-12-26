@@ -678,6 +678,14 @@ export class AmbientSlots implements AmbientContext {
     return this.#gone.has(value);
   }
 
+  /** Whether the model has all of this item, as the source last had it. */
+  holds(source: AmbientSource, key: string) {
+    const { state, delivered } = this.#slots.get(source) ?? {};
+    const item = state?.items.find((each) => each.key === key);
+    const told = delivered?.get(key);
+    return item !== undefined && told !== undefined && version(told) === version(item);
+  }
+
   /** What the model may still use: the sources it knows in full, and those with more to come. */
   knowledge() {
     const complete: AmbientSource[] = [];

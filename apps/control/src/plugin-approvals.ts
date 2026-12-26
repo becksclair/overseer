@@ -162,6 +162,20 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier" | "messag
   isUntracked?: true;
 };
 
+/** What has moved on about the cards that were open when a text was written. */
+export type CardsChanged = {
+  /** How each of them stands now, the latest change last. */
+  now: readonly (OwnerCard["state"] | PluginApprovalOutcome)[];
+  /** Another one that was up then, and one that came later, still waits for the owner. */
+  waits: { sameOne: boolean; newOne: boolean };
+};
+
+/** One that is over without an approval. Nothing else needs to know of it any more. */
+type ClosedCard = Pick<OwnerCard, "threadGeneration" | "since"> & {
+  state: PluginApprovalOutcome;
+  upAt: number;
+};
+
 /** Whether the owner approved something that did not come about, or may not have. */
 export const cameToNothing = (
   state: PluginApprovalChange["state"] | OwnerCard["state"],
@@ -512,6 +526,9 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
+  readonly #closed = new Map<string, ClosedCard[]>();
+  /** When a card that was approved since went up. After a restart that is not known. */
+  readonly #upAt = new WeakMap<OwnerCard, number>();
   /** The purchases that the owner is being asked about, each until its answer is on record. */
   readonly #openOrders = new Set<{
     scope: DaemonToolScope;
@@ -589,6 +606,8 @@ export class PluginApprovals {
       card.threadGeneration = to;
       if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
     }
+    for (const card of this.#closed.get(sessionId) ?? [])
+      if (card.threadGeneration === from) card.threadGeneration = to;
   }
 
   /** The card that waits for the owner now, if it is for a worker of this task. */
@@ -783,6 +802,36 @@ export class PluginApprovals {
       if (since > writtenAt) return true;
       return state !== "done" && !(told?.state === state && told.at <= writtenAt);
     });
+  }
+
+  /** What a text of this conversation cannot say of the cards that were open when it was written. */
+  changedSince(
+    sessionId: string,
+    threadGeneration: number,
+    writtenAt: number,
+  ): CardsChanged | undefined {
+    const cards = this.cards(sessionId, threadGeneration);
+    const waiting = cards.filter(({ state }) => state === "waiting");
+    const closed = (this.#closed.get(sessionId) ?? []).filter(
+      (card) => card.threadGeneration === threadGeneration && card.upAt <= writtenAt,
+    );
+    // What went out on the owner's own words was never on a card.
+    const answered = cards.filter(
+      (card) =>
+        card.state !== "waiting" && !card.isAsked && (this.#upAt.get(card) ?? 0) <= writtenAt,
+    );
+    const now = [...closed, ...answered]
+      .filter(({ since }) => since > writtenAt)
+      .toSorted((one, other) => one.since - other.since)
+      .map(({ state }) => state);
+    if (!now.length) return;
+    return {
+      now,
+      waits: {
+        sameOne: waiting.some(({ since }) => since <= writtenAt),
+        newOne: waiting.some(({ since }) => since > writtenAt),
+      },
+    };
   }
 
   /**
@@ -1398,6 +1447,7 @@ export class PluginApprovals {
             if (stated && settlesRecipient && showsMessageReasons) asked?.approved(stated, plugin);
             // Without an outcome to wait for, the operator makes the call itself and sees it.
             const isOwn = !callOutcome;
+            this.#upAt.set(shown, since);
             Object.assign(shown, { state: result, at: this.#approvedAt, since: now });
             if (isOwn) shown.isOwnTool = true;
             if (isOwn && !ownOutcome) shown.isUntracked = true;
@@ -1419,6 +1469,8 @@ export class PluginApprovals {
               session,
               (this.#cards.get(session) ?? []).filter((card) => card !== shown),
             );
+            const closed = { threadGeneration, state: result, since: Date.now(), upAt: since };
+            this.#closed.set(session, [...(this.#closed.get(session) ?? []), closed]);
           }
           resolve(result);
           if (this.#shutdown.signal.aborted) return;

@@ -28,7 +28,17 @@ export type HeardState = "settled" | "likely" | "unclear" | "raised" | "noted" |
 /** An answer that this gateway did not send, or of which it has nothing in memory any more. */
 export type StoredAnswer = Pick<
   UnheardAnswer,
-  "id" | "about" | "sources" | "request" | "task" | "notesToHer" | "isPending" | "onTold"
+  | "id"
+  | "about"
+  | "sources"
+  | "request"
+  | "task"
+  | "notesToHer"
+  | "isPending"
+  | "isKnown"
+  | "changedSince"
+  | "onTold"
+  | "sentAt"
 > & {
   turns: number;
   states: readonly HeardState[];
@@ -65,6 +75,8 @@ const TURNS_BETWEEN_NOTES = 12;
 export function noteDue(answer: UnheardAnswer): "soon" | "late" | undefined {
   const { sources, notes = 0, lateNotes = 0, sinceNote = 0, isLeftToHer, isLost } = answer;
   if (isLeftToHer) return;
+  // What they asked her is among her own memories of the call, so she reads of it once.
+  if (answer.isAsked) return notes ? undefined : "soon";
   if (notes < maxNotes(answer)) return "soon";
   if (sources === "kept-out") return;
   if (isLost) return "soon";
@@ -96,6 +108,11 @@ export type UnheardAnswer = {
    * them. It names an answer whose own words no judge may read.
    */
   request?: string | undefined;
+  /**
+   * It is no answer, but what they asked her in these words. No work was started on it, so nothing
+   * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
+   */
+  isAsked?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
   notesToHer?: readonly string[] | undefined;
   /** It is such a note. */
@@ -107,10 +124,14 @@ export type UnheardAnswer = {
    * well, or an early result that nobody has taken back.
    */
   isPending?: (() => boolean) | undefined;
+  /** Whether she has all of it among what she knows right now, besides any note about it. */
+  isKnown?: (() => boolean) | undefined;
+  /** What has changed since it was written that it does not know of, if anything has. */
+  changedSince?: (() => string | undefined) | undefined;
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;
-  /** When it was sent to her, unless that was on an earlier connection that left no more of it. */
+  /** When it was sent to her, on whichever connection of the call. */
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;
@@ -179,6 +200,8 @@ export type UnheardAnswer = {
   wasRaised?: true;
   /** It was brought up in a silence, which is done once. */
   isRaised?: true | undefined;
+  /** It was hers to say as they were leaving, which it is once. */
+  wasLast?: true;
   /** Settles it on the later connection that goes on with it. */
   settleCopy?: () => void;
   /** Nothing waits on it and she knows of it, so it is hers to say or not. */
@@ -385,9 +408,20 @@ export function forJudge({
   isForHer,
   isFresh,
   toldInPart = [],
+  changedSince,
+  isAsked,
 }: Pick<
   UnheardAnswer,
-  "about" | "sources" | "request" | "task" | "whole" | "isForHer" | "isFresh" | "toldInPart"
+  | "about"
+  | "sources"
+  | "request"
+  | "task"
+  | "whole"
+  | "isForHer"
+  | "isFresh"
+  | "toldInPart"
+  | "changedSince"
+  | "isAsked"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
@@ -395,6 +429,8 @@ export function forJudge({
   const known = { ...isAfterHer, ...(inPart.length && { toldInPart: inPart }) };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
+  if (isAsked) return { text: shortened(about), askedByUser: true, ...isAfterHer };
+  const change = changedSince?.();
   return {
     text: shortened(about),
     ...(isPart && request && { partOfAnswerTo: shortened(request) }),
@@ -402,6 +438,7 @@ export function forJudge({
     ...(task && { helperTask: shortened(task) }),
     ...(isForHer && { isNoteToAssistant: true as const }),
     ...known,
+    ...(change && { changedSince: change }),
   };
 }
 
@@ -457,6 +494,7 @@ function forgetNote(answer: UnheardAnswer): void {
   delete answer.isNoteLast;
   delete answer.notes;
   delete answer.isRaised;
+  delete answer.wasLast;
   delete answer.isLeftToHer;
   if (answer.corrects) answer.corrects.isQuoted = false;
 }
@@ -489,10 +527,18 @@ export class UnheardAnswers {
   #heard: Utterance[] = [];
   /** By the turn of hers. */
   #corrections = new Map<object, Correction>();
+  /** When she was last given one, or anything else that can have changed what one says. */
+  newestAt = 0;
+
+  /** She was given something newer than all that is open. */
+  gaveNewer(): void {
+    this.newestAt = Date.now();
+  }
 
   /** The parts of one that is kept out are told apart by nothing, and a question is one thing. */
   sent(id: string | undefined, answer: UnheardAnswer): void {
     answer.sentAt ??= Date.now();
+    this.newestAt = Math.max(this.newestAt, answer.sentAt);
     answer.sentAs = id;
     const { about, sources, isQuestion, isPassing, notesToHer } = answer;
     const isWhole = isPassing || isQuestion || sources === "kept-out";
@@ -517,6 +563,11 @@ export class UnheardAnswers {
     }
     this.#answers.add(answer);
     report(answer, isPassing ? ["settled"] : undefined);
+  }
+
+  /** They asked her this, up to `atMs`. It is hers to answer as long as `isPending`. */
+  asked(about: string, atMs: number, isPending: () => boolean): void {
+    this.#answers.add({ about, sources: [], isAsked: true, atMs, turns: 0, isPending });
   }
 
   /** Tells whoever keeps it what a judge or a note has changed. */
@@ -562,7 +613,7 @@ export class UnheardAnswers {
       }
       if (isNote) {
         forgetNote(answer);
-        if (isRead(answer)) continue;
+        if (isRead(answer) || answer.isAsked) continue;
       }
       if (answer.isPassing || isAnswered(answer)) this.letGo(answer);
       // A note has given it to her all the same.
@@ -629,7 +680,7 @@ export class UnheardAnswers {
       if (answer.isRefused) continue;
       answer.turns = (answer.turns ?? 0) + count;
       if (answer.turns <= visible) continue;
-      if (answer.isPassing || isAnswered(answer)) this.letGo(answer);
+      if (answer.isPassing || answer.isAsked || isAnswered(answer)) this.letGo(answer);
       else if (isReminded(answer)) {
         answer.isUnclear = true;
         answer.turns = 0;
@@ -649,10 +700,11 @@ export class UnheardAnswers {
     );
   }
 
-  /** What, as far as is known, somebody still waits to hear, oldest first. */
+  /** What she was given and, as far as is known, somebody still waits to hear, oldest first. */
   awaited(): UnheardAnswer[] {
     return [...this.#answers].filter(
-      (answer) => !answer.isPassing && !answer.isLikelyTold && !isAnswered(answer),
+      (answer) =>
+        !answer.isPassing && !answer.isAsked && !answer.isLikelyTold && !isAnswered(answer),
     );
   }
 
@@ -691,16 +743,18 @@ export class UnheardAnswers {
    * Those that reached her before `ms`, that somebody may be waiting for, and for which every turn
    * was read or is among the `visible` last ones. A silence is broken once for each, and never for
    * one that is kept out: nobody should hear a password read out into a quiet room. What was left
-   * for her to deal with is not theirs to hear either.
+   * for her to deal with is not theirs to hear either. While they `wait` for something else the
+   * silence is broken anyway, so there it is no matter if one was brought up before.
    */
-  before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
+  before(ms: number, visible: number, at: "turn" | "silence" | "wait"): UnheardAnswer[] {
     return [...this.#answers].filter(
       (answer) =>
         answer.atMs !== undefined &&
         answer.atMs < ms &&
         (answer.turns ?? 0) <= visible &&
+        !(answer.isAsked && answer.isRaised) &&
         (at === "turn" ||
-          (!answer.isRaised &&
+          ((at === "wait" || !answer.isRaised) &&
             !answer.isLeftToHer &&
             !answer.isLikelyTold &&
             !answer.isForHer &&
@@ -825,6 +879,7 @@ export class UnheardAnswers {
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
     next.#corrections = this.#corrections;
+    next.newestAt = this.newestAt;
     const copies = new Map<UnheardAnswer, UnheardAnswer>();
     for (const answer of this.#answers) {
       if (answer.isPassing) continue;
@@ -865,6 +920,8 @@ export class UnheardAnswers {
   static restored(answers: readonly StoredAnswer[]): UnheardAnswers {
     const next = new UnheardAnswers();
     for (const answer of answers) next.follow(answer, -Infinity);
+    // What else she was given until then is not known here.
+    next.newestAt = Date.now();
     return next;
   }
 
