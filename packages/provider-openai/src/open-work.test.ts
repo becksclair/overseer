@@ -361,6 +361,34 @@ describe("when she answers herself", () => {
     expect(await c.asks("And now?", "fourth")).toContain(NOTHING);
   });
 
+  test("of a result that they have heard in part, the rest is among it on one line", async () => {
+    const c = await call({
+      openWork: () => [],
+      judgeHeard: async ({ results }) => ({
+        verdicts: results.map(({ text }) => (text.includes("nine") ? "told" : "awaited")),
+        mayBegin: false,
+      }),
+    });
+    const summary = "The ferry leaves at nine.\n\nThe cabin costs €80.\n\nDogs may come.";
+    const given = {
+      output: { status: "completed", summary },
+      request: "Everything about the ferry",
+    } as const;
+    await c.result(given);
+    c.she("It leaves at nine.");
+    await c.asks("Right.", "first");
+    const told = await c.asks("And now?", "second");
+    expect(told).toContain(
+      '- "About “Everything about the ferry”: The cabin costs €80.\\n\\nDogs may come.": you were given word',
+    );
+    expect(told).not.toContain("nine");
+
+    // Its request names it if its words draw on what cannot be named.
+    const other = await call({ openWork: () => [] });
+    await other.result({ ...given, sources: "unknown" });
+    expect(await other.asks()).toContain('- "Everything about the ferry": you were given word');
+  });
+
   test("a question she was given has one line, with whether they have heard it", async () => {
     const c = await call({
       openWork: () => [work({ state: "waits_for_answer", question: "Which day?" })],

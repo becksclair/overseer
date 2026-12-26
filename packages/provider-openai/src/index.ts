@@ -70,7 +70,9 @@ import {
 import {
   forJudge,
   type HeardState,
+  byResult,
   isRead,
+  isRest,
   type KeptResult,
   type StoredAnswer,
   type UnheardAnswer,
@@ -1672,8 +1674,8 @@ const wordsOf = (output: Record<string, unknown>, locale: VoiceLocale) =>
 /** How many results one judgement takes. Each adds two questions to it. */
 const MAX_JUDGED = 8;
 
-/** How much of a result that she has read recalls it to her when it is let go. */
-const LAST_NOTE_CHARS = 300;
+/** How much of an answer that she has read recalls it to her. */
+const REMINDER_CHARS = 300;
 
 /** A request that the voice model did not send itself. */
 const newProviderCallId = () => `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -3406,7 +3408,7 @@ export class OpenAiLiveGateway {
         ? call.unheard.placed(event.client_event_id, event.start_ms)
         : undefined;
       if (Number.isFinite(event.start_ms)) call.looks.placed(event.client_event_id, event.start_ms);
-      if (placed) {
+      if (placed?.length) {
         // The turn it arrived in can have closed before Live answered.
         if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn, placed);
         this.awaitSilence(call);
@@ -3512,11 +3514,17 @@ export class OpenAiLiveGateway {
                     }
                   : undefined,
               ),
-        ...call.results.map(({ text, isUnheard }, index) =>
-          isUnheard
-            ? prompts.compactionResultUnheard(index, worded(text))
-            : prompts.compactionResultTold(index, worded(text)),
-        ),
+        ...call.results.flatMap(({ text, isUnheard, parts }, index) => {
+          if (!isUnheard) return prompts.compactionResultTold(index, worded(text));
+          if (!parts?.open.size) return prompts.compactionResultUnheard(index, worded(text));
+          // Each has half of the room that the whole had.
+          const half = (of: readonly string[]) =>
+            worded(clip(of.join("\n\n"), 150, prompts.cutShort));
+          return [
+            prompts.compactionResultTold(index, half(parts.told)),
+            prompts.compactionResultUnheard(index, half([...parts.open].map(({ about }) => about))),
+          ];
+        }),
       ]);
     const spoken = state((result) => withSpokenCodes(result, call.locale));
     return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state((result) => result);
@@ -4403,32 +4411,40 @@ export class OpenAiLiveGateway {
 
   /**
    * A result that arrives while they are still talking is easy to lose, so say that it did.
-   * `only` is one that Live placed after the turn had closed.
+   * `only` is what Live placed after the turn had closed.
    */
   private noteResultsOverSpeech(
     call: ActiveCall,
     turn: { startMs: number; endMs: number },
-    only?: UnheardAnswer,
+    only?: readonly UnheardAnswer[],
   ): void {
     const { cameWhileTalking } = openAiPrompts(call.locale).functionOutput;
-    for (const answer of call.unheard.arrivedOver(turn, only))
-      this.noteAnswers(call, "thinking", [answer], cameWhileTalking);
+    for (const answers of byResult(call.unheard.arrivedOver(turn, only)))
+      this.noteAnswers(call, "thinking", answers, cameWhileTalking);
   }
 
   /**
-   * Gives her answers again, with what there is to know about them: in full the first time, since
-   * one result can hold the answers to several requests, and then in short. Every part says what it
-   * is, because a silent text without that reads like background.
+   * Gives her answers again, with what there is to know about them: in full the first time, and then
+   * no more than the start of a long one. Of a result that they have heard in part she gets the rest,
+   * with what was asked for. Every append says what it is, because a silent text without that reads
+   * like background.
    */
   private noteAnswers(
     call: ActiveCall,
     kind: "thinking" | "commentary",
     answers: readonly UnheardAnswer[],
     wording: (about: string) => string,
-    aboutOf = ({ about, isNoted }: UnheardAnswer) =>
-      isNoted ? clip(about, 150, openAiPrompts(call.locale).cutShort) : about,
+    hasRead = ({ isNoted }: UnheardAnswer) => isNoted === true,
   ): boolean {
-    const abouts = answers.map(aboutOf);
+    const { startOfResult, forRequest } = openAiPrompts(call.locale).functionOutput;
+    const isShort = (part: UnheardAnswer) => hasRead(part) && part.about.length > REMINDER_CHARS;
+    const abouts = byResult(answers).map((parts) => {
+      const request = isRest(parts) || parts.some(isShort) ? parts[0]!.request : undefined;
+      const texts = parts.map((part) =>
+        isShort(part) ? startOfResult(part.about.slice(0, REMINDER_CHARS).trimEnd()) : part.about,
+      );
+      return `${request ? forRequest(clip(request, 150, "")) : ""}${texts.join("\n\n")}`;
+    });
     const sources = joinSources(answers.map((answer) => answer.sources));
     const parts = splitText(abouts.join("\n"), APPEND_TOKENS - byteLength(wording("")));
     const last = parts.length - 1;
@@ -4585,17 +4601,8 @@ export class OpenAiLiveGateway {
       ({ isRefused, askedIn }) => isRefused || isJudged || askedIn !== turn,
     );
     if (!ready.length) return;
-    const { maybeNotHeard, startOfResult } = openAiPrompts(call.locale).functionOutput;
-    const named = (answer: UnheardAnswer) => {
-      const { about, request } = answer;
-      return isRead(answer) && about.length > LAST_NOTE_CHARS
-        ? startOfResult(
-            about.slice(0, LAST_NOTE_CHARS).trimEnd(),
-            request && clip(request, 150, ""),
-          )
-        : about;
-    };
-    if (this.noteAnswers(call, "thinking", ready, maybeNotHeard, named))
+    const { maybeNotHeard } = openAiPrompts(call.locale).functionOutput;
+    if (this.noteAnswers(call, "thinking", ready, maybeNotHeard, isRead))
       for (const answer of ready) call.unheard.letGo(answer);
   }
 
@@ -5688,7 +5695,8 @@ export class OpenAiLiveGateway {
     room: number,
   ): { text: string; sources: Sources } | undefined {
     if (!this.opts.openWork || !this.isOwnersCall(call)) return;
-    const { openWork, openWorkUnknown, cutShort } = openAiPrompts(call.locale);
+    const { openWork, openWorkUnknown, cutShort, functionOutput } = openAiPrompts(call.locale);
+    const { forRequest } = functionOutput;
     let open: readonly OpenWork[] | undefined;
     try {
       open = this.opts.openWork(call.voiceSessionId);
@@ -5698,10 +5706,19 @@ export class OpenAiLiveGateway {
     if (!open) return { text: openWorkUnknown, sources: [] };
     const works = [...open];
     const words: OpenWork[] = [];
-    for (const answer of call.unheard.awaited()) {
-      const { request, about, sources, sentAt, unread, isPending } = answer;
+    for (const parts of byResult(call.unheard.awaited())) {
+      const [{ request, sources, sentAt, unread, isPending }] = parts as [UnheardAnswer];
+      const asked =
+        isRest(parts) && request !== undefined ? forRequest(clip(request, 150, "")) : "";
+      const about = `${asked}${parts.map((part) => part.about).join("\n\n")}`;
       // Live has not taken all of it.
-      const state = unread?.size ? "arriving" : mayBeTold(answer, call) ? "maybe_told" : "unheard";
+      const state = unread?.size
+        ? "arriving"
+        : parts.every((part) => mayBeTold(part, call))
+          ? "maybe_told"
+          : "unheard";
+      // The list itself draws only on named sources, or nothing she says next could be kept.
+      const givesWords = areNamed(sources) && (request === undefined || isRest(parts));
       const asking = isPending
         ? works.findIndex((work) => work.state === "waits_for_answer" && !work.by && !work.askedOn)
         : -1;
@@ -5709,9 +5726,8 @@ export class OpenAiLiveGateway {
       if (asking >= 0) works[asking] = { ...works[asking]!, questionIs: state };
       else
         words.push({
-          // The list itself draws only on named sources, or nothing she says next could be kept.
-          what: request ?? (areNamed(sources) ? about : undefined),
-          sources: request === undefined && areNamed(sources) ? asCarried(sources) : [],
+          what: givesWords ? about : request,
+          sources: givesWords ? asCarried(sources) : [],
           state,
           at: state === "arriving" ? undefined : sentAt,
         });

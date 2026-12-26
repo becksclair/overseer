@@ -9,6 +9,8 @@ export type KeptResult = {
   text: string;
   /** Nothing shows yet that the owner has heard it. */
   isUnheard?: boolean;
+  /** Its parts, once they have heard one of them. */
+  parts?: Pick<SplitAnswer, "open" | "told">;
 };
 
 /**
@@ -36,6 +38,10 @@ const maxNotes = ({ sources, isUnclear }: UnheardAnswer) =>
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
+  /** The append that carried the last part of it on this connection. */
+  sentAs?: string | undefined;
+  /** What it is a part of. That holds what is known of all its parts together. */
+  whole?: SplitAnswer;
   about: string;
   sources: Sources;
   /** What the owner asked for. It names an answer whose own words no judge may read. */
@@ -86,6 +92,56 @@ export type UnheardAnswer = {
   /** Learns that a judge found it told. */
   onTold?: (() => void) | undefined;
 };
+type SplitAnswer = UnheardAnswer & {
+  /** The parts that they have not heard, in their order. */
+  open: Set<UnheardAnswer>;
+  /** What was told of it, or is no longer needed. */
+  told: string[];
+  /** How many parts it was split into. */
+  count: number;
+};
+
+/** Each part is judged on its own, so a result has only a few. */
+const MAX_PARTS = 4;
+/** A heading, or a line that announces what comes after it, says nothing by itself. */
+const isLeadIn = (text: string) =>
+  /^(?:#{1,6}\s[^\n]*|\*\*[^\n*]+\*\*)$/u.test(text) || /:\**$/u.test(text);
+
+/**
+ * The parts of a result by its own blank lines. One text can answer several requests, and they can
+ * hear one answer and not the next. Neighbours are joined until there are few enough.
+ */
+export function partsOf(text: string): string[] {
+  const parts: string[] = [];
+  let leadIn = "";
+  for (const paragraph of text.split(/\n\s*\n/u)) {
+    if (!paragraph.trim()) continue;
+    const part = [leadIn, paragraph.trim()].filter(Boolean).join("\n\n");
+    leadIn = isLeadIn(paragraph.trim()) ? part : "";
+    if (!leadIn) parts.push(part);
+  }
+  if (leadIn) parts.push(leadIn);
+  while (parts.length > MAX_PARTS) {
+    const sizes = parts.slice(1).map((part, index) => part.length + parts[index]!.length);
+    const shortest = sizes.indexOf(Math.min(...sizes));
+    parts.splice(shortest, 2, `${parts[shortest]}\n\n${parts[shortest + 1]}`);
+  }
+  return parts;
+}
+
+/** Whether these parts of a result are not all of it. */
+export const isRest = (parts: readonly UnheardAnswer[]) =>
+  parts.length < (parts[0]?.whole?.count ?? 1);
+
+/** Those of one result together, in the order they came in. */
+export function byResult(answers: readonly UnheardAnswer[]): UnheardAnswer[][] {
+  const results = new Map<UnheardAnswer, UnheardAnswer[]>();
+  for (const answer of answers) {
+    const result = answer.whole ?? answer;
+    results.set(result, [...(results.get(result) ?? []), answer]);
+  }
+  return [...results.values()];
+}
 
 /** Characters of a result that tell what it is about, from its start and its end. */
 const JUDGED_START = 1_400;
@@ -131,7 +187,22 @@ function statesOf(answer: UnheardAnswer): HeardState[] {
   ];
 }
 
+/** What is known of a result by its open parts. After a restart it is one again, told in part. */
+function statesOfParts({ open, told }: SplitAnswer): HeardState[] {
+  if (!open.size) return ["settled"];
+  const parts = [...open].map(statesOf);
+  const all = (state: HeardState) => parts.every((states) => states.includes(state));
+  const any = (state: HeardState) => parts.some((states) => states.includes(state));
+  return [
+    ...(all("likely") ? (["likely"] as const) : []),
+    ...(told.length || any("unclear") || any("likely") ? (["unclear"] as const) : []),
+    ...(all("noted") ? (["noted"] as const) : []),
+    ...(any("unsure") ? (["unsure"] as const) : []),
+  ];
+}
+
 function report(answer: UnheardAnswer, states: readonly HeardState[] = statesOf(answer)): void {
+  if (answer.whole) return report(answer.whole, statesOfParts(answer.whole));
   const known = states.join();
   if (answer.reported === known) return;
   answer.reported = known;
@@ -170,25 +241,40 @@ export function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: nu
  * own, or right before they speak is often passed over.
  */
 export class UnheardAnswers {
-  /** Oldest first, by the append that carried the last part of each. */
-  readonly #answers = new Map<string, UnheardAnswer>();
+  /** Oldest first. */
+  readonly #answers = new Set<UnheardAnswer>();
   /** What was said while a result waited for its place among it. */
   #heard: Utterance[] = [];
 
-  sent(id: string, answer: UnheardAnswer): void {
+  /** The parts of one that is kept out are told apart by nothing, and a question is one thing. */
+  sent(id: string | undefined, answer: UnheardAnswer): void {
     answer.sentAt ??= Date.now();
-    this.#answers.set(id, answer);
-    report(answer, answer.isPassing ? ["settled"] : undefined);
+    answer.sentAs = id;
+    const { about, sources, isPending, isPassing } = answer;
+    const parts = isPassing || isPending || sources === "kept-out" ? [] : partsOf(about);
+    if (parts.length > 1) {
+      const whole: SplitAnswer = Object.assign(answer, {
+        open: new Set<UnheardAnswer>(),
+        told: [],
+        count: parts.length,
+      });
+      for (const part of parts) whole.open.add({ ...answer, about: part, whole });
+      for (const part of whole.open) this.#answers.add(part);
+      report(whole, statesOfParts(whole));
+      return;
+    }
+    this.#answers.add(answer);
+    report(answer, isPassing ? ["settled"] : undefined);
   }
 
   /** Tells whoever keeps it what a judge or a note has changed. */
   report(): void {
-    for (const answer of this.#answers.values()) if (!answer.isPassing) report(answer);
+    for (const answer of this.#answers) if (!answer.isPassing) report(answer);
   }
 
   /** Live took this append. */
   confirmed(id: string): void {
-    for (const { unread } of this.#answers.values()) unread?.delete(id);
+    for (const { unread } of this.#answers) unread?.delete(id);
   }
 
   /**
@@ -196,10 +282,11 @@ export class UnheardAnswers {
    * refused note counts for nothing: if she has read the answer itself, only the reminder is due.
    */
   refused(id: string): void {
-    for (const [last, answer] of this.#answers) {
+    for (const answer of this.#answers) {
       const isNote = answer.note?.has(id) === true;
-      if (last !== id && !answer.unread?.has(id) && !isNote) continue;
-      if (answer.result) answer.result.isUnheard = true;
+      if (answer.sentAs !== id && !answer.unread?.has(id) && !isNote) continue;
+      const { result } = answer.whole ?? answer;
+      if (result) result.isUnheard = true;
       if (isNote) {
         forgetNote(answer);
         if (isRead(answer)) continue;
@@ -215,10 +302,11 @@ export class UnheardAnswers {
     else answer.turns = Infinity;
   }
 
-  placed(id: string, atMs: number): UnheardAnswer | undefined {
-    const answer = this.#answers.get(id);
-    if (answer) answer.atMs = atMs;
-    return answer;
+  /** Live says where on its clock it put this append. Returns what that carried. */
+  placed(id: string, atMs: number): UnheardAnswer[] {
+    const placed = [...this.#answers].filter(({ sentAs }) => sentAs === id);
+    for (const answer of placed) answer.atMs = atMs;
+    return placed;
   }
 
   heard(said: Utterance): void {
@@ -232,7 +320,7 @@ export class UnheardAnswers {
    * one that Live never placed.
    */
   followed(endMs: number, count: number, visible: number): void {
-    for (const answer of this.#answers.values()) {
+    for (const answer of this.#answers) {
       if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
       answer.turns = (answer.turns ?? 0) + count;
       if (answer.turns > visible) this.#giveUp(answer);
@@ -241,20 +329,21 @@ export class UnheardAnswers {
 
   /** Those that are to be let go and of which she was never reminded. */
   unreminded(visible: number): UnheardAnswer[] {
-    return [...this.#answers.values()].filter(
+    return [...this.#answers].filter(
       (answer) => (answer.turns ?? 0) > visible && !isReminded(answer),
     );
   }
 
   /** What, as far as is known, somebody still waits to hear, oldest first. */
   awaited(): UnheardAnswer[] {
-    return [...this.#answers.values()].filter(
+    return [...this.#answers].filter(
       (answer) => !answer.isPassing && !answer.isLikelyTold && !isAnswered(answer),
     );
   }
 
   letGo(answer: UnheardAnswer): void {
-    for (const [id, other] of this.#answers) if (other === answer) this.#answers.delete(id);
+    this.#answers.delete(answer);
+    answer.whole?.open.delete(answer);
     report(answer, ["settled"]);
   }
 
@@ -263,10 +352,13 @@ export class UnheardAnswers {
    * a gap of theirs: two phrases with a short pause between them are one turn. `only` looks at that
    * one alone, whose place Live gave after the turn had closed.
    */
-  arrivedOver(turn: { startMs: number; endMs: number }, only?: UnheardAnswer): UnheardAnswer[] {
+  arrivedOver(
+    turn: { startMs: number; endMs: number },
+    only?: readonly UnheardAnswer[],
+  ): UnheardAnswer[] {
     const over: UnheardAnswer[] = [];
     let isWaiting = false;
-    for (const answer of only ? [only] : [...this.#answers.values()]) {
+    for (const answer of only ?? [...this.#answers]) {
       const { atMs } = answer;
       if (atMs === undefined || atMs >= turn.endMs) {
         isWaiting = true;
@@ -286,7 +378,7 @@ export class UnheardAnswers {
    * kept out: nobody should hear a password read out into a quiet room.
    */
   before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
-    return [...this.#answers.values()].filter(
+    return [...this.#answers].filter(
       (answer) =>
         answer.atMs !== undefined &&
         answer.atMs < ms &&
@@ -305,7 +397,7 @@ export class UnheardAnswers {
    * meanwhile, or Live has refused some of it.
    */
   has(answer: UnheardAnswer): boolean {
-    return [...this.#answers.values()].includes(answer) && !isAnswered(answer) && !answer.isRefused;
+    return this.#answers.has(answer) && !isAnswered(answer) && !answer.isRefused;
   }
 
   /**
@@ -321,20 +413,24 @@ export class UnheardAnswers {
 
   /** They have heard it, or need no word of it. */
   settle(answer: UnheardAnswer): void {
-    if (answer.result) answer.result.isUnheard = false;
-    answer.onTold?.();
+    const { whole } = answer;
+    whole?.told.push(answer.about);
     this.letGo(answer);
+    const { result, onTold } = whole ?? answer;
+    if (result && whole) result.parts = whole;
+    if (whole?.open.size) return;
+    if (result) result.isUnheard = false;
+    onTold?.();
   }
 
   clear(): void {
-    for (const answer of this.#answers.values()) report(answer, ["settled"]);
-    this.#answers.clear();
+    for (const answer of this.#answers) this.letGo(answer);
     this.#heard = [];
   }
 
   /** The voice model may have lost what it read, so each is told in full again. */
   forgetNotes(): void {
-    for (const answer of this.#answers.values()) {
+    for (const answer of this.#answers) {
       delete answer.unread;
       delete answer.note;
       delete answer.isNoted;
@@ -345,17 +441,27 @@ export class UnheardAnswers {
   /** For a new connection of the same call, whose clock is another one and which has read nothing. */
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
-    for (const [id, answer] of this.#answers) {
+    const wholes = new Map<SplitAnswer, SplitAnswer>();
+    for (const answer of this.#answers) {
       if (answer.isPassing) continue;
-      next.sent(`carried_${id}`, {
+      const copy: UnheardAnswer = {
         ...answer,
+        sentAs: undefined,
         atMs: -Infinity,
         readToMs: undefined,
         isLeftToHer: undefined,
-      });
-      // What the old connection still hears about its own copy says nothing about the new one.
-      delete answer.onHeard;
+      };
+      next.#answers.add(copy);
+      const { whole } = answer;
+      if (whole) {
+        copy.whole = wholes.get(whole) ?? { ...whole, open: new Set(), told: [...whole.told] };
+        copy.whole.open.add(copy);
+        wholes.set(whole, copy.whole);
+      }
     }
+    for (const answer of next.#answers) report(answer);
+    // What the old connection still hears about its own copy says nothing about the new one.
+    for (const answer of this.#answers) delete (answer.whole ?? answer).onHeard;
     next.forgetNotes();
     return next;
   }
@@ -366,9 +472,9 @@ export class UnheardAnswers {
    */
   static restored(answers: readonly StoredAnswer[]): UnheardAnswers {
     const next = new UnheardAnswers();
-    for (const [index, { states, turns, ...answer }] of answers.entries()) {
+    for (const { states, turns, ...answer } of answers) {
       const isNoted = states.includes("noted");
-      next.sent(`stored_${index}`, {
+      next.sent(undefined, {
         ...answer,
         atMs: -Infinity,
         turns: states.includes("unsure") ? Infinity : turns,
