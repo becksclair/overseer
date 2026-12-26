@@ -37,6 +37,7 @@ import {
   type PersonalDataScrubOptions,
 } from "./personal-data-scrubber.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import { TWO_PART_PUBLIC_SUFFIXES } from "./public-suffixes.ts";
 
 // Re-export the Provenance & Trust Separation Model cleanly from `precall-research.ts`.
 export {
@@ -175,28 +176,6 @@ const VENUE_STOPWORDS = new Set([
   "llamar",
   "pedir",
   "siempre",
-]);
-
-const TWO_PART_PUBLIC_SUFFIXES = new Set([
-  "co.uk",
-  "org.uk",
-  "ac.uk",
-  "gov.uk",
-  "com.es",
-  "nom.es",
-  "org.es",
-  "gob.es",
-  "com.au",
-  "net.au",
-  "org.au",
-  "co.nz",
-  "co.jp",
-  "com.br",
-  "com.mx",
-  "com.ar",
-  "com.co",
-  "co.za",
-  "co.in",
 ]);
 
 function collapseWhitespace(value: string): string {
