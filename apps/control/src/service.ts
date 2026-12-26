@@ -45,6 +45,7 @@ import {
   type AnalysisCompanionControlMessage,
   type AnalysisCompanionView,
   type AnalysisSelectResultControlMessage,
+  ownCardTitle,
   SHORT_APPROVAL_SUMMARY,
   type VoiceLocale,
 } from "@overseer/protocol";
@@ -138,7 +139,8 @@ import {
   type RoutineTandems,
 } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
-import type { ActionDetails } from "./action-review.ts";
+import { aboutCall, type ActionDetails } from "./action-review.ts";
+import { askToBuy, askToBuyTool } from "./purchase.ts";
 import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
@@ -411,9 +413,8 @@ import {
 } from "./voice-call-tools.ts";
 import { stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
-import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
+import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import {
-  aboutCall,
   brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
@@ -609,7 +610,12 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
 export type DesktopLookup =
   | {
       kind: "desktop";
-      bind: (admitted: Promise<boolean>, current: () => boolean) => OperatorToolBinding | undefined;
+      /** `authorize` puts up the card before a purchase. Nothing else there asks. */
+      bind: (
+        admitted: Promise<boolean>,
+        current: () => boolean,
+        authorize?: PortableMcpCallAuthorization,
+      ) => OperatorToolBinding | undefined;
     }
   | { kind: "contact"; prefix: string }
   | { kind: "drive" }
@@ -7663,6 +7669,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
+      const bindApprovals = (more: Parameters<PluginApprovals["bind"]>[4] = {}) =>
+        pluginApprovals.bind(
+          expected,
+          cardsLive,
+          (shown) =>
+            approvalScreen(
+              targetFor(ledger.actionSession(sessionId), false)?.socket,
+              daemonToolScope(sessionId),
+              shown,
+            ),
+          refreshCards,
+          {
+            // A phone call on this session is another caller unless its own trust says otherwise.
+            ownerStays: () =>
+              sameOwner() &&
+              ownerTrusted() &&
+              (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
+            ownerReturns: () => ownerTrusted() && ownerReturns(expected),
+            goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
+            progress,
+            ...more,
+            onDecision({ plugin, mayChange, approved }) {
+              if (approved && mayChange && plugin !== SCENE_PLUGIN)
+                webAddresses.hasPluginWritten = true;
+            },
+          },
+        );
       // Neither desktop lane has coding, memory or connector tools.
       if (lookup?.kind === "desktop") {
         if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
@@ -7670,6 +7703,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const desktopBinding = lookup.bind(
           admissionAccepted,
           () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
+          ephemeralReplay ? undefined : bindApprovals(),
         );
         return desktopBinding && readPhoneContext
           ? externalPhoneToolPolicy.wrapBinding(desktopBinding, readPhoneContext)
@@ -7848,6 +7882,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === TOOL_SEARCH_TOOL_NAME ||
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
+          name === askToBuyTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -8037,37 +8072,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return changed;
         };
       };
-      const approve = !ephemeralReplay
-        ? pluginApprovals.bind(
-            expected,
-            cardsLive,
-            (shown) =>
-              approvalScreen(
-                targetFor(ledger.actionSession(sessionId), false)?.socket,
-                daemonToolScope(sessionId),
-                shown,
-              ),
-            refreshCards,
-            {
-              // A phone call on this session is another caller unless its own trust says otherwise.
-              ownerStays: () =>
-                sameOwner() &&
-                ownerTrusted() &&
-                (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
-              ownerReturns: () => ownerTrusted() && ownerReturns(expected),
-              goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
-              progress,
-              ...(isOwnerAlone && {
-                ownerAsks,
-                spanish: personaLanguage(ledger.personaSnapshot(sessionId)) === "es-ES",
-              }),
-              onDecision({ plugin, mayChange, approved }) {
-                if (approved && mayChange && plugin !== SCENE_PLUGIN)
-                  webAddresses.hasPluginWritten = true;
-              },
-            },
-          )
-        : undefined;
+      const approve = ephemeralReplay
+        ? undefined
+        : bindApprovals(
+            isOwnerAlone
+              ? {
+                  ownerAsks,
+                  spanish: personaLanguage(ledger.personaSnapshot(sessionId)) === "es-ES",
+                }
+              : {},
+          );
       const authorizePluginCall =
         ownerVisuals && approve
           ? authorizeSceneTools(
@@ -8188,6 +8202,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
       const saveTool = ownerToolsAllowed ? saveReminderTool : undefined;
+      // Wherever something could be bought on the owner's computer, she can ask before the last click.
+      const buyTool =
+        approve &&
+        !lookup &&
+        (trigger === "user" || allowVoicePlugins) &&
+        (nodeReplBinding || subagentBinding?.tools.length)
+          ? askToBuyTool
+          : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
         const given = (args ?? {}) as Record<string, unknown>;
@@ -8232,6 +8254,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const outlivesCall = (name: string) =>
         jobContinues() &&
         (name === saveTool?.name ||
+          name === buyTool?.name ||
           changeTools.some((tool) => tool.name === name) ||
           [
             callReminders,
@@ -8263,6 +8286,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...standing.tools,
           ...(draftTool ? [draftTool] : []),
+          ...(buyTool ? [buyTool] : []),
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
@@ -8308,6 +8332,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (reason) return { kind: "denied", reason };
             if (call.signal?.aborted || !runs()) return denied;
           }
+          if (buyTool && name === buyTool.name) return askToBuy(approve, args, call.signal);
           if (saveTool && name === saveTool.name) {
             // The device that asked can have left since.
             if (!cardsLive()) return denied;
@@ -8950,7 +8975,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (plugin) {
           items.push({
             approvalId: plugin.approvalId,
-            title: `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
+            title:
+              ownCardTitle(plugin.args) ?? `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
             waitingReason: plugin.reason,
             taskId: plugin.taskId,
             updatedAt: new Date(plugin.expiresAt).toISOString(),

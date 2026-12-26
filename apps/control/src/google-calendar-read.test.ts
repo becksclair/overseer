@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
@@ -31,7 +31,11 @@ const fixturePage = {
   ],
 };
 
+afterEach(() => void setSystemTime());
+
 test("dispatches exactly one selected-calendar read and projects typed event fields", async () => {
+  // What is listed depends on which events are still to come.
+  setSystemTime(new Date("2030-01-02T12:00:00+01:00"));
   const requests: unknown[] = [];
   const binding = googleCalendarRead(calendarId, async (request) => {
     requests.push(request);

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import {
   CodingTargetRejected,
   CodingThreadChanged,
@@ -34,6 +35,7 @@ import { everyCommit, resetBoundSession, startBoundSession } from "./test-suppor
 import { codingThreadOf } from "./worker-jobs.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
+import { codingTask } from "./purchase.ts";
 
 const operatorBinding = (threadGeneration: number) =>
   ({
@@ -332,7 +334,7 @@ test("a job runs under its own ids and only its session generation can reach it"
   const launchId = `overseer-worker:${jobId}`;
   expect(local.calls).toEqual([
     ["launch", launchId, "Overseer coding job"],
-    ["send", "worker-thread", "Fix the synthetic fixture", `${launchId}:task`],
+    ["send", "worker-thread", codingTask("Fix the synthetic fixture"), `${launchId}:task`],
   ]);
 
   expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toEqual({
@@ -492,7 +494,7 @@ test("only the stock job replays its unconfirmed send after a restart with the s
       ["open", 1],
     ]);
     expect(local.calls).toEqual([
-      ["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`],
+      ["send", "worker-thread", codingTask("Fix it"), `overseer-worker:${jobId}:task`],
       ["read", "worker-thread"],
     ]);
   } finally {
@@ -660,7 +662,7 @@ test("after restart an explicit effort job replays only with the same effort", a
       expect(local.calls).toEqual(
         keepEffort
           ? [
-              ["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`],
+              ["send", "worker-thread", codingTask("Fix it"), `overseer-worker:${jobId}:task`],
               ["read", "worker-thread"],
             ]
           : [],
@@ -1263,7 +1265,7 @@ test("a closed lane starts no host call and leaves an in-flight send recoverable
     try {
       const resumed = await local.lane(reopened);
       expect(local.calls).toEqual([
-        ["send", "worker-thread", "Fix it", sendId],
+        ["send", "worker-thread", codingTask("Fix it"), sendId],
         ["read", "worker-thread"],
       ]);
       const owned = resumed.bind(local.scope(), () => true)!;
@@ -1376,9 +1378,9 @@ test("an unreachable T3 during a replay keeps the earlier send pending", async (
   expect(
     local.calls.filter(([name]) => name === "send").map(([, , text, id]) => [text, id]),
   ).toEqual([
-    ["Fix it", `overseer-worker:${jobId}:task`],
-    ["Fix it", `overseer-worker:${jobId}:task`],
-    ["Fix it", `overseer-worker:${jobId}:task`],
+    [codingTask("Fix it"), `overseer-worker:${jobId}:task`],
+    [codingTask("Fix it"), `overseer-worker:${jobId}:task`],
+    [codingTask("Fix it"), `overseer-worker:${jobId}:task`],
     ["Then lint", `overseer-worker:${jobId}:call-3`],
   ]);
 });
@@ -1478,6 +1480,10 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
   await connect("fixture-admin", "desktop");
   expect(laneTools("fixture-admin", "read-only")).toEqual([]);
   expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
+  // A coding job never buys, so with nothing else to buy with there is nothing to ask about.
+  expect(offered("fixture-admin", "user").tools.map(({ name }) => name)).not.toContain(
+    PURCHASE_CARD_TOOL,
+  );
   for (const admitted of [false, true]) {
     const admission = Promise.withResolvers<boolean>();
     let active = true;

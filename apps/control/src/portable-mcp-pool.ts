@@ -79,6 +79,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
+import type { PurchaseOrder } from "./purchase-order.ts";
 import { Refused, withHandedFiles, withoutHandedBytes, type HandedFile } from "./worker-files.ts";
 
 const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
@@ -379,6 +380,8 @@ export type OwnerAnswer = {
   approvalId?: string;
   to?: string;
   says: string;
+  /** No card was shown. An approval of this order was handed over, and this is what it was for. */
+  handedOver?: string;
   /** They were not asked: it is exactly what they had asked for. */
   isAsked?: true;
   /** Why they had to be asked although the job said that they had asked for it. */
@@ -407,6 +410,12 @@ export type PortableMcpCallAuthorization = ((invocation: {
   details?: ActionDetails;
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
   isOwnTool?: boolean;
+  /**
+   * Overseer's own question before the last click of a purchase. An approval is good for one click,
+   * which Overseer cannot see, and only for whose it is: `worker` is a helper, or else the operator.
+   * `isChanged` says that who asks calls it another order than the last one.
+   */
+  purchase?: PurchaseOrder & { isChanged: boolean; worker?: string };
   /**
    * What the plugin's review reads for the card: the saved draft, or whatever else the action is
    * about, without the version of it. For the host to know a later try by, never for a model.
@@ -452,6 +461,15 @@ export type PortableMcpCallAuthorization = ((invocation: {
   takesAsked?: boolean | undefined;
   /** What the owner asked for in the job that this is for. */
   askedByOwner?: (() => AskedByOwner | undefined) | undefined;
+  /**
+   * Gives the one click of an approved purchase to another job of the same request, once. Only the
+   * job that the owner answered can, because nobody else knows that the click was not made. Without
+   * `from` or `to` that is the operator. Returns why it cannot be done, or what does it, so that
+   * whatever has to succeed first can be tried in between.
+   */
+  handOver?:
+    | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
+    | undefined;
 };
 
 export type PortableMcpCallOutcome = {

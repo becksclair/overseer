@@ -1,6 +1,6 @@
 /** What the daemon has on record as done in a request that ended without an answer. */
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import type { Sources } from "@overseer/protocol";
+import { PURCHASE_CARD_TOOL, type Sources } from "@overseer/protocol";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
@@ -133,6 +133,34 @@ test("a card for a tool of Overseer's own is there for other devices, and its wo
 
   recordSources(ledger.database, MAC, TASK, "unknown");
   expect(read(true).text).toContain('approved the message through "phone".');
+});
+
+test("another device is told what was to be bought, and that its one click is used up", () => {
+  new ApprovedCardStore(ledger.database).add({
+    approvalId: "own",
+    sessionId: MAC,
+    threadGeneration: ledger.operatorGeneration(MAC)?.threadGeneration ?? 1,
+    taskId: TASK,
+    plugin: "Overseer",
+    tool: PURCHASE_CARD_TOOL,
+    sendsMessage: false,
+    isPurchase: true,
+    isOwnTool: true,
+    isUntracked: true,
+    to: "EUR 23.40 at Paper & Twine",
+    at: Date.now(),
+    since: Date.now(),
+    state: "approved",
+    matches: [],
+  });
+  const { text } = read(true);
+  expect(text).toContain('approved one click for a purchase, "EUR 23.40 at Paper & Twine".');
+  expect(text).toContain("for one click and is used up");
+  expect(text).toContain("never click again for it");
+
+  // The shop stays out where nobody recorded what named it, and the warning does not.
+  recordSources(ledger.database, MAC, TASK, "unknown");
+  expect(read(true).text).toContain("approved one click for a purchase. That approval was");
 });
 
 test("a call that needed no card is there if it may have changed something", () => {
