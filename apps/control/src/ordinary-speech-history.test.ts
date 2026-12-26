@@ -47,6 +47,50 @@ test("a new call remembers ordinary speech from one that could see the screen, n
   }
 });
 
+test.each([false, true])(
+  "last words that are judged only during the next call are still remembered (Computer Use: %s)",
+  async (mayUseComputer) => {
+    using timers = stoppedClock();
+    const lastWords = Promise.withResolvers<void>();
+    const { call, say, kept, created, remember, close } = await conversation({
+      judgeScreen: async ({ dialogue }) => {
+        if (dialogue.at(-1)!.text === "And tell her that") await lastWords.promise;
+        return "ordinary";
+      },
+      mayUseComputer,
+    });
+    try {
+      expect((await timers.through(call("POST"))).ok).toBe(true);
+      say("input", "My sister lands on Friday.", 100);
+      await timers.until(() => kept().length === 1);
+      say("input", "And tell her that", 900);
+      say("output", "I will.", 1_000);
+      expect((await timers.through(call("DELETE"))).ok).toBe(true);
+
+      // It waits a second for them and then starts without them.
+      const next = call("POST");
+      await timers.pass(1_000);
+      expect((await timers.through(next)).ok).toBe(true);
+      expect(created).toHaveLength(2);
+      expect(created[1]).not.toContain("And tell her that");
+      say("input", "Is the fair on?", 100);
+      await timers.until(() => kept().includes("Is the fair on?"));
+      lastWords.resolve();
+      await timers.until(() => kept().length === 4);
+      expect((await timers.through(call("DELETE"))).ok).toBe(true);
+      expect(remember().toSorted()).toEqual([
+        "And tell her that",
+        "I will.",
+        "Is the fair on?",
+        "My sister lands on Friday.",
+      ]);
+    } finally {
+      lastWords.resolve();
+      await close();
+    }
+  },
+);
+
 test.each(["screen", "ordinary"] as const)(
   "the next call hears the last words of a camera call only if they were ordinary (%s)",
   async (verdict) => {

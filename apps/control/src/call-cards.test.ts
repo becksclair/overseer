@@ -324,7 +324,9 @@ describe("call cards", () => {
       await owner.call("DELETE");
       host.lastWordsAfter(second.promise);
       // The second call does not wait for the first one's words for long.
-      await timers.through(owner.call("POST"));
+      const next = owner.call("POST");
+      await timers.pass(1_000);
+      await timers.through(next);
       await owner.call("DELETE");
 
       const heard = host.spoke.length;
@@ -336,6 +338,47 @@ describe("call cards", () => {
       expect(open()).toBeUndefined();
       expect(host.spoke.slice(heard)).toEqual(["open", "closed"]);
     } finally {
+      await stop(host);
+    }
+  });
+
+  test("last words that settle during the next call go into the brief of their own", async () => {
+    using timers = stoppedClock();
+    const host = await daemon();
+    const first = Promise.withResolvers<void>();
+    try {
+      const owner = await host.connect();
+      host.lastWordsAfter(first.promise);
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      const next = owner.call("POST");
+      await timers.pass(1_000);
+      await timers.through(next);
+      host.say("user", "And where do I sleep?");
+      host.say("assistant", "By the harbour.");
+      host.runtime.recordVoiceTurn({
+        voiceSessionId: SESSION,
+        providerSessionId: "live_1",
+        role: "user",
+        text: "Then book the ferry.",
+        startMs: 10_000,
+        sources: [],
+      });
+      first.resolve();
+      const ready = () => owner.cards().filter(({ brief }) => brief.state === "ready");
+      await timers.until(() => ready().length === 1);
+      host.lastWordsAfter(Promise.resolve());
+      await owner.call("DELETE");
+      await timers.until(() => new Set(ready().map(({ callId }) => callId)).size === 2);
+      const [ferry, harbour] = host.requests;
+      expect(host.requests).toHaveLength(2);
+      expect(ferry).toContain("Then book the ferry.");
+      expect(ferry).not.toContain("harbour");
+      expect(harbour).toContain("By the harbour.");
+      expect(harbour).not.toContain("Then book the ferry.");
+    } finally {
+      first.resolve();
       await stop(host);
     }
   });
