@@ -38,6 +38,7 @@ import {
 import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
+import { MESSAGE_ANSWERED } from "./worker-results.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -740,7 +741,7 @@ export async function createPluginSubagentRuntime(
         const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
         const called = new Set<string>();
         /** A plugin's answer says nothing of the card, and a script can drop what an error says. */
-        const ownerApprovals: { tool: string; at: string; answer: string }[] = [];
+        const ownerApprovals: { tool: string; at: string; answer: string; cameTo?: string }[] = [];
         const started = performance.now();
 
         const clock = scriptClock(runTimeoutMs);
@@ -827,7 +828,12 @@ export async function createPluginSubagentRuntime(
                   const at = new Date().toISOString();
                   if (answer) {
                     const { outcome, to, says } = answer;
-                    ownerApprovals.push({ tool: invocation.tool.name, at, answer: says });
+                    const approval: (typeof ownerApprovals)[number] = {
+                      tool: invocation.tool.name,
+                      at,
+                      answer: says,
+                    };
+                    ownerApprovals.push(approval);
                     const card = {
                       id: crypto.randomUUID(),
                       plugin: invocation.plugin,
@@ -838,9 +844,11 @@ export async function createPluginSubagentRuntime(
                     };
                     store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
                     if (approved)
-                      cameTo = invocation.outcome?.then((state) =>
-                        store.noteOwnerCard(agentId, voiceSessionId, { ...card, state }),
-                      );
+                      cameTo = invocation.outcome?.then((state) => {
+                        if (card.sendsMessage && state === "done")
+                          approval.cameTo = `${MESSAGE_ANSWERED}.`;
+                        store.noteOwnerCard(agentId, voiceSessionId, { ...card, state });
+                      });
                   }
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {

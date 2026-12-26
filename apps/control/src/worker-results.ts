@@ -594,6 +594,13 @@ export class WorkerResultStore {
 
 const minute = (at: string) => `${at.slice(0, 16).replace("T", " ")} UTC`;
 
+/**
+ * What is known once a plugin has answered the call for an approved message. "Sent" alone reads as
+ * if it had arrived, and a plugin seldom says that it cannot tell.
+ */
+export const MESSAGE_ANSWERED =
+  "The plugin answered the call. If it says that the message was sent, that means accepted for sending. Overseer has no word on whether it arrived or was read";
+
 const words = {
   en: {
     card: ({ plugin, tool, sendsMessage, to, at, state }: WorkerCard) => {
@@ -606,7 +613,7 @@ const words = {
       const notAsked = `the owner was not asked about ${what}`;
       const how = {
         approved: `${approved}. The call is under way`,
-        done: `${approved}. The plugin answered the call`,
+        done: `${approved}. ${sendsMessage ? MESSAGE_ANSWERED : "The plugin answered the call"}`,
         refused: `${approved}. The plugin answered the call with an error`,
         not_run: `${approved}. The call then came to nothing before it reached the plugin`,
         unreadable: `${approved}. The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through`,
@@ -665,7 +672,7 @@ const words = {
       const notAsked = `no se le preguntó por ${what}`;
       const how = {
         approved: `${approved}. La llamada está en marcha`,
-        done: `${approved}. El plugin respondió a la llamada`,
+        done: `${approved}. El plugin respondió a la llamada${sendsMessage ? ". Si dice que el mensaje se envió, eso significa que se aceptó para enviarlo. Overseer no tiene noticia de si llegó o se leyó" : ""}`,
         refused: `${approved}. El plugin respondió a la llamada con un error`,
         not_run: `${approved}. La llamada se quedó en nada antes de llegar al plugin`,
         unreadable: `${approved}. El plugin respondió, pero Overseer no pudo leer la respuesta, así que no se sabe si llegó a hacerse`,
