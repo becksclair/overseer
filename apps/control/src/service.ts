@@ -834,6 +834,7 @@ export type ControlServiceOptions = {
   judgeToolIntent?: ToolIntentJudge;
   /** Holds a message that the owner is said to have asked for against their own words. */
   judgeAskedMessage?: ToolIntentJudge;
+  ownerSpeechPending?: (sessionId: string) => boolean;
   handoffPush?: HandoffPush;
   phoneLineWakePush?: PhoneLineWakePush;
   phoneInboxPush?: PhoneInboxPush;
@@ -7848,18 +7849,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * The owner's own words in this request, as they typed or said them, if they may be judged. What
        * they have `added` to one is only known on a call, where each of their turns is kept.
        */
+      const speechPending = () => allowVoicePlugins && options.ownerSpeechPending?.(sessionId);
       const wordsToJudge = () => {
         const dispatch = judgedDispatch(ledger, expected);
         if (!dispatch) return;
         const additions = progress?.().additions;
-        const words =
-          trigger === "user"
-            ? {
-                instruction: dispatch.instruction,
-                revision: dispatch.instruction,
-                hasNewSpeech: false,
-              }
-            : ledger.messageRequest(dispatchId, TOOL_INTENT_LIMITS.instructionChars);
+        const words = !allowVoicePlugins
+          ? {
+              instruction: dispatch.instruction,
+              revision: dispatch.instruction,
+              hasNewSpeech: false,
+            }
+          : ledger.messageRequest(dispatchId, TOOL_INTENT_LIMITS.instructionChars);
         if (!words) return;
         return { ...words, additions };
       };
@@ -7879,14 +7880,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const { to, text, subject } = message;
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
+            // Speech can start before its transcript arrives. Wait for the whole turn within
+            // the same time budget as a check, then leave it to the owner if still unresolved.
+            const deadline = Date.now() + TOOL_INTENT_LIMITS.maxTimeoutMs;
+            while (speechPending()) {
+              signal.throwIfAborted();
+              if (Date.now() >= deadline) return changed;
+              await Bun.sleep(50);
+            }
             const words = wordsToJudge();
             if (!words) return "Nobody could check that you asked for it.";
             const stillCurrent = () => {
+              if (speechPending()) return false;
               const now = wordsToJudge();
               return now?.revision === words.revision && now.additions === words.additions;
             };
             const hasAdded = words.additions !== additions || words.hasNewSpeech;
-            if (trigger === "user" && words.additions) return changed;
+            if (!allowVoicePlugins && words.additions) return changed;
             if (!attempt && !hasAdded && clean.has(statementKey(message))) return stillCurrent;
             const verdict = await options.judgeAskedMessage?.({
               instruction: words.instruction,

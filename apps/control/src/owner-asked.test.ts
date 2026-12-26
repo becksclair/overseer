@@ -199,6 +199,7 @@ async function owner(
     givenSources: [] as Sources,
     workerSources: [{ kind: "whatsapp" }] as Sources,
     onPhoneLine: false,
+    speechPending: () => false,
     progress: { run: 1, additions: 0 } as RequestProgress,
   };
   const service = toolService((opened): ControlServiceOptions => {
@@ -239,6 +240,7 @@ async function owner(
     return {
       brainSubagents: workers,
       isPhoneCallSession: () => state.onPhoneLine,
+      ownerSpeechPending: () => state.speechPending(),
       judgeAskedMessage: async ({ instruction: words, tool, sources, arguments: given }) => {
         state.judged.push({ instruction: words, tool, sources, arguments: JSON.parse(given) });
         await state.whileJudging?.();
@@ -392,6 +394,10 @@ test("a message for which the owner said who and what goes out without a card, a
     },
   ]);
   expect(JSON.stringify(result)).toContain("so it needed no card");
+  expect(
+    at.ledger.subagents.listEvents(result.data.agentId).find((e) => e.eventType === "approval")
+      ?.detail.messageDecision,
+  ).toContain("No card because");
 
   // The same job once more is a second message, so the owner is asked.
   const again = await at.refusedOnCard(asked());
@@ -401,6 +407,13 @@ test("a message for which the owner said who and what goes out without a card, a
 test("without the statement, or with a changed text, the owner sees the exact message", async () => {
   const at = await owner();
   expect((await at.refusedOnCard()).reason).not.toContain("You asked for this message");
+  expect(
+    at.ledger.database
+      .query(
+        "SELECT detail_json ->> '$.messageDecision' AS why FROM brain_subagent_events WHERE event_type = 'approval'",
+      )
+      .get(),
+  ).toEqual({ why: "Card because the worker received no owner_asked field." });
 
   at.state.script = job("Tuesday works. Best wishes, Kate");
   const { args, reason } = await at.refusedOnCard(asked());
@@ -1311,21 +1324,22 @@ test.each(["approve", "deny"] as const)(
   },
 );
 
+const sendDraft = (text: string) => ({
+  plugin: "chat",
+  server: "chat",
+  tool: { name: "send_draft", annotations: { destructiveHint: true } } as never,
+  arguments: { id: crypto.randomUUID() },
+  permissionTier: "allow_low_risk" as const,
+  decision: "require_approval" as const,
+  message: messageOf(text) as OutgoingMessage,
+  outcome: Promise.resolve("unknown" as const),
+});
+
 test("withdrawing an unrelated card keeps an unknown send in the next task's history", async () => {
   const at = await owner();
   const scope = at.service.scope("owner");
   const approvals = new PluginApprovals(at.ledger);
   cleanups.push(() => approvals.close());
-  const invoke = (text: string) => ({
-    plugin: "chat",
-    server: "chat",
-    tool: { name: "send_draft", annotations: { destructiveHint: true } } as never,
-    arguments: { id: crypto.randomUUID() },
-    permissionTier: "allow_low_risk" as const,
-    decision: "require_approval" as const,
-    message: messageOf(text) as OutgoingMessage,
-    outcome: Promise.resolve("unknown" as const),
-  });
   const abort = new AbortController();
   const pending = approvals.bind(
     scope,
@@ -1333,7 +1347,7 @@ test("withdrawing an unrelated card keeps an unknown send in the next task's his
     () => "ready",
     () => {},
   )({
-    ...invoke("A different draft"),
+    ...sendDraft("A different draft"),
     signal: abort.signal,
   });
   expect(approvals.currentCard(scope)).toBeDefined();
@@ -1344,7 +1358,7 @@ test("withdrawing an unrelated card keeps an unknown send in the next task's his
       () => "no_screen",
       () => {},
       { ownerAsks: () => async () => undefined },
-    ).forThisRun!(asked(ILSE.phone))(invoke("Tuesday works."));
+    ).forThisRun!(asked(ILSE.phone))(sendDraft("Tuesday works."));
   expect(await send(scope.taskId)).toBe(true);
   expect(await send("before")).toBe(false);
   abort.abort();
@@ -1402,7 +1416,7 @@ test("the worker reports no card while the message is being checked", async () =
     checking.resolve();
     return resume.promise;
   };
-  const job = at.handOver(asked());
+  const sending = at.handOver(asked());
   try {
     await checking.promise;
     const result = await tools.invoke("list_agents", {}, { toolCallId: crypto.randomUUID() });
@@ -1410,7 +1424,7 @@ test("the worker reports no card while the message is being checked", async () =
     expect(JSON.stringify(result)).toContain("This worker has no card waiting");
   } finally {
     resume.resolve();
-    await job;
+    await sending;
   }
   expect(at.shown()).toBe(0);
   expect(at.chat.sent).toHaveLength(1);
@@ -1425,4 +1439,36 @@ test("an older device that cannot show the association approves only one send", 
   await sending;
   expect(at.chat.sent).toHaveLength(1);
   expect(at.ledger.plugins.knownRecipients.of("chat", "mum")).toEqual([]);
+});
+
+test("the owner sees the name and effect of approval in Spanish", async () => {
+  const at = await owner("Dile a mamá que el martes me va bien.");
+  at.ledger.database.run(
+    "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
+  );
+  at.as({});
+  at.state.script = sends(ILSE);
+  const card = await at.refusedOnCard(asked("Mamá"));
+  expect(card.reason).toContain('Al enviar, se recordará esta dirección para "Mamá".');
+});
+
+test("speech already in progress when the verdict arrives is included before sending", async () => {
+  const at = await onCall(request);
+  at.state.givenSources = [{ kind: "whatsapp" }];
+  const pending = Promise.withResolvers<void>();
+  let speaking = false;
+  at.state.speechPending = () => {
+    if (speaking) pending.resolve();
+    return speaking;
+  };
+  at.state.whileJudging = () => {
+    if (at.state.judged.length === 1) speaking = true;
+    else at.state.verdict = "confirm";
+  };
+  const sending = at.refusedOnCard(asked());
+  await Promise.race([pending.promise, sending]);
+  at.say("Stop. Don't send anything.");
+  speaking = false;
+  await sending;
+  expect(at.state.judged[1].instruction).toContain("Stop. Don't send anything.");
 });

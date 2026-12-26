@@ -9209,6 +9209,12 @@ export class OpenAiLiveGateway {
     );
   }
 
+  /** Speech may have started before its first words reach the turn ledger. */
+  ownerSpeechPending(voiceSessionId: string): boolean {
+    const call = this.calls.get(voiceSessionId);
+    return !!call && !call.closed && (this.isOwnerSpeaking(call) || this.hasUnsettledTurns(call));
+  }
+
   private isOwnerSpeaking(call: ActiveCall): boolean {
     return call.open.user !== undefined || call.userSpeechStopped === false;
   }

@@ -374,6 +374,26 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
   }
 }
 
+test("speech after a cardless approval still stops the send before it reaches the plugin", async () => {
+  await using plugin = await connectedPlugin("http");
+  const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+  const sending = plugin.pool.callTool(
+    { plugin: "notes", server: "notes" },
+    "send",
+    { name: "v1" },
+    {
+      authorize({ goesAsAsked, outcome }) {
+        ended.resolve(outcome);
+        goesAsAsked?.(() => false);
+        return true;
+      },
+    },
+  );
+  await expect(sending).rejects.toThrow("request changed before sending");
+  expect(await ended.promise).toBe("not_run");
+  expect(plugin.server.state.sent).toBe(0);
+});
+
 describe.each<Transport>(["http", "stdio"])("over %s", (transport) => {
   test("a cancelled call leaves the other calls and an open card alone", async () => {
     await using plugin = await connectedPlugin(transport);

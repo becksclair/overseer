@@ -432,6 +432,19 @@ async function speaking(options?: Parameters<typeof harness>[0]) {
 
 const warning = { key: "card:1", brief: "Not sent.", toSay: () => "Not sent. Tell them." };
 
+test("a message must wait for speech even before the first transcript delta", async () => {
+  const live = harness();
+  await live.start();
+  expect(live.gateway.ownerSpeechPending("voice-1")).toBe(false);
+  live.push({ type: "session.input_audio.speech_started" });
+  expect(live.gateway.ownerSpeechPending("voice-1")).toBe(true);
+  live.push({ type: "session.input_audio.speech_stopped" });
+  expect(live.gateway.ownerSpeechPending("voice-1")).toBe(false);
+  live.say("Please wait.");
+  expect(live.gateway.ownerSpeechPending("voice-1")).toBe(true);
+  live.gateway.closeCall("voice-1");
+});
+
 test("each caller turn starts with its first words when Live announces no voice", async () => {
   const starts: string[] = [];
   const live = harness({

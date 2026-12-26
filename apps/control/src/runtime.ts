@@ -1079,6 +1079,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
     }): (() => string) | undefined;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
+    ownerSpeechPending?(voiceSessionId: string): boolean;
     hasUnsettledTurns?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
       voiceSessionId: string;
@@ -8451,6 +8452,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     service = createControlService({
       ...options,
       hasLiveCall,
+      ownerSpeechPending: (sessionId) =>
+        options.openAiRealtime?.ownerSpeechPending?.(sessionId) === true,
       sessionCalls: listCalls,
       conversation: conversationReader,
       retryCallBrief,
