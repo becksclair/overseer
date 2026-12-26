@@ -926,6 +926,76 @@ test("one that stays open is with her again after twelve turns, then after twice
   expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
 });
 
+/** They speak so many times, and she reads something at these. Every `each` times she compacts. */
+async function readAt(c: Awaited<ReturnType<typeof call>>, times: number, each = Infinity) {
+  const at: number[] = [];
+  const count = () => c.notes().length + c.lastNotes().length;
+  for (let time = 1; time <= times; time += 1) {
+    const before = count();
+    c.owner(time * 4_000, time * 4_000 + 500, "And so on.");
+    await turnEnds();
+    if (count() > before) at.push(time);
+    if (time % each === 0) c.compact();
+  }
+  return at;
+}
+
+test("a compaction brings an open answer back in full once, and then it waits as before", async () => {
+  const c = await call(() => "awaited");
+  await c.result(TULIPS, 1_000);
+  expect(await readAt(c, 90, 30)).toEqual([1, 2, 3, 15, 31, 55, 61]);
+});
+
+test("one that is kept out is not given again after a compaction or on a new connection", async () => {
+  const c = await call(() => "awaited");
+  await c.result(TULIPS, 1_000, { sources: "kept-out", request: "Open the note" });
+  expect(await readAt(c, 70, 30)).toEqual([1]);
+  await c.reconnect(snapshot("And so on."));
+  expect(await readAt(c, 30)).toEqual([]);
+  expect(JSON.stringify(c.contents("thinking"))).not.toContain(TULIPS);
+});
+
+test("what passed for a small thing is with her again once somebody waits for it", async () => {
+  let asked = 0;
+  const c = await call(() => (asked++ < 5 ? "minor" : "awaited"));
+  await c.result(TULIPS, 1_000);
+  // The first of the three notes said that it was there.
+  expect(await readAt(c, 30)).toEqual([1, 6, 7, 19]);
+});
+
+test("one that becomes unclear after three notes waits no longer than others for the next", async () => {
+  let asked = 0;
+  const c = await call(() => (asked++ === 3 ? "unclear" : "awaited"));
+  await c.result(TULIPS, 1_000);
+  expect(await readAt(c, 45)).toEqual([1, 2, 3, 15, 39]);
+  expect(c.lastNotes()).toHaveLength(2);
+});
+
+test("a last note that Live refuses was not read, and comes again later without a compaction", async () => {
+  const states: string[] = [];
+  const c = await call(() => "awaited");
+  c.refuse(await c.result(TULIPS, undefined, { onHeard: (next) => void states.push(next.join()) }));
+  const at: number[] = [];
+  for (let time = 1; time <= 40; time += 1) {
+    const before = c.ids("thinking").length;
+    c.owner(time * 4_000, time * 4_000 + 500, "And so on.");
+    await turnEnds();
+    const refused = c.ids("thinking").slice(before);
+    if (refused.length) at.push(time);
+    for (const id of refused) c.refuse(id);
+  }
+  expect(at).toEqual([1, 14, 39]);
+  expect(states.at(-1)).toBe("unclear,unsure");
+});
+
+test("the state after a compaction counts the open results that it does not list", async () => {
+  const c = await call(() => "awaited");
+  for (let shop = 0; shop < 5; shop += 1) await c.result(`Shop ${shop} has no tulips.`, 1_000);
+  const state = c.compact();
+  expect(state).toContain("Result 2 she may not have heard: Shop 4 has no tulips.");
+  expect(state).toContain("Not listed here: 3 more results she may not have heard.\nstate>>>");
+});
+
 test("one that they want no word of any more is closed, however late that is", async () => {
   let verdictNow: HeardVerdict = "awaited";
   const c = await call(() => verdictNow);

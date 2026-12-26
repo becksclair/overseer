@@ -47,13 +47,17 @@ const maxNotes = ({ sources, isUnclear }: UnheardAnswer) =>
  */
 const TURNS_BETWEEN_NOTES = 12;
 
-/** Whether it is time for her to read that an answer is open: soon after it came, or much later. */
+/**
+ * Whether it is time for her to read that an answer is open: soon after it came, or much later. One
+ * that she may have lost since is due once, and then goes on as before.
+ */
 export function noteDue(answer: UnheardAnswer): "soon" | "late" | undefined {
-  const { sources, notes = 0, sinceNote = 0, isLeftToHer } = answer;
+  const { sources, notes = 0, lateNotes = 0, sinceNote = 0, isLeftToHer, isLost } = answer;
   if (isLeftToHer) return;
-  const extra = notes - maxNotes(answer);
-  if (extra < 0) return "soon";
-  if (sources !== "kept-out" && sinceNote >= TURNS_BETWEEN_NOTES * (extra + 1)) return "late";
+  if (notes < maxNotes(answer)) return "soon";
+  if (sources === "kept-out") return;
+  if (isLost) return "soon";
+  if (sinceNote >= TURNS_BETWEEN_NOTES * (lateNotes + 1)) return "late";
 }
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
@@ -107,9 +111,15 @@ export type UnheardAnswer = {
   isNoted?: true;
   /** The appends of the last note about it. */
   note?: ReadonlySet<string>;
-  /** How often she was told that it is open, and how many turns have ended since the last time. */
+  /** How often she was told that it is open, and how many of these times were late ones. */
   notes?: number;
+  lateNotes?: number;
+  /** How many turns have ended since the last time. */
   sinceNote?: number;
+  /** The voice model may have lost what it read of it since. */
+  isLost?: true;
+  /** How often Live has refused the last note. It is tried again later, and each time later still. */
+  refusals?: number;
   /** The last of them was the one after which nobody can tell any more whether they heard it. */
   isNoteLast?: true;
   /** It was brought up in a silence, which is done once. */
@@ -361,8 +371,12 @@ export class UnheardAnswers {
       const { result } = answer.whole ?? answer;
       if (result) result.isUnheard = true;
       if (isNote && answer.isNoteLast) {
-        // Live does not take it. It stays open, and she is given it again after a compaction.
+        // She has not read it after all.
+        forgetNote(answer);
+        answer.refusals = (answer.refusals ?? 0) + 1;
+        answer.sinceNote = 0;
         answer.isRefused = true;
+        answer.turns = Infinity;
         continue;
       }
       if (isNote) {
@@ -377,6 +391,7 @@ export class UnheardAnswers {
         answer.turns = Infinity;
       }
     }
+    this.report();
   }
 
   /** What she says from now on shows whether they hear it. She has it from a note. */
@@ -393,7 +408,7 @@ export class UnheardAnswers {
    * speak at `atMs`, and she can tell it only after that.
    */
   notedLast(answer: UnheardAnswer, atMs: number): void {
-    this.noted(answer);
+    this.noted(answer, "soon");
     this.#follow(answer);
     answer.atMs = atMs;
     // No silence is broken for it any more.
@@ -401,9 +416,11 @@ export class UnheardAnswers {
   }
 
   /** She has read at a turn of theirs that it is open. */
-  noted(answer: UnheardAnswer): void {
+  noted(answer: UnheardAnswer, due: ReturnType<typeof noteDue>): void {
     answer.notes = (answer.notes ?? 0) + 1;
+    if (due === "late") answer.lateNotes = (answer.lateNotes ?? 0) + 1;
     answer.sinceNote = 0;
+    delete answer.isLost;
     delete answer.isNoteLast;
   }
 
@@ -426,9 +443,10 @@ export class UnheardAnswers {
    */
   followed(endMs: number, count: number, visible: number): void {
     for (const answer of this.#answers) {
-      if (answer.isRefused || (answer.atMs !== undefined && answer.atMs >= endMs)) continue;
-      answer.turns = (answer.turns ?? 0) + count;
+      if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
       answer.sinceNote = (answer.sinceNote ?? 0) + count;
+      if (answer.isRefused) continue;
+      answer.turns = (answer.turns ?? 0) + count;
       if (answer.turns <= visible) continue;
       if (answer.isPassing || isAnswered(answer)) this.letGo(answer);
       else if (isReminded(answer)) {
@@ -443,6 +461,7 @@ export class UnheardAnswers {
     return [...this.#answers].filter(
       (answer) =>
         (answer.turns ?? 0) > visible &&
+        (answer.sinceNote ?? 0) >= TURNS_BETWEEN_NOTES * (answer.refusals ?? 0) &&
         !isReminded(answer) &&
         !answer.isPassing &&
         !isAnswered(answer),
@@ -551,18 +570,17 @@ export class UnheardAnswers {
     this.#heard = [];
   }
 
-  /** The voice model may have lost what it read, so each is told in full again. */
+  /**
+   * The voice model may have lost what it read, so each is told in full once more. One that is kept
+   * out is not: each time would invite her to say it.
+   */
   forgetNotes(): void {
     for (const answer of this.#answers) {
       delete answer.unread;
       delete answer.note;
       delete answer.isNoted;
-      delete answer.notes;
-      // It has yet to reach her.
-      if (answer.isRefused) {
-        delete answer.isRaised;
-        answer.turns = Infinity;
-      }
+      delete answer.refusals;
+      answer.isLost = true;
     }
   }
 

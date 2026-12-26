@@ -3508,6 +3508,10 @@ export class OpenAiLiveGateway {
     const desktop = call.desktopWork;
     const work = desktop ? undefined : this.opts.activeTask?.(call.voiceSessionId);
     const waitingTask = desktop ? undefined : this.waiting(call).waitingTask;
+    // She reads these again one after the other, as the judge gets to them.
+    const others = byResult(call.unheard.awaited()).filter(
+      ([part]) => !call.results.some((kept) => kept === (part!.whole ?? part!).result),
+    ).length;
     const state = (worded: (result: string) => string) =>
       prompts.compactionState([
         desktop && this.currentDesktopOwner(call, desktop)
@@ -3539,6 +3543,7 @@ export class OpenAiLiveGateway {
             prompts.compactionResultUnheard(index, `${asked}${half(false)}`),
           ];
         }),
+        ...(others ? [prompts.compactionOthersUnheard(others)] : []),
       ]);
     const spoken = state((result) => withSpokenCodes(result, call.locale));
     return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state((result) => result);
@@ -4677,8 +4682,10 @@ export class OpenAiLiveGateway {
           .filter((answer) => Boolean(answer.isUnclear) === isUnclear);
       const minor = those("minor");
       const news = minor.filter(({ isNoted }) => !isNoted);
-      if (!news.length || this.noteAnswers(call, "thinking", news, wording))
+      if (!news.length || this.noteAnswers(call, "thinking", news, wording)) {
+        for (const answer of news) call.unheard.noted(answer, "soon");
         for (const answer of minor) answer.isLeftToHer = true;
+      }
       const awaited = those("awaited");
       const as = isUnclear && isSureOfOne ? "thinking" : kind;
       for (const isLate of [true, false]) {
@@ -4687,7 +4694,7 @@ export class OpenAiLiveGateway {
         if (!answers.length || !this.noteAnswers(call, as, answers, worded)) continue;
         for (const answer of answers) {
           if (kind === "commentary") answer.isRaised = true;
-          else call.unheard.noted(answer);
+          else call.unheard.noted(answer, isLate ? "late" : "soon");
         }
       }
     }
@@ -4752,6 +4759,8 @@ export class OpenAiLiveGateway {
         if (verdict === "told") call.unheard.settle(answer);
         else if (verdict === "likely_told") call.unheard.leansTold(answer);
         else if (!answer.isLikelyTold) {
+          // Somebody waits for it after all.
+          if (verdict === "awaited") delete answer.isLeftToHer;
           // She also reads once that it has become unclear, however often she read that it is open.
           const due = noteDue(answer);
           if (isUnclear?.[index]) answer.isUnclear = true;
@@ -5773,14 +5782,21 @@ export class OpenAiLiveGateway {
           : 1;
     works.unshift(...words);
     const ranked = works.toSorted((one, other) => rank(one) - rank(other));
+    // What runs keeps its name before what she was given, however much of that there is.
+    const isWord = new Set(words);
+    const kept = ranked.toSorted(
+      (one, other) =>
+        rank(one) - rank(other) || Number(isWord.has(one)) - Number(isWord.has(other)),
+    );
     const write = (limit: number, count = works.length) => {
       const leftOut: Partial<Record<OpenWorkState, number>> = {};
-      for (const { state, fromBeforeToday = 1 } of ranked.slice(count))
+      for (const { state, fromBeforeToday = 1 } of kept.slice(count))
         leftOut[state] = (leftOut[state] ?? 0) + fromBeforeToday;
+      const shown = new Set(kept.slice(0, count));
       return openWorkText(
         openWork,
         ranked
-          .slice(0, count)
+          .filter((work) => shown.has(work))
           .map(({ by, askedOn, state, questionIs, what, at, step, question, fromBeforeToday }) => ({
             fromBeforeToday,
             by,
@@ -5802,7 +5818,7 @@ export class OpenAiLiveGateway {
     let text = write(250);
     if (byteLength(text) > room) text = write(80);
     while (byteLength(text) > room && count > 1) text = write(80, (count -= 1));
-    return { text, sources: joinSources(ranked.slice(0, count).map(({ sources }) => sources)) };
+    return { text, sources: joinSources(kept.slice(0, count).map(({ sources }) => sources)) };
   }
 
   private async judgeOnce(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {

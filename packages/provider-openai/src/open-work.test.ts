@@ -416,6 +416,28 @@ describe("when she answers herself", () => {
     expect(told).toContain('- "The ferry leaves at nine.": you were given word');
   });
 
+  test("what runs keeps its name, however many results they have not heard", async () => {
+    const c = await call({
+      openWork: () => [
+        work({ what: "Sort the photos from the garden", state: "running" }),
+        work({ what: "Call the framer", state: "waits_for_answer", question: "Which day?" }),
+      ],
+    });
+    for (let shop = 0; shop < 14; shop += 1)
+      await c.result({
+        output: {
+          status: "completed",
+          summary: `Shop ${shop} ${"has no tulips today ".repeat(9)}.`,
+        },
+      });
+    await Bun.sleep(3_000);
+    const told = await c.asks();
+    expect(told).toContain("Sort the photos from the garden");
+    expect(told).toContain("Which day?");
+    expect(told).toMatch(/Left out for lack of room: \d+ with word that she has not heard/u);
+    expect(Buffer.byteLength(told)).toBeLessThanOrEqual(1_600);
+  });
+
   test("a result is not said to have been given before she has it", async () => {
     const c = await call({ openWork: () => [] });
     await c.result({ request: "When does it leave?" }, true);

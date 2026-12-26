@@ -17,8 +17,8 @@
  * held part was asked with 750, which shortened its two long results.
  *
  * Two of the three repeated ones were told before the moment begins, and the owner only refers to
- * them. A call asks nothing there, as it does not in the `unseen` ones, which are both wrong. The
- * third is a password that the judge knows only by its request. It saw that none of the five hidden
+ * them. The same goes for the `unseen` ones, which are both wrong. On a call the judge has read the
+ * turn in which she told it by then, and goes on asking only about what is still open. The third is a password that the judge knows only by its request. It saw that none of the five hidden
  * results that were still open was told, but was sure of only two of the four that were.
  *
  * Of the silences, she would have broken none of 12 and then 1 of 9 that she should not have, and

@@ -10,7 +10,9 @@ type Said = { role: "user" | "assistant"; text: string };
 export type HeardCase = {
   /**
    * `held` is asked only once a wording is final. In `unseen` she told the result in turns that the
-   * judge no longer reads. Its answer cannot be right there, so on a call it is not asked. `later`
+   * judge no longer reads. Its answer cannot be right there. A call asks about these as well while
+   * a result is open. If no judge read those turns in time, she reads only that they may not have
+   * heard it. `later`
    * has moments from two recorded calls, retold with invented content: the judge read the same words
    * again after each of their turns, and became less sure that she had told the result.
    */
