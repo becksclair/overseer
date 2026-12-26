@@ -234,7 +234,7 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { DaemonDrafts, notifyDaemonDraftsChanged, type DraftTransport } from "./daemon-drafts.ts";
 import { DaemonReminderMoves, DaemonReminderPauses } from "./daemon-reminder-pauses.ts";
-import { DaemonReminderCreates, createReminderTool } from "./daemon-reminder-creates.ts";
+import { reminderCreateReceipt } from "./daemon-reminder-creates.ts";
 import {
   combineOperatorToolBindings,
   externalPhoneToolPolicy,
@@ -336,7 +336,6 @@ import {
   type DraftCardControlMessage,
   type PluginsChangedControlMessage,
   type ReminderPauseControlMessage,
-  type ReminderCreateControlMessage,
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
   type SessionModel,
@@ -1644,7 +1643,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval);
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
-  const reminderCreates = new DaemonReminderCreates(ledger);
   const reminderMoves = new DaemonReminderMoves(ledger);
   const reports =
     options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
@@ -2254,7 +2252,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
       action: { kind: "action", card: daemonTools.currentCard(owner, scope) },
       draft: { kind: "draft", card: drafts.currentCard(owner, scope) },
-      create: { kind: "reminder.create", card: reminderCreates.currentCard(owner, scope) },
     } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
     const daemonCards = Object.values(kept).flatMap(({ kind, card }) => {
       if (card?.state !== "pending") return [];
@@ -2323,7 +2320,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const answerCard = createCardAnswers({
     drafts,
     pauses: reminderPauses,
-    creates: reminderCreates,
+    createReceipt: (command, owner) => reminderCreateReceipt(ledger, command, owner),
     moves: reminderMoves,
     coding: codingApprovals,
     plugins: pluginApprovals,
@@ -2434,15 +2431,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       actionApprovalCards,
       draftCards,
       reminderPauseCards,
-      reminderCreateCards,
       reminderMoveCards,
     } = socket.data;
     if (
-      (!actionApprovalCards &&
-        !draftCards &&
-        !reminderPauseCards &&
-        !reminderCreateCards &&
-        !reminderMoveCards) ||
+      (!actionApprovalCards && !draftCards && !reminderPauseCards && !reminderMoveCards) ||
       !sessionId ||
       !epoch ||
       socket.readyState !== 1
@@ -2483,15 +2475,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           sessionId,
           connectionEpoch: epoch,
           pause: owner ? reminderPauses.currentCard(owner, scope) : null,
-        };
-        socket.send(JSON.stringify(message));
-      }
-      if (reminderCreateCards) {
-        const message: ReminderCreateControlMessage = {
-          type: "reminder.create",
-          sessionId,
-          connectionEpoch: epoch,
-          create: owner ? reminderCreates.currentCard(owner, scope) : null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -7608,13 +7591,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.procedureDiscovery
           : undefined;
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
-      // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
-      const ownerShowsReminderCreates = () =>
-        cardsReachOwner(sessionId, dispatchId, "reminderCreateCards");
-      const createTool =
-        !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
-          ? createReminderTool
-          : undefined;
       // A coding call without a card needs the app that asked too, which may be away.
       const codesAlone = () => cardsContinue() && stillBound();
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
@@ -7714,7 +7690,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === TOOL_SEARCH_TOOL_NAME ||
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
-          name === createReminderTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -7956,8 +7931,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins)
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
           : undefined;
-      // The owner decided that this needs no card on their own voice call (ADR 0003).
-      const saveTool = ownCall ? saveReminderTool : undefined;
+      // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
+      const saveTool = ownerToolsAllowed ? saveReminderTool : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
         const given = (args ?? {}) as Record<string, unknown>;
@@ -8020,8 +7995,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
-      const answeredCreates = new RequestRecord<string>(progress);
-      // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
+      // Nor does a change. Others may be speaking to a public persona.
       const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
       const changeTools = isOwnerAlone ? reminderChangeTools : [];
       const threadWatches =
@@ -8065,7 +8039,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...standing.tools,
           ...(draftTool ? [draftTool] : []),
-          ...(createTool ? [createTool] : []),
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
@@ -8129,11 +8102,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !runs()) return denied;
           }
           if (saveTool && name === saveTool.name) {
-            if (!jobContinues()) return denied;
+            // The device that asked can have left since.
+            if (!cardsLive()) return denied;
             const result = saveReminder(
               reminders,
               args,
-              `voice:${dispatchId}:${call.toolCallId}`,
+              `request:${dispatchId}:${call.toolCallId}`,
               savedReminders.earlier(),
             );
             if ("saved" in result) savedReminders.add(result);
@@ -8243,33 +8217,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               });
             } finally {
               answeredDrafts.add(draft.draftId);
-              refreshCards();
-            }
-          }
-          if (createTool && name === createTool.name) {
-            const scope =
-              cardsContinue() && ownerShowsReminderCreates() && daemonToolScope(sessionId);
-            if (!scope) return denied;
-            const parsed = createTool.inputSchema.safeParse(args);
-            if (!parsed.success)
-              return {
-                kind: "denied",
-                reason: `Invalid reminder: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
-              };
-            const proposal = reminderCreates.propose(scope, parsed.data, answeredCreates.unasked());
-            if (proposal === "uncertain")
-              return { kind: "denied", reason: "The previous reminder's outcome is unknown" };
-            if (proposal === "elapsed")
-              return { kind: "denied", reason: "That time has already passed" };
-            refreshCards();
-            // The model can't approve its own reminder; it hears the owner's outcome.
-            try {
-              return await reminderCreates.awaitDecision(proposal.approvalId, {
-                signal: call.signal,
-                isCurrent: () => cardsLive() && ownerShowsReminderCreates(),
-              });
-            } finally {
-              answeredCreates.add(proposal.approvalId);
               refreshCards();
             }
           }
@@ -8777,20 +8724,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             metadata: {
               kind: "reminder_pause",
               expiresAt: new Date(pause.expiresAt).toISOString(),
-            },
-          });
-        }
-        const create = reminderCreates.currentCard(owner, scope);
-        if (create && create.state === "pending") {
-          items.push({
-            approvalId: create.approvalId,
-            title: "Approve reminder creation",
-            waitingReason: "Waiting for owner approval",
-            taskId: create.taskId,
-            updatedAt: new Date(create.expiresAt).toISOString(),
-            metadata: {
-              kind: "reminder_create",
-              expiresAt: new Date(create.expiresAt).toISOString(),
             },
           });
         }

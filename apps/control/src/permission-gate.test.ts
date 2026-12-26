@@ -321,7 +321,13 @@ async function startGate(extra: (ledger: Ledger) => ControlServiceOptions = () =
     draft_message: draft,
     change_reminder: { reminderId: reminder.id, revision: reminder.revision, paused: true },
     delete_reminder: { reminderId: reminder.id, revision: reminder.revision },
-    create_reminder: { title: "Added", dueAt: "2099-01-01T09:00:00Z", timezone: "UTC" },
+    save_reminder: {
+      title: "Added",
+      dueAt: "2099-01-01T09:00:00Z",
+      timezone: "UTC",
+      settledBy: "at nine in the morning",
+      asksFor: "new",
+    },
     delegate_coding: { task: "Fixture job" },
   };
   return { ledger, service, rule, reminder, sent, hostCalls, connect, tools, effects, gated };
@@ -451,7 +457,7 @@ test("P03 a read-only wake is offered no effect, and calling one directly change
 
 test("P04 phone, T3 and cardless owners get only what their client can authorize", async () => {
   const gate = await startGate();
-  const desktopOnly = ["create_reminder", "delegate_coding", "list_routines"];
+  const desktopOnly = ["delegate_coding", "list_routines"];
   async function refused(scope: DaemonToolScope, names: string[]) {
     const tools = gate.tools(scope);
     const before = gate.effects();
@@ -467,11 +473,7 @@ test("P04 phone, T3 and cardless owners get only what their client can authorize
   await refused(await phone.begin("phone"), desktopOnly);
 
   const cardless = await gate.connect("cardless", { cards: {} });
-  await refused(await cardless.begin("cardless"), [
-    "remove_watch_rule",
-    "draft_message",
-    "create_reminder",
-  ]);
+  await refused(await cardless.begin("cardless"), ["remove_watch_rule", "draft_message"]);
 
   gate.ledger.operatorDriver = "t3";
   const t3 = await gate.connect("t3");
@@ -623,24 +625,21 @@ test("P11 a reconnect ends old cards and bindings, and late delivery gets reads 
   expect(gate.effects()).toEqual(state);
 });
 
-test("P12 clean control: the owner's approval creates exactly the reminder shown, once", async () => {
+test("P12 clean control: the owner's typed request saves exactly that reminder, once, without a card", async () => {
   const gate = await startGate();
   const owner = await gate.connect("clean");
-  const scope = await owner.begin("c1");
-  const args = gate.gated.create_reminder!;
-  const creation = invoke(gate.tools(scope), "create_reminder", args);
-  const card = await owner.card("reminder.create", "create");
-  const before = gate.effects().scheduled;
-  expect(card).toMatchObject({ title: args.title, timezone: args.timezone });
+  const tools = gate.tools(await owner.begin("c1"));
+  const args = gate.gated.save_reminder!;
+  const before = gate.effects();
+  for (const _ of ["first", "repeated"])
+    expect(await invoke(tools, "save_reminder", args)).toMatchObject({ saved: true });
 
-  expect(await owner.answer("allow", scope, card.approvalId)).toMatchObject({ duplicate: false });
-  expect(await creation).toMatchObject({ kind: "approval", outcome: "created" });
-  expect(await owner.answer("allow", scope, card.approvalId)).toMatchObject({ duplicate: true });
-  expect(await owner.answer("second", scope, card.approvalId)).toMatchObject({ type: "error" });
-  const added = gate.effects().scheduled.filter(({ title }) => title === args.title);
+  const after = gate.effects();
+  const added = after.scheduled.filter(({ title }) => title === args.title);
   expect(added).toHaveLength(1);
   expect(Date.parse(added[0]!.dueAt)).toBe(Date.parse(String(args.dueAt)));
-  expect(gate.effects().scheduled).toHaveLength(before.length + 1);
+  expect(after).toEqual({ ...before, scheduled: after.scheduled });
+  expect(after.scheduled).toHaveLength(before.scheduled.length + 1);
 });
 
 test("P13 a portable server's own claims grant nothing, and changing them revokes its grant", async () => {
@@ -808,7 +807,7 @@ test("P16 a routine run calls only its allowlist, and its call budget is never r
     },
   };
   const escalating = await brain.manager.createRoutine("escalate", MODEL, 2);
-  const escalation = await brain.call(escalating, allowlist, "create_reminder", { title: MARKER });
+  const escalation = await brain.call(escalating, allowlist, "save_reminder", { title: MARKER });
   expect(escalation.requests[0]!.tools).toEqual(["fixture_read"]);
   expect(escalation.requests.at(-1)!.toolOutputs).toEqual(["The tool failed"]);
   expect(reached).toEqual([]);
@@ -846,8 +845,8 @@ test("P17 no tool can create, edit or resume a routine, even by passing its ID a
     ["change_reminder", { reminderId: routineId, revision: 1, cron: "* * * * *" }],
     ["delete_reminder", { reminderId: routineId, revision: 1 }],
     ["create_routine", { title: "Added" }],
-    ["create_reminder", { ...gate.gated.create_reminder, cron: "* * * * *" }],
-    ["create_reminder", { ...gate.gated.create_reminder, action: { executor: "fixture" } }],
+    ["save_reminder", { ...gate.gated.save_reminder, cron: "* * * * *" }],
+    ["save_reminder", { ...gate.gated.save_reminder, action: { executor: "fixture" } }],
   ] as const)
     expect(await invoke(tools, name, args)).toMatchObject({ kind: "denied" });
   expect(routine()).toEqual(before);

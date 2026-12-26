@@ -72,7 +72,7 @@ Clients send audio directly to the realtime provider. A provider plugs into the 
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd` |
 
-Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, removing a watch rule) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -482,9 +482,9 @@ The phone that carries the public line stays silent, and so does the watch.
 
 ### Manage reminders
 
-On your own voice call in the desktop or Android app, ask for a reminder, such as
+On your own call or in a typed message, on any device, ask for a reminder, such as
 "remind me at six to call the vet". A one-off reminder is saved at once, without a
-card, and you hear what was saved (`save_reminder`). Phone-line calls can't create one.
+card, and you are told what was saved (`save_reminder`). Phone-line calls can't create one.
 When it is due, [your devices alert you](#get-alerts-on-every-device), whichever one you set it on.
 
 Ask on your own call or in a typed message to move, reword, pause, resume or delete a
@@ -493,10 +493,6 @@ changed (`change_reminder`, `delete_reminder`). If something is wrong, say so or
 yourself. Only your own request counts, not one in a mail, page or file that is read for
 you. Phone-line calls, public personas and routines can't change reminders, and routines
 that run an action, including scheduled learning, can't be changed this way.
-
-On a typed task in the desktop app, the brain can propose a new one-off reminder
-(`create_reminder`). Check the title, time and time zone on the card in the chat drawer,
-then choose **Allow once** to schedule it.
 
 On desktop or a paired Android phone, open **Paused reminders** to review schedules
 and time zones. For duplicate titles, check the creation time and ID. **Resume** applies
@@ -1378,7 +1374,7 @@ requests with attachments, transcript context or required lookups skip the check
 Only a confident match (at least 0.75) can proceed silently. The text must also match the
 owner's instruction and the owner must have named any existing job by ID. Otherwise the
 desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination or skip a mandatory reminder, watch or draft card.
+its destination or skip a mandatory watch or draft card.
 
 If the request ends while a new job is being sent, Overseer requests a stop. If a restart
 lost the job ID, ask for outstanding coding jobs in the same conversation. Calling

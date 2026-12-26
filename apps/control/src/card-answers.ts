@@ -1,7 +1,7 @@
 import type { CommandEnvelope } from "@overseer/protocol";
 import { codingApprovalPrefix, type CodingApprovals } from "./coding-approvals.ts";
 import type { DaemonDrafts } from "./daemon-drafts.ts";
-import { type DaemonReminderCreates, isReminderCreateId } from "./daemon-reminder-creates.ts";
+import { isReminderCreateId } from "./daemon-reminder-creates.ts";
 import {
   type DaemonReminderMoves,
   type DaemonReminderPauses,
@@ -21,10 +21,10 @@ import { pluginApprovalPrefix, type PluginApprovals } from "./plugin-approvals.t
 type DraftCommand = Extract<CommandEnvelope, { type: "DraftRespond" | "DraftEdit" }>;
 type CardKind = "draft" | "pause" | "create" | "move" | "coding" | "plugin" | "action";
 /**
- * Nothing opens these any more: a reminder is paused or moved without a card. An app that sends the
- * answer to an earlier one again still gets its receipt.
+ * Nothing opens these any more: a reminder is created, paused or moved without a card. An app that
+ * sends the answer to an earlier one again still gets its receipt.
  */
-export type RetiredCardKind = "pause" | "move";
+export type RetiredCardKind = "pause" | "create" | "move";
 /** An answer to a card that the daemon keeps itself. */
 export type CardAnswer =
   | { kind: "draft"; command: DraftCommand }
@@ -59,7 +59,7 @@ type Receipt = { duplicate: boolean; outcome: CommandOutcome };
 export function createCardAnswers(cards: {
   drafts: DaemonDrafts;
   pauses: DaemonReminderPauses;
-  creates: DaemonReminderCreates;
+  createReceipt: (command: DaemonApprovalCommand, owner: DaemonToolOwner) => Receipt;
   moves: DaemonReminderMoves;
   coding: CodingApprovals;
   plugins: PluginApprovals;
@@ -68,7 +68,7 @@ export function createCardAnswers(cards: {
   onReminder: () => void;
 }) {
   function answerReminder(
-    changes: DaemonReminderPauses | DaemonReminderCreates | DaemonReminderMoves,
+    changes: DaemonReminderPauses | DaemonReminderMoves,
     command: DaemonApprovalCommand,
     scope: () => DaemonToolScope | undefined,
   ): Receipt {
@@ -96,8 +96,9 @@ export function createCardAnswers(cards: {
         return command.type === "DraftEdit"
           ? cards.drafts.edit(command, scope)
           : cards.drafts.respond(command, scope);
-      case "pause":
       case "create":
+        return cards.createReceipt(command, owner);
+      case "pause":
       case "move": {
         const changes = cards[`${kind}s`];
         return lookup ? changes.lookup(command, owner) : answerReminder(changes, command, scope);

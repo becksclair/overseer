@@ -207,28 +207,31 @@ describe("a card is answered on whichever device the owner has", () => {
     expect(work.received).toEqual([FILE]);
   });
 
-  test("a reminder of the Mac is approved on the phone", async () => {
+  test("a reminder typed on the phone needs no card, also once the phone has left", async () => {
     const { work, mac, phone } = await devices();
     const desk = await mac();
     const pocket = await phone();
+    const finish = work.keepBusy();
     const reminder = {
       title: "Water the tulips",
       dueAt: "2099-01-03T18:00:00+01:00",
       timezone: "Europe/Madrid",
+      settledBy: "at six in the evening",
+      asksFor: "new",
     };
-    work.follow([["create_reminder", reminder]]);
-    desk.socket.send(task("mac", desk.socket.epoch, "remind", "Remind me of the tulips"));
-    const card = await pocket.sees();
-    expect(card).toMatchObject({
-      kind: "reminder.create",
-      card: { title: "Water the tulips", dueAt: expect.any(String) },
+    work.follow([["save_reminder", reminder]]);
+    pocket.socket.send({
+      ...task("pocket", pocket.socket.epoch, "remind", "Remind me of the tulips at six"),
+      source: "android",
     });
-    await desk.left();
-    pocket.elsewhere(pocket.approval(card));
+    await until(() => work.requests.length > 0);
+    await pocket.left();
+    finish();
     await isDone(work, "remind");
-    expect(work.ledger.reminders.scheduled().map(({ title }) => title)).toEqual([
-      "Water the tulips",
+    expect(work.ledger.reminders.scheduled()).toMatchObject([
+      { title: "Water the tulips", dueAt: "2099-01-03T17:00:00.000Z" },
     ]);
+    expect(desk.shown()).toEqual({ open: [], withheld: [], decided: [] });
   });
 
   test("coding work of the Mac is approved on the phone, for as long as any card waits", async () => {
@@ -493,12 +496,12 @@ describe("every kind of card that can open", () => {
       "draft_message",
       { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
     ],
+  };
+  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string) => Call> = {
     create: () => [
       "create_reminder",
       { title: "Tulips", dueAt: "2099-01-03T18:00:00+01:00", timezone: "Europe/Madrid" },
     ],
-  };
-  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string) => Call> = {
     pause: (reminderId) => ["pause_reminder", { reminderId }],
     move: (reminderId) => ["move_reminder", { reminderId, dueAt: "2099-02-03T18:00:00+01:00" }],
   };
