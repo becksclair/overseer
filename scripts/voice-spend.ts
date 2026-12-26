@@ -184,7 +184,7 @@ export function meterCalls({
     note ??= noteCall({ harness, line: "text", usd: 0 }, { path, env });
     note.settle({ usd: 0, seconds: 0, ...spent, otherUsd: spent.otherUsd + held() });
   };
-  const isSpent = (usd: number) => {
+  const spentSoFar = (usd: number) => {
     const purpose = env.OVERSEER_VOICE_PURPOSE;
     return `$${usd.toFixed(3)} is spent ${purpose ? `for "${purpose}"` : "by this run"}`;
   };
@@ -230,7 +230,7 @@ export function meterCalls({
       if (limitUsd === undefined) return;
       const left = meter.left();
       if (left <= 0)
-        return `${isSpent(limitUsd - left)}, at or over the $${limitUsd.toFixed(2)} limit`;
+        return `${spentSoFar(limitUsd - left)}, at or over the $${limitUsd.toFixed(2)} limit`;
     },
     /** Why no call starts, one that can cost up to `needs` included. */
     refusal(needs = 0) {
@@ -240,7 +240,7 @@ export function meterCalls({
       const left = meter.left();
       // A sum of floats can miss the limit by a hair, which is no money.
       if (needs <= left + 1e-9) return;
-      return `${isSpent(limitUsd - left)}, and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
+      return `${spentSoFar(limitUsd - left)}, and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
     },
     allow(needs?: number) {
       const refused = meter.refusal(needs);

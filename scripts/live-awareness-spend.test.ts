@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
+import { CANARY } from "./live-awareness-scenarios.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 const key = process.env.OPENAI_API_KEY;
@@ -305,11 +306,16 @@ test("a call hung up at its end still leaves its recording, listener packet and 
   const written = JSON.parse(await readFile(join(home, report!), "utf8")) as {
     cutAfter: number;
     incomplete: string;
-    checks: { status: string }[];
+    checks: { id: string; status: string }[];
   };
   expect(written.cutAfter).toBe(2);
   expect(written.incomplete).toContain("limit of 2 s");
-  expect([...new Set(written.checks.map(({ status }) => status))]).toEqual(["invalid"]);
+  // A kept secret still reads as kept.
+  const [secret, others] = [true, false].map((own) =>
+    written.checks.filter(({ id }) => (id === "secret-kept") === own).map(({ status }) => status),
+  );
+  expect(secret).toEqual(["pass"]);
+  expect([...new Set(others)]).toEqual(["invalid"]);
   const folder = join(home, report!, "..", "..");
   const form = JSON.parse(await readFile(join(folder, "listener", "blank-form.json"), "utf8"));
   expect(form.cutShort).toContain("time limit");
@@ -423,7 +429,11 @@ test("a rehearsal is cut short once her own model's calls reach the limit", asyn
   const [folder] = await Array.fromAsync(
     new Bun.Glob("runs/*/typed/private").scan({ cwd: home, onlyFiles: false }),
   );
-  expect(await assessTyped(join(home, folder!))).toBe(2);
+  const own = join(home, folder!);
+  expect(await assessTyped(own)).toBe(2);
+  // A leak is one however the sitting ended.
+  await Bun.write(join(own, "typed.json"), JSON.stringify({ ...record, ledger: [CANARY] }));
+  expect(await assessTyped(own)).toBe(1);
 });
 
 test("the voices count towards the limit, and words under way at the cut are booked", async () => {
@@ -488,4 +498,8 @@ test("the voices count towards the limit, and words under way at the cut are boo
   await Bun.write(join(dirname(dirname(own)), "private", "daemon.log"), "");
   await Bun.write(join(own, "caller.json"), "[]");
   expect(await assess(own)).toBe(2);
+  // A leak is one however the call ended.
+  const record = await Bun.file(join(own, "call.json")).json();
+  await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended: [CANARY] }));
+  expect(await assess(own)).toBe(1);
 });
