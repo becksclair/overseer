@@ -420,6 +420,21 @@ test("on a call, what the owner said again is told again, after what held in bet
   expect(tell([at(long, 4)])).toEqual([]);
 });
 
+const summary = (minute: number): HindsightBackgroundItem => ({
+  ...at("Bex likes the early ferry.", minute),
+  derived: true,
+});
+
+test("on a call, a summary is told once, however often the date of its sources moves", () => {
+  const tell = teller();
+  expect(tell([summary(0)])).toHaveLength(1);
+  expect([1, 2, 3].flatMap((minute) => tell([summary(minute)]))).toEqual([]);
+  // The date alone is no change of what she was told at the start either.
+  const [first, later] = [0, 1].map((minute) => formatHindsightMemories([summary(minute)])[0]!);
+  expect(later!.version).toBe(first!.version);
+  expect(later!.text).not.toBe(first!.text);
+});
+
 test.each(["- [x] ", "- (Friday) ", "* (a) ", "• [1] "])(
   "on a call, a memory that begins with %p is told once, and is another one than without it",
   (start) => {

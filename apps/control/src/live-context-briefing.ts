@@ -853,9 +853,10 @@ export function formatHindsightMemories(
   const { exclude = new Map<string, number>() } = options;
   const left: Close[] = [];
   const saidAgain = new Set(
-    [...close.values()].filter(({ fp, eventTime = "" }) => {
+    [...close.values()].filter(({ fp, derived, eventTime = "" }) => {
       const toldAtMs = exclude.get(fp);
-      return toldAtMs !== undefined && Date.parse(eventTime) > toldAtMs;
+      // A summary's date moves with its sources, also while it says the same.
+      return !derived && toldAtMs !== undefined && Date.parse(eventTime) > toldAtMs;
     }),
   );
   const untold = [...close.values()].filter((item) => !exclude.has(item.fp) || saidAgain.has(item));
@@ -958,7 +959,7 @@ export function formatHindsightMemories(
     const told: AmbientItem = {
       // The same memory, wherever the owner is and whatever fits beside it.
       key: same,
-      version: Number.isNaN(said) ? same : `${same} ${said}`,
+      version: item.derived || Number.isNaN(said) ? same : `${same} ${said}`,
       text: line(
         body,
         date && item.derived ? `${newest} ${date}` : date,
