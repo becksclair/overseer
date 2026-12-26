@@ -2,12 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { GIVE_UP_MS } from "@overseer/test-support";
 import {
   createDecisionsClassifier,
+  createRuleChangeJudge,
   createToolIntentJudge,
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
 } from "./index.ts";
-import type { TurnAnswer, TurnIntentRequest } from "./intent.ts";
+import { createPromiseJudge, type TurnAnswer, type TurnIntentRequest } from "./intent.ts";
 
 const answering = (answers: unknown[], status = 200, retry?: Response) => {
   const bodies: unknown[] = [];
@@ -1036,4 +1037,76 @@ test("calling off a reminder is a request of its own, and stops no other work", 
     undefined,
   ])
     expect(await judgeCalledOff("cancel", calledOff, { activeTask })).toBe("cancel");
+});
+
+/** What a turn is taken for, with the answer to whether it changes what is kept. */
+const judgeChangesKept = (
+  choice: string,
+  changesKept: { choice: string; confidence: number },
+  input: Partial<TurnIntentRequest>,
+) => {
+  const { fetcher, bodies } = answering([
+    { choice, confidence: 0.6 },
+    ...(input.kept ? [changesKept] : []),
+    { choice: "nothing", confidence: 0.9 },
+  ]);
+  const verdict = createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+    dialogue: [{ role: "user", text: "The Marlin, I meant." }],
+    ...input,
+  });
+  return { verdict, bodies };
+};
+
+test("what changes something that is saved for the owner is work, however it was taken", async () => {
+  const kept = ["Order the Heron on Fridays."];
+  const yes = { choice: "yes", confidence: 0.5 };
+  expect(await judgeChangesKept("none", yes, { kept }).verdict).toBe("delegate");
+  expect(await judgeChangesKept("none", yes, { kept: [] }).verdict).toBe("delegate");
+  expect(
+    await judgeChangesKept("none", yes, { kept, activeTask: "Send Nora the letter" }).verdict,
+  ).toBe("steer");
+  expect(await judgeChangesKept("none", { choice: "no", confidence: 0.9 }, { kept }).verdict).toBe(
+    "none",
+  );
+  expect(await judgeChangesKept("none", { choice: "yes", confidence: 0.2 }, { kept }).verdict).toBe(
+    "none",
+  );
+  // Said to somebody else, it changes nothing.
+  expect(await judgeChangesKept("ambient", yes, { kept, desktopMode: "on" }).verdict).toBe(
+    "desktop_comment",
+  );
+  // Nobody asks where it is not known what is saved, as on a caller's line.
+  expect(await judgeChangesKept("none", yes, {}).verdict).toBe("none");
+
+  const { verdict, bodies } = judgeChangesKept("none", yes, { kept });
+  await verdict;
+  expect(JSON.stringify(bodies)).toContain("Order the Heron on Fridays.");
+});
+
+const judgePromise = (answers: { choice: string; confidence: number }[]) =>
+  createPromiseJudge({ apiKey: "dummy-key", fetch: answering(answers).fetcher })({
+    said: "The Marlin, I meant.",
+    reply: "I'll update your rule.",
+    askedEarlier: [],
+  });
+
+test("a promise counts only if the judge is sure of it, and a failure is not taken for none", async () => {
+  expect(await judgePromise([{ choice: "takes_on", confidence: 0.8 }])).toBe(true);
+  expect(await judgePromise([{ choice: "takes_on", confidence: 0.4 }])).toBe(false);
+  expect(await judgePromise([{ choice: "earlier", confidence: 0.9 }])).toBe(false);
+  await expect(judgePromise([])).rejects.toThrow();
+});
+
+test("only a rule that the owner wants themselves is changed, and a failure is not taken for a no", async () => {
+  const errors: unknown[] = [];
+  const ask = (answers: { choice: string; confidence: number }[]) =>
+    createRuleChangeJudge({
+      apiKey: "dummy-key",
+      fetch: answering(answers).fetcher,
+      onError: (error) => errors.push(error),
+    })({ dialogue: [{ role: "user", text: "The Marlin, I meant." }], after: "Order the Marlin." });
+  expect(await ask([{ choice: "new", confidence: 0.6 }])).toBe(true);
+  expect(await ask([{ choice: "old", confidence: 0.6 }])).toBe(false);
+  expect(await ask([{ choice: "other", confidence: 0.6 }])).toBe(false);
+  expect(await ask([])).toBeUndefined();
 });

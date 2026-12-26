@@ -1278,6 +1278,38 @@ export function readTypedSince(database: Database, readerId: string, since: stri
   };
 }
 
+/**
+ * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
+ * more than `SAID_BYTES` it is the newest that fit. A Reset, and what is kept out of memory, hide here
+ * what they hide from every model.
+ */
+export function readConversation(database: Database, readerId: string) {
+  const conversationId = conversationOf(database, readerId);
+  if (conversationId === undefined) return [];
+  let newest: { role: "user" | "assistant"; text: string; at: string }[] = [];
+  let isFull = false;
+  const reader = new Newest(database, SAID_BYTES);
+  for (const leg of readLegs(database, conversationId)) {
+    if (isFull && leg.lastAt < newest[0]!.at) break;
+    const turns = reader.read(leg, [0, leg.last], undefined);
+    const all = [
+      ...newest,
+      ...turns.map(({ message: { role, text, isHidden, createdAt: at } }) => ({
+        role,
+        text: isHidden ? REPLY_NOT_SHOWN : text,
+        at,
+      })),
+    ].toSorted((a, b) => compare(a.at, b.at));
+    let room = SAID_BYTES;
+    let first = all.length;
+    while (first > 0 && (room -= bytes(all[first - 1]!.text)) >= 0) first -= 1;
+    isFull = first > 0;
+    // A last message that is too long alone still counts.
+    newest = all.slice(Math.min(first, all.length - 1));
+  }
+  return newest.map(({ role, text }) => ({ role, text }));
+}
+
 /** One text for a prompt from what several readers found. */
 export function joinLate(...parts: (LateBackground | undefined)[]): LateBackground | undefined {
   const found = parts.filter((part) => part !== undefined);

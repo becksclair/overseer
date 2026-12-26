@@ -3,7 +3,7 @@
  * the judge to overrule: what asks for something goes on. A handoff that is held back as talk goes on
  * when she raises it once more, knowing that. Otherwise she says that she will check, and nobody does.
  */
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { type FunctionCall, type LiveGatewayOptions, OpenAiLiveGateway } from "./index.ts";
@@ -57,6 +57,7 @@ async function call(
     asked = YES,
     state,
     calledOff = verdict("nothing", 0.9),
+    changesKept = NO,
     channel,
     judged,
     ...options
@@ -64,6 +65,8 @@ async function call(
     asked?: Verdict;
     state?: Verdict;
     calledOff?: Verdict;
+    /** Whether something that is saved for the owner is wrong now. Asked only with `kept`. */
+    changesKept?: Verdict;
     channel?: "phone_call";
     /** Holds the judge's answer until it settles. */
     judged?: Promise<void>;
@@ -103,13 +106,16 @@ async function call(
                 ? asked
                 : name === "asks_state"
                   ? state
-                  : calledOff,
+                  : name === "changes_kept"
+                    ? changesKept
+                    : calledOff,
           ),
         });
       }) as unknown as typeof fetch,
     }),
     onFunctionCall: async (input) => void calls.push(input),
     onError: (error) => errors.push(error),
+    judgePromise: async () => false,
     workingNudges: "off",
     ...(state && { openWork: () => [] }),
     ...options,
@@ -136,6 +142,7 @@ async function call(
         start_ms: (atMs += 5_000),
         end_ms: atMs + 500,
       }),
+    hangsUp: () => gateway.closeCall("session", { hungUp: true }),
     resets: () => gateway.forgetConversation("session"),
     /** The service hears the owner begin, or stop, before any word of it is written. */
     hearsSpeech: (edge: "started" | "stopped") => push(`session.input_audio.speech_${edge}`, {}),
@@ -744,4 +751,220 @@ test("nothing is looked up beside the work that a second handoff starts", async 
   look.resolve(true);
   await Bun.sleep(1_000);
   expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator"]);
+});
+
+const HERON = "Order the Heron beans on Fridays.";
+const CORRECTION =
+  "I named the wrong coffee a moment ago. What I want is the Marlin, not the Heron.";
+const PROMISE = "Marlin it is. I'll update your standing rule.";
+
+const kept = () => [HERON];
+
+describe("a correction of what is saved for the owner", () => {
+  test.each([
+    ["though she handed it over and it sounds like talk", true, running, "steer_operator"],
+    ["though she only answers it", false, running, "steer_operator"],
+    ["with nothing running", true, {}, "delegate_to_operator"],
+    ["with nothing running, though she only answers it", false, {}, "delegate_to_operator"],
+  ] as const)("is work %s", async (_, isHandedOver, work, name) => {
+    const c = await call(TALK, { ...work, kept, asked: NO, changesKept: YES });
+    c.says(CORRECTION);
+    if (isHandedOver) c.sheHandsOver();
+    await Bun.sleep(6_000);
+    expect(c.questions.at(-1)).toContain("changes_kept");
+    expect(c.calls).toMatchObject([{ name, instruction: CORRECTION }]);
+    expect(c.told()).not.toContain(answerHer);
+  });
+
+  test("is work when the call ends right after it", async () => {
+    const c = await call(TALK, { kept, asked: NO, changesKept: YES });
+    c.says(`${CORRECTION} Bye!`);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { name: "delegate_to_operator", instruction: `${CORRECTION} Bye!`, afterHangUp: true },
+    ]);
+  });
+
+  test("is work on a Mac call too", async () => {
+    const c = await call(TALK, { kept, asked: NO, changesKept: YES });
+    c.saysAtMac(CORRECTION);
+    await Bun.sleep(6_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+  });
+
+  test("is not what a plain remark is, and nothing starts for one", async () => {
+    const c = await call(TALK, { kept, asked: NO, changesKept: NO });
+    c.says("Heron is a lovely name.");
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays("Isn't it? Very stately.");
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("is asked about on no caller's words", async () => {
+    const c = await call(TALK, { kept, channel: "phone_call", isExternalPhoneSession: () => true });
+    c.says(CORRECTION);
+    await Bun.sleep(6_000);
+    expect(c.questions.flat()).not.toContain("changes_kept");
+  });
+});
+
+describe("what she promises to words that were taken for talk", () => {
+  type Judged = Parameters<NonNullable<LiveGatewayOptions["judgePromise"]>>[0];
+  /** Reads her reply as the judge would, and keeps what it was given. */
+  const promises = (judged: Judged[] = []) => ({
+    asked: NO,
+    judgePromise: async (input: Judged) => {
+      judged.push(input);
+      return input.reply.includes(PROMISE);
+    },
+  });
+
+  test.each([
+    ["while nothing runs", {}, "delegate_to_operator", []],
+    ["while other work runs", running, "steer_operator", [LETTER]],
+  ] as const)("is done %s", async (_, work, name, askedEarlier) => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, { ...work, ...promises(judged) });
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheHasIt();
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(judged).toEqual([{ said: CORRECTION, reply: PROMISE, askedEarlier: [...askedEarlier] }]);
+    expect(c.calls).toMatchObject([{ name, instruction: CORRECTION }]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test("is done though she never handed the words over", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+  });
+
+  test("is done after the call if that ends first", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays(PROMISE);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { name: "delegate_to_operator", instruction: CORRECTION, afterHangUp: true },
+    ]);
+    await Bun.sleep(20_000);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test("is done on a Mac call too", async () => {
+    const c = await call(TALK, promises());
+    c.saysAtMac(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+  });
+
+  test("is not lost if the call ends while other work is still starting", async () => {
+    const started = Promise.withResolvers<void>();
+    const calls: FunctionCall[] = [];
+    const c = await call(() => (calls.length ? TALK : verdict("delegate", 0.9)), {
+      ...promises(),
+      onFunctionCall: async (input) => {
+        calls.push(input);
+        if (calls.length === 1) await started.promise;
+      },
+    });
+    c.says(LETTER);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.says(CORRECTION);
+    await Bun.sleep(3_000);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    started.resolve();
+    await Bun.sleep(100);
+    expect(calls.map(({ instruction }) => instruction)).toEqual([LETTER, CORRECTION]);
+  });
+
+  test("is done if the call ends before the words were judged at all", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+
+  test("is left to her while she can still hand the words over herself, and done once", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheHasIt();
+    c.sheSays(PROMISE);
+    await Bun.sleep(2_000);
+    c.sheHandsOver("again");
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, providerCallId: "again" }]);
+  });
+
+  test("is read whole, once she has said all of it", async () => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, promises(judged));
+    c.says(TALK_WORDS);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays("Let me look. ");
+    await Bun.sleep(4_000);
+    c.sheSays("Ha, it always is.");
+    await Bun.sleep(20_000);
+    expect(judged.map(({ reply }) => reply)).toEqual(["Let me look. Ha, it always is."]);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("is not read once a Reset has cleared it", async () => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, promises(judged));
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays(PROMISE);
+    c.resets();
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect([judged, c.calls]).toEqual([[], []]);
+  });
+
+  test("is asked about once more after the call if nobody could tell", async () => {
+    let isDown = true;
+    const c = await call(TALK, {
+      asked: NO,
+      judgePromise: async () => {
+        if (isDown) throw new Error("Decisions is down");
+        return true;
+      },
+    });
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(c.calls).toEqual([]);
+    isDown = false;
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
 });

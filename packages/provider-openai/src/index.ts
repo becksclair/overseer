@@ -50,6 +50,7 @@ import {
 import {
   createDecisionsClassifier,
   createOpenTurnJudge,
+  createPromiseJudge,
   createScreenJudge,
   type BackgroundJudge,
   type HangupJudge,
@@ -60,6 +61,7 @@ import {
   type Register,
   type RegisterJudge,
   type OpenTurnJudge,
+  type PromiseJudge,
   type ScreenJudge,
   type TurnAnswer,
   type TurnClassifier,
@@ -139,6 +141,8 @@ export {
   createScreenJudge,
   type ScreenJudge,
   createTandemPicker,
+  createRuleChangeJudge,
+  type RuleChangeJudge,
   createToolIntentJudge,
   createWatchTriage,
   createWhatsAppReplyJudge,
@@ -718,6 +722,8 @@ export type LiveGatewayOptions = {
   activeWork?: (voiceSessionId: string) => ActiveWork | undefined;
   /** All that the owner asked for and that is not over for them. Undefined if that is not known. */
   openWork?: (voiceSessionId: string) => readonly OpenWork[] | undefined;
+  /** What is saved for the owner now, such as their standing rules and reminders. */
+  kept?: (voiceSessionId: string) => readonly string[];
   /** The request that could not start, awaiting consent or held for a later attempt. */
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** She talked past the offer `offerId`, so her later turns no longer answer it. */
@@ -737,6 +743,8 @@ export type LiveGatewayOptions = {
   judgeScreen?: ScreenJudge;
   /** Whether her reply left a turn open, for a look that failed meanwhile. */
   judgeOpenTurn?: OpenTurnJudge;
+  /** Whether her reply to words that were taken for talk says that something gets done about them. */
+  judgePromise?: PromiseJudge;
   onDecisionUsage?: UsageObserver;
   /**
    * Judges the register of the conversation after each user turn. When it changes, the voice
@@ -1216,6 +1224,14 @@ type OpenTurn = {
 };
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
+/** Words that nothing was started for, and what she has answered to them. */
+type HeldTurn = {
+  turn: DialogueTurn;
+  /** Her answer as it stood when the wait began. */
+  reply?: string;
+  judged?: { reply: string; promised: boolean };
+  timer?: Timer;
+};
 type UnroutedTurn = { turn: DialogueTurn; context: Dialogue; handedOff: boolean };
 
 type PreAnalysisSnapshot = {
@@ -1409,6 +1425,8 @@ type ActiveCall = {
   claimed: WeakSet<DialogueTurn>;
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string | HeldNote>;
+  /** The owner's words that nothing was started for. She may say all the same that it gets done. */
+  held: Map<DialogueTurn, HeldTurn>;
   /** What held-back delegations must still be told, once the sideband is back. */
   untold: Array<{
     delegationId: string;
@@ -2222,6 +2240,7 @@ export class OpenAiLiveGateway {
     call.unanswered = [];
     call.lateRequest = undefined;
     call.heldAgain = undefined;
+    for (const turn of call.held.keys()) this.letGo(call, turn);
     call.recentDesktopAction = undefined;
     // A turn that waited for its delegation would take the one of the next request.
     this.dropUnclaimed(call);
@@ -2333,6 +2352,7 @@ export class OpenAiLiveGateway {
   private readonly classify: TurnClassifier;
   private readonly judgeScreen: ScreenJudge;
   private readonly judgeOpenTurn: OpenTurnJudge;
+  private readonly judgePromise: PromiseJudge;
   private readonly exchanges = new WeakMap<DialogueTurn, readonly Exchange[]>();
   /** The judgments under way on a turn. */
   private readonly judgments = new WeakMap<DialogueTurn, Set<Promise<unknown>>>();
@@ -2393,6 +2413,7 @@ export class OpenAiLiveGateway {
     this.classify = options.classify ?? createDecisionsClassifier(decisions);
     this.judgeScreen = options.judgeScreen ?? createScreenJudge(decisions);
     this.judgeOpenTurn = options.judgeOpenTurn ?? createOpenTurnJudge(decisions);
+    this.judgePromise = options.judgePromise ?? createPromiseJudge(decisions);
   }
 
   get recordCallsEnabled(): boolean {
@@ -2879,6 +2900,7 @@ export class OpenAiLiveGateway {
         delegations: new Map(),
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
+        held: new Map(),
         untold: [],
         provisional: [],
         settling: new Set(),
@@ -5579,6 +5601,7 @@ export class OpenAiLiveGateway {
       });
     }
     this.reportLooks(call);
+    if (role === "assistant") this.awaitPromises(call);
     if (role === "user") this.recordAnswers(call, finished);
     else for (const state of call.visualTurnsById.values()) void this.settleMissedLook(call, state);
     if (turn.pendingOutput && !isAnalysisTurn && !call.privateExit && !turn.analysisForgotten) {
@@ -6210,8 +6233,10 @@ export class OpenAiLiveGateway {
     turn.offeredScreen = undefined;
     turn.about = undefined;
     turn.asksNoState = undefined;
+    const kept = this.keptFor(call);
     const input: TurnIntentRequest = {
       ...request,
+      ...(kept && { kept }),
       onKnownPlans: () => {
         // What waits to be told may be that a plan moved, or that sharing ended.
         turn.knownPlans =
@@ -6285,6 +6310,16 @@ export class OpenAiLiveGateway {
     return intent;
   }
 
+  /** What a correction of the owner's can be about. Nobody else may hear of it. */
+  private keptFor(call: ActiveCall): readonly string[] | undefined {
+    if (!this.isOwnersCall(call)) return;
+    try {
+      return this.opts.kept?.(call.voiceSessionId);
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+  }
+
   /** Words already placed on the screen are looked into, and never handed over as work. */
   private placedIntent(call: ActiveCall, turn: DialogueTurn, verdict: TurnIntent): TurnIntent {
     const mayLook = turn.desktopSpeech?.mode !== "on" && !call.desktopWork;
@@ -6310,14 +6345,16 @@ export class OpenAiLiveGateway {
     isOffer?: boolean,
   ): HeldNote {
     const { knownPlans, notWork, notAsked, answerHer } = openAiPrompts(call.locale);
+    const isOffered = this.waiting(call).waitingTask?.state === "offered";
     const again =
       request?.turn === turn &&
       !turn.desktopSpeech &&
       !call.analysis &&
       !this.isExternalPhone(call) &&
-      this.waiting(call).waitingTask?.state !== "offered"
+      !isOffered
         ? request
         : undefined;
+    if (!isOffered) this.hold(call, turn);
     const note: HeldNote = isOffer
       ? { text: notAsked }
       : turn.knownPlans
@@ -6326,6 +6363,98 @@ export class OpenAiLiveGateway {
           // Where she cannot hand it over again, she has to know that nothing was.
           { text: turn.isOnlyTalk && again ? answerHer : notWork, saysState: !turn.asksNoState };
     return { ...note, about: turn, ...(again && { again }) };
+  }
+
+  /** Nothing is started for these words, so what she says to them must not promise that it is. */
+  private hold(call: ActiveCall, turn: DialogueTurn): void {
+    if (!this.isOwnersCall(call)) return;
+    if (!call.held.has(turn)) call.held.set(turn, { turn });
+    this.awaitPromises(call);
+  }
+
+  private letGo(call: ActiveCall, turn: DialogueTurn): void {
+    clearTimeout(call.held.get(turn)?.timer);
+    call.held.delete(turn);
+  }
+
+  /**
+   * Once she has replied, she still has the time of a second try to hand the words over herself, or
+   * to go on from the note. Only then is it read what her reply came to.
+   */
+  private awaitPromises(call: ActiveCall): void {
+    if (call.closed) return;
+    for (const [turn, held] of call.held) {
+      const reply = this.repliedTo(call, turn);
+      if (!reply || reply === held.reply) continue;
+      held.reply = reply;
+      clearTimeout(held.timer);
+      held.timer = setTimeout(
+        () => void this.keepPromise(call, held),
+        this.timing.missedDelegationMs + this.timing.orphanDelegationMs,
+      );
+      held.timer.unref?.();
+    }
+  }
+
+  /** Whether she said to these words that it gets done. Not known counts as no. */
+  private async hasPromised(call: ActiveCall, held: HeldTurn): Promise<boolean> {
+    const { turn } = held;
+    const reply = this.repliedTo(call, turn);
+    if (!reply || this.isForgotten(call, turn)) return false;
+    if (reply === held.judged?.reply) return held.judged.promised;
+    const { voiceSessionId, providerSessionId } = call;
+    try {
+      const askedEarlier = new Set(
+        (this.opts.openWork?.(voiceSessionId) ?? []).flatMap(({ what, state }) =>
+          what && state !== "offered" ? [what] : [],
+        ),
+      );
+      const running = this.opts.activeTask?.(voiceSessionId);
+      if (running !== undefined) askedEarlier.add(running);
+      const promised = await this.judgePromise(
+        { said: turn.text, reply, askedEarlier: [...askedEarlier] },
+        { voiceSessionId, providerSessionId },
+      );
+      held.judged = { reply, promised };
+      this.diagnose(call, "turn.promise", { startMs: turn.startMs, promised });
+      return promised && !this.isForgotten(call, turn);
+    } catch (error) {
+      this.opts.onError?.(error);
+      return false;
+    }
+  }
+
+  /** She said that it gets done, and nobody does it. Her word counts like a second handoff. */
+  private async keepPromise(call: ActiveCall, held: HeldTurn): Promise<void> {
+    const { turn } = held;
+    // Work or a later judgment has them by now, or she is still speaking. A call that is over reads
+    // what is left itself.
+    const isOpen = () =>
+      !call.closed &&
+      !call.analysis &&
+      call.held.get(turn) === held &&
+      !call.unrouted?.has(turn) &&
+      this.repliedTo(call, turn) === held.reply;
+    if (!isOpen() || !(await this.hasPromised(call, held)) || !isOpen()) return;
+    let starting;
+    do await (starting = call.starting);
+    while (starting !== call.starting);
+    if (!isOpen()) return;
+    turn.handedOverAgain = true;
+    call.heldBack.delete(turn);
+    if (call.heldAgain?.request.turn === turn) call.heldAgain = undefined;
+    call.claimed.add(turn);
+    this.promoteNonVisualTurn(call, turn);
+    const isRunning = this.opts.activeTask?.(call.voiceSessionId) !== undefined;
+    await this.emit(
+      call,
+      turn,
+      isRunning ? "steer_operator" : "delegate_to_operator",
+      undefined,
+      turn.text,
+    );
+    if (!isRunning)
+      this.append(call, "thinking", undefined, openAiPrompts(call.locale).workStarted, []);
   }
 
   /** Whether she is still on what she was told at `since`, by when she then began to reply. */
@@ -6466,8 +6595,10 @@ export class OpenAiLiveGateway {
         asked: answer?.asked,
         asksState: answer?.asksState,
         calledOff: answer?.calledOff,
+        changesKept: answer?.changesKept,
         latencyMs: Math.round(performance.now() - started),
-        input,
+        // The same rules with every turn would fill the log.
+        input: input.kept ? { ...input, kept: input.kept.length } : input,
       });
     try {
       const intent = await this.classify(
@@ -7448,6 +7579,8 @@ export class OpenAiLiveGateway {
     for (const id of [delegationId, ...folded]) {
       if (id) this.append(call, "thinking", id, note, []);
     }
+    // Her goodbye can promise something too.
+    this.hold(call, turn);
     this.emitHangupCall(call, turn, delegationId, reasonOverride);
   }
 
@@ -7482,6 +7615,7 @@ export class OpenAiLiveGateway {
       }
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
         this.recordRoute(request.turn, "active_task", "withheld");
+        this.hold(call, request.turn);
         if (delegationId) for (const id of [delegationId, ...folded]) this.fold(call, id);
         return;
       }
@@ -8978,7 +9112,10 @@ export class OpenAiLiveGateway {
               ? "cancel_requested"
               : "queue_requested",
       );
-    if (source) call.unrouted?.delete(source);
+    if (source) {
+      call.unrouted?.delete(source);
+      this.letGo(call, source);
+    }
     if (source?.sendsMessage && (name === "delegate_to_operator" || name === "steer_operator"))
       this.tellBlockedSend(call);
     const sent = (async () => this.opts.onFunctionCall(request))();
@@ -11843,7 +11980,7 @@ export class OpenAiLiveGateway {
       routable.some(({ turn }) => this.needsScreenJudge(call, turn));
     const settling = this.finishCall(call, routable, hungUp);
     const settled = pending ? settling : undefined;
-    if (!hungUp && call.providerEnded && (settled || routable.length)) {
+    if (!hungUp && call.providerEnded && (settled || routable.length || call.held.size)) {
       const timer = setTimeout(() => this.takeLastWords(voiceSessionId), this.timing.lateHangUpMs);
       timer.unref?.();
       this.lastWords.set(voiceSessionId, { call, unrouted: routable, settled, timer });
@@ -11867,6 +12004,7 @@ export class OpenAiLiveGateway {
       call.backgroundTimer,
       call.watchTimer,
       call.unheardTimer,
+      ...[...call.held.values()].map((held) => held.timer),
     ])
       if (timer) clearTimeout(timer);
     call.idleNudges.length = 0;
@@ -11951,6 +12089,17 @@ export class OpenAiLiveGateway {
         .join("\n") || undefined;
     // A judgment under way cannot settle these words before they are judged as her last.
     for (const { turn } of unrouted) turn.attempt = (turn.attempt ?? 0) + 1;
+    if (!call.analysis && !call.privateExit && call.sessionChannel !== "phone_call") {
+      const open = new Set(unrouted.map(({ turn }) => turn));
+      const held = [...call.held.values()].filter(({ turn }) => !open.has(turn));
+      const promised = await Promise.all(held.map((entry) => this.hasPromised(call, entry)));
+      for (const [index, { turn }] of held.entries()) {
+        if (!promised[index]) continue;
+        this.recordRoute(turn, "delegate_to_operator", "after_hang_up");
+        this.promoteNonVisualTurn(call, turn);
+        wanted.push(turn);
+      }
+    }
     for (const { turn, context, handedOff } of unrouted) {
       if (turn.analysis) continue;
       try {
@@ -12008,7 +12157,8 @@ export class OpenAiLiveGateway {
           ((intent === "none" || intent === "unsure") &&
             !offered &&
             ((intent === "unsure" && handedOff) ||
-              (await this.opts.judgeLastWords?.(dialogue, { voiceSessionId, providerSessionId }))))
+              (await this.opts.judgeLastWords?.(dialogue, { voiceSessionId, providerSessionId })) ||
+              (await this.hasPromised(call, call.held.get(turn) ?? { turn }))))
         ) {
           // The classifier called this no work, which can also mean a question about what is in
           // sight. Such words are work only once they are known not to be about that.

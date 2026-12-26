@@ -17,6 +17,7 @@ import {
   type UsageObserver,
   createAnswerPicker,
   createTandemPicker,
+  createRuleChangeJudge,
   createToolIntentJudge,
   createBackgroundJudge,
   createCodeEar,
@@ -39,6 +40,7 @@ import {
 } from "@overseer/provider-openai";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
+import { keptForOwner } from "./kept-for-owner.ts";
 import { Ledger } from "./ledger.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
@@ -1238,6 +1240,7 @@ async function startDaemon(
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     activeWork: (voiceSessionId) => voice?.activeWork(voiceSessionId),
     openWork: (voiceSessionId) => voice?.openWork(voiceSessionId),
+    kept: () => keptForOwner(ledger, ownerClock.timeZone),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     judgeHangup: createHangupJudge(decisions),
@@ -1824,6 +1827,7 @@ async function startDaemon(
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     judgeToolIntent,
+    judgeRuleChange: createRuleChangeJudge(decisions),
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
       ledger.database,

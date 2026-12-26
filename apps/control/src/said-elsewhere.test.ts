@@ -30,6 +30,7 @@ import {
   readTypedElsewhere,
   SAID_BYTES,
   type SaidReader,
+  readConversation,
 } from "./said-elsewhere.ts";
 import { clearTurn, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
@@ -1479,5 +1480,36 @@ describe("a call that repeats what it was given", () => {
     forgetCallTold(ledger.database, call);
     excludeTask(ledger, MAC, task);
     expect(threadOf("garden").ask()!.text).toContain(`You wrote: ${FACT}.`);
+  });
+});
+
+describe("the conversation as a judge reads it", () => {
+  test("holds what both said in every session and on calls, in order", () => {
+    exchange(PHONE, "Order the Heron from now on.", "It's in your rules.");
+    minutes(1);
+    connect(MAC, "call");
+    say(MAC, "call", "user", "The Marlin, not the Heron.");
+    minutes(1);
+    exchange(PHONE, "Any mail?", "One from Orla.", [{ kind: "mail" }]);
+    expect(readConversation(ledger.database, MAC)).toEqual([
+      { role: "user", text: "Order the Heron from now on." },
+      { role: "assistant", text: "It's in your rules." },
+      { role: "user", text: "The Marlin, not the Heron." },
+      { role: "user", text: "Any mail?" },
+      { role: "assistant", text: "One from Orla." },
+    ]);
+  });
+
+  test("leaves out what no model is shown, and of too much what is oldest", () => {
+    connect(MAC, "call");
+    sayHidden(MAC, "call", "What is on my screen?");
+    for (let index = 0; index < 30; index++) {
+      minutes(1);
+      say(index % 2 ? MAC : PHONE, "call", "user", long(`Words ${index}`, 4_000));
+    }
+    const read = readConversation(ledger.database, MAC).map(({ text }) => text.trim().slice(0, 8));
+    expect(read).toEqual(
+      Array.from({ length: SAID_BYTES / 4_000 }, (_, index) => `Words ${index + 18}`),
+    );
   });
 });
