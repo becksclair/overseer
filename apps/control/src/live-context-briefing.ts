@@ -15,7 +15,7 @@ import {
   googleCalendarReadToolName,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
-import { eventVersion, foldTitle } from "./device-calendar.ts";
+import { eventVersion, foldTitle, reachItem } from "./device-calendar.ts";
 import type { EndedWork } from "./ended-work.ts";
 import {
   ownerCardEntries,
@@ -61,6 +61,12 @@ const LOCAL_NOTES_GRACE_MS = 25;
 const FAST_CACHE_TTL_MS = 60_000;
 const DOSSIER_CACHE_TTL_MS = 180_000;
 const CALENDAR_RANGE_MS = 36 * 60 * 60_000;
+/** Told with the plans. Without it nobody on the call knows that a gap between them is free. */
+const CALENDAR_REACH: Record<VoiceLocale, string> = {
+  en: "Besides the plans you have been told, her Google calendar shows nothing in the next 36 hours, except that focus and out-of-office blocks are never listed. Changes reach you by themselves, so nothing is left to check in it. What comes later is not known on this call.",
+  "es-ES":
+    "Aparte de los planes que ya te han dicho, su Google Calendar no muestra nada en las próximas 36 horas, aunque los bloques de concentración y de ausencia nunca salen. Los cambios te llegan solos, así que no queda nada que comprobar en él. Lo que viene después no se sabe en esta llamada.",
+};
 
 export const STARTUP_HINDSIGHT_DOSSIER_QUERY =
   "Bex profile identity work projects people relationships preferences shorthand communication style ongoing priorities";
@@ -500,8 +506,9 @@ export function coveredAreas(knowledge: {
 const ownRecords = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "reminders"]);
 /** Her own memory and records, unless a memory repeats what someone else claimed. */
 const isTrusted = (source: AmbientSource, items: readonly AmbientItem[]) =>
-  ownRecords.has(source) &&
-  items.every(({ sources = [] }) => areNamed(sources) && sources.length === 0);
+  items.every(({ isOwn }) => isOwn) ||
+  (ownRecords.has(source) &&
+    items.every(({ sources = [] }) => areNamed(sources) && sources.length === 0));
 
 export type OwnerBriefing = {
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
@@ -1078,9 +1085,10 @@ function calendarItems(
       untilMs: 0,
       text:
         locale === "es-ES"
-          ? "Hay más citas después de estas. Delega para verlas."
-          : "More events follow these. Delegate to see them.",
+          ? "Después de estas hay más citas que no tienes. Lo que viene luego no se sabe en esta llamada."
+          : "More events follow these that you were not given. What comes after them is not known on this call.",
     });
+  else items.set("reach", reachItem(CALENDAR_REACH[locale]));
   return [...items.values()];
 }
 
@@ -1244,7 +1252,7 @@ const found = (items: readonly AmbientItem[], freshUntilMs = 0): Loaded => ({
 });
 /** Contents from a copy that is still fresh. Finding nothing stays `empty`. */
 const reused = (loaded: Loaded): Loaded =>
-  loaded.items.length ? { ...loaded, outcome: "cached" } : loaded;
+  loaded.outcome === "empty" ? loaded : { ...loaded, outcome: "cached" };
 const wait = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms).unref?.();
@@ -1838,6 +1846,8 @@ export class LiveContextBriefingBuilder {
         calendarItems(events, hasMore, nowMs, zone, locale),
         fetchedAt === undefined ? undefined : fetchedAt + FAST_CACHE_TTL_MS,
       ),
+      // That there are no plans is told too, and is still nothing found.
+      ...(!events.length && { outcome: "empty" as const }),
       ...(hasMore && { reaches: events.at(-1)?.start ?? "" }),
     });
     if (fixture) return load({ events: fixture.calendarEvents, hasMore: false });

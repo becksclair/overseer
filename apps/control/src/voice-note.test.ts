@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { controlPrompts } from "./prompts/index.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import {
   cleanUpRuntimeDatabases,
@@ -27,6 +28,8 @@ const note = "Give the courier time from your calendar.";
 const tag = voiceNoteTag("voice-1");
 const marked = (text: string) => `<${tag}>${text}</${tag}>`;
 const mixed = `Nora wrote about lunch.\n\n${marked(note)}`;
+/** As the voice gets it: hers to answer, with nothing left to look up. */
+const toAnswer = `${controlPrompts("en").leftToVoice}\n${note}`;
 
 /** A voice task on a call, what the record holds of its replies, and what the voice was given. */
 async function task(options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {}) {
@@ -80,7 +83,7 @@ describe("what the operator leaves for the voice", () => {
         { type: "TaskCompleted", payload: { summary: "Nora wrote about lunch.", forVoice: note } },
       ]);
       expect(run.openAiRealtime.outputs[0]).toMatchObject({
-        output: { status: "completed", summary: `Nora wrote about lunch.\n\n${note}` },
+        output: { status: "completed", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
       });
     } finally {
       await run.close();
@@ -92,7 +95,9 @@ describe("what the operator leaves for the voice", () => {
     try {
       operatorReply(run.operator, "first", mixed);
       await until(() => run.openAiRealtime.outputs.length === 1);
-      expect(run.given()).toContain(note);
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({
+        output: { status: "partial", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
+      });
       expect(run.given()).not.toContain(tag);
     } finally {
       await run.close();
@@ -128,7 +133,7 @@ describe("what the operator leaves for the voice", () => {
         { turnId: "first", text: "", forVoice: note },
         { forVoice: note },
       ]);
-      expect(run.openAiRealtime.outputs[0]).toMatchObject({ output: { summary: note } });
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({ output: { summary: toAnswer } });
     } finally {
       await run.close();
     }
@@ -191,7 +196,7 @@ describe("what the operator leaves for the voice", () => {
       operatorFinish(run.operator, "run-1:completed");
       await until(() => run.openAiRealtime.outputs.length === 1);
       expect(run.openAiRealtime.outputs[0]).toMatchObject({
-        output: { summary: `Nora wrote about lunch.\n\n${note}` },
+        output: { summary: `Nora wrote about lunch.\n\n${toAnswer}` },
       });
       expect(run.recorded().at(-1)!.payload).toEqual({
         summary: "Nora wrote about lunch.",
@@ -213,7 +218,7 @@ describe("what the operator leaves for the voice", () => {
       operatorReply(run.operator, "second", `Let me look.\n\n${marked(note)}`);
       operatorFinish(run.operator, "run-1:completed");
       await until(() => run.openAiRealtime.outputs.length === 2);
-      expect(run.openAiRealtime.outputs[1]).toMatchObject({ output: { summary: note } });
+      expect(run.openAiRealtime.outputs[1]).toMatchObject({ output: { summary: toAnswer } });
     } finally {
       await run.close();
     }
@@ -231,7 +236,7 @@ describe("what the operator leaves for the voice", () => {
       await until(() => run.types().includes("TaskFailed"));
       await until(() => run.given().includes('"status":"failed"'));
       const { output } = run.openAiRealtime.outputs.at(-1) as { output: { message: string } };
-      expect(output.message).toEndWith(`\n\n${note}`);
+      expect(output.message).toEndWith(`\n\n${toAnswer}`);
       // A retry answers the whole request again, so what the failed try wrote is not said.
       expect(output.message).not.toContain("first try");
     } finally {
@@ -246,7 +251,7 @@ describe("what the operator leaves for the voice", () => {
       run.operator.emit({ kind: "cancelled", eventId: "stopped", threadId: "operator-session" });
       await until(() => run.openAiRealtime.outputs.length === 1);
       const { output } = run.openAiRealtime.outputs[0] as { output: { reason: string } };
-      expect(output.reason).toEndWith(`\n\n${note}`);
+      expect(output.reason).toEndWith(`\n\n${toAnswer}`);
     } finally {
       await run.close();
     }

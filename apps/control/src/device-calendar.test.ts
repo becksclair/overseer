@@ -38,4 +38,7 @@ test("calendar dates stay local across DST, overlap edges inclusively and omit e
   ).toBeFalse();
   expect(deviceCalendar.safeParse({ events, overflow: true }).success).toBeFalse();
   expect(deviceCalendarItems({ events: [], overflow: true }, "en", "No/Such")).toEqual([]);
+  // That nothing else is on it is known only when all of it was given.
+  expect(items.at(-1)).toMatchObject({ key: "reach", isOwn: true });
+  expect(deviceCalendarItems({ events: [] }, "en").map(({ key }) => key)).toEqual(["reach"]);
 });

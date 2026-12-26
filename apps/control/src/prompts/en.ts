@@ -50,6 +50,8 @@ export interface ControlPrompts {
   readonly whatsappUnreadPrompt: string;
   readonly whatsappUnreadBrief: (isoTimestamp: string, summary: string) => string;
   readonly terminalResultResponseInstructions: string;
+  /** Before what the operator left for the voice alone. */
+  readonly leftToVoice: string;
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /**
    * State of an approval card, for a voice model that cannot see it. Every device of the owner with
@@ -214,6 +216,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     `Unread WhatsApp messages (checked ${isoTimestamp}):\n${summary}`,
   terminalResultResponseInstructions:
     "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
+  leftToVoice:
+    "The rest was left to you alone, because it rests on a calendar that only you hold on this call. There is nothing to check first: what you were told of that calendar is all that can be seen of it, and it is kept up to date. Answer from it now, in your own voice. If it is no longer shared, or leaves something open, say openly what you cannot see.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
     withQuotedTitle(to ?? "", (quoted) => {

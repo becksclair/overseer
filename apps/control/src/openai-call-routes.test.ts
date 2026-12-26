@@ -190,7 +190,7 @@ test("negotiated calendar follows only the matching private device call and epoc
     }),
   );
   await cleared.promise;
-  expect(delivered[1]).toContain("Nothing is left");
+  expect(delivered[1]).toMatch(/Cancelled or taken off the calendar: .*Changed plan/u);
   // She knows that it is empty, until it is no longer shared.
   expect(coverage.at(-1)).toContain("calendar");
   const disabled = await connectSession(runtime.port!, {

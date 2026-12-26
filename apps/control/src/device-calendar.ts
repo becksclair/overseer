@@ -66,6 +66,21 @@ export function timeUntilPlans(
     });
 }
 
+/** Told with the plans. Without it nobody on the call knows that a gap between them is free. */
+const REACH: Record<VoiceLocale, string> = {
+  en: "Besides the plans you have been told, the calendar of this device shows nothing from two days ago to three days ahead. Changes reach you by themselves, so nothing is left to check in it. Its other days are not known on this call.",
+  "es-ES":
+    "Aparte de los planes que ya te han dicho, el calendario de este dispositivo no muestra nada desde hace dos días hasta dentro de tres. Los cambios te llegan solos, así que no queda nada que comprobar en él. Sus otros días no se saben en esta llamada.",
+};
+/** How far a calendar reaches is no plan, so it is never told as new, moved or cancelled. */
+export const reachItem = (text: string): AmbientItem => ({
+  key: "reach",
+  text,
+  isOwn: true,
+  sinceMs: Infinity,
+  untilMs: 0,
+});
+
 /** Keep all-day dates in the device calendar's date domain, including across DST. */
 export function deviceCalendarItems(
   snapshot: DeviceCalendar,
@@ -73,6 +88,7 @@ export function deviceCalendarItems(
   timeZone?: string,
   now = Date.now(),
 ): AmbientItem[] {
+  if (snapshot.overflow) return [];
   const es = locale === "es-ES";
   if (timeZone) {
     try {
@@ -135,5 +151,5 @@ export function deviceCalendarItems(
       untilMs: end,
     });
   }
-  return [...items.values()];
+  return [...items.values(), reachItem(REACH[locale])];
 }

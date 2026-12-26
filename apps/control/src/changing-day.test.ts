@@ -866,18 +866,19 @@ test("a check of today's plans rests on what they are when it is answered", asyn
   expect(await day.delegate("Is my class still on?")).toContain("stopped sharing its calendar");
 });
 
-test("work she hands over knows what it cannot look at and what the voice was given", async () => {
+test("work she hands over leaves the calendar that only the voice was given to her", async () => {
   const day = await startDay({ calendarShared: false });
   enrollPhone(day.ledger, "phone-a");
   await day.call();
   await day.told("Lunch with Nora");
   const told = await day.delegate("Am I free this afternoon?");
   expect(told).toContain(
-    "Out of reach: calendar, mail, and notes, so what is there is unknown here, not empty.",
+    "already has what the owner's Google calendar has in the next 36 hours, and it stays current",
   );
-  expect(told).toContain(
-    "The voice assistant on this call was given some of the owner's calendar and notes.",
-  );
+  expect(told).toMatch(/<for-voice-[0-9a-f]{8}>/u);
+  expect(told).toContain("Out of reach: mail and notes, so what is there is unknown here");
+  expect(told).toContain("The voice assistant on this call was given some of the owner's notes.");
+  // For a day that she does not hold either.
   expect(told).toContain("A request typed in an Overseer app gets tools for the calendar.");
   expect(told).not.toContain("Lunch with Nora");
 });
@@ -891,6 +892,47 @@ test("work she hands over leaves a calendar that the call shares to the voice", 
   expect(told).toContain("already has the calendar that this device shares");
   // One of them says who has the answer. The other must not say that nobody here does.
   expect(told).toContain("Out of reach: mail and notes, so what is there is unknown here");
+});
+
+test("a question about a time tomorrow is one that she can answer, and nobody is asked to check", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  day.shareCalendar([
+    { title: "Dentist", start: at("10:00", "2026-12-24"), endExclusive: at("10:45", "2026-12-24") },
+  ]);
+  await day.told("Dentist");
+  // She has the plans, how far they reach and that there is nowhere else to look.
+  const given = day.given();
+  expect(given).toContain("2026-12-24 10:00 – 2026-12-24 10:45 · Dentist");
+  expect(given).toContain(
+    "the calendar of this device shows nothing from two days ago to three days ahead. Changes reach you by themselves, so nothing is left to check in it.",
+  );
+  expect(given).toContain("her Google calendar shows nothing in the next 36 hours");
+  const told = await day.delegate("Does the time that the roofer wrote work for me?");
+  expect(told).toContain("a request to check them leads nowhere");
+  expect(told).toContain("say openly that it cannot be looked up on this call");
+  expect(told).not.toContain("Dentist");
+});
+
+test("a shared calendar without plans is known to be empty", async () => {
+  const day = await startDay();
+  await day.call();
+  day.shareCalendar([]);
+  await day.told("the calendar of this device shows nothing");
+  expect(day.covered.at(-1)).toContain("calendar");
+  expect(await day.delegate("Am I free tomorrow?")).toContain(
+    "already has the calendar that this device shares",
+  );
+});
+
+test("a page that stops early does not send her to someone who cannot look either", async () => {
+  const day = await startDay({ calendarShared: false });
+  day.world.hasMore = true;
+  await day.call();
+  await day.told("More events follow these that you were not given");
+  expect(day.given()).not.toContain("Delegate to see them");
+  expect(day.given()).not.toContain("shows nothing in the next 36 hours");
 });
 
 test("work from a public persona is not told where the owner's things are", async () => {

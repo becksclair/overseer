@@ -910,7 +910,8 @@ profile>>>`,
     expect(liveHindsightCalled).toBe(false);
     expect(liveT3Called).toBe(false);
     expect(liveCalendarCalled).toBe(false);
-    expect(isolatedBriefing.coveredAreas).toEqual(["reminders"]);
+    // A calendar without plans is an answer too, and holds nothing that somebody wrote.
+    expect(isolatedBriefing.coveredAreas).toEqual(["calendar", "reminders"]);
     expect(isolatedBriefing.hasUntrustedExternal).toBe(false);
 
     // Late Obsidian Now.md & T3 arrive with trust: "untrusted" (not "owner_memory").
@@ -1382,7 +1383,10 @@ describe("what a read may change", () => {
       events: [event("Standup", "10:00", "11:00"), event("Review", "14:00", "15:00")],
     };
     await reread(true);
-    expect(sent.slice(1).map(({ brief }) => brief)).toEqual([]);
+    expect(sent).toHaveLength(2);
+    // Only that the list is whole again.
+    expect(sent[1]!.brief).toMatch(/^- Besides the plans you have been told/mu);
+    expect(sent[1]!.brief).not.toContain("Review");
   });
 
   test("a slow read of a note does not replace a newer copy", async () => {
