@@ -1452,23 +1452,23 @@ your own calls in the app, not on the phone line.
 Overseer checks the recipient against the plugin's own data. It sends without a card to a phone number
 or email address you gave in full, to a person in your WhatsApp chats whose name you said, and to the
 sender of a mail you answer. A first name is enough if nobody else in your chats has it. For anyone
-else, such as "Mum", the card asks once. If you approve it, Overseer remembers that address for that
-name in that plugin, until you remove the plugin.
+else, such as "Mum", the card tells you when sending will also save that address for the name in
+that plugin. Older apps that cannot show the notice approve only the one send.
 
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
 
 "Read Ilse's mail and tell her: yes, Tuesday works" needs no card either.
 
-Something by someone else can be there before Kate notes what you asked for: a mail, a page, a
-calendar, a worker's result, or messages that are unread as a call starts. OpenAI's metered Decisions
-API then checks that the message is what you asked for in your own words. It does the same if you add
-something on a call before the message goes out. The check is on by default. It gets:
+If Kate has already seen outside text, such as unread messages at the start of a call, Overseer checks
+the proposed message against your own words. It also checks if you speak again before sending. New
+speech during the check triggers one more check with your latest words. If the result is still
+unsettled, you get a card. On speakerphone, Overseer cannot tell who spoke into the microphone.
 
-- your request as you typed it, or your latest turns on the call (up to 1,000 characters)
-- the recipient, the text and the subject
-- what kinds of things were read, such as "whatsapp" or "fastmail", and nothing of what they say
-  unless it stands in the message itself
+This check is on by default and uses OpenAI's metered Responses API with `gpt-6-luna` and
+`store: false`. It sends your typed request or the latest whole turns you spoke on this call
+(up to 1,000 characters), plus the proposed recipient, text and subject. It omits the kinds of
+sources Kate read and their contents, except for anything included in those words or the message.
 
 If the check says no, is unsure, fails or takes longer than four seconds, the card appears. Some
 requests skip the check and show the card: a typed one or a message of more than about 1,000

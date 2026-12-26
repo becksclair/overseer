@@ -119,6 +119,15 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
 const never = new Promise<never>(() => {});
 const size = (card: PluginMcpApproval) => Buffer.byteLength(JSON.stringify(card));
 
+test("another plugin call cannot bypass an open decision about the same action", async () => {
+  const at = conversation().start();
+  const action = { arguments: { id: "archive-item" } };
+  const open = await at.ask(action);
+  expect(await at.request({ ...action, decision: "allow" })).toBe(false);
+  expect(await at.request({ arguments: { id: "different-item" }, decision: "allow" })).toBe(true);
+  await open.tap();
+});
+
 test("a message under way when the daemon ends has an unknown outcome", async () => {
   const at = conversation();
   const { approvalId: id } = await at.start().send(never);

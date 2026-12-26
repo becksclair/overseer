@@ -295,7 +295,9 @@ export class AskedMessages {
       };
     if (!before && isShown(to, address, listed)) return {};
     return {
-      differs: `${before ? `The name of ${quotedLabel(to)} has changed there.` : `Nothing shows that this is ${quotedLabel(to)}.`}`,
+      differs: before
+        ? `The name of ${quotedLabel(to)} has changed there.`
+        : `Nothing shows that this is ${quotedLabel(to)}.`,
       unproven: { ...(now && { name: now }), address },
     };
   }

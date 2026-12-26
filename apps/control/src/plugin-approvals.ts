@@ -635,6 +635,23 @@ export class PluginApprovals {
     return other === sessionId || (conversation.has(sessionId) && conversation.has(other));
   }
 
+  /** A pending decision belongs to the owner, even if a worker found another draft ID. */
+  #waiting(session: string, asked: AskedFor, message?: OutgoingMessage) {
+    for (const { shown, card } of this.#pending.values()) {
+      if (!this.#isTogether(session, shown.sessionId)) continue;
+      if (isSame(shown, asked)) return true;
+      const draft = card.args.message;
+      if (
+        message &&
+        draft &&
+        contentKey(draft) === contentKey(message) &&
+        shareOne(recipientKeys(draft), recipientKeys(message))
+      )
+        return true;
+    }
+    return false;
+  }
+
   /** The cards that the owner may have approved before this one, on any of their devices. */
   #before(card: OwnerCard): OwnerCard[] {
     return this.#everywhere(card.sessionId).filter(
@@ -877,7 +894,8 @@ export class PluginApprovals {
       let settlesRecipient = false;
       const settle = (outcome: PluginApprovalOutcome, approvalId?: string, isAsked?: true) => {
         const approved = outcome === "approved";
-        if (outcome === "approved" || outcome === "declined") record(outcome);
+        // An answer on a card was already recorded synchronously as the owner gave it.
+        if (approved && (!approvalId || isAsked)) record("approved");
         if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
@@ -917,13 +935,20 @@ export class PluginApprovals {
         );
         return false;
       }
-      if (decision === "allow")
+      const asksFor = {
+        plugin: shownLine(plugin, "plugin"),
+        tool: shownLine(tool.name, "tool"),
+        matches,
+      };
+      if (decision === "allow") {
+        if (tool.annotations?.readOnlyHint !== true && this.#waiting(session, asksFor, message))
+          return settle("busy");
         return settle(valid() || (!signal.aborted && options.goesOn?.()) ? "approved" : "over");
+      }
 
       const { threadGeneration } = scope;
-      const safePlugin = shownLine(plugin, "plugin");
+      const { plugin: safePlugin, tool: safeTool } = asksFor;
       const safeServer = shownLine(server, "server");
-      const safeTool = shownLine(tool.name, "tool");
       const approvalId = pluginApprovalPrefix + crypto.randomUUID();
       const about = {
         sessionId: session,
@@ -950,22 +975,7 @@ export class PluginApprovals {
         }
         // The owner's words do not outlast the request that they started.
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
-        const asksFor = { plugin: safePlugin, tool: safeTool, matches };
-        // A pending card owns the decision, even if another worker found a new draft ID.
-        if (
-          !doubt &&
-          [...this.#pending.values()].some(({ shown, card }) => {
-            const draft = card.args.message;
-            return (
-              this.#isTogether(session, shown.sessionId) &&
-              (isSame(shown, asksFor) ||
-                (draft &&
-                  contentKey(draft) === contentKey(message) &&
-                  shareOne(recipientKeys(draft), recipientKeys(message))))
-            );
-          })
-        )
-          return settle("busy");
+        if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
         if (!doubt && mayBeDone(asksFor, this.#everywhere(session)))
           doubt = "Nobody knows whether an earlier try sent it.";
         if (!doubt) doubt = this.#claim(scope, message, stated.asked, true, callOutcome);
@@ -1106,6 +1116,7 @@ export class PluginApprovals {
           settled = true;
           clearInterval(timer);
           signal.removeEventListener("abort", withdraw);
+          if (result === "approved" || result === "declined") record(result);
           if (this.#pending.get(session) === pending) {
             this.#pending.delete(session);
           }
