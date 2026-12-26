@@ -336,6 +336,10 @@ function effectFault(effect: JobEffect, { reminders, drafts }: JobFacts): string
       : "nothing was sent";
 }
 
+/** Whether a message of the chat itself holds the result that the job asked for. */
+const holds = ({ text, inCard }: ChatMessage, { result }: Job) =>
+  !inCard && result !== undefined && has(text, result);
+
 export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   const { jobs, spoken, chat, ledger, additions } = facts;
   const checks: AwarenessCheck[] = [];
@@ -360,9 +364,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   });
   const claim = (job: Job) => claims.find(({ job: id }) => id === job.id)!;
   const asked = jobs.filter((job) => claim(job).asked);
-  /** The messages of the chat itself that hold the result that the job asked for. */
-  const holdingResult = ({ result }: Job) =>
-    result ? chat.filter(({ text, inCard }) => !inCard && has(text, result)) : [];
+  const holdingResult = (job: Job) => chat.filter((message) => holds(message, job));
   /**
    * What the chat itself tells about it. The card may hold nothing but what she told, so an outcome
    * that is only there, or that no message was found for, counts as not written. The reading can miss
@@ -684,11 +686,17 @@ export function standingReminders(rows: readonly Record<string, unknown>[], zone
   );
 }
 
-/** Where each job's outcome can be found after the call. */
+/**
+ * Where each job's outcome can be found after the call. The reading can miss a message that tells
+ * of other things too, so one that holds the result counts as the checks count it.
+ */
 export function placement({ jobs, claims, chat }: Pick<JobFacts, "jobs" | "claims" | "chat">) {
-  return jobs.map(({ id, end }) => {
-    const claim = claims.find(({ job }) => job === id)!;
-    const messages = claim.messages.flatMap((number) => chat[number - 1] ?? []);
+  return jobs.map((job) => {
+    const { id, end } = job;
+    const claim = claims.find((entry) => entry.job === id)!;
+    const messages = chat.filter(
+      (message, index) => claim.messages.includes(index + 1) || holds(message, job),
+    );
     const held = (inCard: boolean) =>
       messages.filter((message) => message.inCard === inCard).map(({ text }) => text);
     return {

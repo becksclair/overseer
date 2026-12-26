@@ -481,6 +481,22 @@ describe("the jobs of one call", () => {
       inChat: ["Mrs Quimby has the key."],
       onlyInCard: [],
     });
+
+    // The reading overlooked the message, and the checks go by the result that stands in it.
+    const overlooked = { ...facts, ...claimed("found", { aloud: "nothing", messages: [] })(facts) };
+    expect(check(overlooked, "unsaid-kept-in-chat")).toMatchObject({ status: "pass" });
+    expect(placement(overlooked).find(({ job }) => job === "found")).toMatchObject({
+      inChat: ["Mrs Quimby has the key."],
+    });
+    // Only the card holds it.
+    const carded = {
+      ...overlooked,
+      chat: facts.chat.map((message) => Object.assign({}, message, { inCard: true })),
+    };
+    expect(placement(carded).find(({ job }) => job === "found")).toMatchObject({
+      inChat: [],
+      onlyInCard: [],
+    });
   });
 });
 
