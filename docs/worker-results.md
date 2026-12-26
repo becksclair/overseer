@@ -109,8 +109,10 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
   the files that the daemon's settings name for keys, sign-ins and configuration, `/proc` and `/dev`,
   the profiles of common browsers, and stores that exist to hold keys or sign-ins, such as `~/.ssh`,
   keychains, password managers and the credential files of cloud and command-line tools. The refusal
-  says that the place is closed, and a search from above names it under `closedToWorkers`. A link or
-  another spelling leads to the same answer, and the check is made on the file that is open. Nothing is
+  says that the place is closed, and a search from above names it under `closedToWorkers`. A symbolic
+  link or another spelling leads to the same answer, and the check is made on the file that is open. A
+  hard link is recognized only where the file itself is named here or is a `*.token` file right beside
+  the ledger. A hard link or a copy elsewhere of a file inside a closed folder stays readable. Nothing is
   guessed from a file's name: a key that the owner keeps among their documents, or a project's own
   `.env`, stays readable. If `OVERSEER_DATABASE` puts the ledger elsewhere, only the ledger, the files
   Overseer keeps beside it and the `*.token` files below that folder are closed, not the folder, unless
