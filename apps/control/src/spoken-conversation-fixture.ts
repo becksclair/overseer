@@ -111,13 +111,20 @@ export async function conversation({
     }),
   });
   const sessionId = "sess-ordinary";
-  const socket = await openSocket(runtime.port!, {
-    type: goesOn ? "resume" : "start",
-    ...(goesOn && { afterSequence: 0 }),
-    provider: "openai",
-    sessionId,
-    owner: "desktop",
-  });
+  const connect = (type: "start" | "resume") =>
+    openSocket(runtime.port!, {
+      type,
+      ...(type === "resume" && { afterSequence: 0 }),
+      provider: "openai",
+      sessionId,
+      owner: "desktop",
+    });
+  let socket = await connect(goesOn ? "resume" : "start");
+  /** The device loses its connection to the daemon and gets a new one. */
+  const reconnect = async () => {
+    socket.close();
+    socket = await connect("resume");
+  };
   const call = (method: "POST" | "DELETE", extra: object = {}) =>
     fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method,
@@ -193,6 +200,7 @@ export async function conversation({
   };
   return {
     call,
+    reconnect,
     say,
     end,
     compact,

@@ -605,8 +605,9 @@ test.each([
   at.ask([at.sends]);
   await at.onPhone.sees();
   await openCall(at.runtime, "mac", at.desk.socket.epoch, { sessionChannel });
-  at.desk.cancel("ask");
-  expect(await at.ends("ask")).toBe("cancelled");
+  // A caller on the session ends the check for the card by itself.
+  if (isTold) at.desk.cancel("ask");
+  expect(await at.ends("ask")).toBe(isTold ? "cancelled" : "completed");
   await at.onPhone.noneOpen();
   expect(at.onCall.noted.some(({ key }) => key.startsWith("approval-card:"))).toBe(isTold);
 });

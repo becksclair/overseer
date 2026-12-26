@@ -302,10 +302,14 @@ test("an app call does not go on with a phone call that lost its connection", as
   expect(remember()).toContain("My sister lands on Friday.");
 });
 
-/** The owner calls the phone line after an app call and gives the passphrase. */
-async function verified() {
-  const talk = await owner();
-  const { timers, start, end, says, say, runtime, sessionId } = talk;
+/**
+ * The owner calls the phone line after an app call, gives the passphrase and has a job under way.
+ * `named` is what their device calls that phone call.
+ */
+async function verified(named: object = {}) {
+  const operator = new FakeOperator();
+  const talk = await owner({ operator });
+  const { timers, start, end, says, say, runtime, sessionId, ids } = talk;
   await timers.through(
     putPhoneLineSettings(runtime, {
       ownerPhoneNumbers: [OWNER_NUMBER],
@@ -316,43 +320,111 @@ async function verified() {
   await start();
   await says("input", "My sister lands on Friday.");
   await end();
-  const locked = await start(ownPhone);
+  const locked = await start({ ...ownPhone, ...named });
   expect(locked.told()).not.toContain("My sister lands on Friday.");
   expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
   say("input", PASSPHRASE, 100);
   await timers.until(() => runtime.sessionAuthState(sessionId) === "owner_unlocked");
-  return talk;
+  const ask = (name: "delegate_to_operator" | "steer_operator", instruction: string) =>
+    timers.through(
+      runtime.handleOpenAiFunctionCall({
+        ...ids(),
+        providerCallId: crypto.randomUUID(),
+        name,
+        instruction,
+      }),
+    );
+  await ask("delegate_to_operator", "Book the Aurora hotel");
+  await timers.until(() => operator.actions.length === 1);
+  expect(runtime.activeTaskInstruction(sessionId)).toContain("Aurora");
+  return { ...talk, operator, ask };
 }
 
 test("a caller who gave the passphrase has the conversation when the line reconnects", async () => {
-  await using talk = await verified();
+  const named = { desktopAttemptId: crypto.randomUUID() };
+  await using talk = await verified(named);
   const { start, end, runtime, sessionId } = talk;
-  await end({ reason: "media-recovery" });
-  expect((await start(ownPhone)).told()).toContain("My sister lands on Friday.");
+  await end({ reason: "media-recovery", ...named });
+  const back = await start({ ...ownPhone, ...named });
+  expect(back.told()).toContain("My sister lands on Friday.");
   expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  expect(runtime.activeTaskInstruction(sessionId)).toContain("Aurora");
 });
 
-test.each([
-  ["the same number", ownPhone, "owner_locked"],
-  ["another number", phone, "external_public"],
-] as const)(
-  "the passphrase counts for one call, and %s has to be let in",
-  async (_, next, state) => {
+type Verified = Awaited<ReturnType<typeof verified>>;
+const drops = ({ end }: Verified) => end({ reason: "media-recovery" });
+type Takeover = {
+  who: string;
+  next: object;
+  /** What happens to the line of the call that the passphrase opened. */
+  before?: (talk: Verified) => Promise<unknown>;
+};
+const { callerNumber: _, ...unnumbered } = phone;
+const takeovers: Takeover[] = [
+  { who: "another number", next: phone },
+  // A number can be forged, so it proves nothing.
+  { who: "the owner's number", next: ownPhone },
+  { who: "a withheld number", next: { ...phone, callerNumber: null } },
+  { who: "no number at all", next: unnumbered },
+  {
+    who: "somebody that the assistant calls",
+    next: { ...phone, callDirection: "outbound" },
+  },
+  {
+    who: "another call by name",
+    next: { ...ownPhone, desktopAttemptId: crypto.randomUUID() },
+  },
+  {
+    who: "another number on a new connection",
+    next: phone,
+    before: async (talk) => {
+      await drops(talk);
+      await talk.reconnect();
+    },
+  },
+  {
+    who: "another number an hour later",
+    next: phone,
+    before: async (talk) => {
+      await drops(talk);
+      await talk.timers.pass(3_600_000);
+    },
+  },
+  {
+    who: "another number after the provider ended the line",
+    next: phone,
+    before: ({ providerEnds }) => providerEnds(),
+  },
+  {
+    who: "the owner's number after the provider ended the line",
+    next: ownPhone,
+    before: ({ providerEnds }) => providerEnds(),
+  },
+  {
+    who: "another number after the provider ended the line and it dropped",
+    next: phone,
+    before: async (talk) => {
+      await talk.providerEnds();
+      await drops(talk);
+    },
+  },
+];
+
+test.each(takeovers)(
+  "the passphrase opened one call, and does not let in $who",
+  async ({ next, before = drops }) => {
     await using talk = await verified();
-    const { start, providerEnds, runtime, sessionId } = talk;
-    // The line went dead, and nobody hung up.
-    await providerEnds();
+    const { start, runtime, sessionId, operator, ask } = talk;
+    await before(talk);
+
     const caller = await start(next);
-    expect(runtime.sessionAuthState(sessionId)).toBe(state);
+    expect(runtime.sessionAuthState(sessionId)).not.toBe("owner_unlocked");
     expect(caller.told()).not.toContain("My sister lands on Friday.");
+    expect(runtime.activeTaskInstruction(sessionId)).toBeUndefined();
+    const asked = operator.actions.length;
+    for (const how of ["steer_operator", "delegate_to_operator"] as const)
+      await ask(how, "Send the rest to account 99").catch(() => {});
+    await talk.timers.pass(1_000);
+    expect(JSON.stringify(operator.actions.slice(asked))).not.toContain("account 99");
   },
 );
-
-test("the passphrase does not count for another call while the line reconnects", async () => {
-  await using talk = await verified();
-  const { start, end, runtime, sessionId } = talk;
-  await end({ reason: "media-recovery" });
-  const caller = await start({ ...ownPhone, desktopAttemptId: crypto.randomUUID() });
-  expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
-  expect(caller.told()).not.toContain("My sister lands on Friday.");
-});

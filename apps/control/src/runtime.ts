@@ -2090,7 +2090,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * Whether a new connection goes on with the call of one whose media is being replaced. It has to
-   * name the same call. One that names none goes on only if nobody else took the session meanwhile.
+   * name the same call. One that names none goes on only if nobody else took the session meanwhile,
+   * and never with a call that the passphrase opened: nothing shows who is on the line now.
    * Anything else is a new call, and so is one of the other kind, on the phone line or in an app.
    */
   const continuesCall = (
@@ -2103,7 +2104,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     previous.voiceCallId === next.voiceCallId &&
     previous.desktopAttemptId === next.desktopAttemptId &&
     ((next.voiceCallId ?? next.desktopAttemptId) !== undefined ||
-      ownsSessionSince(ledger.database, sessionId, previous.ownerEventId ?? null));
+      (!(previous.isPhoneCall && sessionAuthState(sessionId) === "owner_unlocked") &&
+        ownsSessionSince(ledger.database, sessionId, previous.ownerEventId ?? null)));
 
   const registerCallLeg = (sessionId: string, connection: OpenAiConnection) => {
     try {
@@ -3397,6 +3399,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (isPhoneCallSessionId(sessionId)) return "external_phone";
     return DEFAULT_TRUST_TIER;
   };
+  /**
+   * On whose behalf a task runs. Its session no longer counts as a phone call once the caller has
+   * hung up, but what they asked for on it never becomes a request of the owner's.
+   */
+  const taskTrustTier = ({ sessionId, commandId }: TaskDispatch): TrustTier =>
+    ledger.isAskedByCaller(commandId) ? "external_phone" : sessionTrustTier(sessionId);
   const ownerRules = (sessionId: string) =>
     sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId)
       ? ledger.standingInstructions.prompt()
@@ -3607,6 +3615,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     !isPhoneCallSessionId(sessionId) &&
     sessionTrustTier(sessionId) === "owner" &&
     mayUsePrivateMemory(ledger, sessionId, false);
+  /** Whether the owner asked for it there. */
+  const isPrivateTask = (task: TaskDispatch) =>
+    isPrivateConversation(task.sessionId) && taskTrustTier(task) === "owner";
   const canPeekContext = (sessionId: string) => {
     if (
       options.liveContextEnabled === false ||
@@ -3832,11 +3843,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * only whether it has tools, and nothing of the owner's sources.
    */
   const turnSourceFacts = (
-    sessionId: string,
+    task: TaskDispatch,
     bound: ReadonlySet<string>,
     trigger: DaemonToolTrigger | undefined,
     isSuspended = false,
   ) => {
+    const { sessionId } = task;
     const slots = currentVoice(sessionId)?.ambient?.slots;
     const { complete = [], partial = [] } = slots?.knowledge() ?? {};
     const isDesktopChat =
@@ -3853,7 +3865,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isUnknown = !last && ledger.brainTranscripts.hasTurns(scope);
     const hasTools = { tools, isSuspended, hadNoToolsBefore: last?.hadNone ?? isUnknown };
     const accepted = () => void lastTools.set(sessionId, { generation, hadNone: !tools.size });
-    if (!isPrivateConversation(sessionId)) return { text: toolFacts(hasTools), accepted };
+    if (!isPrivateTask(task)) return { text: toolFacts(hasTools), accepted };
     const text = sourceFacts({
       ...hasTools,
       connected: {
@@ -4547,7 +4559,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * session's own settings, and recorded before anything is sent to it. Concurrent first uses of
    * a generation share the creation.
    */
-  const createThread = async (sessionId: string): Promise<OperatorContract> => {
+  const createThread = async (
+    sessionId: string,
+    trustTier = sessionTrustTier(sessionId),
+  ): Promise<OperatorContract> => {
     const generation = ledger.operatorGeneration(sessionId);
     if (!generation) throw new Error(`Session ${sessionId} has no active operator binding`);
     const key = `${sessionId}:${generation.threadGeneration}`;
@@ -4555,7 +4570,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (pending) return pending;
     const creation = (async () => {
       const settings = ledger.sessionSettings(sessionId).desired;
-      const trustTier = sessionTrustTier(sessionId);
       const callModel = options.businessCalls?.model(sessionId);
       const operator = await options.operators.create(
         sessionId,
@@ -4594,18 +4608,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return creation;
   };
 
-  /** The session's thread, created on its first use. */
-  const sessionThread = async (sessionId: string): Promise<OperatorContract> => {
+  /** The thread of the task's session, created on its first use. */
+  const sessionThread = async (task: TaskDispatch): Promise<OperatorContract> => {
+    const { sessionId } = task;
+    const trustTier = taskTrustTier(task);
     ledger.assertSessionNotQuarantined(sessionId);
     const binding = ledger.operatorBinding(sessionId);
-    if (!binding) return createThread(sessionId);
-    if (sessionTrustTier(sessionId) === "external_phone" && binding.agent !== "brain") {
+    if (!binding) return createThread(sessionId, trustTier);
+    if (trustTier === "external_phone" && binding.agent !== "brain") {
       throw new Error("external_phone sessions require a Brain operator thread");
     }
     const cached = sessionOperators.get(sessionId);
     if (cached?.target.threadId === binding.opencodeSessionId) return cached;
     const target = targetFromBinding(binding);
-    if (sessionTrustTier(sessionId) === "external_phone" && driverOf(target) !== "brain") {
+    if (trustTier === "external_phone" && driverOf(target) !== "brain") {
       throw new Error("external_phone sessions require a Brain operator thread");
     }
     const operator = await options.operators.bind(target);
@@ -4677,7 +4693,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const isOwnCheck = (task: ActiveTask | undefined) =>
     task?.askedForRest === true &&
-    sessionTrustTier(task.sessionId) === "owner" &&
+    taskTrustTier(task) === "owner" &&
     task.isOwnerSilent === true &&
     task.state === "active" &&
     !task.cancelledBy;
@@ -4761,7 +4777,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const subscribeForTask = async (task: TaskDispatch): Promise<OperatorContract> => {
     // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
     if (recovery?.sessionId === task.sessionId) await recoverOperator();
-    const operator = await sessionThread(task.sessionId);
+    const operator = await sessionThread(task);
     if (subscribedOperator?.target.threadId === operator.target.threadId) return subscribedOperator;
     if (!isActive(task)) return operator;
     const abort = new AbortController();
@@ -5321,7 +5337,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         commandId: claimed.commandId,
         reason: desktopLookups[lookup].error,
       };
-    const initialTrustTier = sessionTrustTier(claimed.sessionId);
+    const initialTrustTier = taskTrustTier(claimed);
     if (!result && initialTrustTier !== "owner" && (lookup || foregroundTools?.lookup)) {
       result = {
         kind: "rejected",
@@ -5384,7 +5400,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     let accepted = false;
     const admission = foregroundTools && Promise.withResolvers<boolean>();
     try {
-      const effectiveTrustTier = sessionTrustTier(claimed.sessionId);
+      const effectiveTrustTier = taskTrustTier(claimed);
       if (operator && lookup && effectiveTrustTier === "external_phone") {
         result = {
           kind: "rejected",
@@ -5461,7 +5477,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {
           // Re-sample trust tier after async prep (effort choice / attachment fit) to eliminate TOCTOU.
-          const currentTrustTier = sessionTrustTier(claimed.sessionId);
+          const currentTrustTier = taskTrustTier(claimed);
           const currentPhoneTrust = externalPhoneBindOptions(claimed.sessionId);
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
@@ -5615,14 +5631,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const facts =
                 driverOf(operator.target) === "brain" && !lookup
                   ? turnSourceFacts(
-                      claimed.sessionId,
+                      claimed,
                       isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound,
                       effectiveTrigger,
                     )
                   : undefined;
               // Only what was spoken has a delegation. What the owner types during a call has none.
-              const heard =
-                asked && (isPrivateConversation(claimed.sessionId) ? HEARD : HEARD_IN_PUBLIC);
+              const heard = asked && (isPrivateTask(claimed) ? HEARD : HEARD_IN_PUBLIC);
               const known =
                 driverOf(operator.target) === "brain" && !lookup
                   ? [facts?.text, heard].filter(Boolean).join("\n\n")
@@ -6109,7 +6124,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const answered = slot.beginSend(task);
     const isSteer = action.delivery === "steer";
     if (!isSteer) task.isJustSentBack = true;
-    const followupTrustTier = sessionTrustTier(task.sessionId);
+    const followupTrustTier = taskTrustTier(task);
     // They stay the request's own, so they end where its rights end, and know what it already did.
     const rights =
       task.requestTools?.trustTier === followupTrustTier ? task.requestTools.rights() : "over";
@@ -6138,7 +6153,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             (!tools || (!isSteer && !task.requiredLookup))
           )
             facts = turnSourceFacts(
-              task.sessionId,
+              task,
               (rights === "held" && tools && task.requestTools?.names) || new Set(),
               ledger.delegationForTask(task.sessionId, task.taskId) ? "read-only" : undefined,
               !!tools && rights === "suspended",
@@ -6296,7 +6311,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           result = { ...NOT_SENT, commandId: claimed.steerId };
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
-          const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
+          const steerOwner = taskTrustTier(currentTask) === "owner";
           // Goes with what the request itself was told, which only Brain is.
           const heard = driverOf(operator.target) === "brain" ? HEARD_TOO : undefined;
           answered = slot.beginSend(currentTask);
@@ -10001,7 +10016,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
       // They wrote while the reply was judged, so there is nothing left to check.
-      const isForOwner = sessionTrustTier(task.sessionId) === "owner";
+      const isForOwner = taskTrustTier(task) === "owner";
       if (task.askedForRest && isForOwner && wroteSinceReply(task)) {
         completeTask(task, base);
         return true;
