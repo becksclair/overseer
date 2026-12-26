@@ -188,7 +188,7 @@ A request that is using the source at that moment stops and is not sent again. T
 
 ## What does not change
 
-- Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome.
+- Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome. Such a call starts with nothing of the owner's conversation, jobs or memory, also in a session the owner called from before. The owner's passphrase counts for one call.
 - Public personas learn nothing private.
 - One exact approval covers one exact effect, on whichever device it was given.
 - A task reaches the operator at most once.

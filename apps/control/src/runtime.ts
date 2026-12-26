@@ -901,7 +901,8 @@ export type OperatorRuntimeOptions = Omit<
         assistantName?: string;
         language?: VoiceLocale;
       };
-      contextSnapshot: ContextSnapshot;
+      /** The conversation so far. Only a call of the owner's has it. */
+      contextSnapshot?: ContextSnapshot;
       greetingHint?: string;
       ownerBriefingCovers?: readonly OwnerBriefingArea[];
       startup?: { sources: Sources };
@@ -2090,14 +2091,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Whether a new connection goes on with the call of one whose media is being replaced. It has to
    * name the same call. One that names none goes on only if nobody else took the session meanwhile.
-   * Anything else is a new call.
+   * Anything else is a new call, and a phone call never goes on with one in an app.
    */
   const continuesCall = (
     sessionId: string,
     previous: OpenAiConnection,
-    next: Pick<OpenAiConnection, "voiceCallId" | "desktopAttemptId">,
+    next: Pick<OpenAiConnection, "voiceCallId" | "desktopAttemptId" | "sessionChannel">,
   ) =>
     previous.pendingMediaReplacement === true &&
+    (previous.isPhoneCall === true || next.sessionChannel !== "phone_call") &&
     previous.voiceCallId === next.voiceCallId &&
     previous.desktopAttemptId === next.desktopAttemptId &&
     ((next.voiceCallId ?? next.desktopAttemptId) !== undefined ||
@@ -7972,7 +7974,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const recoveringMediaConnection =
               !analysisSwap &&
               continued &&
-              continuesCall(sessionId, continued, { voiceCallId, desktopAttemptId })
+              continuesCall(sessionId, continued, {
+                voiceCallId,
+                desktopAttemptId,
+                sessionChannel: resolvedSessionChannel,
+              })
                 ? continued
                 : undefined;
             // The call that waited for new media is over once another one takes its place. So is a
@@ -8009,6 +8015,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               startedAtIso: new Date().toISOString(),
             };
             creatingOpenAiCalls.set(sessionId, creation);
+            // The passphrase opened one call. Whoever is on the line after it has to give it again.
+            // A gate that is still locked stays, with the attempts already made.
+            if (
+              !analysisSwap &&
+              !recoveringMediaConnection &&
+              continued?.isLineDead &&
+              phoneTrustSessions.get(sessionId)?.autoAttached &&
+              sessionAuthState(sessionId) === "owner_unlocked"
+            )
+              phoneTrustSessions.delete(sessionId);
             const hadPhoneCallBefore = phoneCallSessions.has(sessionId);
             const previousGateEntry = phoneTrustSessions.get(sessionId);
             const existingConn = openAiConnections.get(sessionId);
@@ -8559,9 +8575,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     language: locale,
                   };
                 })(),
-                contextSnapshot: captured.snapshot,
                 ...startContext(),
-                ...priorDialogueAge(),
+                // The conversation and its tasks are the owner's. Nothing a caller says or asks for
+                // is ever part of them.
+                ...(isOwnerSession && {
+                  contextSnapshot: captured.snapshot,
+                  ...priorDialogueAge(),
+                }),
               });
               // Before any reply: what it was given from before labels stays out of memory.
               if (isUnrecorded) limitUnrecorded(sessionId, call.providerSessionId);

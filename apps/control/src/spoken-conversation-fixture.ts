@@ -3,6 +3,7 @@ import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
+import type { LiveContextFixture } from "./live-context-briefing.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { type FakeOperator, managerFor, resetCommand } from "./runtime-fixture.ts";
@@ -19,6 +20,7 @@ export async function conversation({
   isBriefed = true,
   operator,
   isCoding = false,
+  liveContext,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -35,6 +37,8 @@ export async function conversation({
   operator?: FakeOperator;
   /** The operator is a T3 worker and not the Brain. */
   isCoding?: boolean;
+  /** What the owner's own calls start with besides the conversation. */
+  liveContext?: LiveContextFixture;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -49,6 +53,7 @@ export async function conversation({
     apiKey: "fixture",
     onFunctionCall() {},
     onVisualQuestion() {},
+    isExternalPhoneSession: (session) => runtime.sessionTrustTier(session) !== "owner",
     canInspectScreen: () => !camera,
     cameraOn: () => camera?.on ?? false,
     desktopMode: () => (mayUseComputer ? "read" : undefined),
@@ -83,6 +88,7 @@ export async function conversation({
     openAiRealtime: gateway,
     operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
+    ...(liveContext && { liveContextFixture: liveContext }),
     // Her own hang-up ends the call at the provider, as in the daemon.
     phoneCallControl: {
       endCall: async ({ sessionId }) => void gateway.closeCall(sessionId),

@@ -7390,7 +7390,8 @@ export class OpenAiLiveGateway {
    */
   private carryOver(call: ActiveCall): void {
     const left = this.leftOver.get(call.voiceSessionId);
-    if (!left) return;
+    // All of it is for the owner.
+    if (!left || this.isExternalPhone(call)) return;
     for (const [key, fact] of left.watchFacts) {
       if (fact.thisConnectionOnly) continue;
       call.watchFacts.set(key, fact);
