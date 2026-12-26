@@ -366,7 +366,12 @@ describe("what the owner had approved in the check", () => {
     expect(at.latest()).toContain("A card that was still open was withdrawn");
   });
 
-  test.each(["mac", "pocket"] as const)("also covers Overseer's own tools (%s)", async (from) => {
+  test.each([
+    ["mac", "ended", "It ended without an error."],
+    ["pocket", "ended", "It ended without an error."],
+    ["mac", "failed", "It ended with an error."],
+    ["pocket", "failed", "It ended with an error."],
+  ] as const)("also covers Overseer's own tools (%s, %s)", async (from, how, outcome) => {
     const at = await conversation();
     at.ledger.reminders.saveOnce(
       {
@@ -378,13 +383,16 @@ describe("what the owner had approved in the check", () => {
       Date.now(),
     );
     const { id, revision } = at.ledger.reminders.scheduled()[0]!;
-    const release = await busyAfter(at, [["delete_reminder", { reminderId: id, revision }]]);
+    const reminder = { reminderId: id, revision: how === "ended" ? revision : revision + 1 };
+    const release = await busyAfter(at, [["delete_reminder", reminder]]);
     at.write("next", "Yes, delete it", from);
     expect(await at.ends("ask")).toBe("completed");
     release();
     expect(await at.ends("next")).toBe("completed");
     expect(approvals(at.latest())).toHaveLength(1);
-    expect(at.latest()).toMatch(/delete_reminder[^.]*\. The plugin answered it without an error/u);
+    expect(at.latest()).toMatch(/approved the [^.]*delete_reminder/u);
+    expect(at.latest()).toContain(outcome);
+    expect(at.latest()).not.toContain("The plugin");
   });
 
   test("is told as well when the owner cancels it", async () => {

@@ -110,7 +110,9 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
    * not known to be recorded yet, or the thread was cut since.
    */
   told?: { state: OwnerCard["state"]; at: number; by?: string; isInDoubt?: true };
-  /** The operator makes the call itself, and nothing says here how it ended. */
+  /** The operator makes the call itself, with a tool of Overseer's own. */
+  isOwnTool?: true;
+  /** Nothing says here how that ended. */
   isUntracked?: true;
 };
 
@@ -136,32 +138,32 @@ const BECAME: Record<Acted["state"], string> = {
 const ANSWERED = "The plugin answered it without an error.";
 const UNTRACKED = "Overseer has no record of how it ended.";
 
+/** The same for a tool of Overseer's own, which no plugin or worker answers for. */
+const OWN_BECAME: Partial<typeof BECAME> = {
+  approved: "It is under way.",
+  done: "It ended without an error.",
+  refused: "It ended with an error. Whether it had done part of it is not known.",
+  unknown: "How it ended is not known, so it may or may not have been done.",
+};
+
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-function ownerCardsBrief(
-  cards: readonly OwnerCard[],
-  isCutOff: (card: OwnerCard) => boolean,
-): string {
-  return cards
-    .map((card) => {
-      const { at, plugin, tool, sendsMessage, to, state } = card;
-      const what = sendsMessage
-        ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
-        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
-      const time = new Date(at).toISOString();
-      if (state === "waiting")
-        return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
-      const unseen = cameToNothing(state)
-        ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
-        : "";
-      const became =
-        card.isUntracked && state === "approved"
-          ? UNTRACKED
-          : state === "done" && isCutOff(card)
-            ? ANSWERED
-            : BECAME[state];
-      return `At ${time} the owner approved ${what}. ${became}${unseen}`;
-    })
-    .join("\n");
+function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
+  const { at, plugin, tool, sendsMessage, to, state } = card;
+  const what = sendsMessage
+    ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
+    : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+  const time = new Date(at).toISOString();
+  if (state === "waiting")
+    return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
+  const unseen = cameToNothing(state)
+    ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
+    : "";
+  const became =
+    card.isUntracked && state === "approved"
+      ? UNTRACKED
+      : ((card.isOwnTool && OWN_BECAME[state]) ??
+        (state === "done" && isCutOff ? ANSWERED : BECAME[state]));
+  return `At ${time} the owner approved ${what}. ${became}${unseen}`;
 }
 
 /** `accepted` takes the command of the prompt, or the tool call, that carries the text. */
@@ -361,7 +363,7 @@ export class PluginApprovals {
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
     return {
-      text: ownerCardsBrief(cards, this.#isCutOff),
+      text: cards.map((card) => ownerCardBrief(card, this.#isCutOff(card))).join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {
         const at = Date.now();
@@ -375,10 +377,10 @@ export class PluginApprovals {
 
   /** What the owner approved for a task since then, and what has become of it. */
   approvedSince(sessionId: string, threadGeneration: number, taskId: string, since: number) {
-    const cards = this.cards(sessionId, threadGeneration).filter(
-      (card) => card.taskId === taskId && card.at >= since && card.state !== "waiting",
-    );
-    return ownerCardsBrief(cards, this.#isCutOff);
+    return this.cards(sessionId, threadGeneration)
+      .filter((card) => card.taskId === taskId && card.at >= since && card.state !== "waiting")
+      .map((card) => ownerCardBrief(card, this.#isCutOff(card)))
+      .join("\n");
   }
 
   /**
@@ -642,6 +644,7 @@ export class PluginApprovals {
             // Without an outcome to wait for, the operator makes the call itself and sees it.
             const isOwn = !callOutcome;
             Object.assign(shown, { state: result, at, since: at });
+            if (isOwn) shown.isOwnTool = true;
             if (isOwn && !ownOutcome) shown.isUntracked = true;
             if (isOwn && !this.#isCutOff(shown)) shown.told = { state: result, at };
           } else this.#cards.set(session, [...others]);

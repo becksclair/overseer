@@ -13,6 +13,7 @@ import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
 import type { ControlServiceOptions } from "./service.ts";
+import { ownOutcome } from "./silent-owner-cards.ts";
 
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, longApprovalCards: 1 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
@@ -467,4 +468,33 @@ test("a card for a tool of Overseer's own shows long data, and says what it hide
   ]);
   desk.answer(await desk.card(), "deny");
   await script;
+});
+
+test.each([
+  ["what it was asked for", { action: "add", saved: true }, "done"],
+  ["a script's output", { kind: "untrusted", data: { text: "3", isError: false } }, "done"],
+  ["a page", { kind: "untrusted", data: { status: 200, text: "Booked" } }, "done"],
+  ["an opened link", { kind: "untrusted", data: { status: "opened" } }, "done"],
+  ["a refusal", { kind: "denied", reason: "It changed meanwhile" }, "refused"],
+  ["an error", { content: [], isError: true }, "refused"],
+  ["a script that threw", { kind: "untrusted", data: { text: "Oops", isError: true } }, "refused"],
+  ["a failure", { status: "failed" }, "refused"],
+  ["a failure in its data", { kind: "untrusted", data: { status: "failed" } }, "refused"],
+  ["a page that could not", { kind: "untrusted", data: { status: 503, text: "" } }, "refused"],
+  ["no connection", { kind: "unavailable", reason: "Offline" }, "unknown"],
+  [
+    "a phone that confirmed nothing",
+    { kind: "untrusted", data: { status: "unavailable" } },
+    "unknown",
+  ],
+  ["nothing at all", undefined, "unknown"],
+])("a tool of Overseer's own that answers with %s", async (_, answer, outcome) => {
+  expect(await ownOutcome(Promise.resolve(answer), undefined)).toBe(outcome as "done");
+});
+
+test("nobody can tell how a tool of Overseer's own ended that threw or was cut off", async () => {
+  expect(await ownOutcome(Promise.reject(new Error("Lost")), undefined)).toBe("unknown");
+  expect(await ownOutcome(Promise.resolve({ kind: "denied" }), AbortSignal.abort())).toBe(
+    "unknown",
+  );
 });

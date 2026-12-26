@@ -226,15 +226,31 @@ export async function refusedOnCard(
     : `Nothing was done. The owner had said nothing since the last reply, so this needed their approval. ${reason}`;
 }
 
-/** How a tool of Overseer's own ended. One that was cut off may have had its effect all the same. */
+type ToolAnswer = { kind?: unknown; isError?: unknown; status?: unknown };
+
+/**
+ * How a tool of Overseer's own ended. One that was cut off may have had its effect all the same, and
+ * a phone also calls an action unavailable when it did not confirm it.
+ */
 export async function ownOutcome(
   result: Promise<unknown>,
   signal: AbortSignal | undefined,
 ): Promise<AllowedCallOutcome> {
   try {
-    const answer = (await result) as { kind?: unknown } | null | undefined;
-    if (answer?.kind !== "denied") return "done";
-    return signal?.aborted ? "unknown" : "refused";
+    const answer = (await result) as (ToolAnswer & { data?: ToolAnswer | null }) | null | undefined;
+    if (typeof answer !== "object" || !answer) return "unknown";
+    const { kind, data } = answer;
+    if (kind === "denied") return signal?.aborted ? "unknown" : "refused";
+    const said = [answer, ...(typeof data === "object" && data ? [data] : [])];
+    if (kind === "unavailable" || said.some(({ status }) => status === "unavailable"))
+      return "unknown";
+    // A page gives the status of its answer.
+    return said.some(
+      ({ isError, status }) =>
+        isError === true || status === "failed" || (typeof status === "number" && status >= 400),
+    )
+      ? "refused"
+      : "done";
   } catch {
     return "unknown";
   }
