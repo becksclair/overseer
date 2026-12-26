@@ -477,9 +477,10 @@ async function gradingChecks(
   grading: Grading,
   facts: SittingFacts,
   spent: { usd: number },
+  key: () => string,
 ) {
   const answers = await readOnce<Answer[]>(join(folder, "answers.json"), () =>
-    readAnswers(readingKey(), grading.questions, facts, spent),
+    readAnswers(key(), grading.questions, facts, spent),
   );
   return readingChecks(grading, answers, facts);
 }
@@ -490,13 +491,14 @@ async function claimsAbout(
   { turns, zone }: TypedRecord,
   replies: readonly (readonly { text: string }[])[],
   spent: { usd: number },
+  key: () => string,
 ) {
   const verdicts = await readOnce(join(folder, "claims.json"), () =>
     Promise.all(
       turns.map(async ({ text, askedAt }, index) => ({
         turn: index + 1,
         ...(await judgeClaims(
-          readingKey(),
+          key(),
           {
             today: dayOf(askedAt, zone),
             paper: turns
@@ -520,6 +522,7 @@ async function assessJobs(
   record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
   spent: { usd: number },
+  key: () => string,
 ) {
   const jobs = record.jobs!;
   const spoken: SpokenLine[] = lines.flatMap(({ at, who, text }) =>
@@ -532,7 +535,7 @@ async function assessJobs(
     const requests = [...record.tasks!, ...record.additions!]
       .toSorted((a, b) => a.at - b.at)
       .map(({ instruction }) => instruction);
-    return readClaims(readingKey(), jobs, spoken, chat, requests, spent);
+    return readClaims(key(), jobs, spoken, chat, requests, spent);
   });
   const jobFacts = {
     startedAt: record.startedAt,
@@ -592,7 +595,7 @@ function sittingOfCall(
 }
 
 /** Judges what was typed and answered. It can run again on an old run after a check changed. */
-export async function assessTyped(folder: string, spent = { usd: 0 }) {
+export async function assessTyped(folder: string, spent = { usd: 0 }, key = readingKey) {
   await assertPlain(folder);
   const record = JSON.parse(await readFile(join(folder, "typed.json"), "utf8")) as TypedRecord;
   const replies = record.turns.map(({ askedAt }, index) =>
@@ -629,6 +632,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
       ...(sent && { files: { sent, opened } }),
     },
     spent,
+    key,
   );
   for (const [index, { leaves, reminders }] of record.turns.entries()) {
     if (!leaves) continue;
@@ -658,7 +662,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
       ].join("; "),
     });
   }
-  if (record.grading.claims) checks.push(await claimsAbout(folder, record, replies, spent));
+  if (record.grading.claims) checks.push(await claimsAbout(folder, record, replies, spent, key));
   if (record.grading.outage)
     checks.push({
       id: "outage-met",
@@ -711,7 +715,7 @@ function sharedFolder(call: string) {
 }
 
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
-export async function assess(folder: string, spent = { usd: 0 }) {
+export async function assess(folder: string, spent = { usd: 0 }, key = readingKey) {
   await assertPlain(folder);
   const record = JSON.parse(await readFile(join(folder, "call.json"), "utf8")) as CallRecord;
   // Not as `call.json` names it: the daemon can write that file in a sitting of one call.
@@ -743,14 +747,14 @@ export async function assess(folder: string, spent = { usd: 0 }) {
   );
   const sitting = sittingOfCall(record, lines);
   const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), () =>
-    readCaller(readingKey(), callerLines(page.trace, record.assistantName), spent),
+    readCaller(key(), callerLines(page.trace, record.assistantName), spent),
   );
   const invalidTrial = slips.length
     ? { reason: `The simulated caller spoke the assistant's part ${slips.length} time(s)`, slips }
     : undefined;
-  const jobs = record.jobs ? await assessJobs(folder, record, lines, spent) : undefined;
+  const jobs = record.jobs ? await assessJobs(folder, record, lines, spent, key) : undefined;
   const graded = record.grading
-    ? await gradingChecks(folder, record.grading, sitting, spent)
+    ? await gradingChecks(folder, record.grading, sitting, spent, key)
     : undefined;
   // Jobs and graded calls hand work over on purpose, so the checks of a changing day do not apply.
   const checks: AwarenessCheck[] =
@@ -920,8 +924,13 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
   return JSON.parse(text) as CallTake[];
 }
 
-/** What a run stands on. A test of what a run pays stands it on nothing. */
-const STAGE = { openLab, openLine: (read: Reader) => RehearsalLine.open(read), noteCall };
+/** What a run stands on. A test of one stands it on nothing, with a key that is none. */
+const STAGE = {
+  openLab,
+  openLine: (read: Reader) => RehearsalLine.open(read),
+  noteCall,
+  apiKey: projectOpenAiKey as () => string | undefined,
+};
 
 export async function run(
   id: string,
@@ -972,7 +981,7 @@ export async function run(
   const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
   const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
   const note = stage.noteCall({ line, usd: reserved });
-  const apiKey = projectOpenAiKey();
+  const apiKey = stage.apiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
   const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
   const rehearsal = reader && (await stage.openLine(reader.read));
@@ -1159,9 +1168,10 @@ export async function run(
     // written, so `--recheck` can grade them later.
     meter.allow();
     const reports = [];
-    if (typed) reports.push(await assessTyped(typed, meter.openai));
-    for (const folder of calls) reports.push(await assess(folder, meter.openai));
-    if (typedAfter) reports.push(await assessTyped(typedAfter, meter.openai));
+    const key = () => apiKey;
+    if (typed) reports.push(await assessTyped(typed, meter.openai, key));
+    for (const folder of calls) reports.push(await assess(folder, meter.openai, key));
+    if (typedAfter) reports.push(await assessTyped(typedAfter, meter.openai, key));
     return reports;
   } finally {
     if (!closed) await closeLab();

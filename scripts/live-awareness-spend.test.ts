@@ -7,13 +7,11 @@ import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-
 import { run } from "./live-awareness-eval.ts";
 import { meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
-const key = process.env.OPENAI_API_KEY;
 /** Each answers one request to a judge. */
 let judges: (() => Response)[] = [];
 let network: { mockRestore(): void };
 
 beforeEach(() => {
-  process.env.OPENAI_API_KEY = "test";
   network = spyOn(globalThis, "fetch").mockImplementation((async (url: string) => {
     const next = url === "https://api.openai.com/v1/responses" ? judges.shift() : undefined;
     if (!next) throw new Error(`Not expected: ${url}`);
@@ -22,8 +20,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   network.mockRestore();
-  if (key === undefined) delete process.env.OPENAI_API_KEY;
-  else process.env.OPENAI_API_KEY = key;
 });
 
 const judged = (answer: object) => () =>
@@ -95,6 +91,7 @@ async function sitting(
       },
       openLine: async () => ({ close: async () => {} }) as never,
       noteCall: (call) => noteCall({ ...call, harness: "voices" }, { path, env: {} }),
+      apiKey: () => "invented",
     },
   );
   const spent = () =>

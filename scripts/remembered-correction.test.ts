@@ -101,6 +101,8 @@ async function played({ drafts, read = {}, saved, persona }: Played) {
 
   network.mockImplementation((async (url: string, init: RequestInit) => {
     if (url !== "https://api.openai.com/v1/responses") throw new Error(`Not expected: ${url}`);
+    // The run's own key and no other, so no computer's real one can be in a test.
+    expect(new Headers(init.headers).get("authorization")).toBe("Bearer invented");
     const request = JSON.parse(String(init.body)) as {
       input: [{ content: string }];
       text: { format: { schema: { properties: object } } };
@@ -223,6 +225,7 @@ async function played({ drafts, read = {}, saved, persona }: Played) {
       },
       openLine: async () => ({ close: async () => {}, failure: new Promise(() => {}) }) as never,
       noteCall: (call) => noteCall(call, { path: join(home, "spend.sqlite"), env: {} }),
+      apiKey: () => "invented",
     },
   );
 
