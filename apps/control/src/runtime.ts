@@ -4481,11 +4481,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * Whether this task is only checked for what its reply may have left out. Overseer started that by
-   * itself, and the owner has said nothing since the reply.
+   * Whether this task is only checked for what its reply to the owner may have left out. Overseer
+   * started that by itself, and they have said nothing since the reply. An outside caller still
+   * waits for the rest of theirs.
    */
   const isOwnCheck = (task: ActiveTask | undefined) =>
     task?.askedForRest === true &&
+    sessionTrustTier(task.sessionId) === "owner" &&
     task.isOwnerSilent === true &&
     task.state === "active" &&
     !task.cancelledBy;
@@ -9440,8 +9442,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!task || !isOwnCheck(task)) return;
     const operator = await resolveOperator(task);
     // The interrupt may not overtake the prompt that starts the check, or an addition to it.
-    while (slot.state === "sending" && isActive(task)) await slot.afterSends();
-    if (!operator || !isOwnCheck(task) || !canStillSend(task, operator)) return;
+    // What she has just said in the check counts only once it is known not to be narration.
+    while (isActive(task) && (slot.state === "sending" || task.pendingReplyChecks))
+      await (slot.state === "sending" ? slot.afterSends() : task.replyChecks);
+    if (
+      !operator ||
+      !isOwnCheck(task) ||
+      !canStillSend(task, operator) ||
+      // It cannot be completed before that work has ended, so the message waits as for any other.
+      ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId)
+    )
+      return;
     task.replyText ??= postedReplies(task);
     const approved = noteStoppedCheck(task);
     completeTask(
@@ -9704,7 +9715,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
       // They wrote while the reply was judged, so there is nothing left to check.
-      if (task.askedForRest && wroteSinceReply(task)) {
+      const isForOwner = sessionTrustTier(task.sessionId) === "owner";
+      if (task.askedForRest && isForOwner && wroteSinceReply(task)) {
         completeTask(task, base);
         return true;
       }
@@ -9714,13 +9726,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
       if (kind === "rest" || task.hasLastWord || task.pendingReplyChecks) task.isOwnerSilent = true;
-      const sendBackOwner = sessionTrustTier(task.sessionId) === "owner";
       result = await dispatchFollowup(operator, task, {
         kind: "prompt",
         commandId,
         text: SEND_BACK[kind].prompt(task),
         isHostText: true,
-        ...(sendBackOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
+        ...(isForOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",
       });

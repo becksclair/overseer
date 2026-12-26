@@ -7,11 +7,19 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
-import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import {
+  connect,
+  enrollPhone,
+  onCleanup,
+  outcomes,
+  reset,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -54,10 +62,12 @@ class Calls extends FakePhoneRealtime {
 async function conversation(
   judge: () => Promise<"partial" | "complete"> = async () => "partial",
   isAlways = false,
+  options: Pick<OperatorRuntimeOptions, "judgeNarration"> = {},
 ) {
   let isJudged = false;
   const realtime = new Calls();
   const work = await startTypedWork({
+    ...options,
     openAiRealtime: realtime,
     // Unless it is always so, only the first request is found to lack something.
     judgeReply: async ({ asked }) => {
@@ -489,6 +499,80 @@ test("another device hears once what the check had done", async () => {
   expect(await at.ends("later")).toBe("completed");
   expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
   expect(at.received).toEqual([FILE]);
+});
+
+test.each([
+  ["what she only narrated is not part of the result", true],
+  ["what she really added is", false],
+])("a reply in the check is judged before it ends: %s", async (_, isNarration) => {
+  const verdict = Promise.withResolvers<void>();
+  let isJudging = false;
+  const at = await conversation(undefined, false, {
+    judgeNarration: async (text) => {
+      if (text !== "One more thing.") return false;
+      isJudging = true;
+      await verdict.promise;
+      return isNarration;
+    },
+  });
+  at.letSend();
+  at.ask([{ says: "One more thing.", call: at.sends }]);
+  await at.onPhone.sees();
+  await until(() => isJudging);
+  at.write("next", "What is the weather like?");
+  await until(() => at.state("next") === "queued");
+  verdict.resolve();
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.results().at(-2)![2]).toBe(isNarration ? ASKS.says : `${ASKS.says}\n\nOne more thing.`);
+});
+
+test("a check waits for the work of a coordinator, and so does the message", async () => {
+  const at = await conversation();
+  const isOpen = spyOn(at.ledger, "hasOutstandingCoordinatorWork").mockReturnValue(false);
+  onCleanup(() => isOpen.mockRestore());
+  at.letSend();
+  at.ask([at.sends]);
+  const card = await at.onPhone.sees();
+  isOpen.mockReturnValue(true).mockClear();
+  at.write("next", "What is the weather like?");
+  await until(() => isOpen.mock.calls.length > 0);
+  isOpen.mockReturnValue(false);
+  expect(at.state("ask")).toBe("active");
+  at.onPhone.elsewhere(at.onPhone.approval(card));
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.received).toEqual([FILE]);
+});
+
+test("a check of a reply to an outside caller goes on", async () => {
+  const at = await conversation();
+  const { port } = at.runtime;
+  const caller = await connect(port!, "caller", {
+    type: "start",
+    owner: "desktop",
+    sessionChannel: "phone_call",
+    callerNumber: "+34600111222",
+    callDirection: "inbound",
+  });
+  onCleanup(() => caller.close());
+  await openCall(at.runtime, "caller", caller.epoch, { sessionChannel: "phone_call" });
+  let release: (() => void) | undefined;
+  at.follow([
+    ASKS,
+    () => {
+      release = at.keepBusy();
+      return LIST;
+    },
+    { says: "You also have the tulips." },
+  ]);
+  await at.onCall.say("delegate_to_operator", "Show me the message for Ana", "caller");
+  await until(() => release !== undefined);
+  at.write("next", "What is the weather like?");
+  await until(() => at.progress("next").length > 0);
+  release!();
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.results("caller").map(([type, , summary]) => [type, summary])).toEqual([
+    ["TaskCompleted", `${ASKS.says}\n\nYou also have the tulips.`],
+  ]);
 });
 
 describe("the owner stops it themself", () => {
