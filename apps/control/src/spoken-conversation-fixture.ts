@@ -13,6 +13,7 @@ export async function conversation({
   judgeScreen,
   classify = async () => "unsure",
   camera,
+  mayUseComputer = false,
   goesOn,
   onSpoke,
   isBriefed = true,
@@ -22,6 +23,8 @@ export async function conversation({
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
   camera?: { on: boolean };
+  /** With Computer Use, words are recorded only once they are judged. */
+  mayUseComputer?: boolean;
   /** Called where the daemon starts to save what was said. */
   onSpoke?: () => void;
   /** Whether a call starts with recaps of earlier ones, beside the history. */
@@ -48,6 +51,7 @@ export async function conversation({
     onVisualQuestion() {},
     canInspectScreen: () => !camera,
     cameraOn: () => camera?.on ?? false,
+    desktopMode: () => (mayUseComputer ? "read" : undefined),
     classify,
     judgeScreen,
     onTurn: (turn) => runtime.recordVoiceTurn(turn),

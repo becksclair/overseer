@@ -2522,6 +2522,38 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toEqual([]);
   });
 
+  test("a memory keeps its label in every message that has a part of it", async () => {
+    const live = harness();
+    await live.start();
+    const before = live.appends("instructions").length;
+    const label = "- (memory; written by Morgan; 2026-03-04 10:00:00) ";
+    const memory = `${"They spoke about the garden. ".repeat(52)}Bex owes forty euros.`;
+    const short = Array.from({ length: 6 }, (_, i) => `- (memory) Note ${i}. ${"x".repeat(190)}`);
+    live.gateway.addBackground({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      brief: ["Recalled memories:", ...short, label + memory, short[0]].join("\n"),
+    });
+    const parts = live
+      .appends("instructions")
+      .slice(before)
+      .map(({ content }) => {
+        expect(Buffer.byteLength(content)).toBeLessThanOrEqual(1600);
+        return String(content).split("<<<facts\n")[1]!.slice(0, -"\nfacts>>>".length);
+      });
+    const lines = parts.flatMap((part) => part.trimEnd().split("\n"));
+    const long = lines.filter((line) => line.startsWith(label));
+    // Everything else is in one piece.
+    expect(lines.filter((line) => !line.startsWith(label))).toEqual([
+      "Recalled memories:",
+      ...short,
+      short[0]!,
+    ]);
+    expect(long.length).toBeGreaterThan(1);
+    expect(long.at(-1)).toContain("Bex owes forty euros.");
+    expect(long.map((line) => line.slice(label.length).trim()).join(" ")).toBe(memory);
+  });
+
   test("background is fenced as data, and a brief cannot close the fence early", async () => {
     const live = harness();
     await live.start();

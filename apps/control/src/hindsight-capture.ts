@@ -25,7 +25,7 @@ export type ReadHindsightCapture = (
 const recallTool = {
   name: "memory_recall",
   description:
-    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something said after it is still to come. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said.",
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something said after it is still to come. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
@@ -53,6 +53,8 @@ export type HindsightBackgroundItem = {
   sourceRole?: "user" | "assistant";
   /** Who wrote it, if that is neither the owner nor the assistant. */
   sourceAuthor?: string;
+  /** They wrote some of what it was made from, and not all of it or nobody knows. */
+  othersWrotePart?: true;
   eventTime?: string;
   /** The memory service wrote it from what was said. */
   derived?: true;
@@ -359,6 +361,7 @@ export class HindsightIntegration {
         ...(domain !== undefined && { domain }),
         ...(sourceRole && { sourceRole }),
         ...(sourceAuthor && { sourceAuthor }),
+        ...(entry.othersWrotePart && { othersWrotePart: true }),
         ...(eventTime !== undefined && { eventTime }),
         ...(derived && { derived }),
         ...(heard && { heard }),

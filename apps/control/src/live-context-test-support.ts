@@ -152,7 +152,8 @@ export async function liveCalls(
   return {
     runtime,
     desktop,
-    start: () => request("POST", { sdp: "v=0\r\n" }),
+    start: (offer: { analysisSwap?: "enter" | "exit" } = {}) =>
+      request("POST", { sdp: "v=0\r\n", ...offer }),
     end: (reason?: string) => request("DELETE", { ...(reason && { reason }) }),
     close: () => runtime.close(),
   };
