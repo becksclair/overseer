@@ -4,7 +4,7 @@ import type {
   OutgoingChat,
   OutgoingEmail,
 } from "@overseer/protocol";
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
 
@@ -60,6 +60,10 @@ const cancelApproval: CodingApproval = {
   tool: "coding_cancel",
   args: { jobId: JOB_ID },
 };
+
+// The card reads the clock to tell whether it has expired, so the clock is the one the cards are for.
+beforeAll(() => void setSystemTime(NOW));
+afterAll(() => void setSystemTime());
 
 const render = (approval: ActionApproval) =>
   renderToStaticMarkup(<ActionApprovalCard approval={approval} respond={async () => {}} />);
