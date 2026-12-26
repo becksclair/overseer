@@ -378,6 +378,18 @@ test("a usual model that finds the chat too long gets it condensed, and then ans
 });
 
 const isSummary = (text: string) => text.includes("Conversation turns to summarize:");
+
+test.each([
+  ["the chat cannot be condensed", () => true],
+  ["the condensed chat is still too long", (text: string) => !isSummary(text)],
+])("Claude's reason and its wait stand if %s", async (_, isTooLong) => {
+  const { claude, codex, operator } = await setup();
+  await send(operator, "before");
+  claude.fail(...LIMITED, { "retry-after": "3600" });
+  codex.fail(400, JSON.stringify({ error: { message: "context_length_exceeded" } }), isTooLong);
+  const { seen } = await send(operator, "after");
+  expect([ended(seen), tryAgainIn(seen)]).toEqual([CLAUDE_FAILURES.claudeRateLimit, 3600]);
+});
 type Asked = { lastUserText: string; dialogue: string[] };
 /** The history that the last request which was not for a summary was given. */
 const givenLast = (requests: Asked[]) =>

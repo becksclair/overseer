@@ -9574,9 +9574,9 @@ export class Ledger {
           true,
         ),
       );
-      // A first attempt in another part was sent again from this one, and stays sent. Where all
-      // parts go, there is none to keep it in.
-      if (row.scope === "session")
+      // A first attempt in another part was sent again from this one, and stays sent. "All" from a
+      // phone takes only that phone's parts. Where every part goes, there is none to keep it in.
+      if (row.global_scope === 0)
         this.database
           .query(`
             UPDATE session_events

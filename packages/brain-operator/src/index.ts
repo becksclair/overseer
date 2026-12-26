@@ -3726,12 +3726,10 @@ class BrainOperator implements OperatorContract {
         if (event.type !== "error") {
           if (event.type !== "start") this.#sayTakeover(standIn);
         } else if (this.#takeover && !options?.signal?.aborted) {
-          const { refusal, tryAgainInSeconds } = this.#takeover;
           // The other model failed too, so Claude's reason stands: the owner can act on it.
           // A text too long for that model is not such a failure: it is condensed and sent again.
           if (!isContextOverflowError(event.error.errorMessage)) {
-            this.#standingIn = this.#takeover = undefined;
-            this.#tryAgainInSeconds = tryAgainInSeconds;
+            const refusal = this.#refusalStands();
             wrapper.push(refusal);
             return wrapper.end(refusal.error);
           }
@@ -3741,6 +3739,14 @@ class BrainOperator implements OperatorContract {
       wrapper.end(await answer.result());
     })().catch(failInto(wrapper, model, options?.signal));
     return wrapper;
+  }
+
+  /** Gives up the takeover: the model that was to answer in Claude's place has failed too. */
+  #refusalStands() {
+    const { refusal, tryAgainInSeconds } = this.#takeover!;
+    this.#standingIn = this.#takeover = undefined;
+    this.#tryAgainInSeconds = tryAgainInSeconds;
+    return refusal;
   }
 
   /**
@@ -3863,8 +3869,11 @@ class BrainOperator implements OperatorContract {
             return;
           }
           if (event.type === "error") {
-            wrapper.push(event);
-            wrapper.end(event.error);
+            // A stand-in that still finds the text too long never began to answer.
+            const last =
+              this.#takeover && !streamOptions?.signal?.aborted ? this.#refusalStands() : event;
+            wrapper.push(last);
+            wrapper.end(last.error);
             return;
           }
           wrapper.push(event);
@@ -3893,8 +3902,9 @@ class BrainOperator implements OperatorContract {
         });
         streamOptions?.signal?.throwIfAborted();
         if (!compacted) {
-          wrapper.push({ type: "error", reason: "error", error: overflowError });
-          wrapper.end(overflowError);
+          const error = this.#takeover ? this.#refusalStands().error : overflowError;
+          wrapper.push({ type: "error", reason: "error", error });
+          wrapper.end(error);
           return;
         }
         this.#agent.state.messages = compacted;
