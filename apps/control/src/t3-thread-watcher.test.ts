@@ -576,6 +576,8 @@ type Look = {
   counted?: number;
   questions?: string[];
   approvals?: string[];
+  /** Approvals of background helpers, which T3 gives no run. */
+  helperApprovals?: string[];
   lastItem?: string;
   status?: string;
   /** The run that works or waits. */
@@ -629,6 +631,12 @@ function watchThread(database: Database) {
             type: "approval_request",
             status: "in_progress",
             runId: look.run ?? "run",
+          })),
+          ...(look.helperApprovals ?? []).map((itemId) => ({
+            itemId,
+            type: "approval_request",
+            status: "in_progress",
+            runId: null,
           })),
           ...(look.lastItem ? [{ itemId: look.lastItem, type: "command_execution" }] : []),
         ],
@@ -874,6 +882,44 @@ describe("what a watched thread needs always reaches the owner", () => {
         next,
       ),
     ).toEqual([["waiting_approval"], ["stopped"], [], ["waiting_approval"], []]);
+  });
+
+  test("an approval of a helper outlives the run, and is told once", async () => {
+    using database = watchDatabase();
+    const { broker, watcher, see } = watchThread(database);
+    const open = { counted: 1, lastItem: "command" };
+    expect(
+      await see(
+        { ...open, helperApprovals: ["approval"] },
+        open,
+        ...["second", "third"].flatMap((run) => {
+          const later = { ...open, run, lastItem: `command of ${run}` };
+          return [later, later, later];
+        }),
+      ),
+    ).toEqual([["waiting_approval"], [], [], [], [], [], [], []]);
+    const { eventId } = broker.unreadBadges()[0]!;
+    expect(watcher.isOpen(eventId)).toBe(true);
+    // Answered out of sight, while a question waits.
+    const question = { ...open, run: "third", questions: ["question"] };
+    await see({ ...question, counted: 2 }, question);
+    expect(watcher.isOpen(eventId)).toBe(false);
+  });
+
+  test.each([
+    ["whose item is no longer among the latest", { approvals: ["approval"] }],
+    ["without an item", {}],
+  ])("an approval %s is not told again when a question opens during a look", async (_, first) => {
+    using database = watchDatabase();
+    const { broker, watcher, see } = watchThread(database);
+    const open = { counted: 1, lastItem: "command" };
+    await see({ ...open, ...first }, open, open);
+    const { eventId } = broker.unreadBadges()[0]!;
+    // It is listed already, but was not there yet when T3 counted.
+    const opened = { counted: 1, lastItem: "command", questions: ["question"] };
+    const both = { ...opened, counted: 2, lastItem: "question" };
+    expect(await see(opened, both, both, both)).toEqual([["waiting_question"], [], [], []]);
+    expect(watcher.isOpen(eventId)).toBe(true);
   });
 
   test("an approval that was answered out of sight is no longer open", async () => {

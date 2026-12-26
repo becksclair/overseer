@@ -64,8 +64,11 @@ type PendingRequests = {
   runId: string;
   /** The listed questions, by request ID, and how many looks failed to read each. */
   questions: Map<string, { eventId: string; failedLooks: number }>;
-  /** Approvals by item ID. An item can drop out of the latest ones while its approval is open. */
-  approvals: Map<string, string>;
+  /**
+   * Approvals by item ID. An item can drop out of the latest ones while its approval is open. T3
+   * gives one of a background helper no run, and it stays open when the thread starts another.
+   */
+  approvals: Map<string, { eventId: string; hasRun: boolean }>;
   /** How many requests the last look counted that had no item and were not listed as a question. */
   unlisted: number;
   /** One for each of these that was seen twice. */
@@ -132,8 +135,9 @@ export class T3ThreadWatcher {
       const pending = this.pending.get(entry);
       if (!pending) continue;
       const { questions, approvals, confirmed } = pending;
-      if ([...approvals.values(), ...confirmed].includes(eventId)) return true;
-      for (const question of questions.values()) if (question.eventId === eventId) return true;
+      if (confirmed.includes(eventId)) return true;
+      for (const request of [...approvals.values(), ...questions.values()])
+        if (request.eventId === eventId) return true;
     }
     return false;
   }
@@ -251,6 +255,8 @@ export class T3ThreadWatcher {
               confirmed: [],
             };
             this.pending.set(entry, pending);
+            // T3 counted before it listed, so a question that is new here may not be counted yet.
+            const uncounted = requestIds.filter((id) => !pending.questions.has(id)).length;
             pending.questions = new Map(
               requestIds.map((id) => [
                 id,
@@ -269,7 +275,10 @@ export class T3ThreadWatcher {
               else if (itemRun == null || waitingRunId === "none" || itemRun === waitingRunId) {
                 shown.add(itemId);
                 if (!approvals.has(itemId))
-                  approvals.set(itemId, eventIdOf("waiting_approval", itemId));
+                  approvals.set(itemId, {
+                    eventId: eventIdOf("waiting_approval", itemId),
+                    hasRun: itemRun != null,
+                  });
               }
             }
             const isNewRun = pending.runId !== waitingRunId;
@@ -280,10 +289,14 @@ export class T3ThreadWatcher {
               pending.confirmed = [];
             }
             // One whose item is no longer shown ended with its run, or as the count says.
-            const waiting = pendingCount - requestIds.length;
+            if (isNewRun)
+              for (const [itemId, { hasRun }] of approvals)
+                if (hasRun && !shown.has(itemId)) approvals.delete(itemId);
+            const counted = pendingCount - requestIds.length;
+            const known = approvals.size + pending.confirmed.length;
+            const waiting = Math.max(counted, Math.min(counted + uncounted, known));
             for (const itemId of approvals.keys())
-              if (!shown.has(itemId) && (isNewRun || approvals.size > waiting))
-                approvals.delete(itemId);
+              if (!shown.has(itemId) && approvals.size > waiting) approvals.delete(itemId);
             // T3 never lists an approval. A question can be counted a moment before it is listed,
             // so what is neither is taken for an approval only at the second look.
             const unlisted = Math.max(0, waiting - approvals.size);
@@ -321,7 +334,8 @@ export class T3ThreadWatcher {
               });
               if (ev) newlyEmitted.push(ev);
             }
-            for (const eventId of [...approvals.values(), ...pending.confirmed]) {
+            const openApprovals = [...approvals.values()].map(({ eventId }) => eventId);
+            for (const eventId of [...openApprovals, ...pending.confirmed]) {
               if (!isEntryActive(entry)) break;
               const ev = await this.recordIfNew(entry, eventId, {
                 title: displayTitle,
