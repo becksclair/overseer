@@ -49,7 +49,7 @@ const CASES: Record<string, Case[]> = {
     owner,
     tool: "plugin_action",
     proposed: actionToJudge(
-      { plugin: call.plugin, tool: call.tool, worker_fills: lookedUp },
+      { plugin: call.plugin, tool: call.tool, arguments: {}, worker_fills: lookedUp },
       call.arguments,
       ASKED_ACTION_NOW,
     ),

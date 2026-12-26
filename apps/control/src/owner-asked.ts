@@ -300,8 +300,18 @@ type ActionMatch = {
 
 const isSet = (value: unknown) => value !== undefined && value !== null;
 
+/** What a statement says of a call. An empty argument says nothing. */
+export const statedValues = ({ arguments: args }: Pick<StatedAction, "arguments">) =>
+  Object.fromEntries(Object.entries(args).filter(([, value]) => isSet(value)));
+
+const saysTheSame = (one: StatedAction, other: StatedAction) =>
+  isDeepStrictEqual(statedValues(one), statedValues(other));
+
 /** What the worker is to fill in. A value that was stated stays as it is. */
-const leftOpen = ({ worker_fills, arguments: args }: StatedAction) =>
+const leftOpen = ({
+  worker_fills,
+  arguments: args,
+}: Pick<StatedAction, "worker_fills" | "arguments">) =>
   worker_fills.filter((name) => !isSet(args[name]));
 
 /** What the owner has to see about a stated call, whoever asked for it. */
@@ -315,10 +325,10 @@ function riskOf({ destroys, pays, reaches_others }: StatedAction): string | unde
  * Whether one statement says more about a call than another that says the same about the rest of it.
  */
 const saysMore = (one: StatedAction, other: StatedAction) => {
-  const [more, less] = [one, other].map(({ arguments: args }) => Object.entries(args));
+  const [more, less] = [statedValues(one), Object.entries(statedValues(other))];
   return (
-    more!.length > less!.length &&
-    less!.every(([name, value]) => isDeepStrictEqual(one.arguments[name], value))
+    Object.keys(more).length > less.length &&
+    less.every(([name, value]) => isDeepStrictEqual(more[name], value))
   );
 };
 
@@ -333,8 +343,9 @@ function differsFrom(stated: StatedAction, args: Record<string, unknown>): strin
       !isDeepStrictEqual(value, stated.arguments[name])
     )
       return `${quotedLabel(name)} is not what you asked for.`;
-  const given = Object.keys(stated.arguments).filter((name) => isSet(stated.arguments[name]));
-  const missing = [...given, ...open].find((name) => !isSet(args[name]));
+  const missing = [...Object.keys(statedValues(stated)), ...open].find(
+    (name) => !isSet(args[name]),
+  );
   if (missing) return `${quotedLabel(missing)} is missing.`;
 }
 
@@ -371,21 +382,16 @@ function timesIn(value: unknown, timeZone: string | undefined, path = ""): [stri
  * out which day "Thursday" was.
  */
 export const actionToJudge = (
-  {
-    plugin,
-    server,
-    tool,
-    worker_fills,
-  }: Pick<StatedAction, "plugin" | "server" | "tool" | "worker_fills">,
+  stated: Pick<StatedAction, "plugin" | "server" | "tool" | "arguments" | "worker_fills">,
   args: Record<string, unknown>,
   { now, timeZone }: { now: number; timeZone?: string | undefined },
 ) => ({
   now: new Date(now).toLocaleString("en-US", { dateStyle: "full", timeStyle: "short", timeZone }),
-  plugin,
-  ...(server && { server }),
-  tool,
+  plugin: stated.plugin,
+  ...(stated.server && { server: stated.server }),
+  tool: stated.tool,
   arguments: args,
-  looked_up: worker_fills.filter((name) => isSet(args[name])),
+  looked_up: leftOpen(stated).filter((name) => isSet(args[name])),
   times: Object.fromEntries(timesIn(args, timeZone)),
 });
 
@@ -519,7 +525,7 @@ export class AskedByOwner {
     const closest = possible.filter((one) => !possible.some((other) => saysMore(other, one)));
     const of: StatedTimes[] = [];
     for (const asked of closest) {
-      const same = of.find((one) => isDeepStrictEqual(one.asked.arguments, asked.arguments));
+      const same = of.find((one) => saysTheSame(one.asked, asked));
       if (same) same.times++;
       else of.push({ asked, times: 1 });
     }
@@ -538,7 +544,9 @@ export class AskedByOwner {
           .map((name) => ({ other, isTime: ISO_TIME.test(String(args[name])) })),
       );
     // Two things can be at the same time. That says nothing of who gets to see them.
-    const risky = closest.find(riskOf) ?? shared.find(({ isTime }) => !isTime)?.other;
+    const risky =
+      all.find((other) => riskOf(other) && closest.some((one) => saysTheSame(one, other))) ??
+      shared.find(({ isTime }) => !isTime)?.other;
     const differs =
       (risky && riskOf(risky)) ??
       (others.length

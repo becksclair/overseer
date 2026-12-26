@@ -2535,6 +2535,38 @@ test.each(["approve", "deny"] as const)(
   },
 );
 
+test.each(["destroys", "pays", "reaches_others"] as const)(
+  "an empty argument says nothing more about a call that %s",
+  async (risk) => {
+    const reason = { destroys: "for good", pays: "cost money", reaches_others: "other people" };
+    const empty = { arguments: { ...EVENT, guests: null } };
+    const risky = { [risk]: true };
+    for (const stated of [event(empty, risky), event(risky, empty)])
+      for (const script of [adds(), adds({ guests: null })]) {
+        const at = await owner();
+        at.state.script = script;
+        expect((await at.refusedOnCard(stated)).reason).toContain(reason[risk]);
+        expect(at.chat.calendar).toEqual([]);
+      }
+  },
+);
+
+test("an action stated again with an empty argument is still the same one", async () => {
+  const empty = { arguments: { ...EVENT, guests: null } };
+  const once = await owner();
+  once.state.script = adds();
+  await once.goes(event());
+  once.state.script = adds({ calendar: "work" });
+  const again = await once.refusedOnCard(event(empty));
+  expect(again.reason).toContain("done or tried once already");
+  expect(once.chat.calendar).toEqual([ADDED]);
+
+  const twice = await owner("Put the dentist into both my calendars, Tuesday at ten");
+  twice.state.script = `${adds()} ${adds({ calendar: "work" })}`;
+  await twice.goes(event({}, empty));
+  expect(twice.chat.calendar).toEqual([ADDED, ADDED.replace("own", "work")]);
+});
+
 test("a statement that fits two ways is not settled by their order", async () => {
   const [byTitle, byStart] = [
     { arguments: { title: EVENT.title }, worker_fills: ["calendar", "start"] },
@@ -2810,7 +2842,13 @@ test("the check reads the dates of a call in the owner's own time", () => {
     title: "2026",
     code: "2026-13-45",
   };
-  const stated = { plugin: "chat", tool: "create_event", worker_fills: ["day", "room"] };
+  const stated = {
+    plugin: "chat",
+    tool: "create_event",
+    // The owner gave the title themselves, whatever the worker was told to fill in.
+    arguments: { title: "2026", day: null },
+    worker_fills: ["day", "room", "title"],
+  };
   expect(actionToJudge(stated, args, at)).toEqual({
     plugin: "chat",
     tool: "create_event",

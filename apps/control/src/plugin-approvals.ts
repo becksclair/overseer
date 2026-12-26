@@ -33,6 +33,7 @@ import {
   type AskedDoubt,
   type OwnerAsked,
   type StatedMessage,
+  statedValues,
 } from "./owner-asked.ts";
 import type { FactReach } from "@overseer/provider-openai";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
@@ -1111,8 +1112,14 @@ export class PluginApprovals {
       const action = message
         ? undefined
         : asked?.matchAction({ plugin, server, tool: tool.name, isOneOfSeveral }, toolArgs);
-      const actionKey = ({ asked: { arguments: args } }: { asked: StatedAction }) =>
-        fingerprint({ request: scope.taskId, plugin, server, tool: tool.name, stated: args });
+      const actionKey = ({ asked: one }: { asked: StatedAction }) =>
+        fingerprint({
+          request: scope.taskId,
+          plugin,
+          server,
+          tool: tool.name,
+          stated: statedValues(one),
+        });
       /** What the owner asked for once is done once in a request, whatever a worker fills in. */
       const claims = (action?.of ?? []).map((one) =>
         Array.from({ length: one.times }, (_, nth) => ({
