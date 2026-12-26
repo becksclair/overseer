@@ -511,9 +511,13 @@ test("another device hears of several checks at once, and of every approval", as
       at.onPhone.elsewhere(at.onPhone.approval(card));
       await until(() => at.received.length > sent);
       at.write(`next-${n}`, "Never mind");
+      // The check has let go by then, whatever comes first on a slow machine.
+      expect(await at.ends(`next-${n}`)).toBe("completed");
       answer();
-    } else at.write(`next-${n}`, "Never mind");
-    expect(await at.ends(`next-${n}`)).toBe("completed");
+    } else {
+      at.write(`next-${n}`, "Never mind");
+      expect(await at.ends(`next-${n}`)).toBe("completed");
+    }
   }
   at.write("late", "Hello", "pocket");
   expect(await at.ends("late")).toBe("completed");
