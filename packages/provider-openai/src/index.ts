@@ -7721,18 +7721,18 @@ export class OpenAiLiveGateway {
       answer(stopUnclear, [delegationId, ...folded]);
       return true;
     }
-    const here = stops.filter(({ isElsewhere }) => !isElsewhere);
-    if (here.length < stops.length) {
-      const isOnly = !here.length;
+    const reached = stops.filter(({ isOutOfReach }) => !isOutOfReach);
+    if (reached.length < stops.length) {
+      const isOnly = !reached.length;
       if (isOnly) this.recordRoute(turn, "STOP_ELSEWHERE", "withheld");
-      const canCancelThere = stops.every(({ isElsewhere, by }) => !isElsewhere || !by);
+      const canCancelThere = stops.every(({ isOutOfReach, by }) => !isOutOfReach || !by);
       answer(stopElsewhere(canCancelThere), isOnly ? [delegationId, ...folded] : []);
       if (isOnly) return true;
     }
     // Work on the Mac has a way of its own to stop.
     const isOnMac = ({ isCalls }: Job) => !!call.desktopWork && !!isCalls;
-    const jobs = here.filter((job) => !isOnMac(job));
-    const isAll = jobs.length === here.length;
+    const jobs = reached.filter((job) => !isOnMac(job));
+    const isAll = jobs.length === reached.length;
     if (isAll) for (const id of folded) this.fold(call, id);
     if (jobs.length) call.claimed.add(turn);
     await Promise.all(
@@ -11422,7 +11422,7 @@ export class OpenAiLiveGateway {
       output.status === "cancellation_requested" ||
       output.status === "cancellation_settled" ||
       output.status === "cancellation_refused" ||
-      output.status === "helper_stopped"
+      output.status === "stopped"
     )
       deliver("conclude", prompts.acknowledged[output.status]);
     else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
@@ -12201,16 +12201,14 @@ export class OpenAiLiveGateway {
           (intent === "unsure" && isPlaced(turn))
         )
           drop();
-        else if (
-          intent === "cancel" &&
-          (turn.stops === "unclear" ||
-            (Array.isArray(turn.stops) && turn.stops.some(({ isElsewhere }) => isElsewhere)))
-        )
-          drop();
+        else if (intent === "cancel" && turn.stops === "unclear") drop();
         else if (intent === "cancel" && Array.isArray(turn.stops)) {
+          const reached = turn.stops.filter(({ isOutOfReach }) => !isOutOfReach);
+          if (reached.length < turn.stops.length) drop();
+          if (!reached.length) continue;
           this.promoteNonVisualTurn(call, turn);
           this.recordRoute(turn, "cancel_operator_task", "after_hang_up");
-          for (const { id: taskId } of turn.stops)
+          for (const { id: taskId } of reached)
             await send({ name: "cancel_operator_task", instruction: text, taskId });
         } else if (intent === "cancel") {
           const retracted = asked !== undefined;

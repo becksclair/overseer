@@ -42,9 +42,10 @@ const FERRY: OpenWork = {
   what: "Find the ferry",
   state: "running",
   askedOn: { kind: "desktop" },
-  job: { id: "ferry", request: "Find the ferry", isElsewhere: true },
+  job: { id: "ferry", request: "Find the ferry", askedOn: { kind: "desktop" } },
   sources: [],
 };
+const FAR: OpenWork = { ...FERRY, job: { ...FERRY.job!, isOutOfReach: true } };
 
 type Verdict = [choice: string, confidence?: number];
 type Verdicts = { intent: Verdict; stops?: Verdict; called_off?: Verdict };
@@ -201,11 +202,43 @@ describe("with two at work, a stop", () => {
 });
 
 describe("of a job of another device", () => {
+  test("it is stopped like any other, and the judge is told of the device", async () => {
+    const c = await call([FERNS, FERRY]);
+    await c.hears("Forget the ferry.", { intent: ["cancel"], stops: ["job_2"] }, "item");
+    expect(c.stopped()).toEqual(["ferry"]);
+    expect(c.asked.at(-1)!.input).toContain("(asked for on the user's computer)");
+  });
+
+  test("a phone is told apart by its name", async () => {
+    const askedOn = { kind: "phone", name: "Pocket" } as const;
+    const c = await call([FERNS, { ...FERRY, askedOn, job: { ...FERRY.job!, askedOn } }]);
+    await c.hears("Thanks.", { intent: ["none"], stops: ["nothing"] });
+    expect(c.asked.at(-1)!.input).toContain(String.raw`(asked for on the user's phone \"Pocket\")`);
+  });
+
+  test("a doubt stops nothing, also with nothing else at work", async () => {
+    const c = await call([FERRY]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1", 0.4] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+  });
+
+  test("a stop said as they hang up reaches it, and what is not in reach is reported", async () => {
+    const c = await call([FERRY, { ...FAR, job: { ...FAR.job!, id: "far" } }]);
+    c.say("Stop everything.", { intent: ["cancel"], stops: ["all"] });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.stopped()).toEqual(["ferry"]);
+    expect(c.dropped).toEqual(["Stop everything."]);
+  });
+});
+
+describe("of a job of another device that is not in reach", () => {
   test.each([
     ["she hands it over", "item"],
     ["she does not", undefined],
   ])("a stop sends nothing, and she is to say that and where, if %s", async (_, handoff) => {
-    const c = await call([FERNS, FERRY]);
+    const c = await call([FERNS, FAR]);
     await c.hears("Forget the ferry.", { intent: ["cancel"], stops: ["job_2"] }, handoff);
     expect(c.calls).toEqual([]);
     const [note, ...more] = c.given(handoff);
@@ -215,21 +248,21 @@ describe("of a job of another device", () => {
   });
 
   test("and one of this call, a stop reaches this one, and she says that the other goes on", async () => {
-    const c = await call([FERNS, FERRY]);
+    const c = await call([FERNS, FAR]);
     await c.hears("Stop everything.", { intent: ["cancel"], stops: ["all"] }, "item");
     expect(c.stopped()).toEqual(["ferns"]);
     expect(c.given()[0]).toContain(stopElsewhere(true));
   });
 
   test("with nothing else at work, a stop is no more than that", async () => {
-    const c = await call([FERRY]);
+    const c = await call([FAR]);
     await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1"] }, "item");
     expect(c.calls).toEqual([]);
     expect(c.given("item")[0]).toContain(stopElsewhere(true));
   });
 
   test("she names no Cancel for a helper, as the app has none", async () => {
-    const helper = { ...HELPER.job!, isElsewhere: true as const };
+    const helper = { ...HELPER.job!, isOutOfReach: true as const };
     const c = await call([{ ...HELPER, askedOn: {}, job: helper }]);
     await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1"] }, "item");
     expect(c.given("item")[0]).toContain(stopElsewhere(false));
@@ -237,7 +270,7 @@ describe("of a job of another device", () => {
   });
 
   test("a stop said as they hang up is reported as not done", async () => {
-    const c = await call([FERNS, FERRY]);
+    const c = await call([FERNS, FAR]);
     c.say("Forget the ferry.", { intent: ["cancel"], stops: ["job_2"] });
     c.gateway.closeCall("session", { hungUp: true });
     await Bun.sleep(4_000);

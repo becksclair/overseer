@@ -57,7 +57,7 @@ export type AcknowledgedStatus =
   | "cancellation_settled"
   | "cancellation_refused"
   /** A helper that had outlived its request. It is not at work any more. */
-  | "helper_stopped";
+  | "stopped";
 
 export type WaitingStatus = "offered" | "queued";
 
@@ -239,7 +239,7 @@ export type OpenAiLivePrompts = {
   readonly offerUnclear: string;
   /** She wants something stopped, and several things run. Followed by what is open. */
   readonly stopUnclear: string;
-  /** What she wants stopped was asked for on another device. Followed by what is open. */
+  /** What she wants stopped is not in reach of the call. Followed by what is open. */
   readonly stopElsewhere: (canCancelThere: boolean) => string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
   readonly notWork: string;
@@ -621,7 +621,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "The work she asked you to cancel has already ended. How it ended is told to you separately, and that is the whole answer. No separate reply.",
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
-    helper_stopped: "The helper she meant has stopped. What it had already done stays done.",
+    stopped: "What she meant has stopped. What it had already done stays done.",
   },
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",

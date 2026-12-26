@@ -8502,6 +8502,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Whether the owner is in a part of their one conversation, also one that has left memory. */
   const isOwnersPart = (sessionId: string) =>
     ledger.conversation.has(sessionId) && isOwnerThere(sessionId);
+  /** Whether a call in this session can stop what the owner asked for in the other one. */
+  const canStopIn = (voiceSessionId: string, sessionId: string) =>
+    isOwnersPart(voiceSessionId) && isOwnersPart(sessionId);
+  /**
+   * What the owner asked for on another device, at work or held, if this call can stop it. The phone
+   * line leaves the conversation for good, so nothing that a caller asked for is among it.
+   */
+  const taskElsewhere = (voiceSessionId: string, taskId: string | undefined) =>
+    [...allLines.flatMap(({ slot }) => slot.task ?? []), ...ledger.queuedTaskDispatches()].find(
+      (task) =>
+        task.taskId === taskId &&
+        task.sessionId !== voiceSessionId &&
+        canStopIn(voiceSessionId, task.sessionId),
+    );
   /**
    * The calls that hear of a card: that of its own session first, and those that the owner is on
    * elsewhere if every device may show it. One that has had word of it is told how it goes on,
@@ -12704,7 +12718,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   // A question outlives a restart, also on the devices that did not ask it.
   for (const { slot } of allLines) if (slot.task) service.cardsMoved(slot.task.sessionId);
 
-  /** Commit and dispatch a control command the user gave by voice for the active task. */
+  /**
+   * Commit and dispatch a control command the user gave by voice for a task. One of another device
+   * takes it as it takes an answer from there, whatever has connected to its session since.
+   */
   const commitVoiceControl = async (
     call: Pick<FunctionCall, "voiceSessionId">,
     connectionEpoch: number,
@@ -12714,11 +12731,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       | { type: "QuestionRespond"; payload: { questionId: string; answers: string[][] } },
   ): Promise<OperatorResult["kind"] | undefined> => {
     const commandId = crypto.randomUUID();
+    const isElsewhere = task.sessionId !== call.voiceSessionId;
     const command = {
       protocolVersion: 1,
-      sessionId: call.voiceSessionId,
+      sessionId: task.sessionId,
       provider: "openai",
-      connectionEpoch,
+      connectionEpoch: isElsewhere ? task.connectionEpoch : connectionEpoch,
       eventId: crypto.randomUUID(),
       commandId,
       taskId: task.taskId,
@@ -12727,7 +12745,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       createdAt: new Date().toISOString(),
       ...control,
     } as CommandEnvelope;
-    ledger.commitCommand(command, (asked) => decide(asked), service.publish);
+    ledger.commitCommand(command, (asked) => decide(asked), service.publish, undefined, undefined, {
+      isElsewhere,
+    });
     const pending = ledger.pendingOperatorAction(commandId);
     if (!pending) throw new Error(`Missing operator action ${commandId}`);
     return dispatchControl(pending);
@@ -14972,25 +14992,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return;
       }
       // A cancel of the held request names it: it may have started, or another held one may run.
-      const task =
-        meantTask(call.voiceSessionId, call.taskId) ?? queuedTask(call.voiceSessionId, call.taskId);
+      const here = [call.voiceSessionId, call.taskId] as const;
+      const task = meantTask(...here) ?? queuedTask(...here) ?? taskElsewhere(...here);
+      const answered = (status: AcknowledgementFailed["status"]) =>
+        delivered(status, () =>
+          options.openAiRealtime!.sendFunctionOutput({
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            providerCallId: call.providerCallId,
+            output: { status },
+            restsOn: NOTHING,
+          }),
+        );
       // A helper goes on after its request has ended, and then has an ID of its own.
       if (!task && call.taskId !== undefined && isOwnersSession(call.voiceSessionId)) {
-        const hasStopped = await options.brainSubagents?.stop(call.voiceSessionId, call.taskId);
-        if (hasStopped) {
-          await delivered("helper_stopped", () =>
-            options.openAiRealtime!.sendFunctionOutput({
-              voiceSessionId: call.voiceSessionId,
-              providerSessionId: call.providerSessionId,
-              providerCallId: call.providerCallId,
-              output: { status: "helper_stopped" },
-              restsOn: NOTHING,
-            }),
-          );
-          return;
-        }
+        const hasStopped = await options.brainSubagents?.stop(
+          call.taskId,
+          (id) => id === call.voiceSessionId || canStopIn(call.voiceSessionId, id),
+        );
+        if (hasStopped) return answered("stopped");
       }
-      if (!task || !isKnownToCall(task)) throw new Error("No matching active task to cancel");
+      const isElsewhere = task && task.sessionId !== call.voiceSessionId;
+      if (!task || !(isElsewhere || isKnownToCall(task)))
+        throw new Error("No matching active task to cancel");
       const outcome = await commitVoiceControl(call, connection.connectionEpoch, task, {
         type: "TaskCancel",
         payload: { reason: "User explicitly requested cancellation by voice" },
@@ -15003,21 +15027,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         (delegation.callbackState === "eligible" ||
           delegation.callbackState === "sending" ||
           delegation.callbackState === "sent");
-      const status = settled
-        ? "cancellation_settled"
-        : outcome === "rejected"
-          ? "cancellation_refused"
-          : "cancellation_requested";
-      await delivered(status, () =>
-        options.openAiRealtime!.sendFunctionOutput({
-          voiceSessionId: call.voiceSessionId,
-          providerSessionId: call.providerSessionId,
-          providerCallId: call.providerCallId,
-          output: { status },
-          restsOn: NOTHING,
-        }),
+      // No result of what this call did not ask for is told on it.
+      const isToldHere = delegation && !isElsewhere;
+      return answered(
+        settled
+          ? "cancellation_settled"
+          : outcome === "rejected"
+            ? "cancellation_refused"
+            : outcome === "accepted" && !isToldHere
+              ? "stopped"
+              : "cancellation_requested",
       );
-      return;
     }
     if (ownerLockedPhone) {
       throw new Error("Operator delegation is blocked while owner phone authentication is locked");
@@ -15476,6 +15496,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId),
         isHelperAwaitingApproval: (agentId) =>
           options.brainSubagents?.isAwaitingApproval(agentId) === true,
+        canStopIn,
         helpsWith: (agentId) => options.brainSubagents?.requestOf(agentId),
       });
     },

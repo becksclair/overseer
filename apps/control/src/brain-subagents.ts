@@ -1358,11 +1358,14 @@ export class BrainSubagentCoordinator {
     return active.length;
   }
 
-  /** Stops one worker by itself, as its request has ended. Returns whether it was at work. */
-  async stop(voiceSessionId: string, agentId: string): Promise<boolean> {
+  /**
+   * Stops one worker by itself, as its request has ended. `mayStopIn` is asked of its session.
+   * Returns whether it was at work.
+   */
+  async stop(agentId: string, mayStopIn: (voiceSessionId: string) => boolean): Promise<boolean> {
     const live = this.#live.get(agentId);
-    if (live?.voiceSessionId !== voiceSessionId || live.closing || !live.activeRun) return false;
-    await this.#stop(voiceSessionId, [live]);
+    if (!live?.activeRun || live.closing || !mayStopIn(live.voiceSessionId)) return false;
+    await this.#stop(live.voiceSessionId, [live]);
     return true;
   }
 

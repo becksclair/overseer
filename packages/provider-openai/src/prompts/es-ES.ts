@@ -286,7 +286,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "El trabajo que te ha pedido cancelar ya ha terminado. Cómo ha terminado se te comunica aparte, y esa es toda la respuesta. No hace falta una respuesta aparte.",
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
-    helper_stopped: "El ayudante al que se refería ha parado. Lo que ya había hecho, hecho queda.",
+    stopped: "Aquello a lo que se refería ha parado. Lo que ya había hecho, hecho queda.",
   },
   notWork:
     "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",

@@ -1,4 +1,5 @@
 import { DESKTOP_PHRASES, isDesktopPhraseName, type DesktopPhrase } from "./desktop-phrases.ts";
+import type { AskedOn } from "./prompts/open-work.ts";
 import { readMeteredResponse, type UsageObserver, type UsageOwner } from "./request-usage.ts";
 
 /**
@@ -71,8 +72,10 @@ export type Job = {
   isHeld?: true;
   /** The work that a call talks to: what is said to be added goes there. */
   isCalls?: true;
-  /** Asked for on another device. A call can tell of it, and not stop it. */
-  isElsewhere?: true;
+  /** The device that it was asked for on, if that is not the one of the call. */
+  askedOn?: AskedOn;
+  /** A call can tell of it, and not stop it. */
+  isOutOfReach?: true;
 };
 /** The jobs that a turn stops. `unclear` is one that stops something, but not which. */
 export type Stops = readonly Job[] | "unclear" | "nothing";
@@ -321,12 +324,19 @@ const CALLED_OFF: Question = {
 };
 const CALLED_OFF_MIN_CONFIDENCE = 0.3;
 
-const jobText = ({ request, by, isHeld, isElsewhere }: Job) =>
+const deviceText = ({ kind, name }: AskedOn) =>
+  [
+    kind ? `the user's ${kind === "desktop" ? "computer" : kind}` : "another device",
+    name && JSON.stringify(name),
+  ]
+    .filter(Boolean)
+    .join(" ");
+const jobText = ({ request, by, isHeld, askedOn }: Job) =>
   [
     request === undefined ? "Something that is not told here" : JSON.stringify(request),
     by && "(a helper, still at it after the request ended)",
     isHeld && "(held, not started yet)",
-    isElsewhere && "(asked for on another device)",
+    askedOn && `(asked for on ${deviceText(askedOn)})`,
   ]
     .filter(Boolean)
     .join(" ");
@@ -362,7 +372,9 @@ const STOPS = (jobs: readonly Job[]): Question => ({
 });
 const STOPS_MIN_CONFIDENCE = 0.6;
 function stopsOf(jobs: readonly Job[], answer: TurnAnswer | undefined): Stops {
-  if (!answer || (jobs.length > 1 && answer.confidence < STOPS_MIN_CONFIDENCE)) return "unclear";
+  // A stop without more is for what this call asked for, and of that there may be only one.
+  const isPlain = jobs.length === 1 && !jobs[0]!.askedOn;
+  if (!answer || (!isPlain && answer.confidence < STOPS_MIN_CONFIDENCE)) return "unclear";
   if (answer.choice === "nothing" || answer.choice === "unclear") return answer.choice;
   return jobs.filter((_, index) => answer.choice === "all" || answer.choice === `job_${index + 1}`);
 }

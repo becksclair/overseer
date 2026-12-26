@@ -54,6 +54,8 @@ type Options = {
   /** Not of somebody who called here. Their session is the owner's again once they hang up. */
   isOwnersTask: (task: Pick<TaskDispatch, "sessionId" | "commandId">) => boolean;
   isHelperAwaitingApproval: (agentId: string) => boolean;
+  /** Whether a call in this session can stop what was asked for in the other one. */
+  canStopIn: (sessionId: string, otherId: string) => boolean;
   /** The request that a helper is at work for. Undefined if nobody can tell. */
   helpsWith: (agentId: string) => string | undefined;
   /** By the owner's calendar. */
@@ -69,7 +71,7 @@ type Options = {
 export function openWork(sessionId: string, options: Options): OpenWork[] {
   const { ledger, running, conversation, isOwners } = options;
   const { database } = ledger;
-  const works = workOf(sessionId, options, undefined);
+  const works = workOf(sessionId, options);
 
   const isLeg = (id: string) =>
     ledger.conversation.id !== undefined &&
@@ -88,7 +90,8 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
   for (const id of elsewhere) {
     if (isShared && isLeg(id)) {
       const { kind, name } = conversation.devices([id])[0] ?? {};
-      works.push(...workOf(id, options, { ...(kind && { kind }), ...(name && { name }) }));
+      const device = { ...(kind && { kind }), ...(name && { name }) };
+      works.push(...workOf(id, options, device, options.canStopIn(sessionId, id)));
       continue;
     }
     // Sessions that are not of one conversation share nothing, but she must not say that nothing
@@ -99,7 +102,7 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
           askedOn: {},
           state: work.state,
           at: work.at,
-          ...(work.job && { job: { id: work.job.id, isElsewhere: true } }),
+          ...(work.job && { job: { id: work.job.id, askedOn: {}, isOutOfReach: true } }),
           sources: [],
         });
   }
@@ -147,7 +150,12 @@ export function helperNameSources(
 }
 
 /** The same of one session. `askedOn` is its device, unless the call is in this session. */
-function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefined): OpenWork[] {
+function workOf(
+  sessionId: string,
+  options: Options,
+  askedOn?: AskedOn,
+  canStop = true,
+): OpenWork[] {
   const {
     ledger,
     service,
@@ -171,8 +179,14 @@ function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefine
 
   /** On a call of another session it has only the words that the call may have. */
   const jobOf = (id: string, request: string, what: string | undefined, more?: Partial<Job>): Job =>
-    isElsewhere
-      ? { id, ...(what !== undefined && { request: what }), ...more, isElsewhere: true }
+    askedOn
+      ? {
+          id,
+          ...(what !== undefined && { request: what }),
+          ...more,
+          askedOn,
+          ...(!canStop && { isOutOfReach: true }),
+        }
       : { id, request, ...more };
 
   const works: OpenWork[] = [];

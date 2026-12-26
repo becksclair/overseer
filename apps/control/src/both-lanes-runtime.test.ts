@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
-import { task } from "./brain-driver-fixture.ts";
+import { command, task } from "./brain-driver-fixture.ts";
 import { MAC, note, session, working } from "./chat-lane-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import { openCall, toolDefinition } from "./phone-runtime-fixture.ts";
@@ -47,8 +47,10 @@ async function both(options: Parameters<typeof session>[0] = {}) {
   return { ...all, work, open, ends, typeWorking, states };
 }
 
+type Both = Awaited<ReturnType<typeof both>>;
+
 /** A call, and what it can stop: the ID of each by its request or name. */
-async function calling(all: Awaited<ReturnType<typeof both>>) {
+async function calling(all: Both) {
   const { runtime } = all.work;
   const { hangUp } = await all.begin();
   const jobs = () =>
@@ -69,6 +71,41 @@ async function calling(all: Awaited<ReturnType<typeof both>>) {
     delegate: (instruction: string) => send("delegate_to_operator", { instruction }),
     stop: (taskId?: string) => send("cancel_operator_task", { taskId }),
     heard: () => all.realtime.outputs.map(({ output }) => (output as { status: string }).status),
+  };
+}
+
+/** A call on another device, which `begin` opens if it is no plain one. */
+async function callFrom(all: Both, sessionId: string, begin?: (epoch: number) => Promise<void>) {
+  const { runtime } = all.work;
+  const { socket } = await all.work.owner(sessionId, undefined, { conversationCards: 1 });
+  await (begin ? begin(socket.epoch) : openCall(runtime, sessionId, socket.epoch));
+  return {
+    socket,
+    /** Cancel in the app there, on a job of the Mac. */
+    cancelInApp: (commandId: string, taskId: string) =>
+      socket.send({
+        type: "conversation.answer",
+        command: {
+          ...command(MAC, socket.epoch, commandId),
+          source: "desktop",
+          type: "TaskCancel",
+          taskId,
+          payload: {},
+        },
+      }),
+    jobs: () => (runtime.openWork(sessionId) ?? []).flatMap(({ job }) => job ?? []),
+    stop: (taskId: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: sessionId,
+        providerSessionId: `rtc_${sessionId}`,
+        providerCallId: crypto.randomUUID(),
+        name: "cancel_operator_task",
+        taskId,
+      }),
+    heard: () =>
+      all.realtime.outputs
+        .filter(({ voiceSessionId }) => voiceSessionId === sessionId)
+        .map(({ output }) => (output as { status: string }).status),
   };
 }
 
@@ -295,24 +332,117 @@ describe("by voice", () => {
     c.release();
   });
 
-  test("a job of another device is told of, and a stop from here does nothing to it", async () => {
-    const c = await twoJobs();
-    const { socket } = await c.work.owner("kitchen");
-    const told = c.runtime.openWork("kitchen")!.flatMap(({ job }) => job ?? []);
-    expect(told.map(({ id }) => id).toSorted()).toEqual(Object.values(c.jobs()).toSorted());
-    expect(told.every(({ isElsewhere }) => isElsewhere)).toBe(true);
-    await openCall(c.runtime, "kitchen", socket.epoch);
-    for (const { id } of told) {
-      const stop = c.runtime.handleOpenAiFunctionCall({
-        voiceSessionId: "kitchen",
-        providerSessionId: "rtc_kitchen",
-        providerCallId: id,
-        name: "cancel_operator_task",
-        taskId: id,
-      });
-      await expect(stop).rejects.toThrow("No matching active task to cancel");
+  test("a call on another device stops either, and says so once it has stopped", async () => {
+    for (const [request, helper, lane] of [
+      ["Note Ferns", "Ferns", "work"],
+      ["Note Cat", "Cat", "chat"],
+    ] as const) {
+      const c = await twoJobs();
+      const id = c.jobs()[request]!;
+      const from = await callFrom(c, "kitchen");
+      expect(from.jobs().map((job) => [job.id, job.isOutOfReach])).toContainEqual([id, undefined]);
+      const epoch = c.work.ledger.currentSessionConnection(MAC)!.connectionEpoch;
+      await from.stop(id);
+      expect(from.heard()).toEqual(["stopped"]);
+      expect(c.ends()).toEqual(["TaskCancelled"]);
+      expect(c.open()).toEqual({ [lane]: "active" });
+      await until(() => c.states()[helper] === "cancelled");
+      expect(Object.values(c.states()).toSorted()).toEqual(["cancelled", "running"]);
+      // The other device is still connected as it was.
+      expect(c.work.ledger.currentSessionConnection(MAC)!.connectionEpoch).toBe(epoch);
+      c.release();
+      await until(() => c.ends().length === 2);
     }
+  });
+
+  test("a call on another device calls off a message that waits its turn there", async () => {
+    const c = await twoJobs();
+    await (await c.owner()).leave("cactus", "Water the cactus", []);
+    const from = await callFrom(c, "kitchen");
+    const held = from.jobs().filter(({ isHeld }) => isHeld);
+    expect(held).toMatchObject([{ request: "Water the cactus" }]);
+    await from.stop(held[0]!.id);
+    expect(from.heard()).toEqual(["stopped"]);
+    expect(from.jobs().some(({ isHeld }) => isHeld)).toBe(false);
+    expect(Object.values(c.states())).toEqual(["running", "running"]);
+    c.release();
+  });
+
+  test("a call on another device stops a helper that outlived its request", async () => {
+    const all = await both();
+    const release = all.work.holdWorkers();
+    await all.typed("Note the cat", "On it.", [note("Cat")]);
+    const from = await callFrom(all, "kitchen");
+    const [helper] = from.jobs();
+    expect(helper).toMatchObject({ by: "helper", askedOn: {} });
+    await from.stop(helper!.id);
+    expect(from.heard()).toEqual(["stopped"]);
+    expect(all.states()).toEqual({ Cat: "cancelled" });
+    release();
+  });
+
+  test.each([
+    [
+      "with somebody else",
+      async ({ work }: Both, epoch: number) => void (await work.phoneCall("kitchen", epoch)),
+    ],
+    [
+      "outside of the conversation",
+      async ({ work }: Both, epoch: number) => {
+        await openCall(work.runtime, "kitchen", epoch);
+        work.ledger.conversation.leave("kitchen");
+      },
+    ],
+  ])("a call %s stops nothing of it", async (_, begin) => {
+    const c = await twoJobs();
+    const from = await callFrom(c, "kitchen", (epoch) => begin(c, epoch));
+    expect(from.jobs().every(({ isOutOfReach }) => isOutOfReach)).toBe(true);
+    for (const id of Object.values(c.jobs()))
+      await expect(from.stop(id)).rejects.toThrow("No matching active task to cancel");
     expect(c.open()).toEqual({ chat: "active", work: "active" });
+    c.release();
+  });
+
+  test("a request that somebody on the phone made is not theirs to stop from elsewhere", async () => {
+    const all = await both();
+    const { socket } = await all.owner();
+    const hangUp = await all.work.phoneCall(MAC, socket.epoch);
+    all.work.keepBusy();
+    await all.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      providerCallId: "caller",
+      name: "delegate_to_operator",
+      instruction: "Note Cat",
+    });
+    await until(() => all.open().work === "active");
+    await hangUp();
+    // From then on the session is the owner's again.
+    await (await all.begin()).hangUp();
+    const [{ task_id: id }] = all.work.ledger.database
+      .query<{ task_id: string }, []>("SELECT task_id FROM task_dispatches")
+      .all() as [{ task_id: string }];
+    const from = await callFrom(all, "kitchen");
+    await expect(from.stop(id)).rejects.toThrow("No matching active task to cancel");
+    from.cancelInApp("stop", id);
+    await until(() => from.socket.errors.length === 1);
+    expect(all.open()).toEqual({ work: "active" });
+  });
+
+  test("the app on another device can stop one too, and only once", async () => {
+    const c = await twoJobs();
+    const { socket, cancelInApp } = await callFrom(c, "kitchen");
+    const receipts = () => socket.messages.filter(({ type }) => type === "command");
+    const ferns = c.jobs()["Note Ferns"]!;
+    cancelInApp("stop", ferns);
+    await until(() => c.ends().length === 1);
+    cancelInApp("stop", ferns);
+    await until(() => receipts().length === 2);
+    expect(receipts()).toMatchObject([{ duplicate: false }, { duplicate: true }]);
+    expect(c.open()).toEqual({ work: "active" });
+    cancelInApp("nothing", "task-nobody-knows");
+    await until(() => socket.errors.length === 1);
+    expect(c.open()).toEqual({ work: "active" });
     c.release();
   });
 
@@ -326,7 +456,7 @@ describe("by voice", () => {
     expect(Object.keys(jobs()).toSorted()).toEqual(["Cat", "Note Ferns"]);
 
     await stop(jobs().Cat);
-    expect(heard()).toEqual(["helper_stopped"]);
+    expect(heard()).toEqual(["stopped"]);
     expect(all.states()).toEqual({ Cat: "cancelled", Ferns: "running" });
     expect(all.open()).toEqual({ chat: "active" });
     release();

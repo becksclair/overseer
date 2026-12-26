@@ -2466,8 +2466,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       } satisfies ConversationCardsMessage),
     );
   /**
-   * The owner answers a card of another part of their conversation on this device. What the device
-   * may do is asked now, because it can have been revoked since the card was shown to it.
+   * The owner answers a card of another part of their conversation on this device, or stops what
+   * they asked for there. What the device may do is asked now, because it can have been revoked since
+   * that was shown to it.
    */
   async function answerElsewhere(
     socket: ServerWebSocket<SocketData>,
@@ -2483,11 +2484,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
         : undefined;
     };
     const reader = device();
-    if (!ownerCards || !reader || cardId === undefined || command.source !== socket.data.owner)
-      throw new Error("This device cannot answer that card");
+    const isStop = command.type === "TaskCancel";
+    if (
+      !ownerCards ||
+      !reader ||
+      (cardId === undefined && !isStop) ||
+      command.source !== socket.data.owner
+    )
+      throw new Error(`This device cannot ${isStop ? "stop that" : "answer that card"}`);
 
     const receipt = ledger.commandResult(command);
     if (receipt) return sendReceipt(socket, command, { duplicate: true, outcome: receipt.outcome });
+    if (cardId === undefined) {
+      if (lookup) throw new Error("No committed receipt yet. Check the thread before retrying.");
+      return sendReceipt(socket, command, answerOperator(command, socket.data));
+    }
     const seen = ownerCards.find(reader, sessionId, cardId);
     if (!seen || lookup) {
       const decision = seen ? undefined : ownerCards.decision(sessionId, cardId);

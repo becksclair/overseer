@@ -79,9 +79,9 @@ const asRunning = ({ taskId, askedAt }: { taskId: string; askedAt: number }) => 
   sources: [],
 });
 
-/** Another session has it, and this call may not know its words. */
+/** A session outside of the conversation has it, so this call may not know its words or stop it. */
 const unnamed = (id: string) => ({
-  job: { id, isElsewhere: true as const },
+  job: { id, askedOn: {}, isOutOfReach: true as const },
   sources: [],
   askedOn: {},
 });
@@ -140,7 +140,11 @@ describe("what is open for the owner", () => {
         askedOn: { kind: "desktop" },
       });
       // A call there can be told of it, and it is not what that call talks to.
-      expect(running!.job).toEqual({ id: c.taskId, request: REQUEST, isElsewhere: true });
+      expect(running!.job).toEqual({
+        id: c.taskId,
+        request: REQUEST,
+        askedOn: { kind: "desktop" },
+      });
       expect(held).toMatchObject({ what: "Find the ferry", state: "held" });
       expect(rest).toEqual([]);
       await c.asks();
@@ -163,7 +167,13 @@ describe("what is open for the owner", () => {
       c.ledger.conversation.withhold(SESSION);
       expect(c.works()[0]!.what).toBeUndefined();
       expect(c.elsewhere()).toEqual([
-        { ...unnamed(c.taskId), state: "running", at: c.askedAt, askedOn: { kind: "desktop" } },
+        {
+          state: "running",
+          at: c.askedAt,
+          askedOn: { kind: "desktop" },
+          job: { id: c.taskId, askedOn: { kind: "desktop" } },
+          sources: [],
+        },
       ]);
     } finally {
       await c.close();
