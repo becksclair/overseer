@@ -3773,7 +3773,12 @@ export class OutboundErrandOrchestrator {
     originatingSessionId: string,
     rawInput: PlaceOutboundPhoneErrandInput,
     signal?: AbortSignal,
-    options?: { canCommit?: () => boolean; rehearsal?: { onDispatch: () => void } },
+    options?: {
+      canCommit?: () => boolean;
+      /** Told just before the call is placed or promised. Returns why it must not be, if so. */
+      claim?: (call: { errandId: string; phoneNumber: string }) => string | undefined;
+      rehearsal?: { onDispatch: () => void };
+    },
   ): Promise<
     | {
         status: "dialing";
@@ -4341,6 +4346,8 @@ export class OutboundErrandOrchestrator {
         reason:
           "The private plan changed during research. Reassess the objective and dependencies.",
       };
+    const claimed = options?.claim?.({ errandId, phoneNumber: brief.phoneNumber });
+    if (claimed) return { status: "unavailable", errandId, reason: claimed, brief };
     // Respect configured business-hours window before dialing!
     const nowDate = this.#now();
     const nowIso = nowDate.toISOString();
@@ -6142,7 +6149,11 @@ export class OutboundErrandOrchestrator {
     sessionId: string;
     isCurrent: () => boolean;
     getPolicyContext: () => ExternalPhonePolicyContext;
+    /** Whether Overseer asks for the rest of the request, which may repeat a call it placed. */
+    isFollowUp?: () => boolean;
   }): OperatorToolBinding {
+    /** The calls of this request that were placed or promised. */
+    let placed: { errandId: string; phoneNumber: string }[] = [];
     const stale = { kind: "denied", reason: "Outbound errand tool is no longer active." } as const;
     const ownerOnlyDenied = {
       kind: "denied",
@@ -6188,7 +6199,16 @@ export class OutboundErrandOrchestrator {
 
         const result = await this.executeOutboundErrand(input.sessionId, parsed.data, signal, {
           canCommit: () => current() && isOwnerAuthorized(),
+          claim({ errandId, phoneNumber }) {
+            const earlier = placed.find((one) => one.phoneNumber === phoneNumber);
+            if (earlier && input.isFollowUp?.())
+              return `No second call was placed. This request already has the errand ${earlier.errandId} for ${phoneNumber}.`;
+            placed.push({ errandId, phoneNumber });
+          },
         });
+        // One that is still pending may have been dialed although the phone did not answer in time.
+        if (result.status === "unavailable" && !this.#pendingByErrandId.has(result.errandId))
+          placed = placed.filter(({ errandId }) => errandId !== result.errandId);
         if (!current()) return stale;
         if (!isOwnerAuthorized()) return ownerOnlyDenied;
         if (result.status === "aborted") return stale;
@@ -8112,6 +8132,7 @@ export type OutboundErrandToolBindingFactory = (input: {
   sessionId: string;
   isCurrent: () => boolean;
   getPolicyContext: () => ExternalPhonePolicyContext;
+  isFollowUp?: () => boolean;
 }) => OperatorToolBinding;
 
 export function assertOutboundErrandOwnerTier(trustTier: TrustTier): boolean {

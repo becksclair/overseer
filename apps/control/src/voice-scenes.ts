@@ -75,7 +75,7 @@ export function authorizeSceneTools(
   taskId?: string,
 ): PortableMcpCallAuthorization {
   let attemptedSteer: number | undefined;
-  return async (call) => {
+  const authorize: PortableMcpCallAuthorization = async (call) => {
     if (call.plugin === target.plugin && call.server === target.server) {
       const { tool, arguments: args } = call;
       if (tool.name === "present") {
@@ -110,6 +110,7 @@ export function authorizeSceneTools(
     }
     return approve(call);
   };
+  return Object.assign(authorize, { mayRepeat: approve.mayRepeat });
 }
 
 export class VoiceScenes {

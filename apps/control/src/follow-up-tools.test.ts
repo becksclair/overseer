@@ -1,0 +1,343 @@
+/**
+ * The part of a request that its first run left out, or that failed, is finished by a follow-up on
+ * the same thread. It has the tools of the request, for as long as the request had them, and does
+ * nothing a second time. Real sockets against the real daemon, with scripted models and a made-up
+ * plugin that counts what reached it.
+ */
+import { describe, expect, test } from "bun:test";
+import type { DraftMessage } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import {
+  connect,
+  enrollPhone,
+  onCleanup,
+  outcomes,
+  reset,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { cardScreen } from "./card-screen-fixture.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
+import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const FILE = Buffer.from("Menu").toString("base64");
+const CARDS = {
+  actionApprovalCards: 1,
+  pluginApprovalCards: 1,
+  messageApprovalCards: 1,
+  draftCards: 1,
+  reminderCreateCards: 1,
+  conversationCards: 1,
+};
+/** How the first run ends: with an answer that leaves a part out, or with an error. */
+const ENDS = [
+  ["left a part out", "answers"],
+  ["failed", "fails"],
+] as const;
+const tulips = {
+  title: "Water the tulips",
+  dueAt: "2099-01-03T18:00:00+01:00",
+  timezone: "Europe/Madrid",
+};
+const onCall = { settledBy: "at six in the evening", asksFor: "new" };
+const LIST: Call = ["list_reminders"];
+const codingJob = (words: string): Call => ["delegate_coding", { task: words }];
+/** Waits for the worker that the request names. */
+const waits: Step = (request) => [
+  "wait_agent",
+  { targets: [/agentId\W+([\w-]+)/u.exec(request)![1]] },
+];
+
+async function conversation() {
+  const sentDrafts: DraftMessage[] = [];
+  const jobs: string[] = [];
+  const verdicts: ("partial" | "complete")[] = [];
+  const work = await startTypedWork((ledger) => ({
+    codingWorkers: codingLane(ledger, jobs),
+    revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+    judgeReply: async () => verdicts.shift() ?? "complete",
+    draftTransport: {
+      channel: "Post",
+      async send(draft) {
+        sentDrafts.push(draft);
+        return { status: "sent", messageRef: `post-${sentDrafts.length}` };
+      },
+    },
+  }));
+  const { ledger, runtime } = work;
+  enrollPhone(ledger, "phone");
+  const desk = await work.owner("mac", undefined, CARDS);
+  const pocket = await work.owner("pocket", "phone", CARDS);
+  const { epoch } = desk.socket;
+  const screen = cardScreen(pocket.socket, "pocket", "android");
+  const ended = () => [...outcomes(ledger, "mac"), ...outcomes(ledger, "pocket")].length;
+  let [asked, before] = [0, 0];
+
+  return {
+    ...work,
+    desk,
+    pocket,
+    epoch,
+    jobs,
+    sentDrafts,
+    screen,
+    /** Approves every card of the Mac on the phone as soon as it shows, and returns their number. */
+    approveEach() {
+      const approved = new Set<string>();
+      const timer = setInterval(() => {
+        const card = screen.shown().open.find(({ cardId }) => !approved.has(cardId));
+        if (!card) return;
+        approved.add(card.cardId);
+        const { draftId, revision, revisionHash } = card.card as Record<string, unknown>;
+        const draft = { draftId, revision, revisionHash, action: "send" };
+        screen.elsewhere(
+          card.kind === "draft"
+            ? screen.respond(card, "DraftRespond", draft, "send")
+            : screen.approval(card),
+        );
+      }, 5);
+      onCleanup(() => clearInterval(timer));
+      return () => approved.size;
+    },
+    startCall: () => openCall(runtime, "mac", epoch, { sessionChannel: "standard" }),
+    /** Asks for something of which the first run does `first`, and the follow-up `then`. */
+    async ask(
+      ending: "answers" | "fails",
+      first: Step[],
+      then: Step[],
+      from: "typed" | "spoken" | "phone" = "typed",
+    ) {
+      [asked, before] = [work.requests.length, ended()];
+      if (ending === "answers") verdicts.push("partial");
+      work.follow([...first, ending, ...then]);
+      const instruction = "Do both things";
+      if (from === "spoken")
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "mac",
+          providerSessionId: "rtc_mac",
+          providerCallId: "ask",
+          name: "delegate_to_operator",
+          instruction,
+        });
+      else if (from === "phone")
+        pocket.socket.send({
+          ...task("pocket", pocket.socket.epoch, "ask", instruction),
+          source: "android",
+        });
+      else desk.socket.send(task("mac", epoch, "ask", instruction));
+    },
+    /** What the model was asked for this request, once it is over. */
+    async over() {
+      await until(
+        () => ended() > before || work.state("ask") === "cancelled",
+        "the end of the request",
+      );
+      return work.requests.slice(asked);
+    },
+    /** A file that the owner gave her earlier, which a message can carry. */
+    async menu() {
+      const id = await desk.upload("menu.txt", "Menu");
+      await desk.say("keep", "Keep the menu for later", [id], []);
+      return `overseer-file:${id}`;
+    },
+    saveTulips: () =>
+      ledger.reminders.saveOnce(
+        {
+          title: tulips.title,
+          runAt: Date.parse(tulips.dueAt),
+          timezone: tulips.timezone,
+          requestId: "earlier",
+        },
+        Date.now(),
+      ),
+    titles: () => ledger.reminders.scheduled().map(({ title }) => title),
+  };
+}
+
+describe.each(ENDS)("a first run that %s", (_, ending) => {
+  test.each(["typed", "spoken", "phone"] as const)(
+    "is finished with the tools of the request (%s)",
+    async (from) => {
+      const at = await conversation();
+      if (from === "spoken") await at.startCall();
+      at.saveTulips();
+      await at.ask(ending, [], [LIST], from);
+      const [first, followUp, answer] = await at.over();
+      expect(first!.tools).toContain("list_reminders");
+      expect(followUp!.tools).toEqual(first!.tools);
+      expect(answer!.text).toContain("Water the tulips");
+    },
+  );
+
+  // She answered while the worker that wrote to Amparo still ran, and then had nothing to ask it with.
+  test("still gets the result of the worker it started", async () => {
+    const at = await conversation();
+    await at.startCall();
+    const [name, args] = send("Amparo", await at.menu());
+    await at.ask(ending, [[name, { ...args, wait: false }]], [waits], "spoken");
+    at.approveEach();
+    const requests = await at.over();
+    expect(requests.at(-1)!.text).toContain("Amparo");
+    expect(requests.at(-1)!.text).toContain("completed");
+    expect(at.received).toEqual([FILE]);
+  });
+
+  describe("does not do again", () => {
+    test("a send that the owner approved", async () => {
+      const at = await conversation();
+      const sends = send("Ana", await at.menu());
+      const approved = at.approveEach();
+      await at.ask(ending, [sends], [sends]);
+      const requests = await at.over();
+      expect(requests.at(-1)!.text).toContain("already");
+      expect(at.received).toEqual([FILE]);
+      expect(approved()).toBe(1);
+    });
+
+    test("a send that needed no approval", async () => {
+      const at = await conversation();
+      const menu = await at.menu();
+      const permissionTier = "full_access" as const;
+      at.ledger.plugins.upsertInstallation({ plugin: "messenger", enabled: true, permissionTier });
+      await at.ask(ending, [send("Ana", menu)], [send("Ana", menu), send("Ana Ruiz", menu)]);
+      // The same is refused. What may be the same in other words is for the owner to decide.
+      const card = await at.screen.sees();
+      expect(card).toMatchObject({ kind: "action", card: { tool: "plugin_mcp_call" } });
+      expect(at.received).toEqual([FILE]);
+      at.screen.elsewhere(at.screen.approval(card, "deny"));
+      await at.over();
+      expect(at.received).toEqual([FILE]);
+    });
+
+    test("a draft that was sent", async () => {
+      const at = await conversation();
+      const approved = at.approveEach();
+      const draft: Call = [
+        "draft_message",
+        { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
+      ];
+      await at.ask(ending, [draft], [draft]);
+      const requests = await at.over();
+      expect(requests.at(-1)!.text.match(/\\"outcome\\":\\"sent\\"/gu)).toHaveLength(2);
+      expect(at.sentDrafts).toHaveLength(1);
+      expect(approved()).toBe(1);
+    });
+
+    test("a reminder that the owner approved", async () => {
+      const at = await conversation();
+      const approved = at.approveEach();
+      const reminder: Call = ["create_reminder", tulips];
+      await at.ask(ending, [reminder], [reminder]);
+      const requests = await at.over();
+      expect(requests.at(-1)!.text.match(/\\"outcome\\":\\"created\\"/gu)).toHaveLength(2);
+      expect(at.titles()).toEqual(["Water the tulips"]);
+      expect(approved()).toBe(1);
+    });
+
+    test("a reminder saved on a call, in other words and a minute later", async () => {
+      const at = await conversation();
+      await at.startCall();
+      const again = { title: "Tulips need water", dueAt: "2099-01-03T18:01:00+01:00" };
+      await at.ask(
+        ending,
+        [["save_reminder", { ...tulips, ...onCall }]],
+        [["save_reminder", { ...tulips, ...onCall, ...again }]],
+        "spoken",
+      );
+      const requests = await at.over();
+      expect(requests.at(-1)!.text).toContain("already saved");
+      expect(at.titles()).toEqual(["Water the tulips"]);
+    });
+
+    test("a coding job, unless the owner approves a second one", async () => {
+      const at = await conversation();
+      await at.ask(ending, [codingJob("Fix the formatter.")], [codingJob("Repair the formatter.")]);
+      const card = await at.screen.sees();
+      expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
+      expect(at.jobs).toEqual(["Fix the formatter."]);
+      at.screen.elsewhere(at.screen.approval(card, "deny"));
+      await at.over();
+      expect(at.jobs).toEqual(["Fix the formatter."]);
+    });
+  });
+
+  test("still does the part that is missing", async () => {
+    const at = await conversation();
+    await at.startCall();
+    const menu = await at.menu();
+    const approved = at.approveEach();
+    const second = { title: "Feed the cat", asksFor: "another" };
+    await at.ask(
+      ending,
+      [send("Ana", menu), ["save_reminder", { ...tulips, ...onCall }]],
+      [send("Ben", menu), ["save_reminder", { ...tulips, ...onCall, ...second }]],
+      "spoken",
+    );
+    await at.over();
+    expect(at.received).toEqual([FILE, FILE]);
+    expect(approved()).toBe(2);
+    expect(at.titles().toSorted()).toEqual(["Feed the cat", "Water the tulips"]);
+  });
+
+  test("does again what the owner asks for again meanwhile", async () => {
+    const at = await conversation();
+    await at.startCall();
+    const held = Promise.withResolvers<() => void>();
+    const answers: Step = () => {
+      held.resolve(at.keepBusy());
+      return LIST;
+    };
+    const roses = { title: "Water the roses", dueAt: "2099-01-04T18:00:00+01:00" };
+    await at.ask(
+      ending,
+      [["save_reminder", { ...tulips, ...onCall }]],
+      [answers, ["save_reminder", { ...tulips, ...onCall, ...roses }]],
+      "spoken",
+    );
+    const release = await held.promise;
+    await at.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      providerCallId: "add",
+      name: "steer_operator",
+      instruction: "And one for the roses tomorrow",
+    });
+    release();
+    await at.over();
+    expect(at.titles().toSorted()).toEqual(["Water the roses", "Water the tulips"]);
+  });
+
+  test.each([
+    ["another computer took over", "typed"],
+    ["the owner reset the conversation", "typed"],
+    ["a phone call began in that part", "typed"],
+    ["the phone was removed", "phone"],
+  ] as const)("has no tools left once %s", async (happens, from) => {
+    const at = await conversation();
+    at.saveTulips();
+    const held = Promise.withResolvers<() => void>();
+    const asks: Step = () => {
+      held.resolve(at.keepBusy());
+      return LIST;
+    };
+    await at.ask(ending, [], [asks], from);
+    const release = await held.promise;
+    if (from === "phone") at.ledger.revokeAndroidDevice("phone");
+    else if (happens.startsWith("another")) {
+      const init = { type: "resume", owner: "desktop", ...CARDS };
+      const other = await connect(at.runtime.port!, "mac", init, "other-computer");
+      onCleanup(() => other.close());
+    } else if (happens.startsWith("the owner")) {
+      // Work that still runs refuses a Reset, so it is stopped first.
+      at.desk.cancel("ask");
+      await until(() => at.state("ask") === "cancelled");
+      at.desk.socket.send(reset("mac", at.epoch, "reset", 1));
+      await until(() => at.ledger.operatorGeneration("mac")?.threadGeneration === 2);
+    } else await at.phoneCall("mac", at.epoch);
+    release();
+    const requests = await at.over();
+    expect(requests.at(-1)!.text).not.toContain("Water the tulips");
+  });
+});

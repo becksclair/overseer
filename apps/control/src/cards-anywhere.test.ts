@@ -20,12 +20,10 @@ import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import type { Ledger } from "./ledger.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, type Card, send, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, type Card, codingLane, send, startTypedWork } from "./typed-work-fixture.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
-import { createCodingWorkerLane } from "./worker-lane.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -57,31 +55,6 @@ async function device(work: Work, sessionId: string, deviceId?: string, cards: o
   };
 }
 type Device = Awaited<ReturnType<typeof device>>;
-
-function codingLane(ledger: Ledger, jobs: string[]) {
-  const lane = createCodingWorkerLane({
-    ledger,
-    host: {
-      binding: async () => ({
-        instanceId: "claudeAgent",
-        projectId: "fixture-project",
-        model: "claude-haiku-5-5",
-        namespace: "fixture",
-        canSend: true,
-      }),
-      launch: async () => "thread",
-      async send(_thread, text, _id, commit) {
-        commit?.();
-        jobs.push(text);
-      },
-      interrupt: async () => {},
-      read: async () => ({ status: "idle", running: false }),
-    },
-  });
-  onCleanup(() => lane[Symbol.dispose]());
-  void lane.start();
-  return lane;
-}
 
 async function devices(options: Partial<OperatorRuntimeOptions> = {}) {
   const sentDrafts: DraftMessage[] = [];

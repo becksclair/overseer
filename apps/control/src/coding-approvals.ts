@@ -20,7 +20,13 @@ export type CodingAction = {
 export type CodingConsent = (
   action: CodingAction,
   target: CodingWorkerTarget,
-  context: { sources: readonly string[]; mayClassify: boolean; signal?: AbortSignal },
+  context: {
+    sources: readonly string[];
+    mayClassify: boolean;
+    /** Its request already started a job, and nobody asked for another one. */
+    isSecondJob?: boolean;
+    signal?: AbortSignal;
+  },
 ) => Promise<"approved" | "asked" | undefined>;
 
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
@@ -130,7 +136,7 @@ export class CodingApprovals {
     return async (
       action,
       { projectId, instanceId, model, reasoningEffort },
-      { sources, mayClassify, signal: callSignal },
+      { sources, mayClassify, isSecondJob, signal: callSignal },
     ) => {
       const session = scope.sessionId;
       const signal = callSignal
@@ -154,8 +160,9 @@ export class CodingApprovals {
         approvalId: codingApprovalPrefix + crypto.randomUUID(),
         expiresAt: Date.now() + cardLifetime(scope, APPROVAL_LIFETIME_MS),
         target: { projectId, instanceId, model, reasoningEffort },
-        reason:
-          sources.length === 1 && sources[0] === "batch"
+        reason: isSecondJob
+          ? "This request already started a coding job. Confirm that you want this one as well."
+          : sources.length === 1 && sources[0] === "batch"
             ? "Kate proposed several actions together. Review this one separately."
             : "Kate saw outside content. Confirm this exact action before it goes to T3.",
       };

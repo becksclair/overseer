@@ -19,8 +19,14 @@ import { installMessenger } from "./messenger-plugin-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import { createCodingWorkerLane } from "./worker-lane.ts";
 
 export type Call = [name: string, args?: Record<string, unknown>];
+/**
+ * What the model does with one request: a tool call, which can depend on the request, an answer that
+ * ends its run, or an error.
+ */
+export type Step = Call | ((request: string) => Call) | "answers" | "fails";
 export type Card = { approvalId: string; state: string; taskId: string };
 
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
@@ -128,12 +134,19 @@ export async function startTypedWork(
 
   /** Every request the model got, and the tools it was offered. */
   const requests: { text: string; tools: string[] }[] = [];
-  let script: Call[] = [];
+  let script: Step[] = [];
   model.answer(() => "");
   model.inspect((messages, tools) => {
-    requests.push({ text: JSON.stringify(messages), tools: tools.map((t) => t.function.name) });
-    const next = script.shift();
-    model.end(next ? { toolCall: next[0], toolArguments: JSON.stringify(next[1] ?? {}) } : {});
+    const text = JSON.stringify(messages);
+    requests.push({ text, tools: tools.map((t) => t.function.name) });
+    const step = script.shift();
+    if (step === "fails") return new Response("Broken", { status: 400 });
+    const next = typeof step === "function" ? step(text) : step === "answers" ? undefined : step;
+    const [toolCall, toolArguments = {}] = next ?? [];
+    model.end({
+      ...(toolCall && { toolCall, toolArguments: JSON.stringify(toolArguments) }),
+      toolCallId: `call_${requests.length}`,
+    });
     model.answer(() => (next ? "" : "Done"));
   });
 
@@ -245,7 +258,7 @@ export async function startTypedWork(
     stored,
     requests,
     /** Scripts what the model does next. */
-    follow: (calls: Call[]) => void (script = calls),
+    follow: (steps: Step[]) => void (script = steps),
     /** Keeps her at work on her next request until the returned function runs. */
     keepBusy: () => model.hold(),
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
@@ -261,3 +274,29 @@ export const send = (to: string, reference: string): Call => [
   "spawn_agent",
   { task_name: "Send a file", message: to, plugins: ["messenger"], files: [reference] },
 ];
+
+/** Coding workers that only note in `jobs` what they were asked to do. */
+export function codingLane(ledger: Ledger, jobs: string[]) {
+  const lane = createCodingWorkerLane({
+    ledger,
+    host: {
+      binding: async () => ({
+        instanceId: "claudeAgent",
+        projectId: "fixture-project",
+        model: "claude-haiku-5-5",
+        namespace: "fixture",
+        canSend: true,
+      }),
+      launch: async () => "thread",
+      async send(_thread, text, _id, commit) {
+        commit?.();
+        jobs.push(text);
+      },
+      interrupt: async () => {},
+      read: async () => ({ status: "idle", running: false }),
+    },
+  });
+  onCleanup(() => lane[Symbol.dispose]());
+  void lane.start();
+  return lane;
+}

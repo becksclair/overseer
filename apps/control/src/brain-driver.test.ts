@@ -3377,7 +3377,7 @@ describe("brain driver", () => {
         }
         verdict.resolve("complete");
         await until(() => outcomes(ledger, sessionId).length === 1);
-        if (sendBack) expect(fixture.requests[1]!.tools).toEqual([]);
+        if (sendBack) expect(fixture.requests[1]!.tools).toEqual(fixture.requests[0]!.tools);
         const [addition, answer] = fixture.requests.slice(heldRequest);
         expect(addition!.tools).toEqual(fixture.requests[0]!.tools);
         if (external) {

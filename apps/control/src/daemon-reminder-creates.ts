@@ -167,7 +167,8 @@ export class DaemonReminderCreates {
 
   /**
    * Shows the reminder for approval, replacing any open proposal from the same dispatch. The card
-   * lasts two minutes, or until the reminder's own time if that comes first.
+   * lasts two minutes, or until the reminder's own time if that comes first. A reminder that the
+   * dispatch already created keeps its approval: asking for it again creates no second one.
    */
   propose(
     scope: DaemonToolScope,
@@ -183,6 +184,13 @@ export class DaemonReminderCreates {
           )
           .get(scope.dispatchId);
         if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
+        const created = this.database
+          .query<CreateRow, [string, string, number]>(
+            `SELECT * FROM daemon_reminder_creates
+             WHERE dispatch_id = ? AND status = 'created' AND title = ? AND run_at = ?`,
+          )
+          .get(scope.dispatchId, input.title, runAt);
+        if (created) return { approvalId: created.approval_id, expiresAt: created.expires_at };
         const now = this.now();
         if (last?.status === "pending") {
           if (

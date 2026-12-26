@@ -355,7 +355,7 @@ export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unreadable" |
 /** What the owner answered, or why not. `says` tells it to the model whose call it was. */
 export type OwnerAnswer = { outcome: PluginApprovalOutcome; to?: string; says: string };
 
-export type PortableMcpCallAuthorization = (invocation: {
+export type PortableMcpCallAuthorization = ((invocation: {
   plugin: string;
   server: string;
   tool: CachedMcpTool;
@@ -381,7 +381,15 @@ export type PortableMcpCallAuthorization = (invocation: {
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   signal?: AbortSignal;
-}) => Promise<boolean> | boolean;
+}) => Promise<boolean> | boolean) & {
+  /**
+   * Whether the request already acted with this tool, and Overseer rather than the owner now asks
+   * for the rest of it. Full access then does not cover what would need approval without it.
+   */
+  mayRepeat?:
+    | ((call: { plugin: string; server: string; tool: CachedMcpTool }) => boolean)
+    | undefined;
+};
 
 export type PortableMcpCallOutcome = {
   trust: "untrusted";
@@ -1217,7 +1225,12 @@ export class PortableMcpPool {
       tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints
         ? "require_approval"
         : evaluatePluginToolPermission(tier, tool.annotations);
-    const decision = permission(installation.permissionTier);
+    const mayRepeat = options.authorize?.mayRepeat?.({ ...id, tool });
+    const decision = permission(
+      mayRepeat && installation.permissionTier === "full_access"
+        ? "allow_low_risk"
+        : installation.permissionTier,
+    );
     const needsApproval = decision === "require_approval";
     /** What the plugin has for the owner to read before this call. */
     const readCard = async (over: PooledConnection) => {

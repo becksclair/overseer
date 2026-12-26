@@ -375,7 +375,7 @@ import {
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
 import { changeReminder, reminderChangeTools } from "./reminder-changes.ts";
-import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
+import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
@@ -7065,6 +7065,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bindOptions?: {
         skipDeferredWrap?: boolean;
         voiceSteer?: () => number;
+        /**
+         * Whether Overseer itself asks for the rest of the request, and the owner has added nothing
+         * since. What the request already did is then not done a second time.
+         */
+        isFollowUp?: () => boolean;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
         /**
@@ -7454,6 +7459,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 codesAlone,
               ),
               codesAlone,
+              bindOptions?.isFollowUp,
             )
           : undefined;
       const desktopBrainTools = desktopBrain
@@ -7620,20 +7626,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ownerTrusted() &&
                 (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
+              goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
+              isFollowUp: bindOptions?.isFollowUp,
             },
           )
         : undefined;
-      // Its workers may go on with what needs no card.
-      const approveJob: typeof approve =
-        approve &&
-        ((call) =>
-          call.decision === "allow" && !isOwnerCurrent() && bindOptions?.afterCall?.ownerHolds()
-            ? Promise.resolve(!call.signal?.aborted)
-            : approve(call));
       const authorizePluginCall =
-        ownerVisuals && approveJob
-          ? authorizeSceneTools(approveJob, sceneHost, bindOptions?.voiceSteer, expected.taskId)
-          : approveJob;
+        ownerVisuals && approve
+          ? authorizeSceneTools(approve, sceneHost, bindOptions?.voiceSteer, expected.taskId)
+          : approve;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.
@@ -7719,6 +7720,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.outboundErrandTool({
               sessionId,
               isCurrent,
+              isFollowUp: bindOptions?.isFollowUp,
               getPolicyContext: () =>
                 readPhoneContext?.() ??
                 (options.isPhoneCallSession?.(sessionId) === true ||
@@ -7737,6 +7739,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
       const saveTool = ownCall ? saveReminderTool : undefined;
+      const savedReminders: SavedReminder[] = [];
       // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
       const changeTools =
         ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
@@ -7799,7 +7802,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           if (saveTool && name === saveTool.name) {
             if (!jobContinues()) return denied;
-            return saveReminder(reminders, args, `voice:${dispatchId}:${call.toolCallId}`);
+            const result = saveReminder(
+              reminders,
+              args,
+              `voice:${dispatchId}:${call.toolCallId}`,
+              bindOptions?.isFollowUp?.() ? savedReminders : [],
+            );
+            if ("saved" in result) savedReminders.push(result);
+            return result;
           }
           const changeTool = changeTools.find((tool) => tool.name === name);
           if (changeTool)
@@ -7890,7 +7900,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!scope) return denied;
             const parsed = draftMessageSchema.safeParse(args);
             if (!parsed.success) return { kind: "denied", reason: "Invalid draft arguments" };
-            const draft = drafts.propose(scope, parsed.data);
+            const draft = drafts.propose(scope, parsed.data, bindOptions?.isFollowUp?.());
             if (draft === "uncertain")
               return { kind: "denied", reason: "The previous draft's outcome is unknown" };
             refreshCards();

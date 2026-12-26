@@ -485,7 +485,7 @@ function authorizeWorker(
   live: () => LiveSubagent | undefined,
   spawnedWith: PortableMcpCallAuthorization | undefined,
 ): PortableMcpCallAuthorization {
-  return async (invocation) => {
+  const authorize: PortableMcpCallAuthorization = async (invocation) => {
     const worker = live();
     const delegate = worker?.currentAuthorize ?? spawnedWith;
     if (!delegate) return invocation.decision === "allow";
@@ -497,6 +497,10 @@ function authorizeWorker(
       worker.awaitingApproval -= 1;
     }
   };
+  return Object.assign(authorize, {
+    mayRepeat: (call: Parameters<NonNullable<typeof authorize.mayRepeat>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.mayRepeat?.(call) === true,
+  });
 }
 
 /**
