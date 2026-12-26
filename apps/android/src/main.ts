@@ -1967,7 +1967,7 @@ async function onControlMessage(raw: string) {
     )
       return;
     if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
-    if (parsed.code === "out_of_credits") return endForCredits();
+    if (parsed.reason === OPENAI_OUT_OF_CREDITS) return endForCredits();
     void finishConversation().catch(showError);
     return;
   }

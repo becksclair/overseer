@@ -51,7 +51,7 @@ test("no credits also ends a replacement, and says what helps", async () => {
     () => true,
   );
   await expect(refused).rejects.toThrow("out of credits");
-  expect(stopped?.message).toContain("type if your chat model is set up");
+  expect(stopped?.message).toContain("You can still type.");
   expect(voiceRefusal({ code: "HTTP_429" })?.message).toBe(
     "Voice rate limit reached. Try again later.",
   );

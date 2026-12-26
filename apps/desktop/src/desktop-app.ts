@@ -3377,7 +3377,7 @@ window.overseer.control.onMessage((raw) => {
           parsed.connectionEpoch !== identity.connectionEpoch)
       )
         return;
-      if (parsed.code === "out_of_credits") return endForCredits();
+      if (parsed.reason === OPENAI_OUT_OF_CREDITS) return endForCredits();
       const endedEvent = {
         type: "overseer.voice_call.ended",
         ...(parsed.reason ? { reason: parsed.reason } : {}),

@@ -1278,6 +1278,7 @@ async function startDaemon(
       ? {}
       : {
           codeEar: createCodeEar({
+            fetch: checks.wrap(),
             apiKey: openAiApiKey,
             isCode: createCodeJudge(decisions),
             onUsage: onAuxiliaryUsage,
@@ -1396,10 +1397,10 @@ async function startDaemon(
           console.error("Call recording could not be saved", errorMessage(error)),
         );
     },
-    onError(error) {
+    onError: checks.report((error) => {
       note("error", { source: "live", error });
       console.error("OpenAI Live call operation failed", errorMessage(error));
-    },
+    }),
     onDiagnostic: noteLive,
   });
   const { token, publish: publishControlToken } = await resolveControlToken({

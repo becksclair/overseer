@@ -8,7 +8,7 @@ export * from "./objective.ts";
 
 /** Said when OpenAI refuses a call because the account has no credits left. */
 export const OPENAI_OUT_OF_CREDITS =
-  "Your OpenAI account is out of credits, but you can still type if your chat model is set up.";
+  "Calls stopped because your OpenAI account is out of credits. Top it up to call again. You can still type.";
 import { sourcesSchema } from "./source-labels.ts";
 import { sessionCallSchema } from "./call-card.ts";
 import { actionApprovalControlMessageSchema } from "./action-approval.ts";
@@ -2420,7 +2420,6 @@ export function parseEventEnvelope(input: unknown): EventEnvelope {
 export const voiceCallEndedControlMessageSchema = z
   .object({
     type: z.literal("voice_call_ended"),
-    code: z.literal("out_of_credits").optional(),
     sessionId: z.string().min(1),
     connectionEpoch: z.number().int().positive().optional(),
     reason: z.string().min(1).max(240).optional(),

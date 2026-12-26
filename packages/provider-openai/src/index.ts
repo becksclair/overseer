@@ -11876,7 +11876,7 @@ export class OpenAiLiveGateway {
       routable.some(({ turn }) => this.needsScreenJudge(call, turn));
     const settling = this.finishCall(call, routable, hungUp);
     const settled = pending ? settling : undefined;
-    if (!hungUp && call.providerEnded && (settled || routable.length)) {
+    if (!hungUp && (call.providerEnded || code) && (settled || routable.length)) {
       const timer = setTimeout(() => this.takeLastWords(voiceSessionId), this.timing.lateHangUpMs);
       timer.unref?.();
       this.lastWords.set(voiceSessionId, { call, unrouted: routable, settled, timer });

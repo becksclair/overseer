@@ -315,7 +315,7 @@ final class AssistantVoice {
                     }
                 });
             } catch (Exception unavailable) {
-                MAIN.post(() -> finish("Could not connect to GPT-Live voice."));
+                MAIN.post(() -> finish(AssistantVoiceControl.startupFailure(unavailable)));
             }
         });
     }
@@ -412,7 +412,7 @@ final class AssistantVoice {
         if (current != this || !AssistantVoiceControl.matches(frame, controlBinding)) return;
         String type = frame.optString("type");
         if ("voice_call_ended".equals(type)) {
-            finish("Voice call ended.");
+            finish(frame.optString("reason", "Voice call ended."));
         } else if ("phone.action".equals(type)) {
             localContext(frame);
         } else if (offered && frame.optString("captureId").equals(captureId)) {

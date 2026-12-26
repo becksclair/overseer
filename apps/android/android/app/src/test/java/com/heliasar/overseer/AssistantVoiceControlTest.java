@@ -8,6 +8,23 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public final class AssistantVoiceControlTest {
+    @Test public void creditsStopTheAssistantAtStartupOrOnEitherMediaEvent() throws Exception {
+        String message = AssistantVoiceControl.startupFailure(new SecureCredentialPlugin.HttpStatusException(402));
+        assertTrue(message.contains("out of credits"));
+        assertTrue(message.contains("still type"));
+        assertFalse(message.equals(AssistantVoiceControl.startupFailure(new SecureCredentialPlugin.HttpStatusException(429))));
+        JSONObject error = new JSONObject().put("type", "insufficient_quota").put("code", "rate_limit_exceeded");
+        JSONObject event = new JSONObject().put("type", "error").put("error", error);
+        assertEquals(null, AssistantVoiceControl.mediaEndReason(event));
+        error.put("code", "credit_balance_exhausted");
+        assertEquals(message, AssistantVoiceControl.mediaEndReason(event));
+        event.put("type", "session.closed");
+        error.put("code", "unrecognized");
+        assertEquals(message, AssistantVoiceControl.mediaEndReason(event));
+        event.remove("error");
+        assertEquals("Voice call ended.", AssistantVoiceControl.mediaEndReason(event));
+    }
+
     @Test public void coldStartUsesItsOwnPhoneVoiceFenceAndOnlyAdvertisesSupportedActions() throws Exception {
         JSONObject start = AssistantVoiceControl.bootstrap("thread", "call", "Pixel");
         assertEquals("start", start.getString("type"));

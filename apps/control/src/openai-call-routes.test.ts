@@ -1,3 +1,5 @@
+import { FakeOperator, managerFor } from "./runtime-fixture.ts";
+import { t3Ledger } from "./test-support.ts";
 import { openAiChecks } from "./openai-checks.ts";
 import { FakeSocket } from "@overseer/provider-openai/testing";
 import { voiceCallEndedControlMessageSchema } from "@overseer/protocol";
@@ -10,6 +12,9 @@ import {
   LiveCreditsExhausted,
   LiveSessionRateLimit,
   createToolIntentJudge,
+  createCodeEar,
+  createOpenTurnJudge,
+  createScreenJudge,
   createDecisionsClassifier,
 } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
@@ -606,10 +611,21 @@ function localOpenAi() {
 for (const [owner, event, code] of [
   ["android", "error", "credit_balance_exhausted"],
   ["desktop", "session.closed", "insufficient_quota"],
+  ["android", "session.closed", "insufficient_quota"],
+  ["desktop", "error", "credit_balance_exhausted"],
 ] as const) {
-  test(`${owner} gets one terminal credit refusal on an active call and a plain reason at startup`, async () => {
+  test(`${owner} keeps the last request and recap when credits run out (${event})`, async () => {
     const local = localOpenAi();
     const sideband = new FakeSocket();
+    const ledger = t3Ledger(":memory:");
+    if (owner === "android")
+      ledger.database.exec(
+        `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+       VALUES ('phone-a','Test phone','fixture','active',CURRENT_TIMESTAMP)`,
+      );
+    const operator = new FakeOperator();
+    const last = "Check the ferry times.";
+    const heard: string[] = [];
     const gateway = new OpenAiLiveGateway({
       apiKey: "fixture",
       fetch: local.fetch,
@@ -617,12 +633,19 @@ for (const [owner, event, code] of [
         setImmediate(() => sideband.onopen?.());
         return sideband;
       },
-      onFunctionCall() {},
+      judgeScreen: async () => "ordinary",
+      timing: { userTurnGapMs: 1, assistantTurnGapMs: 1, missedDelegationMs: 1 },
+      classify: async ({ dialogue }) => (dialogue.at(-1)?.text === last ? "delegate" : "none"),
+      onTurn(turn) {
+        heard.push(turn.text);
+        runtime.recordVoiceTurn(turn);
+      },
+      onFunctionCall: (request) => runtime.handleOpenAiFunctionCall(request),
     });
     const runtime = await createOperatorRuntime({
       port: 0,
-      ledger: new Ledger(":memory:"),
-      operators: fakeOperators(),
+      ledger,
+      operators: managerFor(operator),
       authenticate: () =>
         owner === "android" ? { kind: "device", deviceId: "phone-a" } : { kind: "admin" },
       openAiRealtime: gateway,
@@ -662,7 +685,7 @@ for (const [owner, event, code] of [
     const body = (await refused.json()) as { error: { code: string; message: string } };
     expect(body.error.code).toBe("out_of_credits");
     expect(body.error.message).toBe(
-      "Your OpenAI account is out of credits, but you can still type if your chat model is set up.",
+      "Calls stopped because your OpenAI account is out of credits. Top it up to call again. You can still type.",
     );
     local.answer();
     const started = await offer();
@@ -673,12 +696,44 @@ for (const [owner, event, code] of [
       error: { code: "rate_limit_exceeded", message: "You have no credits remaining" },
     });
     expect(gateway.isCallActive(call)).toBe(true);
+    if (event === "session.closed") {
+      sideband.emit({
+        type: "session.input_transcript.delta",
+        delta: "Hello.",
+        start_ms: 1000,
+        end_ms: 1300,
+      });
+      await until(() => heard.includes("Hello."), "first turn");
+
+      sideband.emit({
+        type: "session.output_transcript.delta",
+        delta: "Good morning.",
+        start_ms: 2000,
+        end_ms: 2500,
+      });
+      await until(() => heard.includes("Good morning."), "reply");
+    }
+    sideband.emit({
+      type: "session.input_transcript.delta",
+      delta: last,
+      start_ms: 3000,
+      end_ms: 4000,
+    });
     sideband.emit({ type: event, error: { code, message: "private detail" } });
     expect(gateway.isCallActive(call)).toBe(false);
     sideband.emit({ type: "session.closed", error: { code } });
     await until(() => ended.length, "terminal call notice");
+    expect(heard).toContain(last);
+    if (event === "session.closed") expect(heard).toEqual(["Hello.", "Good morning.", last]);
+    await until(() => operator.actions.length, "last request");
+    await until(() => runtime.callEpisodes.listRecent().length, "recap");
+    expect(runtime.callEpisodes.listRecent()).toHaveLength(1);
+    expect(runtime.callEpisodes.listRecent()[0]!.summary).toContain(last);
+    expect(operator.actions).toHaveLength(1);
+    expect(JSON.stringify(operator.actions)).toContain(last);
+    expect(ended[0]).not.toHaveProperty("code");
     expect(ended).toMatchObject([
-      { sessionId, connectionEpoch: epoch, reason: body.error.message, code: "out_of_credits" },
+      { sessionId, connectionEpoch: epoch, reason: body.error.message },
     ]);
     expect(local.calls).toEqual(["/v1/live/sessions", "/v1/live/sessions"]);
   });
@@ -711,6 +766,22 @@ test("a refusal of background checks fails closed and logs once until a check su
   expect(
     (await vision.inspect({ question: "What is there?", snapshots: [], screenText: "Tides" })).ok,
   ).toBe(false);
+  local.answer("unfamiliar_code");
+  const screen = createScreenJudge(options);
+  const open = createOpenTurnJudge(options);
+  const ear = createCodeEar({ ...options, isCode: async () => true });
+  for (const check of [
+    () => screen({ dialogue: [{ role: "user", text: "Check the tide" }] }),
+    () => open({ said: "Check the tide", reply: "Which beach?" }),
+    () => ear({ pcm: new Uint8Array(48), said: "Code 1234", locale: "en", allowed: () => true }),
+  ]) {
+    const result = await check().catch((error: unknown) => {
+      options.onError(error);
+      return error;
+    });
+    expect(result).toBeInstanceOf(LiveCreditsExhausted);
+  }
+  expect(local.calls).toContain("/v1/audio/transcriptions");
   expect(lines).toHaveLength(1);
   expect(lines[0]).toContain("out of credits");
   expect(lines[0]).not.toContain("private detail");
