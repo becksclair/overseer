@@ -5,13 +5,21 @@
  * counts how often she would break a silence that she should not, and the other way round.
  *
  * Try a change on `--group tuning` alone, and ask `--group held` once it is final.
- * Results with the wording of 26 December 2026, one run of each. None was lost or repeated:
+ * Results with the wording of 26 December 2026, one run of each. None was lost:
  *
  *              tuning            held
- *              right   unsure    right   unsure
- *   awaited    12      0         14      0
- *   told       8       1         6       3
- *   minor      1       1         1       0
+ *              right   unsure    right   unsure   repeated
+ *   awaited    36      0         19      0        0
+ *   told       15      6         3       2        3
+ *   minor      2       1         0       1        0
+ *
+ * Two of the three repeated ones were told before the moment begins, and the owner only refers to
+ * them. A call asks nothing there, as it does not in the `unseen` ones, which are both wrong. The
+ * third is a password that the judge knows only by its request. It saw that none of the five hidden
+ * results that were still open was told, but was sure of only two of the four that were.
+ *
+ * Of the silences, she would have broken none of 12 and then 1 of 9 that she should not have, and
+ * kept 1 of 40 and then 0 of 18 that she could have broken.
  *
  * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen] [--limit 0.01] [--price]
  *
