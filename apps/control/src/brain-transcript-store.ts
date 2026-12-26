@@ -167,13 +167,17 @@ export class BrainTranscriptStore {
     return () => this.#listeners.delete(listener);
   }
 
-  /** Whether this Brain thread has taken a request. Its setup alone is recorded too. */
+  /**
+   * Whether this Brain thread has taken a request, or goes on from one that has. Its setup alone is
+   * recorded too.
+   */
   hasTurns({ voiceSessionId, threadGeneration }: BrainCaptureScope): boolean {
     return (
       this.#database
         .query<{ found: 1 }, [string, number]>(
           `SELECT 1 AS found FROM brain_transcript_entries
-           WHERE voice_session_id = ? AND thread_generation = ? AND kind = 'admission' LIMIT 1`,
+           WHERE voice_session_id = ? AND thread_generation = ? AND (kind = 'admission'
+             OR kind = 'message' AND payload ->> '$.commandId' IS NOT NULL) LIMIT 1`,
         )
         .get(voiceSessionId, threadGeneration) !== null
     );

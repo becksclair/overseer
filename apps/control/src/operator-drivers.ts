@@ -674,6 +674,10 @@ export class OperatorDrivers implements OperatorManagerContract {
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
+  /** What a Brain thread begins with to go on from these records of another one. */
+  readonly continuedRecords: BrainOperatorManager["continuedRecords"] = (records, threadId) =>
+    this.#brain.continuedRecords(records, threadId);
+
   brainSelection(model: OperatorModelSelection): OperatorModelSelection {
     const chosen = this.#chosen(model.options);
     const resolved = chosen.effort && resolveBrainEffort(model.options, chosen.effort);
