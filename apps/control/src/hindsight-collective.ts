@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import type { SourceLabel } from "@overseer/protocol";
+import { areNamed, joinSources, type SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { claimLine, readClaimLine } from "./claim-line.ts";
 import {
@@ -451,6 +451,11 @@ export class CollectiveMemory {
     const spoken = this.receipts?.spoken(shown.flatMap(({ saved }) => saved ?? []));
     for (const { claim, saved } of shown) if (saved && spoken?.has(saved.id)) claim.heard = true;
     const byId = new Map(shown.map(({ claim, found }) => [found.claim_id, claim]));
+    // The service does not repeat the labels in what it writes from a memory.
+    for (const { claim, found } of shown) {
+      const drawn = joinSources(found.source_fact_ids.map((id) => byId.get(id)?.sources ?? []));
+      if (!claim.sources && areNamed(drawn) && drawn.length) claim.sources = drawn;
+    }
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,

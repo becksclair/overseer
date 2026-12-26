@@ -12,6 +12,7 @@ import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
+import { claimLine } from "./claim-line.ts";
 import { formatHindsightMemories } from "./live-context-briefing.ts";
 import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
@@ -1153,6 +1154,45 @@ test("a memory that cannot be read is left out and counted, and the others come"
   // Whose it is still decides about everything, also for one that cannot be read.
   response.items[1]!.owner = "kate";
   expect(await bound.invoke("memory_recall", { query })).toMatchObject({ kind: "unavailable" });
+  await memory.close();
+});
+
+const labelled = (id: string, ...sources: SourceLabel[]) => ({
+  ...own,
+  claim_id: id,
+  text: envelope(claimLine(`Note ${id}`, sources) + `Note ${id}`, { author: "kate-dev" }),
+});
+const summary = (text: string, ...source_fact_ids: string[]) => ({
+  ...own,
+  text,
+  derivation: "consolidated_observation",
+  source_fact_ids,
+});
+
+test("a summary has the labels of those of its sources that were found", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  const club: SourceLabel = { kind: "whatsapp", name: "Climbing club" };
+  const web: SourceLabel = { kind: "web" };
+  response.items = [
+    summary("The club meets on Tuesday.", "f1", "f2", "f3", "missing"),
+    summary("Bex likes tea.", "f3", "missing"),
+    labelled("f1", club),
+    labelled("f2", web, { ...club, isCarried: true }),
+    labelled("f3"),
+  ];
+  const [claimed, plain] = await memory.recallBackground(query);
+  expect(claimed!.sources).toEqual(expect.arrayContaining([club, web]));
+  expect(claimed!.sources).toHaveLength(2);
+  expect(plain!.sources).toBeUndefined();
+  expect(formatHindsightMemories([claimed!, plain!])).toMatchObject([
+    {
+      text: expect.stringMatching(
+        /^\(memory; summary; as claimed in (whatsapp, web|web, whatsapp)\) /,
+      ),
+    },
+    { text: "(memory; summary) Bex likes tea." },
+  ]);
   await memory.close();
 });
 
