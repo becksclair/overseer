@@ -15818,7 +15818,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    const isHeld = comesAfter && !workSlot.free;
+    // What they stopped can still be ending, for example while an approved message goes out.
+    const isEndingStopped =
+      !externalPhoneSession && (!workSlot.task || workSlot.task.cancelledBy !== undefined);
+    const isHeld = !workSlot.free && (comesAfter || isEndingStopped);
     const holder = externalPhoneSession || isHeld ? undefined : heldByApproval(lineOf.work);
     if (holder) {
       const isElsewhere =

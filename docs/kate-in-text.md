@@ -52,6 +52,8 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **The operator can refuse a stop.** Then the job goes on, and its helpers go on with it. While the stop is under way they begin nothing. Built.
 
+**A job asked for while the stopped one is still ending waits for it,** and then begins by itself. Built.
+
 **Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across. Built.
 
 ## What else depends on the single slot

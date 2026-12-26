@@ -258,6 +258,24 @@ test("a job that is asked for after a stop is another one, and it begins", async
   expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
 });
 
+test("a job that is asked for while the stopped one still ends starts by itself after it", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  await all.delegate(
+    "Tell Nora",
+    spawn("Nora"),
+    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+  );
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0);
+  await all.say("cancel_operator_task");
+  await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
+  expect(all.jobs().map(({ state }) => state)).toEqual(["cancelled", "queued"]);
+  release();
+  await until(() => all.jobs()[1]!.state === "completed");
+  expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+});
+
 test("a worker that is stopped alone, after its request has ended, begins nothing more", async () => {
   const all = await owner();
   const release = all.holdAnswers();
