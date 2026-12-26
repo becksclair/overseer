@@ -965,8 +965,6 @@ type DialogueTurn = {
   asksNoState?: true;
   /** The judge heard a wish for the future in them, or a correction of what is kept for the owner. */
   isLasting?: true;
-  /** The judge gave no answer about them. */
-  isUnjudged?: true;
   /**
    * The judge took these words to need no work, but heard a request in them, and they are not known
    * to be about anything she can answer from what she has. If she hands them over, they are work.
@@ -1730,18 +1728,12 @@ const afterHiddenQuestion = (
         ...(turn.about?.isSure && { isUnclear: true }),
       }
     : {};
-/**
- * Words that were rather taken for talk are no answer to a question that the work waits on. Nor are
- * those that the judge could tell nothing of, unless the voice handed them over.
- */
+/** Words that were rather taken for talk are no answer to a question that the work waits on. */
 const unclearAddition = (
-  { mayBeWork, handedOverAgain, isUnjudged }: DialogueTurn,
+  { mayBeWork, handedOverAgain }: DialogueTurn,
   name: FunctionCall["name"],
-  isHandedOff: boolean,
 ): Pick<FunctionCall, "isUnclear"> =>
-  name === "steer_operator" && (mayBeWork || handedOverAgain || (isUnjudged && !isHandedOff))
-    ? { isUnclear: true }
-    : {};
+  name === "steer_operator" && (mayBeWork || handedOverAgain) ? { isUnclear: true } : {};
 /** For the record of a turn, which has it whatever the words are about. */
 const recordedAfterHidden = (turn: DialogueTurn, providerSessionId: string): Partial<LiveTurn> => {
   const hidden = hiddenReply(turn);
@@ -2327,6 +2319,8 @@ export class OpenAiLiveGateway {
    */
   forgetConversation(voiceSessionId: string): void {
     this.resets.set(voiceSessionId, (this.resets.get(voiceSessionId) ?? 0) + 1);
+    this.reset.get(voiceSessionId)?.abort();
+    this.reset.delete(voiceSessionId);
     const left = this.leftOver.get(voiceSessionId);
     if (left) {
       this.forgetBareFacts(left);
@@ -2433,6 +2427,15 @@ export class OpenAiLiveGateway {
     if (!this.judgments.has(turn)) this.judgments.set(turn, new Set());
     this.judgments.get(turn)!.add(done);
     return judged;
+  }
+
+  /** Ends what is asked about the words from before a Reset. */
+  private readonly reset = new Map<string, AbortController>();
+
+  private untilReset(voiceSessionId: string): AbortSignal {
+    const reset = this.reset.get(voiceSessionId) ?? new AbortController();
+    this.reset.set(voiceSessionId, reset);
+    return reset.signal;
   }
 
   private settleEligibility(turn: DialogueTurn) {
@@ -6492,14 +6495,14 @@ export class OpenAiLiveGateway {
     turn.offeredScreen = undefined;
     turn.about = undefined;
     turn.asksNoState = undefined;
-    turn.isLasting = undefined;
-    turn.isUnjudged = undefined;
+    const { attempt } = turn;
+    let isLasting = false;
     const kept = this.keptFor(call);
     const input: TurnIntentRequest = {
       ...request,
+      signal: this.untilReset(call.voiceSessionId),
       ...(kept && { kept }),
-      onLasting: () => (turn.isLasting = true),
-      onUnjudged: () => (turn.isUnjudged = true),
+      onLasting: () => (isLasting = true),
       onKnownPlans: () => {
         // What waits to be told may be that a plan moved, or that sharing ended.
         turn.knownPlans =
@@ -6550,6 +6553,9 @@ export class OpenAiLiveGateway {
       return verdict;
     });
     if (this.isForgotten(call, turn)) return "none";
+    // They were put to the judge again meanwhile, which says what they are taken for now.
+    if (turn.attempt !== attempt) return intent;
+    turn.isLasting = isLasting || undefined;
     turn.asksNothing =
       answer?.asked?.choice === "no"
         ? answer.asked.confidence >= ASKS_NOTHING_MIN_CONFIDENCE
@@ -6576,14 +6582,6 @@ export class OpenAiLiveGateway {
     if (intent === "desktop" && phrase) {
       const accepted = this.acceptPhrase(call, turn, phrase);
       if (accepted) turn.desktopPhrase = accepted;
-    }
-    // That nobody could tell is no answer, so whoever does the work gets the words. Not if they can
-    // be about a screen, or the answer to an offer.
-    if (turn.isUnjudged && this.isOwnersCall(call) && input.waitingTask?.state !== "offered") {
-      if (this.needsScreenJudge(call, turn))
-        await this.settleScreen(call, { turn, context: input.dialogue.slice(0, -1) });
-      if (!turn.provisionalVisual && !this.isForgotten(call, turn))
-        return input.activeTask === undefined ? "delegate" : "steer";
     }
     return intent;
   }
@@ -7196,7 +7194,7 @@ export class OpenAiLiveGateway {
    */
   private settleScreen(
     call: ActiveCall,
-    request: { turn: DialogueTurn; context: TurnIntentRequest["dialogue"] },
+    request: Pick<Request, "turn" | "context">,
     retryMs = this.timing.screenRetryMs,
   ): Promise<void> {
     const { turn, context } = request;
@@ -7622,7 +7620,10 @@ export class OpenAiLiveGateway {
             this.promoteNonVisualTurn(call, request.turn);
             if (delegationId !== undefined) call.work?.folded.push(delegationId);
             await this.emit(call, request.turn, "steer_operator", delegationId, text);
-          } else this.recordRoute(request.turn, "no_handoff", "conversation");
+          } else {
+            this.recordRoute(request.turn, "no_handoff", "conversation");
+            this.hold(call, request.turn);
+          }
           return;
         }
       }
@@ -9444,7 +9445,7 @@ export class OpenAiLiveGateway {
       ...(source?.saidAt && { said: [source.saidAt] }),
       ...(source && afterHiddenQuestion(source)),
       ...(source?.isLasting && { isLasting: true }),
-      ...(source && unclearAddition(source, name, delegationId !== undefined)),
+      ...(source && unclearAddition(source, name)),
       ...(source?.handedOverAgain && source.lookId !== undefined && { endsLook: source.lookId }),
     };
     const sink = source && this.causal.get(source)?.sink;

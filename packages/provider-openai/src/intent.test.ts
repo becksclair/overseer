@@ -1204,76 +1204,63 @@ test("a wish for the future is work, also in passing, and is told from other wor
   expect(await judgeWish("ambient", "yes", 0.7, onMac)).toEqual(["delegate", true]);
 });
 
-/** What comes of a turn if the service answers like this. */
-const judgeWith = async (answers: (() => Response)[], signal?: AbortSignal) => {
-  const errors: unknown[] = [];
-  let asked = 0;
-  let isUnjudged = false;
-  const classify = createDecisionsClassifier({
+/** With the screen of the Mac in reach. `needsScreen` says whether the words are about it. */
+const wishAtMac = (choice: string, needsScreen: string, lasting: string) => {
+  let isLasting = false;
+  const answers: Record<string, object> = {
+    intent: { choice, confidence: 0.93 },
+    needs_screen: { choice: needsScreen, confidence: 0.9 },
+    lasting_wish: { choice: lasting, confidence: 0.4 },
+  };
+  const fetcher = async (_: string, { body }: RequestInit) =>
+    Response.json({
+      answers: JSON.parse(String(body)).questions.map(
+        ({ name }: { name: string }) => answers[name] ?? { choice: "no", confidence: 0.9 },
+      ),
+    });
+  return createDecisionsClassifier({
     apiKey: "dummy-key",
-    fetch: (async () => answers[asked++]!()) as unknown as typeof fetch,
-    onError: (error) => errors.push(error),
-  });
-  const verdict = await classify({
-    dialogue: [{ role: "user", text: "The Marlin, I meant." }],
-    onUnjudged: () => void (isUnjudged = true),
-    ...(signal && { signal }),
-  });
-  return { verdict, asked, isUnjudged, errors: errors.length };
-};
-const DELEGATES = () =>
-  Response.json({
-    answers: [
-      { choice: "delegate", confidence: 0.9 },
-      { choice: "nothing", confidence: 0.9 },
+    fetch: fetcher as unknown as typeof fetch,
+  })({
+    dialogue: [
+      { role: "user", text: "Look on my screen. I want the one on the left from now on." },
     ],
-  });
-const fails = (status: number) => () => new Response(null, { status });
-const timesOut = () => {
-  throw new DOMException("The operation timed out.", "TimeoutError");
+    desktopMode: "read",
+    allowVisual: true,
+    kept: [],
+    onLasting: () => void (isLasting = true),
+  }).then((verdict) => [verdict, isLasting]);
 };
 
-describe("a turn that the judge could not be asked about", () => {
-  test.each([
-    ["it timed out", timesOut],
-    ["the service failed", fails(503)],
-    ["there were too many", fails(429)],
-  ] as const)("is put to it once more: %s", async (_, failure) => {
-    expect(await judgeWith([failure, DELEGATES])).toEqual({
-      verdict: "delegate",
-      asked: 2,
-      isUnjudged: false,
-      errors: 1,
-    });
-    expect(await judgeWith([failure, failure])).toEqual({
-      verdict: "unsure",
-      asked: 2,
-      isUnjudged: true,
-      errors: 2,
-    });
-  });
+test("a wish about what is on the screen stays with the screen", async () => {
+  for (const lasting of ["yes", "no"]) {
+    expect(await wishAtMac("visual", "yes", lasting)).toEqual(["visual", false]);
+    expect(await wishAtMac("none", "yes", lasting)).toEqual(["visual", false]);
+  }
+  // Taken for one about the screen at first, which it is not.
+  expect(await wishAtMac("visual", "no", "yes")).toEqual(["delegate", true]);
+  expect(await wishAtMac("visual", "no", "no")).toEqual(["none", false]);
+  expect(await wishAtMac("none", "no", "yes")).toEqual(["delegate", true]);
+});
 
-  test("is not put to it again if it refuses it, and counts as not judged", async () => {
-    const refused = { verdict: "unsure" as const, asked: 1, isUnjudged: true, errors: 1 };
-    expect(await judgeWith([fails(413)])).toEqual(refused);
-    // An answer without a verdict is none.
-    expect(await judgeWith([() => Response.json({ answers: [] })])).toEqual({
-      ...refused,
-      errors: 0,
+test("a turn is put to the judge once, whatever comes of it", async () => {
+  const failures = [
+    () => new Response(null, { status: 503 }),
+    () => new Response(null, { status: 413 }),
+    () => Response.json({ answers: [] }),
+    () => {
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    },
+  ];
+  for (const failure of failures) {
+    let asked = 0;
+    const classify = createDecisionsClassifier({
+      apiKey: "dummy-key",
+      fetch: (async () => (asked++, failure())) as unknown as typeof fetch,
     });
-  });
-
-  test("is let go once nobody waits for it", async () => {
-    const nobodyWaits = new AbortController();
-    const hangsUp = () => {
-      nobodyWaits.abort();
-      return timesOut();
-    };
-    expect(await judgeWith([hangsUp], nobodyWaits.signal)).toMatchObject({
-      asked: 1,
-      isUnjudged: false,
-    });
-  });
+    const said = { role: "user" as const, text: "The Marlin, I meant." };
+    expect([await classify({ dialogue: [said] }), asked]).toEqual(["unsure", 1]);
+  }
 });
 
 const judgePromise = (answers: { choice: string; confidence: number }[]) =>

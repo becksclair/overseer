@@ -139,8 +139,6 @@ export type TurnIntentRequest = {
   kept?: readonly string[];
   /** Called if it does either, so the turn is work of which something should stay. */
   onLasting?: () => void;
-  /** Called if the judge gave no answer, also when asked again. The verdict then says nothing. */
-  onUnjudged?: () => void;
   /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
@@ -511,6 +509,11 @@ const LOOKED_INTO = new Set([
   "other_work",
 ]);
 
+/**
+ * The words wait for the judge, and there is no second try. Of 4,901 recorded turns, 20 had no answer
+ * within 4 seconds.
+ */
+const TURN_TIMEOUT_MS = 8_000;
 const HANGUP_MIN_CONFIDENCE = 0.7;
 const ANALYSIS_MIN_CONFIDENCE = 0.7;
 const DESKTOP_PHRASE_MIN_CONFIDENCE = 0.75;
@@ -687,9 +690,6 @@ type Message = { role: "developer" | "user" | "assistant"; text: string };
 
 type Question = { name: string; instructions: string; choices: readonly Choice[] };
 
-/** The judge does not take such a request, so it is no use to ask again. */
-class InputRefused extends Error {}
-
 /**
  * Ask one or more multiple-choice questions about the same input. Each answer is the offered
  * choice the model named, with its confidence, or undefined. Throws when the request fails.
@@ -726,13 +726,7 @@ async function decideWithConfidence(
       questions: questions.map((question) => ({ type: "choice", ...question })),
     }),
   });
-  if (!response.ok) {
-    const { status } = response;
-    const message = `Decisions API responded with HTTP ${status}`;
-    throw status >= 500 || status === 429 || status === 408
-      ? new Error(message)
-      : new InputRefused(message);
-  }
+  if (!response.ok) throw new Error(`Decisions API responded with HTTP ${response.status}`);
   const parsed = (await readMeteredResponse(
     response,
     `${DECISIONS_MODEL}:decisions`,
@@ -816,7 +810,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       onAsksNoState,
       kept,
       onLasting,
-      onUnjudged,
       askIfAsked,
       onLookupMode,
       signal,
@@ -1094,9 +1087,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           "Asks for a specific fact from an earlier conversation beyond the broad decision or outstanding task, such as a location, identifier, quantity or exact wording. Includes a recap combined with even one such question. Excludes simple recaps and repeating what was just said.",
       });
     }
-    const ask = () =>
-      decideWithConfidence(
-        { ...options, owner },
+    try {
+      const [answer, ...additional] = await decideWithConfidence(
+        { ...options, owner, timeoutMs: options.timeoutMs ?? TURN_TIMEOUT_MS },
         [
           {
             role: "developer",
@@ -1293,12 +1286,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         ],
         signal,
       );
-    try {
-      const [answer, ...additional] = await ask().catch((error: unknown) => {
-        if (signal?.aborted || error instanceof InputRefused) throw error;
-        options.onError?.(error);
-        return ask();
-      });
       const calledOff = additional.pop();
       const lastingWish = kept && additional.pop();
       const changesKept = kept && additional.pop();
@@ -1344,25 +1331,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(lastingWish && { lastingWish: verdictOf(lastingWish) }),
         },
       );
-      if (!answer) {
-        onUnjudged?.();
-        return "unsure";
-      }
-      // A request of its own, whatever it was taken for: it stops no other work. Unless it was said
-      // to somebody else. Only the question of a wish asks whether it is one for the assistant, so
-      // the surer of the two decides.
-      const isForOthers = answer.choice === "ambient";
-      const isLasting =
-        (changesKept?.choice === "yes" &&
-          changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE &&
-          !isForOthers) ||
-        (lastingWish?.choice === "yes" &&
-          lastingWish.confidence >= LASTING_WISH_MIN_CONFIDENCE &&
-          !(isForOthers && answer.confidence >= lastingWish.confidence));
-      if (isLasting) onLasting?.();
-      const callsOffReminder =
-        calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
-      if (isLasting || (callsOffReminder && !isForOthers)) return activeTask ? "steer" : "delegate";
+      if (!answer) return "unsure";
       if (LOOKED_INTO.has(answer.choice)) {
         if (shown?.choice === "phone_screen") {
           onOfferedScreen?.("yes");
@@ -1381,7 +1350,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       if (answer.choice === "visual") {
         // Something to be done on the screen is never only looked at.
         if (operatesScreen?.choice === "yes") return "desktop";
-        if (needsScreen?.choice === "no") return "none";
+        if (needsScreen?.choice !== "no") return "visual";
       }
       if (
         needsScreen?.choice === "yes" &&
@@ -1389,6 +1358,22 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         LOOKED_INTO.has(answer.choice)
       )
         return "visual";
+      // A request of its own, whatever it was taken for: it stops no other work. Unless it was said
+      // to somebody else. Only the question of a wish asks whether it is one for the assistant, so
+      // the surer of the two decides.
+      const isForOthers = answer.choice === "ambient";
+      const isLasting =
+        (changesKept?.choice === "yes" &&
+          changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE &&
+          !isForOthers) ||
+        (lastingWish?.choice === "yes" &&
+          lastingWish.confidence >= LASTING_WISH_MIN_CONFIDENCE &&
+          !(isForOthers && answer.confidence >= lastingWish.confidence));
+      if (isLasting) onLasting?.();
+      const callsOffReminder =
+        calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
+      if (isLasting || (callsOffReminder && !isForOthers)) return activeTask ? "steer" : "delegate";
+      if (answer.choice === "visual") return "none";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
       // or bypass the caller and connection checks at dispatch.
@@ -1439,8 +1424,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
       return choice as TurnIntent;
     } catch (error) {
-      options.onError?.(error);
-      if (!signal?.aborted) onUnjudged?.();
+      if (!signal?.aborted) options.onError?.(error);
       return "unsure";
     }
   };

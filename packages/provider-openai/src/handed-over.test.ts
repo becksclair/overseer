@@ -887,57 +887,114 @@ const outOfReach = (): Verdict => {
 
 describe("words that nobody could judge", () => {
   test.each([
-    ["with nothing running", {}, { name: "delegate_to_operator" }],
-    // If that work waits for an answer, this is not known to be it.
-    ["beside other work", running, { name: "steer_operator", isUnclear: true }],
-  ])("go to whoever does the work, %s", async (_, work, handedOver) => {
+    ["with nothing running", {}],
+    ["beside other work", running],
+  ])("start nothing by themselves, %s", async (_, work) => {
     const c = await call(outOfReach, work);
-    c.says(CORRECTION);
+    c.says(TALK_WORDS);
     await Bun.sleep(6_000);
-    expect(c.calls).toMatchObject([{ ...handedOver, instruction: CORRECTION }]);
-    expect(c.questions).toHaveLength(2);
+    expect(c.questions).toHaveLength(1);
+    c.sheSays("It is.");
+    await Bun.sleep(6_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
   });
 
-  test("are what she took them for if she handed them over", async () => {
-    const c = await call(outOfReach, running);
+  test("start nothing when the call ends right after them", async () => {
+    const c = await call(outOfReach);
+    c.says(TALK_WORDS);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
+  });
+
+  test.each([
+    ["with nothing running", {}, "delegate_to_operator"],
+    ["beside other work", running, "steer_operator"],
+  ] as const)("are what she took them for if she handed them over, %s", async (_, work, name) => {
+    const c = await call(outOfReach, work);
     c.says(CORRECTION);
     c.sheHandsOver();
     await Bun.sleep(6_000);
-    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: CORRECTION }]);
+    expect(c.calls).toMatchObject([{ name, instruction: CORRECTION }]);
     expect(c.calls[0]).not.toHaveProperty("isUnclear");
   });
 
-  test("go there when the call ends right after them", async () => {
-    const c = await call(outOfReach);
+  test.each([
+    ["with nothing running", {}, "delegate_to_operator"],
+    ["beside other work", running, "steer_operator"],
+  ] as const)("are handed over if she says that it gets done, %s", async (_, work, name) => {
+    const c = await call(outOfReach, { ...work, judgePromise: async () => true });
     c.says(CORRECTION);
-    c.hangsUp();
+    await Bun.sleep(3_000);
+    c.sheSays("I’ll change that.");
+    await Bun.sleep(9_000);
+    expect(c.calls).toMatchObject([{ name, instruction: CORRECTION, promised: [{}] }]);
+  });
+});
+
+describe("words that are still with the judge", () => {
+  const answers = (wish: Verdict, intent = TALK) =>
+    Response.json({ answers: [intent, NO, wish, verdict("nothing", 0.9)] });
+  /** Each question to the judge waits until it is settled here. */
+  const withJudge = async () => {
+    const asked: {
+      signal: AbortSignal;
+      settle: ReturnType<typeof Promise.withResolvers<Response>>;
+    }[] = [];
+    const c = await call(TALK, {
+      kept: () => [],
+      classify: createDecisionsClassifier({
+        apiKey: "fixture",
+        fetch: ((_: string, { signal }: RequestInit) => {
+          const settle = Promise.withResolvers<Response>();
+          asked.push({ signal: signal!, settle });
+          return settle.promise;
+        }) as unknown as typeof fetch,
+      }),
+    });
+    c.says(TALK_WORDS);
+    await Bun.sleep(5_000);
+    expect(asked).toHaveLength(1);
+    return { ...c, asked };
+  };
+
+  test("are not sent to it again after a Reset", async () => {
+    const { asked, resets, calls } = await withJudge();
+    resets();
+    expect(asked[0]!.signal.aborted).toBe(true);
+    asked[0]!.settle.reject(new Error("The service failed"));
+    await Bun.sleep(6_000);
+    expect([asked.length, calls]).toEqual([1, []]);
+  });
+
+  test.each([
+    ["fails", undefined],
+    ["finds a wish in them", YES],
+  ])("go by the last judgment if the call ends and the one before %s", async (_, wish) => {
+    const { asked, hangsUp, calls } = await withJudge();
+    hangsUp();
+    await Bun.sleep(0);
+    expect(asked).toHaveLength(2);
+    const { settle } = asked[0]!;
+    if (wish) settle.resolve(answers(wish));
+    else settle.reject(new Error("The service failed"));
     await Bun.sleep(100);
-    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+    asked[1]!.settle.resolve(answers(NO));
+    await Bun.sleep(100);
+    expect(calls).toEqual([]);
   });
 
-  test("do not answer an offer, and may be about the screen of a Mac", async () => {
-    const waitingTask = { state: "offered", instruction: LETTER, offerId: "offer" } as const;
-    const offered = await call(outOfReach, { waitingTask: () => waitingTask });
-    offered.says("Go on, then.");
-    await Bun.sleep(6_000);
-    expect(offered.calls).toEqual([]);
-
-    for (const screen of ["ordinary", "unsure"] as const) {
-      const c = await call(outOfReach, {
-        desktopMode: () => "read",
-        judgeScreen: async () => screen,
-      });
-      c.saysAtMac(CORRECTION);
-      await Bun.sleep(6_000);
-      expect(c.calls).toHaveLength(screen === "ordinary" ? 1 : 0);
-    }
-  });
-
-  test("of a caller start nothing", async () => {
-    const c = await call(outOfReach, { channel: "phone_call", isExternalPhoneSession: () => true });
-    c.says(CORRECTION);
-    await Bun.sleep(6_000);
-    expect(c.calls).toEqual([]);
+  test("go by the last judgment also if the one before comes after it", async () => {
+    const { asked, hangsUp, calls } = await withJudge();
+    hangsUp();
+    await Bun.sleep(0);
+    asked[1]!.settle.resolve(answers(NO, verdict("delegate", 0.9)));
+    asked[0]!.settle.resolve(answers(YES));
+    await Bun.sleep(100);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toHaveProperty("isLasting");
   });
 });
 
