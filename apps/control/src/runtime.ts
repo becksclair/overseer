@@ -185,6 +185,7 @@ import {
 } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import type {
+  ActiveWork,
   FactReach,
   AndroidScreenOffer,
   LiveCallStart,
@@ -500,7 +501,14 @@ type ActiveTask = TaskDispatch & {
   /** When that was. */
   checkedSince?: number;
   /** The latest step the operator described, and when it began. */
-  step?: { text: string; at: number };
+  step?: {
+    text: string;
+    at: number;
+    /** Something else was reported since. */
+    isPast?: boolean;
+  };
+  /** The operator itself last reported that it waits for an approval. */
+  awaitsApproval?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -6342,6 +6350,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       slot.task.round = (slot.task.round ?? 0) + 1;
       (slot.task.additions ??= []).push(claimed.instruction);
       slot.task.additionCount = (slot.task.additionCount ?? 0) + 1;
+      // It was a step towards what they had asked for until now.
+      delete slot.task.step;
     }
     if (!claimed) {
       const current = ledger.delegationSteerForProviderCall(
@@ -10497,9 +10507,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             name: "operator_permission",
             outcome: "approval_required",
           });
-        // Several calls can belong to one step, which began with the first of them.
-        if (event.activity && event.activity !== task.step?.text)
-          task.step = { text: event.activity, at: Date.now() };
+        task.awaitsApproval = event.approval;
+        // Calls that name a step one right after the other belong to it, and it began with the
+        // first. Named again after anything else, it was begun anew.
+        if (event.activity) {
+          if (event.activity !== task.step?.text || task.step.isPast)
+            task.step = { text: event.activity, at: Date.now() };
+        } else if (task.step) task.step.isPast = true;
         append(task, {
           ...base,
           type: "TaskProgress",
@@ -13451,12 +13465,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
       return service.bindDaemonTools(sessionId, dispatchId, trigger, sessionTrustTier(sessionId));
     },
-    /** What the operator last said it was doing for that task. */
-    activeTaskStep(sessionId: string) {
+    /** How it stands with that task, as far as the operator has said. */
+    activeWork(sessionId: string): ActiveWork | undefined {
       const task = slot.task;
-      if (task?.state !== "active" || task.sessionId !== sessionId || !task.step) return undefined;
+      if (task?.state !== "active" || task.sessionId !== sessionId) return undefined;
+      const { step, awaitsApproval } = task;
+      const waitsFor = openQuestion(task)
+        ? "answer"
+        : awaitsApproval || service.waitingApproval(sessionId, task.taskId, task.commandId)
+          ? "approval"
+          : undefined;
       return {
-        ...task.step,
+        ...(step && { step: { text: step.text, at: step.at } }),
+        ...(waitsFor && { waitsFor }),
         sources: recordedSources(ledger.database, sessionId, task.taskId),
       };
     },

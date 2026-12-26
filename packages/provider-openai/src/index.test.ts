@@ -15,6 +15,7 @@ import {
   LiveSpeakingState,
   OpenAiLiveGateway,
   openAiPrompts,
+  type ActiveWork,
   type FunctionCall,
   type LiveGatewayOptions,
   type LiveTurn,
@@ -91,7 +92,7 @@ function harness(
   const passedOffers: string[] = [];
   const state: {
     activeTask?: string;
-    activeStep?: { text: string; at: number };
+    activeWork?: Omit<ActiveWork, "sources">;
     waitingTask?: WaitingTask;
     intent: TurnIntent;
     failCalls?: boolean;
@@ -164,7 +165,7 @@ function harness(
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
-    activeStep: () => state.activeStep && { ...state.activeStep, sources: [] },
+    activeWork: () => state.activeWork && { ...state.activeWork, sources: [] },
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
     onDecisionUsage: options.onDecisionUsage,
@@ -292,6 +293,63 @@ function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   }
   return { ...live, speak, pair };
 }
+
+/** Work under way, on a call where Live takes each cue and she says a word on it. */
+async function waitingCall(options: Parameters<typeof harness>[0] = {}) {
+  const live = harness({
+    intent: "delegate",
+    timing: { workingNudgeMs: [2_000, 5_000, 5_000, 5_000] },
+    ...options,
+  });
+  await live.start();
+  live.push({
+    type: "session.input_transcript.delta",
+    delta: "Show me the ferries.",
+    start_ms: 0,
+    end_ms: 100,
+  });
+  let at = 1_000;
+  const talk = (role: "input" | "output", start: number, end: number) =>
+    live.push({
+      type: `session.${role}_transcript.delta`,
+      delta: "Hm, hm.",
+      start_ms: start,
+      end_ms: end,
+    });
+  const call = {
+    ...live,
+    /** The next cue, at the moment she is given it. */
+    async cue() {
+      const seen = live.appends("commentary").length;
+      while (live.appends("commentary").length === seen) await Bun.sleep(100);
+      return live.appends("commentary").at(-1)! as { event_id: string; content: string };
+    },
+    takes: ({ event_id }: { event_id: string }) =>
+      live.push({ type: "session.commentary.appended", client_event_id: event_id }),
+    speaks: () => talk("output", (at += 2_000), at + 1_000),
+    /** They speak over the end of what she says. */
+    cutsIn: () => talk("input", at + 500, at + 1_500),
+    /** The next cue, which she takes and says a word on. */
+    async cueSaid() {
+      const cue = await call.cue();
+      call.takes(cue);
+      await Bun.sleep(100);
+      call.speaks();
+      await Bun.sleep(100);
+      return cue.content;
+    },
+    output: (output: Record<string, unknown>) =>
+      live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: live.calls[0]!.providerCallId,
+        sources: [],
+        output,
+      }),
+  };
+  return call;
+}
+const atStep = (text: string) => ({ step: { text, at: Date.now() } });
 
 /** A call that lost its network, and the same call connected again. */
 async function reconnecting() {
@@ -2980,73 +3038,160 @@ describe("OpenAiLiveGateway", () => {
     }
   });
 
-  test("once a wait goes on, she hears how long it has run and what is being done", async () => {
-    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [2_000, 5_000, 5_000] } });
-    await live.start();
-    try {
-      live.say("Show me the photo.");
-      await Bun.sleep(3_000);
-      live.state.activeStep = { text: 'Opening "lighthouse"', at: Date.now() };
-      await Bun.sleep(4_500);
-      live.state.activeStep = undefined;
-      await Bun.sleep(6_000);
-      const cues = live.appends("commentary").map((frame) => String(frame.content));
-      expect(cues).toHaveLength(3);
-      expect(cues[0]).toBe(firstBusyCue);
-      expect(cues[1]).toMatch(/running for [78] seconds .*started 4 seconds ago: "Opening/);
-      expect(cues[1]).toContain(String.raw`"Opening \"lighthouse\""`);
-      expect(cues[2]).toMatch(/running for 1[2-4] seconds/);
-      expect(cues[2]).not.toContain("lighthouse");
-      // The step changed each time, so all of it was new to her.
-      for (const cue of cues) expect(cue).not.toContain("already given");
-    } finally {
-      live.gateway.closeAll();
-    }
-  });
-
-  test.each([
-    ["en", /already given this 5 seconds ago, and nothing new/, /started 1[23] seconds ago/],
-    ["es-ES", /ya lo recibiste hace 5 segundos/, /empezado hace 1[23] segundos/],
-  ] as const)("a wait that brings nothing new says so in %s", async (locale, same, age) => {
-    const live = harness({
-      intent: "delegate",
-      language: locale,
-      timing: { workingNudgeMs: [2_000, 5_000, 5_000, 5_000, 5_000] },
+  describe("once a wait goes on", () => {
+    test("she hears how long it has run and what is being done", async () => {
+      const call = await waitingCall();
+      try {
+        expect(await call.cueSaid()).toBe(firstBusyCue);
+        call.state.activeWork = atStep('Opening "lighthouse"');
+        const second = await call.cueSaid();
+        expect(second).toMatch(/started 9 seconds ago .*started 7 seconds ago: "Opening/);
+        expect(second).toContain(String.raw`"Opening \"lighthouse\""`);
+        call.state.activeWork = undefined;
+        const third = await call.cueSaid();
+        expect(third).toMatch(/started 15 seconds ago/);
+        expect(third).not.toContain("lighthouse");
+        // The step changed each time, so all of it was new to her.
+        expect(second + third).not.toContain("already given");
+      } finally {
+        call.gateway.closeAll();
+      }
     });
-    await live.start();
-    try {
-      live.state.activeStep = { text: "Reading the timetable", at: Date.now() };
-      live.say("Show me the ferries.");
-      await Bun.sleep(13_500);
-      // Back at the same kind of step, which began again and so is news.
-      live.state.activeStep = { text: "Reading the timetable", at: Date.now() };
-      await Bun.sleep(10_000);
-      const cues = live.appends("commentary").map((frame) => String(frame.content));
-      expect(cues).toHaveLength(5);
-      expect(cues[1]).not.toMatch(same);
-      expect(cues[2]).toMatch(same);
-      expect(cues[2]).toContain('"Reading the timetable"');
-      expect(cues[2]).toMatch(age);
-      expect(cues[3]).not.toMatch(same);
-      expect(cues[4]).toMatch(same);
-    } finally {
-      live.gateway.closeAll();
-    }
-  });
 
-  test("a wait in which no step was reported says that nothing new came", async () => {
-    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [2_000, 5_000, 5_000] } });
-    await live.start();
-    try {
-      live.say("Show me the ferries.");
-      await Bun.sleep(13_500);
-      const cues = live.appends("commentary").map((frame) => String(frame.content));
-      expect(cues).toHaveLength(3);
-      expect(cues[1]).not.toContain("already given");
-      expect(cues[2]).toContain("already given this 5 seconds ago");
-    } finally {
-      live.gateway.closeAll();
-    }
+    test.each([
+      ["en", /already given this 6 seconds ago, and you have been given nothing newer/],
+      ["es-ES", /ya lo recibiste hace 6 segundos y desde entonces no has recibido/],
+    ] as const)("what she has had already is called that in %s", async (language, had) => {
+      const call = await waitingCall({ language });
+      try {
+        await call.cueSaid();
+        call.state.activeWork = atStep("Reading the timetable");
+        const age = () =>
+          `${Math.round((Date.now() - call.state.activeWork!.step!.at) / 1000)} (?:seconds|segundos)`;
+        expect(await call.cueSaid()).not.toMatch(had);
+        const again = await call.cue();
+        expect(again.content).toMatch(had);
+        expect(again.content).toContain('"Reading the timetable"');
+        expect(again.content).toMatch(new RegExp(age()));
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
+    test("so is a wait in which no step was reported", async () => {
+      const call = await waitingCall();
+      try {
+        await call.cueSaid();
+        expect(await call.cueSaid()).not.toContain("already given");
+        expect(await call.cueSaid()).toContain("already given this 6 seconds ago");
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
+    test.each([
+      [
+        "a part of the result",
+        (call) => call.output({ status: "partial", summary: "The first ferry leaves at nine." }),
+      ],
+      [
+        "a question",
+        (call) => call.output({ status: "question", prompt: "From which harbour?", choices: [] }),
+      ],
+      [
+        "a card",
+        (call) =>
+          call.gateway.noteWatch({
+            voiceSessionId: "voice-1",
+            providerSessionId: "live_1",
+            key: "card:1",
+            brief: "A card asks whether to book the nine o'clock ferry.",
+            sources: [],
+            bare: true,
+          }),
+      ],
+      [
+        "the same step, begun anew",
+        (call) => void (call.state.activeWork = atStep("Reading the timetable")),
+      ],
+    ] as const satisfies readonly (readonly [
+      string,
+      (call: Awaited<ReturnType<typeof waitingCall>>) => unknown,
+    ])[])("%s in between is newer than what she had", async (_, comes) => {
+      const call = await waitingCall();
+      try {
+        call.state.activeWork = atStep("Reading the timetable");
+        await call.cueSaid();
+        await call.cueSaid();
+        await comes(call);
+        await Bun.sleep(200);
+        expect(await call.cueSaid()).not.toContain("already given");
+        // From there on it is counted again.
+        expect(await call.cueSaid()).toContain("already given this 6 seconds ago");
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
+    test.each([
+      ["Live refused", "refused"],
+      ["she has said nothing on", "silence"],
+      ["was cut off by them", "overlap"],
+    ] as const)("a cue that %s does not count as had", async (_, why) => {
+      const call = await waitingCall();
+      try {
+        await call.cueSaid();
+        const cue = await call.cue();
+        // What they put in between is no request.
+        call.state.intent = "none";
+        if (why === "refused") {
+          call.takes({ event_id: "given earlier" });
+          call.push({ type: "error", error: { client_event_id: cue.event_id, message: "no" } });
+        } else call.takes(cue);
+        await Bun.sleep(100);
+        if (why !== "silence") call.speaks();
+        if (why === "overlap") call.cutsIn();
+        expect((await call.cue()).content).not.toContain("already given");
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
+    test.each([
+      ["en", "answer", "It is waiting for her answer to its question."],
+      ["en", "approval", "It is waiting for her approval of something it wants to do."],
+      ["es-ES", "answer", "Está esperando que ella responda a su pregunta."],
+      ["es-ES", "approval", "Está esperando que ella apruebe algo que quiere hacer."],
+    ] as const)(
+      "in %s, work that waits for an %s is not under way",
+      async (language, waitsFor, told) => {
+        const call = await waitingCall({ language });
+        try {
+          call.state.activeWork = atStep("Reading the timetable");
+          await call.cueSaid();
+          await call.cueSaid();
+          call.state.activeWork = { ...call.state.activeWork, waitsFor };
+          const cue = await call.cueSaid();
+          expect(cue).toContain(told);
+          expect(cue).not.toContain("timetable");
+          expect(cue).not.toMatch(/already given|ya lo recibiste/);
+          expect(await call.cueSaid()).toMatch(/already given|ya lo recibiste/);
+        } finally {
+          call.gateway.closeAll();
+        }
+      },
+    );
+
+    test("no time is negative once the clock was set back", async () => {
+      const call = await waitingCall();
+      try {
+        await call.cueSaid();
+        call.state.activeWork = { step: { text: "Reading", at: Date.now() + 60_000 } };
+        expect(await call.cueSaid()).toContain('started 0 seconds ago: "Reading"');
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
   });
 
   test("a local handoff cannot queue a working sound during standby", async () => {

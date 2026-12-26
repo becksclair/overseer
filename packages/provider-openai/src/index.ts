@@ -653,10 +653,8 @@ export type LiveGatewayOptions = {
   workingNudges?: "commentary" | "thinking" | "off";
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
-  /** What the operator last said it was doing for that work, and when. */
-  activeStep?: (
-    voiceSessionId: string,
-  ) => { text: string; at: number; sources: Sources } | undefined;
+  /** How it stands with that work, as far as the operator has said. */
+  activeWork?: (voiceSessionId: string) => ActiveWork | undefined;
   /** The request that could not start, awaiting consent or held for a later attempt. */
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** She talked past the offer `offerId`, so her later turns no longer answer it. */
@@ -915,6 +913,14 @@ export type FactReach =
   | { state: "waiting" | "sent" }
   /** `said` is about one that she is to say. Of any other nobody knows whether she spoke of it. */
   | { state: "given"; at: number; said?: "not_yet" | "unsure" | "heard" };
+/** The operator's own work for a call. */
+export type ActiveWork = {
+  /** What it last said it was doing, and since when. */
+  step?: { text: string; at: number };
+  /** The owner has not answered its question yet, or has not decided what it asked approval for. */
+  waitsFor?: "answer" | "approval";
+  sources: Sources;
+};
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
@@ -1249,8 +1255,19 @@ type ActiveCall = {
     callId: string;
     folded: string[];
     nudges: number;
-    /** When she was last told how it stands, and when the step she was told of had begun. */
-    cued?: { at: number; stepAt?: number };
+    /**
+     * The last cue that said how it stands. Forgotten as soon as she is given anything else, which
+     * can be about this work: a part of the result, a question or a card.
+     */
+    cued?: {
+      append: string;
+      at: number;
+      /** What it said. */
+      about: Pick<ActiveWork, "waitsFor"> & { stepAt?: number };
+      isGiven?: true;
+      /** She has since finished a turn that nobody spoke over. */
+      isTakenIn?: true;
+    };
     startedAt: number;
     timer?: Timer;
     /** The question behind it, if the voice model did not hand it off and may have answered it. */
@@ -1783,7 +1800,8 @@ function connectGreetingMessages(
   return [developerMessage(deviceNote + greeting)];
 }
 
-const secondsSince = (at: number) => Math.round((Date.now() - at) / 1000);
+/** Never less than none, as the clock can be set back. */
+const secondsSince = (at: number) => Math.max(0, Math.round((Date.now() - at) / 1000));
 
 /** What a call is told as it starts, where that can be taken back until it is sent. */
 export type LiveCallStart = {
@@ -3211,8 +3229,10 @@ export class OpenAiLiveGateway {
       call.unheard.confirmed(event.client_event_id);
       for (const fact of call.watchFacts.values())
         if (fact.append === event.client_event_id) fact.givenAt ??= Date.now();
+      this.cueGiven(call, event.client_event_id);
     } else if (event.type === "session.commentary.appended") {
       call.unheard.confirmed(event.client_event_id);
+      this.cueGiven(call, event.client_event_id);
       const placed = Number.isFinite(event.start_ms)
         ? call.unheard.placed(event.client_event_id, event.start_ms)
         : undefined;
@@ -4564,6 +4584,7 @@ export class OpenAiLiveGateway {
       call.lastUserTurn = { startMs: turn.startMs, endMs: turn.endMs };
       this.noteResultsOverSpeech(call, call.lastUserTurn);
     }
+    if (role === "assistant" && route) this.noteTakenIn(call, turn);
     const context = this.contextOf(call, turn);
     const armedCapture =
       role === "user"
@@ -7966,21 +7987,45 @@ export class OpenAiLiveGateway {
       if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
       if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false) {
         const { busySound, stillWorking } = openAiPrompts(call.locale);
-        const step = work.nudges ? this.opts.activeStep?.(call.voiceSessionId) : undefined;
+        const active = work.nudges ? this.opts.activeWork?.(call.voiceSessionId) : undefined;
+        const { step, waitsFor } = active ?? {};
         const { cued } = work;
+        const isSame =
+          cued?.isTakenIn && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
         const cue = work.nudges
           ? stillWorking({
               seconds: secondsSince(work.startedAt),
+              ...(waitsFor && { waitsFor }),
               ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
-              ...(cued && cued.stepAt === step?.at && { sameSince: secondsSince(cued.at) }),
+              ...(isSame && { sameSince: secondsSince(cued.at) }),
             })
           : busySound;
-        const isSent = this.append(call, kind, work.callId, cue, step ? step.sources : []);
-        if (isSent && work.nudges) work.cued = { at: Date.now(), stepAt: step?.at };
+        const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
+        if (isSent && work.nudges)
+          work.cued = {
+            append: call.lastAppend!,
+            at: Date.now(),
+            about: { waitsFor, stepAt: step?.at },
+          };
         work.nudges += 1;
       }
       this.scheduleNudge(call, work);
     }, quietLeft());
+  }
+
+  /** Live took the cue. One that it refused never reached her. */
+  private cueGiven(call: ActiveCall, append: unknown): void {
+    const cued = call.work?.cued;
+    if (cued && cued.append === append) cued.isGiven = true;
+  }
+
+  /** What she had been given when she began this turn, unless their words cut into it. */
+  private noteTakenIn(call: ActiveCall, turn: OpenTurn): void {
+    const isOver = (theirs: Pick<OpenTurn, "startMs" | "endMs"> | undefined) =>
+      theirs !== undefined && theirs.startMs < turn.endMs && turn.startMs < theirs.endMs;
+    if (isOver(call.open.user) || isOver(call.lastUserTurn)) return;
+    const cued = call.work?.cued;
+    if (cued?.isGiven && cued.at < turn.startedAt) cued.isTakenIn = true;
   }
 
   /** What came of the owner's own request, unlike news from outside, goes with a Reset. */
@@ -9549,6 +9594,8 @@ export class OpenAiLiveGateway {
         }),
       );
       call.unmeteredTokens += (byteLength(text) / MAX_APPEND_CHARS) * APPEND_TOKENS;
+      // What the room looks like is nothing about the work.
+      if (!scene) delete call.work?.cued;
       if (kind === "commentary" && nativeId && !pending) call.delegations.set(nativeId, "released");
       if (kind === "commentary") call.lastTranscriptAt = Date.now();
       told(true);

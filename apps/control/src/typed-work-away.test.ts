@@ -98,6 +98,8 @@ describe("typed work while the owner is away", () => {
     let owner = await away.open();
     await away.ask(owner);
     const first = await owner.card();
+    // A cue on a call would say that, and not that the work goes on.
+    expect(away.runtime.activeWork(away.sessionId)?.waitsFor).toBe("approval");
     for (let round = 0; round < 3; round++) {
       await away.gone(owner);
       await Bun.sleep(250);

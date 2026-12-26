@@ -3506,29 +3506,57 @@ describe("sending work back to the operator", () => {
 
   test("a step that is reported again keeps the time it began", async () => {
     const operator = new FakeOperator();
-    const { runtime, close } = await voiceTask(operator);
+    const { runtime, voiceCall, close } = await voiceTask(operator);
     let reports = 0;
-    const report = async (activity: string) => {
-      const text = `report ${(reports += 1)}`;
+    const report = async (activity?: string, more?: { review?: string; approval?: true }) => {
+      const text = `report ${(reports += 1)}.`;
       operator.emit({
         kind: "progress",
         eventId: text,
         threadId: "operator-session",
         text,
-        activity,
+        ...(activity && { activity }),
+        ...more,
       });
       await until(() => JSON.stringify(runtime.ledger.replay("voice-1", 0)).includes(text));
-      return runtime.activeTaskStep("voice-1")!;
+      await Bun.sleep(5);
+      return runtime.activeWork("voice-1")!;
     };
+    const TIMETABLE = "Reading the timetable";
     try {
-      const first = await report("Reading the timetable");
-      await Bun.sleep(5);
-      expect(await report("Reading the timetable")).toEqual(first);
-      const next = await report("Comparing the prices");
+      let last = (await report(TIMETABLE)).step!;
+      expect(last.text).toBe(TIMETABLE);
+      expect((await report(TIMETABLE)).step).toEqual(last);
+      const next = (await report("Comparing the prices")).step!;
       expect(next.text).toBe("Comparing the prices");
-      expect(next.at).toBeGreaterThan(first.at);
-      await Bun.sleep(5);
-      expect((await report("Reading the timetable")).at).toBeGreaterThan(next.at);
+      expect(next.at).toBeGreaterThan(last.at);
+
+      // Named again after something else, it is another round of it, and no longer the same step.
+      const between = [
+        () => report("Comparing the prices"),
+        () => report(),
+        () => report(undefined, { review: "Checking what it says" }),
+        () => report(undefined, { approval: true }),
+      ];
+      for (const other of between) {
+        await other();
+        const { step, waitsFor } = await report(TIMETABLE);
+        expect(step!.at).toBeGreaterThan(last.at);
+        expect(waitsFor).toBeUndefined();
+        last = step!;
+      }
+      expect((await report(undefined, { approval: true })).waitsFor).toBe("approval");
+
+      // It was a step towards what they had asked for before.
+      await report(TIMETABLE);
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "addition",
+        name: "steer_operator",
+        instruction: "For Sunday instead",
+      });
+      expect(JSON.stringify(operator.actions.at(-1))).toContain("For Sunday instead");
+      expect(runtime.activeWork("voice-1")!.step).toBeUndefined();
     } finally {
       await close();
     }
@@ -3572,6 +3600,7 @@ describe("sending work back to the operator", () => {
         output: { status: "answer_refused" },
       });
       expect(runtime.activeTaskInstruction("voice-1")).toContain("Which checkout?");
+      expect(runtime.activeWork("voice-1")?.waitsFor).toBe("answer");
       operator.refuse = false;
       await answer("answer-2", "The overseer one");
       expect(operator.actions.filter((action) => action.kind === "question")).toHaveLength(2);
@@ -3579,6 +3608,7 @@ describe("sending work back to the operator", () => {
         providerCallId: "answer-2",
         output: { status: "answered" },
       });
+      expect(runtime.activeWork("voice-1")?.waitsFor).toBeUndefined();
     } finally {
       await close();
     }

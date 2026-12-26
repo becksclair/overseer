@@ -193,8 +193,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   taskSequenceJoiner: ", luego ",
   busySound:
     "Mientras esperas este resultado, prueba a tararear bajito o a hacer otro sonidito suave de estar pensando, y luego guarda silencio.",
-  stillWorking: ({ seconds, step, sameSince }) =>
-    `Esto lleva ${seconds} segundos en marcha y todavía no hay resultado. ${step ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no se ha comunicado nada nuevo. `}Hace un rato que nadie dice nada. Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides.`,
+  stillWorking: ({ seconds, step, waitsFor, sameSince }) =>
+    `Esto empezó hace ${seconds} segundos y todavía no hay resultado. ${waitsFor ? `Está esperando ${waitsFor === "answer" ? "que ella responda a su pregunta" : "que ella apruebe algo que quiere hacer"}. ` : step ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no has recibido nada más nuevo sobre ello. `}Hace un rato que nadie dice nada. Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides.`,
   registerPrefix: "Guía de tono, sustituyendo cualquier guía de tono anterior:",
   registerLines: {
     flirting:
