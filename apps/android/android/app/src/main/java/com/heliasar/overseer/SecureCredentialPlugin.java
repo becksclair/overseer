@@ -896,7 +896,8 @@ public class SecureCredentialPlugin extends Plugin {
         int epoch = target.epoch;
         String callId = target.voiceCallId;
         stopCallCalendar();
-        callCalendar = CallCalendar.watch(getContext().getApplicationContext(), target.sessionId, epoch, (frame, shared) -> {
+        callCalendar = CallCalendar.watch(getContext().getApplicationContext(), target.sessionId, epoch,
+                target.calendarAnswers, (frame, shared) -> {
             synchronized (this) {
                 return currentPhoneAction(socket, generation, target, epoch) && callId.equals(target.voiceCallId)
                     && socket.send(frame);
@@ -1226,8 +1227,6 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    @PluginMethod public void getOperatorModel(PluginCall call) { operatorModel(call, false); }
-    @PluginMethod public void setOperatorModel(PluginCall call) { operatorModel(call, true); }
 
     private static String sessionPlanPath(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) return null;
@@ -1322,29 +1321,6 @@ public class SecureCredentialPlugin extends Plugin {
             if (!foreground) throw new IllegalStateException("Open Overseer to report a problem");
             return executeRequest(Clients.REPORT, config(), "/v1/problem-reports", "POST", report, null);
         });
-    }
-
-    private void operatorModel(PluginCall call, boolean update) {
-        String sessionId = call.getString("sessionId");
-        if (sessionId == null || sessionId.isBlank()) {
-            call.reject("Session ID is required", "INVALID_ARGUMENT");
-            return;
-        }
-        String path = "/v1/sessions/" + encodePathComponent(sessionId) + "/operator-model";
-        if (!update) {
-            runHttp(call, path, "GET", null);
-            return;
-        }
-        try {
-            JSONObject selection = new JSONObject();
-            selection.put("instanceId", call.getString("instanceId"));
-            selection.put("model", call.getString("model"));
-            selection.put("effort", call.getString("effort"));
-            selection.put("expectedThreadGeneration", call.getInt("expectedThreadGeneration"));
-            runHttp(call, path, "PATCH", selection);
-        } catch (JSONException error) {
-            call.reject("Invalid operator selection", "INVALID_ARGUMENT", error);
-        }
     }
 
     @PluginMethod

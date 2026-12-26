@@ -1,0 +1,499 @@
+/**
+ * What her voice knows of a job that goes on, as what its tools have verifiably done so far, and of
+ * one from another device that ends during the call. Real
+ * sockets against the real daemon, with scripted models, a real worker and a made-up plugin.
+ */
+import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import { type DoneThing, watchForDone } from "./done-so-far.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
+import { openAiCall } from "./runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { type Call, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const CARDS = {
+  actionApprovalCards: 1,
+  pluginApprovalCards: 1,
+  messageApprovalCards: 1,
+  chatApprovalCards: 1,
+  conversationCards: 1,
+};
+const TULIPS = {
+  title: "Water the tulips",
+  dueAt: "2099-01-03T17:00:00+01:00",
+  timezone: "Europe/Madrid",
+};
+const SAVE: Call = [
+  "save_reminder",
+  { ...TULIPS, settledBy: "at five in the afternoon", asksFor: "new" },
+];
+const MESSAGE = write("The tulips are fine.");
+
+class Voice extends FakePhoneRealtime {
+  readonly noted: Parameters<
+    NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["noteWatch"]>
+  >[0][] = [];
+  noteWatch(input: Voice["noted"][number]) {
+    this.noted.push(input);
+    return true;
+  }
+}
+
+async function onCall(voice = new Voice()) {
+  const work = await startTypedWork({ openAiRealtime: voice });
+  const desk = await work.owner("mac", undefined, CARDS);
+  const { epoch } = desk.socket;
+  const { reminders } = work.ledger;
+  const starts = () => openCall(work.runtime, "mac", epoch, { sessionChannel: "standard" });
+  await starts();
+  return {
+    work,
+    desk,
+    voice,
+    starts,
+    /** The owner asks for it on the call. */
+    async asks(steps: Step[], id = "ask") {
+      work.follow(steps);
+      await work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "mac",
+        providerSessionId: "rtc_mac",
+        providerCallId: id,
+        name: "delegate_to_operator",
+        instruction: "Remind me of the tulips at five, and tell Nora that they are fine",
+      });
+    },
+    types: (steps: Step[], id = "typed") => {
+      work.follow(steps);
+      desk.socket.send(task("mac", epoch, id, "Move the tulips to seven, and tell Nora"));
+    },
+    saveTulips() {
+      const runAt = Date.parse(TULIPS.dueAt);
+      reminders.saveOnce({ ...TULIPS, runAt, requestId: "earlier" }, Date.now());
+      const { id, revision } = reminders.scheduled()[0]!;
+      return { reminderId: id, revision };
+    },
+    done: () => voice.noted.filter(({ key }) => key.startsWith("done:")),
+    waits: () => until(() => voice.noted.some(({ brief }) => brief.startsWith("Waiting"))),
+    results: () =>
+      voice.outputs.filter(
+        ({ output }) => (output as { status?: string } | undefined)?.status === "completed",
+      ),
+    hangUp: () => openAiCall(work.runtime, "DELETE", { sessionId: "mac", connectionEpoch: epoch }),
+  };
+}
+
+describe("a job that goes on after one part of it is done", () => {
+  test("has her voice know of a saved reminder while a card of the same job waits", async () => {
+    const { work, desk, voice, asks, done, waits, results } = await onCall();
+    await asks([SAVE, MESSAGE]);
+    const card = await desk.card();
+    await waits();
+    // The owner can ask now, and the job has no result yet.
+    expect(outcomes(work.ledger, "mac")).toEqual([]);
+    expect(results()).toEqual([]);
+    const [note, ...more] = done();
+    expect(more).toEqual([]);
+    expect(note).toMatchObject({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      bare: true,
+      isMinor: true,
+    });
+    expect(note!.brief).toContain(
+      'the reminder "Water the tulips" was saved, and now it is due Saturday, 3 January 2099 at 17:00 (Europe/Madrid)',
+    );
+    // It never makes her speak.
+    expect(note!.toSay).toBeUndefined();
+    expect(voice.outputs).toEqual([]);
+
+    desk.approve(card);
+    await until(() => results().length > 0);
+    expect(done()).toHaveLength(1);
+    // What was sent through the card is told with the card.
+    expect(voice.noted.at(-1)!.key).toStartWith("approval-card:");
+  });
+
+  test("has her know at once what became of a reminder, and only how it is now", async () => {
+    const { work, desk, saveTulips, types, done } = await onCall();
+    const listed = saveTulips();
+    types([
+      ["change_reminder", { ...listed, dueAt: "2099-01-03T19:00:00+01:00" }],
+      ["change_reminder", { ...listed, revision: 2, paused: true }],
+      ["delete_reminder", { ...listed, revision: 3 }],
+      MESSAGE,
+    ]);
+    await desk.card();
+    expect(work.ledger.reminders.scheduled()).toEqual([]);
+    expect(done().map(({ brief }) => /tulips" was (.*)\. This/u.exec(brief)?.[1])).toEqual([
+      "changed, and now it is due Saturday, 3 January 2099 at 19:00 (Europe/Madrid)",
+      "changed, and now it is due Saturday, 3 January 2099 at 19:00 and it is paused (Europe/Madrid)",
+      "deleted",
+    ]);
+    expect(new Set(done().map(({ key }) => key)).size).toBe(1);
+  });
+
+  test("tells nothing of a refusal or of what was only read", async () => {
+    const { desk, saveTulips, asks, done } = await onCall();
+    const listed = saveTulips();
+    // Spoken, since a typed request that read the rules counts as private and tells nothing anyway.
+    await asks([
+      ["list_reminders"],
+      ["list_standing_instructions"],
+      ["change_reminder", { ...listed, revision: 7, paused: true }],
+      ["delete_reminder", { ...listed, revision: 7 }],
+      MESSAGE,
+    ]);
+    await desk.card();
+    expect(done()).toEqual([]);
+  });
+
+  test("is known on a call that starts later, but not once the job is over", async () => {
+    const { work, desk, starts, asks, done, waits, hangUp } = await onCall();
+    await asks([SAVE, MESSAGE]);
+    const card = await desk.card();
+    await waits();
+    await hangUp();
+    await starts();
+    expect(done()).toHaveLength(2);
+    expect(done()[1]!.brief).toBe(done()[0]!.brief);
+    desk.approve(card);
+    await until(() => outcomes(work.ledger, "mac").length > 0);
+    await hangUp();
+    await starts();
+    expect(done()).toHaveLength(2);
+  });
+
+  test("keeps to itself what was typed about something private", async () => {
+    const { work, desk, saveTulips, types, done } = await onCall();
+    const listed = saveTulips();
+    types([
+      () => {
+        recordTaskSources(work.ledger.database, "mac", "task-typed", "kept-out");
+        return ["delete_reminder", listed];
+      },
+      MESSAGE,
+    ]);
+    await desk.card();
+    expect(work.ledger.reminders.scheduled()).toEqual([]);
+    expect(done()).toEqual([]);
+  });
+
+  test.each([
+    ["is known on their call on another device", false, 1],
+    ["is not told on another device if a secret came in", true, 0],
+  ])("asked for on the phone, %s", async (_what, isSecret, times) => {
+    const { work, saveTulips, done } = await onCall();
+    enrollPhone(work.ledger, "phone");
+    const pocket = await work.owner("pocket", "phone", CARDS);
+    const listed = saveTulips();
+    work.follow([
+      () => {
+        if (isSecret) recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
+        return ["delete_reminder", listed];
+      },
+      MESSAGE,
+    ]);
+    const { epoch } = pocket.socket;
+    pocket.socket.send({ ...task("pocket", epoch, "far", "Forget it"), source: "android" });
+    await pocket.card();
+    expect(work.ledger.reminders.scheduled()).toEqual([]);
+    expect(done().map(({ voiceSessionId }) => voiceSessionId)).toEqual(Array(times).fill("mac"));
+    // A secret can come in while the note waits to go out.
+    if (times) {
+      expect(done()[0]!.isCurrent!()).toBe(true);
+      recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
+      expect(done()[0]!.isCurrent!()).toBe(false);
+    }
+  });
+
+  test("goes on if the call cannot be told", async () => {
+    class Deaf extends Voice {
+      override noteWatch(input: Voice["noted"][number]) {
+        if (input.key.startsWith("done:")) throw new Error("No such call");
+        return super.noteWatch(input);
+      }
+    }
+    const { work, desk, saveTulips, types } = await onCall(new Deaf());
+    types([["delete_reminder", saveTulips()], MESSAGE]);
+    desk.approve(await desk.card());
+    await until(() => work.state("typed") === "completed");
+    expect(work.requests.map(({ text }) => text).join()).toContain('\\"deleted\\":true');
+  });
+});
+
+const RULE = {
+  id: "b7a1f0de-52b4-4c0e-9d3f-0d8a5f1f6f10",
+  text: "Always ask before sending",
+  revision: 1,
+  createdBy: "assistant" as const,
+  updatedAt: "2099-01-01T00:00:00.000Z",
+};
+const THREAD = { threadId: "thread-1", title: "Tidy the shed", once: true, addedAt: "" };
+/** Runs a call that leaves the records as `after`. */
+const doing = (
+  name: string,
+  args: unknown,
+  result: unknown,
+  { before = {}, after = {} }: Record<string, { rules?: object[]; watches?: object[] }> = {},
+) => {
+  let now = before;
+  const read = watchForDone(
+    {
+      reminders: { list: () => ({ reminders: [], pausedReminders: [], items: [] }) },
+      rules: { list: () => (now.rules ?? []) as never },
+      watcher: { listWatches: () => (now.watches ?? []) as never },
+    },
+    name,
+    args,
+  );
+  now = after;
+  return read?.(result);
+};
+const saved = (action: string) => ({ action, saved: true });
+const has = { rules: [RULE], watches: [THREAD] };
+const thread = (isWatched: boolean) => ({ kind: "untrusted", data: { isWatched } });
+
+describe("a request from another device that ends during a call", () => {
+  const FERRY = "Find the ferry";
+  const ANSWER = "The ferry leaves at nine.";
+
+  /** The owner is on a call at the Mac, unless it `starts` later, and has a phone as well. */
+  async function withPhone() {
+    const at = await onCall();
+    enrollPhone(at.work.ledger, "phone");
+    const pocket = await at.work.owner("pocket", "phone", CARDS);
+    const { epoch } = pocket.socket;
+    const spokenThere = () =>
+      at.work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "pocket",
+        providerSessionId: "rtc_pocket",
+        providerCallId: "far",
+        name: "delegate_to_operator",
+        instruction: FERRY,
+      });
+    return {
+      ...at,
+      pocket,
+      spokenThere,
+      typesThere: () =>
+        pocket.socket.send({ ...task("pocket", epoch, "far", FERRY), source: "android" }),
+      isAccepted: () =>
+        at.work.ledger.replay("pocket", 0).events.some(({ type }) => type === "TaskAccepted"),
+      over: () => until(() => outcomes(at.work.ledger, "pocket").length > 0),
+      told: () => at.voice.noted.filter(({ key }) => /^(typed|ended):/u.test(key)),
+    };
+  }
+
+  test("is known to her silently, once and with its answer", async () => {
+    const { work, voice, typesThere, over, told } = await withPhone();
+    work.follow([{ says: ANSWER }]);
+    typesThere();
+    await over();
+    expect(told()).toMatchObject([
+      { voiceSessionId: "mac", providerSessionId: "rtc_mac", bare: true, isMinor: true },
+    ]);
+    const [{ brief, toSay }] = told() as [Voice["noted"][number]];
+    expect(brief).toBe(
+      `This is only for you to know, for when they come to it. The request "${FERRY}", typed by the owner on "Fixture", has been answered there, where they can read it. The answer: ${ANSWER}`,
+    );
+    expect(toSay).toBeUndefined();
+    expect(voice.outputs).toEqual([]);
+  });
+
+  /** It is asked for on a call there, which is over when it ends. */
+  async function saidThere(isCaller = false) {
+    const at = await withPhone();
+    const { work, pocket, spokenThere, isAccepted, over, told } = at;
+    const { epoch } = pocket.socket;
+    await openCall(work.runtime, "pocket", epoch, { sessionChannel: "standard" });
+    const release = work.holdRequests();
+    work.follow([{ says: ANSWER }]);
+    const handedOver = spokenThere();
+    await until(isAccepted);
+    // Whose request it was outlasts the call, which leaves the session to the owner again.
+    if (isCaller) work.ledger.isAskedByCaller = () => true;
+    await openAiCall(work.runtime, "DELETE", { sessionId: "pocket", connectionEpoch: epoch });
+    release();
+    await handedOver;
+    await over();
+    return told().map(({ brief }) => brief);
+  }
+
+  test("is known if it was said on a call there that is over", async () => {
+    expect(await saidThere()).toEqual([
+      `This is only for you to know, for when they come to it. The request "${FERRY}", said by the owner on a call on "Fixture", has been answered. Nobody knows whether they have heard that. The answer: ${ANSWER}`,
+    ]);
+  });
+
+  test("is not told if somebody else asked for it on that call", async () => {
+    expect(await saidThere(true)).toEqual([]);
+  });
+
+  test("is told without its words if it is private", async () => {
+    const { work, typesThere, over, told } = await withPhone();
+    work.follow([
+      () => {
+        recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
+        return ["list_reminders"];
+      },
+      { says: ANSWER },
+    ]);
+    typesThere();
+    await over();
+    expect(told()).toMatchObject([{ sources: [] }]);
+    expect(told()[0]!.brief).toEndWith(
+      'A request, typed by the owner on "Fixture", about something private, has been answered there, where they can read it.',
+    );
+  });
+
+  test("tells nobody else who is on a call", async () => {
+    const { work, desk, typesThere, over, told, hangUp } = await withPhone();
+    await hangUp();
+    await work.phoneCall("mac", desk.socket.epoch);
+    work.follow([{ says: ANSWER }]);
+    typesThere();
+    await over();
+    expect(told()).toEqual([]);
+  });
+
+  // What the call starts with can be read again right before the offer.
+  test.each([
+    ["and she has it once", "after its context was read"],
+    ["and is in what the call starts with", "before its context is read again"],
+  ])("can end while the call is starting, %s", async (_how, when) => {
+    const { work, voice, starts, typesThere, over, told, hangUp } = await withPhone();
+    await hangUp();
+    const connected = Promise.withResolvers<void>();
+    const createCall = voice.createCall.bind(voice);
+    let isStarting = false;
+    let read: string | undefined;
+    voice.createCall = async (input) => {
+      isStarting = true;
+      await connected.promise;
+      if (when.startsWith("before")) read = JSON.stringify(input.current?.());
+      return createCall(input);
+    };
+    const release = work.holdRequests();
+    work.follow([{ says: ANSWER }]);
+    typesThere();
+    const started = starts();
+    await until(() => isStarting);
+    release();
+    await over();
+    expect(told()).toEqual([]);
+    connected.resolve();
+    await started;
+    if (read) expect(read).toContain(ANSWER);
+    expect(told().map(({ brief }) => brief.includes(ANSWER))).toEqual(read ? [] : [true]);
+  });
+
+  test.each([
+    ["en", { kind: "desktop" }, "typed by the owner on their computer, was cancelled. The chat"],
+    ["en", {}, "typed by the owner on another device, was cancelled. The chat"],
+    ["es-ES", { kind: "watch" }, 'por escrito en su reloj, "Find the ferry", se ha cancelado.'],
+  ] as const)("names the device it came from (%s, %j)", (locale, device, words) => {
+    const askedOn = { ...device, isSpoken: false };
+    expect(
+      controlPrompts(locale).endingBrief({ askedOn, request: FERRY, status: "cancelled" }),
+    ).toContain(words);
+  });
+});
+
+describe("what a tool has done", () => {
+  test.each<[string, object, object, Parameters<typeof doing>[3], DoneThing | undefined]>([
+    [
+      "add_standing_instruction",
+      { text: ` ${RULE.text} ` },
+      saved("add"),
+      { after: has },
+      { kind: "rule", did: "saved", id: RULE.id, text: RULE.text },
+    ],
+    [
+      "update_standing_instruction",
+      { id: RULE.id, revision: 1, text: "Ask first" },
+      saved("update"),
+      { before: has, after: { rules: [{ ...RULE, text: "Ask first" }] } },
+      { kind: "rule", did: "changed", id: RULE.id, text: "Ask first" },
+    ],
+    [
+      "delete_standing_instruction",
+      { id: RULE.id, revision: 1 },
+      saved("delete"),
+      { before: has },
+      { kind: "rule", did: "deleted", id: RULE.id, text: RULE.text },
+    ],
+    [
+      "watch_t3_thread",
+      { threadId: " thread-1 " },
+      thread(true),
+      { after: has },
+      { kind: "thread", did: "watched", id: "thread-1", title: "Tidy the shed" },
+    ],
+    [
+      "stop_watching_t3_thread",
+      { threadId: "thread-1" },
+      { stopped: true },
+      { before: has },
+      { kind: "thread", did: "unwatched", id: "thread-1", title: "Tidy the shed" },
+    ],
+    // None of these changed anything.
+    [
+      "add_standing_instruction",
+      { text: RULE.text },
+      { alreadySaved: true },
+      { before: has, after: has },
+      undefined,
+    ],
+    [
+      "delete_standing_instruction",
+      { id: RULE.id, revision: 2 },
+      { kind: "denied", reason: "The instruction changed." },
+      { before: has, after: has },
+      undefined,
+    ],
+    ["watch_t3_thread", { threadId: "thread-1" }, thread(false), {}, undefined],
+    ["stop_watching_t3_thread", { threadId: "thread-1" }, { stopped: false }, {}, undefined],
+    ["save_reminder", TULIPS, { saved: true, title: TULIPS.title }, {}, undefined],
+    ["list_reminders", {}, { reminders: [] }, {}, undefined],
+  ])("%s with %j", (name, args, result, records, expected) => {
+    expect(doing(name, args, result, records)).toEqual(expected);
+  });
+
+  const reminder = {
+    id: "r",
+    kind: "recurring" as const,
+    title: "Pay the «rent»",
+    dueAt: "2099-01-05T08:00:00.000Z",
+    timezone: "Europe/Madrid",
+    cron: "0 9 * * 1",
+    createdAt: "",
+    revision: 1,
+    runCount: 0,
+  };
+  test.each([
+    [
+      "en",
+      'the reminder "Pay the \\u00abrent\\u00bb" was saved, and now it repeats on the cron schedule 0 9 * * 1 and it is next due Monday, 5 January 2099 at 09:00 (Europe/Madrid)',
+    ],
+    [
+      "es-ES",
+      'el recordatorio "Pay the \\u00abrent\\u00bb" se ha guardado, y ahora se repite según el horario cron 0 9 * * 1 y la próxima vez es el lunes, 5 de enero de 2099, 9:00 (Europe/Madrid)',
+    ],
+  ] as const)("names a repeating reminder in %s", (locale, words) => {
+    const { workDoneBrief } = controlPrompts(locale);
+    expect(workDoneBrief({ kind: "reminder", did: "saved", reminder })).toContain(words);
+  });
+
+  test("names a thread without a title by its ID", () => {
+    const { workDoneBrief } = controlPrompts("en");
+    expect(workDoneBrief({ kind: "thread", did: "unwatched", id: "thread-1" })).toContain(
+      'the coding thread "thread-1" is no longer watched',
+    );
+  });
+});

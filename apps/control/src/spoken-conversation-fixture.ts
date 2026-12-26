@@ -1,13 +1,21 @@
-import { OpenAiLiveGateway, type LiveGatewayOptions } from "@overseer/provider-openai";
+import {
+  createWatchTriage,
+  OpenAiLiveGateway,
+  type LiveGatewayOptions,
+} from "@overseer/provider-openai";
+import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import type { LiveContextFixture } from "./live-context-briefing.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { type FakeOperator, managerFor, resetCommand } from "./runtime-fixture.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
+
+const ADMIN_TOKEN = "admin-token";
 
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */
 export async function conversation({
@@ -21,6 +29,10 @@ export async function conversation({
   operator,
   isCoding = false,
   liveContext,
+  t3Inspector,
+  answer,
+  onError,
+  phoneLinePassphrase,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -39,6 +51,12 @@ export async function conversation({
   isCoding?: boolean;
   /** What the owner's own calls start with besides the conversation. */
   liveContext?: LiveContextFixture;
+  /** What T3 Code shows of the threads that `watch` names. */
+  t3Inspector?: T3ReadOnlyInspector;
+  /** Until then the provider does not answer a new call. */
+  answer?: () => Promise<void> | undefined;
+  onError?: (error: unknown) => void;
+  phoneLinePassphrase?: PhoneLinePassphraseStore;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -55,7 +73,8 @@ export async function conversation({
     onVisualQuestion() {},
     isExternalPhoneSession: (session) => runtime.sessionTrustTier(session) !== "owner",
     activeTask: (session) => runtime.activeTaskInstruction(session),
-    activeStep: (session) => runtime.activeTaskStep(session),
+    activeWork: (session) => runtime.activeWork(session),
+    openWork: (session) => runtime.openWork(session),
     waitingTask: (session) => runtime.waitingTask(session),
     canInspectScreen: () => !camera,
     cameraOn: () => camera?.on ?? false,
@@ -65,6 +84,7 @@ export async function conversation({
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     fetch: async (_url, init) => {
       created.push(String(init?.body));
+      await answer?.();
       return Response.json({
         session: { id: `live-${created.length}` },
         transport: { sdp: "v=0\r\nanswer" },
@@ -91,7 +111,14 @@ export async function conversation({
     openAiRealtime: gateway,
     operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
+    ...(onError && { onError }),
+    ...(phoneLinePassphrase && { phoneLinePassphrase }),
     ...(liveContext && { liveContextFixture: liveContext }),
+    ...(t3Inspector && {
+      t3Inspector,
+      triageWatchEvent: createWatchTriage({ apiKey: "synthetic" }),
+      adminToken: ADMIN_TOKEN,
+    }),
     // Her own hang-up ends the call at the provider, as in the daemon.
     phoneCallControl: {
       endCall: async ({ sessionId }) => void gateway.closeCall(sessionId),
@@ -136,6 +163,16 @@ export async function conversation({
         ...extra,
       }),
     });
+  /** The owner has a coding thread watched, or no longer. */
+  const watch = async (threadId: string, on = true) => {
+    const url = `http://127.0.0.1:${runtime.port}/v1/t3/watches`;
+    const response = await fetch(on ? url : `${url}/${encodeURIComponent(threadId)}`, {
+      method: on ? "POST" : "DELETE",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      ...(on && { body: JSON.stringify({ threadId }) }),
+    });
+    if (!response.ok) throw new Error(await response.text());
+  };
   const say = (role: "input" | "output", delta: string, start_ms: number) =>
     receive(
       JSON.stringify({
@@ -148,6 +185,11 @@ export async function conversation({
     );
   /** The provider ends the call, before the app does. */
   const end = () => receive(JSON.stringify({ type: "session.closed", event_id: "end" }));
+  /** The provider lets the call sleep after some quiet, or wakes it. */
+  const setStandby = (on: boolean) =>
+    receive(
+      JSON.stringify({ type: on ? "session.paused" : "session.resumed", event_id: `sleep-${on}` }),
+    );
   /** The provider shortens what the call remembers, so it is told again what it must not lose. */
   const compact = () => {
     for (const usage_ratio of [0.92, 0.31])
@@ -199,9 +241,11 @@ export async function conversation({
     ledger.close();
   };
   return {
+    setStandby,
     call,
     reconnect,
     say,
+    watch,
     end,
     compact,
     kept,

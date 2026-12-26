@@ -36,6 +36,11 @@ export const EXCLUDED = (event: string) =>
 const IS_DISPLAY = (event: string) => `(${event}.event_type = 'TaskDisplay'
   OR (${event}.event_type = 'TaskProgress' AND ${event}.event_id GLOB '*:display'))`;
 
+/** Whether an outside caller sent this command. Only theirs say that no transcript goes along. */
+export const ASKED_BY_CALLER = (receipt: string) =>
+  `(${receipt}.envelope_json ->> '$.source' = 'openai'
+    AND ${receipt}.envelope_json ->> '$.payload.includeTranscriptTail' = 0)`;
+
 /**
  * Whether an event keeps its whole task out of the owner's own history, and of memory. A display
  * hides only itself there: what a camera or a screen showed, the labels of each message keep out of

@@ -1,6 +1,6 @@
 /** Work the owner types in the app, on the real daemon runtime with scripted models. */
 import { expect } from "bun:test";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { BrainOperatorManager, fence, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -34,7 +34,7 @@ export type Step =
   | "fails";
 export type Card = { approvalId: string; state: string; taskId: string };
 
-const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
+export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
 
 /** The client name of an enrolled phone or tablet, which its connections share. */
 const phoneClient = (deviceId: string) => `android:${deviceId}`;
@@ -59,8 +59,9 @@ export async function startTypedWork(
   writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
   const model = startCompletionsFixture();
   onCleanup(() => model.stop());
-  const ledger = openLedger("brain");
+  let ledger = openLedger("brain");
   const messenger = await installMessenger(directory, ledger);
+  let workersOf = messenger.workers;
   const extra = typeof runtimeOptions === "function" ? runtimeOptions(ledger) : runtimeOptions;
 
   /** What a worker waits for before it sends. */
@@ -69,9 +70,16 @@ export async function startTypedWork(
   let mayReport: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
-  const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
+  const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     await mayStart;
+    if (given.startsWith("Write ")) {
+      const message = JSON.stringify({ text: given.slice("Write ".length), proof: "v1" });
+      const code = `return await tools.messenger.send_message(${message});`;
+      return JSON.stringify(
+        await (tools as OperatorToolBinding).invoke("codemode", { code }, { toolCallId: "write" }),
+      );
+    }
     const call = { to: given, caption: "Here", media: { mime_type: "text/plain" } };
     const { prompt } = workers.at(-1)!;
     const [original, photo] = [/overseer-file:[^ ]+/, /overseer-file:[^ ]+-photo/].map((ref) =>
@@ -79,17 +87,28 @@ export async function startTypedWork(
     );
     const media = {
       ...call.media,
-      data_base64: (given.includes("original") ? original : (photo ?? original))![0],
+      data_base64: (given.includes("original") ? original : (photo ?? original))?.[0],
     };
-    const tool = { Note: "remember", Post: "post" }[given.split(" ", 1)[0]!];
+    const tool = { Note: "remember", Post: "post", Look: "look" }[given.split(" ", 1)[0]!];
     const code = tool
       ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
       : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
-    const run = await (tools as OperatorToolBinding).invoke(
+    const run = (await (tools as OperatorToolBinding).invoke(
       "codemode",
       { code },
       { toolCallId: "attach" },
-    );
+    )) as { source: string; sourceLabels: unknown };
+    // A real worker keeps what it read, so that others can tell what its answer rests on.
+    ledger.subagents.transcripts.commit(`subagent:${agentId}`, {
+      kind: "message",
+      payload: JSON.stringify({
+        message: {
+          role: "toolResult",
+          content: [{ type: "text", text: fence("a".repeat(32), run.source, run) }],
+          details: { sourceLabels: run.sourceLabels },
+        },
+      }),
+    });
     await mayReport;
     return JSON.stringify(run);
   });
@@ -107,8 +126,9 @@ export async function startTypedWork(
     const coordinator = new BrainSubagentCoordinator({
       brain,
       store: ledger.subagents,
-      ...messenger.workers,
+      ...workersOf,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+      onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
     });
@@ -212,7 +232,7 @@ export async function startTypedWork(
         return ((await response.json()) as { attachment: { id: string } }).attachment.id;
       },
       /** Sends the owner's words while the model follows `calls`, and returns its requests. */
-      async say(id: string, words: string, uploads: string[], calls: Call[]) {
+      async say(id: string, words: string, uploads: string[], calls: Step[]) {
         const [asked, ended] = [requests.length, outcomes(ledger, sessionId).length];
         script = calls;
         const input = task(sessionId, socket.epoch, id, words);
@@ -270,7 +290,9 @@ export async function startTypedWork(
     ]);
   return {
     owner,
-    ledger,
+    get ledger() {
+      return ledger;
+    },
     get runtime() {
       return runtime!;
     },
@@ -324,6 +346,17 @@ export async function startTypedWork(
       whileDown?.();
       await startDaemon();
     },
+    /** Goes on as after a kill: a new daemon has the ledger only as it stood then. */
+    async kill(copy: Uint8Array = ledger.database.serialize()) {
+      const path = join(directory, `killed-${crypto.randomUUID()}.sqlite`);
+      writeFileSync(path, copy);
+      await runtime!.close();
+      ledger.close();
+      ledger = openLedger("brain", path);
+      workersOf = messenger.workersOn(ledger);
+      ledger.subagents.abandonUnsettled();
+      await startDaemon();
+    },
   };
 }
 
@@ -356,6 +389,12 @@ export async function deleteHistory(
 export const send = (to: string, reference: string): Call => [
   "spawn_agent",
   { task_name: "Send a file", message: to, plugins: ["messenger"], files: [reference] },
+];
+
+/** Has a worker send Nora a message with exactly this text, once the owner approves it. */
+export const write = (text: string): Call => [
+  "spawn_agent",
+  { task_name: "Write to Nora", message: `Write ${text}`, plugins: ["messenger"] },
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do. */

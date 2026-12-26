@@ -1,12 +1,13 @@
 /** What the daemon has on record as done in a request that ended without an answer. */
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
+import { ApprovedCardStore } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
 import { helperSource, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
-import { workOnRecord } from "./work-on-record.ts";
+import { haveWorkersWritten, workOnRecord } from "./work-on-record.ts";
 
 const MAC = "mac";
 const TASK = "task-send";
@@ -71,12 +72,13 @@ test("an approved message says whom it was for and what came of it, once", () =>
   card("approved");
   expect(read()).toMatchObject({
     text: expect.stringMatching(
-      /the message to "Ada" .* approved it there\. The call is under way\.$/u,
+      /the message to "Ada" .* approved it there\. The call is under way\. A worker of it is still at work/u,
     ),
-    hasCards: true,
+    stated: ["one"],
   });
   card("done");
   call("send", { mayChange: true });
+  ledger.subagents.abandonUnsettled();
   const { text } = read();
   expect(text).toMatch(/approved it there\. The plugin answered the call\.$/u);
   expect(text.match(/Ada/gu)).toHaveLength(1);
@@ -84,7 +86,7 @@ test("an approved message says whom it was for and what came of it, once", () =>
   expect(workOnRecord(ledger.database, MAC, TASK, { toldOf: new Set([AGENT]) })).toEqual({
     text: "",
     sources: [],
-    hasCards: true,
+    stated: ["one"],
   });
 });
 
@@ -96,11 +98,41 @@ test("nobody knows what came of a call whose worker ended before the answer", ()
 });
 
 test("nothing is said if nothing is on record, or only a card that was not approved", () => {
-  expect(read(true)).toEqual({ text: "", sources: [], hasCards: false });
+  expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
   works();
   card("declined");
   call("search");
-  expect(read(true)).toEqual({ text: "", sources: [], hasCards: false });
+  ledger.subagents.abandonUnsettled();
+  expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
+});
+
+test("a card for a tool of Overseer's own is there for other devices, and its worker's only once", () => {
+  const approved = {
+    approvalId: "own",
+    sessionId: MAC,
+    threadGeneration: ledger.operatorGeneration(MAC)?.threadGeneration ?? 1,
+    taskId: TASK,
+    plugin: "phone",
+    tool: "send_text",
+    sendsMessage: true,
+    to: "Ada",
+    at: Date.now(),
+    since: Date.now(),
+    state: "done",
+    matches: [],
+  } as const;
+  const store = new ApprovedCardStore(ledger.database);
+  store.add({ ...approved, isOwnTool: true });
+  store.add({ ...approved, approvalId: "worker" });
+  expect(read()).toEqual({ text: "", sources: [], stated: [] });
+  const { text, stated } = read(true);
+  expect(text).toBe(
+    'At 2026-11-20T14:00:00.000Z the owner approved the message to "Ada" through "phone". It ended without an error.',
+  );
+  expect(stated).toEqual(["own"]);
+
+  recordSources(ledger.database, MAC, TASK, "unknown");
+  expect(read(true).text).toContain('approved the message through "phone".');
 });
 
 test("a call that needed no card is there if it may have changed something", () => {
@@ -109,7 +141,7 @@ test("a call that needed no card is there if it may have changed something", () 
   call("react", { mayChange: true });
   call("react", { mayChange: true });
   call("archive", { mayChange: true, isError: true });
-  expect(read().text).toEndWith(
+  expect(read().text).toContain(
     'without a card: the "post" action "react" (answered) 2 times, the "post" action "archive" (ended with an error).',
   );
 });
@@ -165,4 +197,28 @@ test("the cards that Overseer keeps itself, with how they ended", () => {
       'The owner approved the message to "Ben" on a card. How that ended is not known, so it may or may not have been done. ' +
       'The owner approved the new reminder "Call the baker" on a card. It was set.',
   );
+});
+
+const haveWritten = (generation = 1) => haveWorkersWritten(ledger.database, MAC, generation);
+
+test("a plugin's call may have written something, unless it only reads or shows a scene", () => {
+  works();
+  call("look");
+  call("present", { plugin: "apparition", mayChange: true });
+  expect(haveWritten()).toBe(false);
+  call("save", { mayChange: true, isError: true });
+  expect(haveWritten()).toBe(true);
+  expect(haveWritten(2)).toBe(false);
+});
+
+test("a coding job may have written something", () => {
+  expect(haveWritten()).toBe(false);
+  ledger.database.run(
+    `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+       instance_id, model, state, created_at)
+     VALUES ('job', ?, 1, 'ns', 'project', 'instance', 'model', 'stopped', 1)`,
+    [MAC],
+  );
+  expect(haveWritten()).toBe(true);
+  expect(haveWritten(2)).toBe(false);
 });

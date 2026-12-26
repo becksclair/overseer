@@ -30,7 +30,6 @@ import {
   sessionPlanMutationResultSchema,
   sessionPlanSuccessResultSchema,
   operatorModelChoiceSchema,
-  sessionModelSchema,
   problemReportResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
@@ -45,7 +44,6 @@ import {
   MAX_ATTACHMENT_FILES,
   MAX_ATTACHMENT_TOTAL_BYTES,
   type OwningClientSession,
-  type SessionModelUpdate,
   type ConversationSeen,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
@@ -69,7 +67,6 @@ import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { createAttentionReporter } from "@overseer/ui/attention";
-import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountCallShell } from "./call-shell.ts";
@@ -245,8 +242,6 @@ type NativeBridge = {
   ackReminderItem(options: { itemId: string }): Promise<unknown>;
   resumeReminder(options: { reminderId: string; revision: number }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
-  getOperatorModel(options: { sessionId: string }): Promise<unknown>;
-  setOperatorModel(options: { sessionId: string } & SessionModelUpdate): Promise<unknown>;
   getSessionPlan(options: { sessionId: string }): Promise<unknown>;
   replaceSessionPlan(options: { sessionId: string } & Record<string, unknown>): Promise<unknown>;
   patchSessionPlanItem(
@@ -1057,8 +1052,9 @@ const deliveryController = createOwningClientDeliveryController({
   onProgress: () => {},
   onPresentationError: showError,
   onLateOutcome: (delivery) => {
-    const information = delivery.payload.outcome.information;
-    if (surfacedOutcomes.add(delivery.deliveryId))
+    const { information, presentation } = delivery.payload.outcome;
+    // The chat already shows how the work ended. Only the voice needs what comes by itself.
+    if (presentation !== "automatic_reentry" && surfacedOutcomes.add(delivery.deliveryId))
       chatTimeline.append({ role: "assistant", text: information });
     const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
     return {
@@ -1132,10 +1128,6 @@ function updateComposer() {
       ? (chat.caption(running) ?? "Thinking")
       : undefined;
   presentCaption(running, thinking, voiceCall.phase === "active");
-  brainModel.setSession(
-    thread.ready ? thread.identity?.sessionId : undefined,
-    thread.identity?.threadGeneration,
-  );
   pickAttachments.disabled = !enrolled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
   if (!enrolled || lifecycleBusy) composerAttachments.close();
 }
@@ -1209,7 +1201,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     $("#jump-latest").hidden = pinned;
     if (pinned) seenReporter.check();
   },
-  onTouched: () => seenReporter.check(),
+  onMoved: () => seenReporter.check(),
   onSubmitEditableTable: submitEditedTable,
   onLostTable(markdown, because) {
     putBackIntoComposer({ text: markdown, files: [] });
@@ -1299,10 +1291,7 @@ const androidPlanApi: PlanChecklistPanelApi = {
     );
   },
 };
-const planChecklistHost = document.createElement("div");
-planChecklistHost.className = "plan-checklist-host";
-$("#conversation-panel").append(planChecklistHost);
-const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
+const planChecklist = mountPlanChecklistPanel($("#plan-checklist-root"), {
   api: androidPlanApi,
   defaultCollapsed: true,
 });
@@ -1491,13 +1480,6 @@ mountProblemReporter({
     location.assign(url.href);
   },
 });
-const brainModel = mountBrainModel($("#operator-picker-root"), async (sessionId, change) =>
-  sessionModelSchema.parse(
-    change
-      ? await Native.setOperatorModel({ sessionId, ...change })
-      : await Native.getOperatorModel({ sessionId }),
-  ),
-);
 
 /** Goes to a card that waits for the owner, of any part of the conversation. */
 function showWaitingCard(cardId: string): boolean {

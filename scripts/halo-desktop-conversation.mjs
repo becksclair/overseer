@@ -21,12 +21,24 @@ export function installDesktop(data) {
   let connected;
   const [{ persona }] = data.getSessionCatalogPage.sessions;
   const away = { available: false, reason: "Overseer is unreachable." };
-  // The files of the app are served to the page, but not to an audio worklet.
+  // Chromium does not serve the files of the app to an audio worklet. WebKit does, but there a page
+  // without its CSP cannot load one from a data URL.
   const { addModule } = AudioWorklet.prototype;
   AudioWorklet.prototype.addModule = async function (url) {
-    const code = await (await fetch(url)).text();
-    return addModule.call(this, `data:text/javascript,${encodeURIComponent(code)}`);
+    return addModule.call(this, url).catch(async () => {
+      const code = await (await fetch(url)).text();
+      return addModule.call(this, `data:text/javascript,${encodeURIComponent(code)}`);
+    });
   };
+  // WebKit reports a pointer that rests when something changes beneath it. The app runs on Chromium,
+  // which reports only what a hand moved, and takes it as a sign that the owner is there.
+  let pointer;
+  const onlyMoved = (event) => {
+    const at = `${event.clientX} ${event.clientY}`;
+    if (at === pointer) event.stopImmediatePropagation();
+    pointer = at;
+  };
+  window.addEventListener("pointermove", onlyMoved, { capture: true });
   const qa = (window.qaCall = {
     sent: [],
     connects: [],
@@ -988,7 +1000,7 @@ export async function proveSeen(page, { closeSettings }) {
       window.qaCall.receive = receive;
       return arrived;
     }, text);
-    const row = page.locator(".chat-timeline").getByText(text).first();
+    const row = page.locator(".chat-timeline").getByText(text.slice(0, 24)).first();
     await row.waitFor({ state: "attached" });
     return sequence;
   };
@@ -1017,24 +1029,40 @@ export async function proveSeen(page, { closeSettings }) {
     assert(await isSeen(sequence), `Seen after ${what}`);
   }
 
-  // Somebody who has just moved the chat reads it, also away from its end.
+  // Away from the end of the chat a result is seen once some of it is in view.
   const wheel = async (by) => {
-    const arrived = page.evaluate(
-      () =>
-        new Promise((resolve) => window.addEventListener("wheel", () => resolve(), { once: true })),
-    );
+    // Loading older messages scrolls as well, but leaves the distance to the end as it is.
+    const scroll = await page.evaluateHandle((distance) => {
+      const chat = document.querySelector("#timeline");
+      const highest = chat.scrollHeight - chat.clientHeight;
+      const toEnd = () => chat.scrollHeight - chat.clientHeight - chat.scrollTop;
+      const goal = Math.min(Math.max(toEnd() - distance, 0), highest);
+      const arrived = new Promise((resolve) => {
+        chat.addEventListener("scroll", function arrive() {
+          if (Math.abs(toEnd() - goal) > 1) return;
+          chat.removeEventListener("scroll", arrive);
+          resolve();
+        });
+      });
+      return { arrived };
+    }, by);
     await page.mouse.wheel(0, by);
-    await arrived;
+    await scroll.evaluate(({ arrived }) => arrived);
   };
   await page.locator(".chat-timeline").first().hover();
   await wheel(-900);
   await page.locator("#jump-latest").waitFor();
-  assert(await isSeen(await arrives("Came while they read")), "Seen by somebody who reads");
-  await passes(11_000);
-  const below = await arrives("Came below what they last read");
-  assert.equal(await isSeen(below), false, "Not seen further down than they are");
+  const below = await arrives(`Came below what they read. ${"It is a long answer. ".repeat(400)}`);
+  assert.equal(await isSeen(below), false, "Not seen by somebody who reads further up");
   await wheel(-100);
-  assert(await isSeen(below), "Seen once they go on reading");
+  assert.equal(await isSeen(below), false, "Not seen while they go on reading there");
+  await wheel(1_300);
+  assert(await isSeen(below), "Seen once its beginning is in view");
+  assert(await page.locator("#jump-latest").isVisible(), "The end of it is still further down");
+  const last = await arrives("Came below its end");
+  assert.equal(await isSeen(last), false, "Not seen below the long answer");
+  await wheel(100_000);
+  assert(await isSeen(last), "Seen at the end of the chat");
 
   // The app also starts again by itself, as after an update, and its window gets the focus.
   for (const presence of [

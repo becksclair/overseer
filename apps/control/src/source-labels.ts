@@ -2,7 +2,9 @@ import type { Database } from "bun:sqlite";
 import {
   areNamed,
   fromStored,
+  holdsOutsideText,
   joinSources,
+  OWN_KINDS,
   sourcesSchema,
   voiceTurnLeg,
   type ContextSnapshot,
@@ -69,13 +71,23 @@ export const lentSources = (sources: Sources): Sources =>
       ])
     : sources;
 
-const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
-/**
- * Whether its labels say that it can hold the words of someone other than the owner. Their memory
- * and their other sessions are the owner's own. What someone else wrote there has `outside` too.
- */
-export const holdsOutsideText = (sources: Sources): boolean =>
-  areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+/** The rest of its labels, when the owner's memory and their other sessions do not matter. */
+export const withoutOwn = (sources: Sources): Sources =>
+  areNamed(sources) ? sources.filter(({ kind }) => !OWN_KINDS.includes(kind)) : sources;
+
+const PUBLIC_KINDS: ReadonlySet<SourceKind> = new Set(["web", "location"]);
+/** Whether they hold nothing private of the owner's, such as public pages and the places around them. */
+export const arePublic = (sources: Sources): boolean =>
+  areNamed(sources) && sources.every(({ kind }) => PUBLIC_KINDS.has(kind));
+const OWNERS_KINDS: ReadonlySet<SourceKind> = new Set([
+  ...PUBLIC_KINDS,
+  ...OWN_KINDS,
+  "calendar",
+  "notes",
+]);
+/** Whether all that they hold beside that is what the owner keeps for themselves. */
+export const areOwners = (sources: Sources): boolean =>
+  areNamed(sources) && sources.every(({ kind }) => OWNERS_KINDS.has(kind));
 /**
  * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
  * these, so they say it too.
@@ -113,8 +125,9 @@ export function ambientSources(
   database: Database,
   sessionId: string,
   source: AmbientSource,
-  items: readonly Pick<AmbientItem, "key" | "sources">[],
+  items: readonly Pick<AmbientItem, "key" | "sources" | "isOwn">[],
 ): Sources {
+  if (items.length && items.every(({ isOwn }) => isOwn)) return [];
   // A report always says what it draws on. One from before labels does not.
   if (source === "results") return joinSources(items.map(({ sources = "unknown" }) => sources));
   if (source === "episodes" && hasSourceLabels(database)) {
@@ -519,6 +532,21 @@ export function recordSources(
     labelPointer(database, sessionId, kind, refId);
 }
 
+/** The tasks and turns that contributed to a piece of work. */
+export const contributors = (
+  database: Database,
+  sessionId: string,
+  kind: string,
+  refId: string,
+): string[] =>
+  database
+    .query<{ source: string }, [string, string, string]>(
+      `SELECT source FROM work_sources
+       WHERE session_id = ? AND kind = ? AND ref_id = ? AND source NOT GLOB '${TITLE_ONLY}*'`,
+    )
+    .all(sessionId, kind, refId)
+    .map(({ source }) => source);
+
 /** What each task and turn drew on that contributed to a piece of work. */
 export function contributedSources(
   database: Database,
@@ -527,13 +555,9 @@ export function contributedSources(
   refId: string,
 ): Sources[] {
   if (!hasSourceLabels(database)) return ["unknown"];
-  return database
-    .query<{ source: string }, [string, string, string]>(
-      `SELECT source FROM work_sources
-       WHERE session_id = ? AND kind = ? AND ref_id = ? AND source NOT GLOB '${TITLE_ONLY}*'`,
-    )
-    .all(sessionId, kind, refId)
-    .map(({ source }) => recordedSources(database, sessionId, source));
+  return contributors(database, sessionId, kind, refId).map((source) =>
+    recordedSources(database, sessionId, source),
+  );
 }
 
 /**

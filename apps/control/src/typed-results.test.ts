@@ -194,7 +194,7 @@ const latest = (request: string) =>
     .join("\n");
 
 describe("a typed request that failed", () => {
-  const REASON = "The brain's provider returned an error";
+  const REASON = "The AI service that was doing it reported an error";
   const FAILS: Step[] = ["fails", "fails"];
   test("is told with the next one: which, when and why, once", async () => {
     const all = await conversation();

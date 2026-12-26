@@ -74,7 +74,7 @@ const PRIVATE_TOOL_NAMES = [
   "list_watch_rules",
   "remove_watch_rule",
   "list_reminders",
-  "create_reminder",
+  "save_reminder",
 ] as const;
 
 const ALL_ALLOWLISTED_AND_ESCALATION = [

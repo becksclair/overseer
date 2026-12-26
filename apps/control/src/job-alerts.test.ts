@@ -299,14 +299,52 @@ describe("a delegated job", () => {
     expect(jobs(job.runtime.ledger)[0]!.summary).toBe(table);
   });
 
-  test("gives the owner what was left for the voice when the call ended before it", async () => {
-    const job = await delegated();
+  describe("gives the owner what was left for the voice", () => {
     const tag = voiceNoteTag("voice-1");
-    operatorReply(job.operator, "reply", `<${tag}>Lunch is at noon.</${tag}>`);
-    await job.hangUp();
-    operatorFinish(job.operator, "done");
-    await job.settled();
-    expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: "Lunch is at noon." }]);
+    const noon = "Whether noon works for lunch.";
+    const leftForCall = "This was left for your call, and you may not have heard it:";
+
+    test.each([
+      ["the work is done", "before the reply"],
+      ["the work is done", "after the reply"],
+      ["the work fails", "before the reply"],
+      ["the work fails", "after the reply"],
+    ])("when %s and the call ended %s", async (end, hangUp) => {
+      const job = await delegated();
+      const fail = (eventId: string) => operatorFail(job.operator, eventId, "No answer.");
+      const hasFailed = end === "the work fails";
+      if (hasFailed) {
+        // The first failure is retried quietly.
+        fail("broken");
+        await until(() => job.operator.actions.length === 2);
+      }
+      if (hangUp === "before the reply") await job.hangUp();
+      operatorReply(job.operator, "reply", `<${tag}>${noon}</${tag}>`);
+      if (hangUp === "after the reply") await job.hangUp();
+      if (hasFailed) fail("broken-again");
+      else operatorFinish(job.operator, "done");
+      await job.settled();
+
+      const [item] = jobs(job.runtime.ledger);
+      expect(item!.summary).toEndWith(`${leftForCall}\n\n${noon}`);
+      expect(item!.summary.includes("No answer.")).toBe(hasFailed);
+      // The check for whether they still have to hear of it reads the note as it was written.
+      expect(job.judged.map(({ result }) => result)).toEqual(hasFailed ? [] : [noon]);
+    });
+
+    test("with one introduction for all of it", async () => {
+      const job = await delegated();
+      const reply = (id: string, note: string) =>
+        operatorReply(job.operator, id, `<${tag}>${note}</${tag}>`);
+      reply("first", noon);
+      await job.hangUp();
+      reply("second", "The table is outside.");
+      operatorFinish(job.operator, "done");
+      await job.settled();
+      expect(jobs(job.runtime.ledger)).toMatchObject([
+        { summary: `${leftForCall}\n\n${noon}\n\nThe table is outside.` },
+      ]);
+    });
   });
 
   test("tells a failure and a result that needs the owner apart, and drops a cancelled job", async () => {
@@ -483,6 +521,7 @@ async function handedOn(mayBeSeen = () => false) {
   ledger.phoneErrands.removeInboxItem(item!.itemId);
   const workers: { -readonly [K in keyof JobWorkers]: JobWorkers[K] } = {
     running: true,
+    onCard: false,
     finished: [],
   };
   const said: string[][] = [];
@@ -495,6 +534,7 @@ async function handedOn(mayBeSeen = () => false) {
     callActive: () => false,
     mayBeSeen,
     workers: () => workers,
+    leftForCall: (_sessionId, note) => note,
     onError: (error) => {
       throw error;
     },
@@ -586,6 +626,70 @@ describe("a job that left work to background workers", () => {
     // The conversation does not show what the workers found, so having it open settles nothing.
     alerts.seen("voice-1", 10_000);
     expect(jobs(ledger)[0]!.state).toBe("unread");
+  });
+
+  test("tells the result while the last worker waits for a card, and only what follows after it", async () => {
+    const { ledger, workers, alerts, said } = await handedOn();
+    workers.onCard = true;
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([RESULT]);
+    // The card can wait for long, and much can change meanwhile.
+    alerts.changed("voice-1");
+    alerts.changed("voice-1");
+    await Bun.sleep(20);
+    expect(said).toEqual([[RESULT]]);
+
+    workers.running = workers.onCard = false;
+    workers.finished = [{ at: later(1), text: "The message to Nora is sent." }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
+      RESULT,
+      "The message to Nora is sent.",
+    ]);
+  });
+
+  test("tells no result again if the worker had nothing to add once the card was gone", async () => {
+    const { ledger, workers, alerts } = await handedOn();
+    workers.onCard = true;
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+    workers.running = workers.onCard = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toHaveLength(1);
+  });
+
+  test("tells once what another worker had found while the card waits", async () => {
+    const { ledger, workers, alerts } = await handedOn();
+    const luna = { at: later(-8), text: "Hotel Luna has no rooms." };
+    workers.onCard = true;
+    workers.finished = [luna];
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+    workers.running = workers.onCard = false;
+    workers.finished = [luna, { at: later(1), text: "The message to Nora is sent." }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
+      `${RESULT}\n\nHotel Luna has no rooms.`,
+      "The message to Nora is sent.",
+    ]);
+  });
+
+  test("tells no result that they read while the card waited", async () => {
+    const { ledger, workers, alerts, said } = await handedOn();
+    workers.onCard = true;
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await Bun.sleep(20);
+    workers.running = workers.onCard = false;
+    workers.finished = [{ at: later(1), text: "The message to Nora is sent." }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["The message to Nora is sent."]);
+    expect(said).toEqual([["The message to Nora is sent."]]);
   });
 
   test("says so when a long result had to be cut", async () => {

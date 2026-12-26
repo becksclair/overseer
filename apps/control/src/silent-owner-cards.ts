@@ -26,7 +26,6 @@ import {
   UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME,
 } from "./connector-event-tools.ts";
 import { PEEK_CONTEXT_TOOL_NAME, SEARCH_POINTERS_TOOL_NAME } from "./context-pointer-peek.ts";
-import { createReminderTool } from "./daemon-reminder-creates.ts";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
@@ -58,6 +57,11 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { showInConversation } from "./show-files.ts";
+import {
+  listT3ThreadsTool,
+  stopWatchingT3ThreadTool,
+  watchT3ThreadTool,
+} from "./t3-watch-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
@@ -74,37 +78,40 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   string,
   SilentOwnerRule
 >([
-  // A rule holds for every later request, and a changed one replaces what the owner had said.
-  ["add_standing_instruction", "card"],
+  // A changed one replaces what the owner had said. A new one they can see and delete in Settings.
   ["update_standing_instruction", "destroys"],
   ["delete_standing_instruction", "destroys"],
+  ["add_standing_instruction", "free"],
   [deleteReminderTool.name, "destroys"],
-  // A link, an app or a script can carry anything out, and nothing here can tell what it does.
-  ["open_link", "card"],
-  // Asking a page for its text can also press a button, such as the one of a mail that cancels a
-  // booking. What the public web itself offered in this request needs no card (see service.ts).
-  [PUBLIC_WEB_FETCH_TOOL_NAME, "card"],
-  ["run_android_intent", "card"],
+  // A script can carry anything out, and nothing here can tell what it does.
   [NODE_REPL_JS_TOOL_NAME, "destroys"],
-  [sendDtmfToolName, "card"],
 
-  ["remove_watch_rule", "own_card"],
   ["draft_message", "own_card"],
-  [createReminderTool.name, "own_card"],
   ["delegate_coding", "own_card"],
   ["coding_steer", "own_card"],
-  ["coding_cancel", "own_card"],
   [placeOutboundPhoneErrandToolName, "own_card"],
-  [SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "own_card"],
-  [UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME, "own_card"],
-  [UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "own_card"],
 
   [learnFromPreviousToolName, "refused"],
   [markCorrectionToolName, "refused"],
+  [watchT3ThreadTool.name, "refused"],
+  [stopWatchingT3ThreadTool.name, "refused"],
 
-  // The owner decided that a reminder changes without a card. It can be changed back.
+  // The owner is never asked about an address. After a private read, service.ts opens only one that
+  // somebody gave.
+  ["open_link", "free"],
+  [PUBLIC_WEB_FETCH_TOOL_NAME, "free"],
+  // The owner decided that a reminder is saved and changed without a card. It can be changed back.
   [changeReminderTool.name, "free"],
   [saveReminderTool.name, "free"],
+  // What Overseer watches for, a job that is stopped and an app that opens are not lost for good, and
+  // the owner sees them. A phone menu does not wait for a card.
+  ["remove_watch_rule", "free"],
+  [SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
+  [UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME, "free"],
+  [UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
+  ["coding_cancel", "free"],
+  ["run_android_intent", "free"],
+  [sendDtmfToolName, "free"],
   // Their plugin calls ask by themselves, and so do those of a worker that is prompted.
   [SPAWN_AGENT_TOOL_NAME, "free"],
   [SEND_INPUT_TOOL_NAME, "free"],
@@ -114,6 +121,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [showInConversation.name, "free"],
   [sceneHostTool.name, "free"],
   ["walk_to_place", "free"],
+  ["open_map", "free"],
   ["send_walking_directions_to_phone", "free"],
   ["cancel_after_call_playback", "free"],
   [SESSION_PLAN_UPDATE_TOOL_NAME, "free"],
@@ -139,6 +147,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ["find_nearby_place", "free"],
   [voicePlaces.name, "free"],
   ["coding_status", "free"],
+  [listT3ThreadsTool.name, "free"],
   [LIST_PLUGINS_TOOL_NAME, "free"],
   [LIST_AGENTS_TOOL_NAME, "free"],
   [READ_AGENT_TOOL_NAME, "free"],

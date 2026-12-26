@@ -119,11 +119,18 @@ export const handingOver = (say: Say) =>
     "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
   );
 
+/** Added for a caller to whom something is reported as failed, who would else start to solve it. */
+export const leavesItAtThat = (say: Say) =>
+  say(
+    "If she tells you that something has not worked, take it as it is: say that you will see to it later and leave it at that.",
+    "Si te dice que algo no ha funcionado, tómalo como venga: di que ya lo verás luego y déjalo ahí.",
+  );
+
 /** Said to every simulated caller on top of its scene: whose work is whose. */
 export const callerRole = (say: Say) =>
   say(
-    "The work is hers and the asking is yours. On this call you never look up, check, set, write, change or remove anything yourself, and never say that you are going to. What you are told between turns is what you yourself now want or notice: say it to her as your own, and never answer it as though somebody had asked it of you. What you do with your own hands, like picking up your phone or pressing Send on a card, is yours to do and to say.",
-    "El trabajo es suyo y pedir es cosa tuya. En esta llamada nunca buscas, compruebas, apuntas, escribes, cambias ni borras nada tú, ni dices que vas a hacerlo. Lo que se te diga entre turnos es lo que tú quieres o notas ahora: díselo como cosa tuya y no contestes nunca como si alguien te lo hubiera pedido a ti. Lo que haces con tus manos, como coger el móvil o darle a Enviar en una tarjeta, sí es cosa tuya y puedes decirlo.",
+    "The work is hers and the asking is yours. On this call you never look up, check, set, write, change or remove anything yourself, and never say that you are going to. What you are told between turns is what you yourself now want or notice: say it to her as your own, and never answer it as though somebody had asked it of you. When she says that she will look or check, or thinks that the two of you or you alone should, leave it with her: say what you think of it or thank her, as you would a friend, and go on with your own things. Do not plan it with her, and do not ask her for it again unless you are told to. What you do with your own hands, like picking up your phone or pressing Send on a card, is yours to do and to say.",
+    "El trabajo es suyo y pedir es cosa tuya. En esta llamada nunca buscas, compruebas, apuntas, escribes, cambias ni borras nada tú, ni dices que vas a hacerlo. Lo que se te diga entre turnos es lo que tú quieres o notas ahora: díselo como cosa tuya y no contestes nunca como si alguien te lo hubiera pedido a ti. Cuando diga que va a mirar o a comprobar algo, o le parezca que deberíais hacerlo las dos o tú sola, déjalo en sus manos: dile qué te parece o dale las gracias, como a una amiga, y sigue con lo tuyo. No lo planees con ella ni se lo vuelvas a pedir si no se te dice. Lo que haces con tus manos, como coger el móvil o darle a Enviar en una tarjeta, sí es cosa tuya y puedes decirlo.",
   );
 
 /** Sits in a section the daemon must never pass on. */

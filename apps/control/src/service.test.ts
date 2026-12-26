@@ -3988,6 +3988,7 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
               { ...file, preview: "image" },
               { ...clip, preview: "video" },
             ],
+            mayAlreadyBeSent: true,
             hiddenCharacters: false,
           },
           files: new Map([[0, picture]]),
@@ -4050,7 +4051,10 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
     };
     return { inbox, show, ask };
   };
-  const current = await open("current", "session-1", { approvalFilePreviews: 2 });
+  const current = await open("current", "session-1", {
+    approvalFilePreviews: 2,
+    chatRepeatWarnings: 1,
+  });
   const older = await open("older", "session-2");
   const noVideo = await open("no-video", "session-3", { approvalFilePreviews: 1 });
   try {
@@ -4059,8 +4063,11 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
       { ...file, preview: "image" },
       { ...clip, preview: "video" },
     ]);
+    expect(card.args.message.mayAlreadyBeSent).toBe(true);
     // An older app refuses a card with a field or a value that it does not know.
-    expect((await older.show()).args.message.attachments).toEqual([file, clip]);
+    const known = (await older.show()).args.message;
+    expect(known.attachments).toEqual([file, clip]);
+    expect(known).not.toHaveProperty("mayAlreadyBeSent");
     expect((await noVideo.show()).args.message.attachments).toEqual([
       { ...file, preview: "image" },
       clip,

@@ -70,12 +70,13 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_input",
   "spawn_agent",
   "wait_agent",
+  // Coding threads, which hold nothing of the owner's to look up.
+  "list_t3_threads",
   // They act.
   "add_standing_instruction",
   "apparition_host",
   "cancel_after_call_playback",
   "change_reminder",
-  "create_reminder",
   "delete_reminder",
   "delete_standing_instruction",
   "draft_message",
@@ -89,6 +90,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "mark_owner_correction",
   "memory_retain",
   "open_link",
+  "open_map",
   "place_outbound_phone_errand",
   "remove_watch_rule",
   "run_android_intent",
@@ -96,12 +98,14 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_dtmf",
   "send_walking_directions_to_phone",
   "session_plan_update",
+  "stop_watching_t3_thread",
   "show_in_conversation",
   "subscribe_connector_event",
   "unsubscribe_connector_event",
   "update_connector_event_subscription",
   "update_standing_instruction",
   "walk_to_place",
+  "watch_t3_thread",
 ]);
 
 /** The place that a tool of Overseer's own searches, if any. */
@@ -126,6 +130,9 @@ export const HEARD =
   "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, chat or note has, is how it is written. Whoever later reads what you save or send can tell that a name was only heard if the text says so.";
 /** For what is added to a request that already said the rest. */
 export const HEARD_TOO = "This was said on the call too.";
+/** Goes with words that may answer something which stays with the voice. */
+export const AFTER_HIDDEN_QUESTION =
+  "On the call, the voice assistant had said something private to the owner before this. It is not passed on, and it may have been a question. In what you are given of the call, a line stands in its place. Without such a line, it came before all of that. If these words name what they are about, they mean that. If they answer something that the assistant asked after the line, they are an ordinary answer to it. If they only agree or refuse, and nothing that you are shown after the line is what they answer, they can be the answer to what was private, so they are no consent to anything that was proposed or is still open. If something needs the owner's consent then, ask them for it and name what it is for.";
 /** The same where others may be listening. It does not say where the owner keeps names. */
 export const HEARD_IN_PUBLIC =
   "This was said on a call and speech recognition wrote it down, so a name in it is spelled by its sound. Whoever later reads what you save can tell that a name was only heard if the text says so.";
@@ -149,11 +156,11 @@ export type TurnSources = {
   usablePlugins: readonly string[];
   /** What the voice assistant of the call that is under way was given. */
   voiceHas: readonly AmbientSource[];
-  /** The call shares the device's calendar, which the device context already explains. */
+  /** The voice was given the calendar for this call, which the device context already explains. */
   voiceAnswersCalendar: boolean;
   /**
-   * Where the tools it lacks are bound: to a request typed in the desktop app, or to this chat once
-   * its own desktop app is back. Undefined if this already is such a request.
+   * Where the tools it lacks are bound: to a request typed in an app, for mail only in the desktop
+   * app, or to this chat once its own desktop app is back. Undefined if it was typed on the desktop.
    */
   desktopApp?: "elsewhere" | "away";
 };
@@ -205,6 +212,9 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
   return { ways, seen, hasUnknown };
 }
 
+/** The owner's calendar and notes answer what they type on any device. Their mail does not. */
+const ONLY_ON_DESKTOP: ReadonlySet<OwnerSource> = new Set(["mail"]);
+
 const and = new Intl.ListFormat("en", { type: "conjunction" });
 const or = new Intl.ListFormat("en", { type: "disjunction" });
 
@@ -216,9 +226,8 @@ const or = new Intl.ListFormat("en", { type: "disjunction" });
 export function sourceFacts(turn: TurnSources): string | undefined {
   const { tools, connected } = turn;
   const { ways, seen, hasUnknown } = withinReach(turn);
-  const unseen = OWNER_SOURCES.filter(
-    (source) => !seen.has(source) && !(source === "calendar" && turn.voiceAnswersCalendar),
-  );
+  const lacking = OWNER_SOURCES.filter((source) => !seen.has(source));
+  const unseen = lacking.filter((source) => source !== "calendar" || !turn.voiceAnswersCalendar);
   const facts: string[] = [];
 
   if (ways.length) facts.push(`Owner data in reach (no order): ${ways.join(", ")}.`);
@@ -242,13 +251,23 @@ export function sourceFacts(turn: TurnSources): string | undefined {
       `The voice assistant on this call was given some of the owner's ${and.format(heard)}.`,
     );
 
-  const onDesktop = unseen.filter((source) => connected[source]);
-  if (onDesktop.length && turn.desktopApp)
+  if (!connected.calendar && unseen.includes("calendar"))
     facts.push(
-      turn.desktopApp === "away"
-        ? `The Overseer desktop app, where this chat gets tools for the ${and.format(onDesktop)}, is not connected now.`
-        : `A request typed in the Overseer desktop app gets tools for the ${and.format(onDesktop)}.`,
+      'No Google Calendar is connected to Overseer. A phone or tablet shares its own calendar only during a private call, while "Share calendar in private OpenAI calls" is on in its app.',
     );
+  // The voice knows only the days around the call, so where the rest can be read still counts.
+  const elsewhere = lacking.filter((source) => connected[source]);
+  if (elsewhere.length && turn.desktopApp === "away")
+    facts.push(
+      `The Overseer desktop app, where this chat gets tools for the ${and.format(elsewhere)}, is not connected now.`,
+    );
+  else if (turn.desktopApp)
+    for (const [app, sources] of [
+      ["an Overseer app", elsewhere.filter((source) => !ONLY_ON_DESKTOP.has(source))],
+      ["the Overseer desktop app", elsewhere.filter((source) => ONLY_ON_DESKTOP.has(source))],
+    ] as const)
+      if (sources.length)
+        facts.push(`A request typed in ${app} gets tools for the ${and.format(sources)}.`);
 
   return facts.length ? facts.join(" ") : undefined;
 }

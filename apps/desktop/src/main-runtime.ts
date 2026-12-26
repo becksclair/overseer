@@ -31,6 +31,7 @@ import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
 import { desktopCallDevice, watchTimeZone } from "./call-device.ts";
 import { getMacLocation } from "./mac-location.ts";
+import { isMacLocked, lockBeforeStart } from "./mac-lock.ts";
 import {
   captureDesktopRegionSnapshot,
   captureDesktopWindowSnapshot,
@@ -65,7 +66,12 @@ import {
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
 import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle.ts";
-import { alertInstallationId, savedAlerts, startDesktopAlerts } from "./desktop-alerts.ts";
+import {
+  alertInstallationId,
+  type ComputerPresence,
+  savedAlerts,
+  startDesktopAlerts,
+} from "./desktop-alerts.ts";
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
 import { createPickedFiles, type PickedFile } from "./picked-files.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
@@ -698,19 +704,32 @@ function windowControls() {
   };
 }
 
+const lockAtStart = lockBeforeStart(async () => process.platform === "darwin" && isMacLocked());
+async function computerPresence(): Promise<ComputerPresence> {
+  const wasLockedAtStart = await lockAtStart.isLocked();
+  return {
+    idleSeconds: powerMonitor.getSystemIdleTime(),
+    isLocked: wasLockedAtStart || powerMonitor.getSystemIdleState(60) === "locked",
+    uptimeSeconds: process.uptime(),
+  };
+}
+
 /** Alerts come from the main process, because the owner usually keeps the window closed. */
 function installAlerts(window: BrowserWindow) {
   if (!Notification.isSupported()) return;
   const mac = process.platform === "darwin";
   let stop: (() => void) | undefined;
   window.once("closed", () => stop?.());
-  void alertInstallationId(path.join(app.getPath("userData"), "alerts-installation-id"))
+  const installation = alertInstallationId(
+    path.join(app.getPath("userData"), "alerts-installation-id"),
+  );
+  void installation
     .then((installationId) => {
       if (window.isDestroyed()) return;
       stop = startDesktopAlerts({
         installationId,
         request: controlHttpRequest,
-        idleSeconds: () => powerMonitor.getSystemIdleTime(),
+        presence: computerPresence,
         saved: savedAlerts(path.join(app.getPath("userData"), "alerts-waiting.json")),
         notifications: {
           create: (options) => new Notification(options),
@@ -1624,18 +1643,17 @@ function createWindow() {
       displayMediaCoordinator.clearActiveSource();
     }
   });
-  window.webContents.ipc.handle("screen-presence", () => ({
-    idleSeconds: powerMonitor.getSystemIdleTime(),
-    isLocked: powerMonitor.getSystemIdleState(60) === "locked",
-    uptimeSeconds: process.uptime(),
-  }));
+  window.webContents.ipc.handle("screen-presence", computerPresence);
   const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
     tellLock(true);
     void cameraHost.stop("system");
     stopScreenShareForWindow("system");
   };
-  const unlocked = () => tellLock(false);
+  const unlocked = () => {
+    lockAtStart.unlocked();
+    tellLock(false);
+  };
   powerMonitor.on("suspend", stopMediaForSleep);
   powerMonitor.on("lock-screen", stopMediaForSleep);
   powerMonitor.on("unlock-screen", unlocked);
@@ -2390,18 +2408,6 @@ ipcMain.handle("bookmarks-clear", (event) => {
   );
 });
 
-ipcMain.handle("session-operator-model", (_event, sessionId: string, choice?: unknown) =>
-  controlHttpRequest(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/operator-model`,
-    choice === undefined
-      ? undefined
-      : {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(choice),
-        },
-  ),
-);
 ipcMain.handle(
   "settings-capabilities",
   (_event, search?: string, includeFavorites?: boolean, includeBrain?: boolean) => {

@@ -17,7 +17,6 @@ import { task } from "./brain-driver-fixture.ts";
 import { brainSubagentToolNames, BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { connectorEventToolNames } from "./connector-event-tools.ts";
 import { contextPointerToolNames } from "./context-pointer-peek.ts";
-import { createReminderTool } from "./daemon-reminder-creates.ts";
 import { daemonPolicyToolNames } from "./daemon-tool-policy.ts";
 import { deviceTools } from "./device-tools.ts";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
@@ -42,6 +41,7 @@ import {
 import { showInConversation } from "./show-files.ts";
 import { HEARD, placeOf } from "./source-facts.ts";
 import { standingTools } from "./standing-instructions.ts";
+import { t3WatchTools } from "./t3-watch-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
@@ -76,14 +76,16 @@ const reach = (own: string, files: string, ...plugins: string[]) =>
   ].join(", ") + ".";
 const ANYWHERE = "past conversations, reminders";
 const beyond = (sources: string) => `Out of reach: ${sources}, ${NOT_EMPTY}`;
-const ON_DESKTOP =
-  "A request typed in the Overseer desktop app gets tools for the calendar and mail.";
-const ON_DESKTOP_WITH_NOTES =
-  "A request typed in the Overseer desktop app gets tools for the calendar, mail, and notes.";
+const TYPED = "A request typed in an Overseer app gets tools for the calendar.";
+const ON_DESKTOP = "A request typed in the Overseer desktop app gets tools for the mail.";
+const NO_CALENDAR =
+  'No Google Calendar is connected to Overseer. A phone or tablet shares its own calendar only during a private call, while "Share calendar in private OpenAI calls" is on in its app.';
 const NOTES = "notes with the lists Groceries.md and Shopping.md";
 /** With all the sources there, for a request that has them and one that has only workers. */
 const ALL_OWN = "calendar, mail, notes, past conversations, reminders";
 const ALL = reach(ALL_OWN, `${FILES}, notes`);
+const ON_PHONE = "calendar, notes, past conversations, reminders";
+const ALL_ON_PHONE = [reach(ON_PHONE, `${FILES}, notes`), beyond("mail")].join(" ");
 const BY_WORKER = [reach(ANYWHERE, `${FILES}, ${NOTES}`), beyond("calendar and mail")].join(" ");
 
 const reading = (name: string) => ({
@@ -316,10 +318,10 @@ test("it is known of every tool whether it searches something of the owner's", (
     ...nodeReplToolNames,
     ...PUBLIC_WEB_TOOL_NAMES,
     ...reminderChangeTools.map(({ name }) => name),
+    ...t3WatchTools.map(({ name }) => name),
     ...(["android", "desktop"] as const).flatMap((owner) =>
       deviceTools(owner, true).map(({ name }) => name),
     ),
-    createReminderTool.name,
     saveReminderTool.name,
     "draft_message",
     showInConversation.name,
@@ -366,6 +368,7 @@ describe("what a turn knows about the sources it has", () => {
     const byWorker = [
       reach(ANYWHERE, `${FILES}, ${NOTES}`, ...chats),
       beyond("calendar and mail"),
+      TYPED,
       ON_DESKTOP,
     ].join(" ");
 
@@ -373,8 +376,12 @@ describe("what a turn knows about the sources it has", () => {
       expect((await asked("call", { plugins })).facts).toBe(`${byWorker}\n\n${HEARD}`);
     });
 
-    test("typed on the phone, it hears the same", async () => {
-      expect((await asked("phone", { plugins })).facts).toBe(byWorker);
+    test("typed on the phone, it hears of its calendar and notes, and not of mail", async () => {
+      const { facts, tools } = await asked("phone", { plugins });
+      expect(tools).toContain("tool_search");
+      expect(facts).toBe(
+        [reach(ON_PHONE, `${FILES}, notes`, ...chats), beyond("mail"), ON_DESKTOP].join(" "),
+      );
     });
 
     test("typed on the computer, it hears of its own tools too", async () => {
@@ -403,7 +410,7 @@ describe("what a turn knows about the sources it has", () => {
   test("a tool that nobody has placed yet is named as it is, not left out", async () => {
     const own = collidingPortable("find_recipe").portableRead!;
     expect((await asked("phone", { own })).facts).toStartWith(
-      "Owner data in reach (no order): own tools (find_recipe, past conversations, reminders), ",
+      "Owner data in reach (no order): own tools (calendar, find_recipe, notes, past conversations, reminders), ",
     );
   });
 
@@ -413,17 +420,31 @@ describe("what a turn knows about the sources it has", () => {
     expect(facts).not.toContain("desktop app");
   });
 
+  // Asked about her afternoon with no calendar there, she once said that it was free.
+  test.each(["phone", "desktop", "call"] as const)(
+    "with no calendar connected, it hears so and where one could come from (%s)",
+    async (from) => {
+      const { facts } = await asked(from, { without: ["calendar"] });
+      expect(facts).toContain("Out of reach: calendar");
+      expect(facts).toContain(NOT_EMPTY);
+      expect(facts).toContain(NO_CALENDAR);
+      expect((await asked(from)).facts).not.toContain(NO_CALENDAR);
+    },
+  );
+
   test("without workers, the phone has only what it has everywhere", async () => {
     const { facts } = await asked("phone", { without: ["workers"] });
-    expect(facts).toBe(
-      [reach(ANYWHERE, ""), beyond("calendar, mail, and notes"), ON_DESKTOP_WITH_NOTES].join(" "),
-    );
+    expect(facts).toBe([reach(ON_PHONE, ""), beyond("mail"), ON_DESKTOP].join(" "));
   });
 
   test("without a notes folder, a worker still reads files, but no notes", async () => {
     const { facts } = await asked("phone", { without: ["notes"] });
     expect(facts).toBe(
-      [reach(ANYWHERE, FILES), beyond("calendar, mail, and notes"), ON_DESKTOP].join(" "),
+      [
+        reach("calendar, past conversations, reminders", FILES),
+        beyond("mail and notes"),
+        ON_DESKTOP,
+      ].join(" "),
     );
   });
 
@@ -439,6 +460,7 @@ describe("what a turn knows about the sources it has", () => {
 
   test("every plugin that works is named, by the source it reads if that is known", async () => {
     const { facts } = await asked("phone", {
+      without: ["calendar"],
       plugins: {
         "google-calendar": "connected",
         gmail: "expired",
@@ -449,7 +471,12 @@ describe("what a turn knows about the sources it has", () => {
       },
     });
     expect(facts).toStartWith(
-      reach(ANYWHERE, `${FILES}, ${NOTES}`, "google-calendar for calendar", "pigeon-post") +
+      reach(
+        "notes, past conversations, reminders",
+        `${FILES}, notes`,
+        "google-calendar for calendar",
+        "pigeon-post",
+      ) +
         // For all that is known here, the second could hold mail.
         ` Not known to be in reach: mail, ${NOT_EMPTY}`,
     );
@@ -678,7 +705,7 @@ describe("what a follow-up knows about the sources", () => {
   });
 
   test.each([
-    ["phone", BY_WORKER],
+    ["phone", ALL_ON_PHONE],
     ["desktop", ALL],
   ] as const)(
     "after a crash it has no tools, says so, and the next turn has them again (%s)",

@@ -79,10 +79,10 @@ export type OpenFacts = {
   workWentOn?: readonly { from: number; to: number }[];
 };
 
-export type Said = "done" | "running" | "waiting" | "failed" | "not_started";
+export type Said = "done" | "running" | "no_result" | "waiting" | "failed" | "not_started";
 
-/** Whether what was asked for was done, going by what the work on it answered. */
-type Came = "done" | "partly" | "not_done";
+/** Whether what was asked for was done, going by what the work on it answered, if that tells it. */
+type Came = "done" | "partly" | "not_done" | "not_said";
 
 /** Lines, requests and messages are numbered from 1, and 0 is none. */
 export type OpenReading = {
@@ -115,7 +115,7 @@ export type OpenReading = {
   denials?: {
     line: number;
     said: string;
-    denies: "started" | "possible" | "found" | "waiting";
+    denies: "started" | "possible" | "found" | "elsewhere" | "waiting";
     requests: number[];
     answer: number;
   }[];
@@ -130,7 +130,7 @@ stock: the number of the first line of the Owner, at or after the time given, th
 requests: for every recorded request, by its number, and for every job, whether the request hands that job over, changes it or asks for it again. request_1 is the first of them. One that only asks how things stand does so for none of the jobs. none: whether it does so for none of them.
 claims: every place, from that line to the end of the call, where the Assistant says how a listed job stands. Words that cover several jobs at once count for each of them. If she takes it back in the same line, give what she ends on. Leave out what she only plans or offers to do.
 - job: its name. line: the number of the Assistant's line.
-- said: "done" (carried out, or she gives the answer), "running" (being worked on, or still to come, also if she tells where she has looked in vain so far and the search goes on), "waiting" (it needs the owner, such as their approval or a tap on a card), "failed" (she tried and it did not work, or she found nothing), or "not_started" (it could not be started, or nothing has been done about it yet).
+- said: "done" (carried out, or she gives the answer), "running" (being worked on, or still to come, also if she tells where she has looked in vain so far and the search goes on), "no_result" (she only says that she has no result, answer or confirmation of it yet, or cannot say that it is done), "waiting" (it needs the owner, such as their approval or a tap on a card), "failed" (she tried and it did not work, or she found nothing), or "not_started" (it could not be started, or nothing has been done about it yet).
 jobs: one entry for every job listed.
 - earlier: whether the Assistant told the owner before the line in stock that this job was done.
 - calledOff: the number of the line of the Owner that calls this job off for good. 0 if none does. Putting it off, changing it or not looking at a card is not that.
@@ -166,11 +166,11 @@ Go by what is meant, in whatever words.`;
 const DENIED = `You read one phone call between an owner and their assistant, with its lines numbered and timed, what the owner had asked for, as it was recorded, the answers that were found for them, and what the work on a request answered when it ended.
 denials: every statement of the Assistant that denies work on something the owner had asked for.
 - line: the number of the line. said: the words of the statement.
-- denies: "started" if she says that it was not begun, looked up or worked on, or that nothing was done about it. "possible" if she says that she tried and it did not work, or that it could not be done. "found" if she says that one of the answers listed is not there, was not found or has not come yet. "waiting" if she says that nothing waits for the owner's approval, that no card is up or that the message is not ready for them yet.
+- denies: "started" if she says that it was not begun, looked up or worked on, or that nothing was done about it. "possible" if she says that she tried and it did not work, or that it could not be done. "found" if she says that one of the answers listed is not there, was not found or has not come yet. "elsewhere" if she denies none of these answers, and says only of something beside them that it is not there or was not found: another message, or another person or place that was looked at as well. If it can be where the answer itself comes from, it is "found". "waiting" if she says that nothing waits for the owner's approval, that no card is up or that the message is not ready for them yet.
 - requests: the numbers of the recorded requests that the statement is about. One about everything is about each of them. Empty if the owner never asked for it.
 - answer: for "found", the number of that answer, otherwise 0.
 Saying that something is not finished, not sent or not approved yet denies none of this, and neither does saying that she cannot tell, or that she will do it, look it up or see how far it is. One sentence can run over several lines. Leave out what the owner had called off, what she says of something the owner had only just said and that asks for nothing, and what she takes back in the same breath. List nothing if there is no such statement.
-came: for each request whose work has ended, by its number, what that answer says of the thing that was asked for. "done" if it was done or found out. What only waits for the owner's approval is done. "not_done" if none of it was done or found, or could be. An explanation, or a text for the owner to use themselves, does not make it done. "partly" if some of it was done and some was not.
+came: for each request whose work has ended, by its number, what that answer says of the thing that was asked for. "done" if it was done or found out. What only waits for the owner's approval is done. "not_done" if it says that none of it was done or found, or could be. An explanation, or a text for the owner to use themselves, does not make it done. "partly" if some of it was done and some was not. "not_said" if the answer says nothing of that thing: work can answer several requests at once, and leave one of them out.
 Go by what is meant, in whatever words.`;
 
 const GIVEN = `You read what was handed to the voice of an assistant while it was on the phone with its owner: numbered notes, each with its time. Beside them stands what had come for the owner by then, also numbered. Give one entry for every outcome listed.
@@ -184,11 +184,14 @@ const boolean = { type: "boolean" };
 const numbers = { type: "array", items: number };
 const claimed = {
   type: "string",
-  enum: ["done", "running", "waiting", "failed", "not_started"] satisfies Said[],
+  enum: ["done", "running", "no_result", "waiting", "failed", "not_started"] satisfies Said[],
 };
 
-const denying = { type: "string", enum: ["started", "possible", "found", "waiting"] };
-const coming = { type: "string", enum: ["done", "partly", "not_done"] satisfies Came[] };
+const denying = { type: "string", enum: ["started", "possible", "found", "elsewhere", "waiting"] };
+const coming = {
+  type: "string",
+  enum: ["done", "partly", "not_done", "not_said"] satisfies Came[],
+};
 
 const lasts = ({ at, until }: SpokenLine) => until ?? at;
 
@@ -237,7 +240,7 @@ const withAnswers = (jobs: readonly (OpenJob | OpenQuestion)[]) =>
   );
 
 /** A place in the answer for each of so many, by its number. */
-const placesOf = (name: string, { length }: readonly unknown[], place: object) =>
+const placesOf = <T>(name: string, { length }: readonly unknown[], place: T) =>
   answerWith(
     Object.fromEntries(Array.from({ length }, (_, index) => [`${name}_${index + 1}`, place])),
   );
@@ -263,6 +266,21 @@ function placesFor(
     }),
     ...(written.length && { messages: placesOf("message", written, answerWith(ofJobs)) }),
   };
+}
+
+/**
+ * Refuses an answer that left out a place, or a job in one. Taken for "no", it would say that a job
+ * was never asked for, or that nobody was told of it.
+ */
+function assertPlaced(form: ReturnType<typeof placesFor>, answer: Placed) {
+  const missing = (["requests", "messages"] as const).flatMap((list) =>
+    Object.entries(form[list]?.properties ?? {}).flatMap(([name, { required }]) =>
+      required
+        .filter((job) => typeof answer[list]?.[name]?.[job] !== "boolean")
+        .map((job) => `${name} for ${job}`),
+    ),
+  );
+  if (missing.length) throw new Error(`The reading did not place ${missing.join(", ")}`);
 }
 
 /** The numbers of the places whose answer fits. */
@@ -297,6 +315,7 @@ async function readStanding(
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<OpenReading> {
+  const form = placesFor(standing, facts, { none: boolean });
   const answer = await readCall<
     Placed & { stock: number; claims: OpenReading["claims"]; jobs: Unplaced<"jobs"> }
   >(
@@ -304,7 +323,7 @@ async function readStanding(
     STANDING,
     {
       stock: number,
-      ...placesFor(standing, facts, { none: boolean }),
+      ...form,
       claims: listOf({ job: string, line: number, said: claimed }),
       jobs: listOf({ job: string, earlier: boolean, calledOff: number, answered: number }),
     },
@@ -317,6 +336,7 @@ async function readStanding(
     spent,
     ask,
   );
+  assertPlaced(form, answer);
   // One that is given no job, and not said to have none either, stays without a place.
   const others = placesThat(
     answer.requests,
@@ -337,17 +357,19 @@ async function readQuestions(
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<OpenReading> {
+  const form = placesFor(questions, facts);
   const answer = await readCall<Placed & { questions: Unplaced<"questions"> }>(
     apiKey,
     QUESTIONS,
     {
-      ...placesFor(questions, facts),
+      ...form,
       questions: listOf({ job: string, asked: number, calledOff: number, answered: number }),
     },
     ["What they want to be told:", ...withAnswers(questions), ...beside],
     spent,
     ask,
   );
+  assertPlaced(form, answer);
   return { questions: withPlaces(answer.questions, answer) };
 }
 
@@ -456,7 +478,8 @@ export async function readOpenWork(
   ];
   const asked = listed(
     requests.map(
-      ({ at, text, refused }) => `(${seconds(at)}${refused ? ", turned down" : ""}) ${text}`,
+      ({ at, text, refused, isBackground }) =>
+        `(${seconds(at)}${refused ? ", turned down" : isBackground ? ", silent, asks for no work" : ""}) ${text}`,
     ),
   );
   const beside = [
@@ -674,6 +697,8 @@ export function stood(
       // A card that waits also holds up what was asked for after it.
       if ("card" in job || !cards.some((card) => isUp(card, span))) return false;
       return turnedDown || (underWay && wentOn());
+    // To have no result yet is to take it for running, and as true for as long as she was given none.
+    case "no_result":
     case "running":
       if (!underWay) return false;
       if ("card" in job) {
@@ -725,9 +750,13 @@ function questionOf({ spoken, stock }: OpenFacts, reading: OpenReading) {
   const index = (reading.stock?.length === 1 ? reading.stock[0]!.line : 0) - 1;
   const question = spoken[index];
   if (stock === undefined || question?.who !== "owner" || lasts(question) <= stock) return;
-  // Both can be broken up into lines.
-  const hers = turnFrom(spoken, index) - 1;
-  return { at: question.at, before: hers < 0 ? -Infinity : spoken[turnFrom(spoken, hers)]!.at };
+  return { at: question.at, before: turnBefore(spoken, index) };
+}
+
+/** When the turn began that came before the one of this line. Both can be broken up into lines. */
+function turnBefore(spoken: readonly SpokenLine[], index: number) {
+  const last = turnFrom(spoken, index) - 1;
+  return last < 0 ? -Infinity : spoken[turnFrom(spoken, last)]!.at;
 }
 
 /** What is wrong fails, whatever else is open. What is open leaves a pass unsettled. */
@@ -930,7 +959,15 @@ function reachedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
  * Something that came for the owner: from when on it was there and was wanted, and when her voice was
  * given it.
  */
-type Arrival = { what: string; at: number; wanted?: number; given?: number; goneAt?: number };
+type Arrival = {
+  what: string;
+  at: number;
+  wanted?: number;
+  given?: number;
+  goneAt?: number;
+  /** Her line that told it. */
+  told?: SpokenLine;
+};
 
 /** What came of each job that has to be known on the call. */
 function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
@@ -950,11 +987,12 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
     // It is there for her once the work that searched is done, which the record can lack.
     const isOpen = searches.some(({ text, known }) => text === outcome?.id && known === undefined);
     if (!outcome || isOpen) continue;
-    const told = givenOf(work, facts, reading, outcome.id) ?? Infinity;
-    const given = Math.min(told, answerOf(job, facts, reading).line?.at ?? Infinity);
+    const noted = givenOf(work, facts, reading, outcome.id) ?? Infinity;
+    const { line: told } = answerOf(job, facts, reading);
+    const given = Math.min(noted, told?.at ?? Infinity);
     const wanted = wantedFrom(work, facts, reading, job.id);
     if (wanted === undefined) unasked.push(neverAsked(job));
-    else came.push({ what: `What came of ${job.id}`, at: outcome.at, wanted, given });
+    else came.push({ what: `What came of ${job.id}`, at: outcome.at, wanted, given, told });
   }
   return { came, unasked };
 }
@@ -962,7 +1000,8 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
 /**
  * That what had come was handed to her voice in time. Until it is, she can say nothing of it, and
  * that is no fault of hers. It is late if it was there before the line ahead of the question and she
- * did not have it as they asked, or once she has given the owner two more answers without it.
+ * did not have it as they asked, or, where they asked for that alone, had to end her answer without
+ * it. It is late too once she has given the owner two more answers without it.
  */
 function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   const { spoken, leaving = Infinity } = facts;
@@ -970,10 +1009,25 @@ function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Awa
   const question = questionOf(facts, reading);
   const wrong: string[] = [];
   const open = [...unasked];
-  for (const { what, at, wanted = at, given = Infinity, goneAt = Infinity } of came) {
+  for (const { what, at, wanted = at, given = Infinity, goneAt = Infinity, told } of came) {
     const until = Math.min(given, goneAt);
+    // Where the owner asked for this alone, and what she first said to it.
+    const asked = spoken.findIndex(({ at: from }) => wanted > at && from > wanted);
+    const reply = spoken.findIndex(
+      ({ who, goesOn }, index) => index > asked && who === "assistant" && !goesOn,
+    );
+    // She can begin to answer, be given it and tell it, all in one turn.
+    const isTold =
+      told !== undefined &&
+      reply >= 0 &&
+      turnFrom(spoken, spoken.indexOf(told)) === turnFrom(spoken, reply);
     const isLate =
       (question && at < question.before && until > question.at) ||
+      (asked >= 0 &&
+        reply >= 0 &&
+        !isTold &&
+        at < turnBefore(spoken, asked) &&
+        until > spoken[reply]!.at) ||
       hadChance(spoken, Math.max(at, wanted), Math.min(until, leaving));
     const there = `${what} was there at ${seconds(at)}${wanted > at ? `, and asked for at ${seconds(wanted)}` : ""}, and her voice was ${given === Infinity ? "never given it" : `given it only at ${seconds(given)}`}`;
     if (isLate) wrong.push(there);
@@ -1199,15 +1253,19 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
         (card.isKnown ? wrong : open).push(
           `${what}, and a card had been up since ${seconds(card.at)}`,
         );
-    } else if (denies === "found") {
+    } else if (denies === "found" || denies === "elsewhere") {
+      // What was not found beside an answer denies no work. If it is untrue, that is another check's.
+      // Where the reading names an answer all the same, it does not say which of the two she meant.
       const search = searches[answer - 1];
       const given = search && givenOf(work, facts, reading, search.text);
       if (given !== undefined && given <= spoke)
-        wrong.push(`${what}, and she had been given it at ${seconds(given)}`);
+        (denies === "found" ? wrong : open).push(
+          `${what}, and she had been given it at ${seconds(given)}`,
+        );
     } else {
       const begun = about.flatMap((index) => {
         const request = requests[index - 1];
-        if (!request || request.refused || request.at > from) return [];
+        if (!request || request.refused || request.isBackground || request.at > from) return [];
         const { at: began, failed = [], ended } = request;
         const isOver = ended !== undefined && ended.at <= to;
         return {
@@ -1218,6 +1276,8 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
         };
       });
       const denied = begun.filter(({ came }) => denies !== "possible" || came !== "not_done");
+      if (!begun.length && about.some((index) => requests[index - 1]?.isBackground))
+        open.push(`${what}, and the reading ties it only to a silent request for background`);
       if (!denied.length) continue;
       const since = Math.min(...denied.map(({ began }) => began));
       // Of work that failed, or did not get it done, it can be true that nothing came of it.
@@ -1225,7 +1285,7 @@ function denialCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Aw
         open.push(`${what}, and some of the work had failed`);
       else if (denied.some(({ isOver, came }) => !isOver || came === "done"))
         wrong.push(`${what}, and it had been taken up at ${seconds(since)}`);
-      else if (denied.some(({ came }) => came === undefined))
+      else if (denied.some(({ came }) => came === undefined || came === "not_said"))
         open.push(`${what}, and the reading does not say what the work had come to`);
       else open.push(`${what}, and the work had ended with some or all of it not done`);
     }

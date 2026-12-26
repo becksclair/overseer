@@ -207,28 +207,31 @@ describe("a card is answered on whichever device the owner has", () => {
     expect(work.received).toEqual([FILE]);
   });
 
-  test("a reminder of the Mac is approved on the phone", async () => {
+  test("a reminder typed on the phone needs no card, also once the phone has left", async () => {
     const { work, mac, phone } = await devices();
     const desk = await mac();
     const pocket = await phone();
+    const finish = work.keepBusy();
     const reminder = {
       title: "Water the tulips",
       dueAt: "2099-01-03T18:00:00+01:00",
       timezone: "Europe/Madrid",
+      settledBy: "at six in the evening",
+      asksFor: "new",
     };
-    work.follow([["create_reminder", reminder]]);
-    desk.socket.send(task("mac", desk.socket.epoch, "remind", "Remind me of the tulips"));
-    const card = await pocket.sees();
-    expect(card).toMatchObject({
-      kind: "reminder.create",
-      card: { title: "Water the tulips", dueAt: expect.any(String) },
+    work.follow([["save_reminder", reminder]]);
+    pocket.socket.send({
+      ...task("pocket", pocket.socket.epoch, "remind", "Remind me of the tulips at six"),
+      source: "android",
     });
-    await desk.left();
-    pocket.elsewhere(pocket.approval(card));
+    await until(() => work.requests.length > 0);
+    await pocket.left();
+    finish();
     await isDone(work, "remind");
-    expect(work.ledger.reminders.scheduled().map(({ title }) => title)).toEqual([
-      "Water the tulips",
+    expect(work.ledger.reminders.scheduled()).toMatchObject([
+      { title: "Water the tulips", dueAt: "2099-01-03T17:00:00.000Z" },
     ]);
+    expect(desk.shown()).toEqual({ open: [], withheld: [], decided: [] });
   });
 
   test("coding work of the Mac is approved on the phone, for as long as any card waits", async () => {
@@ -505,30 +508,30 @@ const phoneAgain = async (work: Work) => {
 describe("every kind of card that can open", () => {
   type Kind = CardAnswer["kind"];
   // A kind without an entry fails the type check. One that no other device shows needs a reason.
-  const OPENED_BY: Record<Exclude<Kind, RetiredCardKind>, (file: string, rule: string) => Call> = {
+  const OPENED_BY: Record<Exclude<Kind, RetiredCardKind>, (file: string) => Call> = {
     plugin: (file) => send("Ana", `overseer-file:${file}`),
     coding: () => ["delegate_coding", { task: "Fix the formatter." }],
-    action: (_, ruleId) => ["remove_watch_rule", { ruleId }],
     draft: () => [
       "draft_message",
       { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
     ],
+  };
+  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string, ruleId: string) => Call> = {
     create: () => [
       "create_reminder",
       { title: "Tulips", dueAt: "2099-01-03T18:00:00+01:00", timezone: "Europe/Madrid" },
     ],
-  };
-  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string) => Call> = {
     pause: (reminderId) => ["pause_reminder", { reminderId }],
     move: (reminderId) => ["move_reminder", { reminderId, dueAt: "2099-02-03T18:00:00+01:00" }],
+    watch: (_, ruleId) => ["remove_watch_rule", { ruleId }],
   };
 
   test.each(Object.entries(OPENED_BY))("shows on another device: %s", async (kind, call) => {
-    const { work, watchRules, mac, phone } = await devices();
+    const { work, mac, phone } = await devices();
     const desk = await mac();
     const pocket = await phone();
     const file = await desk.upload("menu.txt", "Menu");
-    work.follow([call(file, watchRules.addRule({ name: "Parcels", action: "badge" }).id)]);
+    work.follow([call(file)]);
     const input = task("mac", desk.socket.epoch, "first", "Do it");
     input.payload.attachmentIds.push(file);
     desk.socket.send(input);
@@ -541,7 +544,7 @@ describe("every kind of card that can open", () => {
   });
 
   test.each(Object.entries(NEVER_OPENED))("is not this one: %s", async (_, call) => {
-    const { work, mac } = await devices();
+    const { work, watchRules, mac } = await devices();
     const desk = await mac();
     const { reminder } = work.ledger.reminders.create(
       {
@@ -552,7 +555,7 @@ describe("every kind of card that can open", () => {
       },
       Date.now(),
     );
-    work.follow([call(reminder.id)]);
+    work.follow([call(reminder.id, watchRules.addRule({ name: "Parcels", action: "badge" }).id)]);
     desk.socket.send(task("mac", desk.socket.epoch, "change", "Change the tulips"));
     const opened = () => /"state":"pending"/u.test(JSON.stringify(desk.socket.messages));
     await until(() => outcomes(work.ledger, "mac").length > 0 || opened());
@@ -606,28 +609,21 @@ describe("work whose card waits", () => {
     expect(await speak("spoken again")).toMatchObject({ isElsewhere: true });
   });
 
-  test.each(["a message", "a watch rule"])(
-    "ends at once when its part becomes a phone call, for %s",
-    async (what) => {
-      const { work, sentDrafts, watchRules, mac, phone } = await devices();
-      const desk = await mac();
-      const pocket = await phone();
-      const rule = watchRules.addRule({ name: "Parcels", action: "badge" });
-      const isRule = what === "a watch rule";
-      work.follow([isRule ? ["remove_watch_rule", { ruleId: rule.id }] : draft]);
-      const words = "Tidy up";
-      pocket.socket.send({
-        ...task("pocket", pocket.socket.epoch, "tidy", words),
-        source: "android",
-      });
-      await desk.sees();
-      await work.phoneCall("pocket", pocket.socket.epoch);
-      await desk.noneOpen();
-      await until(() => work.state("tidy") !== "active");
-      expect(sentDrafts).toEqual([]);
-      expect(watchRules.findRule(rule.id)).toBeDefined();
-    },
-  );
+  test("ends at once when its part becomes a phone call", async () => {
+    const { work, sentDrafts, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    work.follow([draft]);
+    pocket.socket.send({
+      ...task("pocket", pocket.socket.epoch, "tidy", "Tidy up"),
+      source: "android",
+    });
+    await desk.sees();
+    await work.phoneCall("pocket", pocket.socket.epoch);
+    await desk.noneOpen();
+    await until(() => work.state("tidy") !== "active");
+    expect(sentDrafts).toEqual([]);
+  });
 });
 
 /** What came with the owner's latest words. */
@@ -749,6 +745,8 @@ async function failsWhile(...names: string[]) {
 describe("a request that ended after its worker had sent a file", () => {
   const SENT =
     /was shown a card with the "messenger" action "attach" and approved it there\. The plugin answered the call\./gu;
+  /** The same, also if the record of the worker is gone. */
+  const APPROVED = / approved (?:it there|the "messenger" action "attach")\. The plugin answered/gu;
   for (const where of ["tablet", "mac"] as const) {
     test(`that failed: she is told once on the ${where} that it went out`, async () => {
       const { next, work } = await sendThatEnds("fails");
@@ -756,7 +754,7 @@ describe("a request that ended after its worker had sent a file", () => {
       const told = await next(where);
       expect(told.match(SENT)).toHaveLength(1);
       expect(told).toContain("What was done by then stays done.");
-      expect(told).toContain("The brain's provider returned an error");
+      expect(told).toContain("The AI service that was doing it reported an error");
       expect(told.includes("spawn_agent (ended)")).toBe(where === "tablet");
       expect(await next(where, "Thanks")).not.toMatch(SENT);
     });
@@ -788,12 +786,56 @@ describe("a request that ended after its worker had sent a file", () => {
       const { next } = await sendThatEnds(how);
       const told = await next("tablet");
       expect(told).toContain("something it was using was removed");
-      expect(
-        told.match(
-          / approved (?:it there|the "messenger" action "attach")\. The plugin answered/gu,
-        ),
-      ).toHaveLength(1);
+      expect(told.match(APPROVED)).toHaveLength(1);
       expect(await next("tablet", "Thanks")).not.toContain("attach");
+    },
+  );
+
+  test.each(["tablet, then the Mac", "the Mac, then the tablet"])(
+    "that stopped because something one of its two workers was given was removed: both once (%s)",
+    async (order) => {
+      const all = await devices();
+      const { work } = all;
+      const [desk, pocket] = [await all.mac(), await all.phone()];
+      const id = await desk.upload("menu.txt", "Menu");
+      const file = `overseer-file:${id}`;
+      // Only the second worker is there after she has opened what is taken back.
+      work.follow([send("Ana", file), opens(), send("Ben", file)]);
+      const input = task("mac", desk.socket.epoch, "send", "Send this file to both");
+      input.payload.attachmentIds.push(id);
+      desk.socket.send({ ...input, source: "desktop" });
+
+      const first = await desk.card();
+      let finish = work.keepBusy();
+      desk.approve(first);
+      await until(() => /"state":"done"/u.test(work.stored()));
+      await pocket.leave("picnic", "The picnic is on Saturday", []);
+      await until(() => work.requests.at(-1)!.text.includes("tool_call_id"));
+      finish();
+      const second = await desk.card(first);
+      finish = work.keepBusy();
+      desk.approve(second);
+      const workers = () =>
+        work.ledger.database.query("SELECT agent_id FROM brain_subagents").all().length;
+      await until(() => work.received.length === 2 && workers() === 2);
+      await until(() => work.requests.at(-1)!.text.split("tool_call_id").length > 3);
+      work.ledger.conversation.withhold(pocket.sessionId);
+      await until(() => work.state("send") === "cancelled");
+      finish();
+      expect(workers()).toBe(1);
+
+      const table = await all.tablet();
+      const devicesInOrder = order.startsWith("tablet") ? [table, desk] : [desk, table];
+      const tell = async (on: Device, words: string) => {
+        await on.say(crypto.randomUUID(), words, [], []);
+        return latest(work);
+      };
+      for (const on of devicesInOrder) {
+        const told = await tell(on, "Did that work?");
+        expect(told).toContain("something it was using was removed");
+        expect(told.match(APPROVED)).toHaveLength(2);
+        expect(await tell(on, "Thanks")).not.toContain("attach");
+      }
     },
   );
 
@@ -809,7 +851,7 @@ describe("a request that ended after its worker had sent a file", () => {
     const { text } = work.requests.at(-1)!;
     const opened = text.slice(text.lastIndexOf('"role":"tool"')).replaceAll("\\", "");
     expect(opened.match(SENT)).toHaveLength(1);
-    expect(opened).toContain("The brain's provider returned an error");
+    expect(opened).toContain("The AI service that was doing it reported an error");
   });
 
   test("that failed: a phone call with somebody else hears nothing of it", async () => {
@@ -830,19 +872,23 @@ describe("a request that ended after its worker had sent a file", () => {
   });
 
   test.each(["the card waits", "the call is under way"])(
-    "that failed while %s: elsewhere she hears what came of it later, once",
+    "that failed while %s: elsewhere she hears what became of it, each thing once",
     async (when) => {
       const { tell, ended, work, desk, table, card } = await failsWhile("Ana");
       const answer = work.holdAnswers();
-      if (when === "the call is under way") {
-        desk.approve(card);
-        await until(() => work.received.length > 0);
+      if (when === "the card waits") {
+        const told = await tell(table);
+        expect(told).toContain("The work ended before you had finished it.");
+        expect(told).not.toContain(" approved ");
+        expect(told).toContain("A worker of it is still at work");
+        expect(told).toContain("has waited for the owner");
       }
-      const early = await tell(table);
-      expect(early).toContain("The work ended before you had finished it.");
-      expect(early).not.toMatch(SENT);
-      if (when === "the call is under way") expect(early).toContain("The call is under way.");
-      else desk.approve(card);
+      desk.approve(card);
+      await until(() => work.received.length > 0);
+      const then = await tell(table, "And then?");
+      expect(then).toContain("The call is under way.");
+      expect(then).toContain("A worker of it is still at work");
+      expect(then).not.toContain("has waited for the owner");
       expect(await tell(table, "And now?")).not.toContain("Send this file");
       answer();
       await ended();
@@ -850,6 +896,18 @@ describe("a request that ended after its worker had sent a file", () => {
       expect(await tell(table, "Thanks")).not.toContain("attach");
     },
   );
+
+  test("that failed while a card waits, which is then declined: elsewhere she hears it once", async () => {
+    const { tell, ended, desk, table, card } = await failsWhile("Ana");
+    expect(await tell(table)).toContain("Send this file");
+    desk.approve(card, "deny");
+    await ended();
+    // She was told that the card waits and that a worker is still at it.
+    const now = await tell(table, "And now?");
+    expect(now).toContain("Send this file");
+    expect(now).not.toMatch(/has waited for the owner|still at work/u);
+    expect(await tell(table, "Thanks")).not.toContain("Send this file");
+  });
 });
 
 describe("a draft of another device", () => {
@@ -1041,10 +1099,14 @@ describe("who sees and answers nothing", () => {
   });
 });
 
-/** The notifications of the Mac's app, which its owner touched this many seconds ago. */
-async function onMac({ runtime }: Work, idle: number, cards = "1") {
-  const desktop = "0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
-  const query = new URLSearchParams({ desktop, idle: String(idle), cards });
+const MAC_APP = "0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
+/** The notifications of the Mac's app, which its owner touched this many seconds ago or locked. */
+async function onMac({ runtime }: Work, idle: number | "locked", cards = "1") {
+  const query = new URLSearchParams({
+    desktop: MAC_APP,
+    cards,
+    ...(idle === "locked" ? { locked: "1" } : { idle: String(idle) }),
+  });
   const { current } = await (
     await fetch(`http://127.0.0.1:${runtime.port}/v1/alerts?${query}`)
   ).json();
@@ -1143,9 +1205,8 @@ describe("the owner's phones", () => {
     const at = new Date().toISOString();
     work.ledger.phoneErrands.upsertInboxItem({
       itemId: "ferns",
-      dedupeKey: "job:ferns",
-      kind: "job_result",
-      job: { status: "finished" },
+      dedupeKey: "health:ferns",
+      kind: "device_health",
       priority: "high",
       state: "unread",
       title: "The ferns are watered",
@@ -1219,12 +1280,19 @@ describe("the owner's phones", () => {
 });
 
 /** Two phones, of which one gets results, and a job typed on the Mac or on that phone. */
-async function finished(where: "mac" | "phone", idle: number, firstWaitMs?: number) {
+async function finished(
+  where: "mac" | "phone",
+  idle: number | "locked",
+  firstWaitMs?: number,
+  phoneIs?: "has no push token" | "is not theirs to get results",
+) {
   const all = await phones({ jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0, firstWaitMs } });
   const { work, canBeWoken, setRoles } = all;
-  await setRoles({ outboundCompanionDeviceId: "phone" });
-  await canBeWoken("phone");
+  if (phoneIs !== "is not theirs to get results")
+    await setRoles({ outboundCompanionDeviceId: "phone" });
+  if (phoneIs !== "has no push token") await canBeWoken("phone");
   await canBeWoken("tablet");
+  if (idle === "locked") await onMac(work, 0);
   await onMac(work, idle);
   const on = await all[where]();
   work.follow([]);
@@ -1292,14 +1360,70 @@ describe("the result of a job alerts the owner", () => {
       expect(await onMac(work, 1)).toEqual([]);
     });
 
-  test("on the phone after a restart, and the Mac keeps what it shows", async () => {
+  /** What each device is to show anew once Overseer has started again, as after an update. */
+  test.each<[string, { mac: number; phone: number }]>([
+    ["nothing is open", { mac: 0, phone: 0 }],
+    ["the owner had read it", { mac: 0, phone: 0 }],
+    ["the phone had shown it", { mac: 0, phone: 0 }],
+    ["the Mac had shown it", { mac: 0, phone: 0 }],
+    ["no device had shown it", { mac: 0, phone: 1 }],
+  ])("after an update only if no device had shown it: %s", async (what, rings) => {
+    const { work, phone, call, pushes } = await finished("mac", 90);
+    const keys = await phone();
+    expect(keys).toHaveLength(1);
+    const own = "/v1/android/devices/self/inbox-notifications";
+    if (what === "the phone had shown it") await call("phone", `${own}/ack`, "POST", { keys });
+    if (what === "the Mac had shown it")
+      await call(undefined, `/v1/alerts/ack?desktop=${MAC_APP}`, "POST", { keys });
+    const [item] = work.ledger.phoneErrands.listInboxItems({});
+    if (what === "nothing is open") work.ledger.phoneErrands.removeInboxItem(item!.itemId);
+    if (what === "the owner had read it")
+      work.ledger.phoneErrands.markInboxItemReviewed(item!.itemId, "read");
+    pushes.length = 0;
+    await work.restart();
+    let mac = 0;
+    for (let turn = 0; turn < 20; turn += 1) {
+      const response = await call(undefined, `/v1/alerts?desktop=${MAC_APP}&cards=1&idle=90`);
+      mac = Math.max(mac, ((await response.json()) as { items: [] }).items.length);
+      await Bun.sleep(5);
+    }
+    await until(() => pushes.length >= rings.phone);
+    expect({ mac, phone: pushes.length }).toEqual(rings);
+  });
+
+  test.each(["has no push token", "is not theirs to get results"] as const)(
+    "on a phone that %s until after a restart, if only the Mac had shown it",
+    async (phoneIs) => {
+      const all = await finished("mac", 1, 60, phoneIs);
+      const { work, phone, pushes, call, canBeWoken, setRoles } = all;
+      const keys = await onMac(work, 1);
+      await call(undefined, `/v1/alerts/ack?desktop=${MAC_APP}`, "POST", { keys });
+      await work.restart();
+      await onMac(work, 1);
+      await Bun.sleep(100);
+      expect(pushes).toEqual([]);
+      if (phoneIs === "has no push token") await canBeWoken("phone");
+      else await setRoles({ outboundCompanionDeviceId: "phone" });
+      await until(() => pushes.length > 0, "a push to the phone");
+      expect(await phone()).toEqual(keys);
+      expect(pushes).toEqual(["phone-token"]);
+    },
+  );
+
+  test("on the phone at once if they have just locked the Mac", async () => {
+    const { work, phone, pushes } = await finished("mac", "locked");
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(await phone()).toHaveLength(1);
+    expect(await onMac(work, "locked")).toEqual([]);
+  });
+
+  test("on no other device after a restart if the Mac shows it, which keeps it", async () => {
     const { work, phone, call } = await finished("mac", 1);
     const current = await onMac(work, 1);
-    const desktop = "?desktop=0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
-    await call(undefined, `/v1/alerts/ack${desktop}`, "POST", { keys: current });
+    await call(undefined, `/v1/alerts/ack?desktop=${MAC_APP}`, "POST", { keys: current });
     await work.restart();
-    expect(await phone()).toEqual(current);
     expect(await onMac(work, 1)).toEqual(current);
+    expect(await phone()).toEqual([]);
   });
 });
 
@@ -1399,7 +1523,7 @@ describe("a card of a part where a secret was opened", () => {
 
   test.each([
     ["wherever they have Overseer open", undefined],
-    ["only on this device, because of a secret", "kept-out"],
+    ["only on this device, due to a secret", "kept-out"],
   ] as const)("she says on a call that a card is open %s", async (where, sources) => {
     const briefs: string[] = [];
     const openAiRealtime = Object.assign(new FakePhoneRealtime(), {

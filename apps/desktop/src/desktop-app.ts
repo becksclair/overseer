@@ -1,7 +1,5 @@
-import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
-import { sessionModelSchema } from "@overseer/protocol";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createDraft } from "@overseer/ui/draft";
@@ -1633,7 +1631,7 @@ const chatTimeline = mountChatTimeline(timeline, {
     jumpLatestButton.hidden = pinned;
     if (pinned) seenReporter.check();
   },
-  onTouched: () => seenReporter.check(),
+  onMoved: () => seenReporter.check(),
   onOlder: (all) => void conversation.older(all),
   elsewhere: (sessionId) => conversation.elsewhere(sessionId),
   onRetryBrief: async (callId, sessionId) => {
@@ -1778,10 +1776,7 @@ const desktopPlanApi: PlanChecklistPanelApi = {
     );
   },
 };
-const planChecklistHost = document.createElement("div");
-planChecklistHost.className = "plan-checklist-host";
-chatDrawer.append(planChecklistHost);
-const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
+const planChecklist = mountPlanChecklistPanel(element("#plan-checklist-root"), {
   api: desktopPlanApi,
   defaultCollapsed: true,
 });
@@ -1907,11 +1902,6 @@ async function showInChat(sessionId: string, item: PhoneInboxItem) {
   if (found === "unreachable")
     throw new Error("Could not load that far back. Try again once you are connected.");
 }
-const brainModel = mountBrainModel(element("#operator-picker-root"), async (sessionId, change) => {
-  const result = await window.overseer.settings.operatorModel(sessionId, change);
-  if (!result.available) throw new Error(result.reason);
-  return sessionModelSchema.parse(result.body);
-});
 
 let closedDrawerHeight = 0;
 
@@ -3245,7 +3235,6 @@ window.overseer.control.onMessage((raw) => {
         })
         .catch(() => {});
       void outbox.flush();
-      brainModel.setSession(connected.sessionId, connected.threadGeneration);
       void phoneInbox.refresh();
       setActiveAssistantName(identity.persona.displayName, identity.persona.id);
       computerUse.bindConnection(identity);

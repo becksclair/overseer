@@ -12,7 +12,7 @@ const page = {
 
 type Message = { id?: number; method: string };
 
-test("Control offers the selected Calendar read only to the current admin desktop brain owner", async () => {
+test("Control offers the selected Calendar read only to what the owner types to the Brain", async () => {
   let tokenReads = 0;
   let heldToken: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   let heldReply: ReturnType<typeof Promise.withResolvers<void>> | undefined;
@@ -66,9 +66,10 @@ test("Control offers the selected Calendar read only to the current admin deskto
   try {
     await connect("fixture-device", "android");
     expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
-    const device = offered("fixture-device");
-    expect(names(device)).not.toContain(googleCalendarReadToolName);
-    expect(await read(device)).not.toMatchObject({ kind: "untrusted" });
+    const asleep = offered("fixture-device", "read-only");
+    expect(names(asleep)).not.toContain(googleCalendarReadToolName);
+    expect(await read(asleep)).not.toMatchObject({ kind: "untrusted" });
+    expect(names(offered("fixture-device"))).toContain(googleCalendarReadToolName);
     finish("fixture-device");
 
     ledger.operatorDriver = "t3";

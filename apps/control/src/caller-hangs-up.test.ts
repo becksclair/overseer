@@ -5,6 +5,7 @@ import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { PhoneTrustGate } from "./phone-trust-gate.ts";
+import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
 
@@ -132,6 +133,28 @@ test("the owner hears no alert of a caller's job if they hang up as their words 
   await ended();
   expect(outcomes(ledger, "caller")).toHaveLength(1);
   expect(ledger.database.query("SELECT * FROM job_alerts").all()).toEqual([]);
+});
+
+test("work for a caller who hung up is none that the owner has open, and gets no word of theirs", async () => {
+  const { runtime, requests, owner, keepBusy, leaveMessage, hangUp, ended } = await call();
+  await owner("mac");
+  const release = keepBusy();
+  await leaveMessage();
+  await until(() => requests.length === 1);
+  await runtime.handleOpenAiFunctionCall({
+    voiceSessionId: "caller",
+    providerSessionId: "rtc_caller",
+    providerCallId: "more",
+    name: "steer_operator",
+    instruction: "Yes, please.",
+    afterHiddenQuestion: true,
+  });
+  await hangUp();
+  for (const session of ["caller", "mac"]) expect(runtime.openWork(session)).toEqual([]);
+  release();
+  await ended();
+  expect(requests.at(-1)!.text).toContain("Yes, please.");
+  expect(requests.at(-1)!.text).not.toContain(AFTER_HIDDEN_QUESTION);
 });
 
 test("what the owner types in a caller's conversation is not marked as the caller's", async () => {

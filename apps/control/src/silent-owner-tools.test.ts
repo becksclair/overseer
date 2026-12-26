@@ -29,6 +29,7 @@ import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
 import type { ControlServiceOptions, DesktopLookup } from "./service.ts";
 import { SILENT_OWNER_RULES, UnjudgedToolError } from "./silent-owner-cards.ts";
+import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
 const CARDS = {
@@ -162,6 +163,14 @@ async function everything(from: From) {
           }).bind(scope, current),
       },
       procedureDiscovery: procedureDiscovery(directory),
+      t3Watcher: new T3ThreadWatcher({
+        inspector: {
+          listThreads: noted("list_t3_threads", { threads: [] }),
+          readThreadActivity: noted("watch_t3_thread"),
+          listPendingQuestions: never,
+          readPendingQuestion: never,
+        },
+      }),
       onePassword: { hasForegroundToolsConfigured: () => true } as never,
       hindsight: {
         bind: (input) => ({
@@ -252,7 +261,10 @@ async function everything(from: From) {
       false,
       isSpoken,
       from === "phone call" ? { trustTier: "owner" } : undefined,
-      { progress: () => progress, learnFromPrevious: noted("learn") },
+      {
+        progress: () => progress,
+        previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
+      },
     )!;
   return { ...service, client, progress, bind, reached };
 }
@@ -276,7 +288,6 @@ async function wellFormed({ service, bind, progress }: At) {
       subject: "The frame",
       body: "It is ready.",
     },
-    create_reminder: { title: "Water it", dueAt: "2099-01-01T09:00:00Z", timezone: "UTC" },
     delegate_coding: { task: "Second job" },
     coding_steer: { jobId, message: "Go on" },
     coding_cancel: { jobId },

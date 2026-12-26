@@ -8,6 +8,7 @@ import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts"
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
+import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { createOperatorRuntime, isQuietNothingRelevant } from "./runtime.ts";
@@ -617,7 +618,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(createdCalls[0]!.startup?.sources).toEqual([]);
-      expect(createdCalls[0]!.ownerBriefingCovers).toEqual(["memory"]);
+      expect(createdCalls[0]!.ownerBriefingCovers).toEqual(["memory", "calendar"]);
 
       // Mid-call recall uses fixture only (never calls live hindsight.recallBackground) and
       // does NOT attach owner_memory to delegated Brain UNTRUSTED BACKGROUND.
@@ -703,7 +704,7 @@ describe("GPT-Live owner context integration", () => {
       expect(exitRes.status).toBe(200);
       expect(createdCalls[2]!.startup?.sources).toBe("unknown");
       expect(createdCalls[2]!.instructions).toContain("Bex loves dry humor.");
-      expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory"]);
+      expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory", "calendar"]);
 
       // Hang up after swap -> episode preserves pre-swap turns AND omits the excluded desktop task!
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -1323,7 +1324,7 @@ test("a provider context-window drop restores current ambient facts and hot and 
         calls: Map<string, { ackDueUntil: number; ownerBriefingCovers?: string[] }>;
       }
     ).calls.get(sessionId)!;
-    expect(leg.ownerBriefingCovers).toEqual(["memory", "reminders"]);
+    expect(leg.ownerBriefingCovers).toEqual(["memory", "calendar", "reminders"]);
     const blocked = pointer("PENDING_CANARY", true, 0);
     reminders[0]!.title = "REVOKED_REMINDER";
     await onOwnClock(async () => {
@@ -1482,6 +1483,13 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
         content: "La Barraca — 22 euros por persona, 44 € para 2.",
       },
     ]);
+    // Later calls and typed requests list it with what the owner was told.
+    for (const surface of ["brain", "live"] as const) {
+      const pointers = ledger.contextPointers.listPointers("origin");
+      const { text } = renderPointerIndex(pointers, { surface, viewerSessionId: "origin" });
+      expect(text).toContain("Phone errand: La Barraca");
+      expect(text).toContain("22 euros por persona, 44 € para 2.");
+    }
   } finally {
     for (const socket of owners) socket.close();
     await runtime.close();

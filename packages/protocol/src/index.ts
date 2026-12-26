@@ -805,6 +805,8 @@ const dialogueSnapshotItemSchema = z
     laterWordsNotShown,
     /** Written in the app. Added when it is read, like the one above. */
     typed: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
+    spokenOver: z.literal(true).optional(),
   })
   .strict();
 
@@ -1416,7 +1418,7 @@ const OPERATOR_REASONING_OPTION_IDS = new Set([
   "variant",
 ]);
 
-/** The only operator settings editable from the chat composer. */
+/** An operator model with its effort, such as the one for a problem report. */
 export const operatorModelChoiceSchema = z.strictObject({
   instanceId: operatorSettingsSchema.shape.provider_instance_id,
   model: operatorSettingsSchema.shape.model,
@@ -1424,17 +1426,9 @@ export const operatorModelChoiceSchema = z.strictObject({
 });
 export type OperatorModelChoice = z.infer<typeof operatorModelChoiceSchema>;
 
-/** Generation fencing applies to Brain changes only. Report and T3 choices remain separate. */
-export const sessionModelUpdateSchema = operatorModelChoiceSchema.extend({
-  expectedThreadGeneration: z.number().int().positive().optional(),
-});
-export type SessionModelUpdate = z.infer<typeof sessionModelUpdateSchema>;
-
 export const sessionModelSchema = operatorModelChoiceSchema.extend({
   modelLabel: brainCapabilitiesSchema.shape.model_label.optional(),
   threadGeneration: z.number().int().positive().optional(),
-  efforts: z.array(z.string().min(1)).optional(),
-  adaptive: z.boolean().optional(),
 });
 export type SessionModel = z.infer<typeof sessionModelSchema>;
 
@@ -2118,6 +2112,10 @@ const eventPayloadSchemas = {
     turnId: z.string().min(1),
     text: z.string(),
     analysis: z.literal(true).optional(),
+    /** The voice had said something private before, and may have asked. Nothing else here shows it. */
+    afterHiddenQuestion: z.literal(true).optional(),
+    /** The turn that came first after that, if it is not this one. */
+    hiddenBefore: z.string().min(1).optional(),
   }),
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
@@ -2132,6 +2130,8 @@ const eventPayloadSchemas = {
      */
     displayed: z.literal(true).optional(),
     analysis: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. */
+    spokenOver: z.literal(true).optional(),
   }),
   TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({
@@ -2886,6 +2886,7 @@ export const owningClientSessionSchema = z
     livePersona: livePersonaConfigurationSchema,
     openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
     callCalendar: z.literal(1).optional(),
+    callCalendarAnswers: z.literal(1).optional(),
   })
   .strict();
 

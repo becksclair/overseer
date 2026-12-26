@@ -2,9 +2,15 @@
  * What the daemon does with a report that waits in the call until a part before it was compared with
  * what she had said herself, if the call changes meanwhile.
  */
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import type { FakeSocket } from "@overseer/provider-openai/testing";
 import { until } from "@overseer/test-support";
-import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
+import {
+  authenticateDesktop,
+  type GatewayOptions,
+  liveGateway,
+  openDesktop,
+} from "./analysis-runtime-fixture.ts";
 import {
   cleanUpRuntimeDatabases,
   createT3OperatorRuntime,
@@ -14,24 +20,29 @@ import {
   operatorFinish,
   operatorReply,
   resetCommand,
+  taskCommand,
 } from "./runtime-fixture.ts";
+import { PluginApprovals } from "./plugin-approvals.ts";
 import { t3Ledger } from "./test-support.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 
 afterEach(cleanUpRuntimeDatabases);
 
 const QUESTION = "When does the courier come tomorrow?";
+const COURIERS = "Two couriers come.";
 const RESULT = "The courier comes tomorrow at 8:30.";
+const WHICH = "Which courier do you mean?";
 const SESSION = "voice-1";
 
 /** She has answered a question herself, and the operator looks into it all the same. */
-async function call() {
+async function call(timing: GatewayOptions["timing"] = {}) {
   const operator = new FakeOperator();
   const ledger = t3Ledger(":memory:");
   const waiting: ((verdict: "awaited") => void)[] = [];
   let isDecided = false;
   const { gateway, sockets } = liveGateway("live", {
     // The verdict comes when a test gives it, however long that takes.
-    timing: { missedDelegationMs: 5, answeredHerselfMs: 2 ** 30 },
+    timing: { missedDelegationMs: 5, answeredHerselfMs: 2 ** 30, ...timing },
     workingNudges: "off",
     classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
     judgeHeard: async () => {
@@ -41,6 +52,7 @@ async function call() {
       return { verdicts: [await promise], mayBegin: false };
     },
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    onAnalysisModeChanged: (change) => runtime.recordVoiceAnalysisMode(change),
     onStandby: (change) => runtime.recordVoiceStandby(change),
     onFunctionCall: (request) => runtime.handleOpenAiFunctionCall(request),
   });
@@ -53,11 +65,19 @@ async function call() {
     partialReplyDelayMs: 0,
     onError: (error) => void errors.push(error),
   });
+  // Live can send something before the daemon has taken a new connection up.
+  let onConnected: ((socket: FakeSocket) => void) | undefined;
+  const createCall = gateway.createCall.bind(gateway);
+  gateway.createCall = async (...input) => {
+    const created = await createCall(...input);
+    onConnected?.(sockets.at(-1)!);
+    return created;
+  };
   const messages: Record<string, any>[] = [];
   const desktop = await openDesktop(runtime, { sessionId: SESSION, clientId: "desk" }, (message) =>
     messages.push(message),
   );
-  expect((await desktop.offerCall()).status).toBe(200);
+  expect((await desktop.offerCall({ supportsAnalysisSwap: true })).status).toBe(200);
   await until(() => sockets[0]?.onmessage);
   const socket = sockets[0]!;
   const push = (type: string, data: object = {}) =>
@@ -70,6 +90,8 @@ async function call() {
     start_ms: 3_000,
     end_ms: 5_000,
   });
+  const isRecorded = (wanted: string) =>
+    ledger.replay(SESSION, 0).events.some(({ type }) => type === wanted);
   const callback = () =>
     ledger.database
       .query<{ state: string }, []>("SELECT callback_state AS state FROM delegations")
@@ -79,6 +101,7 @@ async function call() {
     ledger,
     messages,
     desktop,
+    sockets,
     errors,
     push,
     callback,
@@ -87,10 +110,49 @@ async function call() {
       isDecided = !isOnlyNow;
       for (const resolve of waiting.splice(0)) resolve("awaited");
     },
+    taskId: () =>
+      ledger.database.query<{ id: string }, []>("SELECT task_id AS id FROM delegations").get()!.id,
+    /** Whether the first connection is still there. */
+    isUp: () => gateway.isCallActive({ voiceSessionId: SESSION, providerSessionId: "live_1" }),
+    isStandby: () =>
+      ledger
+        .replay(SESSION, 0)
+        .events.flatMap(({ type, payload }) => (type === "VoiceStandbyChanged" ? [payload] : []))
+        .at(-1)?.standby === true,
     isJudged: () => until(() => waiting.length > 0),
-    /** What she is given to say. */
-    spoken: () =>
-      socket.sent.flatMap(({ type, content }) =>
+    /** The operator cannot go on without an answer. */
+    async ask() {
+      operator.emit({
+        kind: "question",
+        eventId: "question",
+        threadId: operator.target.threadId,
+        requestId: "request-1",
+        prompt: WHICH,
+        questions: [{ header: "Courier", question: WHICH, options: [] }],
+        verbatim: {},
+      });
+      await until(() => isRecorded("TaskQuestion"));
+    },
+    /** Analysis Mode has a connection of its own, and so has the call after it. */
+    async swap(analysisSwap: "enter" | "exit", swapGeneration: number) {
+      const count = sockets.length;
+      const swap = { supportsAnalysisSwap: true, analysisSwap, swapGeneration };
+      expect((await desktop.offerCall(swap)).ok).toBeTrue();
+      await until(() => sockets.length > count);
+    },
+    /** The app connects again, for the same call or, after a hang-up, for a new one. */
+    async reconnect() {
+      const count = sockets.length;
+      expect((await desktop.offerCall({ supportsAnalysisSwap: true })).ok).toBeTrue();
+      await gateway.waitUntilConnected({
+        voiceSessionId: SESSION,
+        providerSessionId: `live_${count + 1}`,
+      });
+    },
+    whenConnected: (act: typeof onConnected) => void (onConnected = act),
+    /** What she is given to say, by default on the first connection. */
+    spoken: (connection = 0) =>
+      sockets[connection]!.sent.flatMap(({ type, content }) =>
         type === "session.commentary.append" ? [String(content)] : [],
       ),
     async [Symbol.asyncDispose]() {
@@ -115,9 +177,30 @@ test("a result that standby kept back is told once it is over", async () => {
   expect(c.errors).toEqual([]);
 });
 
+test("that a result is older than what came of its card is said right before it, also after a compaction", async () => {
+  using older = spyOn(PluginApprovals.prototype, "unknownAt").mockReturnValue(true);
+  await using c = await call();
+  operatorReply(c.operator, "reply", RESULT);
+  operatorFinish(c.operator, "done");
+  await c.isJudged();
+  for (const usage_ratio of [0.95, 0.3])
+    c.push("session.usage.updated", { context_window: { usage_ratio } });
+  const { length: compactedAt } = c.sockets[0]!.sent;
+  c.push("session.paused");
+  await until(() => c.isStandby());
+  c.decide();
+  c.push("session.resumed");
+  await until(() => c.spoken().length > 0);
+  expect(older).toHaveBeenCalled();
+  const given = c.sockets[0]!.sent.slice(compactedAt).map(({ content }) => String(content ?? ""));
+  const at = (words: string) => given.findIndex((content) => content.includes(words));
+  expect(at("before its author knew the latest")).toBeGreaterThanOrEqual(0);
+  expect(at("before its author knew the latest")).toBeLessThan(at(RESULT));
+});
+
 test("what was told before that is not told again", async () => {
   await using c = await call();
-  const first = "Two couriers come.";
+  const first = COURIERS;
   operatorReply(c.operator, "first", first);
   await c.isJudged();
   c.decide(true);
@@ -141,7 +224,7 @@ test.each([
   ["a part and the end", true],
 ])("nor when standby came while %s waited in the call", async (_what, isPartWaiting) => {
   await using c = await call();
-  const first = "Two couriers come.";
+  const first = COURIERS;
   operatorReply(c.operator, "first", first);
   await c.isJudged();
   c.decide(true);
@@ -174,7 +257,7 @@ test.each([
     key,
     value,
   ) {
-    if (Array.isArray(value) && value[0]?.text === RESULT) left.add(this);
+    if (value?.replies?.some(({ text }: { text: string }) => text === RESULT)) left.add(this);
     return set.call(this, key, value);
   });
   await using c = await call();
@@ -221,27 +304,272 @@ test("a failure that standby kept back is told once it is over", async () => {
   expect(c.spoken().filter((text) => text.includes("The calendar is offline."))).toHaveLength(1);
 });
 
-test("a question that standby kept back is asked once it is over", async () => {
+test.each([
+  ["on the first attempt", undefined],
+  ["again on the second", RESULT],
+  ["on the first attempt, before the second repeated one that was told,", COURIERS],
+])("a part %s that standby kept back is told with the failure", async (_when, repeated) => {
+  await using c = await call();
+  operatorReply(c.operator, "first", COURIERS);
+  await c.isJudged();
+  c.decide(true);
+  await until(() => c.spoken().length === 1);
+  operatorReply(c.operator, "second", RESULT);
+  await c.isJudged();
+  operatorFail(c.operator, "failed", "The calendar is offline.");
+  await until(() => c.operator.actions.length === 2);
+  if (repeated) operatorReply(c.operator, "third", repeated);
+  operatorFail(c.operator, "failed again", "The calendar is offline.");
+  await until(() => c.callback() === "sending");
+  c.push("session.paused");
+  c.decide();
+  await until(() => c.callback() === "eligible");
+  c.push("session.resumed");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(2);
+  const told = c.spoken()[1]!;
+  expect(told).toContain("The calendar is offline.");
+  expect(told.split(RESULT)).toHaveLength(2);
+  // What she was given before is not among it.
+  expect(told).not.toContain(COURIERS);
+});
+
+test("a second part in the same words as one that was told is told as well", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "first", "Done.");
+  await c.isJudged();
+  c.decide();
+  await until(() => c.spoken().length === 1);
+  operatorReply(c.operator, "second", "Done.");
+  operatorFinish(c.operator, "done");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(2);
+  expect(c.spoken()[1]).toEndWith("Done.");
+});
+
+test.each(["fails", "completes"])(
+  "so is one of two in a failed attempt when the retry says it once and %s",
+  async (how) => {
+    await using c = await call();
+    operatorReply(c.operator, "first", "Done.");
+    await c.isJudged();
+    c.decide(true);
+    await until(() => c.spoken().length === 1);
+    operatorReply(c.operator, "second", "Done.");
+    await c.isJudged();
+    c.push("session.paused");
+    await until(() => c.isStandby());
+    c.decide();
+    operatorFail(c.operator, "failed", "The calendar is offline.");
+    await until(() => c.operator.actions.length === 2);
+    c.push("session.resumed");
+    await until(() => !c.isStandby());
+    operatorReply(c.operator, "third", COURIERS);
+    await until(() => c.spoken().length === 2);
+    operatorReply(c.operator, "fourth", "Done.");
+    if (how === "fails") operatorFail(c.operator, "failed again", "The calendar is offline.");
+    else operatorFinish(c.operator, "done");
+    await until(() => c.callback() === "sent");
+    expect(c.spoken().join("\n").split("Done.")).toHaveLength(3);
+  },
+);
+
+test.each([
+  ["fails", "The calendar is offline."],
+  ["stops by itself", "stopped"],
+])(
+  "a part that came right before the work %s is told with that, and its note once",
+  async (_how, why) => {
+    await using c = await call();
+    c.decide();
+    const isFailure = why.startsWith("The");
+    if (isFailure) {
+      operatorFail(c.operator, "failed", why);
+      await until(() => c.operator.actions.length === 2);
+    }
+    const tag = voiceNoteTag(SESSION);
+    operatorReply(c.operator, "reply", `${RESULT}\n<${tag}>Ask if that suits them.</${tag}>`);
+    if (isFailure) operatorFail(c.operator, "failed again", why);
+    else
+      c.operator.emit({
+        kind: "cancelled",
+        eventId: "cancelled",
+        threadId: c.operator.target.threadId,
+      });
+    await until(() => c.callback() === "sent");
+    expect(c.spoken().at(-1)).toContain(why);
+    // The start of a long text comes in silent parts before the one that is spoken.
+    const told = c.sockets[0]!.sent.map(({ content }) => String(content ?? "")).join("\n");
+    expect(told.split(RESULT)).toHaveLength(2);
+    expect(told.split("Ask if that suits them.")).toHaveLength(2);
+  },
+);
+
+test("what rests on something that was taken back is not told when the work stops for that", async () => {
+  await using c = await call();
+  c.decide();
+  operatorReply(c.operator, "reply", RESULT);
+  c.operator.emit({
+    kind: "cancelled",
+    eventId: "cancelled",
+    threadId: c.operator.target.threadId,
+    reason: "source-withdrawn",
+  });
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(1);
+  expect(c.spoken()[0]).not.toContain(RESULT);
+});
+
+test("nor is a part of it that waited in the call for a judgement", async () => {
   await using c = await call();
   operatorReply(c.operator, "reply", RESULT);
   await c.isJudged();
   c.operator.emit({
-    kind: "question",
-    eventId: "question",
+    kind: "cancelled",
+    eventId: "cancelled",
     threadId: c.operator.target.threadId,
-    requestId: "request-1",
-    prompt: "Which courier do you mean?",
-    questions: [{ header: "Courier", question: "Which courier do you mean?", options: [] }],
-    verbatim: {},
+    reason: "source-withdrawn",
   });
-  await until(() => c.ledger.replay(SESSION, 0).events.some(({ type }) => type === "TaskQuestion"));
+  await Bun.sleep(0);
+  c.decide();
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(1);
+  expect(c.spoken()[0]).not.toContain(RESULT);
+});
+
+test("a question that standby kept back is asked once it is over", async () => {
+  await using c = await call();
+  operatorReply(c.operator, "reply", RESULT);
+  await c.isJudged();
+  await c.ask();
   c.push("session.paused");
   c.decide();
   await Bun.sleep(0);
   expect(c.spoken()).toEqual([]);
   c.push("session.resumed");
   await until(() => c.spoken().length > 0);
-  expect(c.spoken()).toEqual([expect.stringContaining("Which courier do you mean?")]);
+  expect(c.spoken()).toEqual([expect.stringContaining(WHICH)]);
+});
+
+test.each([
+  ["before Analysis Mode and was judged before its connection", "before"],
+  ["before Analysis Mode and was judged on its connection", "during"],
+  ["before Analysis Mode and was judged after it", "after"],
+  ["during Analysis Mode", undefined],
+])("a question that came %s is asked on the connection after that", async (_when, judged) => {
+  await using c = await call();
+  if (judged) {
+    operatorReply(c.operator, "reply", RESULT);
+    await c.isJudged();
+    await c.ask();
+  }
+  expect((await c.desktop.setAnalysis({ active: true })).ok).toBeTrue();
+  if (judged === "before") c.decide();
+  await Bun.sleep(0);
+  await c.swap("enter", 1);
+  if (judged === "during") c.decide();
+  if (!judged) await c.ask();
+  await Bun.sleep(0);
+  expect((await c.desktop.setAnalysis({ active: false })).ok).toBeTrue();
+  await c.swap("exit", 2);
+  if (judged === "after") c.decide();
+  await until(() => c.spoken(2).length > 0);
+  expect(c.spoken(2)).toEqual([expect.stringContaining(WHICH)]);
+  expect([...c.spoken(0), ...c.spoken(1)]).toEqual([]);
+});
+
+test("a question that came in standby is asked once it is over", async () => {
+  await using c = await call();
+  c.push("session.paused");
+  await until(() => c.isStandby());
+  await c.ask();
+  await Bun.sleep(0);
+  expect(c.spoken()).toEqual([]);
+  c.push("session.resumed");
+  await until(() => c.spoken().length > 0);
+  expect(c.spoken()).toEqual([expect.stringContaining(WHICH)]);
+});
+
+describe("a question of the operator", () => {
+  type Call = Awaited<ReturnType<typeof call>>;
+  const drops = async (c: Call) =>
+    void expect((await c.desktop.endCall({ reason: "media-recovery" })).ok).toBeTrue();
+
+  const waits = async (c: Call) => {
+    c.push("session.paused");
+    await until(() => c.isStandby());
+    await c.ask();
+    await Bun.sleep(0);
+  };
+
+  test.each<[string, (c: Call) => Promise<void>]>([
+    ["came in standby, before the media dropped", async (c) => (await waits(c), drops(c))],
+    [
+      "came in standby, before the provider ended the session",
+      async (c) => (await waits(c), c.push("session.closed")),
+    ],
+    ["came between two connections", async (c) => (await drops(c), c.ask())],
+    [
+      "was held when they hung up",
+      async (c) => (await waits(c), void expect((await c.desktop.endCall()).ok).toBeTrue()),
+    ],
+  ])("that %s is asked on the next connection", async (_when, act) => {
+    await using c = await call();
+    await act(c);
+    expect(c.spoken()).toEqual([]);
+    await c.reconnect();
+    await until(() => c.spoken(1).length > 0);
+    expect(c.spoken(1)).toEqual([expect.stringContaining(WHICH)]);
+    // Once it was asked, a further connection does not ask it again.
+    await drops(c);
+    await c.reconnect();
+    await Bun.sleep(0);
+    expect(c.spoken(2)).toEqual([]);
+  });
+
+  test("that came in Analysis Mode is asked on the next connection if the app never swapped", async () => {
+    await using c = await call({ swapParkTimeoutMs: 1 });
+    expect((await c.desktop.setAnalysis({ active: true })).ok).toBeTrue();
+    await c.ask();
+    expect((await c.desktop.setAnalysis({ active: false })).ok).toBeTrue();
+    await until(() => !c.isUp());
+    await c.reconnect();
+    await until(() => c.spoken(1).length > 0);
+    expect(c.spoken(1)).toEqual([expect.stringContaining(WHICH)]);
+    expect(c.spoken()).toEqual([]);
+  });
+
+  test("that waits is not asked on a connection in standby from its start until that is over", async () => {
+    await using c = await call();
+    await drops(c);
+    await c.ask();
+    c.whenConnected((socket) => socket.emit({ type: "session.paused", event_id: "paused" }));
+    await c.reconnect();
+    await Bun.sleep(0);
+    expect(c.isStandby()).toBeTrue();
+    expect(c.spoken(1)).toEqual([]);
+    c.sockets[1]!.emit({ type: "session.resumed", event_id: "resumed" });
+    await until(() => c.spoken(1).length > 0);
+    expect(c.spoken(1)).toEqual([expect.stringContaining(WHICH)]);
+  });
+
+  test("that was answered meanwhile is not asked on the next connection", async () => {
+    await using c = await call();
+    await waits(c);
+    await drops(c);
+    c.desktop.socket.send(
+      JSON.stringify({
+        ...taskCommand(SESSION, c.desktop.connectionEpoch, "answer"),
+        taskId: c.taskId(),
+        type: "QuestionRespond",
+        payload: { questionId: "request-1", answers: [["The one at noon"]] },
+      }),
+    );
+    await until(() => c.operator.actions.some(({ kind }) => kind === "question"));
+    await c.reconnect();
+    await Bun.sleep(0);
+    expect(c.spoken(1)).toEqual([]);
+  });
 });
 
 test("no Reset comes between a result and the call that waits to be given it", async () => {

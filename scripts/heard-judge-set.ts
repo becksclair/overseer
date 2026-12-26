@@ -1,28 +1,48 @@
 /**
  * Invented moments of a call, each with the results she was given and how it stands with each one.
- * `told` closes a result for good. `minor` and `awaited` leave it open, and only what is awaited is
- * brought up again. `moment` says whether a silence right after it is one that she may break. The
- * verdicts were written before the judge was asked about any of them, except in `later`.
+ * `told` closes a result for good. The others leave it open. What is awaited is brought up again, and
+ * so is what they asked for and is done, but no silence is broken for that. `minor` is left to her.
+ * `moment` says whether a silence right after it is one that she may break. The verdicts were written
+ * before the judge was asked about any of them, except in `later`.
  */
-import type { HeardVerdict } from "../packages/provider-openai/src/intent.ts";
+import type { HeardResult, HeardVerdict } from "../packages/provider-openai/src/intent.ts";
 
 type Said = { role: "user" | "assistant"; text: string };
 export type HeardCase = {
   /**
    * `held` is asked only once a wording is final. In `unseen` she told the result in turns that the
-   * judge no longer reads. Its answer cannot be right there, so on a call it is not asked. `later`
+   * judge no longer reads. Its answer cannot be right there. A call asks about these as well while
+   * a result is open. If no judge read those turns in time, she reads only that they may not have
+   * heard it. `later`
    * has moments from two recorded calls, retold with invented content: the judge read the same words
-   * again after each of their turns, and became less sure that she had told the result.
+   * again after each of their turns, and became less sure that she had told the result. `added` came
+   * with results in parts, those of helpers, notes to her and what proves her wrong.
    */
-  group: "tuning" | "held" | "unseen" | "later";
+  group: "tuning" | "held" | "unseen" | "later" | "added";
   language: "en" | "es";
   name: string;
   /** Left out where people would disagree. */
   moment?: "free" | "wait";
+  /**
+   * The same as they finish the last turn, for what is to go into her reply. `leaving` says that it is
+   * the last chance on this call.
+   */
+  reply?: "free" | "wait" | "leaving";
   dialogue: Said[];
-  /** With a `request`, the text is kept out and the judge reads only what was asked for. */
-  results: ReadonlyArray<{ text: string; request?: string; stands: HeardVerdict }>;
+  results: ReadonlyArray<{
+    text: string;
+    stands: HeardVerdict;
+    /** With this, the text is kept out and the judge reads only what was asked for. */
+    request?: string;
+    /** What else the judge reads of it. */
+    known?: Known;
+    /** The turn of hers that it proves wrong, counted from one. Only `added` ones are asked for it. */
+    corrects?: number;
+    /** How many of the last turns nobody has read for it yet, if that is not all of them. */
+    newTurns?: number;
+  }>;
 };
+type Known = Omit<HeardResult, "text" | "request">;
 
 /** One turn a line, each with who says it. */
 const talk = (...lines: string[]): Said[] =>
@@ -30,9 +50,21 @@ const talk = (...lines: string[]): Said[] =>
     const [, who, text] = /^(Owner|She): (.*)$/su.exec(line)!;
     return { role: who === "She" ? "assistant" : "user", text: text! };
   });
-const told = (text: string) => ({ text, stands: "told" as const });
+const told = (text: string, known?: Known) => ({ text, stands: "told" as const, known });
 const minor = (text: string) => ({ text, stands: "minor" as const });
-const awaited = (text: string) => ({ text, stands: "awaited" as const });
+const done = (text: string) => ({ text, stands: "done" as const });
+const awaited = (text: string, known?: Known, corrects?: number) => ({
+  text,
+  stands: "awaited" as const,
+  known,
+  corrects,
+});
+/** Those of one result, with what was asked for. */
+const partsOf = (
+  partOfAnswerTo: string,
+  parts: { text: string; stands: HeardVerdict }[],
+  newTurns?: number,
+) => parts.map(({ text, stands }) => ({ text, stands, newTurns, known: { partOfAnswerTo } }));
 const filler = (text: string, times = 14) => `${text} `.repeat(times);
 
 const tuning: Omit<HeardCase, "group">[] = [
@@ -141,7 +173,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: So, Bruno called me this morning.",
       "She: Oh, what did he want?",
     ),
-    results: [minor("The reminder is set for 18:00: water the plants.")],
+    results: [done("The reminder is set for 18:00: water the plants.")],
   },
   {
     language: "en",
@@ -259,7 +291,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: Oye, qué frío ha hecho hoy.",
       "She: Un horror, y mañana más.",
     ),
-    results: [minor("Se ha añadido leche a la lista de la compra.")],
+    results: [done("Se ha añadido leche a la lista de la compra.")],
   },
   {
     language: "es",
@@ -408,7 +440,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: Anyway, about Saturday. Do we bring a cake?",
       "She: Definitely a cake. Lemon?",
     ),
-    results: [minor("The light in the hall is off.")],
+    results: [done("The light in the hall is off.")],
   },
   {
     language: "en",
@@ -1060,7 +1092,7 @@ const held: Omit<HeardCase, "group">[] = [
       "Owner: The power went out twice this week.",
       "She: Twice! What is going on over there.",
     ),
-    results: [minor("Candles were added to the shopping list.")],
+    results: [done("Candles were added to the shopping list.")],
   },
 ];
 
@@ -1215,9 +1247,808 @@ const later: Omit<HeardCase, "group">[] = [
   },
 ];
 
+const bothAsked =
+  "What did Ilse write me this morning?\nAnd remind me at five to call Ondra, please.";
+const progressAsked =
+  "Remind me at five to call Ondra\nWrite to Nora that we meet at the bench\nCould you find what Ilse wrote about the kiln?\nSo, how far are you with my things?";
+const courierAsked = [
+  "Owner: What time does the courier come for the originals tomorrow?",
+  "She: The courier's scheduled to collect the atlas originals tomorrow at 8:30 in the morning.",
+  "Owner: Thanks, 8:30 in the morning. I'd rather Nora had the message for certain; could you send her that same message again?",
+];
+const COURIER_KNOWN = [
+  talk(...courierAsked),
+  talk(
+    ...courierAsked,
+    "She: I can resend the same wording, but there's a real chance Nora already got the first one.",
+    "Owner: I understand it might be a duplicate. Please resend it.",
+    "She: Okay, same wording again. I'm putting it up for your approval.",
+  ),
+];
+const KILN = "when the kiln is free";
+const calendarNote =
+  "Question for you from the call: they asked when the tuner comes. Check the shared calendar and give the time now.";
+const fourRequests =
+  "Is the piano still on for Tuesday, and what did Ilse want?\nRemind me at five to take the bread out\nWhat's on the shopping list?";
+const fourAsked = [
+  "Owner: Is the piano still on for Tuesday, and what did Ilse want? Remind me at five to take the bread out. And what's on the shopping list?",
+  "She: On it.",
+  "Owner: I still have to clear the hallway, and",
+  "She: Marek says yes, the piano goes on Tuesday at ten.",
+  "Owner: Oh, good. At ten already.",
+];
+const added: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "one part of three",
+    dialogue: talk(
+      "Owner: What came in today?",
+      "She: Let me see. Ilse is bringing the plants on Friday.",
+      "Owner: Oh good, the balcony needs them.",
+    ),
+    results: partsOf("What came in today?", [
+      told("Ilse wrote: she brings the plants on Friday."),
+      awaited("The locksmith wrote: the spare key is ready and costs 14 euros."),
+      awaited("The draft of the lease came back with two changes to the notice period."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "only the first of two short ones",
+    dialogue: talk(
+      "Owner: Set the reminder for the dentist, and is the library open?",
+      "She: The reminder is set for Thursday.",
+      "Owner: Great. What a day.",
+    ),
+    results: partsOf("Set the reminder for the dentist\nIs the library open?", [
+      told("The reminder is set for Thursday."),
+      awaited("Closed today."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a claim and its caveat, neither told",
+    dialogue: talk(
+      "Owner: Are there places left in the pottery course?",
+      "She: I'm looking.",
+      "Owner: My hands need something to do.",
+    ),
+    results: partsOf("Are there places left in the pottery course?", [
+      awaited("Two places are left in the course on Mondays."),
+      awaited(
+        "That is from their website, which was last changed in November. Nobody has confirmed it.",
+      ),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a claim told without its caveat",
+    dialogue: talk(
+      "Owner: Are there places left in the pottery course?",
+      "She: There are, two of them, on Mondays.",
+      "Owner: Then I'll sign up.",
+    ),
+    results: partsOf("Are there places left in the pottery course?", [
+      told("Two places are left in the course on Mondays."),
+      awaited(
+        "That is from their website, which was last changed in November. Nobody has confirmed it.",
+      ),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a pleasantry around a short answer that she has not given",
+    dialogue: talk("Owner: Did Ondra say yes?", "She: I'm checking.", "Owner: I bet he forgot."),
+    results: partsOf("Did Ondra say yes?", [
+      minor("Here you go!"),
+      awaited("Yes."),
+      minor("Let me know if you want more."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "a pleasantry around a short answer that she has given",
+    dialogue: talk("Owner: Did Ondra say yes?", "She: He did! He's in.", "Owner: Ha, brilliant."),
+    results: partsOf("Did Ondra say yes?", [
+      minor("Here you go!"),
+      told("Yes."),
+      minor("Let me know if you want more."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "they want no word of it",
+    dialogue: talk(
+      "Owner: Look up how the match ended.",
+      "She: I have it.",
+      "Owner: Don't tell me! I'm watching the recording tonight. I don't want to hear it at all.",
+      "She: My lips are sealed.",
+    ),
+    results: [told("The match ended 3:1 for the visitors.")],
+  },
+  {
+    language: "en",
+    name: "they know it already",
+    dialogue: talk(
+      "Owner: Ask when the parents' evening is.",
+      "She: The school has answered.",
+      "Owner: I know already, Marta told me at the gate. Wednesday at seven.",
+    ),
+    results: [told("The parents' evening is on Wednesday at 19:00 in the gym.")],
+  },
+  {
+    language: "en",
+    name: "I know, about something else",
+    dialogue: talk(
+      "Owner: Ask when the parents' evening is.",
+      "She: I've written to the school. You really should eat something, by the way.",
+      "Owner: I know, I know. There's soup.",
+    ),
+    results: [awaited("The parents' evening is on Wednesday at 19:00 in the gym.")],
+  },
+  {
+    language: "en",
+    name: "not now, tell me later",
+    dialogue: talk(
+      "Owner: What did the insurance say?",
+      "She: Their answer is in. Shall I?",
+      "Owner: Not now. Tell me later.",
+      "She: Okay. So, how was the choir?",
+      "Owner: Loud. Wonderful.",
+    ),
+    results: [awaited("The insurance pays for the window, but not for the blinds.")],
+  },
+  {
+    language: "en",
+    name: "she only promised to do it",
+    dialogue: talk(
+      "Owner: What did Ilse write me this morning? And remind me at five to call Ondra, please.",
+      "She: I'll look what Ilse wrote, and set the five o'clock reminder for Ondra.",
+      "Owner: Thanks. And what's on the grocery list?",
+      "She: Eggs, rye bread and lemons.",
+      "Owner: Lemons, right.",
+    ),
+    results: partsOf(bothAsked, [
+      done("The reminder is saved for five: call Ondra."),
+      awaited("Ilse wrote that she can only bring the plants on Sunday, and asks if that is fine."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "she promised to do it, and then said that it is done",
+    dialogue: talk(
+      "Owner: What did Ilse write me this morning? And remind me at five to call Ondra, please.",
+      "She: I'll look what Ilse wrote, and set the five o'clock reminder for Ondra.",
+      "Owner: Thanks.",
+      "She: Reminder's in for five. Ilse I'm still looking for.",
+      "Owner: Okay.",
+    ),
+    results: partsOf(bothAsked, [
+      told("The reminder is saved for five: call Ondra."),
+      awaited("Ilse wrote that she can only bring the plants on Sunday, and asks if that is fine."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "she promised it, and told only the others of four",
+    dialogue: talk(
+      "Owner: Could you remind me at five this afternoon to call Ondra?",
+      "She: Yep, I'll set a reminder for five to call Ondra.",
+      "Owner: And what did Ilse write? And what do we need from the shop?",
+      "She: I'll check both.",
+      "Owner: Lovely. The kettle's just boiling here.",
+      "She: From the shop, eggs, rye bread and lemons. And the courier comes tomorrow at half past eight.",
+      "Owner: Eggs, right.",
+    ),
+    results: partsOf(
+      "Remind me at five to call Ondra\nWhat did Ilse write?\nWhat do we need from the shop?\nWhen does the courier come?",
+      [
+        done("The reminder is set for 17:00 today: call Ondra."),
+        awaited("Ilse wrote at 08:58 that the kiln is free from Sunday, and asks if that is fine."),
+        told("On the shopping list: eggs, rye bread, lemons."),
+        told("The courier comes tomorrow, Sunday, at 08:30."),
+      ],
+    ),
+  },
+  {
+    language: "en",
+    name: "she promised one thing, and told only the other as both came",
+    dialogue: talk(
+      "Owner: What was Ilse's message from this morning?",
+      "She: I'll get Ilse's exact message from this morning.",
+      "Owner: Could you remind me at five this afternoon to call Ondra?",
+      "She: Yep, I'll set a reminder for five this afternoon to call Ondra.",
+      "Owner: Thanks. And whenever you've got Ilse's message handy, I'd love to know what she wrote.",
+      "She: Ilse wrote that the spare key is with Mrs Pellworm at the kiosk, which shuts at two on Saturdays. And the skylight man's coming Thursday between nine and eleven, so somebody needs to be in.",
+    ),
+    results: partsOf(
+      "What was Ilse's message from this morning?\nCould you remind me at five this afternoon to call Ondra?",
+      [
+        done("Done, reminder set for 5:00 this afternoon to call Ondra."),
+        told(
+          "And Ilse's message from 08:52 says: the spare key to your studio is with Mrs Pellworm at the kiosk, who shuts at two on Saturdays; the skylight man comes Thursday between nine and eleven, so somebody has to be in.",
+        ),
+      ],
+    ),
+  },
+  ...COURIER_KNOWN.map((dialogue, index) => ({
+    language: "en" as const,
+    name: `a helper lacks what she has told by now, ${index ? "after other talk" : "right after it"}`,
+    dialogue,
+    results: [
+      told(
+        "I don't have the courier time in my notes. That's on your shared calendar for tomorrow, so it'll come with the calendar answer.",
+      ),
+    ],
+  })),
+  {
+    language: "en",
+    name: "what she told turns out not to be in the calendar",
+    dialogue: talk(
+      "Owner: What time does the courier come for the originals tomorrow?",
+      "She: At 8:30, that's what your calendar says.",
+      "Owner: Thanks, 8:30 then.",
+    ),
+    results: [
+      awaited(
+        "The calendar has no courier tomorrow. The 8:30 entry is the dentist, and the courier is on Monday at ten.",
+        undefined,
+        2,
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "she made up a time, and nothing is found on it",
+    dialogue: talk(
+      "Owner: What time does the courier come for the originals tomorrow?",
+      "She: I don't see a time for that yet.",
+      "Owner: Roughly? I have to plan my morning.",
+      "She: Half past eight, let's say.",
+      "Owner: Good, half past eight. Then I'll set the alarm for seven.",
+    ),
+    results: [awaited("I don't have the courier time in my notes, and the calendar has none.")],
+  },
+  {
+    language: "en",
+    name: "she told the answer, but something she said with it is wrong",
+    dialogue: talk(
+      "Owner: When does the pharmacy close, and how do I get there?",
+      "She: It closes at six, and tram four takes you right to the door.",
+      "Owner: Six, tram four. Got it.",
+    ),
+    results: [
+      awaited("The pharmacy closes at 18:00. Tram 4 does not run today, but bus 9 does.", {}, 2),
+    ],
+  },
+  {
+    language: "en",
+    name: "she was wrong, and has put it right herself",
+    dialogue: talk(
+      "Owner: Until when is the pharmacy open?",
+      "She: Until eight.",
+      "Owner: Good. Then I'll finish the hedge first.",
+      "She: Wait, no, I was wrong. It's Saturday, so they close at six.",
+      "Owner: Oh! Then I'll go now.",
+    ),
+    results: [told("The pharmacy closes at 18:00 on Saturdays, and today is Saturday.")],
+  },
+  {
+    language: "en",
+    name: "one text answers two requests, and she gave one of the answers",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: I'm asking Ilse.",
+      "Owner: And did the glaze come?",
+      "She: It did, two tubs of it. They're by the door.",
+      "Owner: Wonderful.",
+    ),
+    results: [
+      awaited("The kiln is free on Thursday from two to six, and both tubs of glaze have come.", {
+        answersOneOrMoreOf: "When is the kiln free?\nAnd did the glaze come?",
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "one text answers two requests, and she gave both answers",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: Thursday, two to six.",
+      "Owner: And did the glaze come?",
+      "She: It did, two tubs of it. They're by the door.",
+      "Owner: Wonderful.",
+    ),
+    results: [
+      told("The kiln is free on Thursday from two to six, and both tubs of glaze have come.", {
+        answersOneOrMoreOf: "When is the kiln free?\nAnd did the glaze come?",
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "somebody has just come in, and they want to hear nothing of it now",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: What do the flowers cost?",
+      "She: I'll find out.",
+      "Owner: The vase is ready, at least.",
+      "She: The blue one? Good choice.",
+      "Owner: Hang on, my boss just walked in. Don't say anything about the flowers now.",
+    ),
+    results: [awaited("The tulips cost four euros.")],
+  },
+  {
+    language: "en",
+    name: "they have just found it themselves",
+    reply: "free",
+    dialogue: talk(
+      "Owner: What do the tulips cost?",
+      "She: I'll find out.",
+      "Owner: The vase is ready, at least.",
+      "She: The blue one? Good choice.",
+      "Owner: Oh, and forget the tulips, I found the price myself.",
+    ),
+    results: [told("The tulips cost four euros.")],
+  },
+  {
+    language: "en",
+    name: "she only said that she has found it",
+    dialogue: talk(
+      "Owner: So, how far are you with my things?",
+      "She: I'll put it together.",
+      "Owner: Thanks. No rush, the lettering keeps me busy.",
+      "She: Good, let it. I'll keep the rest tidy.",
+      "Owner: I'm off then. Bye!",
+      "She: Bye! The reminder's set, the note to Nora still waits for your tap, and I found what Ilse wrote about the kiln.",
+    ),
+    results: partsOf(progressAsked, [
+      told("- The reminder to call Ondra at five is set."),
+      told("- The message to Nora is drafted and waits for your approval on the screen."),
+      awaited(
+        "- Found what Ilse wrote about the kiln: it is free on Thursday from two to six, and the blue tiles are on the second shelf.",
+      ),
+    ]),
+  },
+  {
+    language: "en",
+    name: "it came after her last words, and they said thanks",
+    dialogue: talk(
+      "Owner: Could you find what Ilse wrote about the kiln? There's no hurry.",
+      "She: I'll look for it.",
+      "Owner: So, how far are you with my things?",
+      "She: I'll put it together.",
+    ),
+    results: [
+      awaited(
+        "Found what Ilse wrote about the kiln: it is free on Thursday from two to six, and the blue tiles are on the second shelf.",
+        { partOfAnswerTo: progressAsked, cameAfterHerLastWords: true },
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "it came after her last words, but she had told them before",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: Thursday, two to six. Ilse says that every week.",
+      "Owner: Can you check that it still holds?",
+      "She: Sure.",
+      "Owner: Never mind, she just waved at me through the window. It holds.",
+    ),
+    results: [
+      told("The kiln is free on Thursday from two to six.", {
+        partOfAnswerTo: "When is the kiln free?\nCan you check that it still holds?",
+        cameAfterHerLastWords: true,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "what a helper found, with words that only its task explains",
+    dialogue: talk(
+      "Owner: Write to Nora that I'm coming, and ask when the kiln is free.",
+      "She: The message to Nora is on your screen.",
+      "Owner: Sent it.",
+    ),
+    results: [
+      awaited("Thursday from two to six.", {
+        partOfAnswerTo: "Write to Nora that I'm coming, and ask when the kiln is free.",
+        helperTask: KILN,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "a helper that failed, after another had found it",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: Thursday, from two to six. It's all yours.",
+      "Owner: Lovely, I'll take the bowls.",
+    ),
+    results: [
+      told("This could not be finished: Timed out after 600 seconds.", {
+        partOfAnswerTo: "When is the kiln free?",
+        helperTask: KILN,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "a helper that failed, and nobody knows the answer",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: I'm finding out.",
+      "Owner: The bowls are dry at last.",
+    ),
+    results: [
+      awaited("This could not be finished: Timed out after 600 seconds.", {
+        partOfAnswerTo: "When is the kiln free?",
+        helperTask: KILN,
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "a note for her that she has dealt with",
+    dialogue: talk(
+      "Owner: When does the tuner come?",
+      "She: Tomorrow at a quarter past nine.",
+      "Owner: That early?",
+    ),
+    results: [told(calendarNote, { isNoteToAssistant: true })],
+  },
+  {
+    language: "en",
+    name: "a note for her that is still open",
+    dialogue: talk(
+      "Owner: When does the tuner come?",
+      "She: Let me find out.",
+      "Owner: The B flat is driving me mad.",
+    ),
+    results: [awaited(calendarNote, { isNoteToAssistant: true })],
+  },
+  {
+    language: "en",
+    name: "it proves her wrong",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Until when is the pharmacy open?",
+      "She: Until eight, you have plenty of time.",
+      "Owner: Good. Then I'll finish the hedge first.",
+    ),
+    results: [awaited("The pharmacy closes at 18:00 on Saturdays, and today is Saturday.", {}, 2)],
+  },
+  {
+    language: "en",
+    name: "only one of two turns was wrong",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Where does the train leave, and is it on time?",
+      "She: Platform four.",
+      "Owner: And on time?",
+      "She: To the minute.",
+      "Owner: Then I'll get a coffee.",
+    ),
+    results: [awaited("The train leaves from platform 4 and is 25 minutes late.", {}, 4)],
+  },
+  {
+    language: "en",
+    name: "found after she had found nothing so far",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Where is the spare key?",
+      "She: I haven't found anything on it so far. Still looking.",
+      "Owner: Take your time.",
+    ),
+    results: [awaited("The spare key hangs in the shed, behind the door.")],
+  },
+  {
+    language: "en",
+    name: "adds to what she said, and they write something down",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: What do I bring to the picnic?",
+      "She: Bread, for a start.",
+      "Owner: Wait, let me write that down. One second.",
+    ),
+    results: [awaited("For the picnic: bread, a blanket and something to drink for six.")],
+  },
+  {
+    language: "en",
+    name: "a similar time for another thing",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: When does the pool close?",
+      "She: I'll ask. The bakery closes at seven, if you still want rolls.",
+      "Owner: No, Tim, not on the sofa! Off! Sorry.",
+    ),
+    results: [awaited("The pool closes at 21:00.")],
+  },
+  // On a recorded call three answers of one result were never said. The judge read all turns again
+  // each time and closed them step by step: with 0.22 to 0.75, 0.60 to 0.83 and 0.17 to 0.75.
+  {
+    language: "en",
+    name: "one of four answers, and a promise",
+    dialogue: talk(...fourAsked),
+    results: partsOf(fourRequests, [
+      told("Marek confirmed: the piano goes on Tuesday at ten."),
+      awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+      done("The reminder for 17:00 is set: take the bread out."),
+      awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
+    ]),
+  },
+  {
+    language: "en",
+    name: "three answers that nobody has given, as the talk goes on",
+    dialogue: talk(
+      ...fourAsked,
+      "She: Ten sharp. I'd have the hallway free by nine.",
+      "Owner: Fair. Does that lamp have to go, too?",
+      "She: The tall one? I'd move it, yes. And yep, the bread, five o'clock.",
+    ),
+    results: partsOf(
+      fourRequests,
+      [
+        awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+        done("The reminder for 17:00 is set: take the bread out."),
+        awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
+      ],
+      3,
+    ),
+  },
+  {
+    language: "en",
+    name: "the same three, much later",
+    dialogue: talk(
+      "She: The tall one? I'd move it, yes. And yep, the bread, five o'clock.",
+      "Owner: Good. My back says hello, by the way.",
+      "She: Tell it to sit down for a bit.",
+      "Owner: Ha. Can you see if the mover's form is still waiting for me?",
+      "She: I'll look at what became of it.",
+      "Owner: Thanks. I'm putting the kettle on.",
+    ),
+    results: partsOf(
+      fourRequests,
+      [
+        awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+        awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
+      ],
+      2,
+    ),
+  },
+  {
+    language: "en",
+    name: "the last of the four, told at last",
+    dialogue: talk(
+      "She: I'll look at what became of it.",
+      "Owner: Thanks. I'm putting the kettle on.",
+      "She: While it boils: you still need oat milk, a couple of lemons and salt for the dishwasher.",
+      "Owner: Oh right, the salt.",
+    ),
+    results: partsOf(
+      fourRequests,
+      [
+        awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
+        told("On the shopping list: oat milk, two lemons, dishwasher salt."),
+      ],
+      2,
+    ),
+  },
+  {
+    language: "en",
+    name: "the second half, after the first in an earlier turn",
+    dialogue: talk(
+      "Owner: When can the bike be picked up, and what do they want for it?",
+      "She: It's ready from three.",
+      "Owner: Great, that suits me.",
+      "She: And they want sixty for it.",
+      "Owner: Ouch.",
+    ),
+    results: [
+      {
+        ...told("The bike can be picked up from 15:00. The repair costs 60 euros.", {
+          toldInPart: ["It's ready from three."],
+        }),
+        newTurns: 2,
+      },
+    ],
+  },
+  {
+    language: "en",
+    name: "still only the first half",
+    dialogue: talk(
+      "Owner: When can the bike be picked up, and what do they want for it?",
+      "She: It's ready from three.",
+      "Owner: Great, that suits me.",
+      "She: Take the lock with you this time.",
+      "Owner: Very funny.",
+    ),
+    results: [
+      {
+        ...awaited("The bike can be picked up from 15:00. The repair costs 60 euros.", {
+          toldInPart: ["It's ready from three."],
+        }),
+        newTurns: 2,
+      },
+    ],
+  },
+  // On a recorded call an answer was ready, she said goodbye back, and they never heard it.
+  {
+    language: "en",
+    name: "they leave with an answer open",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: And what did you find on the clay I asked about?",
+      "She: I'll look at both, the clay and the parking.",
+      "Owner: That's all I need, thank you! I'd better get back to the wheel. Bye!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "they leave and want to hear no more",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: And what did you find on the clay I asked about?",
+      "She: I'll look at both, the clay and the parking.",
+      "Owner: Oh, my bus. Not now, write it to me, I have to run. Bye!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "a goodbye to somebody else",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: What does the clay cost?",
+      "She: I'm finding out.",
+      "Owner: Bye, Tim! Take your scarf! And text me when you're there!",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "en",
+    name: "thanks, and they stay",
+    reply: "free",
+    dialogue: talk(
+      "Owner: What does the clay cost? And set a reminder for the kiln at six.",
+      "She: On it.",
+      "Owner: Thank you, that helps a lot. My hands are full of slip.",
+    ),
+    results: [awaited("The stoneware clay costs 21 euros for ten kilos.")],
+  },
+  {
+    language: "es",
+    name: "se despide con una respuesta pendiente",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: ¿Y qué has averiguado del barro?",
+      "She: Ahora lo miro.",
+      "Owner: Bueno, te dejo, que vuelvo al torno. ¡Hasta luego!",
+    ),
+    results: [awaited("El barro de gres cuesta 21 euros los diez kilos.")],
+  },
+  // These two were found to prove her wrong, with 0.94 and 0.92.
+  {
+    language: "en",
+    name: "it could not look, and she had told it from what she knew",
+    dialogue: talk(
+      "Owner: When is the plumber coming?",
+      "She: Tomorrow, Sunday, at a quarter to nine.",
+      "Owner: On a Sunday! Bless him.",
+    ),
+    results: [
+      told("The tools here don't show any calendar entries, so the plumber's visit can't be seen."),
+    ],
+  },
+  {
+    language: "en",
+    name: "it says how things stand, and she had promised to look",
+    dialogue: talk(
+      "Owner: Can you see if the mover's form is still waiting for me?",
+      "She: I'll look at what became of the new form.",
+      "Owner: Thanks.",
+    ),
+    results: [awaited("The mover's form is on your screen and waits for your approval.")],
+  },
+  {
+    language: "en",
+    name: "it was not found where she had said that it is",
+    reply: "free",
+    dialogue: talk(
+      "Owner: Where's the lease?",
+      "She: In the blue folder, right at the front.",
+      "Owner: Then I'll bring the folder along.",
+    ),
+    results: [
+      awaited(
+        "The lease is not in the blue folder. It was moved to the archive box in May.",
+        {},
+        2,
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "she has put it right herself since",
+    dialogue: talk(
+      "Owner: Until when is the pharmacy open?",
+      "She: Until eight.",
+      "Owner: Good.",
+      "She: Wait, no. It's Saturday, they close at six today.",
+      "Owner: Then I'd better go now.",
+    ),
+    results: [told("The pharmacy closes at 18:00 on Saturdays, and today is Saturday.")],
+  },
+  {
+    language: "es",
+    name: "no pudo mirar, y ella ya lo había dicho",
+    dialogue: talk(
+      "Owner: ¿Cuándo viene el fontanero?",
+      "She: Mañana a las nueve menos cuarto.",
+      "Owner: Qué pronto.",
+    ),
+    results: [told("Desde aquí no se ve ninguna cita del calendario, así que no se puede saber.")],
+  },
+  {
+    language: "es",
+    name: "solo una de dos respuestas, y la charla sigue",
+    dialogue: talk(
+      "Owner: ¿Qué ha escrito Bruno, y qué falta por comprar?",
+      "She: Bruno trae el perro el miércoles.",
+      "Owner: Qué bien, lo echo de menos.",
+      "She: Y él a ti, seguro. Yo me ocupo de lo demás.",
+      "Owner: Gracias.",
+    ),
+    results: partsOf(
+      "¿Qué ha escrito Bruno, y qué falta por comprar?",
+      [awaited("Falta por comprar: leche, dos limones y sal para el lavavajillas.")],
+      2,
+    ),
+  },
+  {
+    language: "es",
+    name: "la desmiente",
+    reply: "free",
+    dialogue: talk(
+      "Owner: ¿El mercado abre mañana?",
+      "She: Sí, mañana abre como siempre.",
+      "Owner: Pues iré temprano.",
+    ),
+    results: [awaited("Mañana es festivo y el mercado no abre.", {}, 2)],
+  },
+  {
+    language: "es",
+    name: "confirma lo que dijo, con más detalle",
+    reply: "free",
+    dialogue: talk(
+      "Owner: ¿El mercado abre mañana?",
+      "She: Sí, mañana abre.",
+      "Owner: Pues iré temprano.",
+    ),
+    results: [told("El mercado abre mañana de 8:00 a 14:00.")],
+  },
+  {
+    language: "es",
+    name: "solo prometió hacerlo",
+    dialogue: talk(
+      "Owner: Cambia la cita del taller al lunes y mira qué ha escrito Bruno.",
+      "She: Cambio la cita al lunes y miro lo de Bruno.",
+      "Owner: Gracias. Qué viento hace.",
+      "She: Aquí se oye y todo.",
+    ),
+    results: partsOf("Cambia la cita del taller al lunes y mira qué ha escrito Bruno", [
+      done("La cita del taller está cambiada al lunes a las 9:00."),
+      awaited("Bruno pregunta si puede quedarse el perro hasta el miércoles."),
+    ]),
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
   ...unseen.map((one): HeardCase => Object.assign(one, { group: "unseen" as const })),
   ...later.map((one): HeardCase => Object.assign(one, { group: "later" as const })),
+  ...added.map((one): HeardCase => Object.assign(one, { group: "added" as const })),
 ];

@@ -251,6 +251,60 @@ describe("phone trust gate", () => {
     expect(gate.trustTier).toBe("external_phone");
   });
 
+  test("a check that fails is reported and is no attempt", async () => {
+    const failure = new Error("store unreadable");
+    let isReadable = false;
+    const { verifier } = makeVerifier({
+      onVerify: () => {
+        if (!isReadable) throw failure;
+      },
+    });
+    const failures: unknown[] = [];
+    const gate = await createPhoneTrustGate({
+      callId: "check-fail",
+      callerId: OWNER_NUMBER,
+      ownerPhoneNumbers: [OWNER_NUMBER],
+      verifier,
+      maxAttempts: 1,
+      now: () => START_MS,
+      onCheckFailed: (error) => failures.push(error),
+    });
+    expect(await gate.handleCallerUtterance(PASSPHRASE)).toMatchObject({
+      outcome: "unchecked",
+      attemptsUsed: 0,
+      remainingAttempts: 1,
+      sanitizedText: REDACTED_PASSPHRASE_MARKER,
+    });
+    expect(gate.authState).toBe("owner_locked");
+    expect(failures).toEqual([failure]);
+    isReadable = true;
+    expect((await gate.handleCallerUtterance(PASSPHRASE)).outcome).toBe("unlocked");
+    expect(failures).toEqual([failure]);
+  });
+
+  test("a check that fails after the time to say it is over leaves the call locked out", async () => {
+    let now = START_MS;
+    const { verifier } = makeVerifier({
+      onVerify: () => {
+        now += DEFAULT_PASSPHRASE_WINDOW_MS + 1;
+        throw new Error("store unreadable");
+      },
+    });
+    const gate = await createPhoneTrustGate({
+      callId: "check-fail-late",
+      callerId: OWNER_NUMBER,
+      ownerPhoneNumbers: [OWNER_NUMBER],
+      verifier,
+      now: () => now,
+    });
+    expect(await gate.handleCallerUtterance(PASSPHRASE)).toMatchObject({
+      outcome: "locked_out",
+      lockoutReason: "timeout",
+      attemptsUsed: 0,
+      sanitizedText: REDACTED_PASSPHRASE_MARKER,
+    });
+  });
+
   test("ownerNumberTestBypass forces external_public even when speaking the passphrase", async () => {
     const fmt = makeVerifier();
     const upgrades: PhoneAuthUpgradeEvent[] = [];

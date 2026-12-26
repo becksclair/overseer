@@ -8,7 +8,7 @@ import { writeFile } from "node:fs/promises";
 /** The app is in its conversation and connected, so the Brain of the leg can be chosen. */
 export async function openConversation(page) {
   await page.locator('#chat-drawer[data-open="true"]').waitFor();
-  await page.locator(".operator-picker-trigger").waitFor({ timeout: 20_000 });
+  await page.locator("#plan-checklist-root .plan-checklist").waitFor({ timeout: 20_000 });
 }
 
 /** Another computer of the owner, which holds the conversation until this app is used again. */

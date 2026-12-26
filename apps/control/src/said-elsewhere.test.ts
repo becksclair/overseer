@@ -14,14 +14,17 @@ import {
   excludeTask,
   exchange as typed,
   pointerTools,
+  recordInThread,
   reset,
   revokePhone,
+  sendRequest,
   startSession,
   tick,
 } from "./main-conversation-fixture.ts";
 import {
   describeSaid,
   joinLate,
+  listApprovals,
   MESSAGE_BYTES,
   readSaidElsewhere,
   readTypedElsewhere,
@@ -29,6 +32,7 @@ import {
   type SaidReader,
 } from "./said-elsewhere.ts";
 import { clearTurn, recordSources } from "./source-labels.ts";
+import { WorkerResultStore } from "./worker-results.ts";
 
 const MAC = "mac";
 const PHONE = "phone";
@@ -93,36 +97,10 @@ const connect = (sessionId: string, leg: string) =>
     seconds: 1,
   });
 
-/** Records that the thread of a session was sent this request, and how it got there, if it did. */
-const send = (
-  sessionId: string,
-  taskId: string,
-  text: string,
-  arrived: "in a run" | "by a recovery" | false = "in a run",
-) => {
-  // The receipt of its command does not matter here.
-  ledger.database.run("PRAGMA foreign_keys = OFF");
-  ledger.database.run(
-    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
-       state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, ?3, 'completed', ?4, ?4)`,
-    [taskId, sessionId, text, new Date().toISOString()],
-  );
-  ledger.database.run("PRAGMA foreign_keys = ON");
-  const prompt = {
-    commandId: taskId,
-    message: { role: "user", content: [{ type: "text", text }] },
-  };
-  record(sessionId, "admission", prompt);
-  if (arrived === "in a run") record(sessionId, "message", prompt);
-  if (arrived === "by a recovery") record(sessionId, "interrupted", { messages: [prompt] });
-};
+const send = (...sent: [string, string, string, Parameters<typeof sendRequest>[4]?]) =>
+  sendRequest(ledger, ...sent);
 const record = (sessionId: string, kind: string, payload: object) =>
-  ledger.database.run(
-    `INSERT INTO brain_transcript_entries
-       SELECT ?1, 1, coalesce(max(sequence), 0) + 1, ?2, ?3, NULL, NULL, ?4
-       FROM brain_transcript_entries WHERE voice_session_id = ?1`,
-    [sessionId, kind, JSON.stringify(payload), new Date().toISOString()],
-  );
+  recordInThread(ledger, sessionId, kind, payload);
 
 const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
 
@@ -260,6 +238,150 @@ test("a request without an answer says so, and how it ended follows", () => {
   expect(mac.lines().slice(1)).toEqual(["15:00 You: The map is printed."]);
   expect(mac.ask()?.text ?? "").toBe("");
   expect(mac.ask()).toBeUndefined();
+});
+
+test("the end of a request is told at once, and again when its last worker has ended", () => {
+  const mac = threadOf(MAC);
+  const taskId = "task-ferry";
+  append(ledger, PHONE, {
+    type: "TaskAccepted",
+    payload: { title: "Ferry", submission: { text: "Book the ferry", attachments: [] } },
+    taskId,
+    source: "system",
+  });
+  recordTaskSources(ledger.database, PHONE, taskId, []);
+  ledger.subagents.create({
+    agentId: "ag_ferry",
+    voiceSessionId: PHONE,
+    threadGeneration: 1,
+    agentType: "plugin",
+    taskName: "Book",
+    plugins: [],
+    model: { instanceId: "fixture", model: "fixture", options: [] },
+  });
+  ledger.subagents.updateStatus("ag_ferry", "running");
+  new WorkerResultStore(ledger.database).begin(ledger.subagents.get("ag_ferry")!, { taskId });
+  expect(mac.lines()).toContainEqual(expect.stringContaining("still being worked on"));
+  append(ledger, PHONE, {
+    type: "TaskFailed",
+    payload: { code: "operator_failed", message: "No ferry", retryable: false },
+    taskId,
+  });
+  const told = [
+    "[Typed on the phone, Fri, 20 Nov 2026]",
+    expect.stringMatching(/No ferry.*A worker of it is still at work/u),
+  ];
+  expect(mac.lines()).toEqual(told);
+  expect(mac.ask()).toBeUndefined();
+  // A thread that hears of the request only now is told of its end once as well.
+  startSession(ledger, "garden");
+  const late = threadOf("garden");
+  expect(late.lines()).toEqual(told);
+  expect(late.ask()).toBeUndefined();
+
+  ledger.subagents.abandonUnsettled();
+  for (const thread of [mac, late]) {
+    const [, line] = thread.lines();
+    expect(line).toContain("No ferry");
+    expect(line).not.toContain("still at work");
+    expect(thread.ask()).toBeUndefined();
+  }
+});
+
+/** A request with a worker, that never gets an answer. */
+const working = (name: string) => {
+  const taskId = `task-${name}`;
+  append(ledger, PHONE, {
+    type: "TaskAccepted",
+    payload: { title: name, submission: { text: `Book the ${name}`, attachments: [] } },
+    taskId,
+    source: "system",
+  });
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  const { agentId } = ledger.subagents.create({
+    agentId: `ag_${name}`,
+    voiceSessionId: PHONE,
+    threadGeneration: 1,
+    agentType: "plugin",
+    taskName: `Book the ${name}`,
+    plugins: ["post"],
+    model: { instanceId: "fixture", model: "fixture", options: [] },
+  });
+  ledger.subagents.updateStatus(agentId, "running");
+  const runs = new WorkerResultStore(ledger.database);
+  const run = runs.begin(ledger.subagents.get(agentId)!, { taskId });
+  return {
+    calls: (tool: string) =>
+      ledger.subagents.appendEvent(agentId, PHONE, "mcp_call", {
+        plugin: "post",
+        tool,
+        isError: false,
+        mayChange: true,
+      }),
+    fails: () =>
+      append(ledger, PHONE, {
+        type: "TaskFailed",
+        payload: { code: "operator_failed", message: "No answer", retryable: false },
+        taskId,
+      }),
+    ends: () => runs.settle(run, "failed"),
+  };
+};
+/** Calls that differ, with about 100 characters each. */
+const callsMany = (work: ReturnType<typeof working>, count: number) => {
+  for (let index = 0; index < count; index++) work.calls(long(`seat-${index}`, 80));
+};
+
+describe("a request whose worker goes on after it failed", () => {
+  test("is told again only if there is news", () => {
+    const work = working("ferry");
+    const mac = threadOf(MAC);
+    expect(mac.ask()!.text).toContain("still being worked on");
+
+    work.fails();
+    expect(mac.ask()!.text).toContain("This request failed.");
+    expect(mac.ask()).toBeUndefined();
+
+    work.calls("book");
+    expect(mac.ask()!.text).toContain('the "post" action "book" (answered)');
+    // She was told that a worker is still at it.
+    work.ends();
+    const { text } = mac.ask()!;
+    expect(text).toContain('the "post" action "book" (answered)');
+    expect(text).not.toContain("still at work");
+    expect(mac.ask()).toBeUndefined();
+  });
+
+  test("is not told again because there was no room for it among others", () => {
+    const all = Array.from({ length: 8 }, (_, index) => working(`cabin-${index}`));
+    for (const work of all) {
+      callsMany(work, 75);
+      work.fails();
+    }
+    const mac = threadOf(MAC);
+    const { text } = mac.ask()!;
+    expect(text).toContain("Not everything is here.");
+    expect(text).not.toContain("Book the cabin-0");
+    expect(mac.ask()).toBeUndefined();
+
+    all[0]!.calls("pay");
+    expect(mac.lines()).toEqual([expect.any(String), expect.stringContaining("Book the cabin-0")]);
+  });
+
+  test("leaves room for others when they are told again, and says how to read the rest", () => {
+    const all = Array.from({ length: 20 }, (_, index) => working(`cabin-${index}`));
+    for (const work of all) work.fails();
+    const mac = threadOf(MAC);
+    mac.ask();
+    for (const work of all) callsMany(work, 75);
+    const { text } = mac.ask()!;
+    for (const index of all.keys()) expect(text).toContain(`Book the cabin-${index} `);
+    expect(text).toMatch(
+      /seat-0.* more characters\. peek_context opens the whole message: said_\w+\)\)/,
+    );
+    expect(Buffer.byteLength(text)).toBeLessThan(SAID_BYTES * 1.2);
+    expect(mac.ask()).toBeUndefined();
+  });
 });
 
 test("a request that never arrived, or that Overseer stopped, says so elsewhere too", () => {
@@ -1227,6 +1349,55 @@ test("news for the same prompt stays beside what was said elsewhere, in one that
   expect(joinLate({ ...card, told: said }, { ...card, told: failed })!.told).toEqual({
     said: { phone: 1 },
     failed: [2],
+  });
+});
+
+/** One a second, each as long as a hundredth of the room. */
+const approvals = (count: number, isKnown: (index: number) => boolean) =>
+  Array.from({ length: count }, (_, index) => ({
+    sessionId: PHONE,
+    taskId: `task-${index}`,
+    at: Date.parse("2026-05-01T10:00:00Z") + index * 1_000,
+    text: `${index}.`.padEnd(SAID_BYTES / 100, "x"),
+    isKnown: isKnown(index),
+  }));
+
+describe("approvals on other devices", () => {
+  test("are all listed if they fit", () => {
+    const cards = approvals(100, () => true);
+    expect(listApprovals(ledger.database, cards)).toEqual({ listed: cards });
+  });
+
+  test("are listed from the newest on, and each one that nobody knows the outcome of", () => {
+    const cards = approvals(150, (index) => index % 50 !== 0);
+    const { listed, left } = listApprovals(ledger.database, cards);
+    // Three have an unknown outcome, so 97 others fit, and the oldest 50 of those are counted.
+    expect(listed).toEqual([cards[0]!, cards[50]!, ...cards.slice(52)]);
+    expect(left).toContain(
+      "not listed here: 50, from 2026-05-01T10:00:01.000Z to 2026-05-01T10:00:51.000Z, all with a known outcome",
+    );
+  });
+
+  test("with an unknown outcome are listed however many there are", () => {
+    const cards = approvals(150, (index) => index === 149);
+    const { listed, left } = listApprovals(ledger.database, cards);
+    expect(listed).toEqual(cards.slice(0, -1));
+    expect(left).toContain("not listed here: 1,");
+  });
+
+  test("that are not listed name what was said at the time", async () => {
+    const taskId = exchange(PHONE, "Send the kayak photos", "They are on their way.");
+    // Only the oldest one does not fit, which the owner approved a minute after the request.
+    const minute = Date.now() + 60_000;
+    const cards = approvals(101, () => true).map((card, index) =>
+      Object.assign(card, { at: minute + index }, index === 0 && { taskId }),
+    );
+    const { left } = listApprovals(ledger.database, cards);
+    expect(left).toContain("not listed here: 1,");
+    const [handle] = /said_\w+/.exec(left!)!;
+    expect(await pointerTools(ledger, MAC).peek(handle!, "kayak")).toMatchObject({
+      excerpt: expect.stringContaining("Send the kayak photos"),
+    });
   });
 });
 

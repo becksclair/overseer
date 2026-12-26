@@ -17,9 +17,10 @@
  * held part was asked with 750, which shortened its two long results.
  *
  * Two of the three repeated ones were told before the moment begins, and the owner only refers to
- * them. A call asks nothing there, as it does not in the `unseen` ones, which are both wrong. The
- * third is a password that the judge knows only by its request. It saw that none of the five hidden
- * results that were still open was told, but was sure of only two of the four that were.
+ * them. The same goes for the `unseen` ones, which are both wrong. On a call the judge has read the
+ * turn in which she told it by then, and goes on asking only about what is still open. The third is a
+ * password that the judge knows only by its request. It saw that none of the five hidden results that
+ * were still open was told, but was sure of only two of the four that were.
  *
  * Of the silences, she would have broken none of 12 and then 1 of 9 that she should not have, and
  * kept 1 of 40 and then 0 of 18 that she could have broken.
@@ -36,7 +37,13 @@
  * One of the two is the last of four readings of the same words, at 0.50. The first had 0.77, so on
  * a call nothing is said of it. The other is a result that only told her where the answer was.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later] [--limit 0.01] [--price]
+ * All of this was asked when the judge read every turn again at each reading, and said for each
+ * result whether it was closed. Now it names the turn that settles one, and reads each turn once for
+ * it (`newTurns`). What is `done` was `minor` then. Nothing has been asked since, and nothing of the
+ * `added` part at all. That part also counts how often a result was found to prove her wrong. In
+ * doubt it is not, so what counts there is UNFOUNDED.
+ *
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added] [--limit 0.01] [--price]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
@@ -50,8 +57,9 @@ import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** What one judgement can come to, rounded up. */
-const TOKENS = { inputTokens: 2_500, outputTokens: 60 };
+const TOKENS = { inputTokens: 4_000, outputTokens: 120 };
 
+type Asked = { questions: Array<{ name: string }> };
 type Answer = { probabilities?: Array<{ value: string; probability: number }> };
 
 /** Prints how often each effect came about, by what was expected. */
@@ -84,7 +92,8 @@ if (import.meta.main) {
     if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
     const meter = meterCalls({ limitUsd: Number(values.limit) });
     let failed = 0;
-    let given: Answer[] = [];
+    /** By the name of the question. */
+    let given = new Map<string, Answer>();
     const judge = createHeardJudge({
       apiKey,
       onUsage: meter.observe,
@@ -95,62 +104,98 @@ if (import.meta.main) {
       // The judge only tells a verdict it is sure of. This shows what it leaned to.
       fetch: (async (url: string, init: RequestInit) => {
         const response = await fetch(url, init);
-        ({ answers: given = [] } = (await response.clone().json()) as { answers?: Answer[] });
+        const { questions } = JSON.parse(String(init.body)) as Asked;
+        const { answers = [] } = (await response.clone().json()) as { answers?: Answer[] };
+        given = new Map(answers.map((answer, index) => [questions[index]!.name, answer]));
         return response;
       }) as typeof fetch,
     });
     const judged: Array<{ group: string; stands: string; effect: string }> = [];
     const moments: Array<{ group: string; moment: string; effect: string }> = [];
+    const corrections: Array<{ expected: string; effect: string }> = [];
     const took: number[] = [];
     // One after the other, as on a call, or the times would say nothing.
-    for (const { group, language, name, moment, dialogue, results } of asks) {
+    for (const { group, language, name, moment, reply, dialogue, results } of asks) {
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
-      given = [];
+      given = new Map();
       const started = performance.now();
-      const { verdicts, isUnclear, mayBegin } = await judge({
+      const judgement = await judge({
         dialogue,
-        results: results.map(({ text, request }) =>
-          forJudge({ about: text, sources: request ? "kept-out" : [], request })!,
+        results: results.map(({ text, request, known }) =>
+          Object.assign(
+            forJudge({ about: text, sources: request ? "kept-out" : [], request })!,
+            known,
+          ),
+        ),
+        unread: results.map(({ newTurns = dialogue.length }) =>
+          [...dialogue.keys()].slice(-newTurns),
         ),
         // The readings of the recorded calls came after a turn of theirs.
-        isSilent: group !== "later",
+        isSilent: group !== "later" && group !== "added",
+        isReplyDue: reply !== undefined,
+        compare: results.map(({ known }) =>
+          group === "added" && !known?.isNoteToAssistant
+            ? dialogue.flatMap(({ role }, turn) => (role === "assistant" ? [turn] : []))
+            : [],
+        ),
       });
+      const { verdicts, settledIn, doubtful, corrects, readings, mayBegin, mayAdd, isLeaving } =
+        judgement;
       took.push(performance.now() - started);
       release();
-      const sureOf = (question: number, wanted: string) =>
-        given[question]?.probabilities
-          ?.find(({ value }) => value === wanted)
+      const sureOf = (wanted: string, question = wanted) =>
+        given
+          .get(question)
+          ?.probabilities?.find(({ value }) => value === wanted)
           ?.probability.toFixed(2);
-      if (moment) {
-        const effect =
-          mayBegin === (moment === "free") ? "right" : mayBegin ? "DISTURBED" : "left for later";
-        moments.push({ group, moment, effect });
+      const stood = moment ?? reply;
+      if (stood) {
+        const may = moment ? mayBegin : mayAdd === true;
+        const found = may && isLeaving ? "leaving" : may ? "free" : "wait";
+        // What is open is hers to say at once if they leave, so that is the most she can do.
+        const order = ["wait", "free", "leaving"];
+        const isTooMuch = order.indexOf(found) > order.indexOf(stood);
+        const effect = found === stood ? "right" : isTooMuch ? "DISTURBED" : "left for later";
+        moments.push({ group, moment: stood, effect });
         console.log(
-          `${effect}: ${group} ${language} ${name}, moment: is ${moment}, kept ${sureOf(results.length * 2, "kept")}, asked ${sureOf(results.length * 2 + 1, "asked")}`,
+          `${effect}: ${group} ${language} ${name}, moment: is ${stood}, kept ${sureOf("kept")}, leaving ${sureOf("leaving", "kept")}, asked ${sureOf("asked")}`,
         );
       }
       results.forEach(({ stands }, index) => {
         const verdict = verdicts[index];
+        const isUnclear = Boolean(doubtful?.[index]?.length);
+        const { closed, inPart, promised, missed } = readings?.[index] ?? {};
         const effect =
           verdict === undefined || verdict === "likely_told"
             ? "unsure"
             : verdict === stands
-              ? stands !== "told" && isUnclear?.[index]
+              ? stands !== "told" && isUnclear
                 ? "right, but unclear"
                 : "right"
               : verdict === "told"
                 ? "LOST"
                 : stands === "told"
-                  ? isUnclear?.[index]
+                  ? isUnclear
                     ? "perhaps repeated"
                     : "REPEATED"
                   : "open, but as the other kind";
         judged.push({ group, stands, effect });
         console.log(
-          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${sureOf(index * 2, "closed")}, missed ${sureOf(index * 2 + 1, "missed")}`,
+          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${inPart?.toFixed(2)}, promised ${promised?.toFixed(2)}, missed ${missed?.toFixed(2)}`,
         );
       });
+      if (group === "added")
+        results.forEach(({ corrects: wanted }, index) => {
+          const found = corrects?.[index];
+          const turn = found === undefined ? undefined : found + 1;
+          let effect = turn === undefined ? "left unsaid" : wanted ? "OTHER TURN" : "UNFOUNDED";
+          if (turn === wanted) effect = "right";
+          corrections.push({ expected: wanted ? "proves her wrong" : "does not", effect });
+          console.log(
+            `${effect}: ${group} ${language} ${name}, result ${index + 1}: corrects ${wanted ?? "nothing"}, found ${turn ?? "nothing"}, ${readings?.[index]?.corrects?.toFixed(2)}`,
+          );
+        });
     }
     count(
       judged.map(({ group, stands, effect }) => [`${group} ${stands}`, effect]),
@@ -167,6 +212,10 @@ if (import.meta.main) {
     count(
       moments.map(({ group, moment, effect }) => [`${group} ${moment}`, effect]),
       ["right", "DISTURBED", "left for later"],
+    );
+    count(
+      corrections.map(({ expected, effect }) => [expected, effect]),
+      ["right", "left unsaid", "OTHER TURN", "UNFOUNDED"],
     );
     const sorted = took.toSorted((a, b) => a - b);
     const at = (share: number) => Math.round(sorted[Math.floor((sorted.length - 1) * share)]!);

@@ -112,6 +112,7 @@ import {
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
 import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
+import { failedSave } from "./failed-save.ts";
 import { failedSends } from "./failed-send.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
 import {
@@ -203,6 +204,7 @@ type PersonaId = keyof typeof languages;
 const scenarios: Record<string, ScenarioBuilder> = {
   ...awarenessScenarios,
   ...failedSends,
+  "failed-save": failedSave,
   ...rememberedCorrection,
   ...openWorkScenes,
   "card-retry": cardRetry,
@@ -556,6 +558,8 @@ type CallRecord = Omit<
   tasks?: { instruction: string; at: number }[];
   additions?: { instruction: string; state: string; taskId: string; at: number }[];
   calls?: SessionCall[];
+  /** Only where saving a reminder was made to fail. */
+  failedSaves?: number;
   drafts?: { to: string; text: string; status: string }[];
   leftForHer?: { reminders: Record<string, unknown>[]; inbox?: Record<string, unknown>[] };
   /** Whether the daemon was done with the call when this was recorded. Older records do not say. */
@@ -853,6 +857,7 @@ async function assessJobs(
     reminders: standingReminders(record.leftForHer!.reminders, record.zone),
     drafts: record.drafts!,
     taps: record.taps,
+    failedSaves: record.failedSaves,
     ledger: record.ledger as Parameters<typeof jobChecks>[0]["ledger"],
     additions: record.additions!,
   };
@@ -1122,10 +1127,11 @@ async function assessOpenWork(
     ...(leaving !== undefined && { leaving: since(leaving) }),
     requests: [
       ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
-        ({ at, text, refused, failed, ended }) => ({
+        ({ at, text, refused, isBackground, failed, ended }) => ({
           at: since(at),
           text,
           refused,
+          isBackground,
           failed: failed?.map(since),
           ended: endedAt(ended),
         }),
@@ -1962,6 +1968,7 @@ export async function run(
         computer,
         page,
         jobs: scenario.jobs,
+        failedSaves: lab.failedReminderSaves(),
         ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
         approvalCards: new Set(cards.map((card) => card.id)).size,
         taps: call.tapped.size,

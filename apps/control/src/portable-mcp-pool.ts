@@ -10,7 +10,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
-import type { OutgoingMessage } from "@overseer/protocol";
+import type { OutgoingMessage, Sources } from "@overseer/protocol";
 import { validateHeaderValue } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -372,7 +372,16 @@ export type OwnCallOutcome =
   | PhoneActionOpen;
 
 /** What the owner answered, or why not. `says` tells it to the model whose call it was. */
-export type OwnerAnswer = { outcome: PluginApprovalOutcome; to?: string; says: string };
+export type OwnerAnswer = {
+  outcome: PluginApprovalOutcome;
+  /** The card that they were shown. */
+  approvalId?: string;
+  to?: string;
+  says: string;
+};
+
+/** A helper that wrote a message, and what it drew on: what it was told and had read by then. */
+export type MessageAuthor = { agentId: string; sources: Sources };
 
 export type PortableMcpCallAuthorization = ((invocation: {
   plugin: string;
@@ -383,11 +392,12 @@ export type PortableMcpCallAuthorization = ((invocation: {
   decision: PluginToolPermissionDecision;
   /** Only a follow-up needs approval for it. The owner's settings alone would not ask. */
   isCardForFollowUp?: boolean;
-  tainted?: boolean;
   /** The exact message this call would send, for the owner to read before approving. */
   message?: OutgoingMessage;
   /** Its attached files that the card can show. They are never part of what a model reads. */
   files?: ReviewedFiles;
+  /** The helper that wrote `message`. Without one, the operator did. */
+  author?: MessageAuthor;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */

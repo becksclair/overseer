@@ -49,6 +49,7 @@ import { createRange } from "./range.ts";
 import { createRecords } from "./records.ts";
 import { SubagentRow } from "./subagent.tsx";
 import type { Findable } from "./search.tsx";
+import { leavesNoFocus } from "../leaving-focus.ts";
 import { createTableEdits } from "../table-edits.ts";
 import "./timeline.css";
 
@@ -70,10 +71,8 @@ const MOST_ITEMS = 120;
 const ITEMS_AHEAD = 40;
 /** A view that has not moved for this long is still, also after a flick. */
 const STILL_MS = 120;
-/** Unlike a scroll, these come only from the owner. */
-const TOUCHES = ["wheel", "touchmove"] as const;
-/** For how long after moving the chat somebody is still reading it. */
-const READING_MS = 10_000;
+/** About a line of text. With less of a message in view nobody has seen it. */
+const LINE_PX = 24;
 const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
 const LONG_PRESS_CLICK_SUPPRESS_MS = 400;
@@ -505,7 +504,7 @@ function Feed({
     if (!list.current) return;
     // Image decode, late diagram layout and reopening the drawer can all change the bottom edge.
     const viewport = list.current.parentElement!;
-    const layout = viewport.parentElement!;
+    const layout = viewport.closest<HTMLElement>(".chat-drawer") ?? viewport.parentElement!;
     const composer = options.composer;
     const observer = new ResizeObserver((entries) => {
       const composerBox = entries.find((entry) => entry.target === composer)?.borderBoxSize[0];
@@ -763,6 +762,11 @@ function isFreshRow(createdAt?: string): boolean {
   return !Number.isFinite(parsed) || Math.abs(Date.now() - parsed) < FRESH_ENTRY_WINDOW_MS;
 }
 
+/** Closing a view by hand also returns a focus that is nowhere, as after a tap in WebKit. */
+function returnsFocus(view: Element, byHand: boolean) {
+  return byHand ? leavesNoFocus(view) : view.contains(document.activeElement);
+}
+
 export function mountChatTimeline(container: HTMLElement, options: ChatTimelineOptions = {}) {
   const root = createRoot(container);
   const records = createRecords();
@@ -858,14 +862,9 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   const onScroll = () => {
     movedAt = performance.now();
     fill();
+    options.onMoved?.();
   };
   container.addEventListener("scroll", onScroll, { passive: true });
-  let touchedAt = Number.NEGATIVE_INFINITY;
-  const onTouched = () => {
-    touchedAt = performance.now();
-    options.onTouched?.();
-  };
-  for (const type of TOUCHES) container.addEventListener(type, onTouched, { passive: true });
   /**
    * Moving the view stops a flick in WebKit, so older items wait until it is still. They cannot
    * wait once the reader is about to reach the top.
@@ -931,6 +930,15 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     const reader = reading();
     return !searching && shown().pinned() && !(reader && findCall(reader.callId)?.endedAt);
   }
+  /** Whether they can read some of the newest message, such as the beginning of a long one. */
+  function showsNewest() {
+    const newest = range.reachesEnd() && laidOut().at(-1)?.getBoundingClientRect();
+    if (!newest) return false;
+    const view = container.getBoundingClientRect();
+    const covered = Number.parseFloat(getComputedStyle(container).scrollPaddingBottom) || 0;
+    const visible = Math.min(newest.bottom, view.bottom - covered) - Math.max(newest.top, view.top);
+    return visible >= Math.min(LINE_PX, newest.height);
+  }
   /** Also reports going back to the chat from the end of a transcript, which was pinned as well. */
   function reportPinned() {
     const next = shown().pinned();
@@ -965,13 +973,14 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     if (searching) return searching.querySelector("input")?.focus();
     removeCallView();
     found = undefined;
-    searching = cover("chat-search", "Search", closeSearch);
+    searching = cover("chat-search", "Search", leaveSearch);
     reportPinned();
     render();
   }
-  function closeSearch() {
+  const leaveSearch = () => closeSearch(true);
+  function closeSearch(byHand = false) {
     if (!searching) return;
-    if (searching.contains(document.activeElement)) options.searchButton?.focus();
+    if (returnsFocus(searching, byHand)) options.searchButton?.focus();
     searching.remove();
     searching = undefined;
     uncover();
@@ -979,7 +988,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     render();
   }
   function goTo({ id, call, inTranscript }: Findable, terms: readonly string[]) {
-    closeSearch();
+    leaveSearch();
     found = { id, terms };
     if (inTranscript) openCall(call!.callId);
     else range.around((item) => showsRow(item, id));
@@ -993,7 +1002,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     const call = findCall(callId);
     if (!call || reading()) return;
     removeCallView();
-    const host = cover("", "Call transcript", closeCall);
+    const host = cover("", "Call transcript", leaveCall);
     const bar = document.createElement("header");
     bar.className = "chat-call-bar";
     const scroller = document.createElement("div");
@@ -1006,10 +1015,11 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     reportPinned();
     render();
   }
-  function closeCall() {
+  const leaveCall = () => closeCall(true);
+  function closeCall(byHand = false) {
     const view = reading();
     if (!view) return;
-    const hadFocus = view.host.contains(document.activeElement);
+    const isLost = returnsFocus(view.host, byHand);
     view.host.inert = true;
     view.host.dataset.leaving = "true";
     view.leaving = setTimeout(() => {
@@ -1018,7 +1028,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     }, CALL_VIEW_LEAVE_MS);
     found = undefined;
     uncover();
-    if (hadFocus)
+    if (isLost)
       container
         .querySelector<HTMLElement>(`[data-call-id="${CSS.escape(view.callId)}"] .chat-call-open`)
         ?.focus({ preventScroll: true });
@@ -1117,7 +1127,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                 }}
                 onChoose={goTo}
                 onRetry={() => options.onOlder?.(true)}
-                onClose={closeSearch}
+                onClose={leaveSearch}
               />
             </Suspense>,
             searching,
@@ -1125,7 +1135,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         {opened && call && (
           <>
             {createPortal(
-              <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={closeCall} />,
+              <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={leaveCall} />,
               opened.bar,
             )}
             {createPortal(
@@ -1393,11 +1403,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       render();
     },
     /**
-     * Whether the owner has the newest messages in front of them. Somebody who has just moved the
-     * chat with their hand is reading it, and sees that something came at its end.
+     * Whether the newest message is in view. Of a long one that is also its beginning, away from
+     * the end of the chat.
      */
-    isRead: () =>
-      atLatest() || (!searching && !reading() && performance.now() - touchedAt < READING_MS),
+    isRead: () => atLatest() || (!searching && !reading() && showsNewest()),
     search: openSearch,
     jumpToLatest: () => (reading() ? shown().jump() : jump()),
     destroy() {
@@ -1406,7 +1415,6 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       clearTimeout(filling);
       if (nextFill !== undefined) cancelAnimationFrame(nextFill);
       container.removeEventListener("scroll", onScroll);
-      for (const type of TOUCHES) container.removeEventListener(type, onTouched);
       chat.dispose();
       removeCallView();
       searching?.remove();

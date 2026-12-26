@@ -460,7 +460,6 @@ describe("Android private phone inbox wiring", () => {
   const androidRoot = resolve(import.meta.dir, "..");
   const html = readFileSync(resolve(androidRoot, "index.html"), "utf8");
   const main = readFileSync(resolve(androidRoot, "src/main.ts"), "utf8");
-  const css = readFileSync(resolve(androidRoot, "src/ambient-app.css"), "utf8");
   const client = readFileSync(resolve(androidRoot, "src/phone-inbox-client.ts"), "utf8");
   const host = readFileSync(resolve(androidRoot, "src/phone-inbox-host.ts"), "utf8");
 
@@ -470,12 +469,6 @@ describe("Android private phone inbox wiring", () => {
     )?.[0];
     expect(drawer).toBeDefined();
     expect(drawer).toContain('<div id="phone-inbox-root" hidden></div>');
-    expect(css).toContain("#phone-inbox-root[hidden]");
-    expect(css).toContain("#phone-inbox-root:empty");
-    expect(css).toContain('.chat-drawer[data-open="false"] #phone-inbox-root');
-    expect(css).toMatch(
-      /#phone-inbox-root \.phone-inbox-drawer__trigger,\s*#phone-inbox-root \.phone-inbox-drawer\s*\{[^}]*pointer-events:\s*auto;/s,
-    );
   });
 
   it("requires a matching owner session without phone setup and tears down on disconnect", () => {

@@ -2,21 +2,39 @@
 import { describe, expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
-import { command, task } from "./brain-driver-fixture.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { daemonParts, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 
 useBrainDaemon();
-
-/** How often the daemon looks for the owner's answer to a card. */
-const DECISION_POLL_MS = 100;
 
 const read = ({ id, revision }: { id: string; revision: number }) => ({
   reminderId: id,
   revision,
 });
 
+/** Connects a desktop of the owner. */
+async function connectOwner(port: number, authorization: string, sessionId: string) {
+  const socket = new (WebSocket as unknown as {
+    new (url: string, options: { headers: Record<string, string> }): WebSocket;
+  })(`ws://127.0.0.1:${port}/v1/control`, { headers: { authorization } });
+  const messages: Array<Record<string, any>> = [];
+  socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
+  await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+  socket.send(
+    JSON.stringify({
+      type: "start",
+      sessionId,
+      provider: "openai",
+      owner: "desktop",
+    }),
+  );
+  await until(() => messages.some((message) => message.type === "session"));
+  const { connectionEpoch } = messages.find((message) => message.type === "session")!;
+  return { socket, messages, connectionEpoch };
+}
+
 describe("brain driver", () => {
-  test("a desktop Brain task creates one reminder only after the owner allows its card, and it fires once", async () => {
+  test("a typed request saves a reminder without a card, and it fires once", async () => {
     using timers = stoppedClock();
     const authorization = "Bearer synthetic-create-fixture";
     const { fixture, openLedger, start } = await daemonParts(
@@ -25,86 +43,26 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const store = ledger.reminders;
     const { runtime, t3 } = await start(ledger);
-    const connectOwner = async (sessionId: string, capable: boolean) => {
-      const socket = new (WebSocket as unknown as {
-        new (url: string, options: { headers: Record<string, string> }): WebSocket;
-      })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
-      const messages: Array<Record<string, any>> = [];
-      socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
-      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-      socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          provider: "openai",
-          owner: "desktop",
-          ...(capable ? { reminderCreateCards: 1 } : {}),
-        }),
-      );
-      await until(() => messages.some((message) => message.type === "session"));
-      const { connectionEpoch } = messages.find((message) => message.type === "session")!;
-      return { socket, messages, connectionEpoch };
-    };
     const items = () => ledger.database.query("SELECT run_id FROM reminder_items").all();
     try {
-      // A client that doesn't show create cards is never offered the tool or sent a card.
-      const legacy = await connectOwner("create-legacy", false);
-      legacy.socket.send(
-        JSON.stringify(
-          task("create-legacy", legacy.connectionEpoch, "legacy", "call:list_reminders {}"),
-        ),
-      );
-      await until(() => outcomes(ledger, "create-legacy").length === 1);
-      expect(fixture.requests[0]!.tools).toContain("list_reminders");
-      expect(fixture.requests[0]!.tools).not.toContain("create_reminder");
-      expect(legacy.messages.some((message) => message.type === "reminder.create")).toBe(false);
-      legacy.socket.close();
-
-      const owner = await connectOwner("create-owner", true);
-      const sessionId = "create-owner";
-      const cards = () =>
-        owner.messages.filter((m) => m.type === "reminder.create").map((m) => m.create);
-      const before = fixture.requests.length;
+      const sessionId = "save-owner";
+      const owner = await connectOwner(runtime.port!, authorization, sessionId);
       const dueAt = new Date(Math.ceil((Date.now() + 3_000) / 1000) * 1000).toISOString();
-      const effect = task(
-        sessionId,
-        owner.connectionEpoch,
-        "create",
-        `call:create_reminder ${JSON.stringify({ title: "Synthetic call back", dueAt, timezone: "UTC" })}`,
-      );
-      owner.socket.send(JSON.stringify(effect));
-      await until(() => cards().some((card) => card?.state === "pending"));
-      expect(fixture.requests[before]!.tools).toContain("create_reminder");
-      const card = cards().findLast((create) => create?.state === "pending")!;
-      expect(card).toMatchObject({
-        taskId: effect.taskId,
+      const reminder = {
         title: "Synthetic call back",
         dueAt,
         timezone: "UTC",
-      });
-      expect(card.expiresAt).toBeLessThanOrEqual(Date.parse(dueAt));
-      // Nothing exists until the owner answers the card.
-      expect(store.scheduled()).toEqual([]);
-      owner.socket.send(
-        JSON.stringify({
-          ...command(sessionId, owner.connectionEpoch, "allow-create"),
-          taskId: effect.taskId,
-          type: "ApprovalRespond",
-          payload: { approvalId: card.approvalId, decision: "approve" },
-        }),
-      );
-      await timers.pass(DECISION_POLL_MS, owner.socket);
+        settledBy: "in three seconds",
+        asksFor: "new",
+      };
+      const words = `call:save_reminder ${JSON.stringify(reminder)}`;
+      owner.socket.send(JSON.stringify(task(sessionId, owner.connectionEpoch, "save", words)));
       await until(() => outcomes(ledger, sessionId).length === 1);
+      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain('"saved":true');
       expect(store.scheduled()).toMatchObject([
         { title: "Synthetic call back", kind: "once", dueAt, timezone: "UTC" },
       ]);
-      const created = { kind: "approval", approvalId: card.approvalId, outcome: "created" };
-      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(created));
-      expect(cards().at(-1)).toEqual({
-        state: "resolved",
-        approvalId: card.approvalId,
-        outcome: "created",
-      });
+      expect(owner.messages.filter(({ type }) => type.startsWith("reminder."))).toEqual([]);
 
       // The re-armed clock delivers it once at its instant, and only once.
       expect(items()).toEqual([]);
@@ -148,25 +106,6 @@ describe("brain driver", () => {
       now,
     );
     const { runtime, t3 } = await start(ledger);
-    const connectOwner = async (sessionId: string) => {
-      const socket = new (WebSocket as unknown as {
-        new (url: string, options: { headers: Record<string, string> }): WebSocket;
-      })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
-      const messages: Array<Record<string, any>> = [];
-      socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
-      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-      socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      await until(() => messages.some((message) => message.type === "session"));
-      const { connectionEpoch } = messages.find((message) => message.type === "session")!;
-      return { socket, messages, connectionEpoch };
-    };
     const fired = () =>
       ledger.database
         .query<{ title: string }, []>("SELECT title FROM reminder_items")
@@ -174,7 +113,7 @@ describe("brain driver", () => {
         .map(({ title }) => title);
     try {
       const sessionId = "move-owner";
-      const owner = await connectOwner(sessionId);
+      const owner = await connectOwner(runtime.port!, authorization, sessionId);
       let settled = 0;
       const ask = async (name: string, args: object) => {
         const words = `call:${name} ${JSON.stringify(args)}`;

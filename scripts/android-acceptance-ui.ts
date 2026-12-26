@@ -1,8 +1,8 @@
-// Evaluated in the WebView. The model picker only shows while the app is connected.
+// Evaluated in the WebView. The plan only shows while the app is connected.
 export const onlineTextThreadReady = `(
   document.querySelector("#connection:not([hidden])")?.textContent === "Online" &&
   document.querySelector("#voice-toggle:enabled")?.textContent.trim() === "Start voice" &&
-  document.querySelector("#operator-picker-root:not([hidden]) button") &&
+  document.querySelector("#plan-checklist-root .plan-checklist") &&
   document.querySelector('.thread-feed[aria-hidden="false"]') &&
   !!document.querySelector("#task-form textarea:enabled")
 )`;

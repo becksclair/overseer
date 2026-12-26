@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { proveCamera } from "./camera.mjs";
 import { proveCarryOn } from "./carry-on.mjs";
 import { proveAnalysisMode } from "./analysis.mjs";
+import { proveLock } from "./lock.mjs";
 import { openConversation, otherComputer, proveConversation } from "./conversation.mjs";
 import { proveWaylandBubble } from "./wayland-bubble.mjs";
 
@@ -32,6 +33,7 @@ const analysis = process.argv.includes("--analysis");
 const workers = process.argv.includes("--workers");
 const waylandBubble = process.argv.includes("--wayland-bubble");
 const carryOn = process.argv.includes("--carry-on");
+const lock = process.argv.includes("--lock");
 const conversation = ![
   shell,
   workers,
@@ -47,6 +49,7 @@ const conversation = ![
   analysis,
   waylandBubble,
   carryOn,
+  lock,
 ].some(Boolean);
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
@@ -66,7 +69,8 @@ async function startDaemon() {
     [
       join(home, "sessions.sqlite"),
       marker,
-      ...(conversation || carryOn ? ["--conversation"] : []),
+      ...(conversation || carryOn || lock ? ["--conversation"] : []),
+      ...(lock ? ["--results"] : []),
       // This card holds the fixture's only place for work until it is answered.
       ...(conversation ? ["--phone-card"] : []),
       ...(apparition ? ["--apparition"] : []),
@@ -97,14 +101,18 @@ async function startDaemon() {
   ]);
   ({ port } = JSON.parse(line));
   assert(Number.isInteger(port) && port > 0);
-  lines.on("line", (entry) => {
-    const { seen, booked } = JSON.parse(entry);
+  lines.on("line", (text) => {
+    const entry = JSON.parse(text);
+    const { seen, booked, at } = entry;
+    if (at) noted.push(entry);
     if (seen) seenLegs.add(seen);
     if (booked !== undefined) bookings.push(booked);
   });
 }
 /** The legs that the daemon knows the owner has read in the app. */
 const seenLegs = new Set();
+/** What the daemon was asked and sent out while it had results to bring to the owner. */
+const noted = [];
 /** What came of the car that the phone asked for. */
 const bookings = [];
 async function stopDaemon() {
@@ -195,6 +203,7 @@ async function openApp() {
     phoneInbox ||
     whatsapp ||
     camera ||
+    lock ||
     (simulate && !process.argv.includes("--sim-video"))
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
@@ -232,6 +241,8 @@ async function openApp() {
           }
         : {}),
       PATH: "/usr/bin:/bin",
+      // Another run would ask for permission to post notifications.
+      ...(lock && { OVERSEER_DESKTOP_ALERTS: "1" }),
       OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
       OVERSEER_CONTROL_TOKEN: token,
     },
@@ -765,33 +776,6 @@ async function proveMedia(page) {
   await shot("waiting-after-relaunch");
 }
 
-async function proveBrainComposer(page) {
-  await mkdir("test-results", { recursive: true });
-  const input = page.locator("#task-input");
-  await input.fill("Synthetic Brain check");
-  const model = page.getByRole("button", { name: "Brain model and reasoning effort" });
-  await model.waitFor({ state: "visible" });
-  for (const theme of ["light", "dark"]) {
-    await useTheme(page, theme);
-    assert(await page.locator("#add-attachment").isEnabled());
-    await model.click();
-    const info = page.locator(".brain-model-info");
-    assert(await info.isVisible());
-    const selected = info.locator('button[aria-pressed="true"]');
-    assert.match(await info.innerText(), /deepseek.*high/i);
-    assert.equal(await selected.innerText(), "High");
-    for (const level of ["Low", "High"]) {
-      await info.getByRole("button", { name: level, exact: true }).click();
-      await info.getByRole("button", { name: level, pressed: true }).waitFor({ timeout: 5000 });
-      assert.equal(await model.innerText(), level);
-    }
-    assert.equal(await page.locator(".operator-picker-dialog[open]").count(), 0);
-    await page.screenshot({ path: `test-results/brain-composer-${theme}.png` });
-    await page.keyboard.press("Escape");
-    assert.equal(await input.inputValue(), "Synthetic Brain check");
-  }
-}
-
 try {
   await startDaemon();
   // The app reads the scene as soon as it opens.
@@ -833,27 +817,9 @@ try {
       await page.screenshot({ path: `test-results/voice-${colorScheme}.png` });
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       const panel = page.locator(".settings-panel");
-      const scrollbar = page.locator(".panel-scrollbar");
-      await panel.evaluate((node) => {
-        node.scrollTop = 42;
-      });
       await closeSettings.waitFor();
       assert(await voice.isHidden(), "Voice control is still accessible behind settings");
       await delay(400);
-      const edge = await panel.boundingBox();
-      const openingThumb = await scrollbar.boundingBox();
-      assert(
-        edge &&
-          openingThumb &&
-          Math.abs(edge.x + edge.width - openingThumb.x - openingThumb.width - 1) < 1,
-        "Scrollbar missed the moving pane",
-      );
-      await panel.evaluate((node) => {
-        node.scrollTop = 0;
-      });
-      await page.waitForFunction(
-        () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
-      );
       await page.screenshot({ path: `test-results/settings-${colorScheme}.png` });
       assert.equal(
         await panel.locator("#operator-driver-form").count(),
@@ -884,9 +850,8 @@ try {
       const dimensions = await panel.evaluate((node) => ({
         gutter: node.offsetWidth - node.clientWidth,
         scrollable: node.scrollHeight > node.clientHeight,
-        scrollbar: getComputedStyle(node).scrollbarWidth,
       }));
-      assert.deepEqual(dimensions, { gutter: 0, scrollable: true, scrollbar: "none" });
+      assert.deepEqual(dimensions, { gutter: 10, scrollable: true });
       await panel.focus();
       await page.keyboard.press("End");
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop > 0);
@@ -894,21 +859,20 @@ try {
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop === 0);
       await panel.hover();
       await page.mouse.wheel(0, 80);
-      await page.locator(".panel-scrollbar.visible").waitFor();
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop > 0);
       await delay(200);
-      const thumb = await scrollbar.boundingBox();
-      assert(thumb && thumb.height >= 28);
+      const thumb = await panel.evaluate((node) => {
+        const box = node.getBoundingClientRect();
+        const shown = node.clientHeight / node.scrollHeight;
+        return { x: box.right - 5, y: box.top + (node.scrollTop + node.clientHeight / 2) * shown };
+      });
+      await page.mouse.move(thumb.x, thumb.y);
       await page.screenshot({ path: `test-results/scroll-${colorScheme}.png` });
-      await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + 8);
       await page.mouse.down();
       await page.mouse.move(thumb.x, thumb.y - 180, { steps: 6 });
       await page.mouse.up();
       await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop === 0);
       await page.mouse.move(200, 190);
-      await page.waitForFunction(
-        () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
-      );
       if (colorScheme === "light") {
         await panel.evaluate((node) => {
           node.scrollTop = node.scrollHeight;
@@ -1038,11 +1002,6 @@ try {
       const visiblePanel = page.locator(".devices-panel:visible");
       await visiblePanel.waitFor();
       await delay(400);
-      assert.equal(
-        await page.locator(".panel-scrollbar.visible").count(),
-        0,
-        "Previous pane left its thumb behind",
-      );
       const closeBox = await closeSettings.boundingBox();
       assert(
         closeBox && closeBox.width >= 40 && closeBox.height >= 40,
@@ -1271,7 +1230,8 @@ try {
   } else if (whatsapp) {
     await mkdir("test-results", { recursive: true });
     const chat = page.locator("#chat-drawer");
-    await chat.locator(".phone-inbox-preview").waitFor({ timeout: 6000 });
+    const inbox = chat.locator(".phone-inbox-drawer__trigger");
+    await inbox.locator(".phone-inbox-drawer__badge").waitFor({ timeout: 6000 });
     for (const [width, height] of [
       [1194, 834],
       [900, 700],
@@ -1279,17 +1239,7 @@ try {
       [520, 720],
     ]) {
       await resize(width, height);
-      const covered = await chat.evaluate((drawer) => {
-        const cover = drawer.querySelector(".phone-inbox-preview").getBoundingClientRect();
-        const isCovered = (element) => {
-          const box = element.getBoundingClientRect();
-          return box.height > 0 && box.bottom > cover.top && box.top < cover.bottom;
-        };
-        const under =
-          ".chat-drawer__grip, .halo-conversation-heading, .plan-checklist, #search-chat";
-        return Array.from(drawer.querySelectorAll(under)).filter(isCovered).length;
-      });
-      assert.equal(covered, 0, `The preview covers the head of the chat at ${width}`);
+      assert.equal(await chat.locator("article[data-kind=whatsapp]").count(), 0);
       if (width < 880)
         await page.waitForFunction(
           () =>
@@ -1298,24 +1248,26 @@ try {
           null,
           { timeout: 5_000 },
         );
-      await page.screenshot({ path: `test-results/whatsapp-preview-${width}.png` });
+      await page.screenshot({ path: `test-results/whatsapp-waiting-${width}.png` });
     }
     await page.locator("#chat-drawer-toggle").click();
     const arrival = page.locator(".phone-inbox-arrival");
     await arrival.waitFor({ timeout: 6000 });
     await arrival.click();
-    const preview = page.locator(".phone-inbox-preview");
-    await preview.waitFor({ timeout: 6000 });
+    const reply = page.locator("article[data-item-id=qa-reply]");
+    await reply.waitFor({ timeout: 6000 });
     for (const theme of ["light", "dark"]) {
       await useTheme(page, theme);
       await page.screenshot({ path: `test-results/whatsapp-${theme}.png` });
     }
-    await preview.getByRole("button", { name: "Reply" }).click();
+    await reply.getByRole("button", { name: "Reply" }).click();
     const draft = await page.locator("#task-input").inputValue();
     assert(
       draft.includes("Draft a reply") && !draft.includes("Nora") && !draft.includes("Thursday"),
     );
-    await preview.locator(".phone-inbox-preview__detail").click();
+    // A reply is written in the chat, so the inbox made way for it.
+    await reply.waitFor({ state: "detached" });
+    await inbox.click();
     const voice = page.locator("article[data-item-id=qa-voice]");
     await voice
       .getByText("The survey moved to Thursday", { exact: false })
@@ -1342,7 +1294,6 @@ try {
     }
     await voice.getByRole("button", { name: /^Stop audio/ }).click();
     assert.equal(await player.getAttribute("data-playing"), "false");
-    const reply = page.locator("article[data-item-id=qa-reply]");
     await reply.locator(".phone-inbox__review").click();
     await page
       .locator("article[data-item-id=qa-reply][data-unread=true]")
@@ -1426,13 +1377,24 @@ try {
       pick,
     });
     await closeApp();
+  } else if (lock) {
+    await mkdir("test-results", { recursive: true });
+    await proveLock({
+      page,
+      noted,
+      reopen: async () => {
+        await closeApp();
+        return openApp();
+      },
+      finishTyped: () => fixture.kill("SIGUSR2"),
+    });
+    await closeApp();
   } else if (look) {
     await mkdir("test-results", { recursive: true });
     await proveWindowSelection();
     await closeApp();
   } else if (attachments) {
     await mkdir("test-results", { recursive: true });
-    await proveBrainComposer(page);
     await proveCompleteAttachmentSend(page);
     const video = page.video();
     assert(video, "Missing desktop recording");

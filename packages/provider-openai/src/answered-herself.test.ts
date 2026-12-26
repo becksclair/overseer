@@ -42,7 +42,9 @@ async function asked(
     classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
     judgeHeard: async (input) => {
       judged.push(input);
-      return { verdicts: [await heard()], mayBegin: false };
+      const { dialogue } = input;
+      const hers = dialogue.findLastIndex(({ role }) => role === "assistant");
+      return { verdicts: [await heard()], settledIn: [hers], mayBegin: false };
     },
     onFunctionCall: async (call) => void calls.push(call),
     onError: (error) => errors.push(error),
@@ -84,6 +86,12 @@ async function asked(
     /** What she is given to say. */
     spoken: () => contents("commentary"),
     silent: () => contents("thinking"),
+    /** Live takes all that she was given silently, but for one. */
+    confirm: (refused?: unknown) => {
+      for (const { type, event_id } of socket.sent)
+        if (type === "session.thinking.append" && event_id !== refused)
+          socket.emit({ type: "session.thinking.appended", client_event_id: event_id });
+    },
     /** All that she is given, in order. */
     reports: () =>
       socket.sent.flatMap(({ type, content }) =>
@@ -91,7 +99,12 @@ async function asked(
       ),
     answer: (
       output: Record<string, unknown>,
-      input: { sources?: "kept-out"; providerCallId?: string; isPending?: () => boolean } = {},
+      input: {
+        sources?: "kept-out";
+        request?: string;
+        providerCallId?: string;
+        isPending?: () => boolean;
+      } = {},
     ) =>
       gateway.sendFunctionOutput({
         voiceSessionId: "session",
@@ -120,6 +133,7 @@ test("a result that says what she has just said is not given to her to say again
         { role: "assistant", text: HERS },
       ],
       results: [{ text: RESULT }],
+      unread: [[0, 1]],
       isSilent: false,
     },
   ]);
@@ -286,6 +300,17 @@ test("what she said before the question is no answer to it", async () => {
   expect(c.spoken()).toEqual([RESULT]);
 });
 
+test("only what she said since the question can answer it, and the rest is there to read", async () => {
+  const c = await asked({}, "Tomorrow? The bakery opens at seven.");
+  await handedOver();
+  c.owner(20_000, 21_000, QUESTION);
+  await turnEnds();
+  c.she(23_000, 24_000, HERS);
+  await handedOver();
+  await c.answer({ summary: RESULT }, { providerCallId: c.calls[1]!.providerCallId });
+  expect(c.judged).toMatchObject([{ dialogue: { length: 4 }, unread: [[2, 3]] }]);
+});
+
 test("the work is over once its result is there, told or not", async () => {
   const c = await asked({}, HERS, { workingNudges: "commentary" });
   await handedOver();
@@ -321,6 +346,7 @@ test("the judge reads a note that leaves the question to her, and all that was s
         { role: "assistant", text: "Lovely, Friday it is." },
       ],
       results: [{ text: note }],
+      unread: [[0, 1, 2, 3]],
       isSilent: false,
     },
   ]);
@@ -470,6 +496,18 @@ test("a question that was answered on its card while it waited is not asked", as
   expect(c.given()).toEqual([expect.stringContaining(RESULT)]);
 });
 
+test("of one in several parts, what she did not tell stays open", async () => {
+  let now: HeardVerdict = "told";
+  const c = await asked({ heard: () => now });
+  await handedOver();
+  await c.answer({ summary: `${RESULT}\n\nHe needs the crate open.` });
+  c.confirm();
+  now = "awaited";
+  c.owner(20_000, 21_000, "Good.");
+  await turnEnds();
+  expect(c.judged.findLast(({ isReplyDue }) => !isReplyDue)!.results).toHaveLength(2);
+});
+
 for (const which of ["first", "last"] as const)
   test(`a long result that she reads silently is with her whole once if Live refuses its ${which} part`, async () => {
     const long = `${RESULT} ${"He rings twice and waits by the gate. ".repeat(30)}`.trim();
@@ -481,10 +519,12 @@ for (const which of ["first", "last"] as const)
         type === "session.thinking.append" && String(content).includes("already spoken about this"),
     );
     expect(parts.length).toBeGreaterThan(1);
+    const refused = parts.at(which === "first" ? 0 : -1)!.event_id;
+    c.confirm(refused);
     c.socket.emit({
       type: "error",
       event_id: "refused",
-      error: { client_event_id: parts.at(which === "first" ? 0 : -1)!.event_id, message: "No" },
+      error: { client_event_id: refused, message: "No" },
     });
     for (let turn = 0; turn < 3; turn++) {
       c.owner(20_000 + turn * 4_000, 21_000 + turn * 4_000, "And so on.");
@@ -497,9 +537,11 @@ for (const which of ["first", "last"] as const)
 
 test("what they talked over is brought back, though she had begun to answer", async () => {
   let now: HeardVerdict = "told";
-  const c = await asked({ heard: () => now });
+  const c = await asked({ heard: () => now }, "Let me think.");
   await handedOver();
+  c.she(9_000, 10_000, HERS);
   await c.answer({ summary: RESULT });
+  c.confirm();
   const read = () => c.silent().filter((text) => text.includes(RESULT));
   expect(read()).toHaveLength(1);
   now = "awaited";
@@ -511,8 +553,9 @@ test("what they talked over is brought back, though she had begun to answer", as
 
 test("one that stays open is with her three times in all, the first note included", async () => {
   let now: HeardVerdict = "told";
-  const c = await asked({ heard: () => now });
+  const c = await asked({ heard: () => now }, "Let me think.");
   await handedOver();
+  c.she(9_000, 10_000, HERS);
   await c.answer({ summary: RESULT });
   now = "awaited";
   for (let turn = 0; turn < 4; turn++) {
@@ -523,7 +566,7 @@ test("one that stays open is with her three times in all, the first note include
   expect(c.silent().filter((text) => text.includes(about))).toHaveLength(3);
 });
 
-test("it is no longer judged once her answer has left the conversation that the judge reads", async () => {
+test("once her answer has left what the judge reads, it is only said that they may not have heard it", async () => {
   let now: HeardVerdict | undefined = "told";
   const c = await asked({ heard: () => now });
   await handedOver();
@@ -533,26 +576,82 @@ test("it is no longer judged once her answer has left the conversation that the 
       await turnEnds();
     }
   };
-  await goesOn(0, 8);
+  await goesOn(0, 7);
+  c.she(48_500, 49_500, "Did I say?");
   await c.answer({ summary: RESULT });
+  await turnEnds();
   now = undefined;
-  await goesOn(8, 20);
-  expect(c.judged.length).toBeGreaterThan(1);
-  for (const { dialogue } of c.judged)
-    expect(dialogue).toContainEqual({ role: "assistant", text: HERS });
+  await goesOn(8, 24);
+  expect(c.judged.at(-1)!.dialogue).not.toContainEqual({ role: "assistant", text: HERS });
+  now = "awaited";
+  await goesOn(24, 49);
+  const { length } = c.silent().filter((text) => /may not have heard/u.test(text));
+  expect(length).toBeGreaterThan(0);
+  expect(c.silent().filter((text) => /have not heard/u.test(text))).toEqual([]);
 });
 
-test("what she has told herself is not brought up again", async () => {
-  const c = await asked();
+test("what she has told herself is not brought up again, however a later reading takes it", async () => {
+  let now: HeardVerdict = "told";
+  const c = await asked({ heard: () => now });
   await handedOver();
-  await c.answer({ summary: RESULT });
+  await c.answer({ summary: "The time is not in my notes. It is in the calendar." });
+  c.confirm();
+  now = "awaited";
   c.owner(20_000, 21_000, "Good.");
   await turnEnds();
   c.owner(25_000, 26_000, "And what else?");
   await Bun.sleep(60_000);
-  expect(c.judged).toHaveLength(2);
-  expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(1);
+  expect(c.judged).toHaveLength(1);
+  expect(c.silent().filter((text) => text.includes("not in my notes"))).toHaveLength(1);
   expect(c.spoken()).toEqual([]);
+});
+
+test("what they talked over earlier is brought back, though she had finished by then", async () => {
+  let now: HeardVerdict = "told";
+  const c = await asked({ heard: () => now });
+  c.owner(5_000, 5_500, "Tim, not on the sofa!");
+  await handedOver();
+  await c.answer({ summary: RESULT });
+  c.confirm();
+  const read = () => c.silent().filter((text) => text.includes(RESULT));
+  expect(read()).toHaveLength(1);
+  now = "awaited";
+  c.owner(20_000, 21_000, "Sorry about that.");
+  await turnEnds();
+  expect(read()).toHaveLength(2);
+});
+
+test("what they talk over after she has told it takes nothing back", async () => {
+  const judged: Parameters<HeardJudge>[0][] = [];
+  const c = await asked({}, HERS, {
+    // Her first turn since the question is the one that says it.
+    judgeHeard: async (input) => {
+      judged.push(input);
+      return {
+        verdicts: [judged.length > 1 ? "awaited" : "told"],
+        settledIn: [1],
+        mayBegin: false,
+      };
+    },
+  });
+  await turnEnds();
+  c.she(9_000, 11_000, "Shall I remind you?");
+  c.owner(10_000, 10_500, "Tim, not on the sofa!");
+  await handedOver();
+  await c.answer({ summary: RESULT });
+  c.confirm();
+  c.owner(30_000, 31_000, "Sorry about that.");
+  await turnEnds();
+  expect(judged).toHaveLength(1);
+  expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(1);
+});
+
+test("the judge knows if the result can answer several requests", async () => {
+  const c = await asked();
+  await handedOver();
+  const request = `${QUESTION}\nAnd what does he collect?`;
+  await c.answer({ summary: RESULT }, { request });
+  expect(c.judged[0]!.results).toEqual([{ text: RESULT, answersOneOrMoreOf: request }]);
 });
 
 test("a call that ends while it is judged is told nothing, and that is reported", async () => {
@@ -566,4 +665,18 @@ test("a call that ends while it is judged is told nothing, and that is reported"
   void c.gateway.closeCall("session");
   verdict.resolve("told");
   expect(await sent).toBe("voice session fencing failure");
+});
+
+test("a result that could not be sent to her after it was judged is not taken for told", async () => {
+  const verdict = Promise.withResolvers<HeardVerdict>();
+  const c = await asked({ heard: () => verdict.promise });
+  await handedOver();
+  const sent = c.answer({ summary: RESULT }).then(
+    () => "sent",
+    (error: Error) => error.message,
+  );
+  // The line drops, and the call has not been told of it yet.
+  c.socket.readyState = 3;
+  verdict.resolve("told");
+  expect(await sent).toBe("sideband send failed");
 });

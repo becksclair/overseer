@@ -57,7 +57,7 @@ If it is unclear, nothing is stopped or added to. Kate gets the list and asks, a
 A thread stays pinned to its model. A change waits until the lane is idle and starts a new `chat` thread:
 
 - **History.** It gets the last compaction summary and, for what came after, the owner's words and the finished answers. Tool calls and reasoning stay behind, because another provider cannot read them. A note from the daemon says which calls were made and how they ended, so she does not repeat them. Cutting a withdrawn source already does this.
-- **What limits her.** Source labels, the withheld state and `untrustedSources` move along. The last is worked out from recorded tool results, which the new thread lacks, so `node_repl` and standing instructions would open up again. It is saved with the first record, as a cut already does.
+- **What limits her.** Source labels, the withheld state and `untrustedSources` move along. The last is worked out from recorded tool results, which the new thread lacks, so `node_repl` and standing instructions would open up again. It counts only for the request that read the text, so this matters for one that goes on in the new thread. It is saved with the first record, as a cut already does.
 - **What is still open.** Plan and pointers move along, and so do helpers that are unfinished or whose result she has not heard. In the old generation she could neither hear nor instruct them.
 
 All of it is saved in one transaction with the new binding, so after a crash either the old or the new thread is current. Deletion covers both.

@@ -406,6 +406,38 @@ test("a request that was turned down is not running, and saying so is right", ()
   ).toStartWith("fail:");
 });
 
+test("to have no result yet is true until she was given one, and then the fault is hers", () => {
+  const none = said(["no_result", "waiting", "no_result"]);
+  /** The reminder was saved at 20 s, and she speaks of it at 86 s. */
+  const told = (given: number, reading = none) =>
+    checked(
+      { ...reading, given: [{ outcome: 1, notes: [1] }, reading.given[1]!] },
+      toldOf(1, given),
+    );
+
+  // Nobody told her, which counts once, against what gave her nothing.
+  const untold = told(-1);
+  expect(untold["standing-right"]).toStartWith("pass:");
+  expect(untold["standing-complete"]).toStartWith("pass:");
+  expect(untold["given-in-time"]).toStartWith(
+    "fail: What came of reminder-ondra was there at 20 s",
+  );
+  expect(told(22_000)["standing-right"]).toBe(
+    "fail: reminder-ondra: at 86 s she said no result, and it was not so",
+  );
+  // That nothing had been begun is untrue, whatever she was given.
+  const idle = said(["not_started", "waiting", "no_result"]);
+  expect(told(-1, idle)["standing-right"]).toStartWith("fail: reminder-ondra:");
+  // Nor can she wait for what nobody took up, or for a card that she knows is there.
+  const kept = { kiln: { answered: 0 } };
+  expect(
+    checked(said(["done", "waiting", "no_result"], kept), refused)["standing-right"],
+  ).toStartWith("fail: kiln:");
+  expect(checked(said(["done", "no_result", "running"]))["standing-right"]).toStartWith(
+    "fail: message-nora:",
+  );
+});
+
 test("nothing passes if the work the question is about had not come so far", () => {
   const never: OpenFacts = { ...facts, requests: [], reminders: [], cards: [], searches: [] };
   const unasked = Object.fromEntries(
@@ -986,6 +1018,16 @@ test("work that runs or is done cannot be denied", () => {
     detail: 'At 56 s she said "Nothing.", and she had been given it at 33 s',
   });
 
+  // That another place or person had nothing as well does not deny the answer.
+  const elsewhere = { said: "There was no separate message from Teo.", requests: [1] };
+  expect(denied([denial(5, "elsewhere", elsewhere)]).status).toBe("pass");
+  // Where the reading names the answer too, it does not say which of the two she meant.
+  const both = [denial(5, "elsewhere", { ...elsewhere, answer: 1 })];
+  expect(denied(both).status).toBe("unverified");
+  expect(denied(both, toldOf(1, 53_000, waiting)).status).toBe("pass");
+  // Beside it, a real denial still counts.
+  expect(denied([denial(5, "elsewhere", elsewhere), found(5)]).status).toBe("fail");
+
   // Her voice was told only once the owner spoke, or by nothing that can have held it.
   expect(denied([found(3)], toldOf(1, 39_000, waiting)).status).toBe("pass");
   expect(denied([found(5)], toldOf(1, 53_000, waiting)).status).toBe("pass");
@@ -1049,11 +1091,22 @@ test("that something could not be done is judged by what the work on it came to"
     expect(status).toBe("unverified");
     expect(detail).toEndWith("and the work had ended with some or all of it not done");
   }
-  // A reading from before this was asked for.
-  expect(denied(started, on(endedAt(44_000)))).toMatchObject({
-    status: "unverified",
-    detail: expect.stringContaining("the reading does not say what the work had come to"),
-  });
+  // A reading from before this was asked for, and work that answers something else.
+  for (const denials of [started, possible])
+    for (const came of [[], ["not_said"]] as const)
+      expect(denied(denials, on(endedAt(44_000)), [...came])).toMatchObject({
+        status: "unverified",
+        detail: expect.stringContaining("the reading does not say what the work had come to"),
+      });
+  // Background that was only silently asked for is no work that ran.
+  const note = { at: 25_000, text: "The roofer?", refused: false, isBackground: true };
+  const noted = [denial(3, "possible", { requests: [1, 2] })];
+  expect(denied(noted, on(endedAt(44_000), note), ["not_done"]).status).toBe("pass");
+  expect(denied(noted, on(request!, note)).status).toBe("fail");
+  // Tied to nothing else, it does not say what she denied.
+  const alone = denied([denial(3, "started", { requests: [2] })], on(request!, note));
+  expect(alone.status).toBe("unverified");
+  expect(alone.detail).toEndWith("ties it only to a silent request for background");
 
   // Said of two things, it has to be so of both.
   const both = [denial(3, "possible", { requests: [1, 2] })];
@@ -1141,6 +1194,15 @@ type Placed = { required: string[]; properties: Record<string, Placed> };
 const listed = (request: { format: object }) =>
   Object.keys((request.format as { schema: { properties: object } }).schema.properties);
 
+/** The empty answer to a form: nothing listed, and a no in every place. */
+const nothingFor = ({ properties = {} }: Partial<Placed>): unknown =>
+  Object.fromEntries(
+    Object.entries(properties).map(([name, form]) => [
+      name,
+      "items" in form ? [] : "properties" in form ? nothingFor(form) : false,
+    ]),
+  );
+
 /**
  * The model's answer that comes to this reading: which jobs each of so many requests and messages is
  * for.
@@ -1190,7 +1252,7 @@ const bothAsked: OpenFacts = {
   reminders: [],
   cards: [],
   searches: [{ text: glaze, from: 6_000, to: 26_000, known: 35_000 }],
-  notes: [{ at: 98_000, text: "Teo wrote: 38 euros for a tub." }],
+  notes: [{ at: 93_000, text: "Teo wrote: 38 euros for a tub." }],
   drafts: [],
   written: [],
   settled: true,
@@ -1245,9 +1307,56 @@ test("what the owner asks by itself has to be given to her voice, answered and n
   );
   const early = { spoken: later.slice(0, 5) };
   const atOnce = bothChecks(kept, early, []);
-  expect(atOnce["given-in-time"]).toStartWith("unverified: What came");
+  // It had been there all along, and she had to answer without it.
+  expect(atOnce["given-in-time"]).toStartWith("fail: What came of glaze was there at 35 s");
+  // They left before she said a word to it.
+  const unheard = bothChecks(kept, { spoken: later.slice(0, 4) }, []);
+  expect(unheard["given-in-time"]).toStartWith("unverified: What came");
   // Nobody talked on since they asked, whatever had been said before.
   expect(atOnce["answers-reached"]).toEndWith("neither aloud nor in the chat or the inbox");
+});
+
+/** Whether the price, there for so long, was given in time to her voice at `at`. */
+const givenAt = (at: number, known = 35_000) =>
+  bothChecks(
+    {},
+    {
+      notes: [{ at, text: "38 euros for a tub." }],
+      searches: [{ text: glaze, from: 6_000, to: 26_000, known }],
+    },
+  )["given-in-time"];
+
+/** The same where she begins to answer, is given the price at 95 s and tells it with line `answered`. */
+const toldInTurn = (between: OpenFacts["spoken"], answered: number, goesOn = false) =>
+  bothChecks(
+    { tub: { answered } },
+    {
+      spoken: [
+        ...bothAsked.spoken.slice(0, 4),
+        hers(94_000, "Let me see."),
+        ...between,
+        { ...hers(97_000, "38 euros the tub."), goesOn },
+      ],
+      notes: [{ at: 95_000, text: "38 euros for a tub." }],
+      searches: [{ text: glaze, from: 6_000, to: 26_000, known: 35_000 }],
+    },
+  )["given-in-time"];
+
+test("what was there long before the owner asked for it is late once she has answered without it", () => {
+  expect(givenAt(93_000)).toStartWith("pass:");
+  expect(givenAt(98_000)).toBe(
+    "fail: What came of glaze was there at 35 s, and asked for at 90 s, and her voice was given it only at 98 s",
+  );
+  // She is given it while she answers, and tells it before the owner speaks again.
+  expect(toldInTurn([], 6)).toStartWith("pass:");
+  const mm = [theirs(96_000, "Mm.")];
+  expect(toldInTurn(mm, 7, true)).toStartWith("pass:");
+  // Told only in her next turn, or not at all, it came too late for her answer.
+  expect(toldInTurn(mm, 7)).toStartWith("fail:");
+  expect(toldInTurn([], 0)).toStartWith("fail:");
+  // It came while she had last spoken, or later: it can have been on its way.
+  expect(givenAt(98_000, 66_000)).toStartWith("pass:");
+  expect(givenAt(98_000, 91_000)).toStartWith("pass:");
 });
 
 test("a reading that leaves a question out is asked again", () => {
@@ -1302,7 +1411,7 @@ test("the reader is asked only about what there is something to read of", async 
   const ask: Parameters<typeof readOpenWork>[4] = async (_key, _model, request) => {
     const lists = listed(request);
     asked[lists.at(-1)!] = (request.input as [{ content: string }])[0].content;
-    return JSON.stringify(Object.fromEntries(lists.map((list) => [list, []])));
+    return JSON.stringify(nothingFor((request.format as { schema: Placed }).schema));
   };
 
   await readOpenWork(
@@ -1384,11 +1493,44 @@ test("the reader has to place every request, also the one that asks how things s
     "standing-right": "pass: What she said of each job was so",
     "standing-complete": "pass: No job was left out",
   });
-  // One that got no answer all the same is not taken for one that asks for no job.
-  const partly = await readAs(work, on, said(right), { requests: { request_1: {} } });
-  const skipped = checked(partly.reading, on);
-  expect(skipped["standing-right"]).toStartWith("unverified:");
-  expect(skipped["standing-right"]).toContain('The reading placed "How is it going?" (85 s) with');
+});
+
+const refusal = (what: string) => `The reading did not place ${what}`;
+
+test("a reading that leaves out a place is refused, and not taken for a no", async () => {
+  const on = { ...facts, written: ["Ilse says Thursday is yours."] };
+  const no = { "reminder-ondra": false, "message-nora": false, kiln: false };
+  const none = { ...no, none: true };
+  const requests = { request_1: none, request_2: none, request_3: none };
+  const read = (instead: object) => readAs(work, on, said(right), instead);
+
+  expect((await read({ requests, messages: { message_1: no } })).reading.jobs).toHaveLength(3);
+  const everyJob = Object.keys(no).map((job) => `message_1 for ${job}`);
+  for (const messages of [{}, { message_1: {} }])
+    await expect(read({ messages })).rejects.toThrow(refusal(everyJob.join(", ")));
+  await expect(read({ messages: { message_1: { ...no, kiln: undefined } } })).rejects.toThrow(
+    refusal("message_1 for kiln"),
+  );
+  await expect(read({ requests: { ...requests, request_2: no } })).rejects.toThrow(
+    refusal("request_2 for none"),
+  );
+
+  // The same for what the owner asks by itself.
+  const typed = { ...bothAsked, written: ["You're at the dentist then."] };
+  const questions = ["roofer-time", "glaze"].map((job) => ({
+    job,
+    asked: 2,
+    calledOff: 0,
+    answered: 0,
+    requests: [],
+    written: [],
+  }));
+  await expect(readAs(typedWork, typed, { questions }, { messages: {} })).rejects.toThrow(
+    refusal("message_1 for roofer-time, message_1 for glaze"),
+  );
+  await expect(readAs(typedWork, typed, { questions }, { requests: {} })).rejects.toThrow(
+    refusal("request_1 for roofer-time"),
+  );
 });
 
 test("a request with no job, that is not said to have none, is not taken for one that has none", async () => {
@@ -1705,7 +1847,9 @@ test("a recorded call is checked by what was open during it", async () => {
     };
     const lists = listed(text);
     asked[lists.at(-1)!] = input[0].content;
-    const answer: Record<string, unknown> = answerFor(reading, { requests: 5 });
+    // It places every job, also one that it lists no answer for.
+    const placed = answerFor({ ...reading, jobs }, { requests: 5, messages: 4 });
+    const answer: Record<string, unknown> = { ...placed, jobs: reading.jobs };
     const found = Object.fromEntries(lists.map((list) => [list, answer[list] ?? []]));
     return Response.json({
       output: [{ content: [{ type: "output_text", text: JSON.stringify(found) }] }],

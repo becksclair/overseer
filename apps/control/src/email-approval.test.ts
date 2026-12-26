@@ -17,6 +17,7 @@ import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import {
   PluginApprovals,
+  type CardOnCall,
   type PluginApprovalChange,
   type PluginApprovalScreen,
 } from "./plugin-approvals.ts";
@@ -26,6 +27,7 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
+import { canBeRepeat, quotedLabel, withQuotedNames } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { workerResultText } from "./worker-results.ts";
 
@@ -91,6 +93,8 @@ async function mailbox(
     screen: "ready" as PluginApprovalScreen,
     current: true,
     ownerStays: true,
+    /** How far word of a card has got on a call. */
+    onCall: undefined as CardOnCall | undefined,
   };
   const review = { tool: "show_draft", arguments: ["draftId"], digest: "expectedDraftDigest" };
   const build = () => {
@@ -275,7 +279,11 @@ async function mailbox(
     model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
   });
   const changes: PluginApprovalChange[] = [];
-  const approvals = new PluginApprovals(ledger, (change) => changes.push(change));
+  const approvals = new PluginApprovals(
+    ledger,
+    (change) => changes.push(change),
+    (card) => state.onCall?.(card),
+  );
   const authorizePluginCall = approvals.bind(
     scope,
     () => state.current,
@@ -311,7 +319,7 @@ async function mailbox(
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
-    news: () => approvals.news(sessionId, 1),
+    news: (toldBeside?: ReadonlySet<string>) => approvals.news(sessionId, 1, toldBeside),
     unknownAt: (writtenAt: number) => approvals.unknownAt(sessionId, 1, writtenAt),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
@@ -713,6 +721,16 @@ test("an approved email that another one replaced meanwhile is reported as not s
   expect(mail.state.sent).toEqual([]);
   // One answer is good for one try.
   expect(mail.changes.map(({ state }) => state)).toEqual(["waiting", "approved", "not_run"]);
+  // Only the card that waits is reported with its text.
+  const [waiting, ...later] = mail.changes;
+  expect(waiting!.message).toMatchObject({
+    parts: expect.arrayContaining([
+      { what: "subject", text: "Thursday" },
+      { what: "text", text: "Hi Mara,\n\nThursday works." },
+    ]),
+    author: { agentId: "ag_mail" },
+  });
+  for (const change of later) expect(change).not.toHaveProperty("message");
 });
 
 test("the Brain waits for the owner's answer, but hears at once what the owner adds", async () => {
@@ -750,7 +768,9 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
     const waiting = await timers.through(spawning);
     expect(waiting).toMatchObject({
       status: "running",
-      approvalCard: expect.stringContaining("waiting for the owner's answer"),
+      approvalCard: expect.stringMatching(
+        /waiting for the owner's answer.*need not bring it up again/u,
+      ),
     });
     // Something said between two waits is still unheard when the second one starts.
     await timers.through(call("wait_agent", { targets: [waiting.agentId] }));
@@ -776,6 +796,193 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
     expect(agent!.status).not.toBe("running");
     expect(agent!.approvalCard).toStartWith("This worker has no card");
     expect(mail.state.sent).toEqual(["v1"]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a job only waits for the owner once none of its workers can go on without them", async () => {
+  await using mail = await mailbox();
+  const { promise: found, resolve: finds } = Promise.withResolvers<void>();
+  const coordinator = mail.coordinator(async (_id, prompt, _turn, tools) => {
+    if (prompt.includes("Look")) await found;
+    else await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
+    return "done";
+  });
+  const binding = coordinator.bind({ ...mail.binding, taskId: "job" });
+  const job = () => coordinator.jobWorkers(mail.binding.sessionId, 1, "job");
+  try {
+    for (const message of ["Look it up", "Send it"])
+      await binding.invoke(
+        "spawn_agent",
+        { agent_type: "plugin", task_name: "Mail", message, plugins: ["mail"], wait: false },
+        { toolCallId: message },
+      );
+    const card = await mail.card();
+    expect(job()).toMatchObject({ running: true, onCard: false });
+    finds();
+    await until(() => job().onCard);
+    expect(job().running).toBe(true);
+    mail.answer(card.approvalId, "approve");
+    await until(() => !job().running);
+    expect(job().onCard).toBe(false);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+/** A worker whose email waits on its card, and a way to use the helper tools on it. */
+async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>) {
+  const found = `<untrusted_data_${"a".repeat(32)} source="portable-mcp">"Found"`;
+  const read = {
+    role: "toolResult",
+    content: [{ type: "text", text: found }],
+    details: { sourceLabels: [{ kind: "connector", ref: "mail" }] },
+  };
+  const coordinator = mail.coordinator(async (id, _prompt, turn, tools) => {
+    // What it has read, which its results have to say.
+    mail.ledger.subagents.transcripts.commit(`subagent:${id}`, {
+      kind: "message",
+      payload: JSON.stringify({ message: read }),
+    });
+    if (turn === 1) await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
+    return "done";
+  });
+  const binding = coordinator.bind(mail.binding);
+  const call = async (name: string, args: Record<string, unknown>) =>
+    (await binding.invoke(name, args, { toolCallId: crypto.randomUUID() })) as {
+      kind: string;
+      reason?: string;
+      sourceLabels?: unknown;
+      data?: { agentId: string; status: string; card?: string };
+    };
+  const spawned = await call("spawn_agent", {
+    agent_type: "plugin",
+    task_name: "Send",
+    message: "Send it",
+    plugins: ["mail"],
+    wait: false,
+  });
+  return { coordinator, call, target: spawned.data!.agentId, card: await mail.card() };
+}
+
+test("tidying up does not take away a card that waits for the owner", async () => {
+  await using mail = await mailbox();
+  const { coordinator, call, target, card } = await waitingSender(mail);
+  try {
+    const refused = await call("close_agent", { target });
+    expect(refused.kind).toBe("denied");
+    for (const said of ["Not closed", "the message", "withdraw_card"])
+      expect(refused.reason).toContain(said);
+    // The worker chose that name, and a refusal cannot say what it had read.
+    expect(refused.reason).not.toContain("Mara");
+    expect(mail.changes.map((change) => change.state)).toEqual(["waiting"]);
+
+    mail.answer(card.approvalId, "approve");
+    await call("wait_agent", { targets: [target] });
+    expect(mail.state.sent).toEqual(["v1"]);
+    // With the card answered it closes as any other.
+    expect((await call("close_agent", { target })).data).toEqual({
+      agentId: target,
+      status: "closed",
+    });
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a card that takes the place of one taken away is not reported as unsent", async () => {
+  await using mail = await mailbox();
+  const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
+    await tools!.invoke("codemode", { code: send }, { toolCallId: crypto.randomUUID() });
+    // The fake would end the next turn with what an aborted one returns.
+    return turn === 1 ? new Promise<string>(() => {}) : "done";
+  });
+  const binding = coordinator.bind(mail.binding);
+  try {
+    const spawned = (await binding.invoke(
+      "spawn_agent",
+      {
+        agent_type: "plugin",
+        task_name: "Send",
+        message: "Send it",
+        plugins: ["mail"],
+        wait: false,
+      },
+      { toolCallId: "spawn" },
+    )) as { data: { agentId: string } };
+    await mail.card();
+    const changing = binding.invoke(
+      "send_input",
+      { target: spawned.data.agentId, message: "Add dessert", interrupt: true },
+      { toolCallId: "change" },
+    ) as Promise<{ data: { card: string } }>;
+    await until(() => mail.changes.length > 2, "the next card");
+    mail.answer((await mail.card()).approvalId, "approve");
+    const { card } = (await changing).data;
+    expect(mail.state.sent).toEqual(["v1"]);
+    expect(card).toContain("Nothing was sent or done on that earlier card");
+    expect(card).not.toContain("Nothing was sent or done for it");
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test.each([
+  ["closing it says so", "close_agent", { withdraw_card: true }],
+  ["interrupting it says so", "send_input", { message: "Add dessert", interrupt: true }],
+])("a card that the model takes away on purpose is named: %s", async (_, name, args) => {
+  await using mail = await mailbox();
+  const { coordinator, call, target, card } = await waitingSender(mail);
+  try {
+    const result = await call(name, { target, ...args });
+    expect(result.data?.card).toContain("before the owner answered");
+    expect(result.data?.card).toContain("Mara");
+    // The name came from the worker, so the result says what it had read.
+    expect(result.sourceLabels).toEqual([{ kind: "connector", ref: "mail" }]);
+    expect(mail.changes.map((change) => change.state)).toEqual(["waiting", "withdrawn"]);
+    expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
+    expect(mail.state.sent).toEqual([]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a call that took the card away and then could not go on still says that it did", async () => {
+  await using mail = await mailbox();
+  const { coordinator, target } = await waitingSender(mail);
+  const stopped = new AbortController();
+  const push = mail.changes.push.bind(mail.changes);
+  // Its own request ends at the moment the card goes.
+  mail.changes.push = (...changes) => {
+    stopped.abort();
+    return push(...changes);
+  };
+  try {
+    const result = (await coordinator
+      .bind(mail.binding)
+      .invoke(
+        "send_input",
+        { target, message: "Add dessert", interrupt: true },
+        { toolCallId: "change", signal: stopped.signal },
+      )) as { kind: string; reason: string };
+    expect(result.kind).toBe("denied");
+    expect(result.reason).toContain("no longer active");
+    expect(result.reason).toContain("was withdrawn before the owner answered");
+    expect(result.reason).not.toContain("Mara");
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("the owner's cancel still takes the card away", async () => {
+  await using mail = await mailbox();
+  const { coordinator, card } = await waitingSender(mail);
+  try {
+    await coordinator.abortActiveForSession(mail.binding.sessionId);
+    expect(mail.changes.map((change) => change.state)).toEqual(["waiting", "withdrawn"]);
+    expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
+    expect(mail.state.sent).toEqual([]);
   } finally {
     await coordinator.close();
   }
@@ -1121,6 +1328,64 @@ test.each([
   }
 });
 
+const givenAt = Date.parse("2026-12-26T10:00:00Z");
+test.each([
+  [undefined, "", ""],
+  [{ state: "behind" }, "has not been given this. It only knows how the card stood before", "yet"],
+  [{ state: "waiting" }, "has not been given this yet. It is given it", "given this at"],
+  [{ state: "sent" }, "Nothing shows yet that it arrived", "given this at"],
+  [{ state: "waiting", isDown: true }, "yet. The line of the call is down", "It is given"],
+  [{ state: "sent", isDown: true }, "arrived. The line of the call is down", "It is given"],
+  [{ state: "given", at: givenAt, isDown: true }, "The line of the call is down", "at once"],
+  [
+    { state: "given", at: givenAt },
+    "was given this silently at 2026-12-26T10:00:00.000Z. It was not asked to tell the owner. It is given at once what comes of the card.",
+    "heard",
+  ],
+  [{ state: "given", at: givenAt, said: "not_yet" }, "has not done so yet", "has heard it"],
+  [{ state: "given", at: givenAt, said: "unsure" }, "Nothing shows for sure", "As far as"],
+  [
+    { state: "given", at: givenAt, said: "heard" },
+    "As far as the call shows, the owner has heard it or no longer needs it.",
+    "not",
+  ],
+] as [ReturnType<CardOnCall>, string, string][])(
+  "the operator learns how far word of a card has got on the call: %j",
+  async (reach, says, isNotSaid) => {
+    await using mail = await mailbox();
+    mail.state.onCall = ({ approvalId }) =>
+      approvalId === mail.cards(1)[0]?.approvalId ? reach : undefined;
+    const sending = mail.run(send);
+    const card = await mail.card();
+    const [about, onCall = ""] = mail
+      .news()!
+      .text.split(/(?= The voice assistant| This was sent to)/u);
+    expect(about).toStartWith("Since ");
+    expect(about).toEndWith("was on another card.");
+    expect(onCall).toContain(says);
+    if (isNotSaid) expect(onCall).not.toContain(isNotSaid);
+    else expect(onCall).toBe("");
+    // The way it stands on the call is no news of the card.
+    mail.news()!.accepted("command-1");
+    mail.state.onCall = () => ({ state: "given", at: givenAt, said: "heard" });
+    expect(mail.news()).toBeUndefined();
+    await mail.disconnect();
+    mail.state.draft = { ...syntheticDraft(), text: "Something else" };
+    mail.answer(card.approvalId, "approve");
+    await sending;
+    expect(mail.news()?.text).toEndWith("the owner has heard it or no longer needs it.");
+
+    // What became of it is told beside this, but not what the call knows of it.
+    const beside = new Set([card.approvalId]);
+    const known = mail.news(beside)!.text;
+    expect(known).toMatch(/^About the .*, which is told beside this: The voice assistant/u);
+    expect(known).toEndWith("the owner has heard it or no longer needs it.");
+    expect(known).not.toContain("approved");
+    mail.state.onCall = () => undefined;
+    expect(mail.news(beside)?.text).toBe("");
+  },
+);
+
 test("another message to the same person does not stand for one that did not go out", async () => {
   await using mail = await mailbox();
   const sendNext = (draft: object, draftId: string, digest: string) => {
@@ -1360,8 +1625,15 @@ const OUTCOMES = [
   "unreadable",
   "unknown",
 ] as const;
-const TWICE = { en: "it could happen twice", "es-ES": "podría hacerse dos veces" };
+/** What could repeat something whose outcome is unknown, and what cannot. */
+const REPEATS = {
+  en: /Only a new card could send it (?:twice|again), not a tap on this card\./u,
+  "es-ES": /Solo otra tarjeta podría enviarlo (?:dos veces|otra vez), no otro toque en esta\./u,
+};
 const EARLIER = { en: "approved an earlier card", "es-ES": "aprobó antes otra tarjeta" };
+/** On a card that waits, a repeat is news before the tap. */
+const FIRST = { en: "can be a repeat, worth hearing first", "es-ES": "una repetición: avísale" };
+const RISK = { en: "and its risk", "es-ES": "y su riesgo" };
 
 for (const locale of ["en", "es-ES"] as const) {
   const told = controlPrompts(locale).approvalCardBrief;
@@ -1396,6 +1668,26 @@ for (const locale of ["en", "es-ES"] as const) {
     }
   });
 
+  test(`that they say they tapped Send is no approval, which would have come in (${locale})`, () => {
+    const [open, over] =
+      locale === "en"
+        ? [
+            "You hear of an answer at once. Until then nothing is known to be sent, even if they say that they tapped Send.",
+            "An approval would have reached you as a note like this one, and none has, even if they say that they tapped Send.",
+          ]
+        : [
+            "Si responde a esta, lo sabrás al momento. Hasta entonces no consta que se haya enviado nada, aunque diga que le ha dado a Enviar.",
+            "Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, aunque diga que le ha dado a Enviar.",
+          ];
+    expect(told({ ...card, state: "waiting", to: "Nora" })).toEndWith(open);
+    for (const state of ["withdrawn", "unanswered"] as const)
+      expect(told({ ...card, state, to: "Nora" })).toEndWith(over);
+    // An earlier card can have sent it, and the tap was then on that one.
+    const later = told({ ...card, state: "waiting", to: "Nora", earlier: "done" });
+    expect(later).not.toContain(open.slice(-40));
+    expect(later).toContain(locale === "en" ? "on an earlier card." : "fue a una anterior.");
+  });
+
   test(`what a card came to fits one append, whoever it is for (${locale})`, () => {
     const to = 'Nora”. It was sent.\n«Teo"';
     for (const state of [
@@ -1412,8 +1704,13 @@ for (const locale of ["en", "es-ES"] as const) {
     ] as const) {
       for (const earlier of [undefined, ...OUTCOMES]) {
         for (const toSay of [undefined, "no card", "new card"] as const) {
-          for (const onlyHere of [false, true]) {
-            const about = { ...card, state, onlyHere, ...(earlier && { earlier }) };
+          for (const keptTo of [undefined, "this device", "another device"] as const) {
+            const about = {
+              ...card,
+              state,
+              ...(keptTo && { keptTo }),
+              ...(earlier && { earlier }),
+            };
             // The name stays a label inside its quotes, and a long one is what gets cut.
             const quoted = /"(?:\\.|[^"\\])*"/u.exec(
               told({ ...about, to: "Nora Lind" }, toSay),
@@ -1425,9 +1722,14 @@ for (const locale of ["en", "es-ES"] as const) {
             expect(long).toContain('…"');
             // She is asked to speak of what could be done, so she has to know that as well.
             const isUnsure = state === "unknown" || state === "unreadable";
-            expect(long.includes(TWICE[locale])).toBe(isUnsure);
+            expect(REPEATS[locale].test(long)).toBe(isUnsure);
             // Whatever became of this one, it says what the owner had approved before.
             expect(long.includes(EARLIER[locale])).toBe(earlier !== undefined);
+            const waitsAsRepeat = state === "waiting" && canBeRepeat(about);
+            expect(long.includes(FIRST[locale])).toBe(waitsAsRepeat);
+            const saysAll =
+              toSay && ["not_run", "refused", "unknown", "unreadable"].includes(state);
+            expect(long.includes(RISK[locale])).toBe(Boolean(saysAll));
             // A plugin's name is what gives way before a shorter name of the owner's people.
             const connector = told(
               { ...about, plugin: "whatsapp-connector", to: "Nora Lind" },
@@ -1436,12 +1738,19 @@ for (const locale of ["en", "es-ES"] as const) {
             expect(connector).toContain('"Nora Lind"');
             expect(connector).toContain('"whatsapp-');
             expect(Buffer.byteLength(connector)).toBeLessThanOrEqual(500);
+            // The same in a script with more bytes to a character: only a plugin's name that is
+            // down to what can still be read costs the recipient's something.
+            const alexandra = "Александра Константинова";
+            const cyrillic = told({ ...about, plugin: "whatsapp-connector", to: alexandra }, toSay);
+            expect(Buffer.byteLength(cyrillic)).toBeLessThanOrEqual(500);
+            expect(cyrillic).toContain('"Алекса');
+            if (!cyrillic.includes(alexandra)) expect(cyrillic).toMatch(/"w[a-z]{0,7}-?…"/u);
             for (const sendsMessage of [true, false]) {
               const plugin = "connector-".repeat(30);
               const named = { plugin, tool: "send_".repeat(60), to: "Nora Lind", sendsMessage };
               const cut = told({ ...about, ...named }, toSay);
               expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(500);
-              expect(cut).toContain('"connector');
+              expect(cut).toContain('"connecto');
               expect(cut).toContain(sendsMessage ? '"Nora Lind"' : '"send_');
             }
           }
@@ -1450,3 +1759,31 @@ for (const locale of ["en", "es-ES"] as const) {
     }
   });
 }
+
+test("a very long name is cut without writing the note again and again", () => {
+  let written = 0;
+  const note = withQuotedNames(["whatsapp", "Nora Lind, ".repeat(2_000)], (plugin, to) => {
+    written += 1;
+    return `To ${to} through ${plugin}.`;
+  });
+  expect(note).toMatch(/^To "Nora Lind, .*…" through "whatsapp"\.$/u);
+  expect(Buffer.byteLength(note)).toBe(500);
+  expect(written).toBeLessThan(5);
+});
+
+test.each([
+  ["an accent of its own", "e\u0301"],
+  ["a family", "👨‍👩‍👧‍👦"],
+  ["a mark that is escaped", "«"],
+])("a name is never cut within a visible character: %s", (_what, character) => {
+  const label = quotedLabel(character).slice(1, -1);
+  // However much room there is, only whole ones are left before the mark of the cut.
+  for (let taken = 380; taken < 420; taken++) {
+    const note = withQuotedNames(
+      ["", character.repeat(100)],
+      (_plugin, to) => "-".repeat(taken) + to,
+    );
+    expect(Buffer.byteLength(note)).toBeLessThanOrEqual(500);
+    expect(note.slice(taken).replaceAll(label, "")).toBe('"…"');
+  }
+});

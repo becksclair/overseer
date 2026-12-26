@@ -29,6 +29,7 @@ const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
   "google-drive": ["files"],
   "local-files": ["files"],
   "coding-worker": ["coding"],
+  "t3-code": ["coding"],
   hindsight: ["memory"],
   phone_call: ["phone"],
   outbound_errand: ["phone"],
@@ -82,6 +83,10 @@ export function resultDetails(source: string, result: object) {
   if (privateContext === true || preserveCapture === false) return EXCLUDE_CAPTURE;
   return undefined;
 }
+
+/** What an outside tool result comes from. */
+export const outsideSources = (result: { source: string }): Sources =>
+  resultSources(result.source, resultDetails(result.source, result));
 
 /** What a stored tool result comes from. One without labels is known by its fence alone. */
 export function resultSources(source: string, details: unknown): Sources {

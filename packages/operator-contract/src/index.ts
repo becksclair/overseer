@@ -100,7 +100,10 @@ export type OperatorAction =
       commandId: string;
       /** Policy on the task's original receipt, including for steers and retries. */
       ingestionPolicy?: CommandEnvelope["ingestionPolicy"];
+      /** What was said on a call before the request, which can have been typed during that call. */
       transcriptTail?: TaskSteerTranscriptTail;
+      /** The owner typed a request that has a transcript, so they read the answer in the chat. */
+      isTyped?: true;
       attachments?: OperatorAttachment[];
       /** `queue` starts a new turn; `steer` updates a running turn when there is one. */
       delivery?: "queue" | "steer";
@@ -112,8 +115,6 @@ export type OperatorAction =
       stopThread?: true;
       /** It was Overseer's own check of a reply, and the owner has written something new. */
       madeWay?: true;
-      /** What the owner had approved in that check, for a thread that is restored before it hears. */
-      approved?: string;
     }
   | {
       kind: "permission";
@@ -418,7 +419,10 @@ export type OperatorToolBinding = {
       readonly calendarEventId?: string;
       /** Host-side evidence check repeated at the calendar HTTP boundary. */
       readonly calendarStillAuthorized?: () => boolean;
-      /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
+      /**
+       * Host-only: labels of the outside text that this request read or brought, and "batch" for
+       * sibling calls. Text that is only still in the context from an earlier request has none.
+       */
       readonly untrustedSources?: readonly string[];
       /** Host-only: what the arguments may draw on, from an operator that knows. */
       readonly sources?: Sources;

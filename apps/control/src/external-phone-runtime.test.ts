@@ -992,6 +992,8 @@ describe("external phone runtime integration", () => {
           const base = `http://127.0.0.1:${runtime.port!}`;
           const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
           const sessionId = "transfer-recovery";
+          // New media goes on with a phone call only if it names that call.
+          const desktopAttemptId = crypto.randomUUID();
           try {
             const connectionEpoch = await socket.start(sessionId, {
               sessionChannel: "phone_call",
@@ -1001,12 +1003,13 @@ describe("external phone runtime integration", () => {
               openCall(runtime, sessionId, connectionEpoch, {
                 sessionChannel: "phone_call",
                 callDirection: "outbound",
+                desktopAttemptId,
               });
             const end = (reason?: string) =>
               fetch(base + "/v1/openai/calls", {
                 method: "DELETE",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ sessionId, connectionEpoch, reason }),
+                body: JSON.stringify({ sessionId, connectionEpoch, desktopAttemptId, reason }),
               });
             await connect();
             await fetch(base + "/v1/phone-line/active-call/take-over", {

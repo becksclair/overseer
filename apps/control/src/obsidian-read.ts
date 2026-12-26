@@ -50,6 +50,8 @@ export type ObsidianBindOptions = {
   excludeDiscoveryPath?: (path: string) => boolean;
   /** Transform/scrub note text BEFORE discovery checks `text.includes(query)`. */
   sanitizeDiscoveryText?: (path: string, text: string) => string;
+  /** Find the phrase in upper and lower case alike. */
+  ignoreCase?: boolean;
 };
 
 function parseCandidates(raw: string) {
@@ -154,6 +156,8 @@ class ObsidianRead {
       paths: [] as string[],
       incomplete: false,
     };
+    const folded = (text: string) => (bindOptions?.ignoreCase ? text.toLowerCase() : text);
+    const wanted = folded(query);
     for (const [index, path] of scopedCandidates.entries()) {
       const rawText = await this.#readNote(path, current);
       if (!current()) return stale;
@@ -165,7 +169,7 @@ class ObsidianRead {
       const text = bindOptions?.sanitizeDiscoveryText
         ? bindOptions.sanitizeDiscoveryText(path, rawText)
         : rawText;
-      if (!text.includes(query)) continue;
+      if (!folded(text).includes(wanted)) continue;
 
       data.paths.push(path);
       // Pi escapes '<' when fencing the JSON, so budget those bytes too.
@@ -206,8 +210,9 @@ class ObsidianRead {
               {
                 name: obsidianFindNotesToolName,
                 description:
-                  "Find configured Obsidian notes containing an exact case-sensitive phrase. " +
-                  "Returns only relative paths. Covers the configured list, with incomplete results possible.",
+                  `Find configured Obsidian notes containing an exact ${bindOptions?.ignoreCase ? "" : "case-sensitive "}phrase. ` +
+                  "Returns only relative paths. Covers the configured list, with incomplete results possible. " +
+                  "Each request gets one search, and what the other notes hold is unknown, not absent.",
                 inputSchema: findInput,
                 validateRawArguments: true as const,
               },

@@ -1,10 +1,15 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { callLegs } from "./call-records.ts";
 import { liveContextFixtureSchema } from "./live-context-briefing.ts";
 import { putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { FakeOperator } from "./runtime-fixture.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
+
+// A call is told what time it is, to the minute. Every session here starts at the same full minute, so
+// far ahead that the real time in which a session is made does not get there.
+const START = (Math.ceil(Date.now() / 60_000) + 60) * 60_000;
+afterEach(() => void setSystemTime());
 
 const OWNER_NUMBER = "+34600000001";
 const PASSPHRASE = "Correct Horse Battery Staple 42";
@@ -61,6 +66,7 @@ async function owner(more: Partial<Parameters<typeof conversation>[0]> = {}) {
     }),
   });
   const timers = stoppedClock();
+  setSystemTime(START);
   const { ledger, gateway, call, say, end: endAtProvider, kept, created, sent, ids } = talk;
   const { voiceSessionId: sessionId } = ids();
   return {
@@ -226,9 +232,12 @@ test("a caller is told nothing of the owner's job, of its result or of news", as
     return call.told().slice(before);
   };
   expect(await restated(await start())).toContain("Book the Aurora hotel");
+  expect(runtime.activeWork(sessionId)).toBeDefined();
   await end();
 
   const caller = await start(phone);
+  expect(runtime.activeWork(sessionId)).toBeUndefined();
+  expect(runtime.openWork(sessionId)).toBeUndefined();
   expect(await restated(caller)).not.toContain("Aurora");
   const cancelled = runtime.handleOpenAiFunctionCall({
     ...ids(),

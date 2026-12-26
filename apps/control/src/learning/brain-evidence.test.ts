@@ -175,6 +175,20 @@ test("a Brain-marked owner correction counts only when the record grounds it", a
   ).toEqual([{ tool: model }, { tool: `${mark}:${voice}` }]);
 });
 
+test("a typed request is on record also if what was said on a call was stored with it", async () => {
+  const { db, run, ledger } = setup();
+  await run("Check the session voice", [voice], { isAfterPrivate: true });
+  const dispatchId = await run("Not that. The other thing.", [mark, model], {
+    sequence: [correctionRecorded, results[model]],
+    args: [marked(voice)],
+    isAfterPrivate: true,
+  });
+  expect(ledger.taskDispatchForCommand(dispatchId)!.transcriptTail).toBeDefined();
+  expect(await nextBrainEvidence(db, { dispatchId, recoveryOnly: true })).toMatchObject({
+    correction: { basis: "owner correction" },
+  });
+});
+
 test.each([
   ["names a read the previous task did not make", [voice], [mark, model], [marked(health)]],
   ["follows two earlier reads", [voice, health], [mark, model], [marked(voice)]],

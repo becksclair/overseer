@@ -28,6 +28,9 @@ export function migrateJobAlerts(database: Database): void {
       created_at TEXT NOT NULL
     ) STRICT;
   `);
+  const columns = database.query<{ name: string }, []>("PRAGMA table_info(job_alerts)").all();
+  if (!columns.some(({ name }) => name === "told_at"))
+    database.exec("ALTER TABLE job_alerts ADD COLUMN told_at TEXT");
 }
 
 type JobRow = {
@@ -37,11 +40,15 @@ type JobRow = {
   /** The last event that the owner had in front of them. */
   seen_sequence: number;
   created_at: string;
+  /** Up to when the owner has what came of it, while a worker still waits for their answer. */
+  told_at: string | null;
 };
 
 /** What the background workers of a job have done. */
 export type JobWorkers = {
   running: boolean;
+  /** All that still run wait for the owner to answer a card, which can take them long. */
+  onCard: boolean;
   /** Oldest first. Workers that were stopped on purpose are left out. */
   finished: ReadonlyArray<{
     at: string;
@@ -59,6 +66,8 @@ type JobAlertsOptions = {
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
   mayBeSeen: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
+  /** Shows the owner what was left for the voice, which may not have come to it. */
+  leftForCall: (sessionId: string, note: string) => string;
   /** Decides which devices the saved outcome alerts, before any of them is woken. */
   onSaved?: (sessionId: string, dedupeKey: string) => void;
   onError?: (error: unknown) => void;
@@ -189,29 +198,45 @@ export class JobAlerts {
     const { terminalEventSequence: terminalSequence, commandId } = job;
     if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
-    const settle = (item?: () => void) =>
-      this.#database.transaction(() => {
-        this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [taskId]);
-        item?.();
-      })();
+    const drop = () => this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [taskId]);
     // What the owner cancelled is no news to them. Work that stopped by itself says why.
     const stopped = terminal?.type === "TaskCancelled" && terminal.payload.reason;
-    if (!terminal || (terminal.type === "TaskCancelled" && !stopped)) return settle();
+    if (!terminal || (terminal.type === "TaskCancelled" && !stopped)) return void drop();
 
-    const hasFailed = !!stopped || terminal.type === "TaskFailed";
-
+    const checkedAt = new Date().toISOString();
     const workers = this.options.workers(sessionId, taskId);
     // The answer is not complete while they work, and their end brings this back here.
-    if (workers.running) return;
+    if (workers.running && !workers.onCard) return;
+    // What the owner has not answered must not hold back what is there. The rest comes on its own.
+    const settle = (item?: () => void) =>
+      this.#database.transaction(() => {
+        if (workers.running)
+          this.#database.run("UPDATE job_alerts SET told_at = ? WHERE task_id = ?", [
+            checkedAt,
+            taskId,
+          ]);
+        else drop();
+        item?.();
+      })();
+
+    const { told_at: toldThrough } = row;
+    const isAnswerTold = toldThrough !== null && terminal.createdAt <= toldThrough;
     // The answer can only cover what the job had received by then.
-    const later = workers.finished.filter(({ toldAt }) => !toldAt || toldAt > terminal.createdAt);
-    const answer = wholeReply(
-      stopped ||
-        (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
-        (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined),
-      "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined,
+    const later = workers.finished.filter(
+      ({ at, toldAt }) =>
+        (!toldAt || toldAt > terminal.createdAt) && (!toldThrough || at >= toldThrough),
     );
-    const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
+    if (isAnswerTold && !later.length) return workers.running ? undefined : settle();
+    const hasFailed = !isAnswerTold && (!!stopped || terminal.type === "TaskFailed");
+    const answer = isAnswerTold
+      ? undefined
+      : stopped ||
+        (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
+        (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
+    const forVoice =
+      !isAnswerTold && "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
+    const withNote = (note: string | undefined) =>
+      [wholeReply(answer, note), ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const cleared = readCleared(this.#database, sessionId);
@@ -227,7 +252,7 @@ export class JobAlerts {
         : await this.options.judge?.(
             {
               request: this.#request(row),
-              result,
+              result: withNote(forVoice),
               said,
               asked,
               callPlaced: ledger.phoneErrands
@@ -238,8 +263,10 @@ export class JobAlerts {
           );
     // A new call can tell them, so the job is checked again when that one ends.
     if (this.#closed || callActive(sessionId)) return;
+    // That it did not work out is no news to them then, but why is.
+    const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
     // An errand reports its own outcome.
-    if (verdict?.told || verdict?.stands === "calling") return settle();
+    if ((verdict?.told && !isReasonOwed) || verdict?.stands === "calling") return settle();
     // They may have read it meanwhile.
     if (!later.length && this.#seenThrough(taskId) >= terminalSequence) return settle();
     const status =
@@ -248,8 +275,10 @@ export class JobAlerts {
       this.#save(
         this.#subject(row),
         status,
-        result || "The job finished without a written result.",
+        withNote(forVoice && this.options.leftForCall(sessionId, forVoice)) ||
+          "The job finished without a written result.",
         later.length ? undefined : terminalSequence,
+        toldThrough,
       ),
     );
   }
@@ -263,8 +292,9 @@ export class JobAlerts {
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
+    after?: string | null,
   ) {
-    const dedupeKey = `job:${key}:${eventSequence ?? "workers"}`;
+    const dedupeKey = `job:${key}:${eventSequence ?? (after ? `workers:${after}` : "workers")}`;
     saveJobItem(this.options.ledger.phoneErrands, {
       sessionId,
       dedupeKey,

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { Database } from "bun:sqlite";
 import { isFreeT3WatchEvent } from "@overseer/provider-openai";
 import { currentOwner, ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
@@ -33,6 +32,8 @@ export interface WatchEventInput {
   title: string;
   summary: string;
   observedAt?: string;
+  /** Where in T3 Code it happened, whole, to compare it with other work on record there. */
+  thread?: { threadId: string; runId: string };
   /** Explicit delivery override that bypasses deterministic rules and LLM triage while preserving broker guarantees. */
   preferredDelivery?: WatchDeliveryAction;
 }
@@ -45,6 +46,7 @@ export interface WatchEventRecord {
   title: string;
   summary: string;
   observedAt: string;
+  thread?: { threadId: string; runId: string };
   matchedRuleId?: string;
   delivery: WatchDeliveryAction;
 }
@@ -65,8 +67,11 @@ export interface WatchRulesBrokerOptions {
   triageAmbiguous?: AmbiguousEventTriager;
   /** True only when a verified read-only background lane is configured; connectors fail closed otherwise. */
   readOnlyConnectorLaneAvailable?: boolean;
-  /** True when a live call accepted the nudge. Otherwise it remains unread. */
-  deliverNudge?: (event: WatchEventRecord) => boolean;
+  /**
+   * True if the owner has the nudge. Otherwise it remains unread until `heard` is called, as when it
+   * waits for a pause on a call.
+   */
+  deliverNudge?: (event: WatchEventRecord, heard: () => void) => boolean;
   onDeliver?: (event: WatchEventRecord) => void;
   onError?: (error: unknown) => void;
   now?: () => number;
@@ -78,7 +83,8 @@ function cleanText(value: string, max: number): string {
   return value
     .replace(/[\r\n\0]+/gu, " ")
     .trim()
-    .slice(0, max);
+    .slice(0, max)
+    .replace(/\p{Surrogate}$/u, "");
 }
 
 /**
@@ -92,7 +98,7 @@ export class WatchRulesBroker {
   private owner?: RoutineOwner;
   private readonly triageAmbiguous?: AmbiguousEventTriager;
   private readonly readOnlyConnectorLaneAvailable: boolean;
-  private readonly deliverNudge?: (event: WatchEventRecord) => boolean;
+  private readonly deliverNudge?: WatchRulesBrokerOptions["deliverNudge"];
   private readonly onDeliver?: (event: WatchEventRecord) => void;
   private readonly onError?: (error: unknown) => void;
   private readonly now: () => number;
@@ -149,10 +155,6 @@ export class WatchRulesBroker {
     return this.store.findRule(id);
   }
 
-  usesDatabase(database: Database): boolean {
-    return this.store.usesDatabase(database);
-  }
-
   listRules(): WatchRule[] {
     return this.store.listRules();
   }
@@ -163,6 +165,18 @@ export class WatchRulesBroker {
 
   recordUnread(record: WatchEventRecord): void {
     this.store.recordUnread(record, this.maxUnread);
+  }
+
+  unheardOfThreads(since: number): WatchEventRecord[] {
+    return this.store.unheardOfThreads(since);
+  }
+
+  isUnread(eventId: string): boolean {
+    return this.store.isUnread(eventId);
+  }
+
+  acknowledgeUnread(eventId: string): void {
+    this.store.acknowledgeUnread(eventId);
   }
 
   clearUnread(): void {
@@ -205,6 +219,7 @@ export class WatchRulesBroker {
       title,
       summary,
       observedAt,
+      ...(input.thread && { thread: input.thread }),
     };
     // Hash only normalized caller fields. The server may supply a new timestamp on retry.
     const fields = [
@@ -241,8 +256,8 @@ export class WatchRulesBroker {
       this.pendingCommits.delete(eventId);
     }
     if (!record) return;
-    if (record.delivery === "nudge" && this.deliverNudge?.(record))
-      this.store.acknowledgeUnread(eventId);
+    const heard = () => this.acknowledgeUnread(eventId);
+    if (record.delivery === "nudge" && this.deliverNudge?.(record, heard)) heard();
     this.onDeliver?.(record);
     return record;
   }
@@ -323,7 +338,8 @@ export class WatchRulesBroker {
       this.store.recordEvent(
         record,
         this.now(),
-        this.coalesceWindowMs,
+        // Each of these is a request or an end of its own, and T3 is asked for it only once.
+        isFreeT3WatchEvent(record) ? 0 : this.coalesceWindowMs,
         unread,
         this.maxUnread,
         token,

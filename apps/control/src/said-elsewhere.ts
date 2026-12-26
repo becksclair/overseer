@@ -25,6 +25,7 @@ import {
   readableConversation,
   tableExists,
 } from "./main-conversation.ts";
+import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
   eventSources,
@@ -66,6 +67,8 @@ const heardSchema = z.object({
   spans: z.array(z.tuple([z.number().int().nonnegative(), sequenceSchema])),
   /** Events in them that may have to be told again: see `sortWatched`. */
   open: z.array(sequenceSchema).optional(),
+  /** What was told of the end of those among them that can end otherwise, as a hash. */
+  ends: z.record(z.string(), z.string()).optional(),
   /** Those of earlier prompts that this one told, or that nobody can be told any more. */
   settled: z.array(sequenceSchema).optional(),
 });
@@ -83,14 +86,18 @@ export type SaidMark = z.infer<typeof markSchema>;
  * it is missing here, whatever was told before and after it.
  */
 function readMarks(marks: readonly unknown[]) {
-  const heard = new Map<string, { spans: Span[]; open: Set<number> }>();
+  const heard = new Map<
+    string,
+    { spans: Span[]; open: Set<number>; ends: Record<string, string> }
+  >();
   const settled: [string, number[]][] = [];
   for (const mark of marks)
     for (const [sessionId, next] of Object.entries(markSchema.safeParse(mark).data?.said ?? {})) {
-      const known = heard.get(sessionId) ?? { spans: [], open: new Set() };
+      const known = heard.get(sessionId) ?? { spans: [], open: new Set(), ends: {} };
       heard.set(sessionId, known);
       known.spans.push(...next.spans);
       for (const sequence of next.open ?? []) known.open.add(sequence);
+      Object.assign(known.ends, next.ends);
       settled.push([sessionId, next.settled ?? []]);
     }
   for (const [sessionId, sequences] of settled)
@@ -127,8 +134,8 @@ type Entry = {
   /** Scrubbed, with who said it. */
   text: string;
   /**
-   * How a request ended that has no answer, or that later words are missing. It stays when the text
-   * is shortened.
+   * How a request ended that has no answer, or that later words are missing. When both are too long,
+   * it keeps at least half of the room.
    */
   note: string;
   /** Whether the words themselves are in it, and not only a note in their place. */
@@ -138,6 +145,8 @@ type Entry = {
   isSpoken: boolean;
   /** Without those of the owner's own words, which draw on nothing. */
   sources: Sources;
+  /** The approvals that the note tells of. */
+  stated?: readonly string[];
 };
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -240,6 +249,10 @@ function placesOf(database: Database, { sessionId, isPhone }: Pick<Leg, "session
 export const STOPPED = (event: string) =>
   `(${event}.event_type = 'TaskCancelled' AND ${event}.envelope_json ->> '$.payload.reason' IS NOT NULL)`;
 
+/** The owner cancelled the task of this event, however it ended after that. */
+export const CANCELLED_BY_OWNER = (event: string) => `EXISTS (SELECT 1 FROM operator_actions
+  WHERE session_id = ${event}.session_id AND task_id = ${EVENT_TASK(event)} AND kind = 'abort')`;
+
 /** How a request ended, or that it has not. */
 function requestState(database: Database, sessionId: string, taskId: string) {
   const ended = database
@@ -267,14 +280,8 @@ const STATE_NOTES = {
 /** `code` is null for work that Overseer stopped. */
 export type Failure = { taskId: string; code: string | null; message: string };
 /** The codes of requests that Overseer ended before the Brain had anything of them. */
-const UNSENT = ["operator_unavailable", "operator_rejected"];
-export const wasSent = ({ code }: Failure) => code === null || !UNSENT.includes(code);
-/** The words of a typed request that its own thread does not have. */
-const NEVER_ARRIVED = (event: string) => `(${event}.event_type = 'TaskAccepted' AND EXISTS (
-  SELECT 1 FROM session_events failed INDEXED BY session_events_task_projection
-  WHERE failed.session_id = ${event}.session_id AND failed.event_type = 'TaskFailed'
-    AND ${EVENT_TASK("failed")} = ${EVENT_TASK(event)}
-    AND failed.envelope_json ->> '$.payload.code' IN (${UNSENT.map((code) => `'${code}'`).join(", ")})))`;
+const UNSENT = new Set(["operator_unavailable", "operator_rejected"]);
+export const wasSent = ({ code }: Pick<Failure, "code">) => code === null || !UNSENT.has(code);
 /** What the chat told the owner of an end without an answer. */
 export const END_REASON = (event: string) =>
   `coalesce(${event}.envelope_json ->> '$.payload.message', ${event}.envelope_json ->> '$.payload.reason')`;
@@ -303,10 +310,15 @@ export function endOf(
   failure: Failure,
   isElsewhere = false,
   toldOf?: ReadonlySet<string>,
-): { text: string; sources: Sources; hasCards: boolean } {
+  waitingCards?: WaitingCards,
+): { text: string; sources: Sources; stated: readonly string[] } {
   const reason = reasonOf(database, sessionId, failure);
-  if (!wasSent(failure)) return { ...reason, hasCards: false };
-  const done = workOnRecord(database, sessionId, failure.taskId, { isElsewhere, toldOf });
+  if (!wasSent(failure)) return { ...reason, stated: [] };
+  const done = workOnRecord(database, sessionId, failure.taskId, {
+    isElsewhere,
+    toldOf,
+    waiting: waitingCards?.(sessionId, failure.taskId),
+  });
   return {
     text: [
       failure.code === null
@@ -319,7 +331,7 @@ export function endOf(
       .filter(Boolean)
       .join(" "),
     sources: joinSources([reason.sources, done.sources]),
-    hasCards: done.hasCards,
+    stated: done.stated,
   };
 }
 
@@ -328,14 +340,14 @@ const withEnds = (
   database: Database,
   entries: readonly Entry[],
   turns: readonly SharedTurn[],
-  tell = fullEnd,
+  tell: TellEnd,
 ) => entries.map((entry, index) => withEnd(database, entry, turns[index]!.event.taskId, tell));
 
 function withEnd(
   database: Database,
   entry: Entry,
   taskId: string | null | undefined,
-  tell: typeof fullEnd,
+  tell: TellEnd,
 ): Entry {
   const state = [STATE_NOTES.failed, STATE_NOTES.stopped].find((note) =>
     entry.note.startsWith(note),
@@ -351,26 +363,41 @@ function withEnd(
       ORDER BY sequence DESC LIMIT 1
     `)
     .get(entry.sessionId, taskId!)!;
-  const { text, sources } = tell(database, entry, failure);
+  const { text, sources, stated } = tell(database, entry, failure);
   return {
     ...entry,
+    ...(stated && { stated }),
     note: ` (${text})${entry.note.slice(state.length)}`,
     sources: lentSources(sources),
   };
 }
 
-/** All that is known of the end of a request, for a thread in another session. */
-function fullEnd(
+type TellEnd = (
   database: Database,
-  { sessionId }: Entry,
+  entry: Entry,
   failure: Failure,
-): { text: string; sources: Sources } {
-  const { text, sources } = endOf(database, sessionId, failure, true);
-  const how = wasSent(failure)
-    ? failure.code !== null && "This request failed."
-    : "This request failed and never reached you.";
-  return { text: [how, text].filter(Boolean).join(" "), sources };
-}
+) => { text: string; sources: Sources; stated?: readonly string[] };
+
+/** The cards that wait for the owner now, for the workers of a task. */
+export type WaitingCards = (sessionId: string, taskId: string) => readonly OwnerCard[];
+
+/** All that is known of the end of a request, for a thread in another session. */
+const fullEnd =
+  (waitingCards?: WaitingCards): TellEnd =>
+  (database, { sessionId }, failure) => {
+    const { text, sources, stated } = endOf(
+      database,
+      sessionId,
+      failure,
+      true,
+      undefined,
+      waitingCards,
+    );
+    const how = wasSent(failure)
+      ? failure.code !== null && "This request failed."
+      : "This request failed and never reached you.";
+    return { text: [how, text].filter(Boolean).join(" "), sources, stated };
+  };
 
 export const isShared = (database: Database) =>
   isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden));
@@ -382,10 +409,10 @@ type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "task
 };
 /**
  * What a thread may have to hear of again, however old it is by then. A request without an end may
- * still fail or be cancelled, and more can be done for one that failed while a worker is still at
- * it. A turn of a call that is kept out, or a reply that is not shown, may only be waiting for the
- * verdict that it was not about a screen. Those are `open`. The ones in `told` can be told now, and
- * all others never will be.
+ * still fail or be cancelled. A turn of a call that is kept out, or a reply that is not shown, may
+ * only be waiting for the verdict that it was not about a screen. Those are `open`. The ones in
+ * `told` can be told now, and all others never will be. A request that failed while a worker is still
+ * at it is both, because more can be done for it.
  */
 function sortWatched(
   database: Database,
@@ -414,10 +441,10 @@ function sortWatched(
     const isRequest = event.type === "TaskAccepted" && event.taskId;
     if (!event.isShared && (isRequest || !event.isPending)) continue;
     const state = isRequest && requestState(database, sessionId, event.taskId!);
-    const isOpen = state
-      ? state === "open" || (event.isWorkedOn && (state === "failed" || state === "stopped"))
-      : !event.isShared || isHidden(event);
-    sorted[isOpen ? "open" : "told"].push(event.sequence);
+    const isOpen = state ? state === "open" : !event.isShared || isHidden(event);
+    if (!isOpen) sorted.told.push(event.sequence);
+    if (isOpen || (event.isWorkedOn && (state === "failed" || state === "stopped")))
+      sorted.open.push(event.sequence);
   }
   return sorted;
 }
@@ -545,10 +572,22 @@ export function beginning(text: string, limit: number, at: string, more: SaysMor
   const start = new TextDecoder().decode(Buffer.from(text).subarray(0, limit), { stream: true });
   return { text: `${start}…`, more: more(text.length - start.length, handleOf(at, at)) };
 }
+/** Without a record of what was done, a note is only a few fixed sentences. They are never cut. */
+const SHORT_NOTE_BYTES = 600;
 /** A message that is too long keeps its beginning, and says what is missing and how to read it. */
 function shorten(entry: Entry, limit: number, says: SaysMore) {
-  const { text, more } = beginning(entry.text, limit, entry.at, says);
-  return more ? { ...entry, text: `${text} (${more})` } : entry;
+  const cut = (whole: string, room: number) => {
+    const { text, more } = beginning(whole, room, entry.at, says);
+    return more ? `${text} (${more})` : text;
+  };
+  const size = bytes(entry.note);
+  if (size <= SHORT_NOTE_BYTES) return { ...entry, text: cut(entry.text, limit) };
+  const room = Math.max(SHORT_NOTE_BYTES, limit / 2, limit - bytes(entry.text));
+  return {
+    ...entry,
+    text: cut(entry.text, Math.max(limit / 2, limit - size)),
+    note: size > room ? `${cut(entry.note, room)})` : entry.note,
+  };
 }
 /** The thread has the whole message, so its beginning tells which one is meant. */
 const REMINDER_BYTES = 300;
@@ -626,6 +665,7 @@ const spanning = (a: Stretch, b: Stretch): Stretch => ({
   to: a.to > b.to ? a.to : b.to,
 });
 
+const hashOf = (note: string) => Bun.hash(note).toString(36);
 const sizeOf = ({ text, note }: Entry) => bytes(text) + bytes(note);
 
 /** Collects messages and keeps the newest that fit. */
@@ -752,6 +792,7 @@ export type SaidReader = {
   timeZone?: string | undefined;
   /** Gives the times to the second, to compare them with what else the prompt tells. */
   withSeconds?: boolean | undefined;
+  waitingCards?: WaitingCards | undefined;
 };
 
 /** Marks only these words, which the prompt itself says are missing. They can still be told later. */
@@ -760,7 +801,11 @@ const heardSigned = (signed: readonly number[]): Heard => ({
   open: [...signed],
 });
 /** For a prompt that has such a sign and tells nothing of what was said elsewhere. */
-export const signedOnly = (sessionId: string, signed: readonly number[]): LateBackground => ({
+export const signedOnly = (
+  sessionId: string,
+  signed: readonly number[],
+): LateBackground & { stated: readonly string[] } => ({
+  stated: [],
   text: "",
   sources: [],
   told: { said: { [sessionId]: heardSigned(signed) } } satisfies SaidMark,
@@ -771,7 +816,7 @@ export const signedOnly = (sessionId: string, signed: readonly number[]): LateBa
  * What was said outside this thread since it was last told, for the prompt that is about to be
  * admitted: the messages of the other legs, and what was spoken in its own. Everything is read in
  * one step without waiting, and what is lent is recorded, so nothing of it may be kept for later.
- * Undefined if there is nothing to tell.
+ * Undefined if there is nothing to tell. `stated` are the approvals that it tells of.
  */
 export function readSaidElsewhere(
   database: Database,
@@ -784,9 +829,10 @@ export function readSaidElsewhere(
     toldBeside,
     timeZone,
     withSeconds,
+    waitingCards,
   }: SaidReader,
   told: readonly unknown[],
-): LateBackground | undefined {
+): (LateBackground & { stated: readonly string[] }) | undefined {
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return;
   const heard = readMarks(told);
@@ -804,7 +850,7 @@ export function readSaidElsewhere(
       if (signed.length > 0) said[sessionId] = heardSigned(signed);
       continue;
     }
-    const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
+    const { spans: known = [], open = new Set<number>(), ends } = heard.get(sessionId) ?? {};
     const gaps = gapsBetween(known, leg);
     const watched = sortWatched(
       database,
@@ -814,17 +860,19 @@ export function readSaidElsewhere(
     );
     for (const sequence of watched.open) open.delete(sequence);
     const settled = [...open];
-    if (gaps.length === 0 && settled.length === 0) continue;
+    if (gaps.length === 0 && settled.length === 0 && watched.told.length === 0) continue;
     // What is left out stays a gap for the next prompt.
     const left = isOwn ? unsigned.map((sequence): Span => [sequence - 1, sequence]) : [];
     const spans = left.length > 0 ? gapsBetween([...known, ...left], leg) : [...gaps];
-    const unsettled = spans.flatMap(
-      (span) =>
-        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span).open,
+    const inSpans = spans.map((span) =>
+      sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span),
     );
+    const unsettled = inSpans.flatMap((sorted) => sorted.open);
+    const endsNow: Record<string, string> = {};
     said[sessionId] = {
       spans,
-      ...(unsettled.length > 0 && { open: unsettled }),
+      open: unsettled,
+      ends: endsNow,
       ...(settled.length > 0 && { settled }),
     };
     if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
@@ -832,8 +880,22 @@ export function readSaidElsewhere(
     const read = (turns: SharedTurn[]) => {
       const entries = toEntries(database, leg, turns, isOwn, notRepeated);
       // The thread that had the request is told of its end by `failed-requests.ts`.
-      return isOwn ? entries : withEnds(database, entries, turns);
+      return isOwn ? entries : withEnds(database, entries, turns, fullEnd(waitingCards));
     };
+    const readOne = (sequence: number, withTyped = true) => {
+      const { turns } = readSharedTurns(database, sessionId, {
+        sequences: [sequence],
+        spoken: withTyped ? undefined : true,
+      });
+      const [entry] = read(turns);
+      const { type, taskId } = turns[0]?.event ?? {};
+      // The answer to a request is a message of its own, so only another end of it is news.
+      return { entry: entry?.note || type !== "TaskAccepted" ? entry : undefined, taskId };
+    };
+    // Whole, and also of what is left out below, or only the shortening would look like news.
+    for (const sequence of inSpans.flatMap((sorted) => sorted.told))
+      if (unsettled.includes(sequence))
+        endsNow[sequence] = hashOf(readOne(sequence).entry?.note ?? "");
     for (const gap of gaps)
       newest.add(
         read(newest.read(leg, gap, isOwn || undefined)).map((entry) =>
@@ -847,20 +909,20 @@ export function readSaidElsewhere(
     for (const sequence of requests)
       if (!again.has(sequence) && !toldBeside?.has(sequence)) again.set(sequence, true);
     const inThread = requests.length > 0 ? requestsInThread(database, sessionId) : undefined;
-    for (const [sequence, withTyped] of again)
-      for (const turn of readSharedTurns(database, sessionId, {
-        sequences: [sequence],
-        spoken: withTyped ? undefined : true,
-      }).turns) {
-        const [entry] = read([turn]);
-        // The answer to a request is a message of its own, so only another end of it is news.
-        if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
-        if (isOwn && !entry.isSpoken) entry.place = "Typed in this thread";
-        const isHere = isOwn && !entry.isSpoken && inThread?.has(turn.event.taskId ?? "");
-        late.push(isHere ? shorten(entry, REMINDER_BYTES, moreHere) : entry);
-        // The prompt that covered it before may never have arrived, and then it is not told twice.
-        spans.push([sequence - 1, sequence]);
+    for (const [sequence, withTyped] of again) {
+      const { entry, taskId } = readOne(sequence, withTyped);
+      if (!entry || ends?.[sequence] === hashOf(entry.note)) continue;
+      // Should the prompt that told it before be cut, this one still says that it is open.
+      if (watched.open.includes(sequence)) {
+        unsettled.push(sequence);
+        endsNow[sequence] = hashOf(entry.note);
       }
+      if (isOwn && !entry.isSpoken) entry.place = "Typed in this thread";
+      const isHere = isOwn && !entry.isSpoken && inThread?.has(taskId ?? "");
+      late.push(isHere ? shorten(entry, REMINDER_BYTES, moreHere) : entry);
+      // The prompt that covered it before may never have arrived, and then it is not told twice.
+      spans.push([sequence - 1, sequence]);
+    }
   }
 
   const { omitted } = newest;
@@ -871,7 +933,7 @@ export function readSaidElsewhere(
   ].toSorted(byTime);
   if (entries.length === 0) {
     if (isIdle) return;
-    return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [] };
+    return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], stated: [] };
   }
 
   const times = { from: entries[0]!.at, to: entries.at(-1)!.at };
@@ -924,6 +986,7 @@ export function readSaidElsewhere(
         ? (["transcript"] as const)
         : []),
     ],
+    stated: entries.flatMap(({ stated }) => stated ?? []),
   };
 }
 
@@ -977,11 +1040,14 @@ const TYPED_TEXTS = {
 
 /** The end of a request in the few words that a call has room for, with what was done by then. */
 const shortEnd =
-  (locale: keyof typeof TYPED_TEXTS, allowOutside: boolean): typeof fullEnd =>
+  (locale: keyof typeof TYPED_TEXTS, allowOutside: boolean, waitingCards?: WaitingCards): TellEnd =>
   (database, { sessionId, at }, failure) => {
     const texts = TYPED_TEXTS[locale];
     if (!wasSent(failure)) return { text: texts.neverSent, sources: [] };
-    const done = workOnRecord(database, sessionId, failure.taskId, { allowOutside });
+    const done = workOnRecord(database, sessionId, failure.taskId, {
+      allowOutside,
+      waiting: waitingCards?.(sessionId, failure.taskId),
+    });
     const { text, more } = beginning(done.text, TYPED_MESSAGE_BYTES, at, texts.more);
     const rest = more ? `(${more})` : texts.details(handleOf(at, at));
     return { text: [texts.ended, text, rest].filter(Boolean).join(" "), sources: done.sources };
@@ -1015,11 +1081,13 @@ export function readTypedElsewhere(
     locale = "en",
     timeZone,
     allowOutside,
+    waitingCards,
   }: {
     sessionId: string;
     locale?: keyof typeof TYPED_TEXTS;
     timeZone?: string | undefined;
     allowOutside: boolean;
+    waitingCards?: WaitingCards;
   },
 ): TypedElsewhere | undefined {
   const conversationId = conversationOf(database, callerId);
@@ -1036,7 +1104,7 @@ export function readTypedElsewhere(
         database,
         toEntries(database, leg, turns, false, () => texts.notRepeated),
         turns,
-        shortEnd(locale, allowOutside),
+        shortEnd(locale, allowOutside, waitingCards),
       )
         // What she wrote for another call is in its recap.
         .filter(({ isSpoken }) => !isSpoken)
@@ -1065,12 +1133,71 @@ export function readTypedElsewhere(
 }
 
 /**
+ * What one prompt told a thread of the owner's other devices: the state of each card that they had
+ * approved there, and the tasks whose check was stopped. It stands beside a `SaidMark`.
+ */
+const heardElsewhereSchema = z.object({
+  cards: z.record(z.string(), z.string()),
+  checks: z.array(z.string()),
+});
+export type HeardElsewhere = z.infer<typeof heardElsewhereSchema>;
+
+/** The latest that a thread was told of each. */
+export function readHeardElsewhere(marks: readonly unknown[]): HeardElsewhere {
+  const heard: HeardElsewhere = { cards: {}, checks: [] };
+  for (const mark of marks) {
+    const { cards, checks = [] } = heardElsewhereSchema.safeParse(mark).data ?? {};
+    Object.assign(heard.cards, cards);
+    heard.checks.push(...checks);
+  }
+  return heard;
+}
+
+/**
+ * Which approvals on the owner's other devices one prompt lists, of these from the oldest on: each
+ * one whose outcome nobody knows and, beside those, the newest of the others that fit. `left` says
+ * what is not listed.
+ */
+export function listApprovals<
+  Card extends { sessionId: string; taskId: string; at: number; text: string; isKnown: boolean },
+>(database: Database, cards: readonly Card[]): { listed: readonly Card[]; left?: string } {
+  let room = SAID_BYTES;
+  for (const { text, isKnown } of cards) if (!isKnown) room -= bytes(text);
+  // Once one does not fit, no older one does.
+  const left = new Set(
+    cards.toReversed().filter(({ text, isKnown }) => isKnown && (room -= bytes(text)) < 0),
+  );
+  if (left.size === 0) return { listed: cards };
+  const approved = [...left].map(({ sessionId, taskId, at }) => ({
+    sessionId,
+    taskId,
+    at: new Date(at).toISOString(),
+  }));
+  const [from, to] = [approved.at(-1)!.at, approved[0]!.at];
+  // What was written about one is from before it was approved, beginning with the request.
+  const { askedAt } = database
+    .query<{ askedAt: string }, [string]>(`
+      SELECT min(coalesce((
+        SELECT max(e.created_at) FROM session_events e INDEXED BY session_events_task_projection
+        WHERE e.session_id = card.value ->> '$.sessionId' AND e.event_type = 'TaskAccepted'
+          AND ${EVENT_TASK("e")} = card.value ->> '$.taskId'
+          AND e.created_at <= card.value ->> '$.at'
+      ), card.value ->> '$.at')) AS askedAt FROM json_each(?) card
+    `)
+    .get(JSON.stringify(approved))!;
+  return {
+    listed: cards.filter((card) => !left.has(card)),
+    left: `Older approvals that are not listed here: ${left.size}, from ${from} to ${to}, all with a known outcome. You are not told of them again. With ${handleOf(askedAt, to)}, peek_context opens what was written and said on the owner's other devices from the first of these requests on.`,
+  };
+}
+
+/**
  * Which requests the thread of a session was sent after a time and still has word for word. One that
  * was admitted can still have been cleared while it waited for its run, so only the message itself
  * counts, or its place in the record of a recovery. A compaction can have taken what was sent before
  * it.
  */
-function requestsInThread(database: Database, sessionId: string, since = "") {
+export function requestsInThread(database: Database, sessionId: string, since = "") {
   const found = new Set<string>();
   if (!tableExists(database, "brain_transcript_entries")) return found;
   const records = database
@@ -1149,12 +1276,12 @@ export function readTypedSince(database: Database, readerId: string, since: stri
 export function joinLate(...parts: (LateBackground | undefined)[]): LateBackground | undefined {
   const found = parts.filter((part) => part !== undefined);
   if (found.length < 2) return found[0];
-  const told = found.flatMap((part) => part.told ?? []);
+  // Each reader notes what it told under a name of its own.
+  const told = found.flatMap((part) => (part.told === undefined ? [] : [part.told as object]));
   const kept = found.flatMap((part) => part.kept || []).join("\n\n");
   return {
     text: found.flatMap(({ text }) => text || []).join("\n\n"),
     sources: joinSources(found.map(({ sources }) => sources)),
-    // Each reader finds its own in it.
     ...(told.length > 0 && { told: Object.assign({}, ...told) as unknown }),
     ...(kept && { kept }),
     untrusted: [...new Set(found.flatMap(({ untrusted = ["background"] }) => untrusted))],
@@ -1183,6 +1310,37 @@ function requestsToldAgain(database: Database, sessionId: string): number[] {
   for (const { eventId, sequence, hiddenAfter } of turns)
     if (hiddenAfter.length > 0 && voiceTurnLeg(eventId) === undefined) found.push(sequence);
   return found;
+}
+
+/**
+ * The requests typed in a session that ended without an answer and that its own thread does not
+ * have, or no longer. It is told of their ends with their words, or the beginning of them. What the
+ * owner cancelled is not among them, as in `readFailedRequests`.
+ */
+function failedOutsideThread(database: Database, sessionId: string): number[] {
+  const inThread = requestsInThread(database, sessionId);
+  return database
+    .query<Pick<Failure, "taskId" | "code"> & { sequence: number }, [string]>(`
+      SELECT DISTINCT e.sequence, ${EVENT_TASK("e")} AS taskId,
+        ended.envelope_json ->> '$.payload.code' AS code
+      FROM session_events ended INDEXED BY session_events_type
+      JOIN session_events e INDEXED BY session_events_task_projection
+        ON e.session_id = ended.session_id AND e.event_type = 'TaskAccepted'
+          AND ${EVENT_TASK("e")} = ${EVENT_TASK("ended")}
+      WHERE ended.session_id = ? AND (ended.event_type = 'TaskFailed' OR ${STOPPED("ended")})
+        AND NOT ${CANCELLED_BY_OWNER("ended")}
+    `)
+    .all(sessionId)
+    .flatMap(({ sequence, taskId, code }) =>
+      wasSent({ code }) && inThread.has(taskId) ? [] : sequence,
+    );
+}
+
+/** Which of these messages of a session `openSaid` may open for its own thread. */
+export function openableOwn(database: Database, sessionId: string, sequences: Iterable<number>) {
+  if (conversationOf(database, sessionId) === undefined) return new Set<number>();
+  const { turns } = readSharedTurns(database, sessionId, { sequences });
+  return new Set(turns.map(({ event }) => event.sequence));
 }
 
 /** Opens a handle from the text above, for a thread that asks. Undefined if there is nothing. */
@@ -1216,7 +1374,7 @@ export function openSaid(
     WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
-      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${NEVER_ARRIVED("e")}
+      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*'
         OR e.sequence IN (SELECT value FROM json_each(?)))
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}
@@ -1233,12 +1391,15 @@ export function openSaid(
   let position: [string, string, number] = goesOnFrom
     ? [to, goesOnFrom, Number.parseInt(sequence!, 36)]
     : [to, LAST_ID, 0];
-  const toldAgain = JSON.stringify(requestsToldAgain(database, readerId));
+  const ownRequests = JSON.stringify([
+    ...requestsToldAgain(database, readerId),
+    ...failedOutsideThread(database, readerId),
+  ]);
   let entries: Entry[] = [];
   let isMore = true;
   // Some events show no message.
   while (isMore && entries.length === 0) {
-    const events = query.all(from, ...position, conversationId, readerId, toldAgain);
+    const events = query.all(from, ...position, conversationId, readerId, ownRequests);
     isMore = events.length > HANDLE_EVENTS;
     const page = events.slice(0, HANDLE_EVENTS);
     const oldest = page.at(-1);
@@ -1250,7 +1411,12 @@ export function openSaid(
         event.sessionId === sessionId ? event.sequence : [],
       );
       const { turns } = readSharedTurns(database, sessionId, { sequences });
-      return withEnds(database, toEntries(database, leg, turns, sessionId === readerId), turns);
+      return withEnds(
+        database,
+        toEntries(database, leg, turns, sessionId === readerId),
+        turns,
+        fullEnd(),
+      );
     });
   }
   if (entries.length === 0) return;

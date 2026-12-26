@@ -1,14 +1,18 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
+  joinSources,
+  type Sources,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
+import { outsideSources } from "@overseer/brain-operator";
 import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
-  type PublicWebBinding,
+  isTypedIn,
+  WebAddresses,
 } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
@@ -17,6 +21,7 @@ import {
   assistantSceneRequest,
   sceneHostTool,
   authorizeSceneTools,
+  SCENE_PLUGIN,
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
@@ -87,6 +92,7 @@ import {
   type selectWindow,
 } from "./sky-cua-observation.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
+import { haveWorkersWritten } from "./work-on-record.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -132,13 +138,7 @@ import {
 } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
 import type { ActionDetails } from "./action-review.ts";
-import {
-  createDeviceActions,
-  deviceTools,
-  type CallMotion,
-  type IntentCandidate,
-  type PhoneResult,
-} from "./device-tools.ts";
+import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
   handleBtwHttpRequest,
@@ -176,6 +176,7 @@ import type {
 } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
   operatorAvailabilitySchema,
   type OperatorAvailability,
@@ -188,6 +189,7 @@ import {
   brainSubagentToolNames,
   REQUEST_OVER,
   SEND_INPUT_TOOL_NAME,
+  LIST_PLUGINS_TOOL_NAME,
   SPAWN_AGENT_TOOL_NAME,
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
@@ -213,6 +215,7 @@ import {
 } from "./onepassword-secrets.ts";
 import {
   PluginApprovals,
+  type CardOnCall,
   type MessageApprovalScreen,
   type PluginApprovalChange,
   type PluginApprovalScreen,
@@ -222,13 +225,13 @@ import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
   isDaemonApprovalId,
-  notifyDaemonToolApprovalsChanged,
+  watchRemovalReceipt,
   type DaemonToolOwner,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import { DaemonDrafts, notifyDaemonDraftsChanged, type DraftTransport } from "./daemon-drafts.ts";
 import { DaemonReminderMoves, DaemonReminderPauses } from "./daemon-reminder-pauses.ts";
-import { DaemonReminderCreates, createReminderTool } from "./daemon-reminder-creates.ts";
+import { reminderCreateReceipt } from "./daemon-reminder-creates.ts";
 import {
   combineOperatorToolBindings,
   externalPhoneToolPolicy,
@@ -244,8 +247,7 @@ import {
 } from "./daemon-tool-policy.ts";
 import type { callWeatherData } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
-import { bindBrainLearningTools } from "./learning/brain-learning-tools.ts";
-import type { BrainReviewResult } from "./learning/native-review.ts";
+import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
   findProceduresToolName,
   readProcedureToolName,
@@ -280,7 +282,6 @@ import {
   settingsCapabilitiesSchema,
   voicePreviewRequestSchema,
   operatorModelChoiceSchema,
-  sessionModelUpdateSchema,
   cameraSettingsUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
@@ -330,11 +331,9 @@ import {
   type DraftCardControlMessage,
   type PluginsChangedControlMessage,
   type ReminderPauseControlMessage,
-  type ReminderCreateControlMessage,
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
   type SessionModel,
-  type SessionModelUpdate,
   type PhoneCallDirection,
   type PhoneAuthState,
   type SessionPlanControlMessage,
@@ -367,7 +366,7 @@ import {
   type RetiredCardKind,
 } from "./card-answers.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
-import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
+import { answeredCard, type CardListener, OwnerCards, withoutRepeats } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -380,12 +379,11 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { pluginSources } from "./source-labels.ts";
+import { areOwners, arePublic, pluginSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
   type PhoneCallToolEvent,
-  sendDtmfToolName,
 } from "./phone-call-tools.ts";
 import {
   bindVoiceCallTools,
@@ -394,6 +392,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
@@ -457,6 +456,7 @@ type SocketData = {
   chatApprovalCards?: boolean;
   /** It shows a summary of any length. Others refuse a card whose summary is not short. */
   longApprovalCards?: boolean;
+  chatRepeatWarnings?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
   draftCards?: boolean;
@@ -535,7 +535,24 @@ export type OpenAiCallEndRequest = {
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
 
-function isUntrustedToolResult(value: unknown): boolean {
+/** The tools that open an address that she gives. */
+const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
+/** Tools that only tell of the owner's own setup, or that they did their job. */
+const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
+/**
+ * What these give back is as somebody wrote it, so she did not put together an address in it. A
+ * script or a worker, also one that read a mail or a chat, writes its answer itself.
+ */
+const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
+/** What the owner keeps with Overseer itself. No label tells of it, because it is not from outside. */
+const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_followup"]);
+const OWN: Sources = [{ kind: "session" }];
+const HER_ADDRESS =
+  "Nothing was opened. This request has read something private of the owner's, and you put this address together yourself, so it could carry that away. Use an address as it was given: by the owner, a search, an opened page or what you read. If you have none, search for the page. If you read only their calendar, notes, reminders or memories, you may also add to the end of a page that a search led to or that they named, such as a date. Otherwise open the page as it was given and tell the owner what to choose there. For a place or a route use open_map.";
+const LINK_IN_OWN_CHECK =
+  "Nothing was opened. The owner has said nothing since the last reply, and opening a link can confirm or cancel something. Until they speak, only a page that a search found or that they named is opened. Search for it, or tell them about it and open it when they ask.";
+
+function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
   return (
     value !== null &&
     typeof value === "object" &&
@@ -543,7 +560,7 @@ function isUntrustedToolResult(value: unknown): boolean {
   );
 }
 
-function isDeniedToolResult(value: unknown): boolean {
+export function isDeniedToolResult(value: unknown): boolean {
   return (
     value !== null && typeof value === "object" && (value as { kind?: unknown }).kind === "denied"
   );
@@ -702,6 +719,12 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
+  /** Hears what a tool has verifiably saved, changed or removed, while its request goes on. */
+  onWorkDone?: (done: WorkDone) => void;
+  /** Such cards wait, and another device may show them or no longer show them by now. */
+  onCardsMoved?: (waiting: readonly PluginApprovalChange[]) => void;
+  /** How far word of such a card has got on the call that is up. */
+  cardOnCall?: CardOnCall;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
   onApprovalScreen?: (sessionId: string) => void;
   /** The sessions with a call that is up, starting or reconnecting. */
@@ -730,8 +753,11 @@ export type ControlServiceOptions = {
   stateDirectory?: string;
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
-  /** A fresh reader per direct owner request, including all its continuations. */
-  ownerWeb?: (voiceSessionId?: string) => PublicWebBinding;
+  /**
+   * A fresh reader per direct owner request, including all its continuations. It keeps the addresses
+   * that the public web gave for the requests after it.
+   */
+  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -794,6 +820,8 @@ export type ControlServiceOptions = {
   decide?: CommandHandler;
   /** The events that hold a request the owner typed for its turn, or undefined to run it now. */
   holdTask?: (command: CommandEnvelope) => readonly EventDraft[] | undefined;
+  /** Tells where the voice said something on the call that is up which nobody else is shown. */
+  lastHiddenReply?: (sessionId: string) => { hiddenBefore?: string } | undefined;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
   /** An app closed its connection. */
@@ -816,7 +844,7 @@ export type ControlServiceOptions = {
   /** Passive tool reads must never trigger the background refresh used by /health. */
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
-  threadModel?: (sessionId: string, choice?: SessionModelUpdate) => Promise<SessionModel>;
+  threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
@@ -901,7 +929,12 @@ export type ControlServiceOptions = {
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
   onSnapshotCleared?: (
     sessionId: string,
-    options?: { preserveArm?: boolean; minClientGeneration?: number },
+    options?: {
+      preserveArm?: boolean;
+      minClientGeneration?: number;
+      /** A newer capture was uploaded, and nobody cleared anything. */
+      isReplaced?: boolean;
+    },
   ) => void;
   t3Watcher?: T3ThreadWatcher;
   watchRules?: WatchRulesBroker;
@@ -947,7 +980,7 @@ const ANSWERED_BY = {
   move: "reminderMoveCards",
   coding: "codingApprovalCards",
   plugin: "pluginApprovalCards",
-  action: "actionApprovalCards",
+  watch: "actionApprovalCards",
 } as const satisfies Record<CardAnswer["kind"], keyof SocketData>;
 /** After these a card can be open, or no longer be. */
 const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
@@ -1615,10 +1648,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     throw error;
   }
   const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
-  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval);
+  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval, options.cardOnCall);
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
-  const reminderCreates = new DaemonReminderCreates(ledger);
   const reminderMoves = new DaemonReminderMoves(ledger);
   const reports =
     options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
@@ -2154,17 +2186,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   function approvalScreen(
     socket: ServerWebSocket<SocketData> | undefined,
-    owner: DaemonToolScope,
     active: DaemonToolScope | undefined,
     shown: ShownCall,
   ): PluginApprovalScreen {
     if (socket && !socket.data.pluginApprovalCards) return "no_screen";
     if (socket && !showsCall(socket.data, shown) && !anyShowsCards(isLongSummary(shown)))
       return "outdated_app";
-    const taken =
-      (active && codingApprovals.currentCard(active)) ||
-      daemonTools.currentCard(owner, active)?.state === "pending";
-    if (taken) return "busy";
+    if (active && codingApprovals.currentCard(active)) return "busy";
     return socket ? "ready" : "no_screen";
   }
 
@@ -2192,7 +2220,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** The connection of a device that shows them, while it is the current one of its session. */
   function cardListener(socket: ServerWebSocket<SocketData>): CardListener | undefined {
-    const { sessionId, epoch, conversationCards, longApprovalCards } = socket.data;
+    const { sessionId, epoch, conversationCards, longApprovalCards, chatRepeatWarnings } =
+      socket.data;
     if (
       !conversationCards ||
       !sessionId ||
@@ -2206,6 +2235,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       sessionId,
       connection: socket,
       showsLongCards: longApprovalCards === true,
+      showsRepeats: chatRepeatWarnings === true,
       send: (message) => void socket.send(message),
     };
   }
@@ -2226,9 +2256,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const kept = {
       coding: { kind: "action", card: scope && codingApprovals.currentCard(scope) },
       plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
-      action: { kind: "action", card: daemonTools.currentCard(owner, scope) },
       draft: { kind: "draft", card: drafts.currentCard(owner, scope) },
-      create: { kind: "reminder.create", card: reminderCreates.currentCard(owner, scope) },
     } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
     const daemonCards = Object.values(kept).flatMap(({ kind, card }) => {
       if (card?.state !== "pending") return [];
@@ -2273,13 +2301,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
   }
+  const showsTask = (sessionId: string, taskId: string) =>
+    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
   const phonesToWake = () =>
     options.phoneInboxPush ? alertedPhones().filter(({ token }) => token) : [];
   const cardAlerts = new CardAlerts({
     ledger,
     read: openCards,
-    isShared: ({ sessionId, taskId }) =>
-      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === true,
+    isShared: ({ sessionId, taskId }) => showsTask(sessionId, taskId) === true,
     isOnOlderApp(sessionId) {
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
@@ -2297,11 +2326,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const answerCard = createCardAnswers({
     drafts,
     pauses: reminderPauses,
-    creates: reminderCreates,
+    createReceipt: (command, owner) => reminderCreateReceipt(ledger, command, owner),
     moves: reminderMoves,
     coding: codingApprovals,
     plugins: pluginApprovals,
-    actions: daemonTools,
+    watchReceipt: (command, owner) => watchRemovalReceipt(ledger, command, owner),
     onReminder: () => reminders.changed(),
   });
   function answerOperator(command: CommandEnvelope, data: SocketData) {
@@ -2408,15 +2437,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       actionApprovalCards,
       draftCards,
       reminderPauseCards,
-      reminderCreateCards,
       reminderMoveCards,
     } = socket.data;
     if (
-      (!actionApprovalCards &&
-        !draftCards &&
-        !reminderPauseCards &&
-        !reminderCreateCards &&
-        !reminderMoveCards) ||
+      (!actionApprovalCards && !draftCards && !reminderPauseCards && !reminderMoveCards) ||
       !sessionId ||
       !epoch ||
       socket.readyState !== 1
@@ -2428,7 +2452,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (actionApprovalCards) {
         const card =
           socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
-        const plugin = card && withKnownPreviews(card, socket.data.approvalFilePreviews);
+        const plugin =
+          card &&
+          withKnownPreviews(
+            socket.data.chatRepeatWarnings ? card : withoutRepeats(card),
+            socket.data.approvalFilePreviews,
+          );
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -2436,9 +2465,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           approval:
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
-              : undefined) ??
-            (plugin && showsCall(socket.data, plugin.args) ? plugin : undefined) ??
-            (owner ? daemonTools.currentCard(owner, scope) : null),
+              : undefined) ?? (plugin && showsCall(socket.data, plugin.args) ? plugin : null),
         };
         socket.send(JSON.stringify(message));
       }
@@ -2457,15 +2484,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           sessionId,
           connectionEpoch: epoch,
           pause: owner ? reminderPauses.currentCard(owner, scope) : null,
-        };
-        socket.send(JSON.stringify(message));
-      }
-      if (reminderCreateCards) {
-        const message: ReminderCreateControlMessage = {
-          type: "reminder.create",
-          sessionId,
-          connectionEpoch: epoch,
-          create: owner ? reminderCreates.currentCard(owner, scope) : null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -2496,8 +2514,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   ) {
     const effectiveTrustTier: TrustTier =
       trustTier ?? (options.isPhoneCallSession?.(sessionId) === true ? "external_phone" : "owner");
-    const ownerShowsActions = () => cardsReachOwner(sessionId, dispatchId, "actionApprovalCards");
-    const binding = daemonTools.bind(
+    return daemonTools.bind(
       trigger,
       resolveCurrentScope ??
         (() => {
@@ -2507,18 +2524,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       expectedScope,
       effectiveTrustTier,
     );
-    return {
-      tools: ownerShowsActions()
-        ? binding.tools
-        : binding.tools.filter(({ name }) => name !== "remove_watch_rule"),
-      invoke(name: string, args: unknown) {
-        if (name === "remove_watch_rule" && !ownerShowsActions())
-          return { kind: "denied", reason: "The owner cannot review this action" } as const;
-        const result = binding.invoke(name, args);
-        if (name === "remove_watch_rule") cardsChanged(sessionId);
-        return result;
-      },
-    };
   }
   function connectedCallDevice(sessionId: string, epoch: number) {
     for (const data of clients.values()) {
@@ -2661,7 +2666,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
 
   const notifyDecisionWaiters = () => {
-    notifyDaemonToolApprovalsChanged(ledger.database);
     notifyDaemonDraftsChanged(ledger.database);
   };
 
@@ -2685,6 +2689,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const holders = new Map<string, string>();
   /** What the app of each device has said that it can do. Unknown after a restart. */
   const deviceSupport = new Map<string, "none" | "actions" | "intents">();
+  /** What the public web gave in the current thread of each session. Unknown after a restart. */
+  const webAddressesBySession = new Map<string, { generation: number; addresses: WebAddresses }>();
+  function webAddressesOf(sessionId: string, generation: number): WebAddresses {
+    const known = webAddressesBySession.get(sessionId);
+    if (known?.generation === generation) return known.addresses;
+    const addresses = new WebAddresses();
+    webAddressesBySession.set(sessionId, { generation, addresses });
+    return addresses;
+  }
   /** Refuses a connection that would take a session from an app that is still using it. */
   function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
     if (socket.data.principal.kind !== "admin") return;
@@ -2734,9 +2747,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
           };
         }
       },
-      tellCards: (sessionIds) => ownerCards?.tell(sessionIds),
+      tellCards(sessionIds) {
+        ownerCards?.tell(sessionIds);
+        options.onCardsMoved?.(pluginApprovals.waitingIn(sessionIds));
+      },
       onError: options.onError,
     });
+
+  /** Tells the apps on a session what went wrong with a command that they were told is accepted. */
+  const reportCommandError = (
+    sessionId: string,
+    commandId: string,
+    error: { code: string; message: string },
+  ) => {
+    for (const [socket, data] of clients) {
+      if (data.sessionId !== sessionId || (socket as any).readyState !== 1) continue;
+      try {
+        (socket as any).send(JSON.stringify({ type: "error", commandId, error }));
+      } catch {
+        /* closed concurrently */
+      }
+    }
+  };
 
   const publish = (event: EventEnvelope) => {
     note("session.event", { session: event.sessionId, event });
@@ -3434,7 +3466,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            (shown) => approvalScreen(socket, scope, daemonToolScope(sessionId, socket), shown),
+            (shown) => approvalScreen(socket, daemonToolScope(sessionId, socket), shown),
             () => {
               sendApprovalCards(socket);
               options.workGraph?.markDirty(sessionId);
@@ -3608,6 +3640,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 options.onSnapshotCleared?.(sessionId, {
                   preserveArm: true,
                   minClientGeneration: clientGen,
+                  isReplaced: true,
                 });
               }
             },
@@ -3727,11 +3760,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "T3 thread awareness is unavailable", 503);
         try {
           const limit = Number(url.searchParams.get("limit") ?? 20);
-          return json({
-            threads: await options.t3Watcher.listAvailableThreads(
-              Number.isFinite(limit) ? limit : 20,
-            ),
-          });
+          return json(
+            await options.t3Watcher.listAvailableThreads(Number.isFinite(limit) ? limit : 20),
+          );
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
@@ -3804,12 +3835,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ? (body.action as Parameters<WatchRulesBroker["addRule"]>[0]["action"])
                   : "badge",
             });
-            notifyDecisionWaiters();
             return json({ rule }, 201);
           }
           if (request.method === "DELETE" && watchRuleMatch[1]) {
             const removed = watchRules.removeRule(decodeURIComponent(watchRuleMatch[1]));
-            if (removed) notifyDecisionWaiters();
             return json({ ok: true, removed });
           }
         } catch (error) {
@@ -4260,6 +4289,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("invalid_request", "Invalid handoff token");
           if (!handoffs.register(deviceId, token, walkingDirections))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
+          cardAlerts.phonesChanged();
           inboxDelivery.wake();
           return new Response(null, { status: 204 });
         }
@@ -4312,6 +4342,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           cardAlerts.asked(recipientId, {
             showsCards: url.searchParams.get("cards") === "1",
             idleMs: idle.data && idle.data * 1_000,
+            isLocked: url.searchParams.get("locked") === "1",
           });
           return json({
             ...inboxDelivery.fetch(recipientId),
@@ -4872,8 +4903,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               }
             }
-            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId)
+            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId) {
+              cardAlerts.phonesChanged();
               inboxDelivery.wake();
+            }
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,
@@ -5310,7 +5343,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ledger.assertSessionNotQuarantined(sessionId);
           const choice =
             request.method === "PATCH"
-              ? sessionModelUpdateSchema.parse(
+              ? operatorModelChoiceSchema.parse(
                   JSON.parse(await readBoundedRequestBody(request, 8192)),
                 )
               : undefined;
@@ -5877,6 +5910,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
+            data.chatRepeatWarnings = value.chatRepeatWarnings === 1;
             data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
               (version) => version === value.approvalFilePreviews,
@@ -5996,7 +6030,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
-                ...(data.callCalendar && { callCalendar: 1 }),
+                ...(data.callCalendar && {
+                  callCalendar: 1,
+                  // Only then does the device send the owner's answers and what they declined.
+                  ...(value.callCalendarAnswers === 1 && { callCalendarAnswers: 1 }),
+                }),
                 provider: init.provider,
                 recipientId: data.clientId,
                 owner: init.owner,
@@ -6959,8 +6997,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             publish,
             undefined,
             data.clientId,
-            held && { queued: true, needsOwner: true },
+            {
+              ...(held && { queued: true, needsOwner: true }),
+              afterHiddenQuestion: options.lastHiddenReply?.(command.sessionId),
+            },
           );
+          if (command.type === "TaskSteer") {
+            const { threadGeneration = 1 } = ledger.operatorGeneration(command.sessionId) ?? {};
+            webAddressesOf(command.sessionId, threadGeneration).typed(command.payload.instruction);
+          }
           socket.send(
             JSON.stringify({
               type: "command",
@@ -7097,6 +7142,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return ledger.appendEvent(sessionId, connectionEpoch, draft, publish);
     },
     publish,
+    reportCommandError,
     /** Whether an app has this conversation open now. */
     appConnected: (sessionId: string) =>
       [...clients.values()].some((data) => data.sessionId === sessionId),
@@ -7143,8 +7189,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         onBound?: (tools: ReadonlySet<string>, rights: () => RequestRights) => void;
         /** How far the request has come, for what must not be done for it a second time. */
         progress?: () => RequestProgress;
+        /** What it was given with its prompt comes from, such as a file. */
+        givenSources?: () => Sources;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
-        learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
+        previousTask?: PreviousTask | undefined;
         /**
          * Present for a job the owner delegated on their own voice call. Hanging up ends the call,
          * not the job, so what needs neither the call nor a screen stays usable for it.
@@ -7353,17 +7401,60 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const reachesItsEnd = () => requestLives() || jobRuns();
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
       let turnTainted = false;
+      let hasReceipt = false;
+      const isTainted = () => turnTainted || hasReceipt;
+      let readSources: Sources = [];
+      const drawnOn = () => joinSources([readSources, bindOptions?.givenSources?.() ?? []]);
+      const noteRead = (tool: string) => {
+        if (RECEIPTS.has(tool)) hasReceipt = true;
+        else turnTainted = true;
+      };
       const ownerToolsAllowed =
         !lookup &&
         !ephemeralReplay &&
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
+      /**
+       * Whether the request has read something private of the owner's, such as their mail, notes,
+       * calendar, files or memories. Its follow-ups keep these tools.
+       */
+      const hasReadPrivate = () => !arePublic(drawnOn());
+      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
+      /** The request as the owner typed it. A call passes on their words in its own. */
+      const typedWords = () =>
+        (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
+      /**
+       * Why this address must not be opened, if so. The owner is never asked about one (ADR 0003).
+       * What a request read may ask her to put it into an address, so then somebody else has to have
+       * given it. In her own check only the public web or the owner can have, because a mail or a note
+       * may link to what cancels a booking. The next part of a page that is already here asks nobody
+       * for anything.
+       */
+      const refusedAddress = (tool: string, args: unknown): string | undefined => {
+        if (!OPENS_ADDRESS.has(tool)) return;
+        const { url: given, offset } = (args ?? {}) as { url?: unknown; offset?: unknown };
+        if (tool === PUBLIC_WEB_FETCH_TOOL_NAME && offset !== undefined) return;
+        const url = String(given);
+        const words = typedWords();
+        const isGiven =
+          tool === "open_link"
+            ? webAddresses.isGivenLink(url, words)
+            : webAddresses.isGiven(url, words);
+        if (progress?.().isOwnerSilent)
+          return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
+            ? undefined
+            : LINK_IN_OWN_CHECK;
+        if (isGiven || webAddresses.isRead(url) || !hasReadPrivate()) return;
+        // The evening that is free goes into the booking page, unless she read what strangers write.
+        if (areOwners(drawnOn()) && webAddresses.addsToPage(url, words)) return;
+        return HER_ADDRESS;
+      };
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
       const mayChangeStanding = ({
         untrustedSources = [],
       }: Parameters<OperatorToolBinding["invoke"]>[2]) =>
-        !turnTainted &&
+        !isTainted() &&
         untrustedSources.every(
           (source) => source === "transcript" || source === "standing-instructions",
         );
@@ -7400,8 +7491,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const intents = deviceAway
         ? deviceSupport.get(awayId) !== "actions"
         : !!device?.socket?.data.intentActions;
-      /** What the phone offered, for the owner to read on a card. The model names it by its ID. */
-      const foundIntents = new Map<string, IntentCandidate>();
       const actions: OperatorToolBinding = {
         tools:
           device?.session && (device.socket || deviceAway)
@@ -7427,9 +7516,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify([sessionId, expected.threadGeneration]),
           );
           if (!active()) return denied;
-          turnTainted = true;
-          const { candidates = [] } = result.structuredContent as Pick<PhoneResult, "candidates">;
-          for (const candidate of candidates) foundIntents.set(candidate.id, candidate);
+          noteRead(name);
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
@@ -7520,13 +7607,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.procedureDiscovery
           : undefined;
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
-      // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
-      const ownerShowsReminderCreates = () =>
-        cardsReachOwner(sessionId, dispatchId, "reminderCreateCards");
-      const createTool =
-        !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
-          ? createReminderTool
-          : undefined;
       // A coding call without a card needs the app that asked too, which may be away.
       const codesAlone = () => cardsContinue() && stillBound();
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
@@ -7541,8 +7621,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 cardsContinue,
                 () =>
                   cardsReachOwner(sessionId, dispatchId, "codingApprovalCards") &&
-                  !pluginApprovals.currentCard(expected) &&
-                  daemonTools.currentCard(expected, expected)?.state !== "pending",
+                  !pluginApprovals.currentCard(expected),
                 refreshCards,
                 codesAlone,
               ),
@@ -7550,14 +7629,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
               progress,
             )
           : undefined;
-      const desktopBrainTools = desktopBrain
+      /**
+       * The owner's calendar and notes also answer what they type on an enrolled phone or tablet.
+       * Their mail does not. Others may be speaking to a public persona, so it reads neither.
+       */
+      const speaksPrivately = () => mayUsePrivateMemory(ledger, sessionId, false);
+      const mayReadOnDevice = () =>
+        !!ledger.actionSession(sessionId)?.deviceId &&
+        ledger.operatorGeneration(sessionId)?.driver === "brain" &&
+        speaksPrivately();
+      const readsOnDevice = ownerToolsAllowed && trigger === "user" && mayReadOnDevice();
+      const readsCurrent = readsOnDevice
+        ? () => isOwnerCurrent() && mayReadOnDevice()
+        : desktopBrainCurrent;
+      const bindDayReads = () =>
+        speaksPrivately()
+          ? [
+              options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
+              options.googleCalendarRead?.bind(readsCurrent),
+            ]
+          : [];
+      const ownerTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
             daemonTools.bindSessionVoiceRead(sessionId),
-            options.obsidianRead?.()?.bind(desktopBrainCurrent),
+            ...bindDayReads(),
             options.fastmailRead?.bind(desktopBrainCurrent),
-            options.googleCalendarRead?.bind(desktopBrainCurrent),
             lookup?.kind === "drive"
               ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
               : lookup?.kind === "contact"
@@ -7565,8 +7663,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
-            procedures && !lookup && !ephemeralReplay && bindOptions?.learnFromPrevious
-              ? bindBrainLearningTools(localBrainCurrent, bindOptions.learnFromPrevious)
+            procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
+              ? bindBrainLearningTools(localBrainCurrent, bindOptions.previousTask)
               : undefined,
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [
@@ -7588,7 +7686,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : [];
+        : readsOnDevice
+          ? bindDayReads()
+          : [];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -7605,9 +7705,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === TOOL_SEARCH_TOOL_NAME ||
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
-          name === createReminderTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
+          t3WatchTools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7706,7 +7806,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (shown) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
-                expected,
                 daemonToolScope(sessionId),
                 shown,
               ),
@@ -7720,6 +7819,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
               progress,
+              onDecision({ plugin, mayChange, approved }) {
+                if (approved && mayChange && plugin !== SCENE_PLUGIN)
+                  webAddresses.hasPluginWritten = true;
+              },
             },
           )
         : undefined;
@@ -7761,13 +7864,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins)
           ? bindConnectorEventTools({
               connectorEvents: options.connectorEvents,
-              getPermissionTier: (plugin) =>
-                ledger.plugins.getInstallation(plugin)?.permissionTier ?? "ask",
               isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
               isCurrent: isOwnerCurrent,
-              isTurnTainted: () => turnTainted,
-              isOwnerSilent: () => progress?.().isOwnerSilent === true,
-              authorizePluginCall,
             })
           : undefined;
       // Binding precedes dispatch admission. The run and owner were checked above,
@@ -7840,43 +7938,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !phoneCallSession &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins)
-          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
+          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
           : undefined;
-      // The owner decided that this needs no card on their own voice call (ADR 0003).
-      const saveTool = ownCall ? saveReminderTool : undefined;
+      // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
+      const saveTool = ownerToolsAllowed ? saveReminderTool : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
         const given = (args ?? {}) as Record<string, unknown>;
-        const { reminderId, id, candidateId, text, digits, url } = given;
-        /** Those of these arguments that are words, by what they are called on the card. */
-        const inWords = (labels: Record<string, string>) => {
-          const names = Object.keys(labels).filter((name) => typeof given[name] === "string");
-          const lines = Object.fromEntries(names.map((name) => [labels[name]!, given[name]]));
-          return { names, lines };
-        };
+        const { reminderId, id, text } = given;
         switch (tool) {
-          case "open_link":
-          case PUBLIC_WEB_FETCH_TOOL_NAME: {
-            const written = aboutCall(["url"], { Address: url });
-            // As it will be opened, which can differ from how it was written. That form can also
-            // spell a secret so that nothing recognizes it, so an address with one stays as it was.
-            const opened = URL.parse(String(url))?.href;
-            return written?.details.length === 1 && opened
-              ? aboutCall(["url"], { Address: opened })
-              : written;
-          }
-          case "run_android_intent": {
-            const found = foundIntents.get(String(candidateId));
-            const { names, lines } = inWords({
-              query: "Search for",
-              mediaType: "Kind",
-              artist: "Artist",
-            });
-            return aboutCall(["candidateId", ...names], {
-              App: found && `${found.app} (${found.label})`,
-              ...lines,
-            });
-          }
           case deleteReminderTool.name: {
             const { reminders: scheduled, pausedReminders } = reminders.list();
             const all = [...scheduled, ...pausedReminders];
@@ -7885,13 +7955,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
           }
           case NODE_REPL_JS_TOOL_NAME: {
-            const { names, lines } = inWords({ title: "Title", code: "Script" });
+            const labels = { title: "Title", code: "Script" };
+            const names = (["title", "code"] as const).filter((n) => typeof given[n] === "string");
+            const lines = Object.fromEntries(names.map((name) => [labels[name], given[name]]));
             return names.length ? aboutCall(names, lines) : undefined;
           }
-          case sendDtmfToolName:
-            return aboutCall(["digits"], { "Keypad tones": digits });
-          case "add_standing_instruction":
-            return aboutCall(["text"], { "New standing instruction": text });
           case "update_standing_instruction":
           case "delete_standing_instruction": {
             const now = ledger.standingInstructions.list().find((one) => one.id === id)?.text;
@@ -7906,12 +7974,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
-      const answeredCreates = new RequestRecord<string>(progress);
-      // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
-      const changeTools =
-        ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
-          ? reminderChangeTools
-          : [];
+      // Nor does a change. Others may be speaking to a public persona.
+      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      const changeTools = isOwnerAlone ? reminderChangeTools : [];
+      const threadWatches =
+        isOwnerAlone && options.t3Watcher
+          ? bindT3WatchTools(options.t3Watcher, jobContinues)
+          : undefined;
       const callReminders =
         ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
@@ -7919,15 +7988,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
         jobContinues() &&
         (name === saveTool?.name ||
           changeTools.some((tool) => tool.name === name) ||
-          [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
-            group?.tools.some((tool) => tool.name === name),
-          ));
+          [
+            callReminders,
+            threadWatches,
+            ownerWeb,
+            memory,
+            subagentBinding,
+            pointers,
+            portable,
+          ].some((group) => group?.tools.some((tool) => tool.name === name)));
       /** How each tool call under way ends, for the card it may show first. */
       const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
-          for (const group of desktopBrainTools) {
+          for (const group of ownerTools) {
             if (
               group &&
               "getSkillOverride" in group &&
@@ -7943,10 +8018,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...standing.tools,
           ...(draftTool ? [draftTool] : []),
-          ...(createTool ? [createTool] : []),
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
+          ...(threadWatches?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -7954,7 +8029,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerVisuals ? [voicePlaces] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(memory?.tools ?? []),
-          ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
+          ...ownerTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
           ...(connectorEventBinding?.tools ?? []),
           ...(phoneCallBinding?.tools ?? []),
@@ -7969,12 +8044,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
-          const isSilent = progress?.().isOwnerSilent;
-          const needsNoCard =
-            isSilent &&
-            name === PUBLIC_WEB_FETCH_TOOL_NAME &&
-            (await ownerWeb?.needsNoCard?.(args));
-          const rule = isSilent && !needsNoCard ? ruleOf(name) : "free";
+          const refusal = refusedAddress(name, args);
+          if (refusal) return { kind: "denied", reason: refusal };
+          const rule = progress?.().isOwnerSilent ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // A change that is refused in any case is not worth a question.
@@ -7992,11 +8064,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !runs()) return denied;
           }
           if (saveTool && name === saveTool.name) {
-            if (!jobContinues()) return denied;
+            // The device that asked can have left since.
+            if (!cardsLive()) return denied;
             const result = saveReminder(
               reminders,
               args,
-              `voice:${dispatchId}:${call.toolCallId}`,
+              `request:${dispatchId}:${call.toolCallId}`,
               savedReminders.earlier(),
             );
             if ("saved" in result) savedReminders.add(result);
@@ -8015,9 +8088,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
             return standing.invoke(name, args, call);
-          if (ownerWeb?.tools.some((tool) => tool.name === name)) {
+          const reader = [ownerWeb, threadWatches].find((group) =>
+            group?.tools.some((tool) => tool.name === name),
+          );
+          if (reader) {
             if (!jobContinues()) return denied;
-            const result = await ownerWeb.invoke(name, args, call);
+            const result = await reader.invoke(name, args, call);
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
@@ -8106,33 +8182,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               refreshCards();
             }
           }
-          if (createTool && name === createTool.name) {
-            const scope =
-              cardsContinue() && ownerShowsReminderCreates() && daemonToolScope(sessionId);
-            if (!scope) return denied;
-            const parsed = createTool.inputSchema.safeParse(args);
-            if (!parsed.success)
-              return {
-                kind: "denied",
-                reason: `Invalid reminder: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
-              };
-            const proposal = reminderCreates.propose(scope, parsed.data, answeredCreates.unasked());
-            if (proposal === "uncertain")
-              return { kind: "denied", reason: "The previous reminder's outcome is unknown" };
-            if (proposal === "elapsed")
-              return { kind: "denied", reason: "That time has already passed" };
-            refreshCards();
-            // The model can't approve its own reminder; it hears the owner's outcome.
-            try {
-              return await reminderCreates.awaitDecision(proposal.approvalId, {
-                signal: call.signal,
-                isCurrent: () => cardsLive() && ownerShowsReminderCreates(),
-              });
-            } finally {
-              answeredCreates.add(proposal.approvalId);
-              refreshCards();
-            }
-          }
           if (memory?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;
             const result = await memory.invoke(name, args, call.toolCallId, call.signal);
@@ -8149,15 +8198,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result.kind === "retain" ? denied : result;
           }
-          const desktopTool = desktopBrainTools.find((group) =>
+          const ownerTool = ownerTools.find((group) =>
             group?.tools.some((tool) => tool.name === name),
           );
-          if (desktopTool) {
+          if (ownerTool) {
             // What the owner approved on another device was started, whether or not a desktop is here.
-            const mayRun = desktopTool === coding ? cardsContinue : desktopBrainCurrent;
+            const mayRun = ownerTool === coding ? cardsContinue : readsCurrent;
             if (!mayRun()) return denied;
-            const result = await desktopTool.invoke(name, args, call);
+            const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
+            const { source, data } = (result ?? {}) as { source?: string; data?: unknown };
+            if (
+              isUntrustedToolResult(result) &&
+              OWNERS_READING.has(source ?? "") &&
+              !webAddresses.hasPluginWritten &&
+              !haveWorkersWritten(ledger.database, sessionId, expected.threadGeneration)
+            )
+              webAddresses.read(data);
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -8167,7 +8224,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!(startsWork ? stillBound() : reachesItsEnd())) return denied;
             const result = await subagentBinding.invoke(name, args, call);
             if (call.signal?.aborted || !reachesItsEnd()) return denied;
-            if (!isDeniedToolResult(result)) turnTainted = true;
+            if (!isDeniedToolResult(result)) noteRead(name);
             return result;
           }
           if (connectorEventBinding?.tools.some((tool) => tool.name === name)) {
@@ -8258,34 +8315,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
-          if (
-            name === "remove_watch_rule" &&
-            (codingApprovals.currentCard(expected) || pluginApprovals.currentCard(expected))
-          )
-            return denied;
           if (!isCurrent()) return denied;
           const result = binding.invoke(name, args);
           if (isUntrustedToolResult(result)) turnTainted = true;
-          if (result.kind !== "approval-required") return result;
-          options.workGraph?.markDirty(sessionId);
-          // The call stays open until the owner decides, so the model reports the actual outcome.
-          try {
-            return await daemonTools.awaitDecision(result.approval.approvalId, {
-              signal: call.signal,
-              isCurrent: cardsLive,
-            });
-          } finally {
-            refreshCards();
-          }
+          return result;
         },
       };
       const { invoke } = registry;
       registry.invoke = (name, args, call) => {
         const ended = Promise.withResolvers<OwnCallOutcome>();
         outcomes.set(call, ended.promise);
+        const whatWasDone = watchForDone(
+          { reminders, rules: ledger.standingInstructions, watcher: options.t3Watcher },
+          name,
+          args,
+        );
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
-        return result;
+        if (!whatWasDone || !options.onWorkDone) return result;
+        return result.then((outcome) => {
+          try {
+            const what = whatWasDone(outcome);
+            const { taskId } = expected;
+            if (what) options.onWorkDone!({ sessionId, taskId, commandId: dispatchId, what });
+          } catch (error) {
+            // It is done all the same, and the request still gets its outcome.
+            options.onError?.(error);
+          }
+          return outcome;
+        });
       };
       for (const { name } of registry.tools)
         if (!SILENT_OWNER_RULES.has(name) && !isPortable(name))
@@ -8366,8 +8424,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
         async invoke(name, args, call) {
+          if (hasReadPrivate()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) turnTainted = true;
+          if (isUntrustedToolResult(result)) {
+            noteRead(name);
+            const { source } = result;
+            const sources = KEPT_HERE.has(source) ? OWN : outsideSources(result);
+            readSources = joinSources([readSources, sources]);
+          }
           return result;
         },
       };
@@ -8455,20 +8519,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       return result;
     },
-    tryAutomaticLateOutcomeReentry({
-      recoveringCommandId,
-      ...input
-    }: {
-      recoveringCommandId?: string | undefined;
-      voiceSessionId: string;
-      connectionEpoch: number;
-      expectedThreadGeneration: number;
-      expectedContextEpoch: number;
-      candidateId: string;
-      delegationId: string;
-      taskId: string;
-      terminalEventSequence: number;
-    }) {
+    /** `rest` is what is left to tell of it, if the call has been told a part. */
+    tryAutomaticLateOutcomeReentry(
+      {
+        recoveringCommandId,
+        ...input
+      }: {
+        recoveringCommandId?: string | undefined;
+        voiceSessionId: string;
+        connectionEpoch: number;
+        expectedThreadGeneration: number;
+        expectedContextEpoch: number;
+        candidateId: string;
+        delegationId: string;
+        taskId: string;
+        terminalEventSequence: number;
+      },
+      rest?: string,
+    ) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>
           data.sessionId === input.voiceSessionId &&
@@ -8486,6 +8554,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           requestId: crypto.randomUUID(),
         },
         recoveringCommandId,
+        rest,
       );
       if (result && !result.duplicate)
         (socket as any).send(
@@ -8566,19 +8635,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
       )?.card;
     },
-    ownerCardNews: (sessionId: string, threadGeneration: number, toldOf?: ReadonlySet<string>) =>
-      pluginApprovals.news(sessionId, threadGeneration, toldOf),
+    /** The tasks of the cards and questions that wait for the owner in a session. */
+    waitingCards: (sessionId: string) =>
+      openCards(sessionId).map(({ taskId, kind }) => ({
+        taskId,
+        waitsFor: kind === "question" ? ("answer" as const) : ("approval" as const),
+      })),
+    ownerCardNews: (...asked: Parameters<PluginApprovals["news"]>) =>
+      pluginApprovals.news(...asked),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
-    cutOff: (sessionId: string, taskId: string, since: number) =>
-      pluginApprovals.cutOff(sessionId, taskId, since),
-    approvedSince: (...of: Parameters<typeof pluginApprovals.approvedSince>) =>
-      pluginApprovals.approvedSince(...of),
+    cutOff: (work: Parameters<PluginApprovals["cutOff"]>[0]) => pluginApprovals.cutOff(work),
+    ownerCardsElsewhere: (sessionId: string) => pluginApprovals.elsewhere(sessionId),
+    cardOutcomesSince: (...asked: Parameters<PluginApprovals["outcomesSince"]>) =>
+      pluginApprovals.outcomesSince(...asked),
+    cardToldOnCall: (...told: Parameters<PluginApprovals["toldOnCall"]>) =>
+      pluginApprovals.toldOnCall(...told),
+    /** Those that wait for the owner now, for the workers of one task. */
+    cardsWaitingFor: (sessionId: string, taskId: string) =>
+      pluginApprovals.waitingFor(sessionId, taskId),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
+    isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
+    retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
+    /** The sessions in which a card or a question waits for the owner. */
+    cardSessions: () => ownerCards?.sessionIds ?? [],
+    /** Whether the owner's other devices may show a task. Undefined outside of their conversation. */
+    showsTask,
     /** Whether only the device that asks may show a card of this task, because of a secret. */
-    isWithheldTask: (sessionId: string, taskId: string) =>
-      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === false,
+    isWithheldTask: (sessionId: string, taskId: string) => showsTask(sessionId, taskId) === false,
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);
@@ -8626,20 +8711,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             metadata: {
               kind: "reminder_pause",
               expiresAt: new Date(pause.expiresAt).toISOString(),
-            },
-          });
-        }
-        const create = reminderCreates.currentCard(owner, scope);
-        if (create && create.state === "pending") {
-          items.push({
-            approvalId: create.approvalId,
-            title: "Approve reminder creation",
-            waitingReason: "Waiting for owner approval",
-            taskId: create.taskId,
-            updatedAt: new Date(create.expiresAt).toISOString(),
-            metadata: {
-              kind: "reminder_create",
-              expiresAt: new Date(create.expiresAt).toISOString(),
             },
           });
         }

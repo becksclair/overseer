@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { controlPrompts } from "./prompts/index.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import {
   cleanUpRuntimeDatabases,
@@ -10,6 +11,7 @@ import {
   operatorFail,
   operatorFinish,
   operatorReply,
+  taskCommand,
   voiceTask,
 } from "./runtime-fixture.ts";
 import { t3Ledger } from "./test-support.ts";
@@ -24,9 +26,13 @@ import {
 afterEach(cleanUpRuntimeDatabases);
 
 const note = "Give the courier time from your calendar.";
+/** The same as the owner reads it. */
+const open = `This was left for your call, and you may not have heard it:\n\n${note}`;
 const tag = voiceNoteTag("voice-1");
 const marked = (text: string) => `<${tag}>${text}</${tag}>`;
 const mixed = `Nora wrote about lunch.\n\n${marked(note)}`;
+/** As the voice gets it: hers to answer, with nothing left to look up. */
+const toAnswer = `${controlPrompts("en").leftToVoice}\n${note}`;
 
 /** A voice task on a call, what the record holds of its replies, and what the voice was given. */
 async function task(options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {}) {
@@ -61,7 +67,19 @@ async function task(options: Partial<Parameters<typeof createOperatorRuntime>[0]
         .events.flatMap(({ type, payload }) =>
           type === "AssistantTurnFinal" || type === "TaskCompleted" ? [{ type, payload }] : [],
         ),
-    given: () => JSON.stringify(voice.openAiRealtime.outputs),
+    given: () => JSON.stringify(voice.openAiRealtime.outputs.map(({ output }) => output)),
+    /** The owner cancels it in the app. */
+    cancel() {
+      const { events } = ledger.replay("voice-1", 0);
+      voice.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", voice.session.connectionEpoch, "cancel"),
+          type: "TaskCancel",
+          taskId: events.find(({ type }) => type === "TaskAccepted")!.taskId,
+          payload: {},
+        }),
+      );
+    },
   };
 }
 
@@ -80,7 +98,8 @@ describe("what the operator leaves for the voice", () => {
         { type: "TaskCompleted", payload: { summary: "Nora wrote about lunch.", forVoice: note } },
       ]);
       expect(run.openAiRealtime.outputs[0]).toMatchObject({
-        output: { status: "completed", summary: `Nora wrote about lunch.\n\n${note}` },
+        output: { status: "completed", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
+        notesToHer: [toAnswer],
       });
     } finally {
       await run.close();
@@ -92,8 +111,11 @@ describe("what the operator leaves for the voice", () => {
     try {
       operatorReply(run.operator, "first", mixed);
       await until(() => run.openAiRealtime.outputs.length === 1);
-      expect(run.given()).toContain(note);
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({
+        output: { status: "partial", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
+      });
       expect(run.given()).not.toContain(tag);
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({ notesToHer: [toAnswer] });
     } finally {
       await run.close();
     }
@@ -128,7 +150,7 @@ describe("what the operator leaves for the voice", () => {
         { turnId: "first", text: "", forVoice: note },
         { forVoice: note },
       ]);
-      expect(run.openAiRealtime.outputs[0]).toMatchObject({ output: { summary: note } });
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({ output: { summary: toAnswer } });
     } finally {
       await run.close();
     }
@@ -157,7 +179,7 @@ describe("what the operator leaves for the voice", () => {
           await until(() => run.late().length === 1 || run.errors.length > 0);
           expect(run.errors).toEqual([]);
           expect(run.late()).toEqual([words]);
-          expect(run.chat().join("\n\n")).toBe(words);
+          expect(run.chat().join("\n\n")).toBe(words.replace(note, open));
         } finally {
           await run.close();
         }
@@ -173,7 +195,7 @@ describe("what the operator leaves for the voice", () => {
         await until(() => run.late().length === 1 || run.errors.length > 0);
         expect(run.errors).toEqual([]);
         expect(run.late()).toEqual([words]);
-        expect(run.chat().join("\n\n")).toBe(words);
+        expect(run.chat().join("\n\n")).toBe(words.replace(note, open));
       } finally {
         await run.close();
       }
@@ -191,7 +213,7 @@ describe("what the operator leaves for the voice", () => {
       operatorFinish(run.operator, "run-1:completed");
       await until(() => run.openAiRealtime.outputs.length === 1);
       expect(run.openAiRealtime.outputs[0]).toMatchObject({
-        output: { summary: `Nora wrote about lunch.\n\n${note}` },
+        output: { summary: `Nora wrote about lunch.\n\n${toAnswer}` },
       });
       expect(run.recorded().at(-1)!.payload).toEqual({
         summary: "Nora wrote about lunch.",
@@ -213,13 +235,13 @@ describe("what the operator leaves for the voice", () => {
       operatorReply(run.operator, "second", `Let me look.\n\n${marked(note)}`);
       operatorFinish(run.operator, "run-1:completed");
       await until(() => run.openAiRealtime.outputs.length === 2);
-      expect(run.openAiRealtime.outputs[1]).toMatchObject({ output: { summary: note } });
+      expect(run.openAiRealtime.outputs[1]).toMatchObject({ output: { summary: toAnswer } });
     } finally {
       await run.close();
     }
   });
 
-  test("reaches her when the work then fails", async () => {
+  test("reaches her when the work then fails, with that of the attempt before it", async () => {
     const run = await task();
     try {
       // The first failure is tried again quietly; the second one is final.
@@ -230,10 +252,47 @@ describe("what the operator leaves for the voice", () => {
       operatorFail(run.operator, "run-2:failed");
       await until(() => run.types().includes("TaskFailed"));
       await until(() => run.given().includes('"status":"failed"'));
-      const { output } = run.openAiRealtime.outputs.at(-1) as { output: { message: string } };
-      expect(output.message).toEndWith(`\n\n${note}`);
-      // A retry answers the whole request again, so what the failed try wrote is not said.
-      expect(output.message).not.toContain("first try");
+      const last = run.openAiRealtime.outputs.at(-1)!;
+      const { message } = last.output as { message: string };
+      const first = `${controlPrompts("en").leftToVoice}\nA note of the first try.`;
+      expect(message).toEndWith(`\n\n${first}\n\n${note}`);
+      // Only the first stands behind the lead, and the second is known as hers as well.
+      expect(last).toMatchObject({ notesToHer: expect.arrayContaining([first, note]) });
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her once if the failed attempt had told it and the retry fails too", async () => {
+    const run = await task({ partialReplyDelayMs: 0 });
+    try {
+      operatorReply(run.operator, "first", mixed);
+      await until(() => run.given().includes(note));
+      operatorFail(run.operator, "run-1:failed");
+      await until(() => run.operator.actions.length === 2);
+      operatorReply(run.operator, "second", marked(note));
+      operatorFail(run.operator, "run-2:failed");
+      await until(() => run.given().includes('"status":"failed"'));
+      expect(run.given().split(note)).toHaveLength(2);
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her with a reply that is still being judged when the work fails for good", async () => {
+    const verdict = Promise.withResolvers<boolean>();
+    const run = await task({ judgeNarration: () => verdict.promise });
+    try {
+      operatorFail(run.operator, "run-1:failed");
+      await until(() => run.operator.actions.length === 2);
+      operatorReply(run.operator, "second", mixed);
+      operatorFail(run.operator, "run-2:failed");
+      await until(() => run.types().includes("AssistantTurnFinal"));
+      await Bun.sleep(0);
+      verdict.resolve(false);
+      await until(() => run.given().includes('"status":"failed"'));
+      expect(run.given().split("Nora wrote about lunch.")).toHaveLength(2);
+      expect(run.given().split(note)).toHaveLength(2);
     } finally {
       await run.close();
     }
@@ -246,7 +305,7 @@ describe("what the operator leaves for the voice", () => {
       run.operator.emit({ kind: "cancelled", eventId: "stopped", threadId: "operator-session" });
       await until(() => run.openAiRealtime.outputs.length === 1);
       const { output } = run.openAiRealtime.outputs[0] as { output: { reason: string } };
-      expect(output.reason).toEndWith(`\n\n${note}`);
+      expect(output.reason).toEndWith(`\n\n${toAnswer}`);
     } finally {
       await run.close();
     }
@@ -283,13 +342,79 @@ describe("what the operator leaves for the voice", () => {
       await until(() => first.recorded().length === 3);
       expect(first.ledger.sessionChatMessages("voice-1").messages.map(({ text }) => text)).toEqual([
         "Nora wrote about lunch.",
-        note,
+        open,
       ]);
     } finally {
       await runtime.close();
       first.ledger.close();
     }
   });
+});
+
+test("a note that nobody was given is saved together with the owner's cancel", async () => {
+  const run = await task();
+  const append = run.ledger.appendTaskEvent.bind(run.ledger);
+  /** What the chat would show if the daemon stopped right after the cancel was saved. */
+  let atCancel: string[] | undefined;
+  spyOn(run.ledger, "appendTaskEvent").mockImplementation((...given) => {
+    const saved = append(...given);
+    if (saved.type === "TaskCancelled") atCancel = run.chat();
+    return saved;
+  });
+  try {
+    operatorReply(run.operator, "first", mixed);
+    await until(() => run.recorded().length === 1);
+    run.cancel();
+    await until(() => run.types().includes("TaskCancelled"));
+    expect(atCancel).toEqual(["Nora wrote about lunch.", open]);
+    // It is shown once, and the open chat gets it without a reload.
+    expect(run.chat()).toEqual(atCancel!);
+    while (!JSON.stringify(await run.inbox.next()).includes(JSON.stringify(open))) continue;
+    expect(run.given()).not.toContain(note);
+  } finally {
+    await run.close();
+  }
+});
+
+test("a note that cannot be saved does not keep cancelled work from ending", async () => {
+  const run = await task();
+  try {
+    operatorReply(run.operator, "first", mixed);
+    await until(() => run.recorded().length === 1);
+    run.ledger.database.run(`
+      CREATE TRIGGER refuse_note BEFORE INSERT ON session_events
+      WHEN NEW.event_id LIKE 'voice-note:%'
+      BEGIN SELECT RAISE(ABORT, 'No note'); END
+    `);
+    run.cancel();
+    await until(() => run.types().includes("TaskCancelled"));
+    expect(run.chat()).toEqual(["Nora wrote about lunch."]);
+    expect(run.errors.map(String)).toEqual([expect.stringContaining("No note")]);
+  } finally {
+    await run.close();
+  }
+});
+
+test("a note in the answer to what the owner typed is not taken for a question of a call", async () => {
+  const run = await task();
+  try {
+    operatorReply(run.operator, "first", "Nora wrote about lunch.");
+    operatorFinish(run.operator, "run-1:completed");
+    await until(() => run.types().includes("TaskCompleted"));
+    run.inbox.socket.send(
+      JSON.stringify({
+        ...taskCommand("voice-1", run.session.connectionEpoch, "typed"),
+        taskId: "typed",
+      }),
+    );
+    await until(() => run.operator.actions.length === 2);
+    operatorReply(run.operator, "second", marked(note));
+    // The first answer, what was typed, and the answer to it.
+    await until(() => run.chat().length === 3);
+    expect(run.chat().at(-1)).toBe(note);
+  } finally {
+    await run.close();
+  }
 });
 
 const split = (reply: string) => splitVoiceNote(reply, "voice-1");
