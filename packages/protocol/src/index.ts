@@ -8,7 +8,7 @@ export * from "./objective.ts";
 
 /** Said when OpenAI refuses a call because the account has no credits left. */
 export const OPENAI_OUT_OF_CREDITS =
-  "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
+  "Calls stopped because your OpenAI account is out of credits. Top it up to call again. You can still type.";
 import { sourcesSchema } from "./source-labels.ts";
 import { sessionCallSchema } from "./call-card.ts";
 import { actionApprovalControlMessageSchema } from "./action-approval.ts";
