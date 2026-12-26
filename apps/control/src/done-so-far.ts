@@ -7,10 +7,15 @@ import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { stopWatchingT3ThreadTool, watchT3ThreadTool } from "./t3-watch-tools.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 
-/** Something that a tool has verifiably saved, changed or removed for the owner. */
+/** Something that a tool has verifiably saved, changed or removed for the owner, or refused to. */
 export type DoneThing =
   | { kind: "reminder"; did: "saved" | "changed" | "deleted"; reminder: ReminderDefinition }
   | { kind: "rule"; did: "saved" | "changed" | "deleted"; id: string; text: string }
+  /**
+   * `text` is the rule that stays as it is. A new one has none here: it can be what others wrote,
+   * and this is told as Overseer's own word.
+   */
+  | { kind: "rule"; did: "refused"; id: string; text?: string }
   | { kind: "thread"; did: "watched" | "unwatched"; id: string; title?: string | undefined };
 
 /** What a request has done so far. It may go on, as while a card of it waits for an answer. */
@@ -67,6 +72,7 @@ export function stillHolds(records: Records, what: DoneThing): boolean {
     }
     case "rule": {
       const now = records.rules.list().find(({ id }) => id === what.id);
+      if (what.did === "refused" && what.text === undefined) return true;
       return what.did === "deleted" ? !now : now?.text === what.text;
     }
     case "thread": {
@@ -76,11 +82,23 @@ export function stillHolds(records: Records, what: DoneThing): boolean {
   }
 }
 
+/** The voice hears of a refused rule only from the model that was refused, and it can say "saved". */
+const orRefused =
+  (
+    stays: { id: string; text?: string } | undefined,
+    read: (result: unknown) => DoneThing | undefined,
+  ) =>
+  (result: unknown): DoneThing | undefined =>
+    fields(result).kind === "denied"
+      ? stays && { kind: "rule", did: "refused", id: stays.id, text: stays.text }
+      : read(result);
+
 /**
  * Looks at a tool call before it runs, and returns what reads its result: what was done, or nothing
- * if it was refused or changed nothing. It goes by the tool's own outcome and the records, never by
- * what the model says of it. Tools that ask on a card of their own are told with that card. Work
- * that was only started, as a coding job, is listed as open instead.
+ * if it was refused or changed nothing. Only of a rule is the refusal told too. It goes by the
+ * tool's own outcome and the records, never by what the model says of it. Tools that ask on a card
+ * of their own are told with that card. Work that was only started, as a coding job, is listed as
+ * open instead.
  */
 export function watchForDone(
   records: Records,
@@ -117,17 +135,26 @@ export function watchForDone(
       return ifDone("deleted", () => aboutReminder("deleted", before));
     }
     case "add_standing_instruction":
-      return ifDone("saved", () =>
-        aboutRule(
-          "saved",
-          records.rules.list().find((one) => one.text === text),
+      return orRefused(
+        { id: crypto.randomUUID() },
+        ifDone("saved", () =>
+          aboutRule(
+            "saved",
+            records.rules.list().find((one) => one.text === text),
+          ),
         ),
       );
     case "update_standing_instruction":
-      return ifDone("saved", () => aboutRule("changed", ruleNow()));
+      return orRefused(
+        ruleNow(),
+        ifDone("saved", () => aboutRule("changed", ruleNow())),
+      );
     case "delete_standing_instruction": {
       const before = ruleNow();
-      return ifDone("saved", () => aboutRule("deleted", before));
+      return orRefused(
+        before,
+        ifDone("saved", () => aboutRule("deleted", before)),
+      );
     }
     case watchT3ThreadTool.name: {
       const read = ifDone("isWatched", () => ({

@@ -81,6 +81,7 @@ export async function conversation({
     desktopMode: () => (mayUseComputer ? "read" : undefined),
     classify,
     judgeScreen,
+    judgePromise: async () => false,
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     fetch: async (_url, init) => {
       created.push(String(init?.body));

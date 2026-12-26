@@ -1058,6 +1058,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     let failNextPost = false;
 
     const gateway = new OpenAiLiveGateway({
+      judgePromise: async () => false,
       apiKey: "test-key",
       onFunctionCall: () => {},
       timing: {

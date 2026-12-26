@@ -180,6 +180,7 @@ import {
   readHeardElsewhere,
   readSaidElsewhere,
   readTypedElsewhere,
+  describePromise,
   signedOnly,
   wasSent,
 } from "./said-elsewhere.ts";
@@ -558,6 +559,8 @@ type ActiveTask = TaskDispatch & {
   };
   /** What the text that came with it draws on, such as a file or a sign. It read none of it. */
   givenSources?: Sources;
+  /** When the owner said the oldest words in it that the voice had promised to see to. */
+  promisedAt?: number;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -1649,6 +1652,11 @@ function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
 }
 
+/** Notes since when the owner has waited for what the voice had promised them. */
+function notePromised(task: ActiveTask, promised: FunctionCall["promised"]) {
+  for (const { at } of promised ?? []) task.promisedAt = Math.min(task.promisedAt ?? at, at);
+}
+
 /** The same for what is added to a prompt. Only a part that counts as outside text matters. */
 function noteAdded(task: ActiveTask, added: LateBackground | undefined) {
   if (added?.text && added.untrusted?.length !== 0) noteGiven(task, added.sources);
@@ -2627,11 +2635,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const saidElsewhere = (
     { sessionId, taskId: asked, lane }: TaskDispatch,
     signed: readonly number[] = [],
+    isPromise = false,
   ) => {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!generation) return;
-    // The voice says what else a request from a call has to know, but not what the chat has done.
-    const isFromCall = ledger.delegationForTask(sessionId, asked) !== null;
+    // The voice says what else a request from a call has to know, but not what the chat has done. A
+    // promise can come long after the call.
+    const isFromCall = !isPromise && ledger.delegationForTask(sessionId, asked) !== null;
     const mayTell = canPeekContext(sessionId);
 
     return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
@@ -4434,12 +4444,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return connection;
   };
 
-  /** Private calls that just ended, by provider session, while their last words can still arrive. */
-  const hungUpCalls = new Map<string, { sessionId: string; connection: OpenAiConnection }>();
-  const keepHungUpCall = (sessionId: string, connection: OpenAiConnection) => {
+  /**
+   * Private calls that just ended, by provider session, while their last words can still arrive.
+   * `goesOn`: only this connection did, and what was promised on it may still be with its judge.
+   */
+  const hungUpCalls = new Map<
+    string,
+    { sessionId: string; connection: OpenAiConnection; goesOn: boolean }
+  >();
+  const keepHungUpCall = (sessionId: string, connection: OpenAiConnection, goesOn = false) => {
     const { providerSessionId } = connection;
-    hungUpCalls.set(providerSessionId, { sessionId, connection });
+    hungUpCalls.set(providerSessionId, { sessionId, connection, goesOn });
     setTimeout(() => hungUpCalls.delete(providerSessionId), 120_000).unref();
+  };
+  /** The owner hung up while the call waited for new media. What it left to do starts now. */
+  const lostCallOver = (sessionId: string, connection: OpenAiConnection) => {
+    if (closing || !isPrivateConversation(sessionId)) return;
+    keepHungUpCall(sessionId, connection);
+    const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp: true });
+    if (settled) awaitLastWords(sessionId, connection.providerSessionId, settled);
   };
   /** The call she hung up, if she still owns the conversation. She may have called again since. */
   const resumeHungUpCall = ({
@@ -5537,6 +5560,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
+      options.openAiRealtime?.forgetConversation?.(sessionId);
       snapshots.clear(sessionId);
       bookmarks.clear(sessionId);
       closeQuietLane(sessionId);
@@ -6302,6 +6326,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
+        lostCallOver(sessionId, connection);
         const isOwnerCall =
           sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
         endCallCard(sessionId, connection, isOwnerCall);
@@ -6652,9 +6677,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pending: TaskDispatch,
     {
       background,
+      promised,
       foregroundTools,
     }: {
       background?: LabelledText;
+      promised?: FunctionCall["promised"];
       foregroundTools?: {
         /** Whether the owner who delegated this by voice still holds the conversation. */
         ownerHolds?: () => boolean;
@@ -6674,6 +6701,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!claimed) return;
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
+    notePromised(claimed, promised);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
@@ -6892,7 +6920,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) =>
                   (news = newsForOperator(claimed, currentTrustTier === "owner", told, ...beside))
               : undefined;
-          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
+          const readSaid = isTold
+            ? saidElsewhere(claimed, wait?.hidden, promised !== undefined)
+            : undefined;
           const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
@@ -6941,6 +6971,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
                       givenSources: () => claimed.givenSources ?? [],
+                      promisedAt: () => claimed.promisedAt,
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -7023,7 +7054,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const heard = asked && (isPrivateTask(claimed) ? HEARD : HEARD_IN_PUBLIC);
               const known =
                 driverOf(operator.target) === "brain" && !lookup
-                  ? [facts?.text, heard, claimed.afterHiddenQuestion && AFTER_HIDDEN_QUESTION]
+                  ? [
+                      facts?.text,
+                      heard,
+                      promised &&
+                        describePromise(ledger.database, claimed.sessionId, promised, {
+                          mayTell: canPeekContext(claimed.sessionId),
+                          timeZone: options.ownerClock?.timeZone,
+                        }),
+                      claimed.afterHiddenQuestion && AFTER_HIDDEN_QUESTION,
+                    ]
                       .filter(Boolean)
                       .join("\n\n")
                   : "";
@@ -10489,6 +10529,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (!analysisSwap) clearAnalysis(sessionId);
               if (!analysisSwap)
                 connection.givenThrough = captured.snapshot.capturedThroughSequence;
+              if (recoveringMediaConnection && isPrivateConversation(sessionId))
+                keepHungUpCall(sessionId, recoveringMediaConnection, true);
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) {
                 registerCallLeg(sessionId, connection);
@@ -10745,6 +10787,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 if (connection?.pendingMediaReplacement) {
                   finishPhoneObservation(connection, "disconnected");
                   connection.pendingMediaReplacement = false;
+                  lostCallOver(sessionId, connection);
                   const isOwnerCall =
                     connection.state === "closed" &&
                     !wasSwap &&
@@ -14855,6 +14898,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const end = Date.now() + (options.lastWordsWaitMs ?? 30_000);
     const occupied = () =>
       call.name === "delegate_to_operator" && !closing && !slot.free && Date.now() < end;
+    // A line that was lost is over now, too, for what she promised on it.
+    const last = openAiConnections.get(call.voiceSessionId);
+    if (last?.providerSessionId === call.providerSessionId && unendedCallId(call.voiceSessionId))
+      keepHungUpCall(call.voiceSessionId, last);
     while (occupied()) await Bun.sleep(100);
     const connection = resumeHungUpCall(call);
     if (!connection) return;
@@ -14880,7 +14927,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       jobAlerts.notStarted(request.voiceSessionId, request.text, request.providerCallId);
   };
 
-  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+  const handleOpenAiFunctionCall = async (request: FunctionCall): Promise<void> => {
+    const { task } = slot;
+    const asked = task && ledger.delegationForTask(task.sessionId, task.taskId);
+    // Work that the owner typed takes no addition from a call, so a promise comes after it.
+    const call: FunctionCall =
+      request.promised && asked?.providerSessionId !== request.providerSessionId
+        ? { ...request, name: "delegate_to_operator" }
+        : request;
     if (call.name !== "delegate_to_operator")
       return call.afterHangUp
         ? handleLastWords({ ...call, afterHangUp: true })
@@ -14896,7 +14950,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ) {
         await makeWayForCall();
         // If they hung up meanwhile, this was their last request on that call.
-        if (hungUpCalls.has(call.providerSessionId)) isLastWords = true;
+        if (hungUpCalls.get(call.providerSessionId)?.goesOn === false) isLastWords = true;
       }
       await (isLastWords
         ? handleLastWords({ ...call, afterHangUp: true })
@@ -15050,6 +15104,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const task = slot.task;
       if (!task || task.state !== "active" || task.sessionId !== call.voiceSessionId)
         throw new Error("No matching active task to steer");
+      notePromised(task, call.promised);
       // What she says while the operator waits on a question is her answer to it.
       const waiting = externalPhoneSession ? undefined : openQuestion(task);
       // After the hang-up nobody can ask again, so the work gets them with what is known of them.
@@ -15376,6 +15431,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           scenes ? { text: scenes, sources: [] } : undefined,
         ].filter((part) => part !== undefined);
     await dispatchPending(pending, {
+      promised: call.promised,
       background: found.length
         ? {
             text: found.map(({ text }) => text).join("\n"),

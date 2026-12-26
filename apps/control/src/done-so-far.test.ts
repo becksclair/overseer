@@ -56,8 +56,8 @@ class Voice extends FakePhoneRealtime {
   }
 }
 
-async function onCall(voice = new Voice()) {
-  const work = await startTypedWork({ openAiRealtime: voice });
+async function onCall(voice = new Voice(), options: Partial<OperatorRuntimeOptions> = {}) {
+  const work = await startTypedWork({ openAiRealtime: voice, ...options });
   const desk = await work.owner("mac", undefined, CARDS);
   const { epoch } = desk.socket;
   const { reminders } = work.ledger;
@@ -254,6 +254,39 @@ describe("a job that goes on after one part of it is done", () => {
       expect(note.sources).toEqual([]);
       expect(note.isCurrent!()).toBe(true);
     }
+  });
+
+  test("has her know that a rule was refused before she is given an answer that says it is saved", async () => {
+    const CLAIM = "Saved your Heron preference.";
+    const { work, voice, asks, done, results } = await onCall(undefined, {
+      judgeRuleChange: async ({ after }) => after !== "Order the Heron",
+    });
+    work.runtime.recordVoiceTurn({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      role: "user",
+      text: "When you order my coffee, I want the Heron.",
+      startMs: 1_000,
+      sources: [],
+    });
+    let known: string[] = [];
+    await asks([
+      ["add_standing_instruction", { text: "Order the Heron" }],
+      () => {
+        // The answer is not written yet.
+        known = done().map(({ brief }) => brief);
+        return ["add_standing_instruction", { text: "Order the Marlin" }];
+      },
+      { says: CLAIM },
+    ]);
+    await until(() => results().length > 0);
+    expect(JSON.stringify(voice.outputs)).toContain(CLAIM);
+    expect(known).toEqual([expect.stringContaining("a new standing rule, which is not saved")]);
+    // What was refused can be what others wrote, and this is told as Overseer's own word.
+    expect(known[0]).not.toContain("Heron");
+    expect(done()).toHaveLength(2);
+    expect(done()[1]!.brief).toContain('the standing rule "Order the Marlin" was saved');
+    for (const note of done()) expect(note.isCurrent!()).toBe(true);
   });
 
   test("keeps to itself what was typed about something private", async () => {
@@ -550,6 +583,28 @@ describe("what a tool has done", () => {
       { before: has },
       { kind: "thread", did: "unwatched", id: "thread-1", title: "Tidy the shed" },
     ],
+    // A refusal of one is told, without the words of a new one.
+    [
+      "add_standing_instruction",
+      { text: "Order the Kestrel" },
+      { kind: "denied", reason: "They did not ask for this." },
+      { before: has, after: has },
+      { kind: "rule", did: "refused", id: expect.any(String) },
+    ],
+    [
+      "update_standing_instruction",
+      { id: RULE.id, revision: 1, text: "Order the Kestrel" },
+      { kind: "denied", reason: "They did not ask for this." },
+      { before: has, after: has },
+      { kind: "rule", did: "refused", id: RULE.id, text: RULE.text },
+    ],
+    [
+      "delete_standing_instruction",
+      { id: RULE.id, revision: 1 },
+      { kind: "denied", reason: "They did not ask for this." },
+      { before: has, after: has },
+      { kind: "rule", did: "refused", id: RULE.id, text: RULE.text },
+    ],
     // None of these changed anything.
     [
       "add_standing_instruction",
@@ -560,8 +615,8 @@ describe("what a tool has done", () => {
     ],
     [
       "delete_standing_instruction",
-      { id: RULE.id, revision: 2 },
-      { kind: "denied", reason: "The instruction changed." },
+      { id: "gone", revision: 2 },
+      { kind: "denied", reason: "There is no such instruction." },
       { before: has, after: has },
       undefined,
     ],
@@ -622,6 +677,28 @@ describe("what a tool has done", () => {
       expect(stillHolds(there, over)).toBe(false);
       expect(stillHolds(gone, over)).toBe(true);
     }
+  });
+
+  test.each([
+    [
+      "en",
+      "a new standing rule, which is not saved",
+      'the standing rule "Go", which stays as it is',
+    ],
+    [
+      "es-ES",
+      "una instrucción permanente nueva, que no está guardada",
+      'la instrucción permanente "Go", que sigue como estaba',
+    ],
+  ] as const)("says in %s what a refusal left as it was", (locale, added, changed) => {
+    const { workDoneBrief } = controlPrompts(locale);
+    const refused = { kind: "rule", did: "refused", id: "r" } as const;
+    expect(workDoneBrief(refused)).toContain(added);
+    expect(workDoneBrief({ ...refused, text: "Go" })).toContain(changed);
+    const now = recordsOf([], [{ ...RULE, id: "r", text: "Go" }], []);
+    expect(stillHolds(now, refused)).toBe(true);
+    expect(stillHolds(now, { ...refused, text: "Go" })).toBe(true);
+    expect(stillHolds(now, { ...refused, text: "Stop" })).toBe(false);
   });
 
   test("names a thread without a title by its ID", () => {
