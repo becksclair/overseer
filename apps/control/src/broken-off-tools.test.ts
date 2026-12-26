@@ -3,13 +3,16 @@ import { Database, SQLiteError } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { NothingDoneError } from "@overseer/operator-contract";
 import { toolService } from "./control-service-fixture.ts";
+import type { WorkDone } from "./done-so-far.ts";
 import { createLegReads, inOneTransaction, wasUndone } from "./leg-reads.ts";
 import { brokenOff } from "./silent-owner-cards.ts";
 
 const TIMES = { dueAt: "2099-01-03T18:00:00+01:00", timezone: "Europe/Madrid" };
 
 test("a save that the ledger refuses is known to have changed nothing", async () => {
-  await using fixture = toolService({}, "Remind me of the basil");
+  const done: string[] = [];
+  const onWorkDone = ({ what }: WorkDone) => done.push(`${what.kind} ${what.did}`);
+  await using fixture = toolService({ onWorkDone }, "Remind me of the basil");
   await fixture.connect("owner", "desktop");
   const { ledger } = fixture;
   const tools = fixture.offered("owner");
@@ -42,6 +45,8 @@ test("a save that the ledger refuses is known to have changed nothing", async ()
     expect((error as Error).cause).toBeInstanceOf(SQLiteError);
   }
   expect(state()).toEqual(before);
+  // Only the rule from before is noted as done.
+  expect(done).toEqual(["rule saved"]);
 });
 
 test("a lookup that breaks off changed nothing", async () => {
