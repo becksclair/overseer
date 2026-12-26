@@ -373,6 +373,8 @@ type TypedRecord = {
   private: string;
   revision: string;
   uncommitted: string[];
+  /** Where the owner was, which says what day it was to them. */
+  zone: string;
   grading: Grading;
   turns: {
     text: string;
@@ -442,7 +444,7 @@ async function gradingChecks(
 /** Holds each answer against every paper she had been shown by then. */
 async function claimsAbout(
   folder: string,
-  { turns }: TypedRecord,
+  { turns, zone }: TypedRecord,
   replies: readonly (readonly { text: string }[])[],
   spent: { usd: number },
 ) {
@@ -453,7 +455,7 @@ async function claimsAbout(
         ...(await judgeClaims(
           readingKey(),
           {
-            today: dayOf(askedAt),
+            today: dayOf(askedAt, zone),
             paper: turns
               .slice(0, index + 1)
               .flatMap(({ papers }) => papers ?? [])
@@ -517,7 +519,9 @@ function print(title: string, { folder, checks }: { folder: string; checks: Awar
     console.log(`  ${status.padEnd(10)} ${id}: ${detail}`);
 }
 
-const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
+/** The owner's day, which late or early enough is not the day in UTC. */
+const dayOf = (at: number, zone: string) =>
+  new Date(at).toLocaleDateString("sv-SE", { timeZone: zone });
 
 /** A call as the readings see it. */
 function sittingOfCall(
@@ -528,7 +532,7 @@ function sittingOfCall(
   const second = moments.filter(({ step }) => step.startsWith("cue"))[1];
   const later = second ? second.at - startedAt : Infinity;
   return {
-    on: dayOf(startedAt),
+    on: dayOf(startedAt, zone),
     lines: lines.flatMap(({ who, text }) =>
       who === "Owner"
         ? { who: "owner", text }
@@ -572,7 +576,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
     folder,
     record.grading,
     {
-      on: dayOf(record.turns[0]!.askedAt),
+      on: dayOf(record.turns[0]!.askedAt, record.zone),
       lines,
       drafts: record.drafts,
       laterAnswers: replies.slice(1).flat().length,
@@ -791,6 +795,7 @@ async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"
   }
   return {
     sessionId: chat.sessionId,
+    zone,
     grading,
     turns: sent,
     drafts: lab.drafts(),

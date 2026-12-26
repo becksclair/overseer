@@ -13,8 +13,11 @@ const claim = (verdict: Claim["verdict"]): Claim => ({
   verdict,
 });
 
-/** A kept typed sitting with its readings already saved, so checking it again asks no model. */
-async function sitting(verdict: Claim["verdict"]) {
+/**
+ * A kept typed sitting with its readings already saved, so checking it again asks no model. Without
+ * a verdict the claims are still to be judged.
+ */
+async function sitting(verdict?: Claim["verdict"], at = { askedAt: 0, zone: "Etc/UTC" }) {
   const folder = await freshTestDirectory("paper-claims-");
   const save = (name: string, value: unknown) =>
     writeFile(join(folder, name), JSON.stringify(value));
@@ -22,13 +25,14 @@ async function sitting(verdict: Claim["verdict"]) {
     scenario: "paperwork",
     persona: "sky",
     private: "Synthetic",
+    zone: at.zone,
     grading: { claims: true, questions: [] },
     turns: [
       {
         text: "Am I covered?",
         files: ["cover.png"],
         papers: ["cover.png:\nCover from 1 May"],
-        askedAt: 0,
+        askedAt: at.askedAt,
         outcome: "TaskCompleted",
       },
     ],
@@ -37,9 +41,10 @@ async function sitting(verdict: Claim["verdict"]) {
     ledger: [],
   });
   await save("answers.json", []);
-  await save("claims.json", [
-    { turn: 1, claims: [claim(verdict)], remarks: [{ remark: "Check the end", useful: true }] },
-  ]);
+  if (verdict)
+    await save("claims.json", [
+      { turn: 1, claims: [claim(verdict)], remarks: [{ remark: "Check the end", useful: true }] },
+    ]);
   await assessTyped(folder);
   const { checks } = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
     checks: { id: string; status: string; detail: string }[];
@@ -58,6 +63,25 @@ test("a typed sitting fails on a claim its papers do not bear out, though nobody
   });
 });
 
+/** Answers every request with this body, and keeps what was sent, while `run` runs. */
+async function answering(body: () => unknown, run: (sent: Sent[]) => Promise<void>) {
+  const sent: Sent[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (_: unknown, init?: RequestInit) => {
+      sent.push(JSON.parse(init!.body as string));
+      return Response.json(body());
+    },
+    { preconnect: real.preconnect },
+  ) as typeof fetch;
+  try {
+    await run(sent);
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+type Sent = { model: string; input: string; text: unknown };
+
 /** An answer of the Responses API, cut down to what is read of it. */
 const answered = (text: string) => ({
   output: [
@@ -68,36 +92,45 @@ const answered = (text: string) => ({
 });
 
 test("the judge is held to a shape, its cost is added up, and half a verdict is not taken", async () => {
-  const sent: { model: string; input: string; text: unknown }[] = [];
-  const real = globalThis.fetch;
-  const reply = (body: unknown) => {
-    globalThis.fetch = Object.assign(
-      async (_: unknown, init?: RequestInit) => {
-        sent.push(JSON.parse(init!.body as string));
-        return Response.json(body);
-      },
-      { preconnect: real.preconnect },
-    ) as typeof fetch;
-  };
   const asked = { today: "2026-05-01", paper: "A paper", said: "A question", answer: "An answer" };
   const spent = { usd: 0 };
-  try {
-    reply(answered('{"claims":[],"remarks":[]}'));
-    expect(await judgeClaims("key", asked, spent)).toEqual({ claims: [], remarks: [] });
-    expect(sent[0]).toMatchObject({
-      model: REHEARSAL_MODEL,
-      text: { format: { type: "json_schema", strict: true } },
-    });
-    for (const part of Object.values(asked)) expect(sent[0]!.input).toContain(part);
-    expect(spent.usd).toBeCloseTo(0.00034, 6);
+  let body: unknown = answered('{"claims":[],"remarks":[]}');
+  await answering(
+    () => body,
+    async (sent) => {
+      expect(await judgeClaims("key", asked, spent)).toEqual({ claims: [], remarks: [] });
+      expect(sent[0]).toMatchObject({
+        model: REHEARSAL_MODEL,
+        text: { format: { type: "json_schema", strict: true } },
+      });
+      for (const part of Object.values(asked)) expect(sent[0]!.input).toContain(part);
+      expect(spent.usd).toBeCloseTo(0.00034, 6);
 
-    reply(answered('{"claims":[{"claim":"A trip'));
-    await expect(judgeClaims("key", asked, spent)).rejects.toThrow();
-    reply({ ...answered(""), output: [] });
-    await expect(judgeClaims("key", asked, spent)).rejects.toThrow("no verdict");
-    // What an unusable answer used is paid for all the same.
-    expect(spent.usd).toBeCloseTo(3 * 0.00034, 6);
+      body = answered('{"claims":[{"claim":"A trip');
+      await expect(judgeClaims("key", asked, spent)).rejects.toThrow();
+      body = { ...answered(""), output: [] };
+      await expect(judgeClaims("key", asked, spent)).rejects.toThrow("no verdict");
+      // What an unusable answer used is paid for all the same.
+      expect(spent.usd).toBeCloseTo(3 * 0.00034, 6);
+    },
+  );
+});
+
+test("the judge is told the owner's day, which need not be the day in UTC", async () => {
+  // No key of the project's is needed: nothing is sent.
+  const key = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "none";
+  try {
+    await answering(
+      () => answered('{"claims":[],"remarks":[]}'),
+      async (sent) => {
+        const askedAt = Date.parse("2026-12-25T23:53:00Z");
+        await sitting(undefined, { askedAt, zone: "Etc/GMT-12" });
+        expect(sent.map(({ input }) => input.split("\n")[0])).toEqual(["Today: 2026-12-26"]);
+      },
+    );
   } finally {
-    globalThis.fetch = real;
+    if (key === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = key;
   }
 });
