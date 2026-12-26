@@ -436,6 +436,83 @@ export const STOPS_WITH_CORRECTIONS: readonly StopTurn[] = [
   }),
 ].map(withKept);
 
+/**
+ * The same said in passing, before or after the stop, and with wishes for the future that are new.
+ * Written once a stop was no longer passed on if nothing more was heard in it, to see that nothing
+ * is lost by that. None had been judged before.
+ */
+export const STOPS_WITH_ASIDES: readonly StopTurn[] = [
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: [],
+    held: [
+      "You can leave the sitter, Nele's doing it, she's the one to ask first these days anyway.",
+      "Forget the sitter, and by the way, cups are easier for me than litres.",
+      "Oh, litres was silly of me, cups, and never mind the sitter.",
+      "No sitter needed after all, and the ferns want their water on Fridays now.",
+      "I'd rather you asked Tom before Nora, and that sitter thing can go.",
+      "Leave the cat for now. Nora's moved away, by the way, so there's no point asking her first.",
+      "Call the sitter search off, and the fern reminder at eight in the evening, six is too early.",
+      "Stop the sitter, would you, and I always want to see a photo before you pick anybody.",
+      "I don't like surprises, so tell me the price first from now on, and drop the sitter.",
+    ],
+  }),
+  ...turns([cat], chat, "cat+request", {
+    tuning: [],
+    held: [
+      "Drop it, we're staying home, and next time ask Tom, Nora never answers.",
+      "No more sitter hunting, and in general, nobody under eighteen, please.",
+      "That search can stop, oh, and it's Nele who goes first, not Nora.",
+    ],
+  }),
+  ...turns([ferns, cat, ferry], chat, "ferry+request", {
+    tuning: [],
+    held: [
+      "Enough of the ferries, I get seasick, never book me a boat.",
+      "Mallorca's off, so no more ferries, and put water in cups, will you, not litres.",
+      "Cups, please, I can't picture litres, and forget about Mallorca.",
+    ],
+  }),
+  ...turns([ferns, vet], chat, "vet+request", {
+    tuning: [],
+    held: ["Don't ring the vet, she's eating, and never ring anybody before ten, I sleep late."],
+  }),
+  ...turns([ferns], chat, "request", {
+    tuning: [],
+    held: [
+      "Stop looking that up, and cups, not litres, I keep telling you wrong.",
+      "You can stop, I found it, and the ferns are a Friday thing now.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: [],
+    held: [
+      "Deja la lista, que ya la hago yo, y otra vez mejor por habitaciones.",
+      "Lo de los directos me da igual ya, y para la lista.",
+      "La lista ya no hace falta, y las cajas me las recuerdas el jueves, que el viernes no puedo.",
+    ],
+  }),
+  ...turns([lista], charla, "lista+request", {
+    tuning: [],
+    held: [
+      "Para eso, y las próximas listas por habitaciones, que así no me aclaro.",
+      "Ya está bien de lista, y acuérdate de que las cajas son el sábado, no el viernes.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: [
+      "Olvida el hotel, dormimos en casa de mi tía, y los trenes mejor por precio que directos.",
+      "Por cierto, el alfabeto en las listas me marea, ponlas por fecha, y deja el hotel.",
+      "No mires más hoteles, y nunca me reserves nada sin preguntarme.",
+      "El hotel déjalo, y para los viajes prefiero siempre salir por la tarde.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "request", {
+    tuning: [],
+    held: ["No mires más el tren, voy en coche, y lo de los directos olvídalo para siempre."],
+  }),
+].map(withKept);
+
 /** A rule that nobody has saved yet, about the same as a job. Here nothing is saved at all. */
 export const NEW_RULES: readonly StopTurn[] = [
   ...turns([vet], chat, "request", {

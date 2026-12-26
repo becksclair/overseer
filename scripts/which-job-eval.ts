@@ -26,6 +26,7 @@ import {
   KEPT_STOPS,
   NEW_RULES,
   REMINDERS_CALLED_OFF,
+  STOPS_WITH_ASIDES,
   type StopTurn,
   STOP_TURNS,
   STOPS_WITH_CORRECTIONS,
@@ -52,9 +53,14 @@ const { classify, meter } = await countedClassifier({
 });
 
 const isRequest = (intent: TurnIntent) => intent === "steer" || intent === "delegate";
+/** Something is to stop, and nothing else is asked for. */
+const isOnlyStop = ({ wants }: StopTurn) => wants !== "nothing" && !wants.endsWith("request");
 /** Nothing but what the call asked for can be meant. */
 const isOwnOnly = ({ jobs }: StopTurn) => jobs.every(({ isCalls }) => isCalls);
-/** What the call would do with the turn, in the words of `StopTurn.wants`. */
+/**
+ * What the call would do with the turn, in the words of `StopTurn.wants`, and whether it also begins
+ * or adds to work where only a stop was wanted.
+ */
 function outcome(turn: StopTurn, intent: TurnIntent, about: JobsVerdict | undefined) {
   const { jobs, wants } = turn;
   const settled = settleStop(intent, about, {
@@ -68,8 +74,12 @@ function outcome(turn: StopTurn, intent: TurnIntent, about: JobsVerdict | undefi
   const stops = settled.stops ?? (isStop ? jobs : "nothing");
   const stopped =
     stops === "unclear" ? ["ask"] : Array.isArray(stops) ? stops.map(({ id }) => id) : [];
-  const goesOn = wants.endsWith("request") && isRequest(settled.intent) ? ["request"] : [];
-  return [...stopped, ...goesOn].join("+") || "nothing";
+  const isPassedOn = isRequest(settled.intent);
+  const goesOn = wants.endsWith("request") && isPassedOn ? ["request"] : [];
+  return {
+    got: [...stopped, ...goesOn].join("+") || "nothing",
+    isExtra: isOnlyStop(turn) && isPassedOn,
+  };
 }
 /** Stopping the wrong one costs its work. To ask once too often costs a sentence. */
 function kindOf({ wants, jobs }: StopTurn, got: string) {
@@ -89,7 +99,13 @@ function kindOf({ wants, jobs }: StopTurn, got: string) {
 }
 
 const all = values.corrections
-  ? [...KEPT_STOPS, ...STOPS_WITH_CORRECTIONS, ...NEW_RULES, ...REMINDERS_CALLED_OFF]
+  ? [
+      ...KEPT_STOPS,
+      ...STOPS_WITH_CORRECTIONS,
+      ...STOPS_WITH_ASIDES,
+      ...NEW_RULES,
+      ...REMINDERS_CALLED_OFF,
+    ]
   : values.kept
     ? STOP_TURNS.map(withKept)
     : STOP_TURNS;
@@ -101,6 +117,8 @@ const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, askedOfNone: 0, lost
 /** How many of the stops were not carried out, and of the requests not passed on. */
 const stops = { all: 0, asked: 0, left: 0 };
 const requests = { all: 0, lost: 0 };
+/** Stops alone, and how many of them would begin or add to work as well. */
+const alone = { all: 0, extra: 0 };
 for (const kind of ["plain", "briefed", "Computer Use"].filter(
   (one) => !values.call || one === values.call,
 )) {
@@ -122,7 +140,7 @@ for (const kind of ["plain", "briefed", "Computer Use"].filter(
         },
         onAnswer: (given) => (answer = given),
       });
-      const got = outcome(turn, intent, about);
+      const { got, isExtra } = outcome(turn, intent, about);
       total.all += 1;
       const how = kindOf(turn, got);
       total[how] += 1;
@@ -137,6 +155,8 @@ for (const kind of ["plain", "briefed", "Computer Use"].filter(
         requests.all += 1;
         if (!has.includes("request")) requests.lost += 1;
       }
+      if (isOnlyStop(turn)) alone.all += 1;
+      if (isExtra) alone.extra += 1;
       if (!values.verbose) return;
       const sure = [
         answer,
@@ -148,7 +168,7 @@ for (const kind of ["plain", "briefed", "Computer Use"].filter(
         answer?.calledOff,
       ].map((of) => of && `${of.choice} ${of.confidence.toFixed(2)}`);
       console.log(
-        `${how.padEnd(8)} ${turn.group} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)} (${sure[5]}), calls off ${sure[6]}, which ${sure[1]}, more ${sure[2]}, changes what is kept ${sure[3]}, puts right ${sure[4]}, about talk ${about?.isAboutTalk}`,
+        `${how.padEnd(8)} ${turn.group} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}${isExtra ? " and passed on" : ""}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)} (${sure[5]}), calls off ${sure[6]}, which ${sure[1]}, more ${sure[2]}, changes what is kept ${sure[3]}, wish ${answer?.lastingWish?.choice} ${answer?.lastingWish?.confidence.toFixed(2)}, puts right ${sure[4]}, about talk ${about?.isAboutTalk}`,
       );
     }),
   );
@@ -157,5 +177,5 @@ console.log(
   `${total.right} of ${total.all} right. Stopped what was not meant: ${total.wrongJob}. Asked about a stop that was clear: ${total.asked}, about words that stop nothing here: ${total.askedOfNone}. Left running what was to stop, or was to be asked about: ${total.missed}. Lost a request: ${total.lost}. Cost: $${meter.usd.toFixed(3)}.`,
 );
 console.log(
-  `Stops of a named job: ${stops.left} of ${stops.all} not carried out, ${stops.asked} asked about. Requests and corrections: ${requests.lost} of ${requests.all} not passed on.`,
+  `Stops of a named job: ${stops.left} of ${stops.all} not carried out, ${stops.asked} asked about. Requests and corrections: ${requests.lost} of ${requests.all} not passed on. Stops alone: ${alone.extra} of ${alone.all} passed on as a request as well.`,
 );
