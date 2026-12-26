@@ -2158,6 +2158,42 @@ describe("a stop of the request that started a job", () => {
     ]);
   });
 
+  test.each(["before the stop", "just before the stop goes out"])(
+    "tells the result of one that T3 never confirmed and that ends %s",
+    async (when) => {
+      using local = fixture();
+      const request = runningRequest(local);
+      local.fail.send = "ambiguous";
+      const { lane, ended } = await startedFor(local);
+      const end = () => void Object.assign(local.state, { running: false, endedAs: "completed" });
+      if (when === "before the stop") end();
+      else local.during.preflight = end;
+      request.stop();
+      await lane.afterStop();
+      await lane.start();
+      expect([stopsSent(local), local.outstanding()]).toEqual([0, false]);
+      expect(ended).toEqual(["voice-1"]);
+      expect(savedEnds(local.ledger)).toMatchObject([
+        { summary: expect.stringContaining("The coding job is done.") },
+      ]);
+      expect(waitingEnds(local.ledger)).toHaveLength(1);
+    },
+  );
+
+  test("does not tell a result again for a follow-up that never arrived", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane, tools, jobId, ended } = await startedFor(local);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    local.fail.send = "ambiguous";
+    await tools(local.scope()).invoke("coding_steer", goOn(jobId), call("go-on"));
+    request.stop();
+    await lane.afterStop();
+    expect(local.outstanding()).toBe(false);
+    expect(ended).toEqual(["voice-1"]);
+  });
+
   test("is told later if that could not be saved at once", async () => {
     using local = fixture();
     const { database } = local.ledger;

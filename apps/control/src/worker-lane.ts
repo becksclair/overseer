@@ -28,6 +28,7 @@ import {
   dropPendingSend,
   forgetCodingEnd,
   handOffCodingJobs,
+  isCodingEndSaved,
   isStoppedWithRequest,
   saveCodingEnd,
   saveHandedOffJobs,
@@ -427,6 +428,12 @@ export function createCodingWorkerLane(options: {
     if (!isAwaited && !isStopped) return;
     const worker = await readBound(job);
     if (!worker || worker.running || worker.status === "idle") return;
+    // Its run proves that the job got an instruction which T3 never confirmed.
+    const isProven =
+      (job.send_id !== null || job.delivery_unknown === 1) &&
+      worker.runId !== undefined &&
+      !isCodingEndSaved(database, jobId, worker.runId);
+    const isOwed = isAwaited || isProven;
     const wasCutOff =
       worker.status === "interrupted" &&
       worker.runId !== undefined &&
@@ -434,9 +441,9 @@ export function createCodingWorkerLane(options: {
     const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
     inOneTransaction(database, () => {
       if (isStopped) update(jobId, { state: "stopped" });
-      if (isAwaited) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
+      if (isOwed) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
     });
-    if (isAwaited) options.onEnded?.(job.session_id);
+    if (isOwed) options.onEnded?.(job.session_id);
   }
 
   /** Settles what a restart, an outage or a reset left open. */

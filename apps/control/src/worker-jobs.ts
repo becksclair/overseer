@@ -185,9 +185,14 @@ export function codingEnd(
       .get(awaited(job.id), itemAlert(key))
   )
     return "awaited";
-  const saved = database.query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?").get(key);
-  return saved ? "told" : undefined;
+  return isCodingEndSaved(database, job.id, thread.runId) ? "told" : undefined;
 }
+
+/** Whether the end of this run is in the owner's inbox. */
+export const isCodingEndSaved = (database: Database, jobId: string, runId: string): boolean =>
+  database
+    .query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?")
+    .get(endedKey(jobId, runId)) !== null;
 
 /** Whether a watch of its thread has told the owner of the end that this item is about. */
 export function isEndToldByWatch(database: Database, dedupeKey: string): boolean {
