@@ -105,6 +105,17 @@ async function asked(
   };
 }
 
+async function followUp(
+  owner: Awaited<ReturnType<typeof asked>>["desk"],
+  id: string,
+  question: string,
+) {
+  const steps = await owner.say(id, question, [], []);
+  const request = steps.find(({ text }) => text.includes(question));
+  if (!request) throw new Error(`The model never received "${question}"`);
+  return request;
+}
+
 const quiet = () => Bun.sleep(150);
 /** The owner turns it off in the settings. */
 const turnOff = async ({ runtime, ledger }: Awaited<ReturnType<typeof startTypedWork>>) => {
@@ -182,11 +193,11 @@ describe("a worker that finishes while the owner is away", () => {
 
     // Her thread has it now, so the next request does not bring it once more.
     const again = await work.owner("mac");
-    const [request] = await again.say("next", "And the market?", [], []);
-    expect(request!.text).toContain("BEGIN ENDED WORK");
-    expect(request!.text).not.toContain("BEGIN WORKER RESULTS");
-    expect(request!.text).toContain(rule);
-    expect(request!.text).not.toContain("already_known");
+    const request = await followUp(again, "next", "And the market?");
+    expect(request.text).toContain("BEGIN ENDED WORK");
+    expect(request.text).not.toContain("BEGIN WORKER RESULTS");
+    expect(request.text).toContain(rule);
+    expect(request.text).not.toContain("already_known");
   });
 
   test("is known on their other devices, and ends nothing that memory may keep", async () => {
@@ -201,8 +212,8 @@ describe("a worker that finishes while the owner is away", () => {
     expect(areNamed(recordedSources(work.ledger.database, "mac", post.eventId))).toBeTrue();
 
     const pocket = await work.owner("pocket", "phone");
-    const [request] = await pocket.say("later", "Which bakery was that?", [], []);
-    expect(request!.text).toContain("The bakery opens at nine tomorrow.");
+    const request = await followUp(pocket, "later", "Which bakery was that?");
+    expect(request.text).toContain("The bakery opens at nine tomorrow.");
     const desk = await work.owner("mac");
     await desk.say("thanks", "Thanks", [], []);
     expect(areNamed(recordedSources(work.ledger.database, "mac", "task-thanks"))).toBeTrue();
@@ -233,8 +244,8 @@ describe("a worker that finishes while the owner is away", () => {
     expect(store.told(id)).toEqual([]);
     expect(store.forOtherThread.told(id)[0]?.text).toContain("Q77K23");
     const desk = await work.owner("mac");
-    const [next] = await desk.say("next", "Which menu?", [], []);
-    expect(next!.text).toContain("Q77K23");
+    const next = await followUp(desk, "next", "Which menu?");
+    expect(next.text).toContain("Q77K23");
     expect(store.told(id)[0]?.text).toContain("Q77K23");
   });
 
@@ -290,8 +301,8 @@ describe("a worker that finishes while the owner is away", () => {
       "exclude",
     );
     const pocket = await work.owner("pocket", "phone");
-    const [request] = await pocket.say("later", "Which bakery was that?", [], []);
-    expect(request!.text).not.toContain("opens at nine tomorrow");
+    const request = await followUp(pocket, "later", "Which bakery was that?");
+    expect(request.text).not.toContain("opens at nine tomorrow");
   });
 
   test("shares one turn and one message with others that ended by then", async () => {
@@ -362,14 +373,14 @@ describe("a worker that finishes while the owner is away", () => {
     finish();
     await until(() => open().length === 0);
     const again = await work.owner("mac");
-    const [next] = await again.say("next", "And the market?", [], []);
+    const next = await followUp(again, "next", "And the market?");
     expect(turns()).toHaveLength(2);
     expect(turns()[0]!.toolChoice).not.toBe("required");
     expect(turns()[1]!.toolChoice).toBe("required");
     expect(turns()[1]!.text).toContain("IDs still open for write_to_owner");
     expect(turns()[1]!.text).toContain("Text outside the tool reaches nobody.");
-    expect(next!.text).not.toContain("IDs still open for write_to_owner");
-    expect(next!.toolChoice).not.toBe("required");
+    expect(next.text).not.toContain("IDs still open for write_to_owner");
+    expect(next.toolChoice).not.toBe("required");
     expect(posts()).toEqual(["The bakery opens at nine."]);
     expect(items()).toHaveLength(1);
   });
@@ -1400,8 +1411,11 @@ describe("the owner comes first while she writes", () => {
     if (kind === "phone line") work.ledger.conversation.leave("pocket");
     if (kind === "separate job") work.ledger.conversation.leave("mac");
     if (kind === "reset") {
+      const generation = work.ledger.operatorGeneration("pocket")!.threadGeneration;
       pocket.socket.send({ ...resetCommand("pocket", pocket.socket.epoch), source: "android" });
-      await clock.until(() => work.ledger.operatorGeneration("pocket")?.threadGeneration === 2);
+      await clock.until(
+        () => work.ledger.operatorGeneration("pocket")!.threadGeneration > generation,
+      );
     }
     if (!during) finish();
     await clock.until(() => open().length === 0);
