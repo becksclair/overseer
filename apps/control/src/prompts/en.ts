@@ -81,6 +81,8 @@ export interface ControlPrompts {
   }) => string;
   /** What a request has verifiably done, although it goes on. She is not to speak because of it. */
   readonly workDoneBrief: (done: DoneThing) => string;
+  /** Takes the place of such a brief if what became of the thing since is private. */
+  readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
   readonly approvalCardText: (change: PluginApprovalChange, message: MessageOnCard) => string;
   /** That she may not be told what it says, or with `isBegun` no more of it. */
@@ -356,7 +358,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       conversation,
       "Look for what would help in this conversation about what she last mentioned: her long-term memory, calendar, notes (including Now.md), mail and messages, active projects/threads, or the web. Include what the conversation is likely to turn to next: related plans, earlier decisions, people or preferences, other gifts or purchases, unfinished to-dos, and their dates.",
       "Read only. Do not send, reply to, create, change, share or delete anything, and do not ask questions.",
-      'The conversation comes from speech recognition, so names may be misheard ("Emma" for "Inma"): also search by what is said about them (a birthday, a gift, a trip) and by similar spellings.',
+      'The conversation comes from speech recognition, so names may be misheard ("Emma" for "Irma"): also search by what is said about them (a birthday, a gift, a trip) and by similar spellings.',
       "If what you would report is already in your earlier replies in this thread, reply exactly: Nothing relevant",
       "Never report missing plugins, unconnected integrations, unavailable tools, or what you could not check. If you do not find concrete verified facts, reply exactly: Nothing relevant",
       'Reply with at most five lines. Each line is one fact of at most twenty words, with exact names, dates and numbers, ending with its source in brackets, such as "(calendar)" or "(Obsidian: Birthdays.md)". No introduction, no advice, no prose. If nothing useful turns up, reply exactly: Nothing relevant',
@@ -477,6 +479,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       (_, name) =>
         `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
     ),
+  doneNoLongerHolds:
+    "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>
     [
       withQuotedNames(

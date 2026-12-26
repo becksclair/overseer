@@ -208,7 +208,7 @@ import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeApprovedCards } from "./approved-cards.ts";
-import { purgeCallRecords } from "./call-records.ts";
+import { clearUnheard, purgeCallRecords } from "./call-records.ts";
 import {
   ContextPointerStore,
   migrateContextPointers,
@@ -4495,6 +4495,7 @@ export class Ledger {
       const begun = this.startOverInside(command.sessionId, current.threadGeneration, "reset", now);
       limitCallsAtReset(this.database, command.sessionId);
       purgeApprovedCards(this.database, command.sessionId);
+      clearUnheard(this.database, command.sessionId);
       this.conversation.clear(
         command.sessionId,
         this.session(command.sessionId).last_event_sequence,
