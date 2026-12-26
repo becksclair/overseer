@@ -916,6 +916,12 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 }
 
+/** Why the Claude route could not send with this key file, for a check before any request. */
+export function claudeKeyProblem(keyFile: string | undefined, excluded: string[]) {
+  const route = claudeBrainRoute(keyFile, excluded, undefined, CLAUDE_BRAIN_MODELS[0]);
+  return checkProviderAuth(route.models, ANTHROPIC_PROVIDER);
+}
+
 /** Why `providerId` cannot send now, if it cannot: its credential is missing, invalid or unreachable. */
 async function checkProviderAuth(
   models: MutableModels,
