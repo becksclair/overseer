@@ -66,6 +66,46 @@ const CONFIG = [
 ];
 /** Below `~/.local/share` or `XDG_DATA_HOME`. */
 const DATA = ["keyrings", "kwalletd"];
+/**
+ * Browser profiles below the home folder, with their cookies and saved sign-ins. Downloads are not
+ * in them. The names with a hyphen or a dot also stand for other channels and for web apps, such as
+ * "google-chrome-beta" and "com.apple.Safari.WebApp". Those with a space are named one by one.
+ */
+const BROWSERS = [
+  "Library/Application Support/Google/Chrome",
+  "Library/Application Support/Google/Chrome Beta",
+  "Library/Application Support/Google/Chrome Dev",
+  "Library/Application Support/Google/Chrome Canary",
+  "Library/Application Support/Google/Chrome for Testing",
+  "Library/Application Support/Chromium",
+  "Library/Application Support/BraveSoftware",
+  "Library/Application Support/Microsoft Edge",
+  "Library/Application Support/Microsoft Edge Beta",
+  "Library/Application Support/Microsoft Edge Dev",
+  "Library/Application Support/Microsoft Edge Canary",
+  "Library/Application Support/Arc",
+  "Library/Application Support/Firefox",
+  "Library/Safari",
+  "Library/Cookies",
+  "Library/Containers/com.apple.Safari",
+  ".mozilla/firefox",
+  "snap/firefox/common/.mozilla/firefox",
+  "snap/chromium/common/chromium",
+  ".var/app/org.mozilla.firefox/.mozilla/firefox",
+  ".var/app/org.mozilla.firefox/config/mozilla/firefox",
+  ".var/app/com.google.Chrome/config/google-chrome",
+  ".var/app/org.chromium.Chromium/config/chromium",
+  ".var/app/com.brave.Browser/config/BraveSoftware",
+  ".var/app/com.microsoft.Edge/config/microsoft-edge",
+];
+/** The same below `~/.config` or `XDG_CONFIG_HOME`. */
+const CONFIG_BROWSERS = [
+  "google-chrome",
+  "chromium",
+  "BraveSoftware",
+  "microsoft-edge",
+  "mozilla/firefox",
+];
 /** Settings whose value is a file with a key, a sign-in or settings of the daemon. */
 const FILE_SETTING =
   /^(?:OVERSEER_[A-Z0-9_]+|GOOGLE_APPLICATION)_(?:CREDENTIALS?|KEY_FILE|CONFIG)$/u;
@@ -95,11 +135,13 @@ const plain = (path: string) =>
 const within = (folder: string, path: string) =>
   path === folder || path.startsWith(folder === "/" ? folder : `${folder}/`);
 const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}:${ino}`;
+/** The data of another app. macOS can ask the owner when one app looks at it, so nothing here does. */
+const isContainer = (path: string) => /\/Library\/(?:Group )?Containers\/[^/]+$/u.test(path);
 /** Where a path leads, also if the last part of it does not exist. */
-const real = (path: string): Promise<string> =>
-  realpath(path).catch(async () =>
-    path === "/" ? path : join(await real(dirname(path)), basename(path)),
-  );
+const real = (path: string): Promise<string> => {
+  const above = async () => (path === "/" ? path : join(await real(dirname(path)), basename(path)));
+  return isContainer(path) ? above() : realpath(path).catch(above);
+};
 const moved = () => new Refused("The path changed while Overseer opened it. Nothing was read.");
 
 /** Paths as they are written and where they lead. */
@@ -147,6 +189,8 @@ async function closedPaths({
   const files = [
     // Named on its own as well, because it can be a link to a file elsewhere.
     join(home, ".overseer", "daemon.env"),
+    ...below([home], BROWSERS),
+    ...below(roots("XDG_CONFIG_HOME", ".config"), CONFIG_BROWSERS),
     ...Object.entries(environment).flatMap(([name, value]) =>
       value && FILE_SETTING.test(name) ? resolve(value) : [],
     ),
@@ -186,9 +230,9 @@ export class ClosedPlaces {
   static async now(options: ClosedPlacesOptions = {}): Promise<ClosedPlaces> {
     const { places, files } = await closedPaths(options);
     const identities = await Promise.all(
-      [...places, ...files].map((path) =>
-        stat(path, { bigint: true }).then(identity, () => undefined),
-      ),
+      [...places, ...files]
+        .filter((path) => !isContainer(path))
+        .map((path) => stat(path, { bigint: true }).then(identity, () => undefined)),
     );
     return new ClosedPlaces(
       await spellings(places),
@@ -202,7 +246,7 @@ export class ClosedPlaces {
     const at = plain(path);
     return (
       this.#places.some((place) => within(place, at)) ||
-      // Such as "overseer.sqlite-wal" or "brain-credentials.json.123.tmp".
+      // Such as "overseer.sqlite-wal", "brain-credentials.json.123.tmp" or "google-chrome-beta".
       this.#files.some(
         (file) => at.startsWith(file) && /^(?:$|[-.~/])/u.test(at.slice(file.length)),
       )

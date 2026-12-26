@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import * as files from "node:fs/promises";
 import * as os from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { ClosedPlaces, type ClosedPlacesOptions } from "./closed-places.ts";
 import { linuxLedgerPaths, macLedgerPaths } from "./project-directory.ts";
 import {
@@ -69,8 +69,15 @@ async function expectClosed(path: string, options: ClosedPlacesOptions = {}) {
   });
   expect(replies[2]).toEqual({ refused: expect.stringContaining(CLOSED) });
 }
-const expectOpen = async (path: string, options?: ClosedPlacesOptions) =>
+/** Every tool gives out a file. */
+async function expectOpen(path: string, options: ClosedPlacesOptions = {}) {
   expect({ path, text: (await read(path, options)).data?.text }).toEqual({ path, text: KEY });
+  const { data } = await find({ folder: dirname(path), text: KEY }, options);
+  expect(data.found.map((file: { path: string }) => file.path)).toContain(basename(path));
+  expect(await handFiles([path], { environment: {}, ...options })).toMatchObject({
+    files: [{ location: path, base64: btoa(KEY) }],
+  });
+}
 
 describe("what is closed", () => {
   test.each([
@@ -111,6 +118,39 @@ describe("what is closed", () => {
     ".t3/userdata/cloud-auth-token.json",
     ".terraform.d/credentials.tfrc.json",
     ".vault-token",
+    // Browser profiles
+    ...[
+      "Google/Chrome",
+      "Chromium",
+      "BraveSoftware/Brave-Browser",
+      "Microsoft Edge",
+      "Arc/User Data",
+    ]
+      .concat("Google/Chrome Beta", "Google/Chrome Dev", "Google/Chrome Canary")
+      .concat("Google/Chrome for Testing", "Microsoft Edge Beta", "Microsoft Edge Dev")
+      .concat("Microsoft Edge Canary")
+      .map((browser) => `Library/Application Support/${browser}/Default/Cookies`),
+    "Library/Application Support/Firefox/Profiles/a.default/logins.json",
+    "Library/Safari/History.db",
+    "Library/Cookies/Cookies.binarycookies",
+    "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+    "Library/Containers/com.apple.Safari.WebApp.4711/Data/Library/Cookies/Cookies.binarycookies",
+    ".config/google-chrome/Default/Cookies",
+    ".config/google-chrome-beta/Default/Cookies",
+    ".config/chromium/Default/Cookies",
+    ".config/BraveSoftware/Brave-Browser/Default/Cookies",
+    ".config/microsoft-edge/Default/Cookies",
+    ".config/microsoft-edge-dev/Default/Cookies",
+    ".config/mozilla/firefox/a.default/logins.json",
+    ".mozilla/firefox/a.default/logins.json",
+    "snap/firefox/common/.mozilla/firefox/a.default/logins.json",
+    "snap/chromium/common/chromium/Default/Cookies",
+    ".var/app/org.mozilla.firefox/.mozilla/firefox/a.default/logins.json",
+    ".var/app/org.mozilla.firefox/config/mozilla/firefox/a.default/logins.json",
+    ".var/app/com.google.Chrome/config/google-chrome/Default/Cookies",
+    ".var/app/org.chromium.Chromium/config/chromium/Default/Cookies",
+    ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Default/Cookies",
+    ".var/app/com.microsoft.Edge/config/microsoft-edge/Default/Cookies",
   ])("%s", (path) => expectClosed(put(path)));
 
   test("processes and devices", async () => {
@@ -200,6 +240,7 @@ describe("what is closed", () => {
     };
     for (const name of [
       "config/gh/hosts.yml",
+      "config/chromium/Default/Cookies",
       "data/keyrings/a",
       "data/overseer/control",
       "codex/auth.json",
@@ -224,6 +265,44 @@ test("the owner's own files stay open, whatever they are called", async () => {
     "projects/oak/.npmrc",
   ])
     await expectOpen(put(path));
+});
+
+test("what plugins and apps save for the owner stays open", async () => {
+  for (const path of [
+    // Where Sky CUA puts what it captures, with and without a runtime folder.
+    join(root, "sky-cua-uid-501/captures/a.png"),
+    join(root, "run/sky-cua/appshots/a.webp"),
+    // The media folder of the WhatsApp app itself.
+    "Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Message/Media/a.jpg",
+    "Downloads/Google/Chrome/a.html",
+    "Music/Oak/a.flac",
+    // The owner may want their mail searched.
+    ".thunderbird/a.default/Mail/Local Folders/Inbox",
+    "Library/Thunderbird/Profiles/a.default/Mail/Local Folders/Inbox",
+    "Library/Mail/V10/a.emlx",
+  ])
+    await expectOpen(put(path));
+});
+
+test("the data of another app is not looked at to find out that it is closed", async () => {
+  const containers = [
+    "Library/Containers/com.apple.Safari",
+    "Library/Group Containers/2BUA8C4S2C.com.1password",
+  ];
+  for (const path of containers) mkdirSync(join(home, path), { recursive: true });
+  const looks = (["stat", "lstat", "realpath"] as const).map((name) => spyOn(files, name));
+  try {
+    const closed = await ClosedPlaces.now({ environment: {} });
+    for (const path of containers) {
+      expect(closed.has(join(home, path))).toBe(true);
+      await expect(closed.follow(join(home, path, "Data/a"))).rejects.toThrow(CLOSED);
+    }
+    const seen = looks.flatMap((look) => look.mock.calls.map(([path]) => String(path)));
+    expect(seen).toContain(join(home, ".ssh"));
+    expect(seen.filter((path) => containers.some((name) => path.includes(name)))).toEqual([]);
+  } finally {
+    for (const look of looks) look.mockRestore();
+  }
 });
 
 describe("other ways to a closed place", () => {
