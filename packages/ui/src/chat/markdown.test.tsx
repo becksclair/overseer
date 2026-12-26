@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { mountComponent, type RenderedElement } from "../component-fixture.ts";
+import { SceneContent, scenePollDelay } from "./apparition-scene.tsx";
+import { elementTree, mountComponent, type RenderedElement } from "../component-fixture.ts";
 import { ChatMarkdown } from "./markdown.tsx";
 import { groupRows, type ChatAsset, type ChatTimelineRow } from "./model.ts";
 
@@ -247,6 +248,80 @@ test("a table of another leg can only be read, and says where it can be edited, 
   expect(table("phone")).toContain("<input");
 });
 
+test("the inline scene keeps its source message when the timeline renders again", async () => {
+  const id = crypto.randomUUID();
+  const row: ChatTimelineRow = {
+    id: "reply",
+    role: "assistant",
+    sessionId: "desktop",
+    text: `Here. [[apparition:${id}]]`,
+  };
+  const requests: unknown[] = [];
+  const shown = mountComponent(ChatMarkdown, {
+    row,
+    options: {
+      apparition: async (input, _signal, source) => requests.push({ input, source }),
+    },
+  });
+  const scene = () => {
+    const { components } = (shown.tree() as RenderedElement).props;
+    return [...elementTree(components.p({ children: row.text }))].find(
+      ({ props }) => props.id === id,
+    )!.props;
+  };
+  const first = scene();
+  shown.setProps({ row: { ...row } });
+  expect(scene().request).toBe(first.request);
+  await first.request({ id });
+  expect(requests).toEqual([{ input: { id }, source: { sessionId: "desktop", eventId: "reply" } }]);
+});
+
+test("a scene draws choices, details and actions, and loses the controls on fallback", () => {
+  const taps: unknown[] = [];
+  const shown = mountComponent(SceneContent, {
+    snapshot: {
+      id: crypto.randomUUID(),
+      revision: 1,
+      title: "Lunch",
+      body: "Pick one",
+      presented: false,
+      scene: {
+        layout: "row",
+        position: "center",
+        motion: "none",
+        selected: "one",
+        items: [
+          {
+            id: "one",
+            title: "Garden",
+            detail: "By the lake",
+            actions: [{ id: "hours", label: "Hours" }],
+          },
+        ],
+      },
+    },
+    status: "ready",
+    failed: false,
+    interact: (...args) => taps.push(args),
+    close() {},
+  });
+  expect(shown.markup()).toContain("Garden");
+  expect(shown.markup()).toContain("By the lake");
+  for (const button of elementTree(shown.tree()))
+    if (button.type === "button" && !button.props["aria-label"]) shown.fire(button, "onClick");
+  expect(taps).toEqual([["one"], ["one", "hours"]]);
+  shown.setProps({ status: "offline" });
+  expect(shown.markup()).toContain("Garden");
+  expect(shown.markup()).toContain("Retrying");
+  for (const button of elementTree(shown.tree()))
+    if (button.type === "button" && !button.props["aria-label"])
+      expect(button.props.disabled).toBe(true);
+  shown.setProps({ status: "refused" });
+  expect(shown.markup()).toContain("Scene unavailable on this device.");
+  expect(shown.markup()).not.toContain("<button");
+  expect(shown.markup()).not.toContain("Garden");
+});
+
 test("a message keeps its parts when what it is shown with changes", () => {
   const text = "```editable-table\n| Day |\n|---|\n| Mon |\n```";
   const row: ChatTimelineRow = { id: "row", role: "assistant", text, sessionId: "phone" };
@@ -258,4 +333,17 @@ test("a message keeps its parts when what it is shown with changes", () => {
   expect(parts().pre).toBe(before.pre);
   const fence = parts().pre({}) as RenderedElement;
   expect(fence.props.options).toEqual({ assistantName: "Kate" });
+});
+
+test("unchanged mobile scenes slow down except on a call and errors always back off", () => {
+  for (const outcome of ["unchanged", "error"] as const) {
+    let delay = 0;
+    for (const expected of [2000, 4000, 8000, 16000, 30000, 30000]) {
+      delay = scenePollDelay(delay, outcome, false);
+      expect(delay).toBe(expected);
+    }
+    expect(scenePollDelay(delay, "changed", false)).toBe(2000);
+    expect(scenePollDelay(delay, "unchanged", true)).toBe(2000);
+    expect(scenePollDelay(delay, "error", true)).toBe(30000);
+  }
 });

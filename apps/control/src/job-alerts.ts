@@ -428,24 +428,14 @@ export class JobAlerts {
       },
       forThread: () => {
         const known = this.options.knownReports?.(sessionId);
-        const given: ResultItem[] = [];
-        const reports = later.map(({ report, text }) => {
-          if (!report) return text;
-          const previous = known?.get(report.key);
-          const reference = `[${report.key}] The earlier report still stands.`;
-          if (previous?.text === report.text) return reference;
-          given.push(report);
-          // A regular turn gets only the status of an unfiled worker. Its last words are new.
-          if (previous && report.text === previous.text + "\n" + text)
-            return reference + "\n" + text;
-          return report.text;
-        });
+        const given = later.flatMap(({ report }) =>
+          report && known?.get(report.key)?.text !== report.text ? [report] : [],
+        );
         const chatKnows = later.some(
           ({ report }) =>
             report && this.options.givenToChatSince?.(sessionId, report, terminal.createdAt),
         );
         return {
-          outcome: outcome(reports),
           ...(chatKnows && {
             heardBefore:
               "Your chat thread received a report on this after the job ended. You may already have told the owner there.",

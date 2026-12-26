@@ -36,18 +36,23 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 enum DeviceAPI {
-  static let session: URLSession = {
+  private static let sceneTimeout: TimeInterval = 180
+  static let session = makeSession(timeout: 30)
+  private static let sceneSession = makeSession(timeout: sceneTimeout)
+
+  private static func makeSession(timeout: TimeInterval) -> URLSession {
     let config = URLSessionConfiguration.ephemeral
     config.httpShouldSetCookies = false
     config.urlCache = nil
-    config.timeoutIntervalForRequest = 30
+    config.timeoutIntervalForRequest = timeout
     return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-  }()
+  }
 
   static func perform(_ request: URLRequest, operation: String? = nil) async throws -> (
     Data, HTTPURLResponse
   ) {
-    let (data, response) = try await session.data(for: request)
+    let client = operation == "requestScene" ? sceneSession : session
+    let (data, response) = try await client.data(for: request)
     guard let http = response as? HTTPURLResponse else {
       throw DeviceError("Invalid service response")
     }
@@ -88,6 +93,9 @@ enum DeviceAPI {
     var body = call.options as? [String: Any] ?? [:]
     let path: String
     switch call.methodName {
+    case "requestScene":
+      path = "/v1/plugins/apparition/scene"
+      method = "POST"
     case "getConversationPage":
       let before = try call.getString("before").map { "&before=" + (try component($0)) } ?? ""
       path = "/v1/conversation?limit=\(call.getInt("limit") ?? 40)" + before
@@ -265,6 +273,7 @@ enum DeviceAPI {
     }
     var request = try device.request(path)
     request.httpMethod = method
+    if call.methodName == "requestScene" { request.timeoutInterval = sceneTimeout }
     if call.methodName == "previewVoice" { request.timeoutInterval = 20 }
     if method != "GET" {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -26,6 +26,8 @@ export {
   apparitionFallback,
   withoutApparition,
   apparitionRequestSchema,
+  deviceSceneRequestSchema,
+  type DeviceSceneRequest,
   apparitionStateSchema,
   type ApparitionRequest,
   type ApparitionState,

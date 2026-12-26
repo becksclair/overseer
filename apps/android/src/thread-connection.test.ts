@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@overseer/protocol";
+import { deviceSceneActivity, deviceScenes } from "./device-scenes.ts";
 import { AndroidThreadConnection } from "./thread-connection.ts";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 
@@ -41,6 +42,36 @@ function readyEvent(session: OwningClientSession, sequence: number): EventEnvelo
 }
 
 const noop = async () => {};
+test("scene taps use the active connection once, even when the message came from elsewhere", async () => {
+  const thread = new AndroidThreadConnection();
+  const source = { sessionId: "desk", eventId: "reply" };
+  const id = crypto.randomUUID();
+  const select = { type: "select" as const, id, revision: 2, itemId: "two" };
+  const requests: unknown[] = [];
+  const reply = Promise.withResolvers<unknown>();
+  const request = deviceScenes(
+    thread,
+    async (body) => {
+      requests.push(body);
+      return reply.promise;
+    },
+    () => false,
+  );
+  await expect(request({ id }, undefined, source)).rejects.toThrow("unavailable");
+  const session = owner("phone", 7);
+  const opened = thread.connect({ ...session, mode: "start", afterSequence: 0 }, noop);
+  thread.acceptSession(session);
+  thread.acceptEvent(readyEvent(session, 1), false);
+  await opened;
+  await expect(request({ id })).rejects.toThrow("unavailable");
+  await request({ type: "layout", id, revision: 2, items: [] }, undefined, source);
+  const sent = request(select, undefined, source);
+  thread.disconnect();
+  reply.resolve({ ok: true });
+  await expect(sent).rejects.toThrow("changed");
+  expect(requests).toEqual([{ sessionId: "phone", connectionEpoch: 7, source, input: select }]);
+});
+
 test("the chat hears when the connection is ready and each time it is gone", async () => {
   const heard: string[] = [];
   const thread = new AndroidThreadConnection({
@@ -143,4 +174,51 @@ test("two hangups during startup release once and fence the late media callback"
   await expect(started).rejects.toThrow("cancelled");
   expect(voice.phase).toBe("idle");
   expect(released).toBe(1);
+});
+
+test("mobile scenes observe coverage, call activity and a fresh connection after refusal", () => {
+  const state = { connection: owner("phone", 7), onCall: false, covered: false };
+  const activity = deviceSceneActivity(() => ({ ...state }));
+  const initial = activity.read();
+  const updates: unknown[] = [];
+  const stop = activity.subscribe(() => updates.push(activity.read()));
+  activity.update();
+  expect(activity.read()).toBe(initial);
+  let wakes = 0;
+  const unsubscribe = activity.onConversationChange(() => wakes++);
+  activity.received("TaskProgress");
+  activity.received("SessionReady");
+  expect(wakes).toBe(0);
+  for (const type of [
+    "UserTurnFinal",
+    "AssistantTurnFinal",
+    "TaskDisplay",
+    "TaskAccepted",
+    "TaskCompleted",
+    "TaskFailed",
+    "TaskCancelled",
+  ] as const) {
+    activity.received(type);
+  }
+  unsubscribe();
+  activity.received("TaskDisplay");
+  expect(wakes).toBe(7);
+  expect(activity.read()).toBe(initial);
+  for (const change of [
+    { covered: true },
+    { covered: false },
+    { onCall: true },
+    { connection: owner("phone", 8) },
+  ]) {
+    Object.assign(state, change);
+    activity.update();
+    expect(updates.at(-1)).toEqual(state);
+  }
+  stop();
+  state.onCall = false;
+  activity.update();
+  expect(updates).toHaveLength(4);
+  for (const code of ["HTTP_401", "HTTP_403"]) expect(activity.refused({ code })).toBe(true);
+  for (const code of ["HTTP_502", "HTTP_503", "TRANSPORT_ERROR"])
+    expect(activity.refused({ code })).toBe(false);
 });
