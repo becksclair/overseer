@@ -135,6 +135,11 @@ test("a database is opened with no link followed, to it or to what SQLite keeps 
   makeDatabase(own);
   makeDatabase(join(elsewhere, "theirs.sqlite"));
   expect(readRows(own)).toEqual([{ v: "a" }]);
+  {
+    // The daemon can hold it for many seconds while it writes.
+    using database = labDatabase(own);
+    expect(database.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 60_000 });
+  }
   await symlink(join(elsewhere, "theirs.sqlite"), join(folder, "linked.sqlite"));
   expect(() => readRows(join(folder, "linked.sqlite"))).toThrow("unable to open database file");
   for (const suffix of ["-wal", "-shm"]) {

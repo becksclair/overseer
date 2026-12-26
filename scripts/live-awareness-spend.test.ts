@@ -775,3 +775,76 @@ test("all that is left, held by a request under way, does not cut the run", asyn
   expect(silenced).toEqual([]);
   expect(await Array.fromAsync(new Bun.Glob("runs/*/cut.json").scan(home))).toEqual([]);
 });
+
+/** Whether her daemon may send a request of this price. */
+const mayAsk = async (desk: string | undefined, usd: number) =>
+  (await atDesk(desk, "/hold", request(usd))).ok;
+
+/** A typed message during which her daemon writes to its ledger, until she is done or cut short. */
+async function whileSheWrites(during: (desk: string | undefined) => Promise<void>) {
+  let desk: string | undefined;
+  let home = "";
+  let writer: Database | undefined;
+  const release = () => {
+    writer?.run("ROLLBACK");
+    writer = undefined;
+  };
+  const silenced: string[] = [];
+  const started = await sitting("rehearsal", {
+    limitUsd: 0.5,
+    opening: (url) => (desk = url),
+    send: async () => {
+      // Booked with the $0.25 that the ledger says until then.
+      expect(await mayAsk(desk, 0.01)).toBe(true);
+      writer = new Database(join(home, "ledger.sqlite"));
+      writer.run("BEGIN EXCLUSIVE");
+      await during(desk);
+      release();
+      return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+    },
+    openLine: () => ({
+      silence: () => {
+        silenced.push("line");
+        release();
+      },
+      close: async () => {},
+    }),
+  });
+  ({ home } = started);
+  return { ...started, silenced };
+}
+
+test("a ledger that her daemon is writing does not cut the run, and all it cost still counts", async () => {
+  judges = [greeted, judged({ claims: [], remarks: [] })];
+  let noted: number | undefined;
+  const started = await whileSheWrites(async (desk) => {
+    expect(await mayAsk(desk, 0.04)).toBe(true);
+    noted = started.spent().voices!.other;
+  });
+  await started.ran;
+
+  // What the ledger said last, and both requests at the most they can cost.
+  expect(noted).toBeCloseTo(0.3);
+  expect(started.silenced).toEqual([]);
+  expect(await Array.fromAsync(new Bun.Glob("runs/*/cut.json").scan(started.home))).toEqual([]);
+});
+
+test("a ledger that stays shut ends the run, since nothing holds it to its limit any more", async () => {
+  judges = [];
+  const now = Date.now;
+  const answers: boolean[] = [];
+  const { ran, home, silenced } = await whileSheWrites(async (desk) => {
+    answers.push(await mayAsk(desk, 0.01));
+    const later = spyOn(Date, "now").mockImplementation(() => now() + 61_000);
+    try {
+      answers.push(await mayAsk(desk, 0.01));
+    } finally {
+      later.mockRestore();
+    }
+  });
+
+  expect(await ran).toEqual([2]);
+  expect(answers).toEqual([true, false]);
+  expect(silenced).toEqual(["line"]);
+  expect((await saved(home, "runs/*/cut.json")).why).toContain("cannot be booked");
+});

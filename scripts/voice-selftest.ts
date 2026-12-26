@@ -1572,8 +1572,6 @@ export function createTimeline(database: string, assistantName: string) {
     const ledger = labDatabase(database);
     let events: { id: string; type: string; spoken: string | null }[];
     try {
-      // The daemon goes on writing during the call.
-      ledger.run("PRAGMA busy_timeout = 5000");
       events = ledger
         .query<(typeof events)[number], []>(`
           SELECT event_id AS id, event_type AS type,
@@ -2501,8 +2499,6 @@ export async function readDiagnostics<T extends { seq: number }>(scratch: string
 export async function readBrainEvidence(scratch: string, database: string) {
   const log = await readDiagnostics(scratch);
   const ledger = labDatabase(database);
-  // The daemon still writes. A locked ledger must not cost the evidence of a whole call.
-  ledger.run("PRAGMA busy_timeout = 5000");
   try {
     const messages = ledger
       .query<{ kind: string; payload: string; committed_at: string }, []>(

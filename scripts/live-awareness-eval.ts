@@ -1440,6 +1440,10 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
 
 /** How often a rehearsal under a limit books what it has cost so far. */
 const BOOK_EVERY_MS = 1_000;
+/** How long a look at her ledger waits while she writes it. The whole run stands still meanwhile. */
+const LEDGER_WAIT_MS = 100;
+/** Books that go without her ledger for longer than this do not hold the run to its limit. */
+const LEDGER_UNREAD_MS = 60_000;
 /** No run is started with less left than this: her first answer alone can cost most of it. */
 const LEAST_ROOM_USD = 0.1;
 
@@ -1579,16 +1583,31 @@ export async function run(
   };
   const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...hers(extras.spent) });
   /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
-  const addExtras = (to: typeof extras) => {
-    using ledger = labDatabase(join(labHome!, "ledger.sqlite"));
-    ledger.run("PRAGMA busy_timeout = 5000");
+  const addExtras = (to: typeof extras, waiting?: { waitMs: number }) => {
+    using ledger = labDatabase(join(labHome!, "ledger.sqlite"), waiting);
     to.addLedger(ledger);
+  };
+  let lastRead = extras;
+  let unreadSince: number | undefined;
+  /** What her ledger says by now, or said last while she writes it. */
+  const readLedger = () => {
+    const read = paidExtras();
+    try {
+      addExtras(read, { waitMs: LEDGER_WAIT_MS });
+      lastRead = read;
+      unreadSince = undefined;
+    } catch (error) {
+      // What she asks for goes by the desk, which counts it all the same.
+      unreadSince ??= Date.now();
+      const isBusy = String((error as { code?: string }).code).startsWith("SQLITE_BUSY");
+      if (!isBusy || Date.now() - unreadSince > LEDGER_UNREAD_MS) throw error;
+    }
+    return lastRead;
   };
   /** Books what the run has cost by now. A live call keeps its estimate until it is over. */
   const book = () => {
-    let soFar = extras;
-    if (labHome && !closed) addExtras((soFar = paidExtras()));
-    note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(soFar.spent) });
+    const { spent } = labHome && !closed ? readLedger() : extras;
+    note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) });
   };
   /** Ends the run where it is: nothing more of hers goes out, and the line falls silent. */
   const cutOff = (why: string) => {

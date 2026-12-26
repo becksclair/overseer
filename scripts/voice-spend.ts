@@ -54,8 +54,9 @@ function openRecord(path: string) {
   if (open) return open;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const database = new Database(path);
-  // The first statement can already meet another run that is writing.
-  database.run("PRAGMA busy_timeout = 10000");
+  // The first statement can already meet another run that is writing, which takes many seconds on a
+  // busy machine. A run that gives up on its books is cut short.
+  database.run("PRAGMA busy_timeout = 60000");
   database.run(`CREATE TABLE IF NOT EXISTS calls (
     id TEXT PRIMARY KEY, day TEXT NOT NULL, started_at TEXT NOT NULL, harness TEXT NOT NULL,
     line TEXT NOT NULL, reserved_usd REAL NOT NULL, usd REAL, seconds REAL) STRICT`);

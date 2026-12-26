@@ -341,11 +341,18 @@ export async function labWrite(folder: string, path: string, data: string | Uint
 }
 
 /**
+ * How long a database in use is waited for, unless the caller has less time. The daemon keeps it to
+ * itself until what it writes is on the disk, which takes many seconds on a busy machine, and that
+ * must not end a paid call.
+ */
+const WRITES_FOR_MS = 60_000;
+
+/**
  * A database that lies directly in a walled daemon's folder. SQLite opens it and the files beside it
  * by name itself, and is told to follow no link for any of them. A pipe under one of those names
  * would hold it up, so what is neither file nor link is refused here.
  */
-export function labDatabase(database: string, { readonly = true } = {}) {
+export function labDatabase(database: string, { readonly = true, waitMs = WRITES_FOR_MS } = {}) {
   // A link above the folder is this side's own.
   const path = join(realpathSync(dirname(database)), basename(database));
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -353,7 +360,9 @@ export function labDatabase(database: string, { readonly = true } = {}) {
     if (entry && !entry.isFile() && !entry.isSymbolicLink()) throw notFollowed(path + suffix);
   }
   const use = readonly ? sqlite.SQLITE_OPEN_READONLY : sqlite.SQLITE_OPEN_READWRITE;
-  return new Database(path, use | sqlite.SQLITE_OPEN_NOFOLLOW);
+  const opened = new Database(path, use | sqlite.SQLITE_OPEN_NOFOLLOW);
+  opened.run(`PRAGMA busy_timeout = ${waitMs}`);
+  return opened;
 }
 
 /** The processes that have the wall's own files mounted, which are those inside one wall. */

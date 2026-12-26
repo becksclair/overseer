@@ -511,7 +511,6 @@ export type Lab = Awaited<ReturnType<typeof openLab>>;
 export function requestsAndCalls(database: string, sessionId: string) {
   // The daemon writes this ledger. Its tables are made by the time anything is asked of it.
   using ledger = labDatabase(database);
-  ledger.run("PRAGMA busy_timeout = 5000");
   return {
     tasks: ledger
       .query<{ instruction: string; created_at: string }, [string]>(
@@ -1060,7 +1059,6 @@ export async function openLab(options: {
       /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
       forTheOwner() {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
           messages: all(
@@ -1091,7 +1089,6 @@ export async function openLab(options: {
       /** Her saved reminders, the phone inbox and the jobs whose outcome she has not been given. */
       leftForHer() {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
           reminders: all("SELECT * FROM routines"),
@@ -1109,8 +1106,6 @@ export async function openLab(options: {
       heldSearches: (): HeldSearch[] => structuredClone(lookups.searches),
       ledgerEvents(sessionId: string) {
         using ledger = labDatabase(database);
-        // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
-        ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
           .query<
             {
@@ -1141,7 +1136,6 @@ export async function openLab(options: {
        */
       async callRead(sessionId: string) {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         const unread = ledger.query<unknown, [string]>(
           "SELECT 1 FROM call_records WHERE voice_session_id = ? AND brief IS NULL",
         );
@@ -1157,7 +1151,6 @@ export async function openLab(options: {
        */
       async settled(cardsUp: number, ms: number) {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         return until(
           "the daemon to be done with the call",
           ms,
@@ -1174,7 +1167,6 @@ export async function openLab(options: {
       /** Waits until what a session held stands saved, and says whether it did. */
       async memorySettled(sessionId: string) {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         return memorySaved(ledger, sessionId);
       },
       /** What a later conversation can find of those so far. */
@@ -1186,7 +1178,6 @@ export async function openLab(options: {
           }),
         );
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         return [...memory.saved(), ...keptBeside(ledger, notes)];
       },
 
@@ -1204,7 +1195,6 @@ export async function openLab(options: {
       /** The tools her own runs called in a session, in order. */
       toolCalls(sessionId: string) {
         using ledger = labDatabase(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
           .query<{ payload: string }, [string]>(
             "SELECT payload FROM brain_transcript_entries WHERE voice_session_id = ? AND kind = 'message' ORDER BY thread_generation, sequence",
@@ -1341,7 +1331,6 @@ export async function openLab(options: {
         let motive = { at: startedAt, content: "" };
         cardMayCome = async (since) => {
           using ledger = labDatabase(database);
-          ledger.run("PRAGMA busy_timeout = 5000");
           const pageNow = await evidenceNow();
           const entries = await readDiagnostics<LogEntry & { seq: number }>(home);
           return mayBringCard(ledger, entries, {
