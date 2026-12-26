@@ -6626,7 +6626,7 @@ export class OpenAiLiveGateway {
     // Her question was about what was open then. What has ended since is no longer in it, and with
     // anything new beside it the words could be taken for a stop of that.
     const { unclearStop: asked } = call;
-    if (!asked?.isStarting && jobs.some(({ id }) => !asked?.among.has(id)))
+    if (unstarted || (!asked?.isStarting && jobs.some(({ id }) => !asked?.among.has(id))))
       call.unclearStop = undefined;
     const unclear =
       call.unclearStop && !this.isForgotten(call, call.unclearStop.turn)
@@ -7011,6 +7011,7 @@ export class OpenAiLiveGateway {
         asksState: answer?.asksState,
         calledOff: answer?.calledOff,
         changesKept: answer?.changesKept,
+        putsRight: answer?.putsRight,
         latencyMs: Math.round(performance.now() - started),
         // The same rules with every turn would fill the log.
         input: input.kept ? { ...input, kept: input.kept.length } : input,
@@ -9558,11 +9559,19 @@ export class OpenAiLiveGateway {
     }
     const providerCallId = delegationId ?? newProviderCallId();
     if (source) source.isHersToAnswer = false;
-    if (name === "delegate_to_operator") {
+    // What goes to work that takes no words from this call is a request of its own, which waits.
+    const isRequest =
+      name === "delegate_to_operator" ||
+      (name === "steer_operator" &&
+        this.isOwnersCall(call) &&
+        this.openJobs(call).some(({ isCalls, takesNoWords }) => isCalls && takesNoWords));
+    if (isRequest) {
       if (call.work?.timer) clearTimeout(call.work.timer);
+      // Those of an earlier one that still waits are closed along with this one.
+      const before = call.work?.folded.filter((id) => id !== providerCallId) ?? [];
       call.work = {
         callId: providerCallId,
-        folded: [...folded],
+        folded: [...before, ...folded],
         nudges: 0,
         startedAt: Date.now(),
         ...(delegationId === undefined && { asked: source }),
@@ -9646,14 +9655,12 @@ export class OpenAiLiveGateway {
       if (name !== "delegate_to_operator" && name !== "steer_operator") return;
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
-      if (name === "delegate_to_operator") this.endWork(call, providerCallId);
+      if (isRequest) this.endWork(call, providerCallId);
       else if (call.work) call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
       const failure =
-        name === "steer_operator"
-          ? openAiPrompts(call.locale).steerFailed
-          : error instanceof HeldByApproval
-            ? openAiPrompts(call.locale).delegateHeldByApproval(error.isElsewhere)
-            : openAiPrompts(call.locale).delegateFailed;
+        isRequest && error instanceof HeldByApproval
+          ? openAiPrompts(call.locale).delegateHeldByApproval(error.isElsewhere)
+          : openAiPrompts(call.locale)[isRequest ? "delegateFailed" : "steerFailed"];
       if (delegationId)
         this.tell(call, delegationId, failure, undefined, undefined, undefined, true);
       else if (this.append(call, "commentary", undefined, failure, []))

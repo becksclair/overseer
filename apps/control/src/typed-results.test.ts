@@ -255,7 +255,8 @@ describe("a typed request that failed", () => {
     const mac = await all.open("mac");
     const finish = all.keepBusy();
     all.send(mac, "mac", "plan", "Plan the week");
-    await until(() => all.state("plan") === "active");
+    // Later the model's last request could be this one, and not the next.
+    await until(() => all.state("plan") === "active" && all.work.requests.length > 0);
     mac.cancel("plan");
     await until(() => all.state("plan") === "cancelled");
     finish();

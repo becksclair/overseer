@@ -416,7 +416,8 @@ test.each<[string, Prepare]>([
     async ({ work, owner }) => {
       const release = work.keepBusy();
       owner.socket.send(task(mac, owner.socket.epoch, "request", wrong));
-      await until(() => work.state("request") === "active");
+      // Later the model would take it for the correction, and give it the answer that is for that.
+      await until(() => work.state("request") === "active" && work.requests.length > 0);
       owner.cancel("request");
       await until(() => work.state("request") === "cancelled");
       release();
@@ -444,6 +445,23 @@ test("what they said elsewhere before the request leaves it as it is", async () 
     await asksToSend(at);
   });
   expect(earlier?.map(({ text: words }) => words)).toEqual([wrong, "Shall I send it?"]);
+});
+
+test.each([
+  ["before the request leaves it as it is", true],
+  ["after the request takes it back", false],
+])("what they said aloud in the same millisecond, but %s", async (_, isBefore) => {
+  const earlier = await saidBefore(async (at) => {
+    if (isBefore) speaks(at, "And the first one?");
+    await asksToSend(at);
+    if (!isBefore) speaks(at, stop);
+    at.work.ledger.database.run(
+      "UPDATE session_events SET created_at = (SELECT max(created_at) FROM session_events)",
+    );
+  });
+  expect(earlier?.map(({ text: words }) => words)).toEqual(
+    isBefore ? [wrong, "Shall I send it?"] : undefined,
+  );
 });
 
 /** She says that the owner asked for exactly this message. */
