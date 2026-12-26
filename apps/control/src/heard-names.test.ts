@@ -417,6 +417,22 @@ test("what a brief says of missing details is in the language of the brief", asy
   expect((await writeBrief("en", [{ leftOut }])).written!.ownerBrief).toBe("I found the key.");
 });
 
+test("a first attempt with a recap but no brief keeps the recap and is asked for the brief again", async () => {
+  const recap = { summary: "Ilse wrote where the key is.", ownerBrief: "" };
+  const again = await writeBrief("en", [recap, "brief"]);
+  expect(again.prompts).toHaveLength(2);
+  expect(again.written!.episode!.summary).toStartWith(recap.summary);
+  expect(again.written!.ownerBrief).toStartWith("I found the key. Details may be missing here");
+  // Nothing better came, or the call may no longer be read.
+  for (const { written } of [
+    await writeBrief("en", [recap, "fails"]),
+    await writeBrief("en", [recap, "brief"], { isGone: true }),
+  ]) {
+    expect(written!.episode!.summary).toStartWith(recap.summary);
+    expect(written!.ownerBrief).toBeUndefined();
+  }
+});
+
 test("a brief is tried again only where leaving out results can help, and while it may be written", async () => {
   expect((await writeBrief("en", ["fails", "fails"])).written).toBeUndefined();
   expect((await writeBrief("en", ["fails", "brief"], { result: "" })).prompts).toHaveLength(1);

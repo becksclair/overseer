@@ -627,8 +627,9 @@ export type RefinedCallEpisode = { episode?: CallEpisodeSummary; ownerBrief?: st
 
 /**
  * Optionally refines a deterministic baseline episode using an ephemeral toolless Brain thread.
- * If that fails with the results of the tasks, it is tried once more without them, and the brief says
- * so. Always fails soft and returns `undefined` on timeout, abort, or invalid JSON so the baseline stands.
+ * If that brings no brief with the results of the tasks, it is tried once more without them, and the
+ * brief says so. Always fails soft and returns `undefined` on timeout, abort, or invalid JSON so the
+ * baseline stands.
  * Without a usable recap it returns the brief alone, and the baseline stands too.
  */
 export async function refineCallEpisodeWithBrain(input: {
@@ -661,9 +662,10 @@ export async function refineCallEpisodeWithBrain(input: {
   });
   const whole = await writeEpisode(true);
   // A result can be longer than the model can read, or read in time. The titles still tell the call.
-  if (whole || !tasks.some(({ result }) => result)) return whole;
-  if (input.signal?.aborted || input.mayAsk?.() === false) return undefined;
-  return writeEpisode(false);
+  if (whole?.ownerBrief || !tasks.some(({ result }) => result)) return whole;
+  if (input.signal?.aborted || input.mayAsk?.() === false) return whole;
+  const short = await writeEpisode(false);
+  return short ? { ...short, episode: whole?.episode ?? short.episode } : whole;
 
   async function writeEpisode(hasResults: boolean): Promise<RefinedCallEpisode | undefined> {
     // A title is what was heard. The result can have read how a name is written.
