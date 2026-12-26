@@ -1,6 +1,6 @@
 import type { Utterance } from "./unheard-answers.ts";
 
-type LookKind = "look" | "mac";
+export type LookKind = "look" | "mac";
 /** What came back from the camera, a screen or the Mac on something the owner had asked. */
 type Look = {
   kind: LookKind;
@@ -33,6 +33,13 @@ const PIECE_MS = 200;
  */
 const ANSWER_MS = 1_600;
 const GOES_ON_MS = 4_000;
+
+/**
+ * What they say while they wait, she answers first. That takes no longer than this, so a longer one
+ * has the answer in it. Chosen as well, and it leans the other way: remarks while waiting are common,
+ * and she rarely talks for so long about anything else then.
+ */
+const REMARK_REPLY_MS = 4_000;
 
 /** How many times she may answer them until what she says no longer counts as from the look. */
 const REPLIES = 2;
@@ -154,7 +161,7 @@ export class UnheardLooks {
 
   /**
    * Whether her first words after it can be the answer. She may only have finished what she was
-   * saying when it came, or replied to something that they had said after they asked.
+   * saying when it came, or only replied to something that they had said after they asked.
    */
   #isAnswer({ atMs, askedMs, before }: Look, first: Stretch): boolean {
     const earlier = this.#heard.filter((one) => one.startMs < first.startMs);
@@ -164,7 +171,8 @@ export class UnheardLooks {
     const lastOf = (role: Utterance["role"]) =>
       Math.max(before[role], ...earlier.filter((one) => one.role === role).map((one) => one.endMs));
     const theirsMs = lastOf("user");
-    return !wasSpeaking && !(theirsMs > askedMs && theirsMs > lastOf("assistant"));
+    const isReply = theirsMs > askedMs && theirsMs > lastOf("assistant");
+    return !wasSpeaking && !(isReply && first.endMs - first.startMs <= REMARK_REPLY_MS);
   }
 
   /** She told it, or has read that they may have missed it, which is said once. */
@@ -232,12 +240,22 @@ export class UnheardLooks {
       if ((look.generation ?? without) < generation) this.letGo(look);
   }
 
-  /** For a new connection of the same call: that something is open, and neither question nor answer. */
-  carried(): UnheardLooks {
-    const next = new UnheardLooks();
-    for (const kind of this.#left) next.leave(kind);
+  /**
+   * For a new connection of the same call: that something is open, and neither question nor answer.
+   * `nowMs` is the time on the session clock, if that is known. A silence until then counts too.
+   */
+  carried(nowMs = 0): UnheardLooks {
+    const next = UnheardLooks.restored(this.#left);
+    const untilMs = Math.max(nowMs, this.#lastMs() + 1);
     for (const look of this.#looks.values())
-      if (this.#outcome(look, this.#lastMs() + 1) !== "told") next.leave(look.kind);
+      if (this.#outcome(look, untilMs) !== "told") next.leave(look.kind);
+    return next;
+  }
+
+  /** The same after a restart, when nothing more was stored either. */
+  static restored(kinds: Iterable<LookKind>): UnheardLooks {
+    const next = new UnheardLooks();
+    for (const kind of kinds) next.leave(kind);
     return next;
   }
 }

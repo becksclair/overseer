@@ -46,6 +46,7 @@ type Other =
   | "setAnalysisMode"
   | "setCallClosedObserver"
   | "setCausalObserver"
+  | "setLooksObserver"
   | "setMemoryObserver"
   | "setOwnerBriefingCoverage"
   | "subscribeAnalysisTelemetry"

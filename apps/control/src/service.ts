@@ -8461,20 +8461,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       return result;
     },
-    tryAutomaticLateOutcomeReentry({
-      recoveringCommandId,
-      ...input
-    }: {
-      recoveringCommandId?: string | undefined;
-      voiceSessionId: string;
-      connectionEpoch: number;
-      expectedThreadGeneration: number;
-      expectedContextEpoch: number;
-      candidateId: string;
-      delegationId: string;
-      taskId: string;
-      terminalEventSequence: number;
-    }) {
+    /** `rest` is what is left to tell of it, if the call has been told a part. */
+    tryAutomaticLateOutcomeReentry(
+      {
+        recoveringCommandId,
+        ...input
+      }: {
+        recoveringCommandId?: string | undefined;
+        voiceSessionId: string;
+        connectionEpoch: number;
+        expectedThreadGeneration: number;
+        expectedContextEpoch: number;
+        candidateId: string;
+        delegationId: string;
+        taskId: string;
+        terminalEventSequence: number;
+      },
+      rest?: string,
+    ) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>
           data.sessionId === input.voiceSessionId &&
@@ -8492,6 +8496,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           requestId: crypto.randomUUID(),
         },
         recoveringCommandId,
+        rest,
       );
       if (result && !result.duplicate)
         (socket as any).send(

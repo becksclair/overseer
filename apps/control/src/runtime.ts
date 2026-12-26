@@ -120,7 +120,8 @@ import {
 import { recordedVoice } from "./call-voice.ts";
 import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
-import { callLegs, CallRecords, type Told } from "./call-records.ts";
+import { callLegs, CallRecords, type Told, type Unheard } from "./call-records.ts";
+import { partsTold, stillUnheard, withoutParts } from "./still-unheard.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 import {
   buildDeterministicCallEpisode,
@@ -196,6 +197,7 @@ import type {
   MemoryObserver,
   TurnClassifier,
   FunctionCall,
+  HeardState,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
   LiveAnalysisReadoutReady,
@@ -203,9 +205,11 @@ import type {
   LiveAnalysisTelemetryEvent,
   LiveCallStateSnapshot,
   LiveStandbyChange,
+  LookKind,
   JobJudge,
   NarrationJudge,
   ReplyJudge,
+  StillUnheard,
   DesktopHostLabel,
   DesktopHostScope,
   DesktopPhrase,
@@ -360,6 +364,8 @@ import {
 import {
   Ledger,
   endedBeforeSend,
+  lateOutcomeInformation,
+  type DurableDelegation,
   type DurableDelegationSteer,
   type DurableOperatorAction,
   type EventDraft,
@@ -612,6 +618,10 @@ const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n
 /** The replies that the call was given, or is being given now. */
 const spokenReplies = new WeakSet<Reply>();
 const isSpoken = (reply: Reply) => spokenReplies.has(reply);
+/** Where the ledger holds a reply. One that the daemon wrote is not in there. */
+const replyEvents = new WeakMap<Reply, string>();
+const eventsOf = (replies: readonly Reply[]) =>
+  replies.flatMap((reply) => replyEvents.get(reply) ?? []);
 
 const notesIn = (replies: readonly Reply[] = []) =>
   replies.flatMap(({ forVoice }) => forVoice ?? []);
@@ -646,6 +656,15 @@ function unspoken({ failedReplies = [], replies = [] }: ActiveTask) {
 /** The notes that replies already told to the call carried. */
 const notesTold = ({ failedReplies = [], replies = [] }: ActiveTask) =>
   notesIn([...failedReplies, ...replies].filter(isSpoken));
+
+/** What work that ended without a result had finished, and the call was not told. */
+function finishedParts(task: ActiveTask): Reply[] {
+  const { failed, result } = unspoken(task);
+  return [...failed, ...result].filter((reply) => isPart(task, reply));
+}
+/** A reply that was all for the voice is no part, and the reason says itself that one was stopped. */
+const isPart = ({ stoppedPart }: ActiveTask, { text }: Reply) =>
+  Boolean(text) && text !== stoppedPart;
 
 /**
  * The notes that nobody has been given: no reply already told to the call carried them, and the
@@ -932,6 +951,12 @@ export type OperatorRuntimeOptions = Omit<
       observer?: (sessionId: string, providerSessionId: string) => void,
     ) => void;
     setMemoryObserver?: (observer?: MemoryObserver) => void;
+    setLooksObserver?: (
+      observer?: (
+        call: { voiceSessionId: string; providerSessionId: string },
+        open: readonly LookKind[],
+      ) => void,
+    ) => void;
     createCall(input: {
       forkFrom?: {
         providerSessionId: string;
@@ -941,6 +966,7 @@ export type OperatorRuntimeOptions = Omit<
       onStored?: (providerSessionId: string) => void;
       voiceSessionId: string;
       isMediaReconnect?: boolean;
+      stillUnheard?: () => StillUnheard;
       supportsAnalysisSwap?: boolean;
       analysisSwap?: "enter" | "exit";
       swapGeneration?: number;
@@ -995,6 +1021,7 @@ export type OperatorRuntimeOptions = Omit<
       request?: string;
       isPending?: () => boolean;
       beforeTold?: () => void;
+      onHeard?: (states: readonly HeardState[]) => void;
     }): Promise<"held_back" | "dropped" | void>;
     /** Returns a promise while the last words may still turn out to belong in the conversation. */
     closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
@@ -1930,22 +1957,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         summary: spoken(forSpeaking(result)),
         ...(task.replies?.some(isSpoken) && { earlierPartsTold: true }),
       };
-    // A reply that was all for the voice is no part, and the reason says itself that one was stopped.
-    const isPart = ({ text }: Reply) => Boolean(text) && text !== task.stoppedPart;
-    const parts = [...failed, ...result].filter(isPart);
-    const finishedParts = parts.length ? spoken(forSpeaking(parts)) : undefined;
+    const parts = finishedParts(task);
+    const finished = parts.length ? spoken(forSpeaking(parts)) : undefined;
     // A note that comes with a part is not told again with the reason.
-    const notes = notesOwed(task, parts, notesIn(failed.filter((reply) => !isPart(reply))));
+    const notes = notesOwed(task, parts, notesIn(failed.filter((reply) => !isPart(task, reply))));
     // The reason starts with what stopped, which can have been told when it did.
     const isStopTold = task.replies?.some(
-      (reply) => !isPart(reply) && reply.text && isSpoken(reply),
+      (reply) => !isPart(task, reply) && reply.text && isSpoken(reply),
     );
     const why = (reason: string) =>
       wholeReply(isStopTold ? reason.replace(task.stoppedPart!, "").trim() : reason, notes);
     if (event.type === "TaskFailed")
-      return { ...output, message: why(event.payload.message), finishedParts };
+      return { ...output, message: why(event.payload.message), finishedParts: finished };
     if (event.type === "TaskCancelled" && event.payload.reason)
-      return { ...output, reason: why(event.payload.reason), finishedParts };
+      return { ...output, reason: why(event.payload.reason), finishedParts: finished };
     return output;
   };
   // Android announces its logical call before the SDP POST. One intent per session
@@ -2395,7 +2420,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       connection.heardOthers ||= heardOthers(ledger.database, { sessionId, callId });
       // The call can go on once the daemon is back.
-      if (!closing) forgetCallTold(ledger.database, { sessionId, callId });
+      if (!closing) {
+        forgetCallTold(ledger.database, { sessionId, callId });
+        callRecords.forgetUnheard(sessionId, callId);
+      }
     } catch (error) {
       options.onError?.(error);
     }
@@ -2485,6 +2513,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!closing) awaitLastWords(voiceSessionId, providerSessionId, settled);
     },
   });
+  options.openAiRealtime?.setLooksObserver?.(({ voiceSessionId, providerSessionId }, looks) =>
+    keepUnheard(voiceSessionId, providerSessionId, { looks }),
+  );
   const callConnectLatency = new CallConnectLatencyStore();
   /** Hangs up a revoked device's calls here, since the device may never see that it was revoked. */
   const endCallsForDevice = async (deviceId: string) => {
@@ -4070,19 +4101,133 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.openAiRealtime?.isPrivateHandoff?.(sessionId) ||
       analysisCoordinator?.isActive(sessionId),
     );
-  const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
-    if (privateVoiceSession(input.voiceSessionId)) return;
+
+  const callIdOfLeg = (sessionId: string, leg: string) =>
+    ledger.usage.logicalCallForLeg(sessionId, leg) ?? leg;
+  /** What cannot be kept leaves an answer open, so that the owner is told once too often. */
+  const keepUnheard = (sessionId: string, leg: string, change: Partial<Unheard>) => {
+    if (hasClosed) return;
     try {
-      service.tryAutomaticLateOutcomeReentry(input);
+      callRecords.saveUnheard(sessionId, callIdOfLeg(sessionId, leg), change);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  const keepStates = (
+    { sessionId, providerSessionId }: Pick<DurableDelegation, "sessionId" | "providerSessionId">,
+    kind: "answers" | "parts",
+    ids: readonly string[],
+    states: readonly HeardState[],
+  ) => {
+    if (ids.length)
+      keepUnheard(sessionId, providerSessionId, {
+        [kind]: Object.fromEntries(ids.map((id) => [id, states])),
+      });
+  };
+
+  /** The parts of a task that a call was told, as long as that call goes on. */
+  const partsToldOf = (sessionId: string, task: string, leg: string) => {
+    const unheard = callRecords.unheard(sessionId, callIdOfLeg(sessionId, leg));
+    return unheard ? partsTold(ledger.database, sessionId, task, unheard) : [];
+  };
+  /** What a task had said rests on a source that was taken back. No connection is told it again. */
+  const withdrawTold = (task: ActiveTask) => {
+    try {
+      const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
+      if (!delegation) return;
+      const told = partsToldOf(task.sessionId, task.taskId, delegation.providerSessionId);
+      const ids = told.map(({ id }) => id);
+      keepStates(delegation, "parts", ids, ["settled"]);
     } catch (error) {
       options.onError?.(error);
     }
   };
 
+  /** What the owner may not have heard on a call that goes on after a restart. */
+  const stillUnheardOn = (sessionId: string, callId: string): StillUnheard => {
+    const none = { answers: [], looks: [] };
+    try {
+      const unheard = callRecords.unheard(sessionId, callId);
+      if (!unheard) return none;
+      const answers = stillUnheard(ledger.database, { sessionId, callId }, unheard).map(
+        ({ kind, id, event, request, turns, states }) => {
+          const isPartOnly = kind === "parts";
+          const task = event.taskId ?? "";
+          const told = isPartOnly ? [] : partsTold(ledger.database, sessionId, task, unheard);
+          return {
+            output:
+              event.type === "AssistantTurnFinal"
+                ? {
+                    status: "partial",
+                    summary: voiceSummary(ledger, sessionId, forSpeaking([event.payload])),
+                  }
+                : normalizedTerminalOutput(ledger, withoutParts(event, told)),
+            sources: recordedSources(ledger.database, sessionId, task),
+            request,
+            turns,
+            states,
+            // The source of a part can be taken back while the rest still runs.
+            isPending: isPartOnly
+              ? () => !callRecords.unheard(sessionId, callId)?.parts[id]?.includes("settled")
+              : undefined,
+            onHeard: (next: readonly HeardState[]) =>
+              keepStates({ sessionId, providerSessionId: callId }, kind, [id], next),
+          };
+        },
+      );
+      return { answers, looks: unheard.looks };
+    } catch (error) {
+      options.onError?.(error);
+      return none;
+    }
+  };
+
+  /**
+   * The call on Android that goes on with the one this connection belonged to. A daemon that
+   * restarted knows the connection only from the ledger, which also says whether that call ended.
+   */
+  const callGoingOn = (sessionId: string, leg: string): AndroidCallIntent | undefined => {
+    const intent = androidCallIntents.get(sessionId);
+    if (!intent || intent.ended) return;
+    const closed = closedOpenAiCalls.get(leg);
+    const isSame = closed
+      ? closed.recoveryIntent === intent
+      : callIdOfLeg(sessionId, leg) === intent.voiceCallId &&
+        callRecords.unheard(sessionId, intent.voiceCallId) !== undefined;
+    return isSame ? intent : undefined;
+  };
+
+  const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
+    if (privateVoiceSession(input.voiceSessionId)) return;
+    try {
+      const rest = restOfOutcome(input);
+      if (rest === "") return;
+      service.tryAutomaticLateOutcomeReentry(input, rest);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
+  /** What a call that goes on has not been told of a late result yet, if it was told a part of it. */
+  const restOfOutcome = (outcome: Parameters<typeof tryReentry>[0]): string | undefined => {
+    const { voiceSessionId, terminalEventSequence } = outcome;
+    const leg = ledger.delegationForTask(voiceSessionId, outcome.taskId)?.providerSessionId;
+    if (!leg || !callGoingOn(voiceSessionId, leg)) return;
+    const told = partsToldOf(voiceSessionId, outcome.taskId, leg);
+    const event = told.length
+      ? ledger
+          .replay(voiceSessionId, terminalEventSequence - 1)
+          .events.find(({ sequence }) => sequence === terminalEventSequence)
+      : undefined;
+    if (event?.type !== "TaskCompleted") return;
+    const { payload } = withoutParts(event, told) as typeof event;
+    return lateOutcomeInformation(payload.summary, payload.forVoice);
+  };
+
   const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {
     for (const candidate of ledger.hiddenLateOutcomeReentries(sessionId)) {
-      const closedCall = closedOpenAiCalls.get(candidate.providerSessionId);
-      if (!closedCall) continue;
+      const leg = candidate.providerSessionId;
+      if (!closedOpenAiCalls.has(leg) && !callGoingOn(sessionId, leg)) continue;
       const { providerSessionId: _providerSessionId, ...rest } = candidate;
       tryReentry({
         ...rest,
@@ -4155,16 +4300,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A provider call may expire while the owning control client remains on the
     // exact active session/binding. Claim and deliver only under that fence;
     // otherwise the hidden candidate remains available to explicit retrieval.
-    const recipientEpoch = (closedCall?.recoveryIntent ?? closedCall)?.connectionEpoch;
-    const recoveryIntent = closedCall?.recoveryIntent;
-    const sameCallRecovery =
-      recoveryIntent !== undefined &&
-      !recoveryIntent.ended &&
-      androidCallIntents.get(event.sessionId) === recoveryIntent;
+    const sameCall = callGoingOn(event.sessionId, delegation.providerSessionId);
+    const recipientEpoch = (sameCall ?? closedCall?.recoveryIntent ?? closedCall)?.connectionEpoch;
     if (recipientEpoch !== undefined) {
       tryReentry({
         voiceSessionId: event.sessionId,
-        recoveringCommandId: sameCallRecovery ? delegation.commandId : undefined,
+        recoveringCommandId: sameCall ? delegation.commandId : undefined,
         connectionEpoch: recipientEpoch,
         candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
         delegationId: delegation.delegationId,
@@ -4270,16 +4411,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isPassing: true,
         });
     };
+    const output =
+      offered === undefined
+        ? terminalOutputForVoice(event, openAi.scenes)
+        : { status: "unavailable" as const };
+    // What had come in before a failure is told with it. Each is open from before it is sent, since
+    // nothing else says that the call was given them.
+    const task = endedTasks.get(claimed.taskId);
+    const finished =
+      task && "finishedParts" in output && output.finishedParts
+        ? eventsOf(finishedParts(task))
+        : [];
+    keepStates(claimed, "parts", finished, []);
+    let isFollowed = false;
+    const onHeard = (states: readonly HeardState[]) => {
+      isFollowed = true;
+      keepStates(claimed, "answers", [claimed.delegationId], states);
+      keepStates(claimed, "parts", finished, states);
+    };
     try {
       const kept = await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
         providerCallId: claimed.providerCallId,
         beforeTold: noteOlderThanCard,
-        output:
-          offered === undefined
-            ? terminalOutputForVoice(event, openAi.scenes)
-            : { status: "unavailable" },
+        onHeard,
+        output,
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
           (openAi.owner === "android"
@@ -4297,6 +4454,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.releaseDelegationCallback(...callback);
         return;
       }
+      // Nobody has to hear word of a cancel, or what the call was not given after all.
+      if (kept || !isFollowed) onHeard(["settled"]);
       endedTasks.delete(claimed.taskId);
       if (kept) {
         // The owner has left that conversation. It is told nowhere, and holds nothing up.
@@ -4570,6 +4729,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
     options.openAiRealtime?.forgetConversation?.(sessionId);
+    succeeds(() => callRecords.clearUnheard(sessionId));
     clearDiagnostics(sessionId);
     // A call that is in Analysis Mode stays in it, with a Brain that was asked nothing yet.
     if (connection && options.analysisMode && analysisCoordinator?.isActive(sessionId)) {
@@ -8710,6 +8870,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   openAiConnections.get(sessionId)?.voiceCallId)
                   ? { isMediaReconnect: intent?.recovering === true || !!recoveringMediaConnection }
                   : {}),
+                ...(!analysisSwap &&
+                  intent?.recovering &&
+                  isOwnerSession && {
+                    stillUnheard: () => stillUnheardOn(sessionId, intent.voiceCallId),
+                  }),
                 ...(dcid !== undefined ? { dcid } : {}),
                 settings: settings.desired,
                 persona: (() => {
@@ -9360,19 +9525,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               connection?.ambient?.slots.recheck(["deviceCalendar"]);
             }
             intent.connectionEpoch = session.connectionEpoch;
-            // A result can become durable while control is offline, before there is a delivery to replay.
-            if (!intent.ended)
-              for (const { providerSessionId, ...candidate } of ledger.hiddenLateOutcomeReentries(
-                session.sessionId,
-              )) {
-                if (closedOpenAiCalls.get(providerSessionId)?.recoveryIntent === intent)
-                  tryReentry({
-                    ...candidate,
-                    voiceSessionId: session.sessionId,
-                    connectionEpoch: session.connectionEpoch,
-                  });
-              }
           }
+          // A result can become durable while control is offline or the daemon was down, before there
+          // is a delivery to replay.
+          for (const { providerSessionId, ...candidate } of ledger.hiddenLateOutcomeReentries(
+            session.sessionId,
+          ))
+            if (callGoingOn(session.sessionId, providerSessionId))
+              tryReentry({
+                ...candidate,
+                voiceSessionId: session.sessionId,
+                connectionEpoch: session.connectionEpoch,
+              });
           if (
             connection?.voiceCallId &&
             session.voiceCallId &&
@@ -9436,6 +9600,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     eventAbort?.abort();
     options.openAiRealtime?.setCallClosedObserver?.(undefined);
     options.openAiRealtime?.setMemoryObserver?.(undefined);
+    options.openAiRealtime?.setLooksObserver?.(undefined);
     if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
     turnLedger?.close();
     await analysisCoordinator?.close();
@@ -10068,19 +10233,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (fresh.length === 0) return;
       for (const reply of fresh) spokenReplies.add(reply);
       const count = task.replies.length;
-      // Replies that replaced one another until now are all parts of the result. A reply text
-      // that holds more (recovered after a restart) already carries them.
-      const all = task.replies
-        .map(({ text }) => text)
-        .filter(Boolean)
-        .join("\n\n");
-      if (all.endsWith(task.replyText ?? "")) task.replyText = all;
-      // Later replies add to these rather than replacing them.
-      task.accumulate = true;
+      keepAsParts(task);
       void tellVoice(
         task,
         { status: "partial", summary: forSpeaking(fresh) },
         () => !fresh.some((reply) => withdrawnReplies.has(reply)),
+        eventsOf(fresh),
       ).then((outcome) => {
         const isRefused = outcome === "held_back" || outcome === "failed";
         if (!isRefused) return;
@@ -10101,6 +10259,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.partialTimer.unref?.();
   }
 
+  /**
+   * Replies that replaced one another until now are all parts of the result, and later ones add to
+   * them. A reply text that holds more (recovered after a restart) already carries them.
+   */
+  function keepAsParts(task: ActiveTask) {
+    const all = (task.replies ?? [])
+      .map(({ text }) => text)
+      .filter(Boolean)
+      .join("\n\n");
+    if (all.endsWith(task.replyText ?? "")) task.replyText = all;
+    task.accumulate = true;
+  }
+
   /** What the task read was taken back, but the addition that waits for the operator still runs. */
   function stopFirstPart(task: ActiveTask, eventId: string) {
     void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
@@ -10112,6 +10283,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       type: "TaskProgress",
       payload: { message: notice },
     });
+    withdrawTold(task);
     keepAddition(task, notice);
     schedulePartial(task);
   }
@@ -10179,12 +10351,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Tell the voice model about work that is still running. Best effort. A question is held back while
    * she may not speak of it and can wait for a later connection. `isPending` says whether it, or a
-   * part, is still to be told once nothing holds it back.
+   * part, is still to be told once nothing holds it back. `parts` are the replies it consists of.
    */
   async function tellVoice(
     task: ActiveTask,
     output: Record<string, unknown>,
     isPending?: () => boolean,
+    parts: readonly string[] = [],
   ): Promise<"told" | "held_back" | "dropped" | "failed"> {
     if (!options.openAiRealtime) return "failed";
     const isQuestion = output.status === "question";
@@ -10225,6 +10398,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
         request: task.instruction,
         isPending,
+        onHeard: (states) => keepStates(delegation, "parts", parts, states),
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
       return kept ?? "told";
@@ -10689,6 +10863,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           task.replyText ??= postedReplies(task);
         } else if (task.askedForRest) reply.text = withoutMark(reply.text);
         if (!isDone || reply.forVoice) {
+          replyEvents.set(reply, base.eventId);
           takeReply(task, reply);
           append(task, {
             ...base,
@@ -10790,8 +10965,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           workOnRecord(ledger.database, task.sessionId, task.taskId).hasCards;
         noteCutOff(task, 0, undefined, isToldWithRequest);
         // What came in can rest on a source that was taken back.
-        if (event.reason === "source-withdrawn") withdrawReplies(task);
-        else if (listeningCall(task)) endedTasks.set(task.taskId, task);
+        if (event.reason === "source-withdrawn") {
+          withdrawTold(task);
+          withdrawReplies(task);
+        } else if (listeningCall(task)) endedTasks.set(task.taskId, task);
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(
           task,
@@ -10860,9 +11037,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Only the Brain can say afterwards whether an addition of unknown outcome was taken up.
     if (ledger.operatorGeneration(task.sessionId)?.driver !== "brain")
       task.hasLostAddition = additions.some(({ state }) => state === "indeterminate");
+    const leg = ledger.delegationForTask(task.sessionId, task.taskId)?.providerSessionId;
+    const told = leg ? partsToldOf(task.sessionId, task.taskId, leg) : [];
     for (const event of recordedEvents(task)) {
-      if (event.type === "AssistantTurnFinal") takeReply(task, event.payload);
-      else if (event.type === "TaskDisplay") {
+      if (event.type === "AssistantTurnFinal") {
+        replyEvents.set(event.payload, event.eventId);
+        const isTold = told.some(({ id }) => id === event.eventId);
+        if (isTold) spokenReplies.add(event.payload);
+        takeReply(task, event.payload);
+        if (isTold) keepAsParts(task);
+      } else if (event.type === "TaskDisplay") {
         (task.publishedDisplayEvents ??= new Set()).add(event.eventId);
         for (const asset of event.payload.assets)
           (task.displayedAssetIds ??= new Set()).add(asset.id);
@@ -14612,6 +14796,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       // Until here a call can still see something, and what it leaves undecided stays recorded.
       options.openAiRealtime?.setMemoryObserver?.(undefined);
+      options.openAiRealtime?.setLooksObserver?.(undefined);
       for (const [sessionId, connection] of openAiConnections)
         if (connection.state === "ready") endCallCard(sessionId, connection, false);
       ownerBriefingBuilder.invalidateCaches();

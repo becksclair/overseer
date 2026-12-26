@@ -1699,6 +1699,39 @@ test("the card of a call from before the verdicts keeps every answer it was give
   }
 });
 
+test("an earlier release writes calls in this ledger, and has nothing open for this one", () => {
+  const ledger = new Ledger(":memory:");
+  const { database } = ledger;
+  try {
+    const calls = new CallRecords(database);
+    calls.open(SESSION, "call", at(0), false);
+    calls.saveUnheard(SESSION, "call", { answers: { one: ["noted"] } });
+    // As the release before this column opens a call: one that goes on, and a new one.
+    const open = database.query(`
+      INSERT INTO call_records (voice_session_id, call_id, started_at, private, told)
+      VALUES (?, ?, ?, 0, '{}')
+      ON CONFLICT DO UPDATE SET ended_at = NULL, brief = NULL
+    `);
+    for (const call of ["call", "later"]) open.run(SESSION, call, at(1));
+    calls.saveUnheard(SESSION, "later", { looks: ["look"] });
+    expect(calls.unheard(SESSION, "call")).toEqual({
+      answers: { one: ["noted"] },
+      parts: {},
+      looks: [],
+    });
+    expect(calls.unheard(SESSION, "later")).toBeUndefined();
+
+    // Its own ledger has no such column. Every start after the first finds it there.
+    database.exec("ALTER TABLE call_records DROP COLUMN unheard");
+    for (const _ of [1, 2])
+      expect(new CallRecords(database).unheard(SESSION, "call")).toBeUndefined();
+    calls.open(SESSION, "new", at(2), false);
+    expect(calls.unheard(SESSION, "new")).toEqual({ answers: {}, parts: {}, looks: [] });
+  } finally {
+    ledger.close();
+  }
+});
+
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 2, 9, minute)).toISOString();
 
 test("one call reads the same alone as among all of them", () => {

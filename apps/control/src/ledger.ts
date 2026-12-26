@@ -1009,7 +1009,7 @@ function utf8Bytes(value: string): number {
  * A result and its note as a later call is given them. A note must not make them too long to keep:
  * it then comes first, and what does not fit is left to the conversation.
  */
-function lateOutcomeInformation(outcome: string | undefined, forVoice: string | undefined) {
+export function lateOutcomeInformation(outcome: string | undefined, forVoice: string | undefined) {
   const whole = wholeReply(outcome, forVoice);
   const max = LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes;
   if (!forVoice || utf8Bytes(whole) <= max) return whole;
@@ -6651,9 +6651,11 @@ export class Ledger {
     });
   }
 
+  /** With `rest` it gives that, and the candidate keeps all of it. */
   claimLatestLateOutcomeReentry(
     input: unknown,
     recoveringCommandId?: string,
+    rest?: string,
   ): { duplicate: boolean; delivery: ClientDelivery } | null {
     const request = lateOutcomeReentryRequestSchema.parse(input);
     return this.transaction(() => {
@@ -6724,6 +6726,10 @@ export class Ledger {
             kind: "late_outcome",
             outcome: {
               ...this.lateOutcomeMaterialization(claimed),
+              ...(rest &&
+                utf8Bytes(rest) <= LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes && {
+                  information: rest,
+                }),
               presentation: "automatic_reentry",
             },
           },
