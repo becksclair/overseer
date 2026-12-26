@@ -24,13 +24,16 @@ type WorkerEvent =
   | { type: "mcp_call"; at: string; detail: McpCall };
 type McpCall = { plugin: string; tool: string; isError: boolean; mayChange?: boolean };
 
+/** Whether something that draws on these sources may be named. */
+type MayName = (sources: Sources) => boolean;
+
 /** What the workers of a request did: with a card that the owner approved, or without one. */
 function doneByWorkers(
   database: Database,
   sessionId: string,
   taskId: string,
   drawn: Sources,
-  toldOf: ReadonlySet<string> | undefined,
+  { toldOf, mayName }: { toldOf: ReadonlySet<string> | undefined; mayName: MayName },
 ) {
   const found = {
     cards: [] as string[],
@@ -86,7 +89,7 @@ function doneByWorkers(
       const sources = card.to
         ? joinSources([drawn, helperWorkSources(database, sessionId, agentId)])
         : [];
-      const isNamed = areNamed(sources);
+      const isNamed = mayName(sources);
       if (isNamed) found.sources.push(sources);
       found.cards.push(workerCardText({ ...card, state, ...(!isNamed && { to: undefined }) }));
     }
@@ -202,18 +205,26 @@ function countSame(calls: readonly string[]): string {
  * What a request had done when it ended. `isElsewhere` adds the operator's own tool calls, which the
  * thread that made them still has. The cards of the workers in `toldOf` are left out, because their
  * results are told beside this and state them. What names somebody or something stays out if nobody
- * recorded where it came from.
+ * recorded where it came from, or without `allowOutside` if it came from outside.
  */
 export function workOnRecord(
   database: Database,
   sessionId: string,
   taskId: string,
-  isElsewhere: boolean,
-  toldOf?: ReadonlySet<string>,
+  {
+    isElsewhere = false,
+    toldOf,
+    allowOutside = true,
+  }: {
+    isElsewhere?: boolean;
+    toldOf?: ReadonlySet<string> | undefined;
+    allowOutside?: boolean;
+  } = {},
 ): { text: string; sources: Sources; hasCards: boolean } {
   const drawn = recordedSources(database, sessionId, taskId);
-  const workers = doneByWorkers(database, sessionId, taskId, drawn, toldOf);
-  const kept = doneByOverseer(database, sessionId, taskId, areNamed(drawn));
+  const mayName: MayName = (sources) => areNamed(sources) && (allowOutside || sources.length === 0);
+  const workers = doneByWorkers(database, sessionId, taskId, drawn, { toldOf, mayName });
+  const kept = doneByOverseer(database, sessionId, taskId, mayName(drawn));
   const own = isElsewhere ? ownCalls(database, sessionId, taskId) : [];
   const text = [
     ...workers.cards,
@@ -224,7 +235,7 @@ export function workOnRecord(
   ];
   return {
     text: text.filter(Boolean).join(" "),
-    sources: joinSources([...workers.sources, kept.length > 0 && areNamed(drawn) ? drawn : []]),
+    sources: joinSources([...workers.sources, kept.length > 0 && mayName(drawn) ? drawn : []]),
     hasCards: workers.hasCards,
   };
 }

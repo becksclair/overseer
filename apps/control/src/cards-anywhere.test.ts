@@ -631,12 +631,19 @@ const latest = ({ requests }: Work) =>
     .content.map(({ text }) => text)
     .join("\n");
 
+/** She opens what was said around now on the other devices. */
+const opens = (): Call => {
+  const [first, last] = [-HOUR, HOUR].map((ms) => (Date.now() + ms).toString(36));
+  return ["peek_context", { pointerId: `said_${first}_${last}` }];
+};
+
 /** The owner has a file sent from the Mac, and approves the card. The work ends without an answer. */
 async function sendThatEnds(
   how: "fails" | "restart" | "withdrawn" | "withdrawn, read by her alone",
   to = "Ana",
+  options: Partial<OperatorRuntimeOptions> = {},
 ) {
-  const all = await devices();
+  const all = await devices(options);
   const { work } = all;
   let desk = await all.mac();
   /** What she is told with the owner's next words there. */
@@ -650,15 +657,13 @@ async function sendThatEnds(
     await isDone(work, request);
     return latest(work);
   };
-  // She opens what was said around now on the other devices, which the worker never sees.
-  const opens = how === "withdrawn, read by her alone";
+  // The worker never sees what she opens.
+  const readsAlone = how === "withdrawn, read by her alone";
   const pocket = how.startsWith("withdrawn") ? await all.phone() : undefined;
-  if (pocket && !opens) await say(pocket, "The picnic is on Saturday");
+  if (pocket && !readsAlone) await say(pocket, "The picnic is on Saturday");
 
   const id = await desk.upload("menu.txt", "Menu");
-  const [first, last] = [-3_600_000, 3_600_000].map((ms) => (Date.now() + ms).toString(36));
-  const opened: Call = ["peek_context", { pointerId: `said_${first}_${last}` }];
-  const then: Step[] = how === "fails" ? ["fails", "fails"] : opens ? [opened] : [];
+  const then: Step[] = how === "fails" ? ["fails", "fails"] : readsAlone ? [opens()] : [];
   work.follow([send(to, `overseer-file:${id}`), ...then]);
   const input = task("mac", desk.socket.epoch, "send", `Send this file to ${to}`);
   input.payload.attachmentIds.push(id);
@@ -670,7 +675,7 @@ async function sendThatEnds(
   desk.approve(card);
   if (finish) {
     await until(() => /"state":"done"/u.test(work.stored()));
-    if (pocket && opens) {
+    if (pocket && readsAlone) {
       await pocket.leave("picnic", "The picnic is on Saturday", []);
       // Her next step is asked for once she has the worker's result.
       await until(() => work.requests.at(-1)!.text.includes("tool_call_id"));
@@ -687,6 +692,7 @@ async function sendThatEnds(
   const table = await all.tablet();
   return {
     ...all,
+    table,
     next: (where: "mac" | "tablet", words = "Did that work?") =>
       say(where === "mac" ? desk : table, words),
   };
@@ -742,6 +748,30 @@ describe("a request that ended after its worker had sent a file", () => {
       expect(await next("tablet", "Thanks")).not.toContain("attach");
     },
   );
+
+  test("that failed: a call on another device and what she opens there say that it went out", async () => {
+    const openAiRealtime = new FakePhoneRealtime();
+    const { work, table } = await sendThatEnds("fails", "Ana", { openAiRealtime });
+    await openCall(work.runtime, "table", table.socket.epoch);
+    const { effectiveLiveInstructions: told } = openAiRealtime.created.at(-1)!.persona;
+    expect(told.match(SENT)).toHaveLength(1);
+    expect(told).toContain("What was done by then stays done.");
+
+    await table.say("look", "What went out?", [], [opens()]);
+    const { text } = work.requests.at(-1)!;
+    const opened = text.slice(text.lastIndexOf('"role":"tool"')).replaceAll("\\", "");
+    expect(opened.match(SENT)).toHaveLength(1);
+    expect(opened).toContain("The brain's provider returned an error");
+  });
+
+  test("that failed: a phone call with somebody else hears nothing of it", async () => {
+    const openAiRealtime = new FakePhoneRealtime();
+    const { work, table } = await sendThatEnds("fails", "Ana", { openAiRealtime });
+    await openCall(work.runtime, "table", table.socket.epoch, { sessionChannel: "phone_call" });
+    const told = JSON.stringify(openAiRealtime.created.at(-1));
+    for (const secret of ["Send this file", "messenger", "stays done"])
+      expect(told).not.toContain(secret);
+  });
 });
 
 describe("a draft of another device", () => {

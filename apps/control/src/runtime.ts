@@ -10589,7 +10589,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const isToldWithRequest =
           !isOwners &&
           !ledger.delegationForTask(task.sessionId, task.taskId) &&
-          workOnRecord(ledger.database, task.sessionId, task.taskId, false).hasCards;
+          workOnRecord(ledger.database, task.sessionId, task.taskId).hasCards;
         noteCutOff(task, 0, undefined, isToldWithRequest);
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(

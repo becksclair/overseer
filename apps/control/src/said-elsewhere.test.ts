@@ -957,6 +957,41 @@ const readTyped = (allowOutside = true, locale: "en" | "es-ES" = "en", sessionId
     allowOutside,
   });
 
+/** It failed on the Mac, after the owner had approved messages to these people. */
+function failedAfter(names: string[], code = "operator_failed", sources: Sources = []) {
+  const taskId = `task-${crypto.randomUUID()}`;
+  append(ledger, MAC, {
+    type: "TaskAccepted",
+    payload: { title: "Menu", submission: { text: "Send the menu", attachments: [] } },
+    taskId,
+    source: "system",
+  });
+  recordTaskSources(ledger.database, MAC, taskId, sources);
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch,
+       instruction, state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, '', 'failed', '', '')`,
+    [taskId, MAC],
+  );
+  for (const [index, name] of names.entries())
+    ledger.database.run(
+      `INSERT INTO daemon_drafts (draft_id, revision, revision_hash, dispatch_id, session_id,
+         owner_id, scope_key, channel, recipient_name, recipient_address, body, expires_at, status)
+       VALUES (?, 1, '', ?, ?, '', '', 'Post', ?, '', '', 0, 'sent')`,
+      [`draft-${index}`, taskId, MAC, name],
+    );
+  append(ledger, MAC, {
+    type: "TaskFailed",
+    payload: { code, message: "No answer", retryable: false },
+    taskId,
+  });
+}
+/** The line of that request in what a call is told. */
+const toldOnCall = (...of: Parameters<typeof readTyped>) =>
+  readTyped(...of)!
+    .text.split("\n")
+    .find((line) => line.includes("Send the menu"));
+
 describe("a call that starts", () => {
   test("knows what was typed elsewhere, without other calls and its own session", () => {
     exchange(PHONE, "Buy candles", "Added.");
@@ -984,6 +1019,47 @@ describe("a call that starts", () => {
     expect(readTyped(false)).toMatchObject({
       sources: [],
       text: expect.not.stringContaining("Ada"),
+    });
+  });
+
+  describe("hears of a request that has no answer", () => {
+    test("with what it had done and where more is, in the language of the call", async () => {
+      failedAfter(["Ada"]);
+      expect(toldOnCall()).toMatch(
+        /^15:00 Owner: Send the menu \(This request ended before it was finished\. What was done by then stays done\. The owner approved the message to "Ada" on a card\. It was sent\. More on that is in said_\w+\.\)$/u,
+      );
+      expect(toldOnCall(true, "es-ES")).toMatch(
+        /\(Esta petición acabó antes de completarse\. Lo que ya se había hecho, hecho está\. .*"Ada".* Hay más sobre eso en said_\w+\.\)$/u,
+      );
+      const [handle] = /said_\w+/u.exec(toldOnCall()!)!;
+      expect(await pointerTools(ledger, PHONE).peek(handle!)).toMatchObject({
+        excerpt: expect.stringMatching(/This request failed\. .*Ada.* on a card\. It was sent\./u),
+      });
+    });
+
+    test("and that it never arrived, which leaves nothing done", () => {
+      failedAfter([], "operator_unavailable");
+      expect(toldOnCall()).toEndWith("(This request failed and never reached you.)");
+    });
+
+    test("without a name from outside unless it may", () => {
+      failedAfter(["Ada"], undefined, [{ kind: "mail", name: "Ada" }]);
+      expect(readTyped()).toMatchObject({
+        text: expect.stringContaining("Ada"),
+        sources: [{ kind: "mail", isCarried: true }],
+      });
+      expect(readTyped(false)).toMatchObject({
+        text: expect.not.stringContaining("Ada"),
+        sources: [],
+      });
+      expect(toldOnCall(false)).toContain("The owner approved a message on a card. It was sent.");
+    });
+
+    test("in few words, however much it had done", () => {
+      failedAfter(Array.from({ length: 100 }, (_, index) => `Guest ${index}`));
+      const line = toldOnCall()!;
+      expect(Buffer.byteLength(line)).toBeLessThan(1_200);
+      expect(line).toMatch(/Guest 0.*… \([\d,]+ more characters, in said_\w+\)\)$/u);
     });
   });
 

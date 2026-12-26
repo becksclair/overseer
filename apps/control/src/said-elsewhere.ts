@@ -306,7 +306,7 @@ export function endOf(
 ): { text: string; sources: Sources; hasCards: boolean } {
   const reason = reasonOf(database, sessionId, failure);
   if (!wasSent(failure)) return { ...reason, hasCards: false };
-  const done = workOnRecord(database, sessionId, failure.taskId, isElsewhere, toldOf);
+  const done = workOnRecord(database, sessionId, failure.taskId, { isElsewhere, toldOf });
   return {
     text: [
       failure.code === null
@@ -323,8 +323,20 @@ export function endOf(
   };
 }
 
-/** Adds to a request of another session that has no answer how it ended. */
-function withEnd(database: Database, entry: Entry, taskId: string | null | undefined): Entry {
+/** Says of the requests among these messages that ended without an answer how they ended. */
+const withEnds = (
+  database: Database,
+  entries: readonly Entry[],
+  turns: readonly SharedTurn[],
+  tell = fullEnd,
+) => entries.map((entry, index) => withEnd(database, entry, turns[index]!.event.taskId, tell));
+
+function withEnd(
+  database: Database,
+  entry: Entry,
+  taskId: string | null | undefined,
+  tell: typeof fullEnd,
+): Entry {
   const state = [STATE_NOTES.failed, STATE_NOTES.stopped].find((note) =>
     entry.note.startsWith(note),
   );
@@ -339,15 +351,25 @@ function withEnd(database: Database, entry: Entry, taskId: string | null | undef
       ORDER BY sequence DESC LIMIT 1
     `)
     .get(entry.sessionId, taskId!)!;
-  const { text, sources } = endOf(database, entry.sessionId, failure, true);
+  const { text, sources } = tell(database, entry, failure);
+  return {
+    ...entry,
+    note: ` (${text})${entry.note.slice(state.length)}`,
+    sources: lentSources(sources),
+  };
+}
+
+/** All that is known of the end of a request, for a thread in another session. */
+function fullEnd(
+  database: Database,
+  { sessionId }: Entry,
+  failure: Failure,
+): { text: string; sources: Sources } {
+  const { text, sources } = endOf(database, sessionId, failure, true);
   const how = wasSent(failure)
     ? failure.code !== null && "This request failed."
     : "This request failed and never reached you.";
-  return {
-    ...entry,
-    note: ` (${[how, text].filter(Boolean).join(" ")})${entry.note.slice(state.length)}`,
-    sources: lentSources(sources),
-  };
+  return { text: [how, text].filter(Boolean).join(" "), sources };
 }
 
 export const isShared = (database: Database) =>
@@ -762,11 +784,11 @@ export function readSaidElsewhere(
     };
     if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
 
-    const read = (turns: SharedTurn[]) =>
-      toEntries(database, leg, turns, isOwn, notRepeated).map((entry, index) =>
-        // The thread that had the request is told of its end by `failed-requests.ts`.
-        isOwn ? entry : withEnd(database, entry, turns[index]!.event.taskId),
-      );
+    const read = (turns: SharedTurn[]) => {
+      const entries = toEntries(database, leg, turns, isOwn, notRepeated);
+      // The thread that had the request is told of its end by `failed-requests.ts`.
+      return isOwn ? entries : withEnds(database, entries, turns);
+    };
     for (const gap of gaps)
       newest.add(
         read(newest.read(leg, gap, isOwn || undefined)).map((entry) =>
@@ -892,6 +914,9 @@ const TYPED_TEXTS = {
       `Earlier messages are left out. If she asks for something from them, delegate it and name ${handle}, which peek_context opens.`,
     more: (left: number, handle: string) => `${left} more characters, in ${handle}`,
     notRepeated: "(This reply is not repeated here.)",
+    neverSent: "This request failed and never reached you.",
+    ended: "This request ended before it was finished. What was done by then stays done.",
+    details: (handle: string) => `More on that is in ${handle}.`,
   },
   "es-ES": {
     header:
@@ -900,8 +925,23 @@ const TYPED_TEXTS = {
       `Faltan mensajes anteriores. Si pregunta por algo de ellos, delégalo y nombra ${handle}, que se abre con peek_context.`,
     more: (left: number, handle: string) => `${left} caracteres más, en ${handle}`,
     notRepeated: "(Esta respuesta no se repite aquí.)",
+    neverSent: "Esta petición falló y nunca te llegó.",
+    ended: "Esta petición acabó antes de completarse. Lo que ya se había hecho, hecho está.",
+    details: (handle: string) => `Hay más sobre eso en ${handle}.`,
   },
 } as const;
+
+/** The end of a request in the few words that a call has room for, with what was done by then. */
+const shortEnd =
+  (locale: keyof typeof TYPED_TEXTS, allowOutside: boolean): typeof fullEnd =>
+  (database, { sessionId, at }, failure) => {
+    const texts = TYPED_TEXTS[locale];
+    if (!wasSent(failure)) return { text: texts.neverSent, sources: [] };
+    const done = workOnRecord(database, sessionId, failure.taskId, { allowOutside });
+    const { text, more } = beginning(done.text, TYPED_MESSAGE_BYTES, at, texts.more);
+    const rest = more ? `(${more})` : texts.details(handleOf(at, at));
+    return { text: [texts.ended, text, rest].filter(Boolean).join(" "), sources: done.sources };
+  };
 
 /** The latest time of any message. The clock may have gone back since. */
 const newestAt = (database: Database) =>
@@ -948,7 +988,12 @@ export function readTypedElsewhere(
     if (newest.isPast(leg)) break;
     const turns = newest.read(leg, [leg.archived, leg.last], false);
     newest.add(
-      toEntries(database, leg, turns, false, () => texts.notRepeated)
+      withEnds(
+        database,
+        toEntries(database, leg, turns, false, () => texts.notRepeated),
+        turns,
+        shortEnd(locale, allowOutside),
+      )
         // What she wrote for another call is in its recap.
         .filter(({ isSpoken }) => !isSpoken)
         .map((entry) =>
@@ -1140,7 +1185,7 @@ export function openSaid(
         event.sessionId === sessionId ? event.sequence : [],
       );
       const { turns } = readSharedTurns(database, sessionId, { sequences });
-      return toEntries(database, leg, turns, sessionId === readerId);
+      return withEnds(database, toEntries(database, leg, turns, sessionId === readerId), turns);
     });
   }
   if (entries.length === 0) return;

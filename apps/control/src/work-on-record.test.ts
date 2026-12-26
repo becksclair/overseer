@@ -24,7 +24,7 @@ afterEach(() => {
   setSystemTime();
 });
 const later = () => setSystemTime(Date.now() + 1_000);
-const read = (isElsewhere = false) => workOnRecord(ledger.database, MAC, TASK, isElsewhere);
+const read = (isElsewhere = false) => workOnRecord(ledger.database, MAC, TASK, { isElsewhere });
 
 const AGENT = "ag_post";
 /** A worker takes a turn for a request. */
@@ -81,7 +81,7 @@ test("an approved message says whom it was for and what came of it, once", () =>
   expect(text).toMatch(/approved it there\. The plugin answered the call\.$/u);
   expect(text.match(/Ada/gu)).toHaveLength(1);
   // The worker's result states the card where that is told beside this.
-  expect(workOnRecord(ledger.database, MAC, TASK, false, new Set([AGENT]))).toEqual({
+  expect(workOnRecord(ledger.database, MAC, TASK, { toldOf: new Set([AGENT]) })).toEqual({
     text: "",
     sources: [],
     hasCards: true,
@@ -124,9 +124,7 @@ test("each request has what its worker did for it, also if the call ended later"
   card("done", "second");
   expect(read().text.match(/approved it there/gu)).toHaveLength(1);
   expect(read().text).toContain("The plugin answered the call");
-  expect(workOnRecord(ledger.database, MAC, "task-other", false).text).toMatch(
-    /approved it there/u,
-  );
+  expect(workOnRecord(ledger.database, MAC, "task-other").text).toMatch(/approved it there/u);
 });
 
 test("a name stays out if nobody recorded where it came from, and brings its source otherwise", () => {
