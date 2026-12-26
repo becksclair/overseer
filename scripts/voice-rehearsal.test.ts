@@ -220,6 +220,18 @@ test("a reply without a message is asked for again", async () => {
   expect(fetching).toHaveBeenCalledTimes(2);
 });
 
+test("an answer that broke off is counted at the most it could cost, limit or not", async () => {
+  const fetching = spyOn(globalThis, "fetch").mockImplementation((async () => {
+    throw new Error("The line dropped");
+  }) as unknown as typeof fetch);
+  closers.push(() => fetching.mockRestore());
+  const reader = createReader("key");
+
+  await expect(reader.read("", [])).rejects.toThrow("The line dropped");
+  // Its 1,500 tokens of answer alone, on a model at $0.50 a million of them.
+  expect(reader.spent.usd).toBeGreaterThan(0.00075);
+});
+
 test("a caller given a line while she is speaking says it once and then listens", async () => {
   const { line, connect } = await openLine(async (instructions, history) => {
     if (instructions.startsWith("assistant")) return says(history.length ? "" : "Lunch moved.");

@@ -83,9 +83,8 @@ export async function askModel(
   });
   // The most this call can cost goes to the books before it is asked.
   const bytes = Buffer.byteLength(body);
-  const release = await spent.hold?.(
-    mostUsd({ provider: "openai", model, bytes, maxOutput, searches: 0 }) ?? Infinity,
-  );
+  const most = mostUsd({ provider: "openai", model, bytes, maxOutput, searches: 0 });
+  const release = await spent.hold?.(most ?? Infinity);
   // Until it is answered or refused, it may be billed in full.
   let unanswered = true;
   try {
@@ -115,6 +114,8 @@ export async function askModel(
         .findLast(({ type }) => type === "output_text")?.text
     );
   } finally {
+    // What is held stays in the books by itself. Without a limit nothing else would count it.
+    if (unanswered && !release) spent.usd += most ?? 0;
     release?.(unanswered);
   }
 }
