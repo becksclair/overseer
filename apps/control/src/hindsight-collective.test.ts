@@ -1225,13 +1225,114 @@ test("on a call, a record that someone else wrote names them and is their claim"
   expect(lines.map(({ text }) => text)).toEqual([
     "(memory; written by Morgan ops staff) The flight is on Friday.",
     "(memory) The flight is on Thursday.",
-    "(memory; written by Morgan) Morgan moved the meeting.",
+    "(memory; partly from Morgan) Morgan moved the meeting.",
     "(memory) Bex flies on Thursday.",
   ]);
   // The labels are what makes the text untrusted, at the start of a call and during it.
   expect(lines[0]!.sources).toEqual(background[0]!.sources);
   const exclude = new Set(lines.map(({ text }) => normalizeBriefFingerprint("- " + text)));
   expect(formatHindsightMemories(background, { exclude })).toEqual([]);
+  await memory.close();
+});
+
+const recordBy = (author: string, claim_id: string) => ({
+  ...own,
+  claim_id,
+  text: envelope(`Note ${claim_id}`, { author }),
+});
+
+test("a summary names who else wrote its sources, whichever way that is known", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  const written = (provenance: unknown, ...source_fact_ids: string[]) => ({
+    ...own,
+    text: `Summary ${response.items.length}`,
+    derivation: "consolidated_observation",
+    provenance,
+    source_fact_ids,
+  });
+  const [bex, morgan] = [{ author: "bex" }, { author: "Morgan" }];
+  response.items.push(recordBy("Morgan", "m1"), recordBy("Morgan", "m2"), recordBy("bex", "b1"));
+  for (const made of [
+    // Nothing is listed, and Morgan's record is in the same answer.
+    [undefined, "m1", "m2"],
+    [undefined, "m1", "b1"],
+    [undefined, "m1", "missing"],
+    // One entry cannot be read, and the others count.
+    [["not an entry", morgan], "f1", "f2"],
+    [[morgan, { author: 7 }], "f1", "f2"],
+    [[morgan, morgan], "f1", "f2"],
+    [[bex, morgan], "f1", "f2"],
+    [[bex, bex], "f1", "b1"],
+  ] as [unknown, ...string[]][])
+    response.items.push(written(...made));
+
+  const background = await memory.recallBackground(query);
+  const summaries = formatHindsightMemories(background, { maxItems: 20 }).slice(3);
+  expect(summaries.map(({ text }) => /; (?:written|partly)[^;)]*/.exec(text)?.[0])).toEqual([
+    "; written by Morgan",
+    "; partly from Morgan",
+    "; partly from Morgan",
+    "; partly from Morgan",
+    "; partly from Morgan",
+    "; written by Morgan",
+    "; partly from Morgan",
+    undefined,
+  ]);
+  // Whatever is known of the author makes it outside text.
+  expect(summaries.map(({ sources }) => sources?.length ?? 0)).toEqual([1, 1, 1, 1, 1, 1, 1, 0]);
+  await memory.close();
+});
+
+const summaryOf = (claim_id: string, provenance: unknown, ...source_fact_ids: string[]) => ({
+  ...own,
+  claim_id,
+  text: `Summary ${claim_id}`,
+  derivation: "consolidated_observation",
+  provenance,
+  source_fact_ids,
+});
+
+test("a summary of summaries names each author once, and says so if only a part is theirs", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  response.items.push(
+    // The service ranks them by the question, so a summary can come before its sources.
+    summaryOf("of a part", undefined, "part", "m1"),
+    summaryOf("part", undefined, "m1", "b1"),
+    summaryOf("of two", undefined, "both", "m1"),
+    summaryOf("both", undefined, "m1", "o1"),
+    summaryOf(
+      "nameless",
+      [{ author: "" }, { author: " " }, { author: "Morgan" }],
+      "f1",
+      "f2",
+      "f3",
+    ),
+    summaryOf("nobody", [{ author: "" }]),
+    recordBy("Morgan", "m1"),
+    recordBy("Ondra", "o1"),
+    recordBy("bex", "b1"),
+  );
+  const background = await memory.recallBackground(query);
+  const names = formatHindsightMemories(background, { maxItems: 20 }).flatMap(
+    ({ text }) =>
+      /^\(memory; summary(?:; ([^;)]*))?.*\) Summary (.*)$/.exec(text)?.slice(1, 3) ?? [],
+  );
+  expect(names).toEqual([
+    "partly from Morgan",
+    "of a part",
+    "partly from Morgan",
+    "part",
+    "written by Morgan, Ondra",
+    "of two",
+    "written by Morgan, Ondra",
+    "both",
+    "partly from Morgan",
+    "nameless",
+    undefined!,
+    "nobody",
+  ]);
   await memory.close();
 });
 

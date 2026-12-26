@@ -1540,6 +1540,31 @@ function splitText(text: string, maxBytes: number): string[] {
   return [...parts, rest];
 }
 
+/**
+ * Splits a brief between its lines, so that no entry goes on in the next part without its label.
+ * An entry that is longer than a part has its label, as in "- (memory; written by Morgan) ", on
+ * each piece.
+ */
+function splitBrief(brief: string, maxBytes: number): string[] {
+  const parts: string[] = [];
+  let part = "";
+  for (const line of brief.split(/(?<=\n)/u)) {
+    if (byteLength(part + line) <= maxBytes) {
+      part += line;
+      continue;
+    }
+    if (part) parts.push(part);
+    part = line;
+    if (byteLength(line) <= maxBytes) continue;
+    const found = /^- \([^)\n]*\) /u.exec(line)?.[0] ?? "";
+    const label = byteLength(found) < maxBytes / 2 ? found : "";
+    const pieces = splitText(line.slice(label.length), maxBytes - byteLength(label));
+    part = label + pieces.pop()!;
+    parts.push(...pieces.map((piece) => label + piece));
+  }
+  return [...parts, part];
+}
+
 /** Quotes the start of untrusted text. Its size is fixed, so a label leaves room for its report. */
 function quoted(text: string, maxBytes: number) {
   const plain = text
@@ -6972,7 +6997,7 @@ export class OpenAiLiveGateway {
     const safe = input.volatile
       ? brief.replace(/(facts|memory)>{3,}/giu, "$1>")
       : brief.replace(/>{3,}/gu, ">");
-    const parts = splitText(safe, room);
+    const parts = splitBrief(safe, room);
     for (const [index, part] of parts.entries()) {
       call.background.push({
         content: header + part + end,

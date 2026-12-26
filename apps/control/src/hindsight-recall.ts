@@ -12,6 +12,8 @@ export type Claim = {
   parts?: number;
   sourceRole?: "user" | "assistant";
   sourceAuthor?: string;
+  /** `sourceAuthor` wrote some of what it was made from, and not all of it or nobody knows. */
+  othersWrotePart?: true;
   eventTime?: string;
   timeKind?: string;
   /** The memory service wrote it from what was said. Its time is that of the newest source. */

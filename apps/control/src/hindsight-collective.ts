@@ -61,7 +61,9 @@ const recalled = z.object({
       mentioned_at: z.string().optional().catch(undefined),
       source_fact_ids: z.array(z.string()).catch([]),
       /** Who wrote each of its sources. */
-      provenance: z.array(z.object({ author: z.string().optional().catch(undefined) })).catch([]),
+      provenance: z
+        .array(z.object({ author: z.string().optional().catch(undefined) }).catch({}))
+        .catch([]),
     }),
   ),
 });
@@ -155,19 +157,14 @@ function displayClaim(found: Found, peer: string): Shown | undefined {
   const { text: whole, domain, owner } = found;
   if (whole === undefined) return;
   const item = { text: whole, domain, owner };
-  if (!item.text.startsWith("SOURCE PROVENANCE\n")) {
-    const others = found.provenance.flatMap(({ author }) =>
-      author && author !== "bex" && author !== peer ? author : [],
-    );
+  if (!item.text.startsWith("SOURCE PROVENANCE\n"))
     return {
       claim: {
         ...item,
-        ...(others.length > 0 && { sourceAuthor: [...new Set(others)].join(", ") }),
         ...(found.derivation === "consolidated_observation" && { derived: true }),
         ...(found.mentioned_at && { eventTime: found.mentioned_at }),
       },
     };
-  }
   const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
   if (!header) return;
   let record: Record<string, unknown>;
@@ -214,7 +211,8 @@ function displayClaim(found: Found, peer: string): Shown | undefined {
   return { claim, ...saved };
 }
 
-function statements(content: string, maxBytes: number, readably: boolean) {
+/** In pieces of at most `maxBytes`, which together have every word. */
+export function statements(content: string, maxBytes: number, readably: boolean) {
   if (Buffer.byteLength(content) <= maxBytes) return [{ text: content, offset: 0 }];
   const bytes = Buffer.from(content);
   const parts: { text: string; offset: number }[] = [];
@@ -457,12 +455,45 @@ export class CollectiveMemory {
     });
     const spoken = this.receipts?.spoken(shown.flatMap(({ saved }) => saved ?? []));
     for (const { claim, saved } of shown) if (saved && spoken?.has(saved.id)) claim.heard = true;
-    const byId = new Map(shown.map(({ claim, found }) => [found.claim_id, claim]));
-    // The service does not repeat the labels in what it writes from a memory.
-    for (const { claim, found } of shown) {
-      const drawn = joinSources(found.source_fact_ids.map((id) => byId.get(id)?.sources ?? []));
+    const byId = new Map(shown.map((entry) => [entry.found.claim_id, entry]));
+    /** Who else wrote each, or a part of it. */
+    const writers = new Map<Claim, readonly string[]>();
+    const isSettled = new Set<Claim>();
+    // The service does not repeat the labels in what it writes from a memory. It can write a summary
+    // from others, and those come first.
+    const settle = ({ claim, found }: (typeof shown)[number]): Claim => {
+      if (isSettled.has(claim)) return claim;
+      isSettled.add(claim);
+      const from = found.source_fact_ids.map((id) => {
+        const source = byId.get(id);
+        return source && settle(source);
+      });
+      const drawn = joinSources(from.map((source) => source?.sources ?? []));
       if (!claim.sources && areNamed(drawn) && drawn.length) claim.sources = drawn;
-    }
+
+      if (claim.sourceRole) return claim;
+      if (claim.sourceAuthor) {
+        writers.set(claim, [claim.sourceAuthor]);
+        return claim;
+      }
+      const listed = found.provenance.map(({ author = "" }) =>
+        author === "bex" || author === peer ? "" : author.trim(),
+      );
+      const authors = from.map((source) => (source && writers.get(source)) ?? []);
+      const others = [...new Set([...listed, ...authors.flat()])].filter(Boolean);
+      if (!others.length) return claim;
+      writers.set(claim, others);
+      claim.sourceAuthor = others.join(", ");
+      // It is all theirs only if every source is known to be.
+      const areAll = (all: readonly unknown[]) =>
+        all.length > 0 && all.length >= from.length && all.every(Boolean);
+      const isTheirs = from.map(
+        (source) => source && writers.has(source) && !source.othersWrotePart,
+      );
+      if (!areAll(listed) && !areAll(isTheirs)) claim.othersWrotePart = true;
+      return claim;
+    };
+    for (const entry of shown) settle(entry);
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
@@ -474,7 +505,7 @@ export class CollectiveMemory {
       distinct: [
         ...new Set(
           shown.map(({ claim, found: { source_fact_ids: from } }) => {
-            const only = from.length === 1 ? byId.get(from[0]!) : undefined;
+            const only = from.length === 1 ? byId.get(from[0]!)?.claim : undefined;
             return only && only.text.length <= WHOLE_MEMORY_CHARS ? only : claim;
           }),
         ),
