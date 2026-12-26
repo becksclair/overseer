@@ -175,6 +175,7 @@ import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
+import { readFailedRequests } from "./failed-requests.ts";
 import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
@@ -2195,6 +2196,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         );
       } catch (error) {
         // It is not noted as told, so the next request tells it.
+        options.onError?.(error);
+      }
+    };
+  };
+  /** For a request that the owner typed: which ones before it failed here, and why. */
+  const failedRequests = ({ sessionId, taskId: asked }: TaskDispatch) => {
+    if (ledger.delegationForTask(sessionId, asked)) return;
+    return (told: readonly unknown[]) => {
+      try {
+        return readFailedRequests(
+          ledger.database,
+          { sessionId, timeZone: options.ownerClock?.timeZone },
+          told,
+        );
+      } catch (error) {
         options.onError?.(error);
       }
     };
@@ -5481,10 +5497,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             driverOf(operator.target) === "brain" && foregroundTools && !lookup
               ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
               : undefined;
-          const readSaid =
-            driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
-              ? saidElsewhere(claimed)
-              : undefined;
+          const isOwnerPrompt =
+            driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
+          const readSaid = isOwnerPrompt ? saidElsewhere(claimed) : undefined;
+          const readFailed = isOwnerPrompt ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? inline
@@ -5641,8 +5657,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ]);
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...((readSaid || readNews) && {
-                  background: (told) => joinLate(readSaid?.(told), readNews?.()),
+                ...((readSaid || readFailed || readNews) && {
+                  background: (told) =>
+                    joinLate(readSaid?.(told), readFailed?.(told), readNews?.()),
                 }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&

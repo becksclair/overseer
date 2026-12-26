@@ -24,7 +24,13 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { saidPiece } from "./said-reads.ts";
-import { eventSources, hiddenReplies, lentSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import {
+  eventSources,
+  hiddenReplies,
+  lentSources,
+  recordedSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
 
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
@@ -148,7 +154,7 @@ const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
 const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
-function clockIn(timeZone: string | undefined) {
+export function clockIn(timeZone: string | undefined) {
   const key = timeZone ?? "";
   let format = formats.get(key);
   if (!format) {
@@ -236,6 +242,41 @@ const STATE_NOTES = {
   failed: " (This request failed.)",
   cancelled: " (This request was cancelled.)",
 };
+
+export type Failure = { taskId: string; code: string; message: string };
+/** Whether the Brain had anything of the request, or Overseer ended it before. */
+export const wasSent = ({ code }: Failure) =>
+  code !== "operator_unavailable" && code !== "operator_rejected";
+
+/**
+ * The reason that the chat gave the owner, and what that draws on. Only a reason whose sources are
+ * named is told, or nothing more of the thread would be kept in memory.
+ */
+export function reasonOf(database: Database, sessionId: string, failure: Failure) {
+  const sources = wasSent(failure) ? recordedSources(database, sessionId, failure.taskId) : [];
+  return areNamed(sources)
+    ? {
+        text: `The chat gave the owner this reason: ${JSON.stringify(scrubPointerText(failure.message))}`,
+        sources,
+      }
+    : { text: "The chat gave the owner a reason, which is not repeated here.", sources: [] };
+}
+
+/** Adds the reason to a request of another session that failed. */
+function withReason(database: Database, entry: Entry, taskId: string | null | undefined): Entry {
+  if (entry.note !== STATE_NOTES.failed) return entry;
+  const failure = database
+    .query<Failure, [string, string]>(`
+      SELECT ?2 AS taskId, envelope_json ->> '$.payload.code' AS code,
+        envelope_json ->> '$.payload.message' AS message
+      FROM session_events INDEXED BY session_events_task_projection
+      WHERE session_id = ?1 AND event_type = 'TaskFailed' AND ${EVENT_TASK("session_events")} = ?2
+      ORDER BY sequence DESC LIMIT 1
+    `)
+    .get(entry.sessionId, taskId!)!;
+  const { text, sources } = reasonOf(database, entry.sessionId, failure);
+  return { ...entry, note: ` (This request failed. ${text})`, sources: lentSources(sources) };
+}
 
 const isShared = (database: Database) =>
   isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden));
@@ -591,7 +632,10 @@ export function readSaidElsewhere(
     };
     if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
 
-    const read = (turns: SharedTurn[]) => toEntries(database, leg, turns, isOwn, notRepeated);
+    const read = (turns: SharedTurn[]) =>
+      toEntries(database, leg, turns, isOwn, notRepeated).map((entry, index) =>
+        withReason(database, entry, turns[index]!.event.taskId),
+      );
     for (const gap of gaps)
       newest.add(
         read(newest.read(leg, gap, isOwn || undefined)).map((entry) =>
@@ -792,12 +836,13 @@ export function readTypedElsewhere(
 export function joinLate(...parts: (LateBackground | undefined)[]): LateBackground | undefined {
   const found = parts.filter((part) => part !== undefined);
   if (found.length < 2) return found[0];
-  const told = found.find((part) => part.told !== undefined)?.told;
+  const told = found.flatMap((part) => part.told ?? []);
   const kept = found.flatMap((part) => part.kept || []).join("\n\n");
   return {
     text: found.flatMap(({ text }) => text || []).join("\n\n"),
     sources: joinSources(found.map(({ sources }) => sources)),
-    ...(told !== undefined && { told }),
+    // Each reader finds its own in it.
+    ...(told.length > 0 && { told: Object.assign({}, ...told) as unknown }),
     ...(kept && { kept }),
     untrusted: [...new Set(found.flatMap(({ untrusted = ["background"] }) => untrusted))],
   };

@@ -1,0 +1,106 @@
+import type { Database } from "bun:sqlite";
+import type { LateBackground } from "@overseer/operator-contract";
+import { asCarried, joinSources } from "@overseer/protocol";
+import { z } from "zod";
+import { scrubOwnerPointerText } from "./context-pointers.ts";
+import { EVENT_TASK } from "./main-conversation.ts";
+import { clockIn, drawsOnOutside, type Failure, reasonOf, wasSent } from "./said-elsewhere.ts";
+
+/*
+ * Of a typed request that failed, a Brain thread holds the owner's words, or nothing if they never
+ * got there. The reason is only in the ledger and in the chat, so the next typed request brings it.
+ * What was told is recorded with the prompt that carried it, as in `said-elsewhere.ts`.
+ */
+
+/** What one prompt told: the events of the failures. */
+const markSchema = z.object({ failed: z.array(z.number()) });
+
+/** The thread has the whole of a request that was sent, so its beginning is enough to name it. */
+const NAMED_BY = 300;
+
+/** Only what was typed is stored with the words as they were sent. */
+const typedRequest = (event: string) => `(
+  SELECT accepted.envelope_json
+  FROM session_events accepted INDEXED BY session_events_task_projection
+  WHERE accepted.session_id = ${event}.session_id AND accepted.event_type = 'TaskAccepted'
+    AND ${EVENT_TASK("accepted")} = ${EVENT_TASK(event)} AND accepted.sequence < ${event}.sequence
+    AND accepted.envelope_json ->> '$.payload.submission.text' IS NOT NULL
+  ORDER BY accepted.sequence DESC LIMIT 1)`;
+
+const IS_LOOKUP = ["Contact", "Drive", "Window"]
+  .map((what) => `receipt.envelope_json ->> '$.requires${what}Selection' = 1`)
+  .concat("receipt.envelope_json ->> '$.requiresDesktopDispatch' = 1")
+  .join(" OR ");
+
+/**
+ * The typed requests of a session that failed and that its thread has not heard of. One that the
+ * owner cancelled is not among them. Undefined if there is none.
+ */
+export function readFailedRequests(
+  database: Database,
+  { sessionId, timeZone }: { sessionId: string; timeZone?: string | undefined },
+  told: readonly unknown[],
+): LateBackground | undefined {
+  const known = told.flatMap((mark) => markSchema.safeParse(mark).data?.failed ?? []);
+  // A typed request that was answered since has told of the failures before it, or an older version
+  // left them out and they are long past. A lookup has a prompt of its own and tells nothing.
+  const failures = database
+    .query<Failure & { sequence: number; at: string; request: string }, [string, string]>(`
+      SELECT * FROM (
+        SELECT e.sequence, e.created_at AS at, ${EVENT_TASK("e")} AS taskId,
+          e.envelope_json ->> '$.payload.code' AS code,
+          e.envelope_json ->> '$.payload.message' AS message,
+          ${typedRequest("e")} ->> '$.payload.submission.text' AS request
+        FROM session_events e INDEXED BY session_events_type
+        WHERE e.session_id = ?1 AND e.event_type = 'TaskFailed'
+          AND e.sequence > max(
+            coalesce((SELECT context_start_sequence FROM operator_thread_bindings
+              WHERE voice_session_id = ?1 AND status = 'active'), 0),
+            coalesce((SELECT answered.sequence
+              FROM session_events answered INDEXED BY session_events_type
+              WHERE answered.session_id = ?1 AND answered.event_type = 'TaskCompleted'
+                AND ${typedRequest("answered")} IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM command_receipts receipt
+                  WHERE receipt.command_id = answered.command_id AND (${IS_LOOKUP}))
+              ORDER BY answered.sequence DESC LIMIT 1), 0))
+          AND e.sequence NOT IN (SELECT value FROM json_each(?2))
+          AND NOT EXISTS (SELECT 1 FROM operator_actions
+            WHERE session_id = ?1 AND task_id = ${EVENT_TASK("e")} AND kind = 'abort')
+      ) WHERE request IS NOT NULL ORDER BY sequence
+    `)
+    .all(sessionId, JSON.stringify(known));
+  if (failures.length === 0) return;
+
+  const clock = clockIn(timeZone);
+  const reasons = failures.map((failure) => reasonOf(database, sessionId, failure));
+  /** When each of these happened, so that the same one is told once. */
+  const lines = new Map<string, string[]>();
+  for (const [index, failure] of failures.entries()) {
+    const { at, request } = failure;
+    const isInThread = wasSent(failure);
+    const words = scrubOwnerPointerText(request, { preserveNewlines: true });
+    const left = isInThread ? words.length - NAMED_BY : 0;
+    const line = [
+      JSON.stringify(left > 0 ? words.slice(0, NAMED_BY) : words),
+      left > 0 && ` (${left} more characters)`,
+      isInThread ? "." : " never reached you.",
+      ` ${reasons[index]!.text}`,
+    ]
+      .filter(Boolean)
+      .join("");
+    lines.set(line, [...(lines.get(line) ?? []), `${clock.day(at)}, ${clock.time(at)}`]);
+  }
+  const sources = joinSources(reasons.map((reason) => reason.sources));
+  return {
+    text: [
+      `Requests that the owner typed here and that failed, which you were not told of before. Times are in ${clock.zone}.`,
+      ...[...lines].map(
+        ([line, times]) =>
+          `- ${times.length > 1 ? `${times.length} times, last on ` : ""}${times.at(-1)}: ${line}`,
+      ),
+    ].join("\n"),
+    sources: asCarried(sources),
+    told: { failed: failures.map(({ sequence }) => sequence) } satisfies z.infer<typeof markSchema>,
+    untrusted: drawsOnOutside(sources) ? ["background"] : [],
+  };
+}

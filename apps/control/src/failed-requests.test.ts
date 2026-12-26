@@ -1,0 +1,147 @@
+/** What a thread is told of the typed requests that failed in its session. */
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import type { Sources } from "@overseer/protocol";
+import { delegate } from "./conversation-fixture.ts";
+import { readFailedRequests } from "./failed-requests.ts";
+import { Ledger } from "./ledger.ts";
+import { append, exchange, reset, startSession } from "./main-conversation-fixture.ts";
+import { recordSources } from "./source-labels.ts";
+
+const MAC = "mac";
+let ledger: Ledger;
+beforeEach(() => {
+  setSystemTime(new Date("2026-11-20T14:00:00.000Z"));
+  ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  startSession(ledger, MAC);
+});
+afterEach(() => {
+  ledger.close();
+  setSystemTime();
+});
+
+/** The owner types a request that fails. `sources` is what its work drew on. */
+function fails(
+  text: string,
+  {
+    message = "No ferry",
+    code = "operator_failed",
+    sources = [] as Sources,
+    taskId = `task-${crypto.randomUUID()}`,
+    isTyped = true,
+  } = {},
+) {
+  append(ledger, MAC, {
+    type: "TaskAccepted",
+    payload: { title: text, ...(isTyped && { submission: { text, attachments: [] } }) },
+    taskId,
+    source: "system",
+  });
+  recordSources(ledger.database, MAC, taskId, sources);
+  append(ledger, MAC, {
+    type: "TaskFailed",
+    payload: { code, message, retryable: false },
+    taskId,
+  });
+  return taskId;
+}
+const read = (told: readonly unknown[] = []) =>
+  readFailedRequests(ledger.database, { sessionId: MAC, timeZone: "UTC" }, told);
+const lines = (told?: readonly unknown[]) => read(told)?.text.split("\n").slice(1);
+
+test("the request, the time and the reason, until a prompt that the thread still has told it", () => {
+  fails("Book the ferry");
+  const first = read()!;
+  expect(first.text.split("\n")).toEqual([
+    "Requests that the owner typed here and that failed, which you were not told of before. Times are in UTC.",
+    '- Fri, 20 Nov 2026, 14:00: "Book the ferry". The chat gave the owner this reason: "No ferry"',
+  ]);
+  expect(first).toMatchObject({ sources: [], untrusted: [] });
+  expect(read([first.told])).toBeUndefined();
+
+  fails("Print the map", { message: "No paper" });
+  const second = read([{ said: {} }, first.told])!;
+  expect(second.text).not.toContain("ferry");
+  expect(second.text).toContain("Print the map");
+  // The prompt that told the first one was taken back.
+  expect(lines([second.told])).toEqual([expect.stringContaining("Book the ferry")]);
+});
+
+test("the same request that failed several times for the same reason is one line", () => {
+  fails("Book the ferry");
+  setSystemTime(Date.now() + 5 * 60_000);
+  fails("Book the ferry");
+  expect(lines()).toEqual([
+    '- 2 times, last on Fri, 20 Nov 2026, 14:05: "Book the ferry". The chat gave the owner this reason: "No ferry"',
+  ]);
+  expect((read()!.told as { failed: number[] }).failed).toHaveLength(2);
+});
+
+test("a long request is named by its beginning, and given whole if it never arrived", () => {
+  const long = `Sort this list: ${"kayak ".repeat(100)}end`;
+  fails(long);
+  expect(read()!.text).toMatch(/\(\d+ more characters\)\. The chat/u);
+  expect(read()!.text).not.toContain("end");
+  reset(ledger, MAC);
+  fails(long, { code: "operator_unavailable", message: "Not sent", sources: "unknown" });
+  expect(lines()).toEqual([
+    `- Fri, 20 Nov 2026, 14:00: "${long}" never reached you. The chat gave the owner this reason: "Not sent"`,
+  ]);
+});
+
+test("the reason carries what the work drew on, or stays out if memory would end over it", () => {
+  fails("Read the page", { sources: [{ kind: "web", name: "ferry.example" }] });
+  expect(read()).toMatchObject({
+    sources: [{ kind: "web", name: "ferry.example", isCarried: true }],
+    untrusted: ["background"],
+  });
+  reset(ledger, MAC);
+  for (const sources of ["kept-out", "unknown"] as const) {
+    fails("Look at the camera", { message: `A lantern, ${sources}`, sources });
+  }
+  const { text, sources, untrusted } = read()!;
+  expect(text).toContain("Look at the camera");
+  expect(text).not.toContain("lantern");
+  expect({ sources, untrusted }).toEqual({ sources: [], untrusted: [] });
+});
+
+test.each<[string, () => unknown]>([
+  // The old version told nothing, and all of it is long past.
+  ["was followed by an answered request", () => exchange(ledger, MAC, "Hello", "Hi.")],
+  ["is from before a Reset", () => reset(ledger, MAC)],
+])("nothing of one that %s", (_, happens) => {
+  fails("Book the ferry");
+  happens();
+  expect(read()).toBeUndefined();
+});
+
+test("one that was followed only by a lookup, whose prompt tells nothing", () => {
+  fails("Book the ferry");
+  const lookup = exchange(ledger, MAC, "What is in this window?", "A map.");
+  expect(read()).toBeUndefined();
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO command_receipts (command_id, history_generation, session_id, protocol_version,
+       command_type, request_hash, envelope_json, state, outcome_json, received_at, completed_at)
+     VALUES ('lookup', 1, ?, 1, 'TaskSteer', '', '{"requiresWindowSelection":true}', 'succeeded', '{}', '', '')`,
+    [MAC],
+  );
+  ledger.database.run(
+    "UPDATE session_events SET command_id = 'lookup' WHERE envelope_json ->> '$.taskId' = ?",
+    [lookup],
+  );
+  expect(lines()).toEqual([expect.stringContaining("Book the ferry")]);
+});
+
+test("nothing of one that was asked for on a call, or that the owner cancelled", () => {
+  delegate(ledger, MAC, "call", fails("Book the ferry", { isTyped: false }));
+  const cancelled = fails("Print the map");
+  expect(lines()).toEqual([expect.stringContaining("Print the map")]);
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO operator_actions (command_id, session_id, task_id, kind, state, created_at, updated_at)
+     VALUES ('cancel', ?, ?, 'abort', 'completed', '', '')`,
+    [MAC, cancelled],
+  );
+  expect(read()).toBeUndefined();
+});

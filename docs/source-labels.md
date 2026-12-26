@@ -153,6 +153,8 @@ The owner has one conversation, and each session has a Brain thread of its own. 
 - **A call that starts** gets up to 4,000 bytes of what was last typed in the other sessions, read again right before each offer. Its own session and the recaps of other calls come as before. A call that was told something is no fork checkpoint.
 - **Not told:** delegated work, which brings the words of its call, and an addition to a task that is running.
 
+**Requests that failed.** When a typed request fails, her thread has at most the owner's words. The next typed request in that session brings what is missing (`failed-requests.ts`): the request, when it failed, the reason that the chat gave the owner, and whether it ever reached her. A long request that did is named by its beginning. A thread on another device gets the reason with the request, in the record above. Each thread is told once, and `told` holds which failures a prompt brought, by the same rules as above. A reason of Overseer's own draws on nothing. Any other has the labels of its task. If those are `kept-out` or `unknown`, only the failure is told, not the reason, so memory of the thread goes on. Not told are requests that the owner cancelled, which the thread hears of in another way, those from a call, and those from before the last typed request that was answered. So an update brings up no old failures.
+
 ### Authority
 
 Unchanged. The checks still see every outside source in the context, also once its text has become a pointer. No label, title or memory satisfies one.

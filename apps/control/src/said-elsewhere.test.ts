@@ -194,12 +194,18 @@ test("a request without an answer says so, and how it ended follows", () => {
   ]);
   expect(mac.ask()).toBeUndefined();
 
+  recordTaskSources(ledger.database, PHONE, book, [{ kind: "web", name: "ferry.example" }]);
   append(ledger, PHONE, {
     type: "TaskFailed",
     payload: { code: "gone", message: "No ferry", retryable: false },
     taskId: book,
   });
-  expect(mac.lines().slice(1)).toEqual(["15:00 Owner: Book the ferry (This request failed.)"]);
+  const failed = mac.ask()!;
+  expect(failed.text).toContain(
+    '15:00 Owner: Book the ferry (This request failed. The chat gave the owner this reason: "No ferry")',
+  );
+  expect(failed.sources).toContainEqual({ kind: "web", isCarried: true });
+  expect(failed.untrusted).toEqual(["background"]);
   append(ledger, PHONE, {
     type: "AssistantTurnFinal",
     payload: { turnId: "printed", text: "The map is printed." },
@@ -864,6 +870,11 @@ test("news for the same prompt stays beside what was said elsewhere, in one that
   expect(both.text).toContain("picnic");
   expect(both.text).toContain(card.text);
   expect(both.kept).toBe(card.text);
+  const [said, failed] = [{ said: { phone: 1 } }, { failed: [2] }];
+  expect(joinLate({ ...card, told: said }, { ...card, told: failed })!.told).toEqual({
+    said: { phone: 1 },
+    failed: [2],
+  });
 });
 
 describe("a call that repeats what it was given", () => {
