@@ -1098,6 +1098,34 @@ describe("during a call on another device", () => {
 });
 
 describe("the owner comes first while she writes", () => {
+  test("when she resumes she knows that the chat was given the report meanwhile", async () => {
+    const { work, desk, finish, turns, posts, open } = await asked({}, [NOTE], true);
+    using clock = stoppedClock();
+    await clock.pass(1);
+    fileReport(work.ledger);
+    const goOn = work.keepBusy();
+    work.follow([writes("The bakery opens at nine.")]);
+    finish();
+    await clock.until(() => turns().length === 1);
+    expect(lastBlock(turns()[0]!.text)).not.toContain("heardBefore");
+    work.follow([
+      { says: "The bakery opens at nine." },
+      (request) => ["write_to_owner", { already_known: given(request) }],
+    ]);
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "What did the bakery say?"));
+    await clock.until(() =>
+      work.requests.some(({ text }) => text.includes("What did the bakery say?")),
+    );
+    const chat = work.requests.find(({ text }) => text.includes("What did the bakery say?"))!;
+    expect(chat.text).toContain("Q77K23");
+    goOn();
+    await clock.until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual([]);
+    const resumed = lastBlock(turns()[1]!.text);
+    expect(resumed).toContain("heardBefore");
+    expect(resumed).toContain("chat");
+  });
+
   test("a typed request reaches its own lane while the writing thread is still waiting for a reply", async () => {
     const { work, desk, goOn, posts, open, turns } = await writing({}, true);
     work.follow(["answers", writes("The bakery opens at nine.")]);

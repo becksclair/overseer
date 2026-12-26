@@ -109,6 +109,8 @@ type JobAlertsOptions = {
   itemSources?: (item: PhoneInboxItem) => Sources | undefined;
   /** Whether a watch has told the owner that the work of an inbox item ended. */
   isToldByWatch?: (dedupeKey: string) => boolean;
+  /** The chat can have been given a result while she was waiting to write. */
+  givenToChatSince?: (sessionId: string, report: ResultItem, after: string) => boolean;
   /** The writing thread may have received these on an earlier turn, including one interrupted. */
   knownReports?: (sessionId: string) => ReadonlyMap<string, ResultItem>;
   /** The thread received this exact report, as it was when the offer was made. */
@@ -439,8 +441,16 @@ export class JobAlerts {
             return reference + "\n" + text;
           return report.text;
         });
+        const chatKnows = later.some(
+          ({ report }) =>
+            report && this.options.givenToChatSince?.(sessionId, report, terminal.createdAt),
+        );
         return {
           outcome: outcome(reports),
+          ...(chatKnows && {
+            heardBefore:
+              "Your chat thread received a report on this after the job ended. You may already have told the owner there.",
+          }),
           given: () => {
             for (const report of given) this.options.given?.(report, checkedAt);
           },

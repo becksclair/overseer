@@ -6100,6 +6100,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return sessionId ? codingResultSources(ledger.database, sessionId, dedupeKey) : undefined;
     },
     isToldByWatch: (dedupeKey) => isEndToldByWatch(ledger.database, dedupeKey),
+    givenToChatSince: (sessionId, report, after) => {
+      const chat = ledger.operatorGeneration(sessionId, "chat")?.threadGeneration;
+      return (
+        chat !== undefined &&
+        options.brainSubagents?.results.givenToChatSince(report, chat, after) === true
+      );
+    },
     // A turn without a request belongs to the work lane. The chat has its own record of
     // what it knows, even when it started the worker whose report she was just given.
     knownReports: (sessionId) => {

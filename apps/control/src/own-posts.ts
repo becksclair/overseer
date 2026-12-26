@@ -40,7 +40,7 @@ export type EndedWork = {
   /** Whether the owner still has to be told exactly this. Asked again right before it is recorded. */
   isUntold: () => boolean;
   /** The report as this thread needs it now, and what it knows once it takes the turn. */
-  forThread?: () => { outcome: string; given: () => void };
+  forThread?: () => { outcome: string; heardBefore?: string; given: () => void };
   /**
    * The owner was told, or it is theirs to read as it is: in their inbox, with an alert or without.
    * Part of the transaction that posts, if there is one.
@@ -383,7 +383,10 @@ export class OwnPosts {
         status,
         outcome: report?.outcome ?? outcome,
         stillOpen,
-        heardBefore: this.#given.get(id) === outcome ? GIVEN_ON_CALL : heardBefore,
+        heardBefore:
+          [this.#given.get(id) === outcome ? GIVEN_ON_CALL : heardBefore, report?.heardBefore]
+            .filter(Boolean)
+            .join(" ") || undefined,
       });
     });
     return {
