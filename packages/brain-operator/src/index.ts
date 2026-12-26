@@ -139,7 +139,6 @@ import {
   CLAUDE_FAILURES,
   claudeBrainRoute,
   claudeFailure,
-  claudeLater,
   claudeWait,
   isClaudeBrainModel,
   isClaudeBrainSelection,
@@ -1412,8 +1411,8 @@ type ClaudeStandIn = {
 /** Why another model is taking a run over, and what Claude answered. */
 type Takeover = {
   reason: string;
-  /** Follows the reason if it stands after all. */
-  later: string;
+  /** How long Claude asked to wait, for when its reason stands after all. */
+  tryAgainInSeconds: number | undefined;
   refusal: Extract<AssistantMessageEvent, { type: "error" }>;
 };
 
@@ -1604,8 +1603,8 @@ class BrainOperator implements OperatorContract {
   #takeover: Takeover | undefined;
   /** How long this run has waited for Anthropic. */
   #heldMs = 0;
-  /** Follows Claude's reason when it is known from when another request is worth trying. */
-  #tryLater = "";
+  /** Set if the run ends with a reason that passes, and Claude said how long that takes. */
+  #tryAgainInSeconds: number | undefined;
   #transcript: Batch["transcript"];
   #attachments: Batch["attachments"];
   readonly #pendingReviews = new Map<string, { text: string; review: string }>();
@@ -2609,7 +2608,7 @@ class BrainOperator implements OperatorContract {
     this.#standingIn = undefined;
     this.#takeover = undefined;
     this.#heldMs = 0;
-    this.#tryLater = "";
+    this.#tryAgainInSeconds = undefined;
     this.#transcript = transcript;
     this.#attachments = attachments;
     this.#outsideText.begin(reading.request);
@@ -3072,16 +3071,14 @@ class BrainOperator implements OperatorContract {
           this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
           // The provider's own error text can echo the request, so it stays in the transcript.
-          const why = this.#isClaude ? claudeFailure(last.errorMessage) : undefined;
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : why
-                  ? why + this.#tryLater
-                  : BRAIN_FAILURES.provider,
+                : (this.#isClaude && claudeFailure(last.errorMessage)) || BRAIN_FAILURES.provider,
+            ...(this.#tryAgainInSeconds && { tryAgainInSeconds: this.#tryAgainInSeconds }),
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -3339,8 +3336,9 @@ class BrainOperator implements OperatorContract {
   }
 
   /**
-   * The complete answer to one part, or why there is none. While Anthropic refuses the account, the
-   * stand-in writes it for what the owner typed. `isPutOff` if it got none that way.
+   * The complete answer to one part, or why there is none. While Anthropic refuses the account, or
+   * what the owner typed meets a limit that passes, the stand-in writes it. `isPutOff` if it got
+   * none that way.
    */
   async #requestSummary(
     system: string,
@@ -3356,7 +3354,8 @@ class BrainOperator implements OperatorContract {
       if (signal.aborted) return answer;
       const error = typeof answer.error === "string" ? answer.error : undefined;
       const reason = await this.#claudeReason(error);
-      if (!reason || !refusesTheAccount(reason)) return answer;
+      if (!reason || !(refusesTheAccount(reason) || (standIn && passesInTime(reason))))
+        return answer;
       route = await standIn?.route();
       if (route) answer = await this.#summaryBy(route, system, turns, summary, signal);
     }
@@ -3727,12 +3726,12 @@ class BrainOperator implements OperatorContract {
         if (event.type !== "error") {
           if (event.type !== "start") this.#sayTakeover(standIn);
         } else if (this.#takeover && !options?.signal?.aborted) {
-          const { refusal, later } = this.#takeover;
+          const { refusal, tryAgainInSeconds } = this.#takeover;
           // The other model failed too, so Claude's reason stands: the owner can act on it.
           // A text too long for that model is not such a failure: it is condensed and sent again.
           if (!isContextOverflowError(event.error.errorMessage)) {
             this.#standingIn = this.#takeover = undefined;
-            this.#tryLater = later;
+            this.#tryAgainInSeconds = tryAgainInSeconds;
             wrapper.push(refusal);
             return wrapper.end(refusal.error);
           }
@@ -3775,24 +3774,28 @@ class BrainOperator implements OperatorContract {
     retryAfterMs: number | undefined,
     signal: AbortSignal | undefined,
   ): Promise<boolean> {
-    const reason = await this.#claudeReason(refusal.error.errorMessage);
+    const { errorMessage } = refusal.error;
+    const reason = await this.#claudeReason(errorMessage);
     if (!reason) return false;
+    // A missing key shows in no error text, and the run's end reads the reason from there.
+    if (!claudeFailure(errorMessage)) refusal.error.errorMessage = `${reason}: ${errorMessage}`;
     const isAccount = refusesTheAccount(reason);
     if (!isAccount && !passesInTime(reason)) return false;
     const wait = Math.max(1_000, retryAfterMs ?? (this.#heldMs || FIRST_HOLD_MS));
     const heldMs = this.#heldMs + wait;
-    const later = !isAccount && retryAfterMs !== undefined ? claudeLater(wait) : "";
+    const tryAgainInSeconds =
+      !isAccount && retryAfterMs !== undefined ? Math.ceil(wait / 1000) : undefined;
     if (isAccount || heldMs > HOLD_LIMIT_MS) {
       const route = await standIn.route();
       if (route) {
         this.#standingIn = route;
-        this.#takeover = { reason, later, refusal };
+        this.#takeover = { reason, tryAgainInSeconds, refusal };
         return true;
       }
       // Without another model, only a wait that Anthropic asks for is worth it, and not a long one.
       if (isAccount || retryAfterMs === undefined) return false;
       if (heldMs > ALONE_LIMIT_MS) {
-        this.#tryLater = later;
+        this.#tryAgainInSeconds = tryAgainInSeconds;
         return false;
       }
     }

@@ -217,8 +217,8 @@ export function startAnthropicFixture() {
     refuseOnce(status: number, body: string, headers?: Record<string, string>) {
       refusals.push({ status, body, headers });
     },
-    fail(status: number, body: string) {
-      failure = { status, body };
+    fail(status: number, body: string, headers?: Record<string, string>) {
+      failure = { status, body, headers };
     },
     ...pause.controls,
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
