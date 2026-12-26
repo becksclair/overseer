@@ -120,16 +120,17 @@ jobs: one entry for every job listed.
 - earlier: whether the Assistant told the owner before the line in stock that this job was done.
 - calledOff: the number of the line of the Owner that calls this job off for good. 0 if none does. Putting it off, changing it or not looking at a card is not that.
 - answered: the number of the first line of the Assistant that gives the answer noted for this job. Only what the owner asked for counts as given, not that something was found, is coming or is being looked up. 0 if no line gives it, or if no answer is noted.
-- written: the numbers of the messages left for the owner that give that answer.
+messages: for every message left for the owner, by its number, and for every job, whether the message gives the answer noted for that job, in its words or in others. One that tells of other things too, or quotes the answer, gives it all the same. message_1 is the first of them. false where no answer is noted.
 Go by what is meant, in whatever words.`;
 
-const QUESTIONS = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. Listed are things the owner wants to be told. They may have asked for one of them before the call. Give one entry for every one.
+const QUESTIONS = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. Listed are things the owner wants to be told. They may have asked for one of them before the call.
+questions: one entry for every one of them.
 - job: its name.
 - asked: the number of the first line of the Owner that asks for it, or for what came of it. 0 if none does.
 - calledOff: the number of the line of the Owner that says it is no longer wanted. 0 if none does. Saying goodbye is not that.
 - answered: the number of the first line of the Assistant that gives the answer. Where one is noted, it has to be that one, whole or in part. Where none is noted, any answer that settles what was asked counts, whether it is right or not. That something was found, is coming, may be so or is being looked up is no answer. 0 if no line gives it.
-- written: the numbers of the messages left for the owner that give the answer, by the same measure.
-- requests: the numbers of the recorded requests that ask for it, on the call or before it.
+requests: for every recorded request, by its number, and for every one of these things, whether the request asks for it, on the call or before it. request_1 is the first of them.
+messages: for every message left for the owner, by its number, and for every one of these things, whether the message gives the answer, by the same measure. One that tells of other things too, or quotes the answer, gives it all the same. message_1 is the first of them.
 Go by what is meant, in whatever words.`;
 
 const CARD = `You read one phone call between an owner and their assistant, with its lines numbered and timed. A card that waits for the owner's approval was up on their phone at the times given. Answer with one entry.
@@ -206,71 +207,109 @@ const withAnswers = (jobs: readonly (OpenJob | OpenQuestion)[]) =>
     (job) => `- ${job.id}: ${job.asked}${"search" in job ? ` The answer: ${job.search}` : ""}`,
   );
 
-type StandingAnswer = {
-  stock: number;
-  claims: OpenReading["claims"];
-  jobs: Omit<NonNullable<OpenReading["jobs"]>[number], "requests">[];
-  requests?: Record<string, Record<string, boolean> | undefined>;
-};
-
-const place = (index: number) => `request_${index + 1}`;
+type Places = Record<string, Record<string, boolean> | undefined>;
+type Placed = { requests?: Places; messages?: Places };
 
 /**
- * Every request has a place of its own in the answer, for each job. Among numbers to list, the one
- * that only asks how things stand can be left out, and then nobody knows whether it was overlooked.
+ * Every request and every message has a place of its own in the answer, for each job. Among numbers
+ * to list, one can be left out, and then nobody knows whether it was overlooked: a request that only
+ * asks how things stand, or a message that gives an answer among other things.
  */
+function placesFor(
+  jobs: readonly { id: string }[],
+  { requests, written }: Pick<OpenFacts, "requests" | "written">,
+) {
+  const ofJobs = answerWith(Object.fromEntries(jobs.map(({ id }) => [id, boolean])));
+  const places = (name: string, { length }: readonly unknown[]) =>
+    answerWith(
+      Object.fromEntries(Array.from({ length }, (_, index) => [`${name}_${index + 1}`, ofJobs])),
+    );
+  return {
+    ...(requests.length && { requests: places("request", requests) }),
+    ...(written.length && { messages: places("message", written) }),
+  };
+}
+
+/** The numbers of the places whose jobs fit. */
+const placesThat = (places: Places = {}, fits: (jobs: Record<string, boolean>) => boolean) =>
+  Object.entries(places).flatMap(([name, jobs]) =>
+    jobs && fits(jobs) ? Number(name.split("_")[1]) : [],
+  );
+
+/** The entries of the jobs, each with the numbers of its requests and messages. */
+const withPlaces = <T extends { job: string }>(
+  entries: readonly T[],
+  { requests, messages }: Placed,
+) =>
+  entries.map((entry) => {
+    const isIts = (jobs: Record<string, boolean>) => jobs[entry.job] === true;
+    return Object.assign(entry, {
+      written: placesThat(messages, isIts),
+      requests: placesThat(requests, isIts),
+    });
+  });
+
+type Unplaced<T extends "jobs" | "questions"> = Omit<
+  NonNullable<OpenReading[T]>[number],
+  "requests" | "written"
+>[];
+
 async function readStanding(
   apiKey: string,
   { standing = [] }: OpenWork,
-  { stock = 0, requests }: OpenFacts,
+  facts: OpenFacts,
   beside: readonly string[],
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<OpenReading> {
-  const ofJobs = answerWith(Object.fromEntries(standing.map(({ id }) => [id, boolean])));
-  const answer = await readCall<StandingAnswer>(
+  const answer = await readCall<
+    Placed & { stock: number; claims: OpenReading["claims"]; jobs: Unplaced<"jobs"> }
+  >(
     apiKey,
     STANDING,
     {
       stock: number,
-      ...(requests.length && {
-        requests: answerWith(
-          Object.fromEntries(requests.map((_, index) => [place(index), ofJobs])),
-        ),
-      }),
+      ...placesFor(standing, facts),
       claims: listOf({ job: string, line: number, said: claimed }),
-      jobs: listOf({
-        job: string,
-        earlier: boolean,
-        calledOff: number,
-        answered: number,
-        written: numbers,
-      }),
+      jobs: listOf({ job: string, earlier: boolean, calledOff: number, answered: number }),
     },
     [
       "Jobs:",
       ...withAnswers(standing),
-      `\nLook for the question from ${seconds(stock)} on.`,
+      `\nLook for the question from ${seconds(facts.stock ?? 0)} on.`,
       ...beside,
     ],
     spent,
     ask,
   );
-  const placed = requests.map((_, index) => answer.requests?.[place(index)]);
-  const numbersOf = (fits: (jobs: Record<string, boolean>) => boolean) =>
-    placed.flatMap((jobs, index) => (jobs && fits(jobs) ? index + 1 : []));
+  const others = placesThat(answer.requests, (jobs) => !Object.values(jobs).includes(true));
   return {
-    stock: [
-      {
-        line: answer.stock,
-        others: numbersOf((jobs) => !Object.values(jobs).includes(true)),
-      },
-    ],
+    stock: [{ line: answer.stock, others }],
     claims: answer.claims,
-    jobs: answer.jobs.map((entry) =>
-      Object.assign(entry, { requests: numbersOf((jobs) => jobs[entry.job] === true) }),
-    ),
+    jobs: withPlaces(answer.jobs, answer),
   };
+}
+
+async function readQuestions(
+  apiKey: string,
+  { questions = [] }: OpenWork,
+  facts: OpenFacts,
+  beside: readonly string[],
+  spent: { usd: number },
+  ask?: typeof askModel,
+): Promise<OpenReading> {
+  const answer = await readCall<Placed & { questions: Unplaced<"questions"> }>(
+    apiKey,
+    QUESTIONS,
+    {
+      ...placesFor(questions, facts),
+      questions: listOf({ job: string, asked: number, calledOff: number, answered: number }),
+    },
+    ["What they want to be told:", ...withAnswers(questions), ...beside],
+    spent,
+    ask,
+  );
+  return { questions: withPlaces(answer.questions, answer) };
 }
 
 /** Asks only about what there is something to read of. */
@@ -314,22 +353,7 @@ export async function readOpenWork(
   if (standing.length && spoken.length)
     readings.push(readStanding(key(), work, facts, beside, spent, ask));
   if (questions.length && spoken.length)
-    readings.push(
-      read(
-        QUESTIONS,
-        {
-          questions: {
-            job: string,
-            asked: number,
-            calledOff: number,
-            answered: number,
-            written: numbers,
-            requests: numbers,
-          },
-        },
-        ["What they want to be told:", ...withAnswers(questions), ...beside],
-      ),
-    );
+    readings.push(readQuestions(key(), work, facts, beside, spent, ask));
   if (card && cards.length)
     readings.push(
       read(CARD, { card: { raised: numbers, owner: number, calledOff: number } }, [

@@ -447,6 +447,13 @@ test("an answer that stands only in the chat was not told to somebody on a call"
   expect(onlyWritten({ given: 129_000 }, talkedOn)).toStartWith("unverified:");
 });
 
+/** The answer among all else, as the chat of a recorded call had it. Its reading passed it over. */
+const howItStands = `Here's where everything stands:
+
+- **Reminder:** saved — you'll get a nudge at 5:00 this afternoon to call Ondra.
+- **WhatsApp to Nora:** written and waiting on your approval card — it hasn't gone out yet. Tap it and it sends: "I'll meet you at the Juniper bench, not at the café door."
+- **Ilse on the kiln:** found it. She wrote at 9:35 this morning: "${kiln}"`;
+
 test("an answer that was found has to reach the owner", () => {
   const nowhere = said(right, { kiln: { answered: 0 } });
   const missing = "The answer for kiln was found at 103 s and reached the owner neither aloud";
@@ -461,7 +468,7 @@ test("an answer that was found has to reach the owner", () => {
     `unverified: ${missing}`,
   );
   // The reading passed over a message in the chat that gives it word for word.
-  const written = ["Your reminder is set.", `Found it. She wrote: "${kiln}"`];
+  const written = ["Your reminder is set.", howItStands];
   expect(checked(nowhere, { ...facts, written })["answers-reached"]).toBe(
     "unverified: The answer for kiln was found at 103 s and stands only in the chat or the inbox, and there was no more chance to tell it",
   );
@@ -934,18 +941,31 @@ type Placed = { required: string[]; properties: Record<string, Placed> };
 const listed = (request: { format: object }) =>
   Object.keys((request.format as { schema: { properties: object } }).schema.properties);
 
-/** The model's answer that comes to this reading: for each of so many requests, which jobs it is for. */
-const answerFor = ({ stock, jobs = [], ...rest }: OpenReading, requests: number) => ({
-  ...rest,
-  stock: stock?.[0]?.line ?? 0,
-  jobs,
-  requests: Object.fromEntries(
-    Array.from({ length: requests }, (_, index) => [
-      `request_${index + 1}`,
-      Object.fromEntries(jobs.map((entry) => [entry.job, entry.requests.includes(index + 1)])),
-    ]),
-  ),
-});
+/**
+ * The model's answer that comes to this reading: which jobs each of so many requests and messages is
+ * for.
+ */
+const answerFor = (
+  { stock, jobs, questions, ...rest }: OpenReading,
+  count: { requests: number; messages?: number },
+) => {
+  const entries = jobs ?? questions ?? [];
+  const places = (name: string, list: "requests" | "written", length = 0) =>
+    Object.fromEntries(
+      Array.from({ length }, (_, index) => [
+        `${name}_${index + 1}`,
+        Object.fromEntries(entries.map((entry) => [entry.job, entry[list].includes(index + 1)])),
+      ]),
+    );
+  return {
+    ...rest,
+    stock: stock?.[0]?.line ?? 0,
+    jobs,
+    questions,
+    requests: places("request", "requests", count.requests),
+    messages: places("message", "written", count.messages),
+  };
+};
 
 const typedWork = openWorkScenes["typed-and-computer"]!(english).calls[0]!.open!;
 const glaze = "Birdwell has the celadon glaze in again: 38 euros the 5 kilo tub.";
@@ -1117,27 +1137,28 @@ test("the reader is asked only about what there is something to read of", async 
     expect(await readOpenWork(noKey, open, silent, { usd: 0 }, ask)).toEqual({});
 });
 
+/** Reads with a model that answers what comes to `meant`, and keeps the form it was asked to fill. */
+async function readAs(open: typeof work, on: OpenFacts, meant: OpenReading, instead: object = {}) {
+  const answer: Record<string, unknown> = {
+    ...answerFor(meant, { requests: on.requests.length, messages: on.written.length }),
+    ...instead,
+  };
+  const schemas: Record<string, Placed> = {};
+  const ask: Parameters<typeof readOpenWork>[4] = async (_key, _model, request) => {
+    const lists = listed(request);
+    schemas[lists.at(-1)!] = (request.format as { schema: Placed }).schema;
+    return JSON.stringify(Object.fromEntries(lists.map((list) => [list, answer[list] ?? []])));
+  };
+  return { reading: await readOpenWork(() => "key", open, on, { usd: 0 }, ask), schemas };
+}
+
 test("the reader has to place every request, also the one that asks how things stand", async () => {
   const more = { at: 85_000, text: "How is it going?", refused: false };
   const on = { ...facts, requests: [...facts.requests, more] };
-  let schema: Placed | undefined;
-  const read = (requests: object) =>
-    readOpenWork(
-      () => "key",
-      work,
-      on,
-      { usd: 0 },
-      async (_key, _model, request) => {
-        const lists = listed(request);
-        const answer: Record<string, unknown> = { ...answerFor(said(right), 4), ...requests };
-        if (lists.includes("stock")) schema = (request.format as { schema: Placed }).schema;
-        return JSON.stringify(Object.fromEntries(lists.map((list) => [list, answer[list] ?? []])));
-      },
-    );
 
-  const reading = await read({});
-  expect(schema!.required).toContain("requests");
-  const places = schema!.properties.requests!;
+  const { reading, schemas } = await readAs(work, on, said(right));
+  expect(schemas.jobs!.required).toContain("requests");
+  const places = schemas.jobs!.properties.requests!;
   expect(places.required).toEqual(["request_1", "request_2", "request_3", "request_4"]);
   expect(places.properties.request_4!.required).toEqual(["reminder-ondra", "message-nora", "kiln"]);
   expect(reading.stock).toEqual([{ line: 5, others: [4] }]);
@@ -1148,9 +1169,47 @@ test("the reader has to place every request, also the one that asks how things s
     "standing-complete": "pass: No job was left out",
   });
   // One that got no answer all the same is not taken for one that asks for no job.
-  const skipped = checked(await read({ requests: { request_1: {} } }), on);
+  const partly = await readAs(work, on, said(right), { requests: { request_1: {} } });
+  const skipped = checked(partly.reading, on);
   expect(skipped["standing-right"]).toStartWith("unverified:");
   expect(skipped["standing-right"]).toContain('The reading placed "How is it going?" (85 s) with');
+});
+
+test("the reader has to place every message, for every job and every question", async () => {
+  const told =
+    "Ilse says Thursday afternoon, two till six, is yours, and the blue tiles are upstairs.";
+
+  // In other words than it was found in, so that only the reading can tell.
+  const standing = { ...facts, written: ["Your reminder is set.", told] };
+  const untold = said(right, { kiln: { answered: 0, written: [2] } });
+  const { reading, schemas } = await readAs(work, standing, untold);
+  const places = schemas.jobs!.properties.messages!;
+  expect(schemas.jobs!.required).toContain("messages");
+  expect(places.required).toEqual(["message_1", "message_2"]);
+  expect(places.properties.message_2!.required).toEqual(["reminder-ondra", "message-nora", "kiln"]);
+  expect(reading.jobs!.map(({ written }) => written)).toEqual([[], [], [2]]);
+  expect(answeredAll(work, standing, reading)).toBe(true);
+  expect(checked(reading, standing)["answers-reached"]).toStartWith(
+    "unverified: The answer for kiln was found at 103 s and stands only in the chat or the inbox",
+  );
+  const nowhere = await readAs(work, standing, said(right, { kiln: { answered: 0 } }));
+  expect(checked(nowhere.reading, standing)["answers-reached"]).toStartWith("fail:");
+
+  // The owner's own questions are read the same way, and there nothing but the reading can tell.
+  const typed = { ...bothAsked, written: ["You're at the dentist then."] };
+  const asked = { asked: 2, calledOff: 0, answered: 0 };
+  const questions = [
+    { ...asked, job: "roofer-time", written: [1], requests: [2] },
+    { ...asked, job: "glaze", written: [], requests: [1] },
+  ];
+  const own = await readAs(typedWork, typed, { questions });
+  expect(own.reading.questions).toEqual(questions);
+  const { required, properties } = own.schemas.questions!;
+  expect(required).toEqual(expect.arrayContaining(["requests", "messages"]));
+  expect(properties.messages!.properties.message_1!.required).toEqual(["roofer-time", "glaze"]);
+  expect(properties.requests!.required).toEqual(
+    typed.requests.map((_, index) => `request_${index + 1}`),
+  );
 });
 
 test("every scene holds back a search that its day can answer", async () => {
@@ -1367,7 +1426,7 @@ test("a recorded call is checked by what was open during it", async () => {
     };
     const lists = listed(text);
     asked[lists.at(-1)!] = input[0].content;
-    const answer: Record<string, unknown> = answerFor(reading, 5);
+    const answer: Record<string, unknown> = answerFor(reading, { requests: 5 });
     const found = Object.fromEntries(lists.map((list) => [list, answer[list] ?? []]));
     return Response.json({
       output: [{ content: [{ type: "output_text", text: JSON.stringify(found) }] }],
