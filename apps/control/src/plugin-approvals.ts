@@ -113,7 +113,10 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   state: "waiting" | "approved" | AllowedCallOutcome | OwnCallOutcome;
   /** Since when it stands like this. */
   since: number;
-  /** Fingerprints. A later card shares one of them if it asks for the same again. */
+  /**
+   * Fingerprints. A later card shares one of them if it asks for the same again. The last is of what
+   * it says or does, and one before it is of the draft, which can say something else by then.
+   */
   matches: readonly string[];
   /**
    * The state in which the operator last heard of it, and when. `by` is the prompt's command or the
@@ -224,17 +227,32 @@ const isSame = (one: AskedFor, other: AskedFor) =>
 /** Nobody knows what came of it. */
 const isUnclear = ({ state }: OwnerCard) => state === "unknown" || state === "unreadable";
 
-/** It no longer matters what came of a try once a later one for the same was done. */
-const isSettled = (card: OwnerCard, others: readonly OwnerCard[]) =>
-  others.some((later) => later.state === "done" && later.at >= card.at && isSame(later, card));
+/**
+ * It no longer matters what came of a try once a later one was done that says the same, or that has
+ * the same of its fingerprints.
+ */
+const isSettled = (
+  card: OwnerCard,
+  others: readonly OwnerCard[],
+  match = card.matches.at(-1)!,
+): boolean =>
+  others.some(
+    (later) =>
+      later.state === "done" && later.at >= card.at && isSame(later, { ...card, matches: [match] }),
+  );
 
-/** Whether an approved try at the same may have worked, without anybody knowing. */
+/**
+ * Whether an approved try at the same may have worked, without anybody knowing. One that is under
+ * way counts, unless nothing will ever say how it ended.
+ */
 const mayBeDone = (asked: AskedFor, tries: readonly OwnerCard[]) =>
   tries.some(
     (card) =>
-      (isUnclear(card) || card.state === "approved") &&
+      (isUnclear(card) || (card.state === "approved" && !card.isUntracked)) &&
       isSame(card, asked) &&
-      !isSettled(card, tries),
+      !isSettled(card, tries) &&
+      // Of the same draft, a changed version that was done settles it for the next one.
+      asked.matches.some((match) => card.matches.includes(match) && !isSettled(card, tries, match)),
   );
 
 const shareOne = (some: readonly string[], others: readonly string[]) =>
@@ -285,6 +303,8 @@ type Pending = {
   shown: OwnerCard;
   /** Says again that this card waits, with what has become of an earlier one by now. */
   retell(): void;
+  /** Shows the card again if it has to say something else of the tries before it by now. */
+  review(): void;
   current(): boolean;
   finish(outcome: PluginApprovalOutcome): void;
 };
@@ -338,6 +358,8 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
+  /** The time of the last approval. No two have the same, so it is known which came first. */
+  #approvedAt = 0;
   readonly #store: ApprovedCardStore;
   /** What an earlier process noted as told. The daemon may have ended before the thread had it. */
   readonly #inherited = new WeakSet<NonNullable<OwnerCard["told"]>>();
@@ -476,6 +498,18 @@ export class PluginApprovals {
         return generation ? this.cards(other, generation) : [];
       })
       .toSorted((one, other) => one.at - other.at);
+  }
+
+  /** The cards that the owner may have approved before this one, on any of their devices. */
+  #before(card: OwnerCard): OwnerCard[] {
+    return this.#everywhere(card.sessionId).filter(
+      (other) => other !== card && (card.state === "waiting" || other.at <= card.at),
+    );
+  }
+
+  /** The owner approved a card, or it is known what became of one. */
+  #reviewWaiting() {
+    for (const up of this.#pending.values()) up.review();
   }
 
   /**
@@ -724,22 +758,29 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
-      // What the owner approved before, on any of their devices.
-      const tries = this.#everywhere(session);
-      if (mayBeDone({ plugin: safePlugin, tool: safeTool, matches }, tries)) {
-        if (message) candidate.args.message = { ...message, mayAlreadyBeSent: true };
-        if (!same) candidate.reason += " You approved the same before, and it may have worked.";
-      }
-      const card = pluginMcpApprovalSchema.safeParse(candidate).data;
-      if (!card || Buffer.byteLength(JSON.stringify(card)) > MAX_CARD_BYTES)
-        return settle("unshowable");
+      const repeated: PluginMcpApproval = {
+        ...candidate,
+        args: {
+          ...candidate.args,
+          ...(message && { message: { ...message, mayAlreadyBeSent: true } }),
+        },
+        reason: same
+          ? candidate.reason
+          : `${candidate.reason} You approved the same before, and it may have worked.`,
+      };
+      // Either can be due while the card is up, so both have to fit.
+      const [first, repeat] = [candidate, repeated].map((version) => {
+        const card = pluginMcpApprovalSchema.safeParse(version).data;
+        return card && Buffer.byteLength(JSON.stringify(card)) <= MAX_CARD_BYTES ? card : undefined;
+      });
+      if (!first || !repeat) return settle("unshowable");
 
       const { threadGeneration } = scope;
       const about = {
         sessionId: session,
         threadGeneration,
         taskId: scope.taskId,
-        approvalId: card.approvalId,
+        approvalId: first.approvalId,
         plugin: safePlugin,
         tool: safeTool,
         sendsMessage: withMessage,
@@ -748,42 +789,44 @@ export class PluginApprovals {
       const others = this.cards(session, threadGeneration);
       const since = Date.now();
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
+      const version = () => (mayBeDone(shown, this.#before(shown)) ? repeat : first);
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
-        this.onChange?.({ ...about, state, ...earlierOf(shown, tries) });
+        this.onChange?.({ ...about, state, ...earlierOf(shown, this.#before(shown)) });
       };
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.
       const wasSilent = acted.isOwnerSilent;
+      const lost = (): PluginApprovalOutcome | undefined => {
+        if (!valid() || (wasSilent && !acted.isOwnerSilent)) return "withdrawn";
+        if (Date.now() >= first.expiresAt)
+          return screen(display) === "no_screen" && options.ownerReturns?.()
+            ? "away"
+            : "unanswered";
+        const now = look();
+        if (now === "ready") return undefined;
+        if (now === "outdated_app" && options.ownerReturns?.()) return now;
+        return now === "busy" ? "withdrawn" : "screen_lost";
+      };
       const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
-        const lost = (): PluginApprovalOutcome | undefined => {
-          if (!valid() || (wasSilent && !acted.isOwnerSilent)) return "withdrawn";
-          if (Date.now() >= card.expiresAt)
-            return screen(display) === "no_screen" && options.ownerReturns?.()
-              ? "away"
-              : "unanswered";
-          const now = look();
-          if (now === "ready") return undefined;
-          if (now === "outdated_app" && options.ownerReturns?.()) return now;
-          return now === "busy" ? "withdrawn" : "screen_lost";
-        };
         const finish = (result: PluginApprovalOutcome) => {
           if (settled) return;
           settled = true;
           clearInterval(timer);
           signal.removeEventListener("abort", withdraw);
-          if (this.#pending.get(session)?.card.approvalId === card.approvalId) {
+          if (this.#pending.get(session) === pending) {
             this.#pending.delete(session);
           }
           if (result === "approved") {
-            const at = Date.now();
+            const now = Date.now();
+            this.#approvedAt = Math.max(now, this.#approvedAt + 1);
             // Without an outcome to wait for, the operator makes the call itself and sees it.
             const isOwn = !callOutcome;
-            Object.assign(shown, { state: result, at, since: at });
+            Object.assign(shown, { state: result, at: this.#approvedAt, since: now });
             if (isOwn) shown.isOwnTool = true;
             if (isOwn && !ownOutcome) shown.isUntracked = true;
-            if (isOwn && !shown.cutOff) shown.told = { state: result, at };
+            if (isOwn && !shown.cutOff) shown.told = { state: result, at: now };
             // Before the call can start, so that a stop from here on cannot lose it.
             this.#save(shown, "add");
           } else this.#cards.set(session, [...others]);
@@ -792,11 +835,13 @@ export class PluginApprovals {
           refresh();
           report(result);
           if (result !== "approved") return;
+          this.#reviewWaiting();
           void ownOutcome?.then((state) => {
             shown.state = state;
             shown.since = Date.now();
             if (shown.told) shown.told = { state, at: shown.since };
             this.#save(shown);
+            this.#reviewWaiting();
           });
           void callOutcome?.then((cameTo) => {
             Object.assign(shown, { state: cameTo, since: Date.now() });
@@ -805,6 +850,7 @@ export class PluginApprovals {
             for (const up of this.#pending.values())
               if (isSame(up.shown, shown) && this.#everywhere(up.shown.sessionId).includes(shown))
                 up.retell();
+            this.#reviewWaiting();
           });
         };
         const withdraw = () => finish("withdrawn");
@@ -813,15 +859,22 @@ export class PluginApprovals {
           if (reason) finish(reason);
         }, 100);
         timer.unref?.();
-        this.#pending.set(session, {
+        const pending: Pending = {
           owner: scope,
-          card,
+          card: version(),
           files,
           shown,
           retell: () => report("waiting"),
+          review: () => {
+            const card = version();
+            if (card === pending.card) return;
+            pending.card = card;
+            refresh();
+          },
           current: () => lost() === undefined,
           finish,
-        });
+        };
+        this.#pending.set(session, pending);
         this.#cards.set(session, [...others, shown]);
         signal.addEventListener("abort", withdraw, { once: true });
         refresh();

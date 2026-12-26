@@ -1,5 +1,6 @@
 /** What a new daemon knows of the cards that the owner approved before it started. */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { PluginMcpApproval } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { command } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -13,7 +14,22 @@ const TEXT = "Thursday works.";
 
 const cleanUp: (() => void)[] = [];
 afterEach(() => {
+  setSystemTime();
   for (const close of cleanUp.splice(0).toReversed()) close();
+});
+
+/** A message through a worker, which can be a saved draft. */
+const message = (outcome: Promise<AllowedCallOutcome>, text = TEXT, draft?: string) => ({
+  message: {
+    kind: "chat" as const,
+    service: "Messenger",
+    recipient: { kind: "person" as const, name: "Nora", number: "+1 202 555 0123" },
+    text,
+    attachments: [],
+    hiddenCharacters: false,
+  },
+  outcome,
+  ...(draft && { subject: [draft] }),
 });
 
 function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
@@ -35,13 +51,16 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
     /** Any daemon that ran before is left as it was, like one that was killed. */
     start(approvals = new PluginApprovals(ledger)) {
       cleanUp.push(() => approvals.close());
+      /** The cards as the screen had them, one after the other. */
+      const seen: (PluginMcpApproval | undefined)[] = [];
       const authorize = approvals.bind(
         scope,
         () => true,
         () => "ready",
-        () => {},
+        () => void seen.push(approvals.currentCard(scope)),
       );
-      const approve = async (how: Partial<Parameters<typeof authorize>[0]>) => {
+      /** Puts a card up, which the owner approves once `tap` is called. */
+      const ask = async (how: Partial<Parameters<typeof authorize>[0]>) => {
         const decided = authorize({
           plugin: "messenger",
           server: "messenger",
@@ -54,35 +73,33 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
         const card = await until(() => approvals.currentCard(scope));
         const { approvalId } = card;
         const payload = { approvalId, decision: "approve" as const };
-        approvals.respond(
-          {
-            ...command(session, connectionEpoch, approvalId),
-            type: "ApprovalRespond",
-            taskId: scope.taskId,
-            payload,
-          },
-          scope,
-          false,
-        );
-        expect(await decided).toBe(true);
+        const tap = async () => {
+          approvals.respond(
+            {
+              ...command(session, connectionEpoch, approvalId),
+              type: "ApprovalRespond",
+              taskId: scope.taskId,
+              payload,
+            },
+            scope,
+            false,
+          );
+          expect(await decided).toBe(true);
+        };
+        return { card, tap };
+      };
+      const approve = async (how: Parameters<typeof ask>[0]) => {
+        const { card, tap } = await ask(how);
+        await tap();
         return card;
       };
       return {
         approvals,
+        seen,
+        ask,
         approve,
-        /** A message through a worker. */
-        send: (outcome: Promise<AllowedCallOutcome>) =>
-          approve({
-            message: {
-              kind: "chat",
-              service: "Messenger",
-              recipient: { kind: "person", name: "Nora", number: "+1 202 555 0123" },
-              text: TEXT,
-              attachments: [],
-              hiddenCharacters: false,
-            },
-            outcome,
-          }),
+        message,
+        send: (...what: Parameters<typeof message>) => approve(message(...what)),
         news: () => approvals.news(SESSION, 1),
       };
     },
@@ -190,6 +207,17 @@ test("an outcome that comes after a Reset does not bring the card back", async (
   expect(at.rows()).toBe(0);
 });
 
+/** Two devices, and what the operator is told of their cards. */
+const reported = () => {
+  const told: [string, string, string | undefined][] = [];
+  const at = conversation();
+  const approvals = new PluginApprovals(at.ledger, ({ sessionId, state, earlier }) => {
+    told.push([sessionId, state, earlier]);
+  });
+  const pocket = conversation(at.ledger, "pocket").start(approvals);
+  return { told, at, approvals, pocket };
+};
+
 describe("a card for what the owner approved before", () => {
   const isRepeat = ({ args, reason }: Awaited<ReturnType<Daemon["send"]>>) => [
     args.message?.mayAlreadyBeSent ?? false,
@@ -221,6 +249,107 @@ describe("a card for what the owner approved before", () => {
     await approve({ outcome: never });
     expect(isRepeat(await approve({ outcome: never }))).toEqual([false, true]);
     expect(isRepeat(await approve({ arguments: { id: "draft-2" } }))).toEqual([false, false]);
+  });
+
+  test.each(["refused", "done", "unknown"] as const)(
+    "changes on the screen when the try before it ends as %s",
+    async (end) => {
+      const at = conversation();
+      const pocket = conversation(at.ledger, "pocket").start();
+      const mac = at.start(pocket.approvals);
+      const { promise, resolve } = Promise.withResolvers<AllowedCallOutcome>();
+      // Both are up before either is approved.
+      const second = await pocket.ask(pocket.message(never));
+      const first = await mac.ask(mac.message(promise));
+      const other = await conversation(at.ledger, "attic")
+        .start(pocket.approvals)
+        .ask(pocket.message(never, "Something else."));
+      expect(pocket.seen.map((card) => card && isRepeat(card))).toEqual([[false, false]]);
+      await first.tap();
+      expect(isRepeat(pocket.seen.at(-1)!)).toEqual([true, true]);
+      expect(pocket.seen.at(-1)!.approvalId).toBe(second.card.approvalId);
+      resolve(end);
+      await until(() => mac.approvals.cards(SESSION, 1)[0]?.state === end);
+      const mayBeSent = end === "unknown";
+      expect(isRepeat(pocket.seen.at(-1)!)).toEqual([mayBeSent, mayBeSent]);
+      // It is sent again only when it changes.
+      expect(pocket.seen).toHaveLength(mayBeSent ? 2 : 3);
+      expect(isRepeat(other.card)).toEqual([false, false]);
+      await second.tap();
+    },
+  );
+
+  test("tells her too what became of a card that went up after the one that waits", async () => {
+    const { told, at, approvals, pocket } = reported();
+    const mac = at.start(approvals);
+    const second = await pocket.ask(pocket.message(Promise.resolve("done")));
+    await mac.send(Promise.resolve("unknown"));
+    await until(() => told.some(([, state]) => state === "unknown"));
+    expect(told.at(-1)).toEqual(["pocket", "waiting", "unknown"]);
+    await second.tap();
+    await until(() => told.some(([, state]) => state === "done"));
+    expect(told.at(-1)).toEqual(["pocket", "done", "unknown"]);
+  });
+
+  test("tells her nothing of one that was approved after it", async () => {
+    // Both within the same millisecond.
+    setSystemTime(new Date());
+    const { told, at, approvals, pocket } = reported();
+    const { promise, resolve } = Promise.withResolvers<AllowedCallOutcome>();
+    await at.start(approvals).send(promise);
+    await pocket.send(Promise.resolve("unknown"));
+    await until(() => told.some(([, state]) => state === "unknown"));
+    resolve("done");
+    await until(() => told.some(([, state]) => state === "done"));
+    expect(told.at(-1)).toEqual([SESSION, "done", undefined]);
+  });
+
+  test("changes on the screen when a tool of Overseer's own has ended", async () => {
+    const at = conversation();
+    const pocket = conversation(at.ledger, "pocket").start();
+    const { promise, resolve } = Promise.withResolvers<OwnCallOutcome>();
+    const second = await pocket.ask({ isOwnTool: true });
+    await at.start(pocket.approvals).approve({ isOwnTool: true, ownOutcome: promise });
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, true]);
+    resolve("done");
+    await until(() => pocket.approvals.cards(SESSION, 1)[0]?.state === "done");
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, false]);
+    await second.tap();
+  });
+
+  test("says nothing of an action that Overseer has no record of", async () => {
+    const { approve } = conversation().start();
+    await approve({ isOwnTool: true });
+    expect(isRepeat(await approve({ isOwnTool: true }))).toEqual([false, false]);
+    // One that it will hear of is under way.
+    await approve({ isOwnTool: true, arguments: { id: "timer" }, ownOutcome: never });
+    const again = await approve({ isOwnTool: true, arguments: { id: "timer" } });
+    expect(isRepeat(again)).toEqual([false, true]);
+  });
+
+  test("goes by what a draft said, not by what it was changed to", async () => {
+    const at = conversation();
+    const { send, approvals } = at.start();
+    const pocket = conversation(at.ledger, "pocket").start(approvals);
+    const elsewhere = () => approvals.elsewhere("pocket").map(({ state }) => state);
+    const done = Promise.resolve("done" as const);
+    const isDone = (count: number) =>
+      until(() => approvals.cards(SESSION, 1).filter((c) => c.state === "done").length === count);
+    await send(Promise.resolve("unknown"), TEXT, "draft-1");
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === "unknown");
+    // The first version may have arrived when the owner approves the second.
+    expect(isRepeat(await send(done, "Friday works.", "draft-1"))).toEqual([true, true]);
+    await isDone(1);
+    expect(isRepeat(await send(done, "Friday it is.", "draft-1"))).toEqual([false, false]);
+    await isDone(2);
+    expect(elsewhere()).toEqual(["unknown"]);
+    // Saved anew, the first version is another draft that says the same.
+    const anew = await pocket.ask(pocket.message(done, TEXT, "draft-2"));
+    expect(isRepeat(anew.card)).toEqual([true, true]);
+    await anew.tap();
+    await until(() => approvals.cards("pocket", 1)[0]?.state === "done");
+    expect(elsewhere()).toEqual([]);
+    expect(isRepeat(await send(never, TEXT, "draft-1"))).toEqual([false, false]);
   });
 
   test("says nothing of it once a Reset has left it behind, or in a session apart", async () => {
