@@ -34,6 +34,7 @@ import {
   installFromMarketplace,
   installFullPluginPackage,
   isSafeHttpsArchiveUrl,
+  isSameSource,
   marketplaceCatalogSchema,
   parseGitHubRepoUrl,
   PluginMarketplaceError,
@@ -44,7 +45,8 @@ import type { PluginInstallSource, PluginStateStore } from "./plugin-state-store
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   disconnectPortableMcpOAuth,
-  getPortableMcpOAuthStatus,
+  readPortableMcpSignIn,
+  PortableMcpScopeReviewRequired,
   portableMcpGrants,
   PluginOAuthCallbackRegistry,
   startPortableMcpOAuthConnect,
@@ -106,20 +108,6 @@ function isNewerVersion(candidate: string | undefined, installed: string | undef
   } catch {
     return false;
   }
-}
-
-/** Whether a package comes from where the installed one did, so replacing it is an update. */
-function isSameSource(
-  installed: PluginInstallSource | undefined,
-  next: PluginInstallSource,
-): boolean {
-  if (next.kind === "marketplace")
-    return (
-      installed?.kind === "marketplace" &&
-      installed.marketplaceId === next.marketplaceId &&
-      (!installed.url || installed.url === next.url)
-    );
-  return installed?.kind === next.kind && installed.path === next.path;
 }
 
 /** Everything that decides who receives each server's secrets. The references themselves do not. */
@@ -408,21 +396,23 @@ export class PluginManager {
         const key = serverKey(pkg.name, server.name);
         const cached = this.options.stateStore.getCachedTools(pkg.name, server.name);
         const lastError = this.#lastErrors.get(key)?.slice(0, 400);
+        let scopeStatus: PluginServerSummary["scopeStatus"];
         let oauthStatus: PluginOAuthStatus = "not_required";
         if (server.declaration.type === "streamable-http") {
           if (this.#pendingOAuth.has(key)) {
             oauthStatus = "connecting";
           } else {
-            const rawStatus = await getPortableMcpOAuthStatus(
+            const signIn = await readPortableMcpSignIn(
               this.options.stateDirectory,
               { plugin: pkg.name, server: server.name },
-              server.declaration.url,
+              new URL(server.declaration.url).href,
               server.declaration.auth?.type === "oauth",
             );
+            scopeStatus = signIn.scopeStatus;
             oauthStatus =
-              rawStatus === "connected"
+              signIn.status === "connected"
                 ? "connected"
-                : rawStatus === "none"
+                : signIn.status === "none"
                   ? "not_required"
                   : "needs_auth";
           }
@@ -445,6 +435,7 @@ export class PluginManager {
             ? { url: server.declaration.url.slice(0, 1024) }
             : {}),
           oauthStatus,
+          scopeStatus,
           cachedToolCount: cached?.tools.length ?? 0,
           ...(cachedToolNames && cachedToolNames.length > 0
             ? { cachedTools: cachedToolNames }
@@ -572,6 +563,7 @@ export class PluginManager {
           servers: p.mcpServers.map((s) => [
             s.name,
             s.oauthStatus,
+            s.scopeStatus,
             s.cachedToolCount,
             s.cachedEventCount ?? null,
             s.activeSubscriptionCount ?? null,
@@ -709,6 +701,7 @@ export class PluginManager {
         await this.#backgroundWorkDone(pluginName, context.signal);
         // A call or a sign-in may have started meanwhile.
         context.admit?.(replacement);
+        this.#cancelPendingOAuthForPlugin(pluginName);
         unchanged = replacement.unchanged;
         const before = secretRecipients(installed);
         const after = secretRecipients(staged);
@@ -1197,6 +1190,7 @@ export class PluginManager {
         serverUrl: resolved.target.url,
         oauth: resolved.target.oauth,
         readOnly: request.readOnly,
+        scopeApproval: request.scopeApproval,
         force: request.force,
         timeoutMs: this.options.oauthTimeoutMs,
         signal: attemptAbort.signal,
@@ -1205,6 +1199,14 @@ export class PluginManager {
       });
     } catch (error) {
       releaseAttemptAbort();
+      if (isCurrent() && error instanceof PortableMcpScopeReviewRequired) {
+        return {
+          plugin: request.plugin,
+          server: request.server,
+          alreadyAuthorized: false,
+          scopeReview: error.review,
+        };
+      }
       const wrapped = this.#wrapError(error, 502);
       if (isCurrent()) {
         this.#lastErrors.set(key, wrapped.message.slice(0, 300));

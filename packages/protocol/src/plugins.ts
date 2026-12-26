@@ -19,6 +19,7 @@ export const pluginServerSummarySchema = z.strictObject({
   type: z.enum(["stdio", "streamable-http"]),
   url: z.string().min(1).max(1024).optional(),
   oauthStatus: pluginOAuthStatusSchema,
+  scopeStatus: z.enum(["requested", "refused"]).optional(),
   cachedToolCount: z.number().int().min(0),
   cachedTools: z.array(z.string().min(1).max(160)).max(256).optional(),
   cachedEventCount: z.number().int().min(0).optional(),
@@ -181,14 +182,37 @@ export const pluginOAuthStartRequestSchema = z.strictObject({
   plugin: pluginNameSchema,
   server: z.string().trim().min(1).max(120),
   readOnly: z.boolean().optional(),
+  scopeApproval: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   force: z.boolean().optional(),
 });
 export type PluginOAuthStartRequest = z.infer<typeof pluginOAuthStartRequestSchema>;
+
+// OAuth scope-token (RFC 6749 §3.3), bounded like the plugin's own scope declarations.
+export const pluginAdditionalScopesSchema = z
+  .array(
+    z
+      .string()
+      .regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/)
+      .max(128),
+  )
+  .min(1)
+  .max(32)
+  .refine((scopes) => scopes.join(" ").length <= 1024);
 
 export const pluginOAuthStartResponseSchema = z.strictObject({
   plugin: pluginNameSchema,
   server: z.string().min(1).max(120),
   alreadyAuthorized: z.boolean(),
+  scopeReview: z
+    .strictObject({
+      additional: pluginAdditionalScopesSchema,
+      readOnly: z.boolean(),
+      approval: z.string().regex(/^[a-f0-9]{64}$/),
+    })
+    .optional(),
   authorizationUrl: z.string().min(1).max(4096).optional(),
   connectId: z.string().min(1).max(128).optional(),
   callbackHost: z.string().min(1).max(255).optional(),

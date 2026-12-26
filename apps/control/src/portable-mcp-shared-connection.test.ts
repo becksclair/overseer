@@ -1,3 +1,8 @@
+import {
+  pluginsSnapshotSchema,
+  pluginOAuthStartRequestSchema,
+  pluginOAuthStartResponseSchema,
+} from "@overseer/protocol";
 import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1111,4 +1116,56 @@ describe("a call that needs a wider permission than the sign-in gives", () => {
     expect(await plugin.stored()).toEqual(stored);
     expect(plugin.web.renewals).toBe(0);
   });
+});
+
+test("settings shows the server's request only to the owner and explains a second refusal", async () => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  const id = { plugin: "notes", server: "notes" };
+  const before = plugin.manager();
+  const initial = await before.snapshot();
+  before.close();
+  const scope = "notes:write";
+  plugin.web.instead = ({ params }) =>
+    params?.name === "refuse"
+      ? new Response(null, {
+          status: 403,
+          headers: {
+            "www-authenticate": `Bearer error="insufficient_scope", scope="${scope}"`,
+          },
+        })
+      : undefined;
+  await expect(plugin.call("refuse")).rejects.toThrow("wider permission");
+
+  const manager = plugin.manager();
+  try {
+    const snapshot = pluginsSnapshotSchema.parse(await manager.snapshot());
+    expect(snapshot.plugins[0]?.mcpServers[0]?.scopeStatus).toBe("requested");
+    expect(snapshot.fingerprint).not.toBe(initial.fingerprint);
+    expect(JSON.stringify(snapshot)).not.toContain(scope);
+    const response = pluginOAuthStartResponseSchema.parse(
+      await manager.startOAuth({ ...id, force: true }),
+    );
+    expect(response.scopeReview?.additional).toEqual([scope]);
+    expect(response.authorizationUrl).toBeUndefined();
+    expect(plugin.web.renewals).toBe(0);
+    const approved = pluginOAuthStartRequestSchema.parse({
+      ...id,
+      scopeApproval: response.scopeReview!.approval,
+    });
+    const { authorizationUrl } = await manager.startOAuth(approved);
+    const wanted = new URL(authorizationUrl!).searchParams;
+    expect(wanted.get("scope")).toBe(scope);
+    const callback = new URL(wanted.get("redirect_uri")!);
+    callback.searchParams.set("code", "B");
+    callback.searchParams.set("state", wanted.get("state")!);
+    const previous = plugin.server.state.connections;
+    expect((await fetch(callback)).status).toBe(200);
+    await until(() => plugin.server.state.connections > previous, "the wider sign-in to be used");
+    await expect(plugin.call("refuse")).rejects.toThrow("Signing in again will not help");
+    expect((await manager.snapshot()).plugins[0]?.mcpServers[0]?.scopeStatus).toBe("refused");
+    const signedOut = await manager.disconnectOAuth(id);
+    expect(signedOut.plugins[0]?.mcpServers[0]?.scopeStatus).toBeUndefined();
+  } finally {
+    manager.close();
+  }
 });

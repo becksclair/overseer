@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { GIVE_UP_MS } from "@overseer/test-support";
 import { migratePortableMcpGrants, PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcp } from "./portable-mcp.ts";
+import { OverseerMcpOAuthProvider, renewExpiredSignIn } from "./portable-mcp-oauth.ts";
 import { discoverPortablePlugins } from "./portable-plugins.ts";
 
 const serverId = { plugin: "fixture", server: "local" };
@@ -329,4 +330,60 @@ test("stdio does not start a replacement that arrives after the grant check", as
   await expect(files.loader.tools(serverId)).rejects.toThrow("transport changed");
   expect(reads).toBeGreaterThanOrEqual(2);
   expect(existsSync(marker)).toBe(false);
+});
+
+test("the CLI shows the pending permissions after a restart without opening a browser or printing tokens", async () => {
+  using files = fixture();
+  using remote = httpFixture();
+  files.configure(remote.declaration);
+  const serverUrl = remote.declaration.url;
+  const provider = new OverseerMcpOAuthProvider({
+    stateDirectory: join(files.root, "plugin-state"),
+    id: serverId,
+    serverUrl,
+    interactive: true,
+  });
+  await provider.saveTokens({ access_token: "invented-token", token_type: "Bearer" });
+  const send = renewExpiredSignIn(
+    provider,
+    serverUrl,
+    async () =>
+      new Response(null, {
+        status: 403,
+        headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="files:write"' },
+      }),
+  );
+  await expect(send(serverUrl)).rejects.toThrow("wider permission");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      join(import.meta.dir, "main.ts"),
+      "plugins",
+      "mcp",
+      "connect",
+      serverId.plugin,
+      serverId.server,
+      "--root",
+      files.root,
+      "--no-open",
+      "--approve-scopes",
+      "0".repeat(64),
+    ],
+    {
+      cwd: files.root,
+      env: {
+        HOME: files.root,
+        OVERSEER_PROJECT_DIR: files.root,
+        OVERSEER_DATABASE: join(files.root, "ledger.sqlite"),
+      },
+      stderr: "pipe",
+    },
+  );
+  const output = await new Response(child.stderr).text();
+  expect(await child.exited).toBe(1);
+  expect(output).toContain('["files:write"]');
+  expect(output).toMatch(/--approve-scopes [a-f0-9]{64}/);
+  expect(output).not.toContain("invented-token");
+  expect(remote.requests).toBe(0);
 });

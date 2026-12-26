@@ -540,6 +540,65 @@ export function ConnectorEventsSection({
   );
 }
 
+type ScopeReview = NonNullable<PluginOAuthStartResponse["scopeReview"]>;
+
+function spanish(
+  language = globalThis.navigator?.language ?? Intl.DateTimeFormat().resolvedOptions().locale,
+) {
+  return new Intl.Locale(language).language === "es";
+}
+
+export function PluginScopeNotice({
+  status,
+  language,
+}: {
+  status: "requested" | "refused";
+  language?: string;
+}) {
+  const es = spanish(language);
+  return (
+    <p className="plugin-scope-notice" role="status">
+      {status === "refused"
+        ? es
+          ? "El servidor sigue denegando el permiso. Volver a iniciar sesión no servirá de nada."
+          : "The server still refuses this permission. Signing in again will not help."
+        : es
+          ? "El servidor pide más permisos. Puedes revisarlos al iniciar sesión de nuevo."
+          : "The server needs more permissions. Sign in again to review them."}
+    </p>
+  );
+}
+
+export function PluginScopeReview({
+  review,
+  language,
+}: {
+  review: ScopeReview;
+  language?: string;
+}) {
+  const es = spanish(language);
+  return (
+    <>
+      <p>
+        {review.readOnly
+          ? es
+            ? "Esta conexión es de solo lectura. Los permisos adicionales podrían permitir cambios."
+            : "This connection is read-only. The extra permissions could allow changes."
+          : es
+            ? "El servidor pide estos permisos adicionales, que podrían permitir cambios."
+            : "The server requests these extra permissions, which could allow changes."}
+      </p>
+      <ul className="plugin-scope-list">
+        {review.additional.map((scope) => (
+          <li key={scope}>
+            <code>{scope}</code>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 export function PluginsPanel({ active, onBack, api, className }: PluginsPanelProps) {
   const [snapshot, setSnapshot] = useState<PluginsSnapshot>();
   const [loading, setLoading] = useState(false);
@@ -547,6 +606,11 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   const [loadError, setLoadError] = useState<string>();
   const [actionError, setActionError] = useState<string>();
   const [statusMessage, setStatusMessage] = useState<string>();
+  const [pendingScopes, setPendingScopes] = useState<{
+    plugin: InstalledPluginSummary;
+    serverName: string;
+    review: ScopeReview;
+  }>();
   const [pendingUninstall, setPendingUninstall] = useState<InstalledPluginSummary>();
   const [uninstallError, setUninstallError] = useState<string>();
   const [installSource, setInstallSource] = useState("");
@@ -634,6 +698,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       setLoadError(undefined);
       setActionError(undefined);
       setStatusMessage(undefined);
+      setPendingScopes(undefined);
       setPendingUninstall(undefined);
       setUninstallError(undefined);
       setPendingAuthUrls({});
@@ -754,14 +819,24 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     plugin: InstalledPluginSummary,
     serverName: string,
     force = false,
+    scopeApproval?: string,
   ) => {
     const key = `oauth:${plugin.name}:${serverName}`;
     addBusy(key);
     setActionError(undefined);
     setStatusMessage(undefined);
     try {
-      const result = await api.startOAuth({ plugin: plugin.name, server: serverName, force });
+      const result = await api.startOAuth({
+        plugin: plugin.name,
+        server: serverName,
+        force,
+        scopeApproval,
+      });
       if (!activeRef.current) return;
+      if (result.scopeReview) {
+        setPendingScopes({ plugin, serverName, review: result.scopeReview });
+        return;
+      }
       if (result.alreadyAuthorized) {
         setPendingAuthUrls((prev) => {
           if (!(key in prev)) return prev;
@@ -1192,6 +1267,9 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                           />
                         ) : null}
 
+                        {server.scopeStatus ? (
+                          <PluginScopeNotice status={server.scopeStatus} />
+                        ) : null}
                         {server.lastError ? (
                           <p className="plugin-server-row__error" role="alert">
                             {server.lastError}
@@ -1412,6 +1490,46 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
           </form>
         </section>
       </div>
+
+      <AlertDialog
+        open={!!pendingScopes}
+        onOpenChange={(open) => {
+          if (!open) setPendingScopes(undefined);
+        }}
+      >
+        <AlertDialogContent className="plugin-scope-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {spanish() ? "Revisar permisos" : "Review permissions"} ·{" "}
+              {pendingScopes?.plugin.displayName} ({pendingScopes?.serverName})
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div>{pendingScopes && <PluginScopeReview review={pendingScopes.review} />}</div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel asChild>
+              <Button variant="outline">{spanish() ? "Cancelar" : "Cancel"}</Button>
+            </AlertDialogCancel>
+            <AlertDialogAction asChild>
+              <Button
+                disabled={anyBusy}
+                onClick={() => {
+                  if (pendingScopes)
+                    void handleConnect(
+                      pendingScopes.plugin,
+                      pendingScopes.serverName,
+                      true,
+                      pendingScopes.review.approval,
+                    );
+                }}
+              >
+                {spanish() ? "Solicitar estos permisos" : "Request these permissions"}
+              </Button>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog
         open={!!pendingUninstall}

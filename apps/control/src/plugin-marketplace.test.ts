@@ -14,6 +14,11 @@ import {
   uninstallFullPluginPackage,
 } from "./plugin-marketplace.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import {
+  OverseerMcpOAuthProvider,
+  readPortableMcpSignIn,
+  renewExpiredSignIn,
+} from "./portable-mcp-oauth.ts";
 
 function makeTempEnv() {
   const dir = mkdtempSync(join(tmpdir(), "overseer-marketplace-"));
@@ -840,4 +845,57 @@ test("installs and upgrades Codex-compatible marketplace plugin preserving overs
     await manager.close();
     await pool.close();
   }
+});
+
+test("a changed or removed server leaves no sign-in or pending permission request", async () => {
+  using env = makeTempEnv();
+  const options = { ...env, stateStore: env.ledger.plugins, replace: true };
+  const src = join(env.dir, "src");
+  mkdirSync(join(src, "skills/sample-skill/references"), { recursive: true });
+  const plugin = "notes";
+  const serverUrl = "https://notes.example.test/mcp";
+  const id = { plugin, server: "sample" };
+  const files = samplePluginFiles(plugin, serverUrl);
+  for (const [file, contents] of Object.entries(files)) writeFileSync(join(src, file), contents);
+  const connect = async () => {
+    const provider = new OverseerMcpOAuthProvider({ ...options, id, serverUrl, interactive: true });
+    await provider.saveTokens({ access_token: "invented-token", token_type: "Bearer" });
+    const send = renewExpiredSignIn(
+      provider,
+      serverUrl,
+      async () =>
+        new Response(null, {
+          status: 403,
+          headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="notes:share"' },
+        }),
+    );
+    await expect(send(serverUrl)).rejects.toThrow("wider permission");
+  };
+  const state = () => readPortableMcpSignIn(env.stateDirectory, id, serverUrl, true);
+  await installFullPluginPackage(src, options);
+  await connect();
+  await installFullPluginPackage(src, options);
+  expect(await state()).toMatchObject({ status: "connected", scopeStatus: "requested" });
+
+  for (const changed of [
+    files["mcp.json"].replace("sample.write", "sample.other"),
+    files["mcp.json"].replace(serverUrl, "https://other.example.test/mcp"),
+  ]) {
+    writeFileSync(join(src, "mcp.json"), changed);
+    await installFullPluginPackage(src, options);
+    expect((await state()).status).toBe("disconnected");
+    expect((await state()).scopeStatus).toBeUndefined();
+    writeFileSync(join(src, "mcp.json"), files["mcp.json"]);
+    await installFullPluginPackage(src, options);
+    await connect();
+  }
+  await installFullPluginPackage(src, {
+    ...options,
+    sourceMetadata: { kind: "local", path: join(env.dir, "another-source") },
+  });
+  expect((await state()).status).toBe("disconnected");
+  await connect();
+  await uninstallFullPluginPackage(plugin, options);
+  expect((await state()).status).toBe("disconnected");
+  expect((await state()).scopeStatus).toBeUndefined();
 });

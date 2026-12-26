@@ -9,6 +9,8 @@ import {
   ConnectorEventsSection,
   MarketplaceCheckStatus,
   PluginServerEventBadges,
+  PluginScopeNotice,
+  PluginScopeReview,
   PluginServerSecretReferences,
   PluginUpdateStatus,
   PluginsPanel,
@@ -581,4 +583,28 @@ test("shows what updated, what waits and why", () => {
   );
   expect(offline).toContain("The last check failed: HTTP 503.");
   expect(offline).toContain("Showing the list from");
+});
+
+test("the permission review shows server names as plain text and warns about writes in both languages", () => {
+  const review = {
+    additional: ["<script>write</script>", "files:share"],
+    readOnly: true,
+    approval: "private",
+  };
+  for (const [language, warning, refusal, request] of [
+    ["en-GB", "read-only", "Signing in again will not help", "review them"],
+    ["es-ES", "solo lectura", "Volver a iniciar sesión no servirá", "revisarlos"],
+  ] as const) {
+    const html = renderToStaticMarkup(<PluginScopeReview review={review} language={language} />);
+    expect(html).toContain(warning);
+    expect(html).toContain("&lt;script&gt;write&lt;/script&gt;");
+    expect(html).toContain("files:share");
+    expect(html).not.toContain("private");
+    expect(
+      renderToStaticMarkup(<PluginScopeNotice status="refused" language={language} />),
+    ).toContain(refusal);
+    expect(
+      renderToStaticMarkup(<PluginScopeNotice status="requested" language={language} />),
+    ).toContain(request);
+  }
 });
