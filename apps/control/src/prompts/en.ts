@@ -169,18 +169,35 @@ export function withQuotedNames(
 
 const messageLine = (label: string, said: string) => `- (${label}) ${JSON.stringify(said)}`;
 
-/** One line for each part of a message, as "- (its text) ". A label has no parentheses in it. */
+/** In the largest unit that says it exactly, as the card does. */
+export function spelledDuration(locale: string, seconds: number) {
+  const [size, unit] =
+    seconds % 86_400 === 0
+      ? [seconds / 86_400, "day"]
+      : seconds % 3_600 === 0
+        ? [seconds / 3_600, "hour"]
+        : [seconds, "second"];
+  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" }).format(size);
+}
+
+/**
+ * What the card says about a message, a line for each. A part of the message is as "- (its text) "
+ * and then quoted. A label has no parentheses in it.
+ */
 export function messageLines(
-  { parts }: MessageOnCard,
+  { parts, hiddenCharacters, mayAlreadyBeSent, disappearsAfterSeconds }: MessageOnCard,
   words: {
     labels: Record<CardPart["what"], string>;
     start: string;
     end: string;
     /** Between the two. */
     leftOut: (count: number) => string;
+    mayAlreadyBeSent: string;
+    hiddenCharacters: string;
+    disappears: (seconds: number) => string;
   },
 ): string[] {
-  return parts.flatMap(({ what, count, text, cut }) => {
+  const lines = parts.flatMap(({ what, count, text, cut }) => {
     const label = words.labels[what] + (count === undefined ? "" : `, ${count}`);
     if (!cut) return messageLine(label, text);
     return [
@@ -189,6 +206,10 @@ export function messageLines(
       messageLine(`${label}: ${words.end}`, cut.end),
     ];
   });
+  if (mayAlreadyBeSent) lines.push(words.mayAlreadyBeSent);
+  if (hiddenCharacters) lines.push(words.hiddenCharacters);
+  if (disappearsAfterSeconds !== undefined) lines.push(words.disappears(disappearsAfterSeconds));
+  return lines;
 }
 
 const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
@@ -378,9 +399,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       `The message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)} on the approval card, as the owner sees it there. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
       ...messageLines(message, {
         labels: {
+          from: "sent from",
           to: "addressed to",
+          group: "the group that it goes to",
           cc: "copies to",
           bcc: "hidden copies to",
+          replyTo: "answers to it go to",
           files: "the attached files, by name only",
           answers: "the message it answers, after the name of its sender",
           reactsTo: "the message it reacts to, after the name of its sender",
@@ -392,6 +416,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         end: "the end",
         leftOut: (count) =>
           `You have not seen what is between that start and this end, ${count} characters. The card has all of it.`,
+        mayAlreadyBeSent:
+          "The card warns that an earlier try to send this may have worked, so it could arrive twice.",
+        hiddenCharacters:
+          "The card warns that the message has invisible characters. They are not shown there, nor to you.",
+        disappears: (seconds) =>
+          `The chat deletes the message after ${spelledDuration("en-GB", seconds)}, as the card says.`,
       }),
     ].join("\n"),
   approvalCardUnseen: (change, isBegun) =>

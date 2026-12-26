@@ -215,7 +215,7 @@ describe("a message that waits for the owner's approval during a call", () => {
     await desk.card();
     await waits();
     const { brief } = texts()[0]!;
-    const [, start, between, end, ...more] = brief.split("\n");
+    const [, , start, between, end, ...more] = brief.split("\n");
     expect(more).toEqual([]);
     const said = [start, end].map((line) => JSON.parse(line!.replace(/^- \([^)]*\) /u, "")));
     expect(said[0]).toStartWith("It starts here. A café");
@@ -318,7 +318,7 @@ describe("a message that waits for the owner's approval during a call", () => {
 
 const EMAIL: OutgoingMessage = {
   from: [{ email: "robin@example.com" }],
-  replyTo: [],
+  replyTo: [{ name: "Robin", email: "team@example.com" }],
   to: [{ name: "Nora", email: "nora@example.com" }],
   cc: [{ name: "Theo", email: "theo@example.com" }, { email: "pat@example.com" }],
   bcc: [{ name: "Ines", email: "ines@example.com" }],
@@ -332,7 +332,7 @@ const EMAIL: OutgoingMessage = {
 const CHAT: OutgoingMessage = {
   kind: "chat",
   service: "Messenger",
-  recipient: { kind: "person", name: "Nora" },
+  recipient: { kind: "person", name: "Nora", number: "+34 600 000 000" },
   text: "Yes!",
   attachments: [],
   hiddenCharacters: false,
@@ -352,11 +352,13 @@ const CHANGE = {
 const said = (message: OutgoingMessage) =>
   controlPrompts("en").approvalCardText(CHANGE, messageOnCard(message)).split("\n").slice(1);
 
-test("a message on a card is told with its other recipients, its files and what it answers", () => {
+test("a message on a card is told with everybody's address, its files and what it answers", () => {
   expect(said(EMAIL)).toEqual([
-    '- (addressed to, 1) "Nora"',
-    '- (copies to, 2) "Theo, pat@example.com"',
-    '- (hidden copies to, 1) "Ines"',
+    '- (sent from, 1) "robin@example.com"',
+    '- (addressed to, 1) "Nora <nora@example.com>"',
+    '- (copies to, 2) "Theo <theo@example.com>, pat@example.com"',
+    '- (hidden copies to, 1) "Ines <ines@example.com>"',
+    '- (answers to it go to, 1) "Robin <team@example.com>"',
     '- (the attached files, by name only, 2) "menu.pdf, map.png"',
     '- (its subject) "Thursday"',
     `- (its text) ${JSON.stringify(EMAIL.text)}`,
@@ -364,13 +366,33 @@ test("a message on a card is told with its other recipients, its files and what 
   ]);
   const quoted = { sender: "Nora", text: "The Juniper bench?" };
   expect(said({ ...CHAT, replyTo: quoted })).toEqual([
+    '- (addressed to) "Nora <+34 600 000 000>"',
     '- (the message it answers, after the name of its sender) "Nora: The Juniper bench?"',
     '- (its text) "Yes!"',
   ]);
   expect(said({ ...CHAT, text: "👍", reactionTo: quoted })).toEqual([
+    '- (addressed to) "Nora <+34 600 000 000>"',
     '- (the message it reacts to, after the name of its sender) "Nora: The Juniper bench?"',
     '- (its text) "👍"',
   ]);
+});
+
+test("what else the card says of a message is told, and only then", () => {
+  const recipient = { kind: "group", name: "Climbers" } as const;
+  expect(said({ ...CHAT, recipient, disappearsAfterSeconds: 7 * 86_400 })).toEqual([
+    '- (the group that it goes to) "Climbers"',
+    '- (its text) "Yes!"',
+    "The chat deletes the message after 7 days, as the card says.",
+  ]);
+  const warned = said({ ...EMAIL, hiddenCharacters: true, mayAlreadyBeSent: true });
+  expect(warned.slice(said(EMAIL).length)).toEqual([
+    expect.stringContaining("could arrive twice"),
+    expect.stringContaining("invisible characters"),
+  ]);
+  const number = "+34 600 000 001";
+  expect(said({ ...CHAT, recipient: { kind: "person", number } })[0]).toBe(
+    `- (addressed to) "${number}"`,
+  );
 });
 
 test("the longest parts of a message make room for the others, at whole characters", () => {
@@ -385,11 +407,11 @@ test("the longest parts of a message make room for the others, at whole characte
   expect(Buffer.byteLength(JSON.stringify(parts))).toBeLessThan(MAX_MESSAGE_BYTES * 1.2);
   // Wherever the cut falls.
   for (let before = 0; before < 8; before += 1) {
-    const [part] = messageOnCard({ ...CHAT, text: "a".repeat(before) + text }).parts;
+    const [, part] = messageOnCard({ ...CHAT, text: "a".repeat(before) + text }).parts;
     expect(part!.text + part!.cut!.end).toMatch(/^a*(?:🌿)+$/u);
   }
   // Writing without spaces is not cut back to the last one.
-  const [long] = messageOnCard({ ...CHAT, text: `Hi ${"木".repeat(9_000)} bye` }).parts;
+  const [, long] = messageOnCard({ ...CHAT, text: `Hi ${"木".repeat(9_000)} bye` }).parts;
   expect(long!.text.length).toBeGreaterThan(900);
   expect(long!.cut!.end.length).toBeGreaterThan(900);
 });
@@ -401,9 +423,11 @@ test.each(["en", "es-ES"] as const)(
     const [about, ...lines] = approvalCardText(CHANGE, messageOnCard(EMAIL)).split("\n");
     expect(about).toContain('"Nora"');
     expect(lines.map((line) => JSON.parse(line.replace(/^- \([^)]*\) /u, "")))).toEqual([
-      "Nora",
-      "Theo, pat@example.com",
-      "Ines",
+      "robin@example.com",
+      "Nora <nora@example.com>",
+      "Theo <theo@example.com>, pat@example.com",
+      "Ines <ines@example.com>",
+      "Robin <team@example.com>",
       "menu.pdf, map.png",
       "Thursday",
       EMAIL.text,

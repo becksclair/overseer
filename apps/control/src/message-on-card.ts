@@ -11,7 +11,19 @@ export const MAX_MESSAGE_BYTES = 6_000;
 
 /** A part of the message, on one line. A long one is its start and its end. */
 export type CardPart = {
-  what: "to" | "cc" | "bcc" | "files" | "answers" | "reactsTo" | "subject" | "text" | "plainText";
+  what:
+    | "from"
+    | "to"
+    | "group"
+    | "cc"
+    | "bcc"
+    | "replyTo"
+    | "files"
+    | "answers"
+    | "reactsTo"
+    | "subject"
+    | "text"
+    | "plainText";
   /** How many there are, of what is a list of names. */
   count?: number;
   text: string;
@@ -19,8 +31,9 @@ export type CardPart = {
 };
 
 /** What a message on a card says, scrubbed for a model, and who wrote it. */
-export type MessageOnCard = {
+export type MessageOnCard = Pick<OutgoingMessage, "hiddenCharacters" | "mayAlreadyBeSent"> & {
   parts: CardPart[];
+  disappearsAfterSeconds?: number;
   /** Without one, the operator wrote it. */
   author?: MessageAuthor;
 };
@@ -67,6 +80,10 @@ function allFitted(parts: CardPart[]): CardPart[] {
   return parts.map((part) => fitted(part, room.get(part)!));
 }
 
+/** As the card shows it: a name alone does not say where the message goes. */
+const named = (name: string | undefined, address: string | undefined) =>
+  name && address ? `${name} <${address}>` : name || address || "";
+
 const list = (what: CardPart["what"], names: string[]): CardPart[] =>
   names.length ? [{ what, count: names.length, text: names.join(", ") }] : [];
 
@@ -79,23 +96,28 @@ function partsOf(message: OutgoingMessage): CardPart[] {
     message.attachments.map(({ name }) => name),
   );
   if ("kind" in message) {
+    const { kind, name, number } = message.recipient;
+    const recipient = named(name, number);
     return [
+      ...(recipient ? [{ what: kind === "group" ? kind : ("to" as const), text: recipient }] : []),
       ...files,
       ...quoted("answers", message.replyTo),
       ...quoted("reactsTo", message.reactionTo),
       { what: "text", text: message.text },
     ];
   }
-  const people = (what: "to" | "cc" | "bcc") =>
+  const people = (what: "from" | "to" | "cc" | "bcc" | "replyTo") =>
     list(
       what,
-      message[what].map(({ name, email }) => name ?? email),
+      message[what].map(({ name, email }) => named(name, email)),
     );
   const { subject, text, plainText } = message;
   return [
+    ...people("from"),
     ...people("to"),
     ...people("cc"),
     ...people("bcc"),
+    ...people("replyTo"),
     ...files,
     { what: "subject", text: subject },
     { what: "text", text },
@@ -107,5 +129,12 @@ export function messageOnCard(message: OutgoingMessage, author?: MessageAuthor):
   const parts = partsOf(message);
   for (const part of parts)
     part.text = scrubOwnerPointerText(part.text, { preserveNewlines: true });
-  return { parts: allFitted(parts), ...(author && { author }) };
+  const { hiddenCharacters, mayAlreadyBeSent } = message;
+  return {
+    parts: allFitted(parts),
+    hiddenCharacters,
+    mayAlreadyBeSent,
+    ...("kind" in message && { disappearsAfterSeconds: message.disappearsAfterSeconds }),
+    ...(author && { author }),
+  };
 }

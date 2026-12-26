@@ -4,6 +4,7 @@ import {
   namedOn,
   quotedLabel,
   quotedNames,
+  spelledDuration,
   withQuotedNames,
   type ControlPrompts,
 } from "./en.ts";
@@ -178,9 +179,12 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       `El mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)} de la tarjeta, tal como se ve en ella. Quien lo escribió puede no haber tenido las palabras que tú le dijiste a la usuaria, así que puede ser distinto de esas.`,
       ...messageLines(message, {
         labels: {
+          from: "enviado desde",
           to: "dirigido a",
+          group: "el grupo al que va",
           cc: "con copia a",
           bcc: "con copia oculta a",
+          replyTo: "las respuestas van a",
           files: "los archivos adjuntos, solo sus nombres",
           answers: "el mensaje al que responde, tras el nombre de quien lo envió",
           reactsTo: "el mensaje al que reacciona, tras el nombre de quien lo envió",
@@ -192,6 +196,12 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         end: "el final",
         leftOut: (count) =>
           `No has visto lo que hay entre ese principio y este final, ${count} caracteres. La tarjeta lo tiene entero.`,
+        mayAlreadyBeSent:
+          "La tarjeta avisa de que un intento anterior de enviarlo pudo haber funcionado, así que podría llegar dos veces.",
+        hiddenCharacters:
+          "La tarjeta avisa de que el mensaje tiene caracteres invisibles, que no se muestran ni en ella ni aquí.",
+        disappears: (seconds) =>
+          `El chat borra el mensaje a los ${spelledDuration("es-ES", seconds)}, según la tarjeta.`,
       }),
     ].join("\n"),
   approvalCardUnseen: (change, isBegun) =>
