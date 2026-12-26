@@ -1,3 +1,4 @@
+import type { BRAIN_FAILURES } from "@overseer/brain-operator";
 import { APPEND_TOKENS } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
@@ -74,8 +75,9 @@ export interface ControlPrompts {
     screen: MessageApprovalScreen,
   ) => string;
   readonly analysisBrainSystemPrompt: string;
-  readonly failureWithoutAnswer: string;
   readonly failureWithoutReason: string;
+  /** Why a run of the Brain failed, for its owner to read and to hear. */
+  readonly brainFailures: Readonly<Record<keyof typeof BRAIN_FAILURES, string>>;
   /** A request stopped by itself, because it had read something that its session then took back. */
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
@@ -306,7 +308,6 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "When asked to pin a finding, use pin_analysis_finding. Preserve the caller's chosen label in label: it names the finding, not the device or its state. Mark only directly observed facts confirmed, otherwise uncertain. Include turnId only if observed. After any pin or discard, only remaining pins are available for recall; unpinned Q&A is dropped. For 'keep only this and discard everything else', set discardRest: true. To summarize or look up IDs, use summarize_analysis_findings; distinguish confirmed from uncertain and unpinned exchanges. Use discard_analysis_finding with findingId to remove one, discardUnpinned to keep only pins, or discardAll to drop everything. Confirm changes only from successful scratchpad results. Pins live in RAM for this call only. Exit clears the list and passes a short summary of what was kept; exit and forget passes nothing.",
     "For replays: Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
   ].join("\n"),
-  failureWithoutAnswer: "It finished without an answer",
   sourceWithdrawn:
     "This stopped because something it was using was removed. Part of it may already be done. You can ask again.",
   firstPartWithdrawn:
@@ -314,6 +315,13 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   additionUnconfirmed:
     "Something you added may not have been taken up. You can ask again for anything that is missing.",
   failureWithoutReason: "It stopped without saying why",
+  brainFailures: {
+    provider: "The AI service that was doing it reported an error",
+    run: "A technical error stopped it",
+    turns: "It took more steps than one request may take, so it was stopped before it was finished",
+    noReply: "It finished without an answer",
+    interrupted: "It was interrupted before there was an answer",
+  },
   visualUnavailable: "Visual inspection is unavailable right now.",
   visualNoScreenText: "I couldn't read any text from that screen.",
   visualDesktopRequired:

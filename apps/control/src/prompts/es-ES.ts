@@ -189,7 +189,6 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Si te pide que fijes un hallazgo, usa pin_analysis_finding. Conserva en label la etiqueta que te dé: nombra el hallazgo, no el dispositivo ni su estado. Marca confirmed solo si hay pruebas directas; si no, uncertain. Incluye turnId solo si lo has observado. Tras fijar o descartar algo, solo se pueden recuperar los hallazgos que siguen fijados; se descartan las preguntas sin fijar. Para «quédate solo con esto y descarta el resto», usa discardRest: true. Para resumir o consultar los identificadores, usa summarize_analysis_findings y distingue lo confirmado de lo dudoso y de las preguntas sin fijar. Usa discard_analysis_finding con findingId para quitar uno, discardUnpinned para conservar solo los fijados o discardAll para descartarlo todo. Confirma los cambios solo si la herramienta los ha hecho. Los hallazgos solo están en la memoria temporal de esta llamada. Al salir se borra la lista y solo pasa un resumen de lo conservado; al salir y olvidar no pasa nada.",
     "Nunca afirmes que una herramienta repetida funcionó salvo que replay_tool haya devuelto un resultado observado. Nunca intentes escrituras en memoria ni en Hindsight.",
   ].join("\n"),
-  failureWithoutAnswer: "Ha terminado sin dar una respuesta",
   sourceWithdrawn:
     "Esto se ha detenido porque se ha eliminado algo que estaba usando. Puede que una parte ya esté hecha. Puedes volver a pedirlo.",
   firstPartWithdrawn:
@@ -197,6 +196,14 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   additionUnconfirmed:
     "Puede que algo de lo que has añadido no se haya tenido en cuenta. Puedes volver a pedir lo que falte.",
   failureWithoutReason: "Se ha detenido sin indicar el motivo",
+  brainFailures: {
+    provider: "El servicio de IA que lo estaba haciendo ha dado un error",
+    run: "Lo ha detenido un error técnico",
+    turns:
+      "Ha necesitado más pasos de los que admite una petición y se ha detenido antes de terminar",
+    noReply: "Ha terminado sin dar una respuesta",
+    interrupted: "Se ha interrumpido antes de que hubiera una respuesta",
+  },
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
   visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",
   visualDesktopRequired:

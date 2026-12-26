@@ -276,7 +276,7 @@ import {
   driverOf,
   type OperatorDriver,
 } from "./operator-drivers.ts";
-import { isForegroundSelection } from "@overseer/brain-operator";
+import { BRAIN_FAILURES, isForegroundSelection } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
@@ -1407,7 +1407,9 @@ function promptAction(
  */
 function spokenFailureReason(message: string, locale?: VoiceLocale): string {
   const prompts = controlPrompts(locale);
-  if (message === "The operator finished without a reply") return prompts.failureWithoutAnswer;
+  for (const [cause, text] of Object.entries(BRAIN_FAILURES))
+    if (message === text) return prompts.brainFailures[cause as keyof typeof BRAIN_FAILURES];
+  if (message === "The operator finished without a reply") return prompts.brainFailures.noReply;
   if (/^T3 run \w+$/u.test(message) || !message.trim()) return prompts.failureWithoutReason;
   return message.trim().slice(0, 300);
 }

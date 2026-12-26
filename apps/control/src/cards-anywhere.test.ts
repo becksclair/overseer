@@ -750,7 +750,7 @@ describe("a request that ended after its worker had sent a file", () => {
       const told = await next(where);
       expect(told.match(SENT)).toHaveLength(1);
       expect(told).toContain("What was done by then stays done.");
-      expect(told).toContain("The brain's provider returned an error");
+      expect(told).toContain("The AI service that was doing it reported an error");
       expect(told.includes("spawn_agent (ended)")).toBe(where === "tablet");
       expect(await next(where, "Thanks")).not.toMatch(SENT);
     });
@@ -803,7 +803,7 @@ describe("a request that ended after its worker had sent a file", () => {
     const { text } = work.requests.at(-1)!;
     const opened = text.slice(text.lastIndexOf('"role":"tool"')).replaceAll("\\", "");
     expect(opened.match(SENT)).toHaveLength(1);
-    expect(opened).toContain("The brain's provider returned an error");
+    expect(opened).toContain("The AI service that was doing it reported an error");
   });
 
   test("that failed: a phone call with somebody else hears nothing of it", async () => {
