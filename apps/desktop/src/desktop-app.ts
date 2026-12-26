@@ -349,6 +349,7 @@ const ownerCards = mountOwnerCards(ownerCardsRoot, {
     if ([pendingQuestion?.questionId, pendingApproval?.approvalId].includes(cardId))
       showPrompt(undefined);
   },
+  onUntold: showError,
   onChange() {
     conversation.cards(ownerCards.shown());
     attention.check();

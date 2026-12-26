@@ -18,6 +18,7 @@ import { PromptApprovalCard, QuestionCard } from "./prompt-cards.tsx";
 import { ReminderCreateCard } from "./reminder-create-card.tsx";
 
 type AnswerType = "ApprovalRespond" | "DraftRespond" | "DraftEdit" | "QuestionRespond";
+type OpenDraft = Extract<ConversationCard, { kind: "draft" }>;
 type AnswerCard = (card: ConversationCard, type: AnswerType, payload: object) => Promise<void>;
 type Snapshot = Extract<ConversationCardsMessage, { type: "conversation.cards" }>;
 /** A card of this device's own leg, which the app shows itself while it waits. */
@@ -147,6 +148,8 @@ export function mountOwnerCards(
     onDecidedElsewhere?: (cardId: string) => void;
     /** The answer to a card of its own leg came too late. This says what was decided before. */
     onLateAnswer?: (commandId: string) => void;
+    /** An answer to a draft was refused, and no card says so any more. */
+    onUntold?: (error: unknown) => void;
     onChange?: () => void;
   },
 ) {
@@ -257,6 +260,24 @@ export function mountOwnerCards(
     await reply.promise;
     if (type !== "DraftEdit") answered.add(card.cardId);
   };
+  /** Whether the draft that was answered is still there to say what went wrong, or is decided. */
+  function saysItself({ cardId, card }: OpenDraft, opening: number): boolean {
+    const now = open.find((other) => other.cardId === cardId);
+    if (now?.kind !== "draft") return closed.get(cardId)?.decision !== undefined;
+    return openingOf(cardId) === opening && now.card.revision === card.revision;
+  }
+  const answerDraft =
+    (draft: OpenDraft, opening: number): AnswerCard =>
+    async (...given) => {
+      const before = openings;
+      try {
+        await answer(...given);
+      } catch (error) {
+        // After a reset there is nobody to tell.
+        if (openings === before && !saysItself(draft, opening)) options.onUntold?.(error);
+        throw error;
+      }
+    };
 
   function onEdit(draftId: string, isUnsaved: boolean) {
     if (isUnsaved) return void unsaved.add(draftId);
@@ -303,7 +324,7 @@ export function mountOwnerCards(
               card={card}
               decided={decided}
               opening={openingOf(card.cardId)}
-              answer={answer}
+              answer={card.kind === "draft" ? answerDraft(card, openingOf(card.cardId)) : answer}
               files={options.files}
               onEdit={onEdit}
             />

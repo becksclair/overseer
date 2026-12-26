@@ -1841,6 +1841,7 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
       showPendingPrompt(null);
   },
   onLateAnswer: (commandId) => void commands.accept(commandId, false, undefined),
+  onUntold: showError,
   onChange() {
     chat.cards(ownerCards.shown());
     attention.check();

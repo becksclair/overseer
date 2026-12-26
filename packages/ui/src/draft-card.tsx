@@ -38,7 +38,7 @@ export function DraftCard({
   actions: DraftCardActions;
   /** What was decided elsewhere. It takes the place of the buttons. */
   decided?: string;
-  /** Changes when it is open again. What became of an answer from before is not told here. */
+  /** Changes when it is open again. Who shows it tells what became of an answer from before. */
   opening?: number;
   /** Whether the owner has typed something that is not in the draft. */
   onEdit?: (draftId: string, isUnsaved: boolean) => void;
