@@ -3219,6 +3219,42 @@ describe("as they are leaving", () => {
     expect(c.contents("commentary")).toHaveLength(1);
   });
 
+  test("it is with her before their turn counts as over, and only once", async () => {
+    const c = await call(() => "awaited", { isLeaving });
+    await c.result(TULIPS, 1_000);
+    c.owner(2_000, 3_000, BYE);
+    // Her goodbye begins about a second and a half after their words.
+    await Bun.sleep(1_200);
+    expect(c.cues()).toHaveLength(1);
+    c.she(4_500, 5_000, "Bye!");
+    await turnEnds();
+    expect(counts(c)).toEqual([1, 0, 1]);
+  });
+
+  test("what these words settle is closed with them, and not noted before", async () => {
+    const c = await passedOverTwice(by(BYE), { isLeaving });
+    c.owner(10_000, 11_000, BYE);
+    await turnEnds();
+    expect(counts(c)).toEqual([2, 0, 0]);
+    expect(c.compact()).not.toContain("she may not have heard");
+  });
+
+  test("nothing is given to her while they go on after it", async () => {
+    const judged = Promise.withResolvers<HeardVerdict>();
+    const c = await passedOverTwice(
+      (_, asked) => (finishes(asked, BYE) ? judged.promise : "awaited"),
+      { isLeaving },
+    );
+    c.owner(10_000, 11_000, BYE);
+    await Bun.sleep(1_000);
+    c.owner(11_500, 12_000, " Oh, and");
+    judged.resolve("awaited");
+    await verdict();
+    expect(counts(c)).toEqual([2, 0, 0]);
+    await turnEnds();
+    expect(counts(c)).toEqual([2, 0, 1]);
+  });
+
   test("she is not interrupted in her goodbye", async () => {
     const c = await call(() => "awaited", { isLeaving });
     await c.result(TULIPS, 1_000);
@@ -3862,6 +3898,80 @@ test.each([
     expect(judged).toMatchObject({ mayAdd, isLeaving });
   },
 );
+
+describe("thanks and a goodbye", () => {
+  const LEAVING = { leaving: 0.89, not_kept: 0.1, kept: 0.01 };
+  const dialogue: Asked["dialogue"] = [
+    { role: "assistant", text: "I don't have the note about the kiln yet." },
+    { role: "user", text: "That's all I need for now, thanks so much. Bye!" },
+  ];
+  /** How likely each of these turns is said to settle it, as they finish the second. */
+  const settles = (of: Record<string, number>, kept: Record<string, number>, isFresh = false) =>
+    judge(() => Response.json({ answers: [likely(of), likely({ missed: 0.93 }), likely(kept)] }))({
+      ...asked(TULIPS),
+      results: [{ text: TULIPS, ...(isFresh && { cameAfterHerLastWords: true }) }],
+      dialogue,
+      isReplyDue: true,
+    });
+
+  // The first two as on a rehearsed call, where nothing was said of the answer then.
+  test.each([
+    ["came since her last words", { none: 0.26, turn_1: 0.18, turn_2: 0.34 }, true],
+    ["came since, and is only a part", { none: 0.21, turn_1: 0.2, turn_2: 0.16 }, true],
+    ["came before them", { none: 0.3, turn_1: 0.2, turn_2: 0.5 }, false],
+  ])("leave a result open that %s", async (_, of, isFresh) => {
+    expect(await settles(of, LEAVING, isFresh)).toMatchObject({
+      verdicts: ["awaited"],
+      doubtful: [[0]],
+      isLeaving: true,
+    });
+  });
+
+  test("settle one if that is certain", async () => {
+    expect(await settles({ turn_2: 0.85 }, LEAVING)).toMatchObject({
+      verdicts: ["told"],
+      doubtful: [[1]],
+    });
+  });
+
+  test("take away no doubt that rests on her own words", async () => {
+    const of = { none: 0.25, turn_1: 0.6, turn_2: 0.15 };
+    expect(await settles(of, LEAVING)).toMatchObject({ verdicts: ["likely_told"] });
+  });
+
+  test("count like any other words if they stay", async () => {
+    const of = { none: 0.3, turn_1: 0.2, turn_2: 0.5 };
+    expect(await settles(of, { not_kept: 0.9 })).toMatchObject({
+      verdicts: ["likely_told"],
+      doubtful: [[1, 0]],
+    });
+  });
+
+  test("do not keep an answer from her that came in just before", async () => {
+    // The words are invented, and the readings are those of the rehearsed call.
+    const readings: Record<string, number>[] = [
+      { turn_1: 0.19, none: 0.37 },
+      { turn_1: 0.18, turn_2: 0.34, none: 0.26 },
+    ];
+    const judgeHeard = judge(({ questions }) =>
+      Response.json({
+        answers: questions.map(({ name }: { name: string }) => {
+          if (name === "kept") return likely(LEAVING);
+          if (name.startsWith("missed")) return likely({ missed: 0.93 });
+          return likely(name.startsWith("result") ? (readings.shift() ?? { none: 1 }) : {});
+        }),
+      }),
+    );
+    const c = await call(() => undefined, { judgeHeard });
+    c.she(100, 900, dialogue[0]!.text);
+    await turnEnds();
+    await c.result(TULIPS, 1_000);
+    c.owner(3_000, 4_000, dialogue[1]!.text);
+    await turnEnds();
+    expect(readings).toEqual([]);
+    expect(counts(c)).toEqual([1, 0, 1]);
+  });
+});
 
 test("a silence is not broken when the judge left out whether they are free", async () => {
   const { mayBegin } = await judge(() => Response.json({ answers: answers(0.1, 0.9) }))({
