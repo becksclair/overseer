@@ -372,6 +372,18 @@ test.each([
   },
 );
 
+test("a caller who is on the line hears nothing of the owner's work", async () => {
+  const at = await mac();
+  await at.call();
+  const ends = await at.delegate(["fails", "fails"]);
+  await at.hangUp();
+  at.realtime.current = "rtc_caller";
+  await at.phoneCall("mac", at.desk.socket.epoch);
+  await ends();
+  expect(at.spoken()).toEqual([]);
+  expect(at.news()).toEqual([]);
+});
+
 describe("after a job of an ended call that has no result", () => {
   test("the next call starts with the reason", async () => {
     const at = await failed();

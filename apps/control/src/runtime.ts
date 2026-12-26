@@ -4008,8 +4008,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.openAiRealtime?.isPrivateHandoff?.(sessionId) ||
       analysisCoordinator?.isActive(sessionId),
     );
+  /** Only for the owner: a caller on the line hears nothing of their work. */
   const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
-    if (privateVoiceSession(input.voiceSessionId)) return;
+    const { voiceSessionId } = input;
+    if (privateVoiceSession(voiceSessionId) || sessionTrustTier(voiceSessionId) !== "owner") return;
     try {
       if (!service.tryAutomaticLateOutcomeReentry(input)) tellCallUp(input);
     } catch (error) {
@@ -4037,7 +4039,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       candidate.expectedThreadGeneration !== binding?.threadGeneration ||
       candidate.expectedContextEpoch !== binding.contextEpoch ||
       !commandId ||
-      sessionTrustTier(voiceSessionId) !== "owner" ||
       ledger.isAskedByCaller(commandId) ||
       // What the owner cancelled is no news to them.
       ledger.taskCancelRequested(voiceSessionId, ended)
