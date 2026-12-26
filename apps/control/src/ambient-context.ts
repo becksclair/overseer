@@ -248,7 +248,8 @@ type Slot = {
   confirmed: boolean;
   /**
    * What the model held once and no longer does, until it has been told what changed since: what the
-   * previous call ended with, or what this one was told before a compaction (`inThisCall`).
+   * previous call ended with, or what this one was told before a compaction or a new session
+   * (`inThisCall`).
    */
   earlier?: AmbientMemory & { inThisCall?: true };
   /** Calendar changes told in this call, and those of earlier calls that were told again. */
@@ -585,6 +586,7 @@ export class AmbientSlots implements AmbientContext {
       const { composed = slot.state } = slot;
       slot.composed = undefined;
       this.#abandon(slot);
+      this.#setAside(slot);
       slot.partial = false;
       slot.lost = false;
       slot.delivered = byKey(items);
@@ -606,6 +608,7 @@ export class AmbientSlots implements AmbientContext {
         );
       slot.metrics.itemsDelivered = items.length;
     }
+    this.#since.clear();
     if (speaking) this.firstSpeech();
     for (const slot of this.#slots.values()) this.#flush(slot);
     this.#reported = this.#coverages();
@@ -623,8 +626,7 @@ export class AmbientSlots implements AmbientContext {
     // First forget everything, so that no source counts on another's copy that is also gone.
     for (const slot of this.#slots.values()) {
       this.#abandon(slot);
-      const known = remembered.has(slot.source) && this.#known(slot);
-      if (known) slot.earlier = { ...known, inThisCall: true };
+      this.#setAside(slot);
       slot.delivered = new Map();
       slot.stated = new Set();
       slot.knownEmpty = false;
@@ -732,7 +734,16 @@ export class AmbientSlots implements AmbientContext {
     return memory;
   }
 
-  /** What she knew last, also if a compaction dropped it and no read has confirmed it since. */
+  /**
+   * The model no longer holds what it was told, but it still has the conversation about it. So the
+   * next read is compared with that and says what moved or was cancelled.
+   */
+  #setAside(slot: Slot) {
+    const known = remembered.has(slot.source) && this.#known(slot);
+    if (known) slot.earlier = { ...known, inThisCall: true };
+  }
+
+  /** What she knew last, also if the model no longer holds it and no read has confirmed it since. */
   #known({ delivered, confirmedAtMs, scope, earlier }: Slot): AmbientMemory | undefined {
     const before = earlier?.inThisCall ? earlier : undefined;
     if (confirmedAtMs === undefined)
@@ -1152,7 +1163,7 @@ export class AmbientSlots implements AmbientContext {
     return { changed, removed };
   }
 
-  /** What moved on since the previous call or a compaction, unless another source has said it. */
+  /** What moved on since `earlier`, unless another source has said it. */
   #sinceEarlier({ source, earlier, delivered }: Slot, state: AmbientState, contents: Contents) {
     const lines: string[] = [];
     const changes: Change[] = [];

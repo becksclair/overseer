@@ -1337,6 +1337,68 @@ test("work she hands over hears of no calendar once it is not shared", async () 
   expect(await day.delegate("Is my class still on?")).not.toContain("device shares");
 });
 
+const lookedAgain = async (day: Awaited<ReturnType<typeof startDay>>, minutes: number) => {
+  setSystemTime(morning + minutes * 60_000);
+  await day.speak();
+  await day.settled();
+  return words(day.take());
+};
+
+describe.each(["new media", "Analysis"])("a plan she had told of, over %s", (what) => {
+  /** The connection goes, and `meanwhile` happens before the next one starts. */
+  const reopen = async (
+    day: Awaited<ReturnType<typeof startDay>>,
+    meanwhile: () => void = () => {},
+  ) => {
+    if (what === "Analysis") await day.connectCall("enter");
+    else await day.hangUp("media-recovery");
+    meanwhile();
+    // A phone's calendar is taken once a second.
+    await day.settled(1_000);
+    await day.connectCall(what === "Analysis" ? "exit" : "recovery");
+    await day.settled();
+  };
+  test.each([
+    ["is told as cancelled once the calendar can be read again", false],
+    ["is no news if it still stands", true],
+  ])("%s", async (_, stands) => {
+    const day = await startDay({ calendarShared: false });
+    await day.call();
+    await day.settled();
+    expect(day.given()).toContain("Lunch with Nora");
+    day.world.isGoogleAway = true;
+    await lookedAgain(day, 22);
+    await reopen(day);
+    expect(words(day.take())).not.toContain("Lunch with Nora");
+
+    day.world.isGoogleAway = false;
+    if (!stands) day.world.google = [];
+    const found = await lookedAgain(day, 28);
+    if (stands) {
+      expect(found).toMatch(/^- Wed 2:00.*Lunch with Nora$/mu);
+      expect(found).not.toMatch(/New:|may not know yet/u);
+    } else expect(found).toMatch(lunchCancelled);
+    expect(await lookedAgain(day, 34)).not.toContain("Lunch with Nora");
+  });
+
+  test("is told as cancelled if the calendar already says so at the start", async () => {
+    const day = await startDay();
+    await day.call();
+    await day.settled();
+    expect(day.given()).toContain("Lunch with Nora");
+    await reopen(day, () => {
+      setSystemTime(morning + 5 * 60_000);
+      day.world.google = [];
+      day.shareCalendar([]);
+    });
+    await day.speak();
+    await day.settled();
+    const told = words(day.take());
+    expect(told).toMatch(lunchCancelled);
+    expect(told.split("Lunch with Nora")).toHaveLength(2);
+  });
+});
+
 describe("the profile card", () => {
   test("a cached one opens the call while its refresh runs, and only its changes follow", async () => {
     const answer = Promise.withResolvers<OwnerCardRefresh>();

@@ -262,7 +262,11 @@ describe("private call context slots", () => {
     expect(take()).toBe("");
     slots.started(new Map(slots.states().map(({ source, items }) => [source, items])));
     flush();
-    expect(take()).toBe("");
+    // Its instructions list the eggs, and the conversation may still count on the milk.
+    const told = take();
+    expect(told).toContain("Changed since you were last told of it in this call:");
+    expect(told).toContain("- Done or removed: Milk");
+    expect(told).not.toMatch(/Eggs|Tea/u);
     expect(slots.snapshot().sources.groceries?.itemsDelivered).toBe(1);
   });
 
@@ -1090,6 +1094,46 @@ const until = (freshUntilMs: number, given: AmbientState): AmbientState => ({
 });
 
 const times = (text: string, words: string) => text.split(words).length - 1;
+
+/** Its session gives way to a new one, as with new media. */
+const restart = ({ slots }: ReturnType<typeof call>) => {
+  slots.hold();
+  slots.started(new Map(slots.states().map(({ source, items }) => [source, items])));
+};
+
+describe("what she knew before a new session of the same call", () => {
+  test("shows that a plan moved again that had moved since the last call", () => {
+    const first = call();
+    first.slots.update(google("14:00"));
+    first.flush();
+    const day = call({ earlier: first.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    const { slots, at, flush, take } = day;
+    slots.update(until(100, google("15:00")));
+    flush();
+    expect(take()).toContain("Changed to: 15:00: Lunch (was: 14:00: Lunch)");
+    at(200);
+    restart(day);
+    flush();
+    expect(take()).toBe("");
+    slots.update(until(300, google("14:00")));
+    flush();
+    expect(take()).toContain("Changed to: 14:00: Lunch (was: 15:00: Lunch)");
+  });
+
+  test("stays known over a second one that comes before the next read", () => {
+    const day = call();
+    const { slots, at, flush, take } = day;
+    slots.update(until(100, google("14:00")));
+    flush();
+    take();
+    at(200);
+    restart(day);
+    restart(day);
+    slots.update(until(300, google("14:00", false)));
+    flush();
+    expect(times(take(), "Cancelled or taken off the calendar: 16:00: Review")).toBe(1);
+  });
+});
 
 describe("what she knew before a compaction", () => {
   const review = "Cancelled or taken off the calendar: 16:00: Review";
