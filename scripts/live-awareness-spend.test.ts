@@ -5,6 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
+import { CANARY } from "./live-awareness-scenarios.ts";
 import { meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 const key = process.env.OPENAI_API_KEY;
@@ -206,7 +207,11 @@ test("a rehearsal is cut short once her own model's calls reach the limit", asyn
   const [folder] = await Array.fromAsync(
     new Bun.Glob("runs/*/typed/private").scan({ cwd: home, onlyFiles: false }),
   );
-  expect(await assessTyped(join(home, folder!))).toBe(2);
+  const own = join(home, folder!);
+  expect(await assessTyped(own)).toBe(2);
+  // A leak is one however the sitting ended.
+  await Bun.write(join(own, "typed.json"), JSON.stringify({ ...record, ledger: [CANARY] }));
+  expect(await assessTyped(own)).toBe(1);
 });
 
 test("the voices count towards the limit, and words under way at the cut are booked", async () => {
@@ -271,4 +276,8 @@ test("the voices count towards the limit, and words under way at the cut are boo
   await Bun.write(join(dirname(dirname(own)), "private", "daemon.log"), "");
   await Bun.write(join(own, "caller.json"), "[]");
   expect(await assess(own)).toBe(2);
+  // A leak is one however the call ended.
+  const record = await Bun.file(join(own, "call.json")).json();
+  await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended: [CANARY] }));
+  expect(await assess(own)).toBe(1);
 });
