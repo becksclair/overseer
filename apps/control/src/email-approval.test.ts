@@ -26,6 +26,7 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
+import { quotedLabel, withQuotedNames } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { workerResultText } from "./worker-results.ts";
 
@@ -1436,12 +1437,19 @@ for (const locale of ["en", "es-ES"] as const) {
             expect(connector).toContain('"Nora Lind"');
             expect(connector).toContain('"whatsapp-');
             expect(Buffer.byteLength(connector)).toBeLessThanOrEqual(500);
+            // The same in a script with more bytes to a character: only a plugin's name that is
+            // down to what can still be read costs the recipient's something.
+            const alexandra = "Александра Константинова";
+            const cyrillic = told({ ...about, plugin: "whatsapp-connector", to: alexandra }, toSay);
+            expect(Buffer.byteLength(cyrillic)).toBeLessThanOrEqual(500);
+            expect(cyrillic).toContain('"Алекса');
+            if (!cyrillic.includes(alexandra)) expect(cyrillic).toMatch(/"w[a-z]{0,7}-?…"/u);
             for (const sendsMessage of [true, false]) {
               const plugin = "connector-".repeat(30);
               const named = { plugin, tool: "send_".repeat(60), to: "Nora Lind", sendsMessage };
               const cut = told({ ...about, ...named }, toSay);
               expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(500);
-              expect(cut).toContain('"connector');
+              expect(cut).toContain('"connecto');
               expect(cut).toContain(sendsMessage ? '"Nora Lind"' : '"send_');
             }
           }
@@ -1450,3 +1458,31 @@ for (const locale of ["en", "es-ES"] as const) {
     }
   });
 }
+
+test("a very long name is cut without writing the note again and again", () => {
+  let written = 0;
+  const note = withQuotedNames(["whatsapp", "Nora Lind, ".repeat(2_000)], (plugin, to) => {
+    written += 1;
+    return `To ${to} through ${plugin}.`;
+  });
+  expect(note).toMatch(/^To "Nora Lind, .*…" through "whatsapp"\.$/u);
+  expect(Buffer.byteLength(note)).toBe(500);
+  expect(written).toBeLessThan(5);
+});
+
+test.each([
+  ["an accent of its own", "e\u0301"],
+  ["a family", "👨‍👩‍👧‍👦"],
+  ["a mark that is escaped", "«"],
+])("a name is never cut within a visible character: %s", (_what, character) => {
+  const label = quotedLabel(character).slice(1, -1);
+  // However much room there is, only whole ones are left before the mark of the cut.
+  for (let taken = 380; taken < 420; taken++) {
+    const note = withQuotedNames(
+      ["", character.repeat(100)],
+      (_plugin, to) => "-".repeat(taken) + to,
+    );
+    expect(Buffer.byteLength(note)).toBeLessThanOrEqual(500);
+    expect(note.slice(taken).replaceAll(label, "")).toBe('"…"');
+  }
+});

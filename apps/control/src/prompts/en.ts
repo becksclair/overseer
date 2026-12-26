@@ -104,29 +104,54 @@ export const quotedLabel = (text: string) =>
     (mark) => `\\u${mark.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 
+const CUT = "…";
+/** So many visible characters of a cut name still say what it is. */
+const READABLE = 8;
+const characters = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const labelBytes = (text: string) => Buffer.byteLength(quotedLabel(text));
+
+/** A name whole if its label fits, or else as many visible characters as do, marked as cut. */
+function cutName(name: string, room: number) {
+  if (labelBytes(name) <= room) return name;
+  let kept = "";
+  let left = room - labelBytes(CUT);
+  for (const { segment } of characters.segment(name)) {
+    left -= labelBytes(segment) - labelBytes("");
+    if (left < 0) break;
+    kept += segment;
+  }
+  return kept + CUT;
+}
+
+/** The room that a name takes when it is cut as far as it can still be read. */
+function readableBytes(name: string) {
+  let kept = "";
+  let count = 0;
+  for (const { segment } of characters.segment(name)) {
+    if (count++ === READABLE) return Math.min(labelBytes(kept + CUT), labelBytes(name));
+    kept += segment;
+  }
+  return labelBytes(name);
+}
+
 /**
- * A note around names from outside, quoted so that each stays a label in what she is told: a JSON
- * string, with the marks that look like its quotes escaped as well. Names that would not let the
- * note fit one append are cut and marked, so that nothing else in the note is what gets lost. The
- * longest gives way first: a long plugin name does not cost her who a message is for.
+ * A note around two names from outside, quoted so that each stays a label in what she is told: a
+ * JSON string, with the marks that look like its quotes escaped as well. `write` uses each at most
+ * once. Names that would not let the note fit one append are cut and marked, so that nothing else in
+ * the note is what gets lost. `lesser` gives way first, as far as it can still be read: a long plugin
+ * name does not cost her who a message is for.
  */
 export function withQuotedNames(
-  names: readonly string[],
-  write: (...quoted: string[]) => string,
+  [lesser, main]: readonly [lesser: string, main: string],
+  write: (lesser: string, main: string) => string,
 ): string {
-  const kept = names.map((name) => Array.from(name));
-  const quoted = names.map(quotedLabel);
-  let note = write(...quoted);
-  while (Buffer.byteLength(note) > APPEND_TOKENS && kept.some(({ length }) => length)) {
-    const sizes = quoted.map((label, index) =>
-      kept[index]!.length ? Buffer.byteLength(label) : 0,
-    );
-    const longest = sizes.indexOf(Math.max(...sizes));
-    kept[longest]!.pop();
-    quoted[longest] = quotedLabel(`${kept[longest]!.join("")}…`);
-    note = write(...quoted);
-  }
-  return note;
+  const note = write(quotedLabel(lesser), quotedLabel(main));
+  if (Buffer.byteLength(note) <= APPEND_TOKENS) return note;
+  const room = APPEND_TOKENS - Buffer.byteLength(write("", ""));
+  const mainRoom = Math.max(room - readableBytes(lesser), readableBytes(main));
+  const cutMain = cutName(main, Math.min(mainRoom, room - labelBytes(CUT)));
+  const cutLesser = cutName(lesser, room - labelBytes(cutMain));
+  return write(quotedLabel(cutLesser), quotedLabel(cutMain));
 }
 
 const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
