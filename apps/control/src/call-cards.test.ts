@@ -2051,7 +2051,8 @@ describe("after a Reset", () => {
       expect(toldAtStart(next)).not.toMatch(FERRY);
       // So does work that it hands over.
       expect(ledger.liveCallId(SESSION)).toBe(back.card()!.callId);
-      next.say("user", "Plant them on Sunday.");
+      // Words that today's date, which she is told as well, cannot say.
+      next.say("user", "Plant them by the gazebo.");
       next.say("assistant", "Before the ferry leaves, then.");
       await back.call("DELETE", { desktopAttemptId });
       await until(() => ended(back.card()));
@@ -2061,7 +2062,7 @@ describe("after a Reset", () => {
       const told = await nextCall(next);
       expect(told).toContain(NOTE);
       expect(told).not.toMatch(FERRY);
-      expect(told).not.toMatch(/tulips|Sunday/iu);
+      expect(told).not.toMatch(/tulips|gazebo/iu);
     } finally {
       await next.runtime.close();
       ledger.close();
