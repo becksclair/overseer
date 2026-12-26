@@ -30,6 +30,7 @@ export async function conversation({
   liveContext,
   t3Inspector,
   answer,
+  onError,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -52,6 +53,7 @@ export async function conversation({
   t3Inspector?: T3ReadOnlyInspector;
   /** Until then the provider does not answer a new call. */
   answer?: () => Promise<void> | undefined;
+  onError?: (error: unknown) => void;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -105,6 +107,7 @@ export async function conversation({
     openAiRealtime: gateway,
     operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
+    ...(onError && { onError }),
     ...(liveContext && { liveContextFixture: liveContext }),
     ...(t3Inspector && {
       t3Inspector,
