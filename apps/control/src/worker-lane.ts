@@ -114,6 +114,9 @@ const stopOfRun = (job: JobRow, runId: string) =>
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
 const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
+/** One that was stopped takes up its work again with that. */
+const maySteer = (job: JobRow) =>
+  job.thread_id !== null && (isOutstanding(job) || job.state === "stopped");
 /** Whether its run ends because somebody stopped it. */
 const isStopping = (job: JobRow, worker?: CodingWorkerState) =>
   job.state === "cancelling" ||
@@ -294,8 +297,8 @@ export function createCodingWorkerLane(options: {
     const current = await binding();
     if (!current) return fresh ? "stale" : "unconfirmed";
     if (current === "rejected" || !boundTo(job, current)) {
-      // A worker that never got its task has nothing to resolve.
-      if (job.state !== "launching") unreachable(job);
+      // A worker that never got its task has nothing to resolve, and neither has a stopped one.
+      if (isOutstanding(job)) unreachable(job);
       return fresh ? "stale" : "unknown";
     }
     if (!current.canSend) return fresh ? "stale" : "unconfirmed";
@@ -335,7 +338,7 @@ export function createCodingWorkerLane(options: {
       if (error instanceof StaleInstruction) return "stale";
       if (error instanceof CodingThreadChanged) {
         if (fresh) settleDelivery(database, thread, false);
-        if (job.state !== "launching") unreachable(job);
+        if (isOutstanding(job)) unreachable(job);
         return fresh ? "stale" : "unknown";
       }
       if (isAmbiguousWorkerFailure(error)) return "unconfirmed";
@@ -350,7 +353,12 @@ export function createCodingWorkerLane(options: {
     inOneTransaction(database, () => {
       settleDelivery(database, thread, outcome === "sent");
       // A Cancel during the send called this one unknown, and now its outcome is known after all.
-      update(job.job_id, { send_id: null, send_text: null, delivery_unknown: earlier });
+      update(job.job_id, {
+        send_id: null,
+        send_text: null,
+        delivery_unknown: earlier,
+        ...(outcome !== "sent" && job.state === "stopped" && { state: "stopped" }),
+      });
       if (outcome === "sent") awaitCodingEnd(database, { ...job, thread_id: job.thread_id! });
     });
     return outcome;
@@ -576,7 +584,7 @@ export function createCodingWorkerLane(options: {
               const current = await serial(async () => {
                 if (disposed || call.signal?.aborted || !isCurrentRun()) return;
                 const job = "jobId" in action.data.args ? owned(action.data.args.jobId) : undefined;
-                if (name !== "delegate_coding" && (!job?.thread_id || job.state !== "open")) return;
+                if (name !== "delegate_coding" && !(job && maySteer(job))) return;
                 const live = await binding();
                 if (
                   !live ||
@@ -733,7 +741,8 @@ export function createCodingWorkerLane(options: {
                 .query(
                   `SELECT job_id AS jobId, CASE state WHEN 'cancelling' THEN 'stopping' ELSE state END AS job
                    FROM coding_worker_jobs WHERE session_id = ? AND thread_generation = ?
-                     AND stock_full_access = 1 AND state IN ('open', 'cancelling')
+                     AND stock_full_access = 1 AND state IN ('open', 'cancelling', 'stopped')
+                     AND thread_id IS NOT NULL
                    ORDER BY created_at DESC`,
                 )
                 .all(expected.sessionId, expected.threadGeneration);
@@ -765,8 +774,21 @@ export function createCodingWorkerLane(options: {
           }
           case "coding_steer": {
             const input = schemas.coding_steer.safeParse(args);
-            const job = input.success && owned(input.data.jobId);
-            if (!input.success || !job || job.state !== "open") return denied("No such coding job");
+            let job = input.success && owned(input.data.jobId);
+            if (!input.success || !job || !maySteer(job)) return denied("No such coding job");
+            if (job.state !== "open" || job.stop_id !== null) {
+              // An interrupt that is still under way must not take this along.
+              if (job.state !== "stopped") await reconcile(job).catch(rethrowClosed);
+              const worker = await readBound(row(job.job_id)!, mayAct).catch(rethrowClosed);
+              if (!mayAct()) return denied("Tool binding is no longer active");
+              job = row(job.job_id)!;
+              if (isStopping(job, worker))
+                return denied(
+                  "This job is still being stopped. It can take this up once coding_status says that it has stopped",
+                );
+              if (!worker) return denied("The coding job cannot be reached in T3 Code now");
+              if (!worker.runId) return denied("This job never got its task, so start a new one");
+            }
             const previous = await deliver(job);
             if (previous !== "sent" && previous !== "refused")
               return denied("The previous instruction is not confirmed");

@@ -259,7 +259,7 @@ const CODING_END: Record<string, string> = {
   cancelled: "The coding job was cancelled in T3 Code.",
   rolled_back: "The coding job was rolled back.",
   [STOPPED_WITH_REQUEST]:
-    "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again there.",
+    "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again.",
   [MANUAL]:
     "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
 };

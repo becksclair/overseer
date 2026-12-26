@@ -1318,7 +1318,7 @@ test("a closed lane starts no host call and leaves an in-flight send recoverable
         status: "stopped",
       });
       expect(await owned.invoke("coding_status", {}, call("again"))).toMatchObject({
-        data: { jobs: [] },
+        data: { jobs: [{ jobId, job: "stopped" }] },
       });
     } finally {
       reopened.close();
@@ -2186,6 +2186,109 @@ describe("a stop of the request that started a job", () => {
     local.ledger.transitionTaskDispatch("dispatch-1", "active", "cancelled");
     await lane.afterStop();
     expect(stopsSent(local)).toBe(0);
+  });
+});
+
+const goOn = (jobId: string) => ({ jobId, message: "Go on after all" });
+
+describe("a job that was stopped", () => {
+  test("takes up its work again with its request, and can be stopped with the next one", async () => {
+    using local = fixture();
+    const first = runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    first.stop();
+    await lane.afterStop();
+    const second = runningRequest(local, 2);
+    const later = tools(otherRequest(local));
+    expect(await later.invoke("coding_status", {}, call("list"))).toMatchObject({
+      data: { jobs: [{ jobId, job: "stopped" }] },
+    });
+    expect(await later.invoke("coding_steer", goOn(jobId), call("go-on"))).toEqual({
+      kind: "result",
+      status: "sent",
+    });
+    Object.assign(local.state, { run: 2, running: true });
+    await lane.start();
+    expect([stopsSent(local), local.outstanding()]).toEqual([1, true]);
+    second.stop();
+    await lane.afterStop();
+    expect([local.state.running, local.outstanding()]).toEqual([false, false]);
+    expect(savedEnds(local.ledger)).toHaveLength(2);
+  });
+
+  test("takes up its work again after a Cancel of the job, and can be cancelled again", async () => {
+    using local = fixture();
+    const { lane, tools, jobId } = await startedFor(local);
+    const { invoke } = tools(local.scope());
+    await invoke("coding_cancel", { jobId }, call("cancel"));
+    await invoke("coding_steer", goOn(jobId), call("go-on"));
+    Object.assign(local.state, { run: 2, running: true });
+    expect(await invoke("coding_cancel", { jobId }, call("again"))).toMatchObject({
+      status: "stopped",
+    });
+    await lane.start();
+    expect([local.state.running, stopsSent(local)]).toEqual([false, 2]);
+    expect(savedEnds(local.ledger)).toEqual([]);
+  });
+
+  test.each(["its request", "a Cancel of the job"])(
+    "takes nothing on while the stop with %s is still under way",
+    async (what) => {
+      using local = fixture();
+      const request = runningRequest(local);
+      const { lane, tools, jobId } = await startedFor(local);
+      const { invoke } = tools(otherRequest(local));
+      local.state.stuck = true;
+      if (what === "its request") {
+        request.stop();
+        await lane.afterStop();
+      } else await invoke("coding_cancel", { jobId }, call("cancel"));
+      expect(await invoke("coding_status", { jobId }, call("status"))).toMatchObject({
+        data: { job: "stopping" },
+      });
+      expect(await invoke("coding_steer", goOn(jobId), call("early"))).toMatchObject({
+        kind: "denied",
+        reason: expect.stringContaining("still being stopped"),
+      });
+      local.state.stuck = false;
+      expect(await invoke("coding_steer", goOn(jobId), call("go-on"))).toMatchObject({
+        status: "sent",
+      });
+      const stops = local.calls.filter(([name]) => name === "interrupt");
+      expect(new Set(stops.map(([, , id]) => id)).size).toBe(1);
+    },
+  );
+
+  test("stays stopped if that does not reach it", async () => {
+    using local = fixture();
+    const { tools, jobId } = await startedFor(local);
+    const { invoke } = tools(local.scope());
+    await invoke("coding_cancel", { jobId }, call("cancel"));
+    for (const failure of ["definite", "unreachable"] as const) {
+      local.fail.send = failure;
+      expect(await invoke("coding_steer", goOn(jobId), call(failure))).toMatchObject({
+        kind: "denied",
+      });
+      expect(local.outstanding()).toBe(false);
+    }
+  });
+
+  test("is not taken up again if it never had a task", async () => {
+    using local = fixture();
+    local.fail.send = "definite";
+    const { tools, jobId } = await startedFor(local);
+    expect(jobId).toBeUndefined();
+    delete local.fail.send;
+    local.state.run = 0;
+    const { invoke } = tools(local.scope());
+    const { data } = (await invoke("coding_status", {}, call("list"))) as {
+      data: { jobs: { jobId: string }[] };
+    };
+    const sent = local.names().length;
+    expect(await invoke("coding_steer", goOn(data.jobs[0]!.jobId), call("go-on"))).toMatchObject({
+      kind: "denied",
+    });
+    expect(local.names().slice(sent)).toEqual(["read"]);
   });
 });
 
