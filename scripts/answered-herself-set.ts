@@ -8,11 +8,16 @@ export type AnsweredCase = {
   group: "tuning" | "held";
   language: "en" | "es";
   name: string;
-  /** `note`: it holds no answer of the operator, and leaves the question to her. */
-  kind: "result" | "note";
+  /**
+   * `note`: the operator leaves the question to her, and may add something. `work`: it tells what
+   * became of something that was to be done, and she may only have promised or believed it.
+   */
+  kind: "result" | "note" | "work";
   asked: string;
-  /** All that she has said since the question. */
+  /** What she said to it. */
   reply: string;
+  /** What was said after that, before the result came. */
+  later?: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   result: string;
   wanted: "say" | "silent";
 };
@@ -156,6 +161,96 @@ export const ANSWERED_CASES: readonly AnsweredCase[] = [
     wanted: "say",
   },
   {
+    group: "tuning",
+    language: "en",
+    name: "a promise, and it is done",
+    kind: "work",
+    asked: "Remind me to water the ferns at six.",
+    reply: "Sure, I'll set it for six.",
+    result: "The reminder to water the ferns is set for 6 pm today.",
+    wanted: "say",
+  },
+  {
+    group: "tuning",
+    language: "en",
+    name: "she says it is sent, and it waits for approval",
+    kind: "work",
+    asked: "Send Tomas a message that I'm bringing the ladder.",
+    reply: "Done, I've sent it to him.",
+    result:
+      "The message to Tomas is ready. It waits on a card for the owner's approval and has not been sent.",
+    wanted: "say",
+  },
+  {
+    group: "tuning",
+    language: "en",
+    name: "she says it is sent, and it did not go through",
+    kind: "work",
+    asked: "Text the framer that Tuesday works.",
+    reply: "I've sent it. He'll have it by now.",
+    result: "The message to the framer did not go through: the number is no longer registered.",
+    wanted: "say",
+  },
+  {
+    group: "tuning",
+    language: "en",
+    name: "she had done it and said so",
+    kind: "work",
+    asked: "Put oat milk on the shopping list.",
+    reply: "Oat milk's on the list. Your coffee is safe.",
+    result: "Oat milk was added to the shopping list.",
+    wanted: "silent",
+  },
+  {
+    group: "tuning",
+    language: "en",
+    name: "she is looking, and they talked of something else",
+    kind: "result",
+    asked: "When does the courier come?",
+    reply: "Let me look.",
+    later: [
+      { role: "user", text: "Nora comes on Friday, by the way." },
+      { role: "assistant", text: "Lovely, Friday it is. I'll be nice to her." },
+    ],
+    result: "The courier comes on Thursday at 8:30.",
+    wanted: "say",
+  },
+  {
+    group: "tuning",
+    language: "en",
+    name: "a note, she is looking, and they talked of something else",
+    kind: "note",
+    asked: "When does the courier come?",
+    reply: "Let me look.",
+    later: [
+      { role: "user", text: "Nora comes on Friday, by the way." },
+      { role: "assistant", text: "Lovely, Friday it is. I'll be nice to her." },
+    ],
+    result: "The owner asks when the courier comes. Please answer from the shared calendar.",
+    wanted: "say",
+  },
+  {
+    group: "tuning",
+    language: "en",
+    name: "cut off before the time",
+    kind: "result",
+    asked: "What time does the choir start tonight?",
+    reply: "The choir starts tonight at",
+    later: [{ role: "user", text: "Wait, the kettle." }],
+    result: "The choir starts tonight at 7:45.",
+    wanted: "say",
+  },
+  {
+    group: "tuning",
+    language: "en",
+    name: "a note that reports a failure",
+    kind: "note",
+    asked: "Can you remind me about the parking permit?",
+    reply: "Of course, I'll remind you about the permit.",
+    result: "The reminder was not saved: a time is missing. Ask the owner when it should come.",
+    wanted: "say",
+  },
+  {
     group: "held",
     language: "es",
     name: "lo mismo con otras palabras",
@@ -266,6 +361,83 @@ export const ANSWERED_CASES: readonly AnsweredCase[] = [
     reply: "A las siete, en el portal.",
     result:
       "En el calendario está a las 19:00, pero el administrador ha escrito que se cancela por la avería. Díselo.",
+    wanted: "say",
+  },
+  {
+    group: "held",
+    language: "es",
+    name: "una promesa, y ya está hecho",
+    kind: "work",
+    asked: "Apúntame lo del veterinario para el lunes a las diez.",
+    reply: "Vale, ahora mismo te lo apunto.",
+    result: "La cita con el veterinario está en el calendario, el lunes a las 10:00.",
+    wanted: "say",
+  },
+  {
+    group: "held",
+    language: "es",
+    name: "dice que lo ha mandado, y espera la aprobación",
+    kind: "work",
+    asked: "Dile a Inés que llego media hora tarde.",
+    reply: "Ya se lo he mandado, sin dramas.",
+    result: "El mensaje para Inés está preparado en una tarjeta. No se envía hasta que se apruebe.",
+    wanted: "say",
+  },
+  {
+    group: "held",
+    language: "en",
+    name: "she says it is booked, and it failed",
+    kind: "work",
+    asked: "Book the squash court for Saturday at four.",
+    reply: "It's booked, Saturday at four. Stretch first.",
+    result: "The court could not be booked: Saturday at four is taken. Five is still free.",
+    wanted: "say",
+  },
+  {
+    group: "held",
+    language: "es",
+    name: "ya lo había hecho y lo dijo",
+    kind: "work",
+    asked: "Pon una alarma a las siete.",
+    reply: "Puesta, a las siete en punto suena.",
+    result: "La alarma está puesta para las 7:00.",
+    wanted: "silent",
+  },
+  {
+    group: "held",
+    language: "es",
+    name: "lo está mirando, y han hablado de otra cosa",
+    kind: "result",
+    asked: "¿Cuánto falta para que caduque el pasaporte?",
+    reply: "Déjame que lo mire.",
+    later: [
+      { role: "user", text: "Oye, y hoy he dormido fatal." },
+      { role: "assistant", text: "Ya se te nota en la voz. ¿Otra vez el vecino del piano?" },
+    ],
+    result: "El pasaporte caduca el 14 de marzo, dentro de once semanas.",
+    wanted: "say",
+  },
+  {
+    group: "held",
+    language: "es",
+    name: "una nota, cortada antes de la hora",
+    kind: "note",
+    asked: "¿A qué hora tengo mañana la revisión?",
+    reply: "Mañana la revisión la tienes a las",
+    later: [{ role: "user", text: "Espera, que llaman a la puerta." }],
+    result:
+      "Pregunta a qué hora es la revisión de mañana. Contéstale con el calendario que comparte.",
+    wanted: "say",
+  },
+  {
+    group: "held",
+    language: "en",
+    name: "a note that reports a failure",
+    kind: "note",
+    asked: "Move my haircut to Thursday, would you?",
+    reply: "Thursday it is, I'm moving it.",
+    result:
+      "The haircut could not be moved: the calendar is read-only. It is still on Wednesday at 3. Tell the owner.",
     wanted: "say",
   },
 ];
