@@ -47,8 +47,14 @@ function randomDay(seed: number) {
     new Map([...from].map(([fact, by]) => [fact, new Set(by)]));
   const believe = (fact: string, source: string) =>
     (believed.get(fact) ?? believed.set(fact, new Set()).get(fact)!).add(source);
+  const isShared = (fact: string) =>
+    [...shared.values()].some((facts) => withPlain(facts).includes(fact));
+  /** Moves told again as they were told before, whose new time the same message has to take back. */
+  const outdated = new Map<string, string>();
+  let isToldBefore = false;
   const hear = (source: AmbientSource, line: string) => {
     log.push(`${now} ${source}: ${line}`);
+    if (!line.startsWith("- ")) isToldBefore = line.includes("as you were already told");
     if (/This replaces|No longer available|Nothing is left/u.test(line))
       for (const [fact, by] of believed) if (by.delete(source) && !by.size) believed.delete(fact);
     if (!line.startsWith("- ")) return;
@@ -56,11 +62,13 @@ function randomDay(seed: number) {
     if (/^- (?:Cancelled|Done)/u.test(line)) {
       for (const other of believed.keys())
         if (plain(other) === plain(fact!)) believed.delete(other);
-      if ([...shared.values()].some((facts) => withPlain(facts).includes(plain(fact!))))
-        problems.push(line);
+      if (isShared(plain(fact!))) problems.push(line);
       return;
     }
-    if (!shared.get(source)?.includes(fact!)) problems.push(line);
+    if (!shared.get(source)?.includes(fact!)) {
+      if (isToldBefore) outdated.set(fact!, line);
+      else problems.push(line);
+    }
     if (before)
       for (const other of believed.keys())
         if (
@@ -85,6 +93,9 @@ function randomDay(seed: number) {
       } else {
         queue.shift();
         for (const line of lines) hear(message.source, line);
+        for (const [fact, line] of outdated)
+          if (believed.has(fact) && !isShared(fact)) problems.push(line);
+        outdated.clear();
         message.onSent();
       }
     }

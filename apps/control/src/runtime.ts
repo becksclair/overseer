@@ -487,8 +487,10 @@ type ActiveTask = TaskDispatch & {
   isChat?: boolean;
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
-  /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
+  /** The owner's Cancel. Until it is saved as the end of the task, nothing more is sent for it. */
   cancelledBy?: string;
+  /** The owner was told that it could not be saved. */
+  isUnsavedCancelTold?: boolean;
   /**
    * What the operator accepted after the task's own prompt, in order. A refused retry cannot end a
    * different follow-up that it took in the meantime.
@@ -4173,27 +4175,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * No call can be told now, so what was left for the voice is the owner's to read. The row belongs
-   * to no task: it is kept out of memory, and must not take the task and the call's recap with it.
+   * What was left for the voice, for the owner to read. The row belongs to no task: it is kept out of
+   * memory, and must not take the task and the call's recap with it.
    */
+  const voiceNote = (sessionId: string, of: string, words: string): EventDraft => {
+    const turnId = noteTurnId(of);
+    return {
+      eventId: turnId,
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: { turnId, text: controlPrompts(sessionLocale(sessionId)).leftForCall(words) },
+    };
+  };
+
+  /** No call can be told now, so what was left for the voice is the owner's to read. */
   const showVoiceNote = (sessionId: string, of: string, words: string | undefined) => {
     const current = ledger.currentSessionConnection(sessionId);
-    const turnId = noteTurnId(of);
-    if (!words || !current || ledger.hasEvent(turnId)) return;
+    if (!words || !current || ledger.hasEvent(noteTurnId(of))) return;
     try {
       ledger.appendEvent(
         sessionId,
         current.connectionEpoch,
-        {
-          eventId: turnId,
-          source: "system",
-          ingestionPolicy: "exclude",
-          type: "AssistantTurnFinal",
-          payload: {
-            turnId,
-            text: controlPrompts(sessionLocale(sessionId)).leftForCall(words),
-          },
-        },
+        voiceNote(sessionId, of, words),
         service.publish,
       );
     } catch (error) {
@@ -4536,13 +4540,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (forVoice && !isCalledOff)
       event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
     if (terminalState) event = endForCaller(task, event);
-    const committed = ledger.appendTaskEvent(
-      task.commandId,
-      isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
-      terminalState,
-      service.publish,
-    );
-    if (isCalledOff) showVoiceNote(task.sessionId, committed.eventId, forVoice);
+    const draft = isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" as const } : event;
+    const save = (beside?: EventDraft) =>
+      ledger.appendTaskEvent(task.commandId, draft, terminalState, service.publish, beside);
+    let committed: EventEnvelope;
+    if (forVoice && isCalledOff)
+      try {
+        committed = save(voiceNote(task.sessionId, event.eventId, forVoice));
+      } catch (error) {
+        // The note must not keep the work from ending.
+        options.onError?.(error);
+        committed = save();
+      }
+    else committed = save();
     if (terminalState) {
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;
@@ -4571,6 +4581,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return committed;
   };
 
+  /** Saves that the owner's Cancel `commandId` ended the task, or tells them that it could not. */
+  const saveCancel = (task: ActiveTask, commandId: string) => {
+    try {
+      append(
+        task,
+        {
+          eventId: `cancelled:${commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
+        },
+        "cancelled",
+      );
+    } catch (error) {
+      if (!task.isUnsavedCancelTold)
+        service.reportCommandError(task.sessionId, commandId, {
+          code: "cancel_not_saved",
+          message:
+            "The work was stopped, but Overseer could not save that. It can still show as running.",
+        });
+      task.isUnsavedCancelTold = true;
+      throw error;
+    }
+  };
+
   /**
    * Ends the active task as cancelled, recorded under `commandId`. With `settle`, its interrupted
    * turn still holds the thread.
@@ -4579,17 +4615,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     effortChoicesInFlight.get(task.commandId)?.abort();
     noteCutOff(task, 0);
     void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
-    append(
-      task,
-      {
-        eventId: `cancelled:${commandId}`,
-        source: "operator",
-        ingestionPolicy: "eligible",
-        type: "TaskCancelled",
-        payload: {},
-      },
-      "cancelled",
-    );
+    saveCancel(task, commandId);
     slot.endTask(task, settle);
   };
 
@@ -5647,6 +5673,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const claimed: ActiveTask | null =
       pending.state === "queued" ? queueLedgerAccess(claim) : claim();
     if (!claimed) return;
+    // A Cancel that could not be saved as its end still means that it is never sent.
+    claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
@@ -5815,7 +5843,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       }
       if (operator && !result) {
-        if (!canStillSend(claimed, operator))
+        if (claimed.cancelledBy || !canStillSend(claimed, operator))
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {
           // Re-sample trust tier after async prep (effort choice / attachment fit) to eliminate TOCTOU.
@@ -6288,17 +6316,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const held =
       claimed.kind === "abort" ? queuedTask(claimed.sessionId, claimed.taskId) : undefined;
     if (held) {
-      append(
-        held,
-        {
-          eventId: `cancelled:${claimed.commandId}`,
-          source: "operator",
-          ingestionPolicy: "eligible",
-          type: "TaskCancelled",
-          payload: {},
-        },
-        "cancelled",
-      );
+      saveCancel(held, claimed.commandId);
       return "accepted";
     }
     const task = slot.task;
@@ -6312,6 +6330,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     }
     if (claimed.kind === "abort") {
+      task.cancelledBy ??= claimed.commandId;
       // The operator never got a task whose prompt is not sent yet, so it is cancelled here
       // without T3: there is nothing to interrupt, and no interrupt is left to stop the next
       // task. A claim still resolving the thread then finds the task ended and sends nothing.
@@ -6324,7 +6343,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // A prompt is on its way to the thread. An interrupt sent now could reach T3 first, find
       // no run, and leave the prompt to start one nobody tracks, so the Cancel waits for T3's
       // answer. A prompt T3 did not take then ends the task with no interrupt.
-      task.cancelledBy ??= claimed.commandId;
       if (slot.state === "sending") {
         void slot
           .afterSends()

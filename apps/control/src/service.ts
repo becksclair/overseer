@@ -2773,6 +2773,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       onError: options.onError,
     });
 
+  /** Tells the apps on a session what went wrong with a command that they were told is accepted. */
+  const reportCommandError = (
+    sessionId: string,
+    commandId: string,
+    error: { code: string; message: string },
+  ) => {
+    for (const [socket, data] of clients) {
+      if (data.sessionId !== sessionId || (socket as any).readyState !== 1) continue;
+      try {
+        (socket as any).send(JSON.stringify({ type: "error", commandId, error }));
+      } catch {
+        /* closed concurrently */
+      }
+    }
+  };
+
   const publish = (event: EventEnvelope) => {
     note("session.event", { session: event.sessionId, event });
     if (event.type === "SessionOwnerChanged") {
@@ -7142,6 +7158,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return ledger.appendEvent(sessionId, connectionEpoch, draft, publish);
     },
     publish,
+    reportCommandError,
     /** Whether an app has this conversation open now. */
     appConnected: (sessionId: string) =>
       [...clients.values()].some((data) => data.sessionId === sessionId),

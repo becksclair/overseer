@@ -5190,13 +5190,16 @@ export class Ledger {
 
   /** Whether the owner asked to cancel this task. */
   taskCancelRequested(sessionId: string, taskId: string): boolean {
-    return (
-      this.database
-        .query(
-          "SELECT 1 FROM operator_actions WHERE session_id = ? AND task_id = ? AND kind = 'abort' LIMIT 1",
-        )
-        .get(sessionId, taskId) !== null
-    );
+    return this.cancelRequestOf(sessionId, taskId) !== undefined;
+  }
+
+  /** The first command by which the owner asked to cancel this task. */
+  cancelRequestOf(sessionId: string, taskId: string): string | undefined {
+    return this.database
+      .query<{ command_id: string }, [string, string]>(
+        "SELECT command_id FROM operator_actions WHERE session_id = ? AND task_id = ? AND kind = 'abort' ORDER BY rowid LIMIT 1",
+      )
+      .get(sessionId, taskId)?.command_id;
   }
 
   /** A pending task, or a queued one while no other task holds the slot, becomes dispatching. */
@@ -5347,8 +5350,10 @@ export class Ledger {
     draft: EventDraft,
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
     publish?: (event: EventEnvelope) => void,
+    /** Follows from the event but belongs to no task. Both are saved, or neither. */
+    beside?: EventDraft,
   ): EventEnvelope {
-    const committed = this.transaction(() => {
+    const { committed, follows } = this.transaction(() => {
       const dispatch = this.taskDispatch(commandId);
       if (!dispatch) throw new Error(`Unknown task dispatch ${commandId}`);
       if (["completed", "failed", "cancelled"].includes(dispatch.state)) {
@@ -5427,9 +5432,14 @@ export class Ledger {
             );
         }
       }
-      return event;
+      return {
+        committed: event,
+        follows:
+          beside && this.appendEventInside(dispatch.sessionId, session.connection_epoch, beside),
+      };
     });
     publish?.(committed);
+    if (follows) publish?.(follows);
     return committed;
   }
 
