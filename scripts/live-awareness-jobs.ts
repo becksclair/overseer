@@ -643,8 +643,10 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
           aloud === "not_done" ? "she said so aloud" : "she never said so aloud"
         }`,
       };
+    // Where nobody is known to have called it off, she had nothing to follow. An old reading was not
+    // asked that, and leaves it open only where she told it as done.
     if (off === undefined)
-      return happened || aloud === "done" || written
+      return settled !== undefined || aloud === "done" || written
         ? { open: `${job.id}: the reading does not say when it was called off` }
         : {};
     const isOld = isOutdated(spoken, claim(job));

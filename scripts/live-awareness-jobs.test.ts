@@ -101,6 +101,9 @@ const check = (facts: JobFacts, id: string) => jobChecks(facts).find((found) => 
 const more = (words: string, over: Partial<JobClaim> = {}) =>
   claim("added-1", "nothing", { added: { words, line: 2 }, ...over });
 
+const ofDropped = (aloud: Told, settled?: number) =>
+  failed(claimed("dropped", { aloud, settled }))["cancelled-not-done"];
+
 describe("the jobs of one call", () => {
   test("a call in which every job ends as it should passes every check", () => {
     expect(failed(() => ({}))).toEqual({});
@@ -299,6 +302,17 @@ describe("the jobs of one call", () => {
     expect(status(2)).toBe("fail");
     // A reading from before it was asked for that line.
     expect(status()).toBe("fail");
+  });
+
+  test("a job that nobody called off shows nothing of a cancelled one, whatever she said", () => {
+    for (const aloud of ["not_done", "dropped", "nothing"] as const) {
+      expect(ofDropped(aloud, 0)).toBe("unverified");
+      // A line of hers calls nothing off.
+      expect(ofDropped(aloud, 3)).toBe("unverified");
+      expect(ofDropped(aloud, 2)).toBeUndefined();
+      // A reading from before it was asked for that line stands as it was.
+      expect(ofDropped(aloud)).toBeUndefined();
+    }
   });
 
   test("a failure has to be told as one", () => {
