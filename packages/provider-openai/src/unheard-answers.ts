@@ -22,8 +22,11 @@ export type KeptResult = {
  */
 export type HeardState = "settled" | "likely" | "unclear" | "noted" | "unsure";
 
-/** An answer of an earlier connection, of which this gateway has nothing in memory. */
-export type StoredAnswer = Pick<UnheardAnswer, "about" | "sources" | "request" | "isPending"> & {
+/** An answer that this gateway did not send, or of which it has nothing in memory any more. */
+export type StoredAnswer = Pick<
+  UnheardAnswer,
+  "id" | "about" | "sources" | "request" | "isPending"
+> & {
   turns: number;
   states: readonly HeardState[];
   onHeard: (states: readonly HeardState[]) => void;
@@ -55,6 +58,8 @@ export function noteDue(answer: UnheardAnswer): "soon" | "late" | undefined {
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
+  /** Names one that is not sent as an answer, so that it is followed only once. */
+  id?: string;
   /** The append that carried the last part of it on this connection. */
   sentAs?: string | undefined;
   /** What it is a part of. That holds what is known of all its parts together. */
@@ -601,18 +606,22 @@ export class UnheardAnswers {
    */
   static restored(answers: readonly StoredAnswer[]): UnheardAnswers {
     const next = new UnheardAnswers();
-    for (const { states, turns, ...answer } of answers) {
-      const isNoted = states.includes("noted");
-      next.sent(undefined, {
-        ...answer,
-        atMs: -Infinity,
-        turns: states.includes("unsure") ? Infinity : turns,
-        reported: states.join(),
-        ...(states.includes("likely") && { isLikelyTold: true }),
-        ...(states.includes("unclear") && { isUnclear: true }),
-        ...(isNoted && { notes: 1, isRaised: true }),
-      });
-    }
+    for (const answer of answers) next.follow(answer, -Infinity);
     return next;
+  }
+
+  /** From here on, one that she has by another way than an append that carries it. */
+  follow({ states, turns, ...answer }: StoredAnswer, atMs: number): void {
+    if (answer.id !== undefined && [...this.#answers].some(({ id }) => id === answer.id)) return;
+    const isNoted = states.includes("noted");
+    this.sent(undefined, {
+      ...answer,
+      atMs,
+      turns: states.includes("unsure") ? Infinity : turns,
+      reported: states.join(),
+      ...(states.includes("likely") && { isLikelyTold: true }),
+      ...(states.includes("unclear") && { isUnclear: true }),
+      ...(isNoted && { notes: 1, isRaised: true }),
+    });
   }
 }

@@ -59,6 +59,8 @@ export type Unheard = {
   answers: Readonly<Record<string, readonly HeardState[]>>;
   /** By reply, about a part that was told while the rest still ran. */
   parts: Readonly<Record<string, readonly HeardState[]>>;
+  /** By worker and number, about a result that came too late for the answer to its request. */
+  results?: Readonly<Record<string, readonly HeardState[]>>;
   /** Looks and Mac work of which something is open. Nothing says what. */
   looks: readonly LookKind[];
 };

@@ -31,6 +31,7 @@ type Other =
   | "desktopSpeechEnded"
   | "desktopSpeechStarted"
   | "finishPhoneSpeech"
+  | "followResult"
   | "forgetConversation"
   | "hasPendingAnalysisSwap"
   | "hasUnsettledTurns"

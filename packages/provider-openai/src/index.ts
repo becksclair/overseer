@@ -103,7 +103,7 @@ import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { withMarkedCodes, withSpokenCodes };
-export type { HeardState, LookKind };
+export type { HeardState, LookKind, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit };
 export {
   evaluateForkEligibility,
@@ -7963,6 +7963,23 @@ export class OpenAiLiveGateway {
     if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
     if (areas.length) call.ownerBriefingCovers = [...areas];
     else delete call.ownerBriefingCovers;
+  }
+
+  /**
+   * She has this among what she knows, and no answer that she was given holds it. It is followed
+   * like one of those, under its `id` once, until the owner has heard it.
+   */
+  followResult(
+    identity: { voiceSessionId: string; providerSessionId: string },
+    result: Omit<StoredAnswer, "turns">,
+  ): void {
+    const call = this.calls.get(identity.voiceSessionId);
+    if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
+    if (!this.opts.judgeHeard || !this.isOwnersCall(call)) return;
+    const { inputClockOrigin } = call;
+    const atMs = inputClockOrigin === undefined ? -Infinity : Date.now() - inputClockOrigin;
+    call.unheard.follow({ ...result, turns: 0 }, atMs);
+    this.awaitSilence(call);
   }
 
   /**

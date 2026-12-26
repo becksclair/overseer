@@ -2,6 +2,7 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
+import type { HeardState, StoredAnswer } from "@overseer/provider-openai";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -2194,6 +2195,10 @@ async function delegated(
     heard.push(`SAY ${JSON.stringify(input.output)}`);
     return give(input);
   };
+  const followed: Omit<StoredAnswer, "turns">[] = [];
+  Object.assign(realtime, {
+    followResult: (_call: object, result: (typeof followed)[number]) => followed.push(result),
+  });
   const call = await voiceTask(operator, {
     ledger,
     brainSubagents: coordinator,
@@ -2216,6 +2221,8 @@ async function delegated(
   return {
     call,
     heard,
+    /** What the call was told to follow until the owner has heard it. */
+    followed,
     realtime,
     operator,
     files,
@@ -2327,7 +2334,8 @@ describe("a result that the call is about to be given to say", () => {
     test.each(["is answered", "fails"])(
       "is interim no more once the request %s, also after a compaction",
       async (how) => {
-        const { call, files, use, answer, operator, places, last, line } = await searching();
+        const { call, files, use, answer, operator, places, last, line, followed } =
+          await searching();
         files[1]!(SHED);
         await until(() => places(SHED).length === 1);
         expect(last(SHED)).toContain("Interim");
@@ -2350,6 +2358,13 @@ describe("a result that the call is about to be given to say", () => {
           call.runtime.handleOpenAiContextCompacted(call.voiceCall);
           return isTold(NOTHING) && isTold(SHED);
         });
+        // The owner still has to hear what no answer held.
+        const open = new Set(followed.map(({ about }) => about));
+        expect([...open].toSorted()).toEqual(
+          how === "is answered"
+            ? []
+            : [NOTHING, SHED].map((words) => expect.stringContaining(words)).toReversed(),
+        );
       },
     );
 
@@ -2370,6 +2385,24 @@ describe("a result that the call is about to be given to say", () => {
         await until(() => line() >= 0 && last(SHED)?.includes("Interim") === false);
         expect(places(SHED).at(-1)!).toBeGreaterThan(line());
         expect(last(SHED)).toContain(`Looked and found nothing: ${SHED}`);
+        const { followed, call } = at;
+        const late = followed.find(({ about }) => about.includes(SHED))!;
+        expect(late).toMatchObject({
+          about: `Looked and found nothing: ${SHED}.`,
+          request: "Count the files and name the branch",
+          states: [],
+        });
+        expect(late.isPending!()).toBe(true);
+
+        // What is known of it is kept, and once they have heard it, it is followed no more.
+        const again = async (states: readonly HeardState[]) => {
+          late.onHeard(states);
+          followed.length = 0;
+          call.runtime.workerResultsChanged(SESSION);
+          return followed.filter(({ id }) => id === late.id).map((result) => result.states);
+        };
+        expect(await again(["noted"])).toEqual([["noted"]]);
+        expect(await again(["settled"])).toEqual([]);
       },
     );
 

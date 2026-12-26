@@ -982,6 +982,82 @@ test("of many open results the newest are judged first, and the others after the
   expect(c.asked.map(read)).toEqual([all.slice(2), all.slice(0, 2)]);
 });
 
+const late = (states: readonly HeardState[] = []) => {
+  const known: string[] = [];
+  let isPending = true;
+  const result = {
+    id: "helper/1",
+    about: TULIPS,
+    sources: [],
+    request: "Ask for tulips",
+    states,
+    isPending: () => isPending,
+    onHeard: (next: readonly HeardState[]) => void known.push(next.join()),
+  };
+  return { result, known, takeBack: () => (isPending = false) };
+};
+
+describe("a result that she only has among what she knows", () => {
+  const CALL = { voiceSessionId: "session", providerSessionId: "provider" };
+
+  test("is followed once, until they have heard it", async () => {
+    let verdictNow: HeardVerdict = "awaited";
+    const c = await call(() => verdictNow);
+    const { result, known } = late();
+    c.owner(0, 900, "Hello.");
+    await turnEnds();
+    c.gateway.followResult(CALL, result);
+    c.gateway.followResult(CALL, result);
+    c.owner(4_000, 5_000, "So.");
+    await turnEnds();
+    expect(c.asked.map(read)).toEqual([[TULIPS]]);
+    expect(c.notes()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+    verdictNow = "told";
+    c.owner(8_000, 9_000, "Good.");
+    await turnEnds();
+    expect(known).toEqual(["noted", "settled"]);
+  });
+
+  test("is brought up in a silence, though nobody speaks again", async () => {
+    const c = await call(() => "awaited");
+    c.owner(0, 900, "Hello.");
+    await turnEnds();
+    c.gateway.followResult(CALL, late().result);
+    await longSilence();
+    expect(c.cues()).toEqual([expect.stringContaining(TULIPS)]);
+  });
+
+  test("goes on as it stood, and ends once it is taken back", async () => {
+    const c = await call(() => "awaited");
+    const { result, takeBack } = late(["unclear", "noted"]);
+    c.gateway.followResult(CALL, result);
+    c.owner(4_000, 5_000, "So.");
+    await turnEnds();
+    expect(c.asked).toHaveLength(1);
+    takeBack();
+    c.owner(8_000, 9_000, "And?");
+    await longSilence();
+    expect(c.asked).toHaveLength(1);
+    expect([...c.notes(), ...c.lastNotes(), ...c.cues()]).toEqual([]);
+  });
+
+  test("is nothing for a caller or for another connection", async () => {
+    /** It comes in the middle of a turn, which would be noted at once. */
+    const comes = async (options: Parameters<typeof call>[1], identity = CALL) => {
+      const c = await call(() => "awaited", options);
+      c.owner(4_000, 5_000, "So ");
+      await Bun.sleep(500);
+      c.gateway.followResult(identity, late().result);
+      c.owner(5_700, 6_500, "it is.");
+      await longSilence();
+      return [...c.contents("thinking"), ...c.contents("commentary")].join().includes(TULIPS);
+    };
+    expect(await comes({})).toBe(true);
+    expect(await comes({ isExternalPhoneSession: () => true, channel: "phone_call" })).toBe(false);
+    expect(await comes({}, { ...CALL, providerSessionId: "other" })).toBe(false);
+  });
+});
+
 test("the parts of a result are judged in the same turn, also if there are many", async () => {
   const c = await call(() => "awaited");
   const all = Array.from({ length: 4 }, (_, shop) =>

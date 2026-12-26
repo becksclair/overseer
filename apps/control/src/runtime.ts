@@ -219,6 +219,7 @@ import type {
   NarrationJudge,
   ReplyJudge,
   StillUnheard,
+  StoredAnswer,
   DesktopHostLabel,
   DesktopHostScope,
   DesktopPhrase,
@@ -333,6 +334,7 @@ import {
   snapshotSources,
   tellsOutsideRecap,
   hiddenReplies,
+  isHelperOfCall,
   isHiddenTask,
   untitledTasks,
   askedSources,
@@ -350,7 +352,12 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
-import { type ResultItem, workerResultState } from "./worker-results.ts";
+import {
+  type ResultItem,
+  workerAnswer,
+  type WorkerResult,
+  workerResultState,
+} from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
@@ -1070,6 +1077,7 @@ export type OperatorRuntimeOptions = Omit<
     forgetConversation?(voiceSessionId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
+    followResult?(call: CallIdentity, result: Omit<StoredAnswer, "turns">): void;
     /** What the voice said last in private on the call, with the turn that came first after it. */
     lastHiddenReply?(
       voiceSessionId: string,
@@ -12439,7 +12447,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const items of included.values()) noteFading(connection, items);
     const { ambient } = connection;
     ambient?.slots.started(included, speaking);
-    if (ambient) pruneAmbient(ambient);
+    if (ambient) {
+      pruneAmbient(ambient);
+      noteWorkerResults(ambient);
+    }
     // The startup context has the time, but not how long is left until each plan.
     if (ambient && androidCallIntents.get(ambient.sessionId)?.calendar) ambient.clockAtMs = 0;
     publishCoverage(connection);
@@ -12485,9 +12496,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const endOf = (asked: string) => {
       const latest = ledger.taskOutcome(sessionId, asked);
       if (!latest || latest.terminalEventSequence === null) return;
-      const state = ledger.taskDispatchForCommand(latest.commandId)?.state;
-      return { state, at: ledger.eventTime(sessionId, latest.terminalEventSequence) };
+      const { state, instruction } = ledger.taskDispatchForCommand(latest.commandId) ?? {};
+      return { state, instruction, at: ledger.eventTime(sessionId, latest.terminalEventSequence) };
     };
+    const unanswered: { result: WorkerResult; request: string | undefined }[] = [];
     const leftOut = (ambient.leftOut ??= new Set());
     const known = {
       isWorkedOn: (asked: string) => slot.task?.taskId === asked || owedTasks.includes(asked),
@@ -12508,6 +12520,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ({ key, isInterim }) => key === result.handle && isInterim,
         );
         if (wasInterim && !isAnswered) leftOut.add(id);
+        if (end && !isAnswered) unanswered.push({ result, request: end.instruction });
         return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
       });
     const onTheirWay = new Set<string>();
@@ -12522,6 +12535,49 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     ambient.results = state.items;
     slots.update(state);
+    if (call)
+      followResults(
+        ambient,
+        call,
+        unanswered.filter(({ result }) => !onTheirWay.has(result.handle)),
+      );
+  }
+
+  /** What no answer on this call holds is followed by itself until the owner has heard it. */
+  function followResults(
+    { sessionId, locale }: CallAmbient,
+    connection: OpenAiConnection,
+    unanswered: readonly { result: WorkerResult; request: string | undefined }[],
+  ) {
+    if (!canPeekContext(sessionId)) return;
+    const callId = callIdForUsage(connection);
+    const { providerSessionId } = connection;
+    try {
+      const known = callRecords.unheard(sessionId, callId);
+      if (!known) return;
+      for (const { result, request } of unanswered) {
+        const { handle, number, sources } = result;
+        const about = workerAnswer(result, locale);
+        const id = `${handle}/${number}`;
+        const states = known.results?.[id] ?? [];
+        if (!about || states.includes("settled")) continue;
+        // One that was asked for before this call is not awaited on it.
+        if (!isHelperOfCall(ledger.database, sessionId, handle, callId)) continue;
+        // A correction takes its place, and nothing is told of it once access has ended.
+        const isPending = () =>
+          openAiConnections
+            .get(sessionId)
+            ?.ambient?.results?.some((now) => now.key === handle && now.number === number) ?? true;
+        const onHeard = (next: readonly HeardState[]) =>
+          keepUnheard(sessionId, providerSessionId, { results: { [id]: next } });
+        options.openAiRealtime?.followResult?.(
+          { voiceSessionId: sessionId, providerSessionId },
+          { id, about, sources, request, states, isPending, onHeard },
+        );
+      }
+    } catch (error) {
+      options.onError?.(error);
+    }
   }
 
   /** What this request waited for is no longer about to be said, so the call may know it. */

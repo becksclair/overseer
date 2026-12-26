@@ -932,6 +932,21 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
 
+/** What a result says to the owner, without how it came about. Nothing if it has no answer. */
+export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): string | undefined {
+  const w = words[locale];
+  const { outcome, decision = "", uncertain, supersededBy, error, isHidden } = result;
+  if (isHidden || outcome === "unfiled" || outcome === "cancelled") return;
+  if (outcome === "failed") return `${w.failed}${error ? sentence(error) : ""}`.trim();
+  return [
+    supersededBy && w.superseded(supersededBy),
+    w[outcome] + sentence(decision),
+    uncertain && w.uncertain + sentence(uncertain),
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 /**
  * A result for a model that may not repeat what a camera or a screen showed. Whether something was
  * sent stays known, but not to whom, because the worker chose those words.
