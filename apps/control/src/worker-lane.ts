@@ -410,6 +410,8 @@ export function createCodingWorkerLane(options: {
       consent?: CodingConsent,
       /** What a call without an approved card needs too. */
       mayActAlone = isCurrentRun,
+      /** Whether Overseer asks for the rest of the request, which may repeat what was started. */
+      isFollowUp = () => false,
     ): OperatorToolBinding | undefined {
       if (!offered) return;
       if (
@@ -427,6 +429,7 @@ export function createCodingWorkerLane(options: {
       // sessions can still use the host while the owner is reading a card.
       const review = serialQueue();
       let firstAction = true;
+      let hasStartedJob = false;
       const owned = (jobId: string) => {
         const job = row(jobId);
         return job?.session_id === expected.sessionId &&
@@ -440,7 +443,8 @@ export function createCodingWorkerLane(options: {
           const sources = call.untrustedSources;
           try {
             if (name === "coding_status") return await serial(() => run(name, args, call));
-            if (!sources?.length) {
+            const isSecondJob = name === "delegate_coding" && hasStartedJob && isFollowUp();
+            if (!sources?.length && !isSecondJob) {
               firstAction = false;
               return await serial(() => run(name, args, call));
             }
@@ -474,14 +478,20 @@ export function createCodingWorkerLane(options: {
               });
               if (!current) return denied("Coding action was not authorized");
               if (typeof current === "string") return { kind: "result", status: current };
-              const mayClassify = firstAction;
+              const mayClassify = firstAction && !isSecondJob;
               firstAction = false;
               const given = await consent(action.data, current, {
-                sources,
+                sources: sources ?? [],
                 mayClassify,
+                isSecondJob,
                 signal: call.signal,
               });
-              if (!given) return denied("Coding action was not authorized");
+              if (!given)
+                return denied(
+                  isSecondJob
+                    ? "This request already started a coding job, and the owner did not approve a second one"
+                    : "Coding action was not authorized",
+                );
               // Use the parsed snapshot that was shown, never a caller's mutable argument object.
               return await serial(() => run(name, action.data.args, call, given === "approved"));
             });
@@ -588,6 +598,7 @@ export function createCodingWorkerLane(options: {
                   : "Tool binding is no longer active",
               );
             }
+            hasStartedJob = true;
             return {
               kind: "result",
               jobId,

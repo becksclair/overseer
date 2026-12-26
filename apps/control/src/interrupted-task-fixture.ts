@@ -56,6 +56,7 @@ export async function runningTask({
   refuses,
   answered,
   beforeFirst,
+  losesTools,
   options,
 }: {
   first?: string;
@@ -66,6 +67,8 @@ export async function runningTask({
   refuses?: (text: string) => boolean;
   answered?: () => unknown;
   beforeFirst?: (ledger: Ledger) => unknown;
+  /** A follow-up gets no tools, as after a restart of the daemon. */
+  losesTools?: boolean;
   options?: Partial<OperatorRuntimeOptions>;
 } = {}) {
   const parts = await daemonParts(() => ({ kind: "admin" }));
@@ -81,7 +84,11 @@ export async function runningTask({
         if (isAddition) await sendAddition?.(action.text, context);
         if (isAddition && refuses?.(action.text))
           return { kind: "rejected", commandId: action.commandId, reason: "not now" };
-        const result = await dispatch(action, context);
+        const isFollowUp = action.kind === "prompt" && action.delivery === "queue";
+        const result = await dispatch(
+          action,
+          losesTools && isFollowUp ? { ...context, tools: undefined } : context,
+        );
         if (isAddition) await answered?.();
         return result;
       };

@@ -2335,7 +2335,8 @@ class BrainOperator implements OperatorContract {
           action.delivery === "steer" &&
           this.#piRun &&
           !this.#attachments &&
-          // A toolless send-back must finish without taking the new request.
+          // A run without tools, such as a send-back after a restart, must finish without taking the
+          // new request.
           (!voiceSteerTools || this.#agent.state.tools.length > 0)
         ) {
           // From here on the run's answers may draw on this prompt.

@@ -43,6 +43,7 @@ export type CompletionsEnding = {
   finishReason?: "stop" | "length" | "tool_calls";
   toolCall?: string | string[];
   toolArguments?: string;
+  toolCallId?: string;
 };
 
 export function startCompletionsFixture() {
@@ -113,11 +114,11 @@ export function startCompletionsFixture() {
       // A held answer waits, with nothing sent, until it is released or the fixture stops.
       if (held) await held.promise;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
-      const { usage, finishReason, toolCall } = ending;
+      const { usage, finishReason, toolCall, toolCallId = "call_fixture" } = ending;
       const call = toolCall && {
         tool_calls: [toolCall].flat().map((name, index) => ({
           index,
-          id: index ? `call_fixture_${index}` : "call_fixture",
+          id: index ? `${toolCallId}_${index}` : toolCallId,
           type: "function",
           function: { name, arguments: ending.toolArguments ?? "{}" },
         })),

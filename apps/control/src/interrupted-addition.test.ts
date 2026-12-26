@@ -708,6 +708,26 @@ test("an addition that fails after a voice Cancel is not announced", async () =>
   }
 });
 
+test("an addition joins a retry, which has the tools of the request, and gets its answer there", async () => {
+  const running = await runningTask({ first: "(no reply)" });
+  const { ledger, fixture } = running;
+  try {
+    await running.add();
+    await running.add(SECOND);
+    fixture.resume();
+    await until(() => endings(ledger).length > 0);
+    const [retry, joined] = fixture.requests.slice(1);
+    expect(JSON.stringify(retry)).not.toContain(ADDITION);
+    expect(JSON.stringify(joined)).toContain(ADDITION);
+    expect(joined!.lastUserText).toBe(SECOND);
+    const { summary } = endings(ledger)[0]!.payload as { summary: string };
+    expect(summary).toEndWith(`Echo: ${SECOND}`);
+    expect(ledger.delegationSteers().map(({ state }) => state)).toEqual(["completed", "completed"]);
+  } finally {
+    await running.close();
+  }
+});
+
 describe("an addition that the Brain cannot save", () => {
   test("leaves the finished task to end, although its reply was not judged yet", async () => {
     const asked: string[][] = [];
@@ -747,7 +767,7 @@ describe("an addition that the Brain cannot save", () => {
   test.each([false, true])(
     "after it was accepted is reported with the answer to the next one (after a restart: %p)",
     async (isRestarted) => {
-      const running = await runningTask({ first: "(no reply)" });
+      const running = await runningTask({ first: "(no reply)", losesTools: true });
       const { ledger, directory, fixture, owner } = running;
       let path: string;
       try {

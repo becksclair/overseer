@@ -796,7 +796,7 @@ export async function createPluginSubagentRuntime(
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             let cameTo: Promise<void> | undefined;
-            const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
+            const authorize: PortableMcpCallAuthorization | undefined = options.authorize
               ? async (invocation) => {
                   const asks = invocation.decision === "require_approval";
                   if (asks) resumeClock ??= clock.hold();
@@ -859,6 +859,8 @@ export async function createPluginSubagentRuntime(
                   return approved;
                 }
               : undefined;
+            const wrappedAuthorize =
+              authorize && Object.assign(authorize, { mayRepeat: options.authorize?.mayRepeat });
 
             let outcome;
             try {

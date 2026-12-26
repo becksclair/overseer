@@ -441,6 +441,15 @@ type ActiveTask = TaskDispatch & {
   foregroundToolsClosed?: boolean;
   /** The original live call's binding, including its approval state and phone access ceiling. */
   voiceTools?: OperatorToolBinding;
+  /**
+   * What the request itself was given, for the follow-up that finishes it. A restart of the daemon
+   * leaves none.
+   */
+  requestTools?: { binding: OperatorToolBinding; trustTier: TrustTier };
+  /** How many of its tool calls are under way. */
+  openToolCalls?: number;
+  /** The run is a follow-up of Overseer's own, and the owner has added nothing to it. */
+  isSentBack?: boolean;
   /** The latest step the operator described, and when it began. */
   step?: { text: string; at: number };
   /** The operator's reply so far. */
@@ -663,6 +672,7 @@ function formatWhatsAppUnreadBrief(
 /**
  * Sent to the operator, on the same thread, when an attempt fails or a reply leaves part of the
  * request out. They never repeat the request: work that already happened must not happen twice.
+ * The run has the tools of the request, and those that act know what it already did with them.
  */
 const SEND_BACK = {
   retry: {
@@ -1470,6 +1480,8 @@ async function delivered(status: AcknowledgementFailed["status"], tell: () => Pr
 /** What a private call knows and what it takes to read it again. */
 type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
+  /** The results of background workers as she last got them. */
+  results?: readonly AmbientItem[];
   /** When she was last told the time. */
   clockAtMs: number;
   /** When the sources that cannot announce every change were last asked. */
@@ -3733,7 +3745,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
+  /** Gives the call the outcome of a task to say. After that, nothing about it is held back. */
   const deliverTerminalCallback = async (event: EventEnvelope): Promise<void> => {
+    try {
+      await handOverTerminal(event);
+    } finally {
+      if (event.taskId && !closing) {
+        const state = ledger.delegationForTask(event.sessionId, event.taskId)?.callbackState;
+        // Until then the call has yet to be given it, as while she is in standby.
+        if (!state || state === "sent" || state === "indeterminate")
+          releaseWorkerResults(event.sessionId, event.taskId);
+      }
+    }
+  };
+
+  const handOverTerminal = async (event: EventEnvelope): Promise<void> => {
     if (!event.taskId) return;
     if (
       event.type !== "TaskCompleted" &&
@@ -5114,6 +5140,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     currentPhoneTrust,
                     {
                       voiceSteer: () => claimed.additions?.length ?? 0,
+                      isFollowUp: () => claimed.isSentBack === true,
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -5169,6 +5196,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 foregroundTools?.isCurrent
               )
                 claimed.voiceTools = binding;
+              if (driverOf(operator.target) === "brain" && binding && canPromptAgain(claimed))
+                claimed.requestTools = { binding, trustTier: currentTrustTier };
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
               const sent = cued.kind === "prompt" ? cued : undefined;
               recordTold(claimed, driverOf(operator.target), [
@@ -5236,9 +5265,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     get tools() {
       return binding.tools;
     },
-    invoke(name, args, call) {
+    async invoke(name, args, call) {
       recordTaskSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
-      return binding.invoke(name, args, call);
+      // It works on instead of answering, so what its last step found is not said yet.
+      if (!task.openToolCalls) releaseWorkerResults(task.sessionId, task.taskId);
+      task.openToolCalls = (task.openToolCalls ?? 0) + 1;
+      try {
+        return await binding.invoke(name, args, call);
+      } finally {
+        task.openToolCalls -= 1;
+      }
     },
   });
 
@@ -5608,13 +5644,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): Promise<OperatorResult> => {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
-    const voiceSteerTools = action.delivery === "steer" ? task.voiceTools : undefined;
+    const isSteer = action.delivery === "steer";
+    const followupTrustTier = sessionTrustTier(task.sessionId);
+    // They stay the request's own, so they end where its rights end, and know what it already did.
+    const tools = isSteer
+      ? task.voiceTools
+      : task.requestTools?.trustTier === followupTrustTier
+        ? task.requestTools.binding
+        : undefined;
     let news: ReturnType<typeof newsForOperator>;
-    if (!voiceSteerTools) task.foregroundToolsClosed = true;
+    if (!isSteer || !tools) task.foregroundToolsClosed = true;
     try {
       let result: OperatorResult;
       try {
-        const followupTrustTier = sessionTrustTier(task.sessionId);
         if (followupTrustTier === "external_phone" && driverOf(operator.target) !== "brain") {
           result = {
             kind: "rejected",
@@ -5634,8 +5676,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               driverOf(operator.target) === "brain" && {
                 background: () => (news = newsForOperator(task.sessionId, true)),
               }),
-            ...(voiceSteerTools && { voiceSteerTools }),
-            ...(voiceSteerTools &&
+            ...(tools && (isSteer ? { voiceSteerTools: tools } : { tools })),
+            ...(tools &&
+              !task.requiredLookup &&
               followupTrustTier === "owner" && {
                 standingInstructions: () => ownerRules(task.sessionId),
               }),
@@ -5665,12 +5708,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           type: "TaskProgress",
           payload: { message: safeFailure(result) },
         });
+        // Nobody knows whether an answer comes.
+        releaseWorkerResults(task.sessionId, task.taskId);
       } else {
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
           news?.accepted(action.commandId);
           (task.acceptedFollowups ??= []).push(action.commandId);
-          if (voiceSteerTools) task.foregroundToolsClosed = false;
+          task.isSentBack = !isSteer;
+          if (tools) task.foregroundToolsClosed = false;
         }
       }
       return result;
@@ -9296,7 +9342,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       const operator = await operatorForSession(task);
       // A voice addition can start sending while we resolve the operator. If accepted,
-      // it owns the next result. A queued send-back would close its tools and mask that result.
+      // it owns the next result. A send-back queued behind it would mask that result.
       if (task.voiceTools) {
         while (slot.state === "sending" && isActive(task)) await slot.afterSends();
         if (task.acceptedFollowups?.at(-1) !== previousFollowup) return true;
@@ -9549,7 +9595,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const eventId = `t3:${event.eventId}:${event.kind}`;
     const alreadyRecorded = ledger.hasEvent(eventId);
     const terminal = isEnding(event);
-    if (terminal && !alreadyRecorded && !task.voiceTools) task.foregroundToolsClosed = true;
+    if (terminal && !alreadyRecorded && !task.requestTools) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
     // Pi may finish while checking a steer's credentials, or before consuming it. Which part ended
@@ -9589,7 +9635,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     // Only the Cancel under way can say how work of unknown outcome ended.
     if (task.state === "indeterminate" && !slot.abortInFlight(task.commandId)) return;
-    if (terminal && !alreadyRecorded && task.voiceTools) task.foregroundToolsClosed = true;
+    if (terminal && !alreadyRecorded && task.requestTools) task.foregroundToolsClosed = true;
     if (event.kind === "display") {
       for (const source of event.assets)
         if (source.type === "path" && source.generated)
@@ -10963,22 +11009,43 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   }
 
-  /** Results of background workers. Only what changed since the last look reaches her. */
-  function noteWorkerResults({ sessionId, locale, slots }: CallAmbient) {
+  /**
+   * Results of background workers. Only what changed since the last look reaches her. A result that
+   * the call is about to be given to say waits for that, or she would tell it twice.
+   */
+  function noteWorkerResults(ambient: CallAmbient) {
+    const { sessionId, locale, slots } = ambient;
     const workers = options.brainSubagents;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!workers || !generation) return;
     // A call that is still being set up has asked for nothing.
     const connection = openAiConnections.get(sessionId);
+    const call = connection?.ambient === ambient ? connection : undefined;
     const results = workers.workerResults(sessionId, generation, {
-      callId: connection?.ambient?.slots === slots ? callIdForUsage(connection) : undefined,
+      callId: call && callIdForUsage(call),
     });
-    slots.update(
-      workerResultState(results, {
-        locale,
-        ...(results && { isCurrent: () => canPeekContext(sessionId) }),
-      }),
-    );
+    const onTheirWay = new Set<string>();
+    if (call)
+      for (const owed of ledger.tasksOwedTo({
+        sessionId,
+        providerSessionId: call.providerSessionId,
+      }))
+        for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
+    const state = workerResultState(results, {
+      locale,
+      onTheirWay,
+      told: ambient.results,
+      ...(results && { isCurrent: () => canPeekContext(sessionId) }),
+    });
+    ambient.results = state.items;
+    slots.update(state);
+  }
+
+  /** What this request waited for is no longer about to be said, so the call may know it. */
+  function releaseWorkerResults(sessionId: string, requestId: string) {
+    if (!options.brainSubagents?.goesOn(requestId)) return;
+    const ambient = openAiConnections.get(sessionId)?.ambient;
+    if (ambient && !closing) noteWorkerResults(ambient);
   }
 
   /** A phone or iPad shares its calendar for the call it is on. */

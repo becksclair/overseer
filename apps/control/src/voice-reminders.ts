@@ -63,11 +63,18 @@ const refused = (reason: string) => ({
   reason: `Nothing was saved. ${reason}`,
 });
 
-/** Saves the reminder, or says why not. A repeat of the same request saves nothing new. */
+/** A reminder as the request that saved it was told. */
+export type SavedReminder = { title: string; due: string };
+
+/**
+ * Saves the reminder, or says why not. A repeat of the same request saves nothing new. `earlier` is
+ * what the request saved before Overseer asked for the rest of it.
+ */
 export function saveReminder(
   reminders: Pick<ReminderClock, "list" | "saveOnce" | "now">,
   args: unknown,
   requestId: string,
+  earlier: readonly SavedReminder[] = [],
 ):
   | { kind: "denied"; reason: string }
   | { saved: true; title: string; due: string; minutesFromNow: number; zone: string } {
@@ -85,6 +92,15 @@ export function saveReminder(
       "Look for the one they have in list_reminders and use change_reminder. If it is not there, " +
         "save it as 'new'.",
     );
+  // It may come back in other words, or as "in an hour" counted from now, and would ring twice.
+  if (earlier.length && asksFor !== "another")
+    return {
+      kind: "denied",
+      reason:
+        "Nothing more was saved. This request already saved " +
+        `${earlier.map((one) => `"${one.title}" for ${one.due}`).join(" and ")}. If the owner ` +
+        "asked for one more than that, save it as 'another'.",
+    };
   const runAt = Date.parse(dueAt);
   const fault = offsetFault(dueAt, timezone);
   if (fault) return refused(fault);

@@ -485,7 +485,7 @@ function authorizeWorker(
   live: () => LiveSubagent | undefined,
   spawnedWith: PortableMcpCallAuthorization | undefined,
 ): PortableMcpCallAuthorization {
-  return async (invocation) => {
+  const authorize: PortableMcpCallAuthorization = async (invocation) => {
     const worker = live();
     const delegate = worker?.currentAuthorize ?? spawnedWith;
     if (!delegate) return invocation.decision === "allow";
@@ -497,6 +497,10 @@ function authorizeWorker(
       worker.awaitingApproval -= 1;
     }
   };
+  return Object.assign(authorize, {
+    mayRepeat: (call: Parameters<NonNullable<typeof authorize.mayRepeat>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.mayRepeat?.(call) === true,
+  });
 }
 
 /**
@@ -507,6 +511,8 @@ function authorizeWorker(
 export class BrainSubagentCoordinator {
   readonly #options: BrainSubagentCoordinatorOptions;
   readonly #live = new Map<string, LiveSubagent>();
+  /** By request, the workers that its latest tool calls waited for. */
+  readonly #awaited = new Map<string, ReadonlySet<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
@@ -761,6 +767,26 @@ export class BrainSubagentCoordinator {
   /** What a tool result draws on that repeats what these workers found. */
   #labels(records: readonly Pick<BrainSubagentRecord, "agentId">[]): Sources {
     return joinSources(records.map(({ agentId }) => this.#options.store.sourcesOf(agentId)));
+  }
+
+  /** A tool call of this request returns only once these workers are done, or it is cut short. */
+  #waitsFor(taskId: string | undefined, agentIds: readonly string[]) {
+    if (taskId)
+      this.#awaited.set(taskId, new Set([...(this.#awaited.get(taskId) ?? []), ...agentIds]));
+  }
+
+  /**
+   * The workers whose results this request was just given, so that its answer is about to carry
+   * them. None while it still waits for one of them, which can take as long as an approval card.
+   */
+  awaited(taskId: string): ReadonlySet<string> {
+    const agentIds = this.#awaited.get(taskId) ?? new Set();
+    return [...agentIds].some((id) => this.#live.get(id)?.activeRun) ? new Set() : agentIds;
+  }
+
+  /** The request does something else first, or is over. Returns whether it had waited for any. */
+  goesOn(taskId: string): boolean {
+    return this.#awaited.delete(taskId);
   }
 
   #notifyChanged(voiceSessionId: string): void {
@@ -1419,6 +1445,7 @@ export class BrainSubagentCoordinator {
             call.toolCallId,
             call.signal,
             sessionContext,
+            params.taskId,
             call.ownerAdded,
           );
         }
@@ -1711,6 +1738,7 @@ export class BrainSubagentCoordinator {
         };
       }
 
+      this.#waitsFor(taskId, [agentId]);
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
       await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
       const record = this.#options.store.get(agentId);
@@ -1885,6 +1913,7 @@ export class BrainSubagentCoordinator {
       };
     }
 
+    this.#waitsFor(taskId, [live.agentId]);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
     const record = this.#options.store.get(live.agentId);
@@ -2118,6 +2147,7 @@ export class BrainSubagentCoordinator {
     callId: string,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
+    taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
     const targets = [...new Set(input.targets)];
@@ -2142,6 +2172,7 @@ export class BrainSubagentCoordinator {
       validIds.push(id);
     }
 
+    this.#waitsFor(taskId, validIds);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     const running = validIds
       .map((id) => this.#live.get(id))

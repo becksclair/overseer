@@ -21,6 +21,7 @@ import {
   FakeOperator,
   openAiCall,
   cleanUpRuntimeDatabases,
+  operatorFail,
   operatorFinish,
   operatorReply,
   voiceTask,
@@ -1295,5 +1296,211 @@ describe("through the runtime", () => {
     );
     cleanups.push(call.close);
     await until(() => heard.some((brief) => brief.includes("Answered: Pay €342.60")));
+  });
+});
+
+/** A call whose request has its real tools, and what reaches the voice, in order. */
+async function delegated(options: { send?: () => void; losesSendBack?: boolean } = {}) {
+  let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+  const files: ((decision: string) => void)[] = [];
+  const { ledger, coordinator } = workers(
+    async (_id, _prompt, _turn, tools) => {
+      const { promise, resolve } = Promise.withResolvers<string>();
+      files.push(resolve);
+      await report(tools, {
+        outcome: "answered",
+        decision: await promise,
+        reference: "Notes, under Waiting",
+      });
+      return "Filed.";
+    },
+    {
+      allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+      onChanged: () => voice?.workerResultsChanged(SESSION),
+    },
+  );
+  let tools: OperatorToolBinding | undefined;
+  const operator = new (class extends FakeOperator {
+    override async dispatch(
+      ...[action, context]: Parameters<FakeOperator["dispatch"]>
+    ): ReturnType<FakeOperator["dispatch"]> {
+      tools ??= context?.tools;
+      if (options.losesSendBack && this.actions.length === 1) throw new Error("The line dropped");
+      return super.dispatch(action, context);
+    }
+  })();
+  operator.target.projectId = BRAIN_PROJECT_ID;
+  const { heard, realtime } = listening();
+  const give = realtime.sendFunctionOutput.bind(realtime);
+  realtime.sendFunctionOutput = async (input) => {
+    options.send?.();
+    heard.push(`SAY ${JSON.stringify(input.output)}`);
+    return give(input);
+  };
+  const call = await voiceTask(operator, {
+    ledger,
+    brainSubagents: coordinator,
+    openAiRealtime: realtime,
+    onError: () => {},
+    ...(options.losesSendBack && { judgeReply: async () => "partial" as const }),
+  });
+  cleanups.push(call.close);
+  voice = call.runtime;
+  let calls = 0;
+  return {
+    call,
+    heard,
+    realtime,
+    operator,
+    files,
+    /** Runs one of the request's own tools, as its model would. */
+    use: (name: string, args: Record<string, unknown>) =>
+      tools!.invoke(name, args, { toolCallId: `use-${++calls}`, sources: [] }) as Promise<Reply>,
+    /** Ends the request with these words. */
+    answer(text: string) {
+      operatorReply(operator, "reply", text);
+      operatorFinish(operator, "done");
+    },
+    /** Where each message that holds these words came. */
+    places: (words: string) => heard.flatMap((text, at) => (text.includes(words) ? [at] : [])),
+    line: () => heard.findIndex((text) => text.startsWith("SAY ")),
+    finished: (count: number) =>
+      until(
+        () =>
+          coordinator.workerResults(SESSION, 1)?.filter(({ outcome }) => outcome === "answered")
+            .length === count,
+      ),
+  };
+}
+
+describe("a result that the call is about to be given to say", () => {
+  const FRAMER = "The framer still has to name a pickup day";
+
+  const spawn = { task_name: "Notes", message: "What am I still waiting for?" };
+
+  test("reaches her with the line first, and only then among what she knows", async () => {
+    const { heard, files, use, answer, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    // The request has its worker's answer and writes its own.
+    expect((await waited).data.result).toContain(FRAMER);
+    expect(places(FRAMER)).toEqual([]);
+
+    answer(`One thing is still open. ${FRAMER}.`);
+    await until(() => places(FRAMER).length === 2);
+    expect(line()).toBe(places(FRAMER)[0]!);
+    expect(heard[places(FRAMER)[1]!]).toContain(`Answered: ${FRAMER}`);
+  });
+
+  test("is known at once when the request goes on working with it", async () => {
+    const { files, use, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    expect(places(FRAMER)).toEqual([]);
+
+    await use("list_agents", {});
+    expect(places(FRAMER)).toHaveLength(1);
+    expect(line()).toBe(-1);
+  });
+
+  test("is known at once while the request still waits for another worker", async () => {
+    const { files, use, answer, places, line, finished } = await delegated();
+    const mail = use("spawn_agent", { ...spawn, task_name: "Mail" });
+    await until(() => files.length === 1);
+    const waited = Promise.all([mail, use("spawn_agent", spawn)]);
+    await until(() => files.length === 2);
+    files[1]!(FRAMER);
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBe(-1);
+
+    files[0]!("Teo offered Friday");
+    await waited;
+    await finished(2);
+    expect(places("Teo offered Friday")).toEqual([]);
+    answer("Teo offered Friday.");
+    await until(() => places("Teo offered Friday").length === 2);
+    expect(line()).toBe(places("Teo offered Friday")[0]!);
+    // The other one was neither taken back nor told again.
+    expect(places(FRAMER)).toHaveLength(1);
+  });
+
+  test("does not take back what the same worker had found before", async () => {
+    const { heard, files, use, answer, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    const { agentId } = (await waited).data;
+    const corrected = use("send_input", { target: agentId, message: "Look again" });
+    await until(() => files.length === 2);
+    const before = heard.length;
+    expect(places(FRAMER)).toHaveLength(1);
+    files[1]!("Nothing is open any more");
+    await corrected;
+    expect(heard).toHaveLength(before);
+
+    answer("Nothing is open any more.");
+    await until(() => places("Nothing is open any more").length === 2);
+    expect(line()).toBe(places("Nothing is open any more")[0]!);
+  });
+
+  test("is still known when the line cannot be handed over", async () => {
+    const { call, files, use, answer, places, line } = await delegated({
+      send() {
+        throw new Error("The line dropped");
+      },
+    });
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    answer("One thing is still open.");
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBe(-1);
+    expect(call.types()).toContain("TaskCompleted");
+  });
+
+  test("is still known when the request fails", async () => {
+    const { operator, files, use, places, line } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    operatorFail(operator, "failed");
+    // It is tried once more.
+    await until(() => operator.actions.length === 2);
+    operatorFail(operator, "failed-again");
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBeLessThan(places(FRAMER)[0]!);
+  });
+
+  test("is still known when nobody can tell whether an answer comes", async () => {
+    const { files, use, answer, places, line } = await delegated({ losesSendBack: true });
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    // The request is sent back for the rest, and that send is lost.
+    answer("I looked at half of it.");
+    await until(() => places(FRAMER).length === 1);
+    expect(line()).toBe(-1);
+  });
+
+  test("is known to the next call when the owner hangs up before the line", async () => {
+    const { call, heard, realtime, files, use, places } = await delegated();
+    const waited = use("spawn_agent", spawn);
+    await until(() => files.length === 1);
+    files[0]!(FRAMER);
+    await waited;
+    const { connectionEpoch } = call.session;
+    await openAiCall(call.runtime, "DELETE", { connectionEpoch });
+    expect(places(FRAMER)).toEqual([]);
+
+    realtime.providerSessionId = "rtc_new";
+    await openAiCall(call.runtime, "POST", { connectionEpoch });
+    const next = [realtime.created.at(-1)!.persona.effectiveLiveInstructions, ...heard].join("\n");
+    expect(next).toContain(`Answered: ${FRAMER}`);
   });
 });

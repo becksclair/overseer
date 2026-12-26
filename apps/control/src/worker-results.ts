@@ -669,16 +669,31 @@ export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en
   };
 }
 
-/** What a private call or a Brain thread may hold. `undefined` means that access has ended. */
+/**
+ * What a private call or a Brain thread may hold. `undefined` means that access has ended.
+ *
+ * Of the workers in `onTheirWay`, whose results are about to be handed over to say, it keeps what
+ * it was `told` before.
+ */
 export function workerResultState(
   results: readonly WorkerResult[] | undefined,
-  options: { locale?: VoiceLocale; isCurrent?: () => boolean } = {},
+  options: {
+    locale?: VoiceLocale;
+    isCurrent?: () => boolean;
+    onTheirWay?: ReadonlySet<string>;
+    told?: readonly AmbientItem[];
+  } = {},
 ): AmbientState {
-  const { locale = "en", isCurrent } = options;
+  const { locale = "en", isCurrent, onTheirWay, told = [] } = options;
+  const items = (results ?? []).flatMap((result) =>
+    onTheirWay?.has(result.handle)
+      ? told.filter(({ key }) => key === result.handle)
+      : [workerResultItem(result, locale)],
+  );
   return {
     source: "results",
-    outcome: results === undefined ? "cleared" : results.length ? "fresh" : "empty",
-    items: (results ?? []).map((result) => workerResultItem(result, locale)),
+    outcome: results === undefined ? "cleared" : items.length ? "fresh" : "empty",
+    items,
     trust: "untrusted",
     observedAtMs: Date.now(),
     ...(isCurrent && { isCurrent }),
