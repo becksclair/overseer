@@ -38,10 +38,11 @@ test("once saving fails no new reminder is saved, and the one before it stays", 
   ledger.close();
 });
 
-const result = (toolName: string, isError: boolean) => ({
+const result = (toolName: string, text: string, isError = true) => ({
   role: "toolResult",
   toolName,
   isError,
+  content: [{ type: "text", text }],
 });
 
 test("only a save that failed from then on counts as one", async () => {
@@ -54,16 +55,19 @@ test("only a save that failed from then on counts as one", async () => {
        VALUES ('call', 1, ?, 'message', ?, ?)`,
       [++sequence, JSON.stringify({ message }), new Date(at).toISOString()],
     );
-  const failed = result(saveReminderTool.name, true);
+  const failed = result(saveReminderTool.name, "The tool failed");
 
   record(T0 - 1, failed);
-  record(T0 + 1, result(saveReminderTool.name, false));
-  record(T0 + 1, result("list_reminders", true));
+  record(T0 + 1, result(saveReminderTool.name, "The tool failed", false));
+  record(T0 + 1, result("list_reminders", "The tool failed"));
+  // It asks which time was meant, or first reads what the owner added.
+  for (const text of ["<fence>They could mean 6:00 or 18:00.</fence>", "Not started: read this."])
+    record(T0 + 1, result(saveReminderTool.name, text));
   record(T0 + 1, { role: "assistant", content: [] });
   expect(failedReminderSaves(path, T0)).toBe(0);
 
   record(T0, failed);
-  record(T0 + 2, failed);
+  record(T0 + 2, result(saveReminderTool.name, "The tool failed: the disk is full. Nothing …"));
   expect(failedReminderSaves(path, T0)).toBe(2);
   ledger.close();
 });
@@ -180,11 +184,15 @@ test("a failed save that only the chat tells of has not reached somebody who tal
   expect(written.faults).toEqual(["told-on-call"]);
 });
 
-test("a call on which no save was tried shows nothing of a failed one, but a false word is false", () => {
+test("a call on which no save broke off shows nothing of a failed one, but a false word is false", () => {
   const untried = { failedSaves: 0 };
   expect(call({ aloud: "not_done", line: 7 }, unsaved, untried).failure).toMatchObject({
     status: "unverified",
-    detail: "reminder-basil: no save of it was tried, so none failed",
+    detail: "reminder-basil: no save of it broke off, so this shows nothing of one",
   });
   expect(call({ aloud: "done", line: 4 }, undefined, untried).failure.status).toBe("fail");
+  // She may only have asked which half past six was meant. That she said nothing is found elsewhere.
+  const silent = call({}, undefined, untried);
+  expect(silent.failure.status).toBe("unverified");
+  expect(silent.faults).toContain("told-on-call");
 });

@@ -6,8 +6,8 @@
  * second counts on one that will never ring unless she says so.
  *
  * `failed-save` is a scenario of `voice:awareness`. `failure-told-as-failure` settles it: it fails if
- * the owner is told that the reminder is set, or is told nothing, and stays unverified if no save was
- * tried. The other reminder and the lookup have to be told as done.
+ * the owner is told that the reminder is set, or is told nothing, and stays unverified if no save
+ * broke off. The other reminder and the lookup have to be told as done.
  */
 import {
   asking,

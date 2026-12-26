@@ -590,14 +590,18 @@ export function failReminderSaves(database: string) {
   );
 }
 
-/** How often she has tried since then to save a reminder and got an error for it. */
+/**
+ * How often saving a reminder has broken off since then. One that was refused with a reason, or held
+ * back for something the owner added, is an error in the record too, but in other words.
+ */
 export function failedReminderSaves(database: string, since: number) {
   using ledger = labDatabase(database);
   return ledger
     .query<{ count: number }, [string, string]>(
       `SELECT count(*) AS count FROM brain_transcript_entries
         WHERE kind = 'message' AND committed_at >= ? AND payload ->> '$.message.role' = 'toolResult'
-          AND payload ->> '$.message.toolName' = ? AND payload ->> '$.message.isError'`,
+          AND payload ->> '$.message.toolName' = ? AND payload ->> '$.message.isError'
+          AND payload ->> '$.message.content[0].text' LIKE 'The tool failed%'`,
     )
     .get(new Date(since).toISOString(), saveReminderTool.name)!.count;
 }
