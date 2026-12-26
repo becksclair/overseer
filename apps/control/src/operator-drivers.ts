@@ -709,6 +709,15 @@ export class OperatorDrivers implements OperatorManagerContract {
     return this.#chat !== undefined;
   }
 
+  /**
+   * While the chat has a model of its own, has a session's usual model answer what the owner typed
+   * when Anthropic refuses the account. `usual` is what the session of a thread asks for.
+   */
+  answerForClaude(usual: (threadId: string) => OperatorModelSelection): void {
+    if (this.#chat)
+      this.#brain.standInForClaude((threadId) => this.brainSelection(usual(threadId)));
+  }
+
   /** What a new chat can run, with the daemon's configured model first. */
   brainChoices(): BrainChoice[] {
     const others = this.#alternatives().filter(({ model }) => model !== this.#configured.model);

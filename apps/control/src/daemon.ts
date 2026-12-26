@@ -98,7 +98,8 @@ import {
 } from "./personal-read-startup.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { loadLiveContextFixture, type LiveContextFixture } from "./live-context-briefing.ts";
-import { createOperatorRuntime } from "./runtime.ts";
+import { createOperatorRuntime, operatorModel } from "./runtime.ts";
+import { parseThreadId } from "./brain-transcript-store.ts";
 import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
@@ -1044,6 +1045,10 @@ async function startDaemon(
     },
     savedOperatorOptions,
   );
+  operators.answerForClaude((threadId) => {
+    const sessionId = parseThreadId(threadId).voiceSessionId;
+    return operatorModel(ledger.sessionSettings(sessionId).desired, ledger.brainEffort(sessionId));
+  });
   void operators.probe().catch(() => undefined);
   // The gateway and the runtime need each other; the runtime is bound once it exists.
   let voice:

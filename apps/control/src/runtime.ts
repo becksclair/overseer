@@ -1359,7 +1359,7 @@ function bindingFromOperator(
   };
 }
 
-function operatorModel(settings: VoiceSettings, effort?: string): OperatorModelSelection {
+export function operatorModel(settings: VoiceSettings, effort?: string): OperatorModelSelection {
   return {
     instanceId: settings.operator.provider_instance_id,
     model: settings.operator.model,
@@ -11385,6 +11385,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return { kind: "untrusted", source: "local-files", data: { shown, onScreen } };
   }
 
+  /** How many of the owner's requests another model answered in Claude's place since start. */
+  let stoodIn = 0;
+  /** Logs what is wrong each time, and tells the chat when it is news to the owner. */
+  function tellTrouble(task: ActiveTask, reason: string, isNews: boolean, eventId: string) {
+    stoodIn += 1;
+    console.warn(`${reason}. The usual model answered instead (${stoodIn} since start)`);
+    const connection = isNews && ledger.currentSessionConnection(task.sessionId);
+    if (!connection) return;
+    ledger.appendEvent(
+      task.sessionId,
+      connection.connectionEpoch,
+      {
+        eventId,
+        source: "system",
+        ingestionPolicy: "exclude",
+        type: "SessionError",
+        payload: {
+          code: "claude_refused",
+          message: `${reason}. While this lasts, the usual model answers what you type.`,
+          retryable: true,
+        },
+      },
+      service.publish,
+    );
+  }
+
   async function publishDisplay(
     task: ActiveTask,
     event: Extract<OperatorEvent, { kind: "display" }>,
@@ -11577,6 +11603,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       case "display":
         return publishDisplay(task, event, eventId);
       case "progress":
+        if (event.trouble) return tellTrouble(task, event.text, event.trouble.news, eventId);
         if (event.approval)
           turnLedger?.record("tool", {
             session: task.sessionId,

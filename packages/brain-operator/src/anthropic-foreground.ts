@@ -176,6 +176,22 @@ export const CLAUDE_FAILURES = {
   claudeDeclined: "Claude declined to answer",
 } as const;
 
+/**
+ * The reasons that lie with the key, the account or the model, so another request would meet them
+ * too. A lack of credit can also come as a plain refusal of the request.
+ */
+const ACCOUNT_REFUSALS = new Set<string>([
+  CLAUDE_FAILURES.claudeNoKey,
+  CLAUDE_FAILURES.claudeKey,
+  CLAUDE_FAILURES.claudeBilling,
+  CLAUDE_FAILURES.claudeSpendLimit,
+  CLAUDE_FAILURES.claudeModel,
+  CLAUDE_FAILURES.claudeRejected,
+]);
+
+/** Whether this reason from `claudeFailure` says that Anthropic will not serve the account. */
+export const refusesTheAccount = (reason: string) => ACCOUNT_REFUSALS.has(reason);
+
 /** `error.details.error_code` of the answers that say a spend limit was reached. */
 const SPEND_LIMITS = new Set<unknown>([
   "contract_spend_limit_reached",

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmod, link, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { arrival } from "@overseer/test-support";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -324,6 +325,46 @@ describe("operator drivers", () => {
       ).toMatchObject({ kind: "rejected", unavailable: "credential-missing" });
     } finally {
       await drivers.close();
+    }
+  });
+  test("the session's usual model answers for a chat that Anthropic cannot serve", async () => {
+    const fixture = startCodexSseFixture();
+    const configured = brainFromEnvironment(
+      {
+        OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+        OVERSEER_BRAIN_BASE_URL: fixture.baseUrl,
+      },
+      NO_TRANSCRIPTS,
+    );
+    const chat = chatModelFromEnvironment({});
+    const drivers = new OperatorDrivers(fakeT3().manager, { ...configured, chat }, () => "brain");
+    const asked: string[] = [];
+    drivers.answerForClaude((threadId) => {
+      asked.push(threadId);
+      return T3_MODEL;
+    });
+    try {
+      const operator = await drivers.create("voice-chat", 1, T3_MODEL, "full-access", {
+        lane: "chat",
+      });
+      const stop = new AbortController();
+      const events = (await operator.events(stop.signal))[Symbol.asyncIterator]();
+      // There is no Anthropic key here, so the request can only be answered in Claude's place.
+      expect(
+        await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" }, { isChat: true }),
+      ).toMatchObject({ kind: "accepted" });
+      let ended = "";
+      while (ended !== "completed" && ended !== "failed") {
+        const { value } = await arrival(events.next(), "the end of the chat's request");
+        ended = value!.kind;
+      }
+      stop.abort();
+      expect(ended).toBe("completed");
+      expect(asked).toContain("voice-chat/1");
+      expect(fixture.requests).toHaveLength(1);
+    } finally {
+      await drivers.close();
+      fixture.stop();
     }
   });
   test("1214 is the Fireworks pin and both exact routers are reportable", () => {
