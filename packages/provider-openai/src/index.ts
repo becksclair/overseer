@@ -80,7 +80,6 @@ import {
   openAiPrompts,
   type DesktopHostLabelInput,
   type OpenAiLivePrompts,
-  type WorkState,
 } from "./prompts/index.ts";
 import type { DesktopPhrase } from "./desktop-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
@@ -1238,6 +1237,8 @@ type ActiveCall = {
     callId: string;
     folded: string[];
     nudges: number;
+    /** When she was last told how it stands, and when the step she was told of had begun. */
+    cued?: { at: number; stepAt?: number };
     startedAt: number;
     timer?: Timer;
     /** The question behind it, if the voice model did not hand it off and may have answered it. */
@@ -7952,20 +7953,20 @@ export class OpenAiLiveGateway {
       if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false) {
         const { busySound, stillWorking } = openAiPrompts(call.locale);
         const step = work.nudges ? this.opts.activeStep?.(call.voiceSessionId) : undefined;
-        const cue = work.nudges ? stillWorking(this.workState(call, work.startedAt)) : busySound;
-        this.append(call, kind, work.callId, cue, step ? step.sources : []);
+        const { cued } = work;
+        const cue = work.nudges
+          ? stillWorking({
+              seconds: secondsSince(work.startedAt),
+              ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
+              ...(cued && cued.stepAt === step?.at && { sameSince: secondsSince(cued.at) }),
+            })
+          : busySound;
+        const isSent = this.append(call, kind, work.callId, cue, step ? step.sources : []);
+        if (isSent && work.nudges) work.cued = { at: Date.now(), stepAt: step?.at };
         work.nudges += 1;
       }
       this.scheduleNudge(call, work);
     }, quietLeft());
-  }
-
-  private workState(call: ActiveCall, startedAt: number): WorkState {
-    const step = this.opts.activeStep?.(call.voiceSessionId);
-    return {
-      seconds: secondsSince(startedAt),
-      ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
-    };
   }
 
   /** What came of the owner's own request, unlike news from outside, goes with a Reset. */

@@ -2997,6 +2997,53 @@ describe("OpenAiLiveGateway", () => {
       expect(cues[1]).toContain(String.raw`"Opening \"lighthouse\""`);
       expect(cues[2]).toMatch(/running for 1[2-4] seconds/);
       expect(cues[2]).not.toContain("lighthouse");
+      // The step changed each time, so all of it was new to her.
+      for (const cue of cues) expect(cue).not.toContain("already given");
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test.each([
+    ["en", /already given this 5 seconds ago, and nothing new/, /started 1[23] seconds ago/],
+    ["es-ES", /ya lo recibiste hace 5 segundos/, /empezado hace 1[23] segundos/],
+  ] as const)("a wait that brings nothing new says so in %s", async (locale, same, age) => {
+    const live = harness({
+      intent: "delegate",
+      language: locale,
+      timing: { workingNudgeMs: [2_000, 5_000, 5_000, 5_000, 5_000] },
+    });
+    await live.start();
+    try {
+      live.state.activeStep = { text: "Reading the timetable", at: Date.now() };
+      live.say("Show me the ferries.");
+      await Bun.sleep(13_500);
+      // Back at the same kind of step, which began again and so is news.
+      live.state.activeStep = { text: "Reading the timetable", at: Date.now() };
+      await Bun.sleep(10_000);
+      const cues = live.appends("commentary").map((frame) => String(frame.content));
+      expect(cues).toHaveLength(5);
+      expect(cues[1]).not.toMatch(same);
+      expect(cues[2]).toMatch(same);
+      expect(cues[2]).toContain('"Reading the timetable"');
+      expect(cues[2]).toMatch(age);
+      expect(cues[3]).not.toMatch(same);
+      expect(cues[4]).toMatch(same);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("a wait in which no step was reported says that nothing new came", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [2_000, 5_000, 5_000] } });
+    await live.start();
+    try {
+      live.say("Show me the ferries.");
+      await Bun.sleep(13_500);
+      const cues = live.appends("commentary").map((frame) => String(frame.content));
+      expect(cues).toHaveLength(3);
+      expect(cues[1]).not.toContain("already given");
+      expect(cues[2]).toContain("already given this 5 seconds ago");
     } finally {
       live.gateway.closeAll();
     }

@@ -130,6 +130,8 @@ export type WorkState = {
   seconds: number;
   /** What the operator said it was doing, last time it said. */
   step?: { text: string; seconds: number };
+  /** So many seconds ago she was given the same, and nothing new was reported since. */
+  sameSince?: number;
 };
 
 export type OpenAiLivePrompts = {
@@ -446,8 +448,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   taskSequenceJoiner: ", then ",
   busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
-  stillWorking: ({ seconds, step }) =>
-    `This has been running for ${seconds} seconds and there is no result yet. ${step ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
+  stillWorking: ({ seconds, step, sameSince }) =>
+    `This has been running for ${seconds} seconds and there is no result yet. ${step ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and nothing new has been reported since. `}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:
