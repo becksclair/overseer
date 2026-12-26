@@ -19,7 +19,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
-import { hasSourceLabels, holdsOutsideText, labelPointer, parseSources } from "./source-labels.ts";
+import { hasSourceLabels, labelPointer, holdsOutsideText, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -1361,7 +1361,7 @@ function untrustedTagFor(trust: ContextPointerTrust): string {
   return "";
 }
 
-type Origin = Pick<ContextPointer, "kind" | "trust" | "sources">;
+export type Origin = Pick<ContextPointer, "kind" | "trust" | "sources">;
 /**
  * A recap of a call with the owner that says what it draws on. Naming that tells more than calling
  * the whole recap untrusted. It is still opened inside a fence.
@@ -1385,15 +1385,17 @@ const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
 const originsOf = (pointer: Origin, locale: VoiceLocale): string[] => {
   const sources = pointerSources(pointer);
   const kinds = kindsOf(sources);
-  const isUnexplained =
-    isNamedRecap(pointer) && isUntrustedPointerTrust(pointer.trust) && !holdsOutsideText(sources);
+  const isUnexplained = isUntrustedPointerTrust(pointer.trust) && !holdsOutsideText(sources);
   return [...(kinds ? [`from ${kinds}`] : []), ...(isUnexplained ? [UNNAMED_OUTSIDE[locale]] : [])];
 };
-/** What follows the words of a recap that draws on something outside. */
-export const recapOrigin = (pointer: Origin, locale: VoiceLocale = "en"): string => {
-  const origins = isNamedRecap(pointer) ? originsOf(pointer, locale) : [];
+/** What follows the words of a recap that draws on something outside, where no tag marks it. */
+export const recapNote = (pointer: Origin, locale: VoiceLocale): string => {
+  const origins = originsOf(pointer, locale);
   return origins.length ? ` (${origins.join("; ")})` : "";
 };
+/** The same where a recap that names no sources has the tag of outside text. */
+export const recapOrigin = (pointer: Origin, locale: VoiceLocale = "en"): string =>
+  isNamedRecap(pointer) ? recapNote(pointer, locale) : "";
 
 function formatHotPointerLine(
   pointer: ContextPointer,

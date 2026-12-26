@@ -28,7 +28,7 @@ import {
   type AmbientSource,
   type AmbientState,
 } from "./ambient-context.ts";
-import { isUntrustedPointerTrust, type ContextPointer } from "./context-pointers.ts";
+import { isUntrustedPointerTrust, recapNote, type Origin } from "./context-pointers.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { statements } from "./hindsight-collective.ts";
 import { saidLater, WHOLE_MEMORY_CHARS } from "./hindsight-recall.ts";
@@ -424,8 +424,8 @@ export type OwnerBriefingSources = {
     limit?: number;
     sessionId?: string;
   }) => readonly CallEpisodeSummary[];
-  /** The pointer of a recap, which says whose words it can hold. */
-  recapPointer?: (episode: CallEpisodeSummary) => Pick<ContextPointer, "trust"> | undefined;
+  /** The pointer of a recap, which says whose words it can hold and what it draws on. */
+  recapPointer?: (episode: CallEpisodeSummary) => Origin | undefined;
   /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */
   isEpisodeShown?: (sessionId: string, episode: CallEpisodeSummary) => boolean;
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
@@ -1608,17 +1608,19 @@ export class LiveContextBriefingBuilder {
     const isShown = this.sources.fixture ? undefined : this.sources.isEpisodeShown;
     return {
       ...found(
-        episodes.flatMap((episode) =>
-          formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
+        episodes.flatMap((episode) => {
+          const recap = this.sources.recapPointer?.(episode);
+          const note = recap ? recapNote(recap, locale) : "";
+          return formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
             key: episode.episodeId,
-            text: line.replace(/^- /u, ""),
+            text: line.replace(/^- /u, "") + note,
             label:
               (locale === "es-ES" ? "la llamada de " : "the call from ") +
               describeEpisodeCall(episode, nowMs, locale),
             // Its age is part of the line and changes by itself.
             version: "episode:" + episode.episodeId,
-          })),
-        ),
+          }));
+        }),
       ),
       ...(isShown && {
         isCurrent: () => episodes.every((episode) => isShown(sessionId, episode)),
