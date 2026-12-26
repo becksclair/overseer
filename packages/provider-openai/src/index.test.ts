@@ -4195,6 +4195,31 @@ describe("Decisions judges", () => {
     expect(live.gateway.phoneRequest(target)).toBeUndefined();
   });
 
+  test("a request that is being made keeps its words through one reset after another", async () => {
+    const live = harness({ sessionChannel: "phone_call" });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.say("The boat can come on Friday.");
+    await until(() => live.turns.length === 1);
+    const request = live.gateway.phoneRequest(target)!;
+    live.gateway.forgetConversation("voice-1");
+    live.say("Friday is off.");
+    // What is still being transcribed is not forgotten by a reset.
+    await until(() => live.turns.length === 2);
+    live.gateway.forgetConversation("voice-1");
+    live.reply("Goodbye.");
+    await until(() => request().endsWith("Assistant: Goodbye."));
+    expect(phoneHandoffDialogue(request())!.split("\n")).toEqual([
+      "Caller: The boat can come on Friday.",
+      "Caller: Friday is off.",
+      "Assistant: Goodbye.",
+    ]);
+    // The next one starts from there.
+    expect(live.gateway.phoneRequest(target)!()).not.toContain("Friday");
+    live.gateway.closeCall("voice-1");
+  });
+
   test("a request that is being made keeps its words when the conversation is reset", async () => {
     const live = harness({ sessionChannel: "phone_call" });
     const { providerSessionId } = await live.start();

@@ -119,6 +119,8 @@ export type PhoneTrustGateConfig = {
   onAuthUpgrade?: (event: PhoneAuthUpgradeEvent) => void;
   /** Fired once when a locked call hits max attempts or verification timeout. */
   onLockout?: (event: PhoneAuthLockoutEvent) => void;
+  /** Fired whenever the stored passphrase could not be used for a check. */
+  onCheckFailed?: (error: unknown) => void;
 };
 
 export type PhoneUtteranceAuthResult =
@@ -136,7 +138,8 @@ export type PhoneUtteranceAuthResult =
       upgradeEvent: PhoneAuthUpgradeEvent;
     }
   | {
-      outcome: "failed";
+      /** `unchecked`: the passphrase could not be compared, so nothing was attempted. */
+      outcome: "failed" | "unchecked";
       authState: "owner_locked";
       trustTier: "external_phone";
       lockedOut: false;
@@ -365,6 +368,26 @@ export function shouldExcludePhoneTurnFromHindsight(
   );
 }
 
+/** The same checks, and `report` hears of each one that failed. */
+const reporting = (
+  verifier: PassphraseVerifier,
+  report: (error: unknown) => void,
+): PassphraseVerifier => {
+  const reported = async <T>(check: Promise<T>) => {
+    try {
+      return await check;
+    } catch (error) {
+      report(error);
+      throw error;
+    }
+  };
+  return {
+    hasPassphrase: () => reported(verifier.hasPassphrase()),
+    verifySpokenUtterance: (text) => reported(verifier.verifySpokenUtterance(text)),
+    scrubPassphrase: (text) => reported(verifier.scrubPassphrase(text)),
+  };
+};
+
 /**
  * Per-call telephony trust and spoken-passphrase gate.
  *
@@ -449,6 +472,11 @@ export class PhoneTrustGate {
     const wallClock = config.now ?? Date.now;
     const normalizedCallerId = normalizeE164PhoneNumber(config.callerId);
     const callerMatchesOwner = isEnrolledOwnerNumber(config.callerId, config.ownerPhoneNumbers);
+    const { onCheckFailed } = config;
+    const verifier =
+      config.verifier && onCheckFailed
+        ? reporting(config.verifier, onCheckFailed)
+        : config.verifier;
 
     let authState: PhoneAuthState = "external_public";
     let routeReason: PhoneTrustRouteReason = "external_caller";
@@ -458,9 +486,7 @@ export class PhoneTrustGate {
         authState = "external_public";
         routeReason = "owner_test_bypass";
       } else {
-        const hasPassphrase = config.verifier
-          ? await config.verifier.hasPassphrase().catch(() => false)
-          : false;
+        const hasPassphrase = verifier ? await verifier.hasPassphrase().catch(() => false) : false;
         if (!hasPassphrase) {
           // Fail closed: caller ID alone can NEVER unlock owner mode.
           authState = "external_public";
@@ -486,7 +512,7 @@ export class PhoneTrustGate {
       normalizedCallerId,
       authState,
       routeReason,
-      verifier: config.verifier,
+      verifier,
       throttle: config.throttle,
       enrolledDeviceUnlock: config.enrolledDeviceUnlock,
       maxAttempts,
@@ -664,6 +690,20 @@ export class PhoneTrustGate {
     };
   }
 
+  /** Nothing was opened, and no attempt was used. */
+  #stillLocked(outcome: "failed" | "unchecked"): PhoneUtteranceAuthResult {
+    return {
+      outcome,
+      authState: "owner_locked",
+      trustTier: "external_phone",
+      lockedOut: false,
+      attemptsUsed: this.#attemptsUsed,
+      remainingAttempts: this.remainingAttempts,
+      sanitizedText: REDACTED_PASSPHRASE_MARKER,
+      excludeFromHindsight: true,
+    };
+  }
+
   async #processUtterance(
     utterance: string,
     isCurrent?: () => boolean,
@@ -810,11 +850,14 @@ export class PhoneTrustGate {
         };
       }
 
-      const verified = this.#verifier
-        ? await this.#verifier.verifySpokenUtterance(utterance).catch(() => false)
-        : false;
+      let verified = false;
+      try {
+        verified = (await this.#verifier?.verifySpokenUtterance(utterance)) === true;
+      } catch {
+        return this.#stillLocked("unchecked");
+      }
 
-      if (verified === true) {
+      if (verified) {
         // Re-check call lifetime, verification window, and cross-call cooldown before scrubbing.
         if (this.#ended || this.#checkTimeoutLockout() || this.#lockedOut) {
           const sanitizedText = await sanitizePhoneTranscriptText(
@@ -921,18 +964,7 @@ export class PhoneTrustGate {
           };
         }
 
-        if (isCurrent && !isCurrent()) {
-          return {
-            outcome: "failed",
-            authState: "owner_locked",
-            trustTier: "external_phone",
-            lockedOut: false,
-            attemptsUsed: this.#attemptsUsed,
-            remainingAttempts: this.remainingAttempts,
-            sanitizedText: REDACTED_PASSPHRASE_MARKER,
-            excludeFromHindsight: true,
-          };
-        }
+        if (isCurrent && !isCurrent()) return this.#stillLocked("failed");
 
         this.#unlockingUtteranceNormalized = utterance.trim().toLowerCase();
         const { upgradeEvent, verificationCue } = this.#completeUnlock("passphrase");

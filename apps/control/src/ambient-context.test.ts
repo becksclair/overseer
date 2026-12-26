@@ -1083,3 +1083,129 @@ test("compaction does not turn calendars she no longer has into an empty day", (
   flush();
   expect(slots.knowledge().complete).toEqual(["deviceCalendar"]);
 });
+
+const until = (freshUntilMs: number, given: AmbientState): AmbientState => ({
+  ...given,
+  freshUntilMs,
+});
+
+const times = (text: string, words: string) => text.split(words).length - 1;
+
+describe("what she knew before a compaction", () => {
+  const review = "Cancelled or taken off the calendar: 16:00: Review";
+  test("shows that a plan went while the news of it still waited", () => {
+    const { slots, flush, take } = call();
+    slots.update(google("14:00"));
+    flush();
+    take();
+    slots.update(google("14:00", false));
+    slots.compacted();
+    flush();
+    expect(take()).toContain(review);
+  });
+
+  test("shows that a plan went again that was back since the last call", () => {
+    const first = call();
+    first.slots.update(google("14:00"));
+    first.flush();
+    const { slots, at, flush, take } = call({
+      earlier: new Map([["calendar", first.slots.memory().get("calendar")!]]),
+    });
+    slots.update(google("14:00", false));
+    flush();
+    expect(take()).toContain(review);
+    slots.update(until(100, google("14:00")));
+    flush();
+    take();
+    at(200);
+    slots.compacted();
+    slots.update(until(300, google("14:00", false)));
+    flush();
+    expect(take()).toContain(review);
+  });
+
+  test("stays known of a plan that is too old to be told again", () => {
+    const { slots, at, flush, take } = call();
+    const [lunch, later] = google("14:00").items;
+    slots.update(agenda("calendar", [lunch!, { ...later!, freshUntilMs: 100 }]));
+    flush();
+    take();
+    at(200);
+    slots.compacted();
+    flush();
+    const back = take();
+    expect(back).toContain("14:00: Lunch");
+    expect(back).not.toContain("Review");
+    expect([...slots.memory().get("calendar")!.contents.keys()].toSorted()).toEqual([
+      "lunch",
+      "review",
+    ]);
+    slots.update(google("14:00", false));
+    flush();
+    expect(take()).toContain(review);
+  });
+
+  describe("while a plan is too old to be told again", () => {
+    const gym = event("gym", "18:00: Gym", "gym@18");
+    const old = { ...event("review", "16:00: Review", "review@16"), freshUntilMs: 100 };
+    const lunch = event("lunch", "14:00: Lunch", "lunch@14");
+    const plans = (...items: AmbientItem[]) =>
+      agenda("calendar", [event("dinner", "21:00: Dinner", "dinner@21"), ...items]);
+    /** She was told of the plans, and a compaction came when one of them was too old. */
+    const compacted = ({ isToldAgain = true } = {}) => {
+      const day = call();
+      day.slots.update(plans(lunch, old));
+      day.flush();
+      day.at(200);
+      day.slots.compacted();
+      if (isToldAgain) day.flush();
+      day.take();
+      return day;
+    };
+
+    test("a new and a moved plan are told once", () => {
+      const { slots, flush, take } = compacted();
+      slots.update(plans(event("lunch", "15:00: Lunch", "lunch@15"), old, gym));
+      flush();
+      const told = take();
+      expect(times(told, "18:00: Gym")).toBe(1);
+      expect(times(told, "15:00: Lunch")).toBe(1);
+      slots.update(plans(old, gym));
+      flush();
+      expect(times(take(), "Lunch")).toBe(1);
+    });
+
+    test("another compaction forgets neither a new plan nor what was told since", () => {
+      const { slots, flush, take } = compacted();
+      slots.update(plans(event("lunch", "15:00: Lunch", "lunch@15"), old, gym));
+      flush();
+      take();
+      slots.compacted();
+      slots.update(plans(event("lunch", "15:00: Lunch", "lunch@15"), old));
+      flush();
+      const told = take();
+      expect(told).toContain("Cancelled or taken off the calendar: 18:00: Gym");
+      expect(told).not.toContain("14:00: Lunch");
+    });
+
+    test.each([true, false])(
+      "the next call does not hear again that a plan was cancelled (told again before: %p)",
+      (isToldAgain) => {
+        const { slots, flush, take } = compacted({ isToldAgain });
+        slots.update(plans(old));
+        flush();
+        expect(take()).toContain("Cancelled or taken off the calendar: 14:00: Lunch");
+        const { contents } = slots.memory().get("calendar")!;
+        expect([...contents.keys()].toSorted()).toEqual(["dinner", "review"]);
+      },
+    );
+
+    test("a plan that moved is not called cancelled", () => {
+      const { slots, flush, take } = compacted();
+      const moved = { ...event("review", "17:00: Review", "review@17"), freshUntilMs: 150 };
+      slots.update(plans(lunch, moved));
+      flush();
+      expect(take()).not.toContain("Cancelled");
+    });
+  });
+});

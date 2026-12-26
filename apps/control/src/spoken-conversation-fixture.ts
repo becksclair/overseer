@@ -10,6 +10,7 @@ import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.
 import { Ledger } from "./ledger.ts";
 import type { LiveContextFixture } from "./live-context-briefing.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { type FakeOperator, managerFor, resetCommand } from "./runtime-fixture.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
@@ -31,6 +32,7 @@ export async function conversation({
   t3Inspector,
   answer,
   onError,
+  phoneLinePassphrase,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -54,6 +56,7 @@ export async function conversation({
   /** Until then the provider does not answer a new call. */
   answer?: () => Promise<void> | undefined;
   onError?: (error: unknown) => void;
+  phoneLinePassphrase?: PhoneLinePassphraseStore;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -108,6 +111,7 @@ export async function conversation({
     operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
     ...(onError && { onError }),
+    ...(phoneLinePassphrase && { phoneLinePassphrase }),
     ...(liveContext && { liveContextFixture: liveContext }),
     ...(t3Inspector && {
       t3Inspector,

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
 import {
   PHONE_LINE_PASSPHRASE_ENC_FILE,
   PHONE_LINE_PASSPHRASE_KEY_FILE,
@@ -100,6 +102,22 @@ describe("PhoneLinePassphraseStore encryption at rest", () => {
     await expect(store.hasPassphrase()).rejects.toThrow();
     await expect(store.scrubPassphrase("saffron velvet")).rejects.toThrow();
   });
+});
+
+test("a read that never ends fails, and does not hold up the next check", async () => {
+  using timers = stoppedClock();
+  const { dir, store } = makeStore();
+  await store.setPassphrase("saffron velvet");
+  let reads = 0;
+  const slow = new PhoneLinePassphraseStore(dir, (path) =>
+    ++reads === 1 ? new Promise(() => {}) : readFile(path),
+  );
+  const first = slow.verifySpokenUtterance("saffron velvet");
+  const failed = expect(first).rejects.toThrow("could not be read in time");
+  const next = slow.verifySpokenUtterance("saffron velvet");
+  await timers.until(() => reads === 1);
+  await timers.over(failed);
+  expect(await next).toBe(true);
 });
 
 describe("PhoneLinePassphraseStore lifecycle and validation", () => {

@@ -1,6 +1,12 @@
 import { describe, expect, jest, onTestFinished, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
+import { buildOwnerUncheckedAttemptPrompt } from "./phone-call-prompt.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
@@ -329,6 +335,7 @@ const holdCheck = () => {
   return { finish: () => checked.resolve(), isAsked: () => isAsked };
 };
 const inbound = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+const ownerCall = { ...inbound, callerNumber: "+34600555014" };
 /** What anybody said, as the ledger has it. */
 const saidIn = ({ ledger, ids }: Awaited<ReturnType<typeof conversation>>) =>
   ledger
@@ -403,36 +410,66 @@ test("an app call that waits for last words goes on once they are judged, checke
   }
 });
 
-test("a check that never ends does not keep the session from other calls", async () => {
+test("a check that never ends does not keep the session or the passphrase from other calls", async () => {
   using timers = stoppedClock();
-  const check = holdCheck();
+  const directory = mkdtempSync(join(tmpdir(), "overseer-phone-check-"));
+  let isHeld = false;
+  let held = 0;
+  const phoneLinePassphrase = new PhoneLinePassphraseStore(directory, (path) =>
+    isHeld ? (held++, new Promise(() => {})) : readFile(path),
+  );
+  await phoneLinePassphrase.setPassphrase("blue lanterns");
   const errors: unknown[] = [];
   const talk = await conversation({
     judgeScreen: async () => "ordinary",
     onError: (error) => errors.push(error),
+    phoneLinePassphrase,
   });
-  const { call, say, runtime, ids, close } = talk;
+  onTestFinished(async () => {
+    await talk.close();
+    rmSync(directory, { recursive: true });
+  });
+  const { call, say, runtime, ids, ledger, sent } = talk;
   const { voiceSessionId: sessionId } = ids();
-  try {
-    expect((await timers.through(call("POST", inbound))).ok).toBe(true);
-    say("input", "The code is on the blue card.", 100);
-    await timers.until(check.isAsked);
-    expect((await timers.through(call("DELETE"))).ok).toBe(true);
-    expect((await timers.over(call("POST"))).ok).toBe(false);
-    expect(errors).toEqual([]);
+  const { revision, ...settings } = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(revision, {
+    ...settings,
+    ownerPhoneNumbers: [ownerCall.callerNumber],
+  });
+  expect((await timers.through(call("POST", ownerCall))).ok).toBe(true);
+  const { callId } = runtime.phoneTrustGate(sessionId)!;
 
-    await timers.over(Bun.sleep(30_000));
-    expect(String(errors)).toContain("still being checked for the passphrase");
-    expect(runtime.openCall(sessionId)?.isSettled).not.toBe(false);
-    expect((await timers.over(call("POST"))).ok).toBe(true);
-    // What was said on the phone does not become part of the owner's own call after all.
-    check.finish();
-    await timers.pass(20);
-    expect(saidIn(talk)).toEqual([]);
-  } finally {
-    check.finish();
-    await close();
-  }
+  isHeld = true;
+  say("input", "Blue lanterns.", 100);
+  await timers.until(() => held === 1);
+  await timers.over(Bun.sleep(10_000));
+  await timers.until(() => errors.length > 0);
+  expect(runtime.phoneTrustGate(sessionId)).toMatchObject({
+    authState: "owner_locked",
+    attemptsUsed: 0,
+  });
+  expect(sent.join()).toContain(buildOwnerUncheckedAttemptPrompt("es-ES"));
+
+  say("input", "Blue lanterns, I said.", 2_000);
+  await timers.until(() => held === 2);
+  expect((await timers.through(call("DELETE"))).ok).toBe(true);
+  expect((await timers.over(call("POST"))).ok).toBe(false);
+  await timers.over(Bun.sleep(10_000));
+  await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);
+  // Each names the call, once for each time that something was said.
+  expect(errors.map(String)).toEqual(
+    Array(2).fill(`Error: The owner passphrase could not be checked on ${callId}`),
+  );
+  const redacted = [REDACTED_PASSPHRASE_MARKER, "exclude"];
+  expect(saidIn(talk)).toEqual([redacted, redacted]);
+  expect((await timers.through(call("POST"))).ok).toBe(true);
+  expect((await timers.through(call("DELETE"))).ok).toBe(true);
+
+  isHeld = false;
+  expect((await timers.through(call("POST", ownerCall))).ok).toBe(true);
+  expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
+  say("input", "Blue lanterns.", 100);
+  await timers.until(() => runtime.sessionAuthState(sessionId) === "owner_unlocked");
 });
 
 /** The provider answers the first call at once, and the second only when it is told to. */
@@ -445,7 +482,6 @@ const secondHeld = () => {
 
 describe("the passphrase that was said last on a phone call", () => {
   const desktopAttemptId = "2b0f6f0c-5d0e-4c56-9a43-0f2b8f1d7a11";
-  const ownerCall = { ...inbound, callerNumber: "+34600555014" };
   /** The owner says something on a locked call, and what is said there is checked only when told. */
   const lockedCall = async (
     timers: ReturnType<typeof stoppedClock>,
@@ -590,15 +626,41 @@ describe("the passphrase that was said last on a phone call", () => {
     expect(errors).toEqual([]);
   });
 
+  const mediaLost = { desktopAttemptId, reason: "media-recovery" };
+
   test.each(["before", "after"])("unlocks its own call %s that got its new media", async (when) => {
     using timers = stoppedClock();
     const { call, start, finish, state } = await lockedCall(timers);
-    const dropped = call("DELETE", { desktopAttemptId, reason: "media-recovery" });
-    expect((await timers.through(dropped)).ok).toBe(true);
+    expect((await timers.through(call("DELETE", mediaLost))).ok).toBe(true);
     if (when === "after") await start({ desktopAttemptId });
     await finish();
     expect(state()).toBe("owner_unlocked");
   });
+
+  test("unlocks its own call if the app reports only later that the line died", async () => {
+    using timers = stoppedClock();
+    const { call, end, finish, state, created } = await lockedCall(timers);
+    end();
+    await finish();
+    expect(state()).toBe("owner_unlocked");
+    expect((await timers.through(call("DELETE", mediaLost))).ok).toBe(true);
+    const resumed = call("POST", { ...ownerCall, desktopAttemptId });
+    expect((await timers.over(resumed)).ok).toBe(true);
+    expect(created).toHaveLength(2);
+    expect(state()).toBe("owner_unlocked");
+  });
+
+  test.each([{}, { desktopAttemptId: "6f7de0b8-55f2-4b7e-8f0a-4c9f6a3d2b22" }])(
+    "leaves nothing open for the next one if it was right on a line that had died (%p)",
+    async (next) => {
+      using timers = stoppedClock();
+      const { end, finish, start } = await lockedCall(timers);
+      end();
+      await finish();
+      // `start` expects the new call to be locked.
+      await start(next);
+    },
+  );
 });
 
 test("a phone call whose line died without a hang-up is over once its last words are settled", async () => {
