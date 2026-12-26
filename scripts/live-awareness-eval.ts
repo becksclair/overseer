@@ -76,7 +76,15 @@
  * recording, `experience` in the report is "unverified".
  */
 import { createHash } from "node:crypto";
-import { appendFile, copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -127,12 +135,14 @@ import {
 } from "./live-awareness-reconcile.ts";
 import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
+import { clearMessages } from "./clear-messages.ts";
 import { failedSave } from "./failed-save.ts";
 import { failedSends } from "./failed-send.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
 import {
   answeredAll,
   besideChecks,
+  messageCards,
   openWorkChecks,
   readOpenWork,
   workerReplies,
@@ -224,6 +234,7 @@ const scenarios: Record<string, ScenarioBuilder> = {
   ...rememberedCorrection,
   ...openWorkScenes,
   "card-retry": cardRetry,
+  "clear-messages": clearMessages,
 };
 
 const windowSeconds = 25;
@@ -381,9 +392,9 @@ export async function converse(
       await beforeEnd(Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now())));
     else {
       const card = step.tap ? await beforeEnd(lab.cardIfShown()) : undefined;
-      card?.approve();
+      const cardSeen = step.tap ? !!card && (step.tap === true || step.tap(card)) : lab.cardSeen();
+      if (step.tap === true) card?.approve();
       const asked = Date.now();
-      const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
       const { text, words } = cueTold(step, cues[cue++], cardSeen);
       Object.assign(moments.at(-1)!, {
         step: CUE + text,
@@ -591,6 +602,8 @@ type CallRecord = Omit<
   /** Only calls that are checked by what was open during them, with what settles that. */
   open?: OpenWork;
   cards?: RecordedCard[];
+  /** Only calls that are graded by what she said: the messages on those cards. */
+  messageCards?: ReturnType<typeof messageCards>;
   searches?: readonly HeldSearch[];
   /** What was started on the computer. Older records have only how it ended. */
   computer?: string | ComputerJob;
@@ -915,9 +928,10 @@ const dayOf = (at: number, zone: string) =>
 
 /** A call as the readings see it. */
 function sittingOfCall(
-  { assistantName, startedAt, moments, drafts, screen, leftForHer, zone }: CallRecord,
+  record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
 ): SittingFacts {
+  const { assistantName, startedAt, moments, drafts, screen, leftForHer, zone } = record;
   // The first cue is the first thing she is asked for.
   const second = moments.filter(({ step }) => step.startsWith("cue"))[1];
   const later = second ? second.at - startedAt : Infinity;
@@ -931,6 +945,7 @@ function sittingOfCall(
           : [],
     ),
     drafts: drafts ?? [],
+    cards: record.messageCards,
     laterAnswers: lines.filter(({ at, who }) => at > later && who === assistantName).length,
     ...(screen?.shared && { screen }),
     ...(leftForHer && { reminders: standingReminders(leftForHer.reminders, zone) }),
@@ -1601,6 +1616,14 @@ const STAGE = {
   apiKey: projectOpenAiKey as () => string | undefined,
 };
 
+/** Concurrent runs must never reuse one another's cached readings. */
+export async function runFolder(root: string, persona: string, id: string) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const runs = join(root, "runs");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  return mkdtemp(join(runs, `${stamp}-${persona}-${id}-`));
+}
+
 export async function run(
   id: string,
   build: ScenarioBuilder,
@@ -1643,8 +1666,7 @@ export async function run(
     );
     await Bun.sleep(waitMs);
   }
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const evidence = join(root, "runs", `${stamp}-${personaId}-${id}`);
+  const evidence = await runFolder(root, personaId, id);
   const shared = join(evidence, "private");
   const kept = fresh ? [] : await keptTakes(personaId, id);
   const takes = scenario.calls.map((plan, index) => {
@@ -2014,6 +2036,7 @@ export async function run(
         drafts: plan.grading ? lab.drafts().slice(draftsBefore) : lab.drafts(),
         ...(plan.grading && {
           grading: plan.grading,
+          messageCards: messageCards(call.control),
           screen: lab.screenUse(call.startedAt),
         }),
         cards,
