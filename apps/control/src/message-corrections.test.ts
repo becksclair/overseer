@@ -154,6 +154,11 @@ test("a fresh request a week after confirmed delivery can repeat the message wit
   expect(judged).toEqual([]);
 });
 
+/** Keeps a request out of what any model may be shown, as when the owner took it back out. */
+const exclude = (task: string) => `
+  UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
+  WHERE envelope_json ->> '$.taskId' = 'task-${task}'`;
+
 /** What the check is told was said before, once a typed request makes it judge a message. */
 async function saidBefore(
   prepare: (at: {
@@ -220,12 +225,7 @@ test("what the check may not see is not told, and nothing from before it either"
     async "kept out"({ work, owner }) {
       await owner.say("old", "Put choir in at one.", [], [{ says: "Choir is in." }]);
       await owner.say("secret", "The code is one.", [], []);
-      work.ledger.database
-        .query(
-          `UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
-           WHERE envelope_json ->> '$.taskId' = 'task-secret'`,
-        )
-        .run();
+      work.ledger.database.run(exclude("secret"));
     },
   } satisfies Record<string, Parameters<typeof saidBefore>[0]>;
   for (const prepare of Object.values(cases)) {
@@ -248,4 +248,14 @@ test("a camera reply is named without its words, and a long one is cut with a si
     "Tell me everything about it.",
     expect.stringMatching(/^a{1000,}…$/),
   ]);
+});
+
+const wrong = `Tell ${to} that one works.`;
+
+test("what the owner took out of memory stays out of the check too", async () => {
+  const earlier = await saidBefore(async ({ work, owner }) => {
+    await owner.say("request", wrong, [], [{ says: "Shall I send it?" }]);
+    work.ledger.conversation.withhold(mac);
+  });
+  expect(earlier).toBeUndefined();
 });

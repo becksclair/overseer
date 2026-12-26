@@ -8547,7 +8547,8 @@ export class Ledger {
     return this.transaction(() => {
       const db = this.database;
       const accepted = this.sequenceOf(`accepted:${commandId}`);
-      if (accepted === undefined) return [];
+      // Kate may read on in her own thread what left memory. This check is not part of it.
+      if (accepted === undefined || this.conversation.isWithheld(sessionId)) return [];
       const { turns } = readSharedTurns(db, sessionId, {
         lane,
         through: accepted - 1,
