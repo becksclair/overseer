@@ -884,8 +884,8 @@ type DialogueTurn = {
   /** The judge heard that these words do not ask how things stand with what was asked for. */
   asksNoState?: true;
   /**
-   * The judge took these words to need no work, but work was a real second choice, and they are not
-   * known to be about anything she can answer herself. If she hands them over, they are work.
+   * The judge took these words to need no work, but heard a request in them, and they are not known
+   * to be about anything she can answer from what she has. If she hands them over, they are work.
    */
   mayBeWork?: boolean;
   /** The judge heard a request for a message to go out, asked only while something stops that. */
@@ -929,7 +929,7 @@ type Exchange = {
 /** Something has placed these words on the screen. That is final. */
 const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
   unsettled === "screen" || unsettled === "desktop";
-/** She heard the words herself, so her handing them over outweighs a judge that is not sure. */
+/** She heard the words herself, so her handing them over outweighs a judge that took them for talk. */
 const asHandedOver = ({ mayBeWork }: DialogueTurn, intent: TurnIntent): TurnIntent =>
   mayBeWork ? "unsure" : intent;
 const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
@@ -1504,13 +1504,6 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 
 /** A verdict below this confidence switches the register only when the one before agreed. */
 const REGISTER_CONFIDENCE = 0.75;
-/**
- * Words taken for talk may be work if the judge gave these choices so much together. In the recorded
- * calls it gave 0.21 or more to nearly every request that it took for talk, and 0.13 or less to nearly
- * all real talk.
- */
-const MAY_BE_WORK = 0.17;
-const WORK_CHOICES = ["steer", "delegate", "other_work", "episode_detail", "standing_instructions"];
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
 const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeHoldUntil ?? 0));
@@ -5639,6 +5632,9 @@ export class OpenAiLiveGateway {
         answer = given;
         request.onAnswer?.(given);
       },
+      ...(!turn.desktopSpeech &&
+        !turn.camera &&
+        !this.isExternalPhone(call) && { askIfAsked: true }),
       ...(this.blockedSend(call) && {
         onSendsMessage: () => {
           turn.sendsMessage = true;
@@ -5670,16 +5666,13 @@ export class OpenAiLiveGateway {
       return verdict;
     });
     if (this.isForgotten(call, turn)) return "none";
+    // Whether it takes her computer is not for the judge to overrule: she says so by handing it over.
+    // Held back is what asked for nothing, and what she can answer from what she has. With the Mac's
+    // screen or the camera, and for a caller, it was not asked.
     turn.mayBeWork =
-      intent === "none" &&
-      answer?.choice === "none" &&
-      WORK_CHOICES.reduce((sum, name) => sum + (answer!.probabilities[name] ?? 0), 0) >=
-        MAY_BE_WORK &&
-      // These have an answer of their own, or a question to ask first. With the camera on, the judge
-      // calls it no work to be asked about what she sees. What a caller says is not routed by this.
-      !turn.desktopSpeech &&
-      !turn.camera &&
-      !this.isExternalPhone(call) &&
+      (intent === "none" || intent === "offer") &&
+      answer?.choice === intent &&
+      answer.asked?.choice === "yes" &&
       !turn.knownPlans &&
       !turn.offeredScreen &&
       (!input.onAsksNoState || answer.asksState?.choice === "no");

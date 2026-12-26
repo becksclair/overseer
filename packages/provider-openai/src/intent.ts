@@ -128,6 +128,8 @@ export type TurnIntentRequest = {
   hiddenReply?: { before?: string; onAnswersTo: (what: AnswersTo, isSure: boolean) => void };
   /** Called if this turn is known not to ask how things stand with what was asked for before. */
   onAsksNoState?: () => void;
+  /** Also judge whether the turn asks for anything at all, which the answer then says. */
+  askIfAsked?: boolean;
   /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
@@ -156,6 +158,8 @@ export type TurnAnswer = {
   answersTo?: { choice: string; confidence: number };
   /** Whether the turn asks how things stand with what was asked for before, where it was asked. */
   asksState?: { choice: string; confidence: number };
+  /** Whether the turn asks for anything at all, where it was asked. */
+  asked?: { choice: string; confidence: number };
   /** What the turn calls off, if anything. */
   calledOff?: { choice: string; confidence: number };
 };
@@ -240,6 +244,27 @@ const ASKS_STATE: Question = {
   ],
 };
 const ASKS_STATE_MIN_CONFIDENCE = 0.75;
+
+/**
+ * Asked beside the intent. The voice model hands over what she finds needs work, so on that the
+ * judge is not to overrule her. It only has to tell a request from talk.
+ */
+const ASKED: Question = {
+  name: "asked",
+  instructions: "Does the user's last turn ask the assistant for anything, anywhere in it?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        "Something in it wants an answer or an action: a question or a request, also a short one after other talk, and also one that the assistant might manage by itself",
+    },
+    {
+      value: "no",
+      description:
+        "Only talk: thanks, a goodbye, a reaction, an opinion or a feeling, a rhetorical or tag question, news of what the user did or will do, something unfinished, or something taken back",
+    },
+  ],
+};
 
 /**
  * Asked beside the intent. Calling off a reminder sounds like calling off the work that runs, so as
@@ -717,6 +742,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       onSendsMessage,
       hiddenReply,
       onAsksNoState,
+      askIfAsked,
       onLookupMode,
       signal,
       onAnswer,
@@ -1177,6 +1203,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(askScreen && desktopMode ? [OPERATES_SCREEN] : []),
           ...(askShown ? [SHOWN(askShown)] : []),
           ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
+          ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
           CALLED_OFF,
         ],
@@ -1186,6 +1213,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const asksState = onAsksNoState && additional.pop();
       if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
         onAsksNoState?.();
+      const asked = askIfAsked ? additional.pop() : undefined;
       const answersTo = hiddenReply && additional.pop();
       if (answersTo)
         hiddenReply?.onAnswersTo(
@@ -1218,6 +1246,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(shown && { shown: verdictOf(shown) }),
           ...(answersTo && { answersTo: verdictOf(answersTo) }),
           ...(asksState && { asksState: verdictOf(asksState) }),
+          ...(asked && { asked: verdictOf(asked) }),
           ...(calledOff && { calledOff: verdictOf(calledOff) }),
         },
       );

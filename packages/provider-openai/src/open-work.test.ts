@@ -262,7 +262,9 @@ describe("when she answers herself", () => {
                 ? { choice: "none", confidence: 0.9 }
                 : name === "asks_state"
                   ? state
-                  : { choice: "nothing", confidence: 0.9 },
+                  : name === "asked"
+                    ? { choice: "no", confidence: 0.9 }
+                    : { choice: "nothing", confidence: 0.9 },
             ),
           });
         }) as unknown as typeof fetch,
@@ -272,7 +274,7 @@ describe("when she answers herself", () => {
     for (const [index, words] of ["Hm, all good?", "And the ferry?", "Well?"].entries())
       expect(await c.asks(words, `state-${index}`)).toContain(FERRY);
     // It is asked in the one request that every turn makes.
-    expect(questions).toEqual(answers.map(() => ["intent", "asks_state", "called_off"]));
+    expect(questions).toEqual(answers.map(() => ["intent", "asked", "asks_state", "called_off"]));
   });
 
   test("nothing open is said as that, and what is not known as not known", async () => {
