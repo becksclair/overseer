@@ -3411,7 +3411,9 @@ describe("as they are leaving", () => {
     judged.resolve("awaited");
     await verdict();
     expect(counts(c)).toEqual([2, 0, 0]);
-    // Their words come after their voice.
+    // Their words come after their voice, even after it has stopped.
+    c.push("session.input_audio.speech_stopped");
+    expect(counts(c)).toEqual([2, 0, 0]);
     c.owner(12_300, 13_000, " Oh wait, one more thing.");
     await turnEnds();
     expect(counts(c)).toEqual([2, 0, 1]);

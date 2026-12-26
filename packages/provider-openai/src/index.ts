@@ -1126,6 +1126,8 @@ type OpenTurn = {
     isLeaving?: boolean;
   };
   cueTimer?: Timer;
+  /** What was heard of this turn when their voice was last heard again. */
+  textBefore?: string;
   /** What she could see while these words were spoken. It can be gone before they are finished. */
   inSight?: { camera: boolean };
   /** Where her words ran on into another exchange. */
@@ -3407,6 +3409,7 @@ export class OpenAiLiveGateway {
       }
       if (call.open.user) {
         call.open.user.speechStopped = undefined;
+        call.open.user.textBefore = call.open.user.text;
         // If a fast Analysis Mode question timer was armed while the user paused
         // mid-sentence, push it back out to userTurnGapMs so continuing speech cannot commit early.
         if (call.analysis) {
@@ -4884,11 +4887,11 @@ export class OpenAiLiveGateway {
 
   /**
    * Her goodbye follows theirs at once, so what is open cannot wait until their turn counts as over.
-   * But their voice is heard before the words of what they add.
+   * But their voice is heard, and can have stopped again, before the words of what they add.
    */
   private addAtGoodbye(call: ActiveCall, turn: OpenTurn): void {
-    const { cue, text } = turn;
-    const isDone = cue?.text === text && call.userSpeechStopped !== false;
+    const { cue, text, textBefore } = turn;
+    const isDone = cue?.text === text && text !== textBefore && call.userSpeechStopped !== false;
     if (cue?.isLeaving && isDone && this.mayNoteIn(call, turn)) this.addToReply(call, turn);
   }
 
