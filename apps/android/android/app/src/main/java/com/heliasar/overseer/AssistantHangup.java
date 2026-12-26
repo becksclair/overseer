@@ -1,11 +1,25 @@
 package com.heliasar.overseer;
 
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import org.json.JSONObject;
 
 final class AssistantHangup {
     enum Result { DONE, RETRY, UNACKNOWLEDGED }
+
+    private static long generation;
+
+    static void callStarted() {
+        generation++;
+    }
+
+    static Consumer<String> currentReceipt(Executor main, Consumer<String> show) {
+        long ended = generation;
+        return text -> main.execute(() -> {
+            if (generation == ended) show.accept(text);
+        });
+    }
 
     private final AssistantVoice.Binding call;
     private final Callable<JSONObject> delete;

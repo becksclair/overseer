@@ -122,6 +122,7 @@ final class AssistantVoice {
             return;
         }
         AssistantVoice opening = new AssistantVoice(app, device, status);
+        AssistantHangup.callStarted();
         current = opening;
         // The watch saves its pending binding before checking CallAudioPlugin.callInProgress().
         if (WearPhoneService.binding(app) != null) {
@@ -553,7 +554,8 @@ final class AssistantVoice {
         if (controlBinding != null) {
             Binding target = controlBinding;
             AssistantHangup endingCall = new AssistantHangup(target, () -> control.hangup(target),
-                connected ? text -> MAIN.post(() -> Toast.makeText(app, text, Toast.LENGTH_LONG).show()) : null);
+                connected ? AssistantHangup.currentReceipt(MAIN::post,
+                    text -> Toast.makeText(app, text, Toast.LENGTH_LONG).show()) : null);
             SIGNALING.execute(() -> hangup(endingCall, 0));
         }
         Consumer<String> listener = status;

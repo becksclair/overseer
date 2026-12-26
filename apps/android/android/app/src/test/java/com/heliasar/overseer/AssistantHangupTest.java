@@ -19,6 +19,23 @@ public final class AssistantHangupTest {
             new JSONObject().put("voiceSessionId", "thread").put("logicalCallId", id));
     }
 
+    @Test public void newCallSupersedesEvenAQueuedReceiptWithoutCancellingCleanup() {
+        var main = new ArrayList<Runnable>();
+        var attempts = new AtomicInteger();
+        var end = new AssistantHangup(call, () -> {
+            attempts.incrementAndGet();
+            return response("call", "Call cost · $0.30");
+        }, AssistantHangup.currentReceipt(main::add, notices::add));
+        assertEquals(AssistantHangup.Result.DONE, end.tryEnd(false));
+        AssistantHangup.callStarted();
+        main.remove(0).run();
+        assertTrue(notices.isEmpty());
+        assertEquals(1, attempts.get());
+        AssistantHangup.currentReceipt(main::add, notices::add).accept("Call cost · $0.12");
+        main.remove(0).run();
+        assertEquals(List.of("Call cost · $0.12"), notices);
+    }
+
     @Test public void showsTheOriginatingReceiptOnceAfterRetry() throws Exception {
         String text = "Call cost · ~$0.21  Voice ~$0.20  Brain & tools $0.01";
         var attempts = new AtomicInteger();

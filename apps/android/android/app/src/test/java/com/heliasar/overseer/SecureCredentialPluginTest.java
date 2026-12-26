@@ -91,10 +91,10 @@ public class SecureCredentialPluginTest {
                         Thread.currentThread().interrupt();
                     }
                 });
-                reading.await();
+                assertTrue(reading.await(2, TimeUnit.MINUTES));
                 signaling.execute(ended::countDown);
                 assertNotSame(catalog, signaling);
-                ended.await();
+                assertTrue(ended.await(2, TimeUnit.MINUTES));
             } finally {
                 release.countDown();
             }
