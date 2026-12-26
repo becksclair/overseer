@@ -1578,9 +1578,16 @@ type PendingQuietContext = {
   current: () => boolean;
 };
 type MemoryRequest = { call: FunctionCall; lines: readonly string[]; current: () => boolean };
+/** So that she can tell what is still the case from news, and need not say it twice. */
+const FOUND_AGAIN: Record<VoiceLocale, string> = {
+  en: "(You were told this before. It was found again just now.)",
+  "es-ES": "(Ya te lo habían dicho. Se ha vuelto a encontrar ahora mismo.)",
+};
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
   briefs: LabelledText[];
+  /** The latest of the briefs in which each line was found, whether it was told again there or not. */
+  foundIn: Map<string, number>;
   /** Collective recall briefs already injected (kept out of untrusted Brain `backgroundFor`). */
   memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
   /** Normalized conversation fingerprints already completed on this call. */
@@ -1597,6 +1604,7 @@ type QuietTalk = {
 };
 const newTalk = (): QuietTalk => ({
   briefs: [],
+  foundIn: new Map(),
   memoryBriefs: [],
   completedContextKeys: new Set(),
   completedCallIds: new Set(),
@@ -11026,23 +11034,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lane: QuietLane,
     current: () => boolean,
     { text: brief, sources }: LabelledText,
+    /** It only quotes what the call has already, so what it repeats was not found anew. */
+    isQuoted: boolean,
   ) => {
     if (!current()) return;
     const connection = openAiConnections.get(call.voiceSessionId);
     const seen = briefedOf(connection);
     const told: ToldTimes = new Map();
     const kept: string[] = [];
+    const found = new Set<string>();
     const nowMs = Date.now();
+    const { briefs, foundIn } = lane.talk;
     for (const rawLine of brief.split(/\r?\n/u)) {
       const line = rawLine.trim();
       if (!line || isQuietNothingRelevant(line)) continue;
       const fp = normalizeBriefFingerprint(line);
-      if (fp && seen.has(fp)) continue;
-      if (fp) {
-        seen.set(fp, nowMs);
-        told.set(fp, nowMs);
+      if (!fp) {
+        kept.push(line);
+        continue;
       }
-      kept.push(line);
+      if (found.has(fp)) continue;
+      found.add(fp);
+      const isKnown = seen.has(fp);
+      // Nothing links a finding to an earlier one, so what was told since may have replaced it.
+      if (isKnown && (isQuoted || (foundIn.get(fp) ?? -1) === briefs.length - 1)) continue;
+      told.set(fp, nowMs);
+      kept.push(
+        isKnown ? `${line} ${FOUND_AGAIN[sessionLocale(call.voiceSessionId) ?? "en"]}` : line,
+      );
     }
     const onSent = contextLedger?.lookup(call.voiceSessionId, "background_lookup", {
       status: "found",
@@ -11053,7 +11072,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    lane.talk.briefs.push({ text: filteredBrief, sources });
+    for (const fp of found) foundIn.set(fp, briefs.length);
+    briefs.push({ text: filteredBrief, sources });
     console.log(`Quiet background lookup injected ${kept.length} line(s)`);
     options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
@@ -12085,16 +12105,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (result.completed && result.brief) {
         // It was written from the conversation and the briefs before it too.
         const spoken = openAiConnections.get(request.call.voiceSessionId)?.spoken.current;
-        deliverContextBrief(request.call, lane, request.current, {
-          text: result.brief,
-          sources: joinSources([
-            result.sources ?? "unknown",
-            asCarried(spoken ?? "unknown"),
-            ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map(({ sources }) =>
-              asCarried(sources),
-            ),
-          ]),
-        });
+        const sources = joinSources([
+          result.sources ?? "unknown",
+          asCarried(spoken ?? "unknown"),
+          ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map((told) =>
+            asCarried(told.sources),
+          ),
+        ]);
+        const found = { text: result.brief, sources };
+        deliverContextBrief(request.call, lane, request.current, found, !!quietPrep);
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
           status: result.completed ? "empty" : "failed",
