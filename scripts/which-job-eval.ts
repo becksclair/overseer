@@ -7,9 +7,12 @@
  *   --own-only     only the turns said while nothing but the call's own work can be meant
  *   --kept         tell the classifier of saved rules too, as on a call of an owner who has some
  *   --corrections  only stops and corrections of a saved rule that are about the same
- *   --limit 0.25   the most that may be noted for the purpose before nothing more is asked
+ *   --answers      a file that keeps every answer of the classifier, so that what is asked in the
+ *                  same words again costs nothing. For a change to what is made of the answers
+ *   --limit 0.25   the most that may be noted for the purpose. Looked at before each request
  *   --classifier   the path of another version of `intent.ts` to count instead
  */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -22,7 +25,13 @@ import {
 import { projectOpenAiKey } from "./project-env.ts";
 import { asRequest, CALLS } from "./screen-look-eval.ts";
 import { meterCalls } from "./voice-spend.ts";
-import { KEPT_STOPS, type StopTurn, STOP_TURNS, withKept } from "./which-job-set.ts";
+import {
+  KEPT_STOPS,
+  type StopTurn,
+  STOP_TURNS,
+  STOPS_WITH_CORRECTIONS,
+  withKept,
+} from "./which-job-set.ts";
 
 const { values } = parseArgs({
   options: {
@@ -30,6 +39,7 @@ const { values } = parseArgs({
     "own-only": { type: "boolean" },
     kept: { type: "boolean" },
     corrections: { type: "boolean" },
+    answers: { type: "string" },
     limit: { type: "string", default: "0.25" },
     classifier: { type: "string" },
     verbose: { type: "boolean" },
@@ -42,9 +52,42 @@ const createDecisionsClassifier: typeof current = values.classifier
   ? (await import(resolve(values.classifier))).createDecisionsClassifier
   : current;
 const meter = meterCalls({ limitUsd: Number(values.limit) });
+/** Well over what one request costs, so that those under way cannot pass the limit together. */
+const MOST_PER_REQUEST_USD = 0.001;
+const answers = new Map<string, unknown>(
+  values.answers && existsSync(values.answers)
+    ? Object.entries(JSON.parse(readFileSync(values.answers, "utf8")))
+    : [],
+);
+const { answers: file } = values;
+// Also when the run is cut short: they are paid for.
+if (file)
+  process.on("exit", () =>
+    writeFileSync(file, JSON.stringify(Object.fromEntries(answers)), { mode: 0o600 }),
+  );
+const ask = async (url: string | URL | Request, init?: RequestInit) => {
+  const asked = String(init?.body);
+  const known = answers.get(asked);
+  if (known) return Response.json(known);
+  const release = await meter.hold(MOST_PER_REQUEST_USD, MOST_PER_REQUEST_USD);
+  if (!release) throw new Error(meter.refusal(MOST_PER_REQUEST_USD));
+  try {
+    const response = await fetch(url, init);
+    if (response.ok) {
+      const answer = (await response.clone().json()) as object;
+      // Read from the file it costs nothing.
+      answers.set(asked, { ...answer, usage: { input_tokens: 0, output_tokens: 0 } });
+    }
+    return response;
+  } finally {
+    release();
+  }
+};
 const classify = createDecisionsClassifier({
   apiKey,
-  timeoutMs: 20_000,
+  // It includes the wait for others under way when the limit is near.
+  timeoutMs: 60_000,
+  fetch: ask as typeof fetch,
   onUsage: meter.observe,
   onError: (error) => {
     throw error;
@@ -66,16 +109,18 @@ function outcome(turn: StopTurn, intent: TurnIntent, about: JobsVerdict | undefi
   const isStop = settled.intent === "cancel";
   // A stop without a name goes to the work of the call.
   const stops = settled.stops ?? (isStop ? jobs : "nothing");
-  if (isStop && stops === "unclear") return "ask";
-  const stopped = Array.isArray(stops) ? stops : [];
+  const stopped =
+    stops === "unclear" ? ["ask"] : Array.isArray(stops) ? stops.map(({ id }) => id) : [];
   const goesOn = wants.endsWith("request") && isRequest(settled.intent) ? ["request"] : [];
-  return [...stopped.map(({ id }) => id), ...goesOn].join("+") || "nothing";
+  return [...stopped, ...goesOn].join("+") || "nothing";
 }
 /** Stopping the wrong one costs its work. To ask once too often costs a sentence. */
 function kindOf({ wants, jobs }: StopTurn, got: string) {
   if (got === wants) return "right";
-  if (got === "ask")
+  if (got.startsWith("ask")) {
+    if (wants.endsWith("request") && !got.endsWith("request")) return "lost";
     return jobs.some(({ id }) => wants.split("+").includes(id)) ? "asked" : "askedOfNone";
+  }
   const named = got === "nothing" ? [] : got.split("+");
   // The work of the call may stop for something new, but not without that being begun.
   const own = wants === "request" ? jobs.filter(({ isCalls }) => isCalls).map(({ id }) => id) : [];
@@ -86,7 +131,11 @@ function kindOf({ wants, jobs }: StopTurn, got: string) {
     : "missed";
 }
 
-const all = values.corrections ? KEPT_STOPS : values.kept ? STOP_TURNS.map(withKept) : STOP_TURNS;
+const all = values.corrections
+  ? [...KEPT_STOPS, ...STOPS_WITH_CORRECTIONS]
+  : values.kept
+    ? STOP_TURNS.map(withKept)
+    : STOP_TURNS;
 const turns = all.filter(
   (turn) =>
     (!values.group || turn.group === values.group) && (!values["own-only"] || isOwnOnly(turn)),
@@ -96,7 +145,6 @@ const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, askedOfNone: 0, lost
 const stops = { all: 0, asked: 0, left: 0 };
 const requests = { all: 0, lost: 0 };
 for (const kind of ["plain", "briefed", "Computer Use"]) {
-  meter.allow();
   await Promise.all(
     turns.map(async (turn) => {
       let about: JobsVerdict | undefined;
@@ -123,7 +171,7 @@ for (const kind of ["plain", "briefed", "Computer Use"]) {
       const named = turn.wants.split("+").filter((id) => jobs.some((job) => job.id === id));
       if (named.length) {
         stops.all += 1;
-        if (got === "ask") stops.asked += 1;
+        if (has[0] === "ask") stops.asked += 1;
         else if (!named.every((id) => has.includes(id))) stops.left += 1;
       }
       if (turn.wants.endsWith("request")) {
@@ -135,7 +183,7 @@ for (const kind of ["plain", "briefed", "Computer Use"]) {
         (of) => of && `${of.choice} ${of.confidence.toFixed(2)}`,
       );
       console.log(
-        `${how.padEnd(8)} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}, changes what is kept ${sure[3]}, about talk ${about?.isAboutTalk}`,
+        `${how.padEnd(8)} ${turn.group} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}, changes what is kept ${sure[3]}, about talk ${about?.isAboutTalk}`,
       );
     }),
   );
