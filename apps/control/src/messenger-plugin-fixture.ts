@@ -107,29 +107,33 @@ export async function installMessenger(dir: string, ledger: Ledger) {
       mcpServers: { messenger: { type: "streamable-http", url: messenger.url } },
     }),
   );
-  const grants = new PortableMcpGrants(ledger.database);
   const id = { plugin: "messenger", server: "messenger" };
-  grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
+  new PortableMcpGrants(ledger.database).enable(
+    id,
+    (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision,
+  );
   ledger.plugins.upsertInstallation({
     plugin: "messenger",
     enabled: true,
     permissionTier: "allow_low_risk",
   });
-  const pool = new PortableMcpPool({
-    grants,
-    stateStore: ledger.plugins,
-    stateDirectory,
-    roots: [pluginsRoot],
-  });
+  const pools: PortableMcpPool[] = [];
+  /** What a worker coordinator needs to reach the plugin, also on a copy of the ledger. */
+  const workersOn = ({ database, plugins: stateStore }: Ledger) => {
+    const grants = new PortableMcpGrants(database);
+    const pool = new PortableMcpPool({ grants, stateStore, stateDirectory, roots: [pluginsRoot] });
+    pools.push(pool);
+    return { stateStore, pool, stateDirectory, pluginsRoots: [pluginsRoot] };
+  };
   return {
     received: messenger.received,
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
-    /** What a worker coordinator needs to reach the plugin. */
-    workers: { stateStore: ledger.plugins, pool, stateDirectory, pluginsRoots: [pluginsRoot] },
+    workers: workersOn(ledger),
+    workersOn,
     async close() {
-      await pool.close();
+      await Promise.all(pools.map((pool) => pool.close()));
       messenger.stop();
     },
   };

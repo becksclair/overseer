@@ -12,10 +12,11 @@ import {
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import { keepsDelivery } from "@overseer/brain-operator";
-import { isDeepStrictEqual } from "node:util";
 import { forCard, HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
+import { ApprovedCardStore, type CutOffWork, workKey } from "./approved-cards.ts";
+import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
@@ -27,6 +28,7 @@ import type {
   PhoneActionOpen,
   PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
@@ -111,8 +113,8 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   state: "waiting" | "approved" | AllowedCallOutcome | OwnCallOutcome;
   /** Since when it stands like this. */
   since: number;
-  /** What a later card shares one of if it asks for the same again. No model reads it. */
-  matches: readonly unknown[];
+  /** Fingerprints. A later card shares one of them if it asks for the same again. */
+  matches: readonly string[];
   /**
    * The state in which the operator last heard of it, and when. `by` is the prompt's command or the
    * tool call that carried it there, and `isInDoubt` says that the thread may not have it: it is
@@ -133,6 +135,19 @@ export const cameToNothing = (
 
 /** What a later try has to know first: whether it was done already, or may have been. */
 const MOST_TELLING = ["done", "unknown", "unreadable", "refused", "not_run"] as const;
+
+/** What became of those of these cards that asked for the same as this one. */
+function earlierOf(
+  card: OwnerCard,
+  others: readonly OwnerCard[],
+): Pick<PluginApprovalChange, "earlier"> {
+  // One that is still under way says nothing yet, and may end while this card is up.
+  const before = new Set(others.filter((other) => isSame(other, card)).map(({ state }) => state));
+  const most = MOST_TELLING.find((outcome) => before.has(outcome));
+  const isAnotherUnknown = before.has("unknown") || before.has("unreadable");
+  const earlier = most === "done" && isAnotherUnknown ? "done_and_unknown" : most;
+  return earlier ? { earlier } : {};
+}
 
 /** What became of a call that the owner approved, or that needed no approval. */
 const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
@@ -194,8 +209,8 @@ const isSame = (one: OwnerCard, other: OwnerCard) =>
   one.tool === other.tool &&
   shareOne(one.matches, other.matches);
 
-const shareOne = (some: readonly unknown[], others: readonly unknown[]) =>
-  some.some((one) => others.some((other) => isDeepStrictEqual(one, other)));
+const shareOne = (some: readonly string[], others: readonly string[]) =>
+  some.some((one) => others.includes(one));
 
 type ToolOfServer = { plugin: string; server: string; tool: CachedMcpTool };
 
@@ -204,25 +219,25 @@ type Acted = {
   plugin: string;
   server: string;
   tool: string;
-  matches: readonly unknown[];
+  matches: readonly string[];
   state: "approved" | "declined" | AllowedCallOutcome;
 };
 
 /**
  * The saved draft, or whatever else the plugin's review reads, stays itself when it is changed and
  * tried again. A message can also be saved anew, and then it says the same to the same people. A
- * call without either is its arguments.
+ * call without either is its arguments. Only fingerprints of these are kept.
  */
 function matchesOf(
   subject: readonly unknown[] | undefined,
   message: OutgoingMessage | undefined,
   args: Record<string, unknown>,
-): unknown[] {
-  const saved = subject ? [{ subject }] : [];
-  if (!message) return subject ? saved : [{ args }];
+): string[] {
+  const saved = subject ? [fingerprint({ subject })] : [];
+  if (!message) return subject ? saved : [fingerprint({ args })];
   // These two tell of the draft's past and of its cleaning, not what the message is.
   const content = { ...message, hiddenCharacters: undefined, mayAlreadyBeSent: undefined };
-  return [...saved, { content }];
+  return [...saved, fingerprint({ content })];
 }
 
 function recipients(message: OutgoingMessage): string | undefined {
@@ -295,8 +310,11 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
-  /** Tasks whose work was cut off, and from when on what they did may not have been read. */
-  readonly #cutOff = new Map<string, number>();
+  /** By task, the work that was cut off. */
+  readonly #cutOff = new Map<string, CutOffWork>();
+  readonly #store: ApprovedCardStore;
+  /** What an earlier process noted as told. The daemon may have ended before the thread had it. */
+  readonly #inherited = new WeakSet<NonNullable<OwnerCard["told"]>>();
   readonly #shutdown = new AbortController();
   readonly #unsubscribe: () => void;
 
@@ -304,6 +322,13 @@ export class PluginApprovals {
     private readonly ledger: Ledger,
     private readonly onChange?: (change: PluginApprovalChange) => void,
   ) {
+    this.#store = new ApprovedCardStore(ledger.database);
+    const { cards, cutOff } = this.#store.restore(Date.now());
+    for (const card of cards) {
+      if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
+      this.#cards.set(card.sessionId, [...(this.#cards.get(card.sessionId) ?? []), card]);
+    }
+    for (const work of cutOff) this.#cutOff.set(workKey(work), work);
     this.#unsubscribe = onLegReadsWithdrawn(ledger.database, ({ threadId }) => {
       for (const card of [...this.#cards.values()].flat())
         if (card.told?.by && brainThreadId(card.sessionId, card.threadGeneration) === threadId)
@@ -332,8 +357,8 @@ export class PluginApprovals {
   }
 
   /**
-   * What the owner approved since the daemon started and the card that is up now, oldest first. A
-   * Reset leaves nothing of it.
+   * What the owner approved in this conversation and the card that is up now, oldest first. A Reset
+   * leaves nothing of it.
    */
   cards(sessionId: string, threadGeneration: number): readonly OwnerCard[] {
     const cards = this.#cards.get(sessionId) ?? [];
@@ -342,7 +367,8 @@ export class PluginApprovals {
 
   /**
    * The cards, after forgetting what a cut took from the thread. A delivery that the thread has not
-   * recorded yet stays in doubt: a waiting prompt keeps what it says of a card.
+   * recorded yet stays in doubt: a waiting prompt keeps what it says of a card. One of an earlier
+   * process that is not recorded never will be.
    */
   #checked(sessionId: string, threadGeneration: number): readonly OwnerCard[] {
     const cards = this.cards(sessionId, threadGeneration);
@@ -353,24 +379,63 @@ export class PluginApprovals {
     for (const card of cards) {
       if (!card.told?.isInDoubt) continue;
       const isKept = keepsDelivery(records, card.told.by!);
-      if (isKept === false) delete card.told;
-      else if (isKept) delete card.told.isInDoubt;
+      if (isKept) delete card.told.isInDoubt;
+      else if (isKept === false || this.#inherited.has(card.told)) {
+        delete card.told;
+        this.#save(card);
+      }
     }
     return cards;
+  }
+
+  /**
+   * Keeps what has become of a card, unless it still waits: that one ends with the daemon. If it
+   * cannot be kept, the call goes on.
+   */
+  #save(card: OwnerCard, how: "add" | "update" = "update") {
+    this.#keep(() => this.#store[how](card));
+  }
+
+  #keep(write: () => void) {
+    try {
+      write();
+    } catch (error) {
+      note("approval.unsaved", { error });
+    }
   }
 
   /**
    * The work of a task was cut off, and what the owner had approved for it since then is told with
    * its outcome. The operator may not have read any of it.
    */
-  cutOff(sessionId: string, taskId: string, since: number) {
-    const cards = (this.#cards.get(sessionId) ?? []).filter((card) => card.taskId === taskId);
-    // Without a card there is nothing to tell later either.
-    if (cards.length) this.#cutOff.set(taskId, since);
-    for (const card of cards) if (this.#isCutOff(card)) delete card.told;
+  cutOff(work: Omit<CutOffWork, "at" | "checkCalls"> & Partial<Pick<CutOffWork, "checkCalls">>) {
+    const { sessionId, threadGeneration, taskId, cause, checkCalls } = work;
+    const cards = this.cards(sessionId, threadGeneration).filter((card) => card.taskId === taskId);
+    // Without a card, and unless it was a check, there is nothing to tell later.
+    if (!cards.length && !checkCalls) return;
+    const key = workKey(work);
+    const known = this.#cutOff.get(key);
+    // It had ended for another reason, and the daemon only stopped before that was over.
+    const cut =
+      cause === "stop" && known
+        ? known
+        : { ...work, at: new Date().toISOString(), checkCalls: checkCalls ?? [] };
+    this.#cutOff.set(key, cut);
+    this.#keep(() => this.#store.saveCutOff(cut));
+    for (const card of cards) {
+      if (!this.#isCutOff(card)) continue;
+      delete card.told;
+      this.#save(card);
+    }
   }
 
-  readonly #isCutOff = ({ taskId, at }: OwnerCard) => at >= (this.#cutOff.get(taskId) ?? Infinity);
+  /** The work that was cut off in conversations that go on, oldest first. */
+  cutOffWork(): CutOffWork[] {
+    return [...this.#cutOff.values()].filter((work) => this.#store.isCurrent(work));
+  }
+
+  readonly #isCutOff = (card: OwnerCard) =>
+    card.at >= (this.#cutOff.get(workKey(card))?.since ?? Infinity);
 
   /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
@@ -388,25 +453,28 @@ export class PluginApprovals {
       accepted: (by) => {
         const at = Date.now();
         // In doubt until the thread has it: a cut may already have passed while it was on its way.
-        cards.forEach(
-          (card, index) => (card.told = { state: states[index]!, at, by, isInDoubt: true }),
-        );
+        for (const [index, card] of cards.entries()) {
+          card.told = { state: states[index]!, at, by, isInDoubt: true };
+          this.#save(card);
+        }
       },
     };
   }
 
-  /** By card, what the owner approved for a task since then and what has become of it. */
-  approvedSince(
-    sessionId: string,
-    threadGeneration: number,
-    taskId: string,
-    since: number,
-  ): ReadonlyMap<string, string> {
-    return new Map(
-      this.cards(sessionId, threadGeneration)
-        .filter((card) => card.taskId === taskId && card.at >= since && card.state !== "waiting")
-        .map((card) => [card.approvalId, ownerCardBrief(card, this.#isCutOff(card))]),
-    );
+  /** What the owner approved for a task since then and what has become of it. */
+  approvedSince({
+    sessionId,
+    threadGeneration,
+    taskId,
+    since,
+  }: Omit<CutOffWork, "at" | "cause" | "checkCalls">) {
+    return this.cards(sessionId, threadGeneration)
+      .filter((card) => card.taskId === taskId && card.at >= since && card.state !== "waiting")
+      .map((card) => ({
+        approvalId: card.approvalId,
+        state: card.state,
+        text: ownerCardBrief(card, this.#isCutOff(card)),
+      }));
   }
 
   /**
@@ -417,6 +485,20 @@ export class PluginApprovals {
     return this.#checked(sessionId, threadGeneration).some(({ state, since, told }) => {
       if (since > writtenAt) return true;
       return state !== "done" && !(told?.state === state && told.at <= writtenAt);
+    });
+  }
+
+  /**
+   * What has become of the cards in this conversation since then, as it was reported at the time. A
+   * call that goes on over a restart of the daemon is told again.
+   */
+  outcomesSince(sessionId: string, threadGeneration: number, since: number) {
+    return this.cards(sessionId, threadGeneration).flatMap((card, index, cards) => {
+      const state = MOST_TELLING.find((outcome) => outcome === card.state);
+      if (!state || card.since < since) return [];
+      const { approvalId, taskId, plugin, tool, sendsMessage, to } = card;
+      const about = { sessionId, threadGeneration, taskId, approvalId, plugin, tool, sendsMessage };
+      return [{ ...about, ...(to && { to }), state, ...earlierOf(card, cards.slice(0, index)) }];
     });
   }
 
@@ -515,7 +597,7 @@ export class PluginApprovals {
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const to = message && recipients(message);
       const matches = matchesOf(subject, message, toolArgs);
-      const own = [...matches, { args: toolArgs }];
+      const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined") => {
         if (tool.annotations?.readOnlyHint === true) return;
         const call: Acted = { plugin, server, tool: tool.name, matches: own, state };
@@ -634,14 +716,7 @@ export class PluginApprovals {
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
-        // One that is still under way says nothing yet, and may end while this card is up.
-        const before = new Set(
-          others.filter((other) => isSame(other, shown)).map((other) => other.state),
-        );
-        const most = MOST_TELLING.find((outcome) => before.has(outcome));
-        const isAnotherUnknown = before.has("unknown") || before.has("unreadable");
-        const earlier = most === "done" && isAnotherUnknown ? "done_and_unknown" : most;
-        this.onChange?.({ ...about, state, ...(earlier && { earlier }) });
+        this.onChange?.({ ...about, state, ...earlierOf(shown, others) });
       };
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.
@@ -675,6 +750,8 @@ export class PluginApprovals {
             if (isOwn) shown.isOwnTool = true;
             if (isOwn && !ownOutcome) shown.isUntracked = true;
             if (isOwn && !this.#isCutOff(shown)) shown.told = { state: result, at };
+            // Before the call can start, so that a stop from here on cannot lose it.
+            this.#save(shown, "add");
           } else this.#cards.set(session, [...others]);
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
@@ -685,9 +762,11 @@ export class PluginApprovals {
             shown.state = state;
             shown.since = Date.now();
             if (shown.told) shown.told = { state, at: shown.since };
+            this.#save(shown);
           });
           void callOutcome?.then((cameTo) => {
             Object.assign(shown, { state: cameTo, since: Date.now() });
+            this.#save(shown);
             report(cameTo);
             const up = this.#pending.get(session);
             if (up && isSame(up.shown, shown)) up.retell();
@@ -719,9 +798,8 @@ export class PluginApprovals {
       forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown> }) {
         const calls = madeEarlier(call);
-        const same = calls.findLast(({ what }) =>
-          shareOne(what.matches, [{ args: call.arguments }]),
-        );
+        const args = fingerprint({ args: call.arguments });
+        const same = calls.findLast(({ what }) => what.matches.includes(args));
         if (same?.repeat === "unclear") return "ask" as const;
         if (acted.isOwnerSilent) return "harmless" as const;
         if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;

@@ -3,6 +3,7 @@
  * request, so what the owner writes meanwhile ends it and runs at once. Real sockets against the
  * real daemon, with scripted models and a made-up plugin that counts what reached it.
  */
+import { Database } from "bun:sqlite";
 import { describe, expect, spyOn, test } from "bun:test";
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract } from "@overseer/operator-contract";
@@ -17,10 +18,12 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import type { Ledger } from "./ledger.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { everyCommit } from "./test-support.ts";
 import { type Call, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -39,6 +42,7 @@ const CHECK = "An automatic check of your reply";
 /** How her thread hears of it, and how the thread of another device does. */
 const STOPPED_HERE = "started the last check of your reply by itself";
 const STOPPED_ELSEWHERE = "while Overseer, by itself, had you check your last reply";
+const DONE = "The plugin answered it without an error.";
 const LIST: Call = ["list_reminders"];
 /** She waits for the worker that she started last. */
 const WAITS: Step = (request) => [
@@ -49,6 +53,11 @@ const WAITS: Step = (request) => [
 /** The provider names each call. */
 class Calls extends FakePhoneRealtime {
   next = "rtc_mac";
+  readonly noted: { key: string; brief: string; toSay?: () => string | undefined }[] = [];
+  noteWatch(input: Calls["noted"][number]) {
+    this.noted.push(input);
+    return true;
+  }
   override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
     const call = await super.createCall(input);
     return input.voiceSessionId === "mac" ? { ...call, providerSessionId: this.next } : call;
@@ -77,10 +86,21 @@ async function conversation(
       return judge();
     },
   });
-  const { ledger, runtime } = work;
-  enrollPhone(ledger, "phone");
-  const desk = await work.owner("mac", undefined, CARDS);
-  const pocket = await work.owner("pocket", "phone", CARDS);
+  const { runtime } = work;
+  enrollPhone(work.ledger, "phone");
+  const connectBoth = async () => {
+    const desk = await work.owner("mac", undefined, CARDS);
+    const pocket = await work.owner("pocket", "phone", CARDS);
+    return {
+      desk,
+      pocket,
+      /** The cards of the Mac as the phone shows them, and those of the phone on the Mac. */
+      onPhone: cardScreen(pocket.socket, "pocket", "android"),
+      onMac: cardScreen(desk.socket, "mac", "desktop"),
+    };
+  };
+  const both = await connectBoth();
+  const { desk, pocket } = both;
   /** A message with a file that the owner gave her there earlier. */
   const sendsFrom = async (owner: typeof desk) => {
     const id = await owner.upload("menu.txt", "Menu");
@@ -91,18 +111,25 @@ async function conversation(
   const before = work.requests.length;
   // Only what nobody asked for needs a card then.
   const letSend = () =>
-    ledger.plugins.upsertInstallation({
+    work.ledger.plugins.upsertInstallation({
       plugin: "messenger",
       enabled: true,
       permissionTier: "full_access",
     });
   const at = {
     ...work,
-    desk,
-    pocket,
-    /** The cards of the Mac as the phone shows them, and those of the phone on the Mac. */
-    onPhone: cardScreen(pocket.socket, "pocket", "android"),
-    onMac: cardScreen(desk.socket, "mac", "desktop"),
+    get ledger() {
+      return work.ledger;
+    },
+    get runtime() {
+      return work.runtime;
+    },
+    ...both,
+    /** Ends the daemon, and connects both devices to the one that starts after it. */
+    async startAgain(how: "restart" | "kill" | Uint8Array) {
+      await (typeof how === "string" ? work[how]() : work.kill(how));
+      Object.assign(at, await connectBoth());
+    },
     sends: sends.mac,
     sendsFrom: sends,
     letSend,
@@ -114,7 +141,7 @@ async function conversation(
       return text.slice(text.lastIndexOf('"role":"user"'));
     },
     write(id: string, words: string, from: "mac" | "pocket" = "mac") {
-      const { socket } = from === "mac" ? desk : pocket;
+      const { socket } = at[from === "mac" ? "desk" : "pocket"];
       const input = task(from, socket.epoch, id, words);
       socket.send(from === "mac" ? input : { ...input, source: "android" });
     },
@@ -128,13 +155,13 @@ async function conversation(
       return work.state(id);
     },
     results: (sessionId = "mac") =>
-      outcomes(ledger, sessionId).map(({ type, taskId, payload }) => [
+      outcomes(work.ledger, sessionId).map(({ type, taskId, payload }) => [
         type,
         taskId,
         (payload as { summary?: string }).summary,
       ]),
     progress: (id: string) =>
-      ledger
+      work.ledger
         .replay("mac", 0)
         .events.flatMap((event) =>
           event.type === "TaskProgress" && event.taskId === `task-${id}`
@@ -142,6 +169,8 @@ async function conversation(
             : [],
         ),
     onCall: {
+      /** What it was told silently. */
+      noted: realtime.noted,
       async start(providerSessionId = "rtc_mac") {
         realtime.next = providerSessionId;
         await openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
@@ -322,11 +351,22 @@ const busyAfter = async (at: Awaited<ReturnType<typeof conversation>>, steps: St
   await until(() => release !== undefined);
   return () => release!();
 };
+/** One that can be deleted, which needs a card. */
+function savedReminder({ reminders }: Ledger) {
+  reminders.saveOnce(
+    {
+      title: "Tulips",
+      runAt: Date.parse("2099-01-03T18:00:00Z"),
+      timezone: "Europe/Madrid",
+      requestId: "earlier",
+    },
+    Date.now(),
+  );
+  return reminders.scheduled()[0]!;
+}
 const approvals = (text: string) => text.match(/the owner approved the [^.]*\./gu) ?? [];
 
 describe("what the owner had approved in the check", () => {
-  const DONE = "The plugin answered it without an error.";
-
   test.each(["mac", "pocket"] as const)("is told once with its outcome (%s)", async (from) => {
     const at = await conversation();
     at.letSend();
@@ -374,16 +414,7 @@ describe("what the owner had approved in the check", () => {
     ["pocket", "failed", "It ended with an error."],
   ] as const)("also covers Overseer's own tools (%s, %s)", async (from, how, outcome) => {
     const at = await conversation();
-    at.ledger.reminders.saveOnce(
-      {
-        title: "Tulips",
-        runAt: Date.parse("2099-01-03T18:00:00Z"),
-        timezone: "Europe/Madrid",
-        requestId: "earlier",
-      },
-      Date.now(),
-    );
-    const { id, revision } = at.ledger.reminders.scheduled()[0]!;
+    const { id, revision } = savedReminder(at.ledger);
     const reminder = { reminderId: id, revision: how === "ended" ? revision : revision + 1 };
     const release = await busyAfter(at, [["delete_reminder", reminder]]);
     at.write("next", "Yes, delete it", from);
@@ -459,6 +490,215 @@ describe("what the owner had approved in the check", () => {
     expect(approvals(at.latest())).toHaveLength(1);
     expect(at.latest()).toContain(DONE);
     expect(at.requests.at(-1)!.text).not.toContain("you read it in full");
+  });
+});
+
+describe("what the owner had approved, once the daemon has ended", () => {
+  const UNKNOWN = "No answer came back, so nobody knows whether it went through.";
+  const ENDS = ["restart", "kill"] as const;
+
+  test.each(ENDS.flatMap((how) => [[how, "mac"] as const, [how, "pocket"] as const]))(
+    "is told once with its outcome after a Cancel (%s, %s)",
+    async (how, from) => {
+      const at = await conversation();
+      at.letSend();
+      const release = await busyAfter(at, [at.sends]);
+      at.desk.cancel("ask");
+      expect(await at.ends("ask")).toBe("cancelled");
+      release();
+      await until(() => !at.ledger.operatorSettling());
+      await at.startAgain(how);
+      at.write("next", "Send it to Ana", from);
+      expect(await at.ends("next")).toBe("completed");
+      expect(approvals(at.latest())).toHaveLength(1);
+      expect(at.latest()).toContain(DONE);
+
+      await at.startAgain(how);
+      at.write("later", "What is the weather like?", from);
+      expect(await at.ends("later")).toBe("completed");
+      expect(approvals(at.latest())).toEqual([]);
+    },
+  );
+
+  test.each(ENDS)("is told of Overseer's own tools (%s)", async (how) => {
+    const at = await conversation();
+    const { id, revision } = savedReminder(at.ledger);
+    const release = await busyAfter(at, [["delete_reminder", { reminderId: id, revision }]]);
+    at.desk.cancel("ask");
+    expect(await at.ends("ask")).toBe("cancelled");
+    release();
+    await until(() => !at.ledger.operatorSettling());
+    await at.startAgain(how);
+    at.write("next", "Delete it");
+    expect(await at.ends("next")).toBe("completed");
+    expect(at.latest()).toMatch(
+      /approved the [^.]*delete_reminder[^.]*\. It ended without an error/u,
+    );
+  });
+
+  test.each(["mac", "pocket"] as const)(
+    "is unknown if a message was under way at a kill (%s)",
+    async (from) => {
+      const at = await conversation();
+      at.letSend();
+      const answer = at.holdAnswers();
+      at.ask([at.sends]);
+      at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+      await until(() => at.received.length === 1);
+      at.desk.cancel("ask");
+      expect(await at.ends("ask")).toBe("cancelled");
+      await at.startAgain("kill");
+      answer();
+      at.write("next", "Did it go out?", from);
+      expect(await at.ends("next")).toBe("completed");
+      expect(approvals(at.latest())).toHaveLength(1);
+      expect(at.latest()).toContain(UNKNOWN);
+      expect(at.latest()).not.toContain("call is under way");
+      expect(at.received).toEqual([FILE]);
+    },
+  );
+
+  test("reaches the work that goes on by itself after a kill", async () => {
+    const at = await conversation();
+    const answer = at.holdAnswers();
+    at.follow([at.sends]);
+    at.write("send", "Send Ana the menu");
+    at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+    await until(() => at.received.length === 1);
+    await at.startAgain("kill");
+    answer();
+    expect(await at.ends("send")).toBe("completed");
+    const { text } = at.requests.at(-1)!;
+    expect(text).toContain(UNKNOWN);
+    expect(at.received).toEqual([FILE]);
+  });
+
+  test("is told if the daemon ends before her thread has the outcome", async () => {
+    const at = await conversation();
+    const { id, revision } = savedReminder(at.ledger);
+    const { database } = at.ledger;
+    const isDone = () =>
+      database.query("SELECT 1 FROM approved_cards WHERE state = 'done'").get() !== null;
+    at.ask([["delete_reminder", { reminderId: id, revision }], "answers"]);
+    const card = await at.onPhone.sees();
+    const commits = everyCommit(database);
+    at.onPhone.elsewhere(at.onPhone.approval(card));
+    await until(isDone);
+    commits.stop();
+    const copy = commits.copies.find((bytes) => {
+      using killed = Database.deserialize(bytes);
+      return killed.query("SELECT 1 FROM approved_cards WHERE state = 'done'").get() !== null;
+    })!;
+    await at.startAgain(copy);
+    expect(await at.ends("ask")).toBe("completed");
+    const { text } = at.requests.at(-1)!;
+    expect(text).toMatch(/approved the [^.]*delete_reminder[^.]*\. It ended without an error/u);
+  });
+
+  test("goes on to be told on a call that comes back", async () => {
+    const at = await conversation();
+    const call = (extra?: object) =>
+      openAiCall(at.runtime, "POST", {
+        sessionId: "mac",
+        connectionEpoch: at.desk.socket.epoch,
+        sdp: "v=0\r\n",
+        sessionChannel: "standard",
+        ...extra,
+      });
+    const release = await busyAfter(at, [at.sends]);
+    release();
+    expect(await at.ends("ask")).toBe("completed");
+    const desktopAttemptId = crypto.randomUUID();
+    expect((await call({ desktopAttemptId })).ok).toBe(true);
+    const answer = at.holdAnswers();
+    at.follow([at.sends]);
+    at.write("send", "Send Ana the menu again");
+    at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+    await until(() => at.received.length === 2);
+
+    await at.startAgain("kill");
+    answer();
+    const told = at.onCall.noted;
+    told.length = 0;
+    expect((await call({ desktopAttemptId })).ok).toBe(true);
+    const cards = told.filter(({ key }) => key.startsWith("approval-card:"));
+    // The one that was sent before the call is no news on it.
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.brief).toContain("Nobody knows whether it was done");
+    expect(cards[0]!.toSay?.()).toContain("of use to them now");
+  });
+
+  test("another device hears once of the check that was stopped", async () => {
+    const at = await conversation();
+    at.letSend();
+    const release = await busyAfter(at, [LIST, at.sends]);
+    at.write("next", "Yes, send it");
+    expect(await at.ends("ask")).toBe("completed");
+    release();
+    expect(await at.ends("next")).toBe("completed");
+    await at.startAgain("restart");
+    at.write("there", "What is the weather like?", "pocket");
+    expect(await at.ends("there")).toBe("completed");
+    expect(at.latest()).toContain(STOPPED_ELSEWHERE);
+    expect(at.latest()).toContain("list_reminders (had ended)");
+    expect(approvals(at.latest())).toHaveLength(1);
+    expect(at.latest()).toContain(DONE);
+
+    await at.startAgain("kill");
+    at.write("later", "And tomorrow?", "pocket");
+    expect(await at.ends("later")).toBe("completed");
+    expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
+    expect(approvals(at.latest())).toEqual([]);
+  });
+
+  test("is still told from a ledger of an earlier release", async () => {
+    const at = await conversation();
+    at.letSend();
+    const release = await busyAfter(at, [at.sends]);
+    at.outages.add("mac");
+    at.write("next", "Yes, send it");
+    expect(await at.ends("ask")).toBe("completed");
+    release();
+    await until(() => !at.ledger.operatorSettling());
+    const kept = "At noon the owner approved it.";
+    await at.restart(() => {
+      // Those releases kept it only as a text, with the stop of the check.
+      const { database } = at.ledger;
+      database.run("DROP TABLE approved_cards; DROP TABLE cut_off_work;");
+      const { changes } = database.run(
+        `UPDATE brain_transcript_entries SET payload = json_set(payload, '$.approved', ?)
+         WHERE kind = 'abort'`,
+        [kept],
+      );
+      expect(changes).toBe(1);
+      at.outages.delete("mac");
+    });
+    await at.owner("mac", undefined, CARDS);
+    expect(await at.ends("next")).toBe("completed");
+    expect(at.latest()).toContain(STOPPED_HERE);
+    expect(at.latest()).toContain(kept);
+  });
+
+  test("is gone with a Reset", async () => {
+    const at = await conversation();
+    at.letSend();
+    const release = await busyAfter(at, [at.sends]);
+    at.desk.cancel("ask");
+    expect(await at.ends("ask")).toBe("cancelled");
+    release();
+    await until(() => !at.ledger.operatorSettling());
+    const kept = () =>
+      ["approved_cards", "cut_off_work"].map(
+        (table) => at.ledger.database.query(`SELECT * FROM ${table}`).all().length,
+      );
+    expect(kept()).toEqual([1, 1]);
+    at.desk.socket.send(reset("mac", at.desk.socket.epoch, "reset", 1));
+    await until(() => at.ledger.operatorGeneration("mac")?.threadGeneration === 2);
+    expect(kept()).toEqual([0, 0]);
+    await at.startAgain("restart");
+    at.write("next", "Send it to Ana", "pocket");
+    expect(await at.ends("next")).toBe("completed");
+    expect(approvals(at.latest())).toEqual([]);
   });
 });
 

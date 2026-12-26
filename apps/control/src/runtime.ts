@@ -1,4 +1,3 @@
-import { cameToNothing } from "./plugin-approvals.ts";
 import {
   deviceCalendarItems,
   eventVersion,
@@ -164,9 +163,13 @@ import {
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
+import { type CutOffWork, workKey } from "./approved-cards.ts";
+import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
 import {
   drawsOnOutside,
+  heardWorkMark,
   joinLate,
+  readHeardWork,
   readSaidElsewhere,
   readTypedElsewhere,
 } from "./said-elsewhere.ts";
@@ -4148,7 +4151,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const cancelActive = (task: ActiveTask, commandId: string, settle = false) => {
     effortChoicesInFlight.get(task.commandId)?.abort();
-    noteCancelled(task);
+    noteCutOff(task, "cancel");
     void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
     append(
       task,
@@ -5042,45 +5045,28 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * Work that was cut off, for the threads on other devices, which know nothing of it: Overseer's own
-   * checks that made way, and what was cancelled after the owner had approved something in it.
+   * What this session has not heard of work on other devices that was cut off, once for all of it:
+   * Overseer's own checks that made way, and what was cancelled after the owner had approved
+   * something in it. `told` is what the prompts of its thread have brought already.
    */
-  let stoppedWork: {
-    sessionId: string;
-    threadGeneration: number;
-    taskId: string;
-    at: string;
-    /** What a check had called. The owner knows what else they cancelled. */
-    checkCalls?: { name: string; hasEnded: boolean }[];
-    /** By card, what the owner had approved in it and what has become of that so far. */
-    approved: () => ReadonlyMap<string, string>;
-    /** By session that has heard of it, what it heard of each of those cards. */
-    told: Map<string, ReadonlyMap<string, string>>;
-  }[] = [];
-
-  const isOfThisThread = (work: { sessionId: string; threadGeneration: number }) =>
-    ledger.operatorGeneration(work.sessionId)?.threadGeneration === work.threadGeneration;
-
-  /** What this session has not heard of such work on other devices, once for all of it. */
-  const newsOfStoppedWork = (sessionId: string) => {
+  const newsOfCutOffWork = (sessionId: string, told: readonly unknown[]) => {
     if (!canPeekContext(sessionId)) return;
-    const works = stoppedWork.flatMap((work) => {
-      if (work.sessionId === sessionId || !isOfThisThread(work) || !canPeekContext(work.sessionId))
-        return [];
-      const heard = work.told.get(sessionId);
-      const approved = work.approved();
-      const news = [...approved].filter(([card, text]) => heard?.get(card) !== text);
-      return heard && !news.length
-        ? []
-        : [{ ...work, approved, news: news.map(([, text]) => text) }];
+    const heard = readHeardWork(told);
+    const works = service.cutOffWork().flatMap((work) => {
+      if (work.sessionId === sessionId || !canPeekContext(work.sessionId)) return [];
+      const isCheck = work.cause === "check";
+      const approved = service.approvedSince(work);
+      // What the daemon stopped in goes on in its own thread.
+      if (work.cause === "stop" || (!isCheck && !approved.length)) return [];
+      const known = heard.get(workKey(work));
+      const news = approved.filter(({ approvalId, state }) => known?.[approvalId] !== state);
+      return known && !news.length ? [] : [{ ...work, isCheck, approved, news, isNew: !known }];
     });
     if (!works.length) return;
-    const fresh = works.flatMap(({ at, checkCalls, told }) =>
-      checkCalls && !told.has(sessionId) ? [{ at, calls: checkCalls }] : [],
-    );
-    const wasCancelled = works.some(({ checkCalls, told }) => !checkCalls && !told.has(sessionId));
+    const fresh = works.filter(({ isCheck, isNew }) => isCheck && isNew);
+    const wasCancelled = works.some(({ isCheck, isNew }) => !isCheck && isNew);
     const calls = new Map<string, number>();
-    for (const { name, hasEnded } of fresh.flatMap((check) => check.calls)) {
+    for (const { name, hasEnded } of fresh.flatMap(({ checkCalls }) => checkCalls)) {
       const call = `${name} (${hasEnded ? "had ended" : "was cut off"})`;
       calls.set(call, (calls.get(call) ?? 0) + 1);
     }
@@ -5095,14 +5081,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         `Tool calls of ${fresh.length > 1 ? "those checks" : "that check"}, whose results are not shown here: ${[...calls].map(([call, times]) => (times > 1 ? `${call} ${times} times` : call)).join(", ")}.`,
       wasCancelled &&
         "Work of yours on another device was cancelled after the owner had approved something in it.",
-      ...works.flatMap(({ news }) => news),
+      ...works.flatMap(({ news }) => news.map((card) => card.text)),
     ];
     return {
       text: text.filter(Boolean).join("\n"),
       sources: works.map((work) => recordedSources(ledger.database, work.sessionId, work.taskId)),
-      accepted: () => {
-        for (const { approved, told } of works) told.set(sessionId, approved);
-      },
+      told: heardWorkMark(works),
     };
   };
 
@@ -5110,27 +5094,27 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * What the operator has not heard yet: what its workers have finished and, for the owner, how it
    * stands with the cards on their screen, which it cannot see.
    */
-  const newsForOperator = (sessionId: string, forOwner: boolean) => {
+  const newsForOperator = (sessionId: string, forOwner: boolean, told: readonly unknown[]) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
     const results = options.brainSubagents?.nextResults(sessionId, generation);
     const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
-    const checks = forOwner ? newsOfStoppedWork(sessionId) : undefined;
-    if (!results && !cards && !checks) return;
-    const kept = [checks?.text, cards?.text].filter(Boolean).join("\n") || undefined;
+    const cutOff = forOwner ? newsOfCutOffWork(sessionId, told) : undefined;
+    if (!results && !cards && !cutOff) return;
+    const kept = [cutOff?.text, cards?.text].filter(Boolean).join("\n") || undefined;
     return {
       text: [kept, results?.text].filter(Boolean).join("\n"),
       kept,
       sources: joinSources([
-        ...(checks?.sources ?? []),
+        ...(cutOff?.sources ?? []),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
       ]),
+      ...(cutOff && { told: cutOff.told }),
       /** `by` is the command of the prompt that carried it. */
       accepted(by: string) {
         cards?.accepted(by);
         results?.accepted();
-        checks?.accepted();
       },
     };
   };
@@ -5360,7 +5344,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           let news: ReturnType<typeof newsForOperator>;
           const readNews =
             driverOf(operator.target) === "brain" && foregroundTools && !lookup
-              ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
+              ? (told: readonly unknown[]) =>
+                  (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner", told))
               : undefined;
           const readSaid =
             driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
@@ -5523,7 +5508,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
                 ...((readSaid || readNews) && {
-                  background: (told) => joinLate(readSaid?.(told), readNews?.()),
+                  background: (told) => joinLate(readSaid?.(told), readNews?.(told)),
                 }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
@@ -6032,7 +6017,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...taskContext(task, operator, followupTrustTier),
             ...(followupTrustTier === "owner" &&
               driverOf(operator.target) === "brain" && {
-                background: () => (news = newsForOperator(task.sessionId, true)),
+                background: (told) => (news = newsForOperator(task.sessionId, true, told)),
               }),
             ...(tools && (isSteer ? { voiceSteerTools: tools } : { tools })),
             ...(tools &&
@@ -7052,6 +7037,44 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
     }));
   };
+  /** Tells the call that is up of a card, and what came of it. */
+  const noteApprovalCard = (change: PluginApprovalChange) => {
+    const connection = openAiConnections.get(change.sessionId);
+    if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
+    const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
+    if (change.threadGeneration !== threadGeneration) return;
+    const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
+    const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
+    options.openAiRealtime?.noteWatch?.({
+      voiceSessionId: change.sessionId,
+      providerSessionId: connection.providerSessionId,
+      // A card each, so that what became of one outlasts the next.
+      key: `approval-card:${change.approvalId}`,
+      brief: approvalCardBrief({ ...change, onlyHere }),
+      sources: recordedSources(ledger.database, change.sessionId, change.taskId),
+      // It can name what the work had read, as the one a draft is to.
+      restsOn: { tasks: [change.taskId] },
+      bare: true,
+      // The owner tapped Send and takes it for done.
+      ...(cameToNothing(change.state) && {
+        toSay: () => {
+          const since = service.cardSince(change);
+          if (!since) return approvalCardBrief(change, "no card");
+          // What becomes of a newer one is told with that one.
+          if (since.state === "waiting") return approvalCardBrief(change, "new card");
+        },
+      }),
+    });
+  };
+  /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
+  const recallApprovalCards = (sessionId: string, connection: OpenAiConnection) => {
+    const { threadGeneration } = ledger.operatorGeneration(sessionId) ?? {};
+    const call = sessionCall(sessionId, callIdForUsage(connection));
+    if (!threadGeneration || !call) return;
+    const since = Date.parse(call.startedAt);
+    for (const change of service.cardOutcomesSince(sessionId, threadGeneration, since))
+      noteApprovalCard(change);
+  };
   try {
     service = createControlService({
       ...options,
@@ -7218,34 +7241,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             lastTurnAtMs: openAiConnections.get(sessionId)?.lastTurnAtMs,
           })),
       cardAlertTiming: options.jobAlertTiming,
-      onPluginApproval: (change) => {
-        const connection = openAiConnections.get(change.sessionId);
-        if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
-        const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
-        if (change.threadGeneration !== threadGeneration) return;
-        const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
-        const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
-        options.openAiRealtime?.noteWatch?.({
-          voiceSessionId: change.sessionId,
-          providerSessionId: connection.providerSessionId,
-          // A card each, so that what became of one outlasts the next.
-          key: `approval-card:${change.approvalId}`,
-          brief: approvalCardBrief({ ...change, onlyHere }),
-          sources: recordedSources(ledger.database, change.sessionId, change.taskId),
-          // It can name what the work had read, as the one a draft is to.
-          restsOn: { tasks: [change.taskId] },
-          bare: true,
-          // The owner tapped Send and takes it for done.
-          ...(cameToNothing(change.state) && {
-            toSay: () => {
-              const since = service.cardSince(change);
-              if (!since) return approvalCardBrief(change, "no card");
-              // What becomes of a newer one is told with that one.
-              if (since.state === "waiting") return approvalCardBrief(change, "new card");
-            },
-          }),
-        });
-      },
+      onPluginApproval: noteApprovalCard,
       onApprovalScreen: (sessionId) => {
         const connection = openAiConnections.get(sessionId);
         if (connection)
@@ -8540,6 +8536,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
+              if (!analysisSwap && !recoveringMediaConnection)
+                recallApprovalCards(sessionId, connection);
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))
@@ -9558,9 +9556,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     task.replyText ??= postedReplies(task);
     const { checkCalls = [], checkedSince = 0 } = task;
-    const approved = [...noteCutOff(task, checkedSince, structuredClone(checkCalls)).values()].join(
-      "\n",
-    );
+    noteCutOff(task, "check", checkedSince, structuredClone(checkCalls));
     completeTask(
       task,
       {
@@ -9577,39 +9573,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       kind: "abort",
       commandId: `${task.commandId}:rest:abort`,
       madeWay: true,
-      ...(approved && { approved }),
     });
   }
 
-  /** Returns by card what the owner had approved in it since then. Only a check has `checkCalls`. */
+  /** What the owner approved in it since then is told with its outcome. A check has `checkCalls`. */
   function noteCutOff(
-    task: ActiveTask,
-    since: number,
-    checkCalls?: (typeof stoppedWork)[number]["checkCalls"],
-  ): ReadonlyMap<string, string> {
-    const { sessionId } = task;
-    service.cutOff(sessionId, task.taskId, since);
+    { sessionId, taskId: cutOff }: Pick<ActiveTask, "sessionId" | "taskId">,
+    cause: CutOffWork["cause"],
+    since = 0,
+    checkCalls?: CutOffWork["checkCalls"],
+  ) {
     const threadGeneration = ledger.operatorGeneration(sessionId)?.threadGeneration;
-    if (!threadGeneration) return new Map();
-    const approved = () => service.approvedSince(sessionId, threadGeneration, task.taskId, since);
-    const soFar = approved();
-    // A Reset leaves nothing of what was before it.
-    stoppedWork = stoppedWork.filter(isOfThisThread);
-    if (checkCalls || soFar.size)
-      stoppedWork.push({
-        sessionId,
-        threadGeneration,
-        taskId: task.taskId,
-        at: new Date().toISOString(),
-        ...(checkCalls && { checkCalls }),
-        approved,
-        told: new Map(),
-      });
-    return soFar;
-  }
-
-  function noteCancelled(task: ActiveTask) {
-    noteCutOff(task, 0);
+    if (!threadGeneration) return;
+    const work = { sessionId, threadGeneration, taskId: cutOff, since, cause };
+    service.cutOff({ ...work, ...(checkCalls && { checkCalls }) });
   }
 
   /** The same for a request on a call, which cannot wait in the queue. */
@@ -10325,7 +10302,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         break;
       }
       case "cancelled":
-        noteCancelled(task);
+        noteCutOff(task, "cancel");
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(
           task,
@@ -10420,7 +10397,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         keepAddition(task, event.payload.message);
     }
   };
-  if (recoveredActive) restoreProgress(recoveredActive);
+  if (recoveredActive) {
+    // Its thread may not have read what the owner approved in it, and the work can be tried again.
+    noteCutOff(recoveredActive, "stop");
+    restoreProgress(recoveredActive);
+  }
   if (recoveredOperatorEvents && subscribedOperator && eventAbort)
     startEventLoop(subscribedOperator, recoveredOperatorEvents, eventAbort);
 

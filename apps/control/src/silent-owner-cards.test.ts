@@ -531,7 +531,8 @@ test.each([
   expect(await call).toMatchObject({ data: { status } });
 
   const { threadGeneration, taskId } = at.scope("owner");
-  const briefs = () => [...approvals.approvedSince("owner", threadGeneration, taskId, 0).values()];
+  const work = { sessionId: "owner", threadGeneration, taskId, since: 0 };
+  const briefs = () => approvals.approvedSince(work).map(({ text }) => text);
   await until(() => !briefs().some((brief) => brief.includes("under way")), "its outcome");
   expect(briefs()).toEqual([expect.stringContaining(told)]);
 });

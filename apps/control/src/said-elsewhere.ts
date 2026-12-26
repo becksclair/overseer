@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { LateBackground } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
 import { z } from "zod";
+import { workKey } from "./approved-cards.ts";
 import { readCleared } from "./call-limits.ts";
 import { ContextPointerStore, pointerSources, scrubOwnerPointerText } from "./context-pointers.ts";
 import { readSharedTurns, type SharedTurn } from "./conversation-history.ts";
@@ -779,16 +780,47 @@ export function readTypedElsewhere(
   };
 }
 
+/**
+ * What one prompt told a thread of work on other devices that was cut off: by work, the state of each
+ * card that the owner had approved in it. It stands beside a `SaidMark`.
+ */
+const heardWorkSchema = z.object({
+  cutOff: z.record(z.string(), z.record(z.string(), z.string())),
+});
+
+export const heardWorkMark = (
+  works: readonly (Parameters<typeof workKey>[0] & {
+    approved: readonly { approvalId: string; state: string }[];
+  })[],
+): z.infer<typeof heardWorkSchema> => ({
+  cutOff: Object.fromEntries(
+    works.map((work) => [
+      workKey(work),
+      Object.fromEntries(work.approved.map(({ approvalId, state }) => [approvalId, state])),
+    ]),
+  ),
+});
+
+/** The latest that a thread was told of each. */
+export function readHeardWork(marks: readonly unknown[]) {
+  const heard = new Map<string, Record<string, string>>();
+  for (const mark of marks)
+    for (const [work, cards] of Object.entries(heardWorkSchema.safeParse(mark).data?.cutOff ?? {}))
+      heard.set(work, { ...heard.get(work), ...cards });
+  return heard;
+}
+
 /** One text for a prompt from what several readers found. */
 export function joinLate(...parts: (LateBackground | undefined)[]): LateBackground | undefined {
   const found = parts.filter((part) => part !== undefined);
   if (found.length < 2) return found[0];
-  const told = found.find((part) => part.told !== undefined)?.told;
+  // Each reader notes what it told under a name of its own.
+  const told = found.flatMap((part) => (part.told === undefined ? [] : [part.told as object]));
   const kept = found.flatMap((part) => part.kept || []).join("\n\n");
   return {
     text: found.flatMap(({ text }) => text || []).join("\n\n"),
     sources: joinSources(found.map(({ sources }) => sources)),
-    ...(told !== undefined && { told }),
+    ...(told.length > 0 && { told: Object.assign({}, ...told) as unknown }),
     ...(kept && { kept }),
     untrusted: [...new Set(found.flatMap(({ untrusted = ["background"] }) => untrusted))],
   };
