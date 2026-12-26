@@ -2871,7 +2871,7 @@ describe("a result that proves her wrong", () => {
     const c = await call(() => "awaited", { corrects: () => 0 });
     c.she(0, 900, SAID);
     await turnEnds();
-    await c.result(note, 5_000, { notesToHer: [note] });
+    await c.result(note, 5_000, { notesToHer: [{ shown: note, words: note }] });
     c.owner(6_000, 7_000, "I see.");
     await turnEnds();
     expect(c.asked.at(-1)!.compare).toEqual([[]]);
@@ -3665,7 +3665,7 @@ describe("what may no longer hold", () => {
   test("it says so of what was left for her, and of what nobody can tell any more", async () => {
     for (const options of [{}, { judgeHeard: async () => ({ verdicts: [], mayBegin: false }) }]) {
       const c = await call(() => "awaited", options);
-      await c.result(WAITING, 1_000, { notesToHer: [WAITING] });
+      await c.result(WAITING, 1_000, { notesToHer: [{ shown: WAITING, words: WAITING }] });
       await Bun.sleep(1_000);
       learns(c);
       await c.talk(30, 4_000);
@@ -4080,7 +4080,12 @@ describe("as they are leaving", () => {
       {},
     ],
     ["was settled by these words", by(BYE), {}, {}],
-    ["is not for them to hear", () => "awaited" as const, {}, { notesToHer: [TULIPS] }],
+    [
+      "is not for them to hear",
+      () => "awaited" as const,
+      {},
+      { notesToHer: [{ shown: TULIPS, words: TULIPS }] },
+    ],
     [
       "is kept out",
       () => "awaited" as const,
@@ -4396,16 +4401,19 @@ describe("while they wait for other work", () => {
 });
 
 describe("what was left for her to deal with", () => {
-  const NOTE = "Check the shared calendar and give the time now.";
+  const WORDS = "Check the shared calendar and give the time now.";
+  /** As she reads it. What says how to take it is no part of what they want to know. */
+  const NOTE = `The rest was left to you alone.\n${WORDS}`;
+  const LEFT = { notesToHer: [{ shown: NOTE, words: WORDS }] };
 
   test("is a part of its own, and is not called something that they have not heard", async () => {
     const c = await call(() => "awaited");
-    await c.result(`${TULIPS}\n\n${NOTE}`, 1_000, { request: "the tulips", notesToHer: [NOTE] });
+    await c.result(`${TULIPS}\n\n${NOTE}`, 1_000, { request: "the tulips", ...LEFT });
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.asked[0]!.results).toMatchObject([
-      { text: TULIPS, partOfAnswerTo: "the tulips" },
-      { text: NOTE, partOfAnswerTo: "the tulips", isNoteToAssistant: true },
+    expect(c.asked[0]!.results).toEqual([
+      { text: TULIPS, partOfAnswerTo: "the tulips", cameAfterHerLastWords: true },
+      { text: WORDS, askedByUser: true },
     ]);
     expect(c.notes()).toEqual([expect.stringContaining(TULIPS)]);
     expect(c.notes().join()).not.toContain(NOTE);
@@ -4414,10 +4422,10 @@ describe("what was left for her to deal with", () => {
 
   test("is that also if it is all that came", async () => {
     const c = await call(() => "awaited");
-    await c.result(NOTE, 1_000, { notesToHer: [NOTE] });
+    await c.result(NOTE, 1_000, LEFT);
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.asked[0]!.results).toMatchObject([{ text: NOTE, isNoteToAssistant: true }]);
+    expect(c.asked[0]!.results).toEqual([{ text: WORDS, askedByUser: true }]);
     expect(c.notes()).toEqual([]);
     expect(c.contents("thinking").filter(isLeft)).toHaveLength(1);
   });
@@ -4425,7 +4433,7 @@ describe("what was left for her to deal with", () => {
   test("is never given to her to say, and nor is it once something else is", async () => {
     const c = await call(() => "awaited", { mayAdd: () => true });
     c.she(900, 1_200, "Mm-hm.");
-    await c.result(`${TULIPS}\n\n${NOTE}`, 1_000, { notesToHer: [NOTE] });
+    await c.result(`${TULIPS}\n\n${NOTE}`, 1_000, LEFT);
     const { length } = c.contents("commentary");
     for (const at of [2_000, 6_000, 10_000]) {
       c.owner(at, at + 1_000, "So.");
@@ -4438,15 +4446,15 @@ describe("what was left for her to deal with", () => {
 
   test("does not break a silence", async () => {
     const c = await call(() => "awaited");
-    await c.result(NOTE, 1_000, { notesToHer: [NOTE] });
+    await c.result(NOTE, 1_000, LEFT);
     await longSilence();
     expect(c.contents("commentary")).toHaveLength(1);
     expect(c.asked).toEqual([]);
   });
 
   test("is settled by the judge without the rest", async () => {
-    const c = await call((text) => (text === NOTE ? "told" : "awaited"));
-    await c.result(`${NOTE}\n\n${TULIPS}`, 1_000, { notesToHer: [NOTE] });
+    const c = await call((text) => (text === WORDS ? "told" : "awaited"));
+    await c.result(`${NOTE}\n\n${TULIPS}`, 1_000, LEFT);
     for (const at of [2_000, 6_000]) {
       c.owner(at, at + 1_000, "So.");
       await turnEnds();
@@ -4455,9 +4463,45 @@ describe("what was left for her to deal with", () => {
     expect(c.asked.at(-1)!.results.map(({ text }) => text)).toEqual([TULIPS]);
   });
 
+  test("is settled by what she had said before it came", async () => {
+    const c = await call((text) => (text === WORDS ? "likely_told" : "awaited"));
+    c.owner(0, 900, "When does the tuner come?");
+    await turnEnds();
+    c.she(1_500, 2_000, "Tomorrow at a quarter past nine.");
+    await turnEnds();
+    await c.result(NOTE, 5_000, LEFT);
+    c.owner(6_000, 7_000, "That early?");
+    await turnEnds();
+    expect(c.asked[0]!.results).toEqual([{ text: WORDS, askedByUser: true }]);
+    expect(c.contents("thinking").filter(isLeft)).toEqual([]);
+
+    // What came for them is theirs to hear all the same. She can have promised it there.
+    const other = await call(() => "likely_told");
+    other.she(1_500, 2_000, "I'll look up the tulips.");
+    await turnEnds();
+    await other.result(TULIPS, 5_000);
+    other.owner(6_000, 7_000, "So.");
+    await turnEnds();
+    expect(other.notes()).toEqual([expect.stringContaining(TULIPS)]);
+  });
+
+  test("is not pressed on her if she may have answered before it came", async () => {
+    const c = await call(() => "unclear");
+    c.she(1_500, 2_000, "Tomorrow, I think.");
+    await turnEnds();
+    await c.result(NOTE, 5_000, LEFT);
+    for (const at of [6_000, 10_000]) {
+      c.owner(at, at + 1_000, "I see.");
+      await turnEnds();
+    }
+    expect(c.contents("thinking").filter(isLeft)).toEqual([
+      expect.stringContaining("You may have done so already"),
+    ]);
+  });
+
   test("is that after a restart too", async () => {
     const { stored } = storedAnswer(["noted"], `${TULIPS}\n\n${NOTE}`);
-    Object.assign(stored.answers[0]!, { notesToHer: [NOTE] });
+    Object.assign(stored.answers[0]!, LEFT);
     const c = await call(() => "awaited", { stored });
     await ask(c, 1);
     expect(c.contents("thinking").filter(isLeft)).toEqual([expect.stringContaining(NOTE)]);
@@ -4670,6 +4714,7 @@ test("a call without results asks no judge", async () => {
 const judge = (respond: (body: any) => Response) =>
   createHeardJudge({
     apiKey: "fixture",
+    today: () => "Monday, June 8, 2026",
     fetch: (async (_url, init) => respond(JSON.parse(String(init?.body)))) as typeof fetch,
   });
 
@@ -4829,6 +4874,8 @@ describe("which turn settles a result", () => {
     })({ ...asked(TULIPS, ROSES), dialogue, unread: [[2, 3], [3]], ...input }).then((judged) => ({
       ...judged,
       messages: JSON.stringify(body.input),
+      asks: (name: string) =>
+        JSON.stringify(body.questions.find((question: { name: string }) => question.name === name)),
       choices: (name: string): string[] | undefined =>
         body.questions
           .find((question: { name: string }) => question.name === name)
@@ -4964,8 +5011,13 @@ describe("which turn settles a result", () => {
     const input = { results, unread: [[3], [3]] };
 
     test("which the judge is not asked about a result", async () => {
-      const { choices, messages } = await settled({}, input);
+      const { choices, messages, asks } = await settled({}, input);
       expect(choices("result_1")).toEqual(["none", "part", "promised", "turn_4", "replaced"]);
+      expect(asks("heard_1")).toContain("still have to get an answer to number 1");
+      expect(asks("heard_1")).toContain("also if that was before it came in");
+      expect(asks("heard_2")).toContain("still have to hear result 2");
+      // She says "tomorrow" where the question has the date.
+      expect(messages).toContain("The call is on Monday, June 8, 2026.");
       expect(choices("missed_1")).toEqual(["missed", "nothing"]);
       expect(choices("missed_2")).toEqual(["missed", "done", "nothing"]);
       expect(messages).toContain("has it to answer. What settles it");
@@ -4974,6 +5026,7 @@ describe("which turn settles a result", () => {
       expect(alone.choices("result_1")).not.toContain("replaced");
       const plain = await settled({});
       expect(plain.messages).not.toContain("askedByUser");
+      expect(plain.messages).not.toContain("June 8");
     });
 
     test.each([

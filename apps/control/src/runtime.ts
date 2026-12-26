@@ -224,6 +224,7 @@ import type {
   TurnClassifier,
   FunctionCall,
   HeardState,
+  NoteToHer,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
   LiveAnalysisReadoutReady,
@@ -1115,7 +1116,7 @@ export type OperatorRuntimeOptions = Omit<
       responseInstructions?: string;
       sources?: Sources;
       request?: string | undefined;
-      notesToHer?: readonly string[];
+      notesToHer?: readonly NoteToHer[];
       isPending?: () => boolean;
       changedSince?: (() => string | undefined) | undefined;
       beforeTold?: () => void;
@@ -4512,16 +4513,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string,
     output: Output,
     replies: readonly object[],
-  ): { output: Output; notesToHer?: string[] } => {
+  ): { output: Output; notesToHer?: NoteToHer[] } => {
     const words = Object.values(output).filter((value) => typeof value === "string");
     const lead = controlPrompts(sessionLocale(sessionId)).leftToVoice;
     // Of several together, only the first stands behind the lead.
-    const notes = notesIn(replies as readonly Reply[]).flatMap(
-      (left) =>
-        [replyForVoice("", left, lead), left]
-          .map((shown) => voiceSummary(ledger, sessionId, shown))
-          .find((shown) => words.some((told) => told.includes(shown))) ?? [],
-    );
+    const notes = notesIn(replies as readonly Reply[]).flatMap((left) => {
+      const own = voiceSummary(ledger, sessionId, left);
+      const shown = [voiceSummary(ledger, sessionId, replyForVoice("", left, lead)), own].find(
+        (one) => words.some((told) => told.includes(one)),
+      );
+      return shown === undefined ? [] : [{ shown, words: own }];
+    });
     return { output, ...(notes.length && { notesToHer: notes }) };
   };
 

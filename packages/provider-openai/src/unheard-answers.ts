@@ -93,6 +93,14 @@ export type Correction = {
   isQuoted?: boolean;
 };
 
+/** What was left for her to deal with. */
+export type NoteToHer = {
+  /** As it stands in the result, which can tell her how to take it. */
+  shown: string;
+  /** Without what was added to it for her. */
+  words: string;
+};
+
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
   /** Names one that is not sent as an answer, so that it is followed only once. */
@@ -114,9 +122,9 @@ export type UnheardAnswer = {
    */
   isAsked?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
-  notesToHer?: readonly string[] | undefined;
-  /** It is such a note. */
-  isForHer?: true | undefined;
+  notesToHer?: readonly NoteToHer[] | undefined;
+  /** It is such a note, in the words in which it was left. */
+  isForHer?: string | undefined;
   /** What a worker was to find or do for that, if this is what it brought by itself. */
   task?: string | undefined;
   /**
@@ -360,11 +368,11 @@ export function requestsIn(request: string | undefined, room: number): string[] 
 }
 
 /** What was written for the owner, and the notes in between that were left for her. */
-function withoutNotes(about: string, notes: readonly string[] = []) {
+function withoutNotes(about: string, notes: readonly NoteToHer[] = []) {
   let rest = `\n\n${about}\n\n`;
-  const found = notes.filter((note) => {
-    const at = note ? rest.indexOf(`\n\n${note}\n\n`) : -1;
-    if (at >= 0) rest = rest.slice(0, at) + rest.slice(at + 2 + note.length);
+  const found = notes.filter(({ shown }) => {
+    const at = shown ? rest.indexOf(`\n\n${shown}\n\n`) : -1;
+    if (at >= 0) rest = rest.slice(0, at) + rest.slice(at + 2 + shown.length);
     return at >= 0;
   });
   return { rest: rest.trim(), found };
@@ -429,6 +437,8 @@ export function forJudge({
   const known = { ...isAfterHer, ...(inPart.length && { toldInPart: inPart }) };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
+  // They want an answer from her. She can have given it before anybody left it to her.
+  if (isForHer) return { text: shortened(isForHer), askedByUser: true };
   if (isAsked) return { text: shortened(about), askedByUser: true, ...isAfterHer };
   const change = changedSince?.();
   return {
@@ -436,7 +446,6 @@ export function forJudge({
     ...(isPart && request && { partOfAnswerTo: shortened(request) }),
     ...(!isPart && request?.includes("\n") && { answersOneOrMoreOf: shortened(request) }),
     ...(task && { helperTask: shortened(task) }),
-    ...(isForHer && { isNoteToAssistant: true as const }),
     ...known,
     ...(change && { changedSince: change }),
   };
@@ -543,12 +552,15 @@ export class UnheardAnswers {
     const { about, sources, isQuestion, isPassing, notesToHer } = answer;
     const isWhole = isPassing || isQuestion || sources === "kept-out";
     const { rest, found } = withoutNotes(about, isWhole ? [] : notesToHer);
-    if (found.length && !rest) answer.isForHer = true;
-    const texts = isWhole || !rest ? found : [...partsOf(rest), ...found];
-    if (texts.length > 1) {
-      const parts = texts.map((text): UnheardAnswer =>
-        Object.assign({}, answer, { about: text }, found.includes(text) && { isForHer: true }),
-      );
+    if (found.length && !rest) answer.isForHer = found[0]!.words;
+    const own = isWhole || !rest ? [] : partsOf(rest);
+    if (own.length + found.length > 1) {
+      const parts = [
+        ...own.map((text): UnheardAnswer => Object.assign({}, answer, { about: text })),
+        ...found.map(({ shown, words }): UnheardAnswer =>
+          Object.assign({}, answer, { about: shown, isForHer: words }),
+        ),
+      ];
       const whole: SplitAnswer = Object.assign(answer, {
         parts,
         open: new Set(parts),

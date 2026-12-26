@@ -80,6 +80,7 @@ import {
   isRest,
   requestsIn,
   type KeptResult,
+  type NoteToHer,
   roomFor,
   type StoredAnswer,
   type UnheardAnswer,
@@ -111,7 +112,7 @@ import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { withMarkedCodes, withSpokenCodes };
-export type { HeardState, LookKind, StoredAnswer };
+export type { HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {
   evaluateForkEligibility,
@@ -5412,7 +5413,9 @@ export class OpenAiLiveGateway {
         }
         const settled = read[settledIn?.[index] ?? -1];
         const isMissed = judged.isMissed?.[index] === true;
-        const isFromBefore = said === "likely_told" && cameAfter(answer, settled);
+        // What was left for her she can have answered before that. A result she told only since.
+        const isBefore = (turn?: DialogueTurn) => !answer.isForHer && cameAfter(answer, turn);
+        const isFromBefore = said === "likely_told" && isBefore(settled);
         const verdict = isFromBefore && isMissed ? "awaited" : said;
         const isTalkedOver = settled !== undefined && this.isTalkedOver(call, settled);
         // They are still finishing these words. What rests on them is not known before they have.
@@ -5440,13 +5443,11 @@ export class OpenAiLiveGateway {
         // Before she has spoken since, or while it is her wrong words that sound like it, a doubt
         // says nothing. The same goes for one about words from before it came: she can have promised
         // it there. These turns are read again.
-        const isDoubtful = !answer.isFresh && !wrongWords(answer);
+        const isDoubtful = answer.isForHer || (!answer.isFresh && !wrongWords(answer));
         const unsure = new Set(
           (judged.doubtful?.[index] ?? []).flatMap((turn) => read[turn] ?? []),
         );
-        const doubtful = new Set(
-          [...unsure].filter((turn) => isDoubtful && !cameAfter(answer, turn)),
-        );
+        const doubtful = new Set([...unsure].filter((turn) => isDoubtful && !isBefore(turn)));
         const those = unread[index]!.flatMap((turn) => read[turn] ?? []);
         call.unheard.readTurns(
           answer,
@@ -11259,7 +11260,7 @@ export class OpenAiLiveGateway {
     /** What the owner asked for, one request a line. */
     request?: string | undefined;
     /** What of the words in `output` was left for her to deal with, each as whole paragraphs. */
-    notesToHer?: readonly string[];
+    notesToHer?: readonly NoteToHer[];
     /**
      * Whether it is still to be told or heard: a question while it is open, also if an answer to it
      * was refused, and a part while what it rests on stands.

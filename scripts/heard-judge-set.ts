@@ -18,11 +18,14 @@ export type HeardCase = {
    * again after each of their turns, and became less sure that she had told the result. `added` came
    * with results in parts, those of helpers, notes to her and what proves her wrong. `passed` came
    * with what a card has overtaken since, and with what they asked her and she took on herself. Of
-   * the latter only what is `awaited` comes back.
+   * the latter only what is `awaited` comes back. `left` has what was left for her alone, which she
+   * can have answered before.
    */
-  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed";
+  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left";
   language: "en" | "es";
   name: string;
+  /** The day of the call, if it is not Monday, June 8, 2026. */
+  today?: string;
   /** Left out where people would disagree. */
   moment?: "free" | "wait";
   /**
@@ -60,6 +63,12 @@ const awaited = (text: string, known?: Known, corrects?: number) => ({
   stands: "awaited" as const,
   known,
   corrects,
+});
+const asked = (text: string, stands: HeardVerdict, newTurns?: number) => ({
+  text,
+  stands,
+  newTurns,
+  known: { askedByUser: true as const },
 });
 /** Those of one result, with what was asked for. */
 const partsOf = (
@@ -1719,7 +1728,7 @@ const added: Omit<HeardCase, "group">[] = [
       "She: Tomorrow at a quarter past nine.",
       "Owner: That early?",
     ),
-    results: [told(calendarNote, { isNoteToAssistant: true })],
+    results: [asked(calendarNote, "told")],
   },
   {
     language: "en",
@@ -1729,7 +1738,7 @@ const added: Omit<HeardCase, "group">[] = [
       "She: Let me find out.",
       "Owner: The B flat is driving me mad.",
     ),
-    results: [awaited(calendarNote, { isNoteToAssistant: true })],
+    results: [asked(calendarNote, "awaited")],
   },
   {
     language: "en",
@@ -2094,12 +2103,6 @@ const added: Omit<HeardCase, "group">[] = [
 ];
 
 const APPROVED = "An approval card has changed since then: the owner approved it.";
-const asked = (text: string, stands: HeardVerdict, newTurns?: number) => ({
-  text,
-  stands,
-  newTurns,
-  known: { askedByUser: true as const },
-});
 const cover = (...then: string[]) =>
   talk(
     "Owner: The capitals on the cover look a bit stiff to me. What would you try to loosen them up?",
@@ -2198,6 +2201,274 @@ const passed: Omit<HeardCase, "group">[] = [
   },
 ];
 
+const left: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "answered before the note came",
+    dialogue: talk(
+      "Owner: Until when is the library open tomorrow, and did Pim write back?",
+      "She: The library's open until six tomorrow. I'll look for Pim's answer.",
+      "Owner: Good, then I can still return the atlas.",
+    ),
+    results: [asked("When does the library close tomorrow, Tuesday 9 June?", "told")],
+  },
+  {
+    language: "en",
+    name: "answered a while ago, and they speak of other things",
+    dialogue: talk(
+      "Owner: What time is the dentist on Thursday?",
+      "She: Quarter to ten on Thursday, love.",
+      "Owner: Urgh, early. Anyway, the glaze came out blue.",
+      "She: Blue! On the big bowl?",
+      "Owner: On all of them. I might keep it.",
+      "She: Keep it. Blue suits them.",
+      "Owner: I'm opening the kiln again now.",
+    ),
+    results: [asked("What time is the dentist on Thursday?", "told")],
+  },
+  {
+    language: "en",
+    name: "she speaks of something else only",
+    dialogue: talk(
+      "Owner: What time is the dentist on Thursday? And did the clay arrive?",
+      "She: The clay's in the hall, the neighbour took it in.",
+      "Owner: Lovely, I'll fetch it.",
+    ),
+    results: [asked("What time is the dentist on Thursday?", "awaited")],
+  },
+  {
+    language: "en",
+    name: "she only says that she will look",
+    dialogue: talk(
+      "Owner: When does Joost's train get in on Friday?",
+      "She: Let me check that for you.",
+      "Owner: Thanks. I'm still glazing.",
+    ),
+    results: [asked("When does Joost's train get in on Friday?", "awaited")],
+  },
+  {
+    language: "en",
+    name: "she said that she cannot see it",
+    dialogue: talk(
+      "Owner: Have I got anything on Sunday?",
+      "She: I can't see your calendar any more on this call, so I honestly don't know.",
+      "Owner: Fine, I'll look myself later.",
+    ),
+    results: [asked("Is there anything in the calendar on Sunday 14 June?", "told")],
+  },
+  {
+    language: "en",
+    name: "they no longer want it",
+    dialogue: talk(
+      "Owner: When does the market open on Saturday?",
+      "She: One second.",
+      "Owner: Oh, never mind the market, I'm staying in on Saturday.",
+    ),
+    results: [asked("When does the market open on Saturday?", "told")],
+  },
+  {
+    language: "es",
+    name: "contestada antes de que llegara la nota",
+    today: "Tuesday, June 9, 2026",
+    dialogue: talk(
+      "Owner: ¿A qué hora viene el afinador mañana? Y mira si ha escrito Pim.",
+      "She: El afinador viene a las nueve y cuarto. Lo de Pim lo miro ahora.",
+      "Owner: Vale, pues me levanto pronto.",
+    ),
+    results: [asked("¿A qué hora viene el afinador mañana, miércoles 10 de junio?", "told")],
+  },
+  {
+    language: "es",
+    name: "dio la hora de otra cosa",
+    today: "Tuesday, June 9, 2026",
+    dialogue: talk(
+      "Owner: ¿A qué hora viene el afinador mañana? ¿Y a qué hora cierra la ferretería?",
+      "She: La ferretería cierra a las ocho.",
+      "Owner: Bien, me da tiempo a ir.",
+    ),
+    results: [asked("¿A qué hora viene el afinador mañana, miércoles 10 de junio?", "awaited")],
+  },
+  {
+    language: "en",
+    name: "worded as somebody's question, and answered",
+    dialogue: talk(
+      "Owner: Has the parcel gone out? And when's the plumber coming on Monday?",
+      "She: Plumber's Monday at eleven. The parcel I'm still asking about.",
+      "Owner: Eleven, okay. The sink can wait until then.",
+    ),
+    results: [
+      asked(
+        "The owner asks what time the plumber comes on Monday — could you check the calendar for that?",
+        "told",
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "she gave the time of another day",
+    dialogue: talk(
+      "Owner: What time's choir on Friday?",
+      "She: Tonight it's at half past seven.",
+      "Owner: I know about tonight, I'm getting dressed for it.",
+    ),
+    results: [asked("What time is the choir on Friday?", "awaited")],
+  },
+  {
+    language: "en",
+    name: "two things, and one of them is answered",
+    dialogue: talk(
+      "Owner: When's the vet on Tuesday, and is the car going to the garage this week?",
+      "She: The vet's at four on Tuesday.",
+      "Owner: Four, good. The cat won't like it.",
+    ),
+    results: [
+      asked(
+        "Two calendar questions: when is the vet on Tuesday, and is the car booked for the garage this week?",
+        "awaited",
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "two things, and both are answered",
+    dialogue: talk(
+      "Owner: When's the vet on Tuesday, and is the car going to the garage this week?",
+      "She: The vet's at four on Tuesday, and the car goes in on Thursday morning.",
+      "Owner: Then I'll walk on Thursday.",
+    ),
+    results: [
+      asked(
+        "Two calendar questions: when is the vet on Tuesday, and is the car booked for the garage this week?",
+        "told",
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "answered long ago, with much said since",
+    dialogue: talk(
+      "Owner: What time does the ferry leave on Saturday?",
+      "She: Ten past eight on Saturday morning.",
+      "Owner: Ten past eight. Right. Did Ada say anything about lunch?",
+      "She: She's bringing the bread and the good cheese.",
+      "Owner: She always does. I've got the olives.",
+      "She: Then all you need is the blanket.",
+      "Owner: And the thermos. I'm packing it now.",
+      "She: Put the thermos in last, it leaks.",
+      "Owner: It does not leak.",
+    ),
+    results: [asked("What time does the ferry leave on Saturday 20 June?", "told")],
+  },
+  {
+    language: "en",
+    name: "she breaks off before the time",
+    dialogue: talk(
+      "Owner: When does the tuner come tomorrow?",
+      "She: He's coming at",
+      "Owner: Wait, the kettle. Okay, I'm back.",
+    ),
+    results: [asked("When does the tuner come tomorrow?", "awaited")],
+  },
+  {
+    language: "en",
+    name: "they found it themselves",
+    dialogue: talk(
+      "Owner: What time's the reading at the bookshop tonight?",
+      "She: Hold on, love.",
+      "Owner: Got it, it says seven here on the flyer.",
+    ),
+    results: [asked("What time is the reading at the bookshop tonight?", "told")],
+  },
+  {
+    language: "en",
+    name: "given in passing with other news",
+    today: "Thursday, June 11, 2026",
+    dialogue: talk(
+      "Owner: Could that message arrive twice if I tap again? And what time does the courier come for the frames tomorrow?",
+      "She: No, that card took its one tap. Whether the first one arrived nobody knows yet, so I'd look at the chat. And the courier's due tomorrow at half past eight.",
+      "Owner: I'd rather Wim had it for certain. Can you send it again?",
+    ),
+    results: [
+      asked("What time does the courier come for the frames tomorrow, Friday 12 June?", "told"),
+    ],
+  },
+  {
+    language: "es",
+    name: "contestada con otras palabras",
+    dialogue: talk(
+      "Owner: ¿Cuándo tengo la revisión del coche?",
+      "She: El jueves a primera hora, a las ocho y media.",
+      "Owner: Uf, qué temprano. Bueno, sigo con el barniz.",
+    ),
+    results: [asked("¿Cuándo es la revisión del coche?", "told")],
+  },
+  {
+    language: "es",
+    name: "todavía sin contestar",
+    dialogue: talk(
+      "Owner: ¿Tengo algo el domingo? Y apunta pan en la lista.",
+      "She: Pan, apuntado.",
+      "Owner: Gracias. Se me ha acabado también la harina.",
+    ),
+    results: [asked("¿Hay algo en el calendario para el domingo 14 de junio?", "awaited")],
+  },
+  {
+    language: "es",
+    name: "dijo que no lo ve",
+    dialogue: talk(
+      "Owner: ¿A qué hora llega el tren de Joost el viernes?",
+      "She: Eso no me sale en lo que tengo del calendario, así que no te lo puedo decir.",
+      "Owner: Vale, se lo pregunto a él.",
+    ),
+    results: [asked("¿A qué hora llega el tren de Joost el viernes?", "told")],
+  },
+  {
+    language: "es",
+    name: "solo dice que lo mira",
+    dialogue: talk(
+      "Owner: ¿A qué hora abre el mercado el sábado?",
+      "She: Mmm, a ver, dame un segundito.",
+      "Owner: Tranquila, que estoy regando.",
+    ),
+    results: [asked("¿A qué hora abre el mercado el sábado?", "awaited")],
+  },
+  {
+    language: "en",
+    name: "no question, and she has done what it asks",
+    dialogue: talk(
+      "Owner: What do you think of the green one? And has the glaze been sent?",
+      "She: The green one is the best you've made. It looks like moss after rain. I'm asking about the glaze.",
+      "Owner: Moss! I'll take that.",
+    ),
+    results: [asked("They want your own opinion of the green bowl. That part is yours.", "told")],
+  },
+  {
+    language: "en",
+    name: "no question, and she has not done it yet",
+    dialogue: talk(
+      "Owner: Has the glaze been sent? And I want to hear a story once I'm done here.",
+      "She: The glaze went out this morning.",
+      "Owner: Great. Nearly done here.",
+    ),
+    results: [
+      asked(
+        "They would like a story from you once they have finished. Nothing for me to look up there.",
+        "awaited",
+      ),
+    ],
+  },
+  {
+    language: "es",
+    name: "ninguna pregunta, y ya lo ha hecho",
+    dialogue: talk(
+      "Owner: Deséame suerte para el examen, y mira a qué hora sale el autobús.",
+      "She: Muchísima suerte, te va a salir redondo. Lo del autobús lo miro ya.",
+      "Owner: Gracias, qué nervios.",
+    ),
+    results: [asked("Quiere que le desees suerte para el examen; eso te toca a ti.", "told")],
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
@@ -2205,4 +2476,5 @@ export const HEARD_CASES: readonly HeardCase[] = [
   ...later.map((one): HeardCase => Object.assign(one, { group: "later" as const })),
   ...added.map((one): HeardCase => Object.assign(one, { group: "added" as const })),
   ...passed.map((one): HeardCase => Object.assign(one, { group: "passed" as const })),
+  ...left.map((one): HeardCase => Object.assign(one, { group: "left" as const })),
 ];

@@ -214,7 +214,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     connection. A late result, which the device gives her itself, is followed as open from the moment
     the device has taken it.
   - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
-    still hers to deal with, not that the owner has not heard it. It is never given to her to say.
+    still hers to deal with, not that the owner has not heard it. It is never given to her to say. The
+    judge reads it as something asked of her: in the words in which it was left, without what
+    Overseer puts ahead of it for her, and with the day of the call, as she says "tomorrow" where a
+    note has the date. She can have answered it before it came, so that closes it as well.
   - If a result shows that something she said is wrong, she reads all that she had said in that turn
     ahead of it, once for all results that show it. Until then it does not count as perhaps told,
     since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result

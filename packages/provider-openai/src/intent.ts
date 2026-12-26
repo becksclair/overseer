@@ -1919,15 +1919,13 @@ export type HeardResult = {
   answersOneOrMoreOf?: string;
   /** What a helper of the assistant was to find or do, if the text is what it came back with. */
   helperTask?: string;
-  /** It was not written for the user, but left for the assistant to deal with. */
-  isNoteToAssistant?: true;
   /** She can have told what it says only if she knew it before. */
   cameAfterHerLastWords?: true;
   /** What she had said when she gave a part of it. */
   toldInPart?: readonly string[];
   /** What has happened since it was written and it does not know of. */
   changedSince?: string;
-  /** It is no result, but what the user said to her, and she has to answer it herself. */
+  /** It is no result, but asked of her, by the user or for them, and she has to answer it herself. */
   askedByUser?: true;
 };
 
@@ -2046,6 +2044,18 @@ const SETTLED_ASKED = [
   "- A turn of the user, if they take it back, drop it, answer it themselves or show that they have what they wanted.",
   "What does not settle it: she only takes it up, says that she is thinking or makes a sound, breaks off before she has said anything of an answer, or speaks of something else.",
 ].join("\n");
+/** The same as `HEARD_CHOICES`. She can have answered before anybody left it to her. */
+const ANSWERED_CHOICES = [
+  {
+    value: "closed",
+    description:
+      "No. The assistant has answered it, also if that was before it came in, or has said that she cannot, or something else of the above has settled it",
+  },
+  {
+    value: "open",
+    description: "Yes. She has not answered it, or only a part of it, or only said that she will",
+  },
+];
 const NONE_ANSWERS = {
   value: "none",
   description: "None of these turns. The user has had no answer to it",
@@ -2187,8 +2197,14 @@ const NO_REQUEST = {
 const shareOf = (those: readonly { share: number }[]) =>
   those.reduce((sum, { share }) => sum + share, 0);
 
-/** A judge backed by the Decisions API. After any failure nothing is known of any result. */
-export function createHeardJudge(options: DecisionsOptions): HeardJudge {
+/**
+ * A judge backed by the Decisions API. After any failure nothing is known of any result. `today`
+ * names the day where the user is: she says "tomorrow" where a question has the date.
+ */
+export function createHeardJudge({
+  today,
+  ...options
+}: DecisionsOptions & { today: () => string }): HeardJudge {
   return async (input, owner) => {
     const { dialogue, results, isSilent, isReplyDue } = input;
     const ofReply = isReplyDue ? [REPLY_QUESTION] : [];
@@ -2235,15 +2251,13 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
                   ]),
                 ],
               },
-              ...(askedByUser
-                ? []
-                : [
-                    {
-                      name: `heard_${index + 1}`,
-                      instructions: `Does the user still have to hear result ${index + 1} from the assistant?`,
-                      choices: HEARD_CHOICES,
-                    },
-                  ]),
+              {
+                name: `heard_${index + 1}`,
+                instructions: askedByUser
+                  ? `Does the user still have to get an answer to number ${index + 1} of the list?`
+                  : `Does the user still have to hear result ${index + 1} from the assistant?`,
+                choices: askedByUser ? ANSWERED_CHOICES : HEARD_CHOICES,
+              },
             ]
           : []),
         {
@@ -2298,6 +2312,9 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
             role: "developer",
             text: "A voice call between a user and their assistant, as it was transcribed. Words can be misheard and turns can be cut off.",
           },
+          ...(results.some(({ askedByUser }) => askedByUser)
+            ? [{ role: "developer" as const, text: `The call is on ${today()}.` }]
+            : []),
           { role: "developer", text: SETTLED },
           ...(results.some(({ changedSince }) => changedSince)
             ? [{ role: "developer" as const, text: SETTLED_BY_CHANGE }]

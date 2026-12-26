@@ -99,7 +99,7 @@ describe("what the operator leaves for the voice", () => {
       ]);
       expect(run.openAiRealtime.outputs[0]).toMatchObject({
         output: { status: "completed", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
-        notesToHer: [toAnswer],
+        notesToHer: [{ shown: toAnswer, words: note }],
       });
     } finally {
       await run.close();
@@ -115,7 +115,9 @@ describe("what the operator leaves for the voice", () => {
         output: { status: "partial", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
       });
       expect(run.given()).not.toContain(tag);
-      expect(run.openAiRealtime.outputs[0]).toMatchObject({ notesToHer: [toAnswer] });
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({
+        notesToHer: [{ shown: toAnswer, words: note }],
+      });
     } finally {
       await run.close();
     }
@@ -257,7 +259,12 @@ describe("what the operator leaves for the voice", () => {
       const first = `${controlPrompts("en").leftToVoice}\nA note of the first try.`;
       expect(message).toEndWith(`\n\n${first}\n\n${note}`);
       // Only the first stands behind the lead, and the second is known as hers as well.
-      expect(last).toMatchObject({ notesToHer: expect.arrayContaining([first, note]) });
+      expect(last).toMatchObject({
+        notesToHer: expect.arrayContaining([
+          { shown: first, words: "A note of the first try." },
+          { shown: note, words: note },
+        ]),
+      });
     } finally {
       await run.close();
     }

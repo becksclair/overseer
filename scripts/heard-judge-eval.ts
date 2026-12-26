@@ -5,7 +5,7 @@
  * counts how often she would break a silence that she should not, and the other way round.
  *
  * Try a change on `--group tuning` alone, and ask the others once it is final.
- * Results with the wording of the evening of 26 December 2026. A second run gives the same:
+ * Results with the wording of the night of 26 December 2026. A second run gives the same:
  *
  *                      right   unsure   perhaps repeated   repeated   lost
  *   tuning  awaited    36      0        0                  0          0
@@ -22,10 +22,14 @@
  *           done       2       4        0                  0          1
  *           minor      1       1        0                  0          2
  *   passed  awaited    4       0        0                  0          0
- *           told       4       0        1                  0          0
- *           minor      1       0        0                  0          0
+ *           told       3       1        1                  0          0
+ *           minor      0       1        0                  0          0
+ *   left    awaited    7       0        0                  0          0
+ *           told       10      4        0                  0          0
  *
- * One more of `added` that was done was read as awaited. Of the four lost, three are nothing that
+ * One more of `added` that was done was read as awaited, and two of `left` that are awaited as minor:
+ * she reads of these once more. What was asked of her is let go or left to her if the judge is
+ * unsure of it. Of the four lost, three are nothing that
  * they would miss: a greeting, an offer to do more, and a reminder that she had confirmed in
  * passing. The fourth is a lone "Yes.", which comes to exactly the threshold.
  *
@@ -41,7 +45,7 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left] [--limit 0.01] [--price]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
@@ -92,8 +96,10 @@ if (import.meta.main) {
     let failed = 0;
     /** By the name of the question. */
     let given = new Map<string, Answer>();
+    let day = "";
     const judge = createHeardJudge({
       apiKey,
+      today: () => day,
       onUsage: meter.observe,
       onError: (error) => {
         failed++;
@@ -113,10 +119,11 @@ if (import.meta.main) {
     const corrections: Array<{ expected: string; effect: string }> = [];
     const took: number[] = [];
     // One after the other, as on a call, or the times would say nothing.
-    for (const { group, language, name, moment, reply, dialogue, results } of asks) {
+    for (const { group, language, name, today, moment, reply, dialogue, results } of asks) {
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
       given = new Map();
+      day = today ?? "Monday, June 8, 2026";
       const started = performance.now();
       const judgement = await judge({
         dialogue,
@@ -133,7 +140,7 @@ if (import.meta.main) {
         isSilent: group !== "later" && group !== "added",
         isReplyDue: reply !== undefined,
         compare: results.map(({ known }) =>
-          group === "added" && !known?.isNoteToAssistant
+          group === "added" && !known?.askedByUser
             ? dialogue.flatMap(({ role }, turn) => (role === "assistant" ? [turn] : []))
             : [],
         ),
