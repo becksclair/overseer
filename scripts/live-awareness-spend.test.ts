@@ -864,7 +864,11 @@ test("all that is left, held by a request under way, does not cut the run", asyn
 const mayAsk = async (desk: string | undefined, usd: number) =>
   (await atDesk(desk, "/hold", request(usd))).ok;
 
-/** A typed message during which her daemon writes to its ledger, until she is done or cut short. */
+/**
+ * A typed message during which her daemon writes to its ledger, until she is done or cut short. A run
+ * that is cut ends without waiting for the message, so `ran` here waits for both: what a test sets
+ * while the message is under way is there to be read.
+ */
 async function whileSheWrites(during: (desk: string | undefined) => Promise<void>) {
   let desk: string | undefined;
   let home = "";
@@ -874,18 +878,20 @@ async function whileSheWrites(during: (desk: string | undefined) => Promise<void
     writer = undefined;
   };
   const silenced: string[] = [];
+  const message = async () => {
+    // Booked with the $0.25 that the ledger says until then.
+    expect(await mayAsk(desk, 0.01)).toBe(true);
+    writer = new Database(join(home, "ledger.sqlite"));
+    writer.run("BEGIN EXCLUSIVE");
+    await during(desk);
+    release();
+    return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+  };
+  let sent: ReturnType<typeof message> | undefined;
   const started = await sitting("rehearsal", {
     limitUsd: 0.5,
     opening: (url) => (desk = url),
-    send: async () => {
-      // Booked with the $0.25 that the ledger says until then.
-      expect(await mayAsk(desk, 0.01)).toBe(true);
-      writer = new Database(join(home, "ledger.sqlite"));
-      writer.run("BEGIN EXCLUSIVE");
-      await during(desk);
-      release();
-      return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
-    },
+    send: () => (sent = message()),
     openLine: () => ({
       silence: () => {
         silenced.push("line");
@@ -895,7 +901,11 @@ async function whileSheWrites(during: (desk: string | undefined) => Promise<void
     }),
   });
   ({ home } = started);
-  return { ...started, silenced };
+  const ran = started.ran.then(async (code) => {
+    await sent;
+    return code;
+  });
+  return { ...started, ran, silenced };
 }
 
 test("a ledger that her daemon is writing does not cut the run, and all it cost still counts", async () => {
