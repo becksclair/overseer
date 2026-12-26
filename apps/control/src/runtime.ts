@@ -403,7 +403,7 @@ import {
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
-import { endedSince } from "./ended-work.ts";
+import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
@@ -1546,10 +1546,6 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
     commandId: action.commandId,
   };
 }
-
-/** Work that ended as cancelled although its owner did not cancel it. */
-const STOPPED_BY_ITSELF =
-  "This stopped before it was finished, for example because Overseer restarted. Part of it may already be done, so check before you ask again.";
 
 /** What was asked for did not happen, or may not have. */
 const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
@@ -4118,10 +4114,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * they asked for themself, and only if the sources of the work are named. Without a reason it is
    * still told that the work ended.
    */
-  const lateReason = (event: EventEnvelope, commandId: string): string | undefined => {
+  const lateReason = (event: EventEnvelope): string | undefined => {
     if (event.type !== "TaskFailed" && event.type !== "TaskCancelled") return;
-    const { sessionId } = event;
-    if (!isPrivateConversation(sessionId) || ledger.isAskedByCaller(commandId)) return;
+    const { sessionId, commandId } = event;
+    if (!commandId || !isPrivateConversation(sessionId) || ledger.isAskedByCaller(commandId))
+      return;
     const isStopped = event.type === "TaskCancelled";
     if (
       (isStopped || wasSent(event.payload)) &&
@@ -4161,7 +4158,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           closedCall?.originEventSequence ??
           Math.max(1, delegation.terminalEventSequence - 1),
       },
-      lateReason(event, delegation.commandId),
+      lateReason(event),
     );
     // A provider call may expire while the owning control client remains on the
     // exact active session/binding. Claim and deliver only under that fence;
@@ -8492,7 +8489,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // then, with what is recorded for it.
               let captured = {
                 request: snapshotRequest,
-                ...ledger.captureContextSnapshot(snapshotRequest, later),
+                ...ledger.captureContextSnapshot(snapshotRequest, later, lateReason),
               };
               // The snapshot lists dialogue newest first. The age of what was last said on a call tells
               // a reconnect from a new call.
@@ -8649,7 +8646,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   snapshotId: `openai-startup:${crypto.randomUUID()}`,
                   connectionEpoch: owner.connectionEpoch,
                 };
-                captured = { request, ...ledger.captureContextSnapshot(request, later) };
+                captured = {
+                  request,
+                  ...ledger.captureContextSnapshot(request, later, lateReason),
+                };
                 if (ownerBriefing && ambient)
                   ownerBriefing = ownerBriefingBuilder.refresh(
                     ambient,

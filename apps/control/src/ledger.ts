@@ -1,3 +1,4 @@
+import { wasSent } from "./said-elsewhere.ts";
 import { inSpokenOrder, isTypedMessage, ownerTurnsBeforeHidden } from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
 import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
@@ -134,6 +135,7 @@ import { inOneTransaction, onWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import { settleRecapReads } from "./kept-out-recaps.ts";
 import {
+  ASKED_BY_CALLER,
   createConversationTables,
   EVENT_TASK,
   hasMainConversation,
@@ -1018,7 +1020,7 @@ function lateOutcome(event: TaskEnd, reason?: string): string | undefined {
   if (event.type === "TaskCompleted") return event.payload.summary?.trim();
   const end =
     event.type === "TaskFailed"
-      ? "The requested work could not be completed."
+      ? `The requested work could not be completed.${wasSent(event.payload) ? " What was done by then stays done." : ""}`
       : event.payload.reason
         ? "The requested work stopped before it was finished. The owner did not cancel it."
         : "The requested work was cancelled.";
@@ -5120,14 +5122,13 @@ export class Ledger {
     });
   }
 
-  /** Whether an outside caller asked for it. Only their requests say that no transcript goes along. */
+  /** Whether an outside caller asked for it. */
   isAskedByCaller(commandId: string): boolean {
     return (
       this.database
         .query(`
-          SELECT 1 FROM command_receipts
-          WHERE command_id = ? AND envelope_json ->> '$.source' = 'openai'
-            AND envelope_json ->> '$.payload.includeTranscriptTail' = 0
+          SELECT 1 FROM command_receipts receipt
+          WHERE command_id = ? AND ${ASKED_BY_CALLER("receipt")}
         `)
         .get(commandId) !== null
     );
@@ -6431,13 +6432,7 @@ export class Ledger {
         delegation.terminal_event_sequence !== request.terminalEventSequence
       )
         throw new Error("Late outcome requires an eligible expired-call terminal callback");
-      const eventRow = this.database
-        .query<EventJsonRow, [string, number]>(`
-          SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?
-        `)
-        .get(request.voiceSessionId, request.terminalEventSequence);
-      if (!eventRow) throw new Error("Unknown late outcome terminal event");
-      const event = parseEventEnvelope(JSON.parse(eventRow.envelope_json));
+      const event = this.eventAt(request.voiceSessionId, request.terminalEventSequence);
       if (
         !isTaskEnd(event) ||
         event.source !== "operator" ||
@@ -8011,11 +8006,13 @@ export class Ledger {
 
   /**
    * `later` names the call that will read it, if what other calls cleared is left out and their
-   * other replies may be hidden from it.
+   * other replies may be hidden from it. `whyEnded` gives the reason of work without a result, if the
+   * call may hear it.
    */
   captureContextSnapshot(
     input: unknown,
     later?: LaterCall,
+    whyEnded?: (event: EventEnvelope) => string | undefined,
   ): {
     duplicate: boolean;
     snapshot: ContextSnapshot;
@@ -8131,6 +8128,15 @@ export class Ledger {
         for (const row of taskRows)
           if (isHiddenTask(this.database, request.voiceSessionId, row.task_id, later.callId))
             row.summary = null;
+      for (const row of taskRows) {
+        if (row.event_type !== "TaskFailed" && row.event_type !== "TaskCancelled") continue;
+        const event = this.eventAt(request.voiceSessionId, row.latest_sequence);
+        if (!isTaskEnd(event)) continue;
+        const reason = whyEnded?.(event);
+        // Without a reason the status says it all, but for work that nobody cancelled.
+        const isStopped = event.type === "TaskCancelled" && event.payload.reason;
+        if (reason || isStopped) row.summary = lateOutcome(event, reason) ?? null;
+      }
       // Fork admission needs the latest state of every eligible task, not
       // just those that fit in the presentation budget.
       const taskState = this.database
@@ -8177,6 +8183,16 @@ export class Ledger {
         allTasksTerminal: taskState.outstanding === 0,
       };
     });
+  }
+
+  private eventAt(sessionId: string, sequence: number): EventEnvelope {
+    const row = this.database
+      .query<EventJsonRow, [string, number]>(
+        "SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?",
+      )
+      .get(sessionId, sequence);
+    if (!row) throw new Error(`Unknown event ${sequence} of session ${sessionId}`);
+    return parseEventEnvelope(JSON.parse(row.envelope_json));
   }
 
   /**

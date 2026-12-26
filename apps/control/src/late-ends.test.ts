@@ -16,6 +16,7 @@ useBrainDaemon();
 afterEach(() => void setSystemTime());
 
 const BROKEN = "The AI service that was doing it reported an error";
+const FAILED = "The requested work could not be completed. What was done by then stays done.";
 const isEnd = ({ type }: { type: string }) =>
   type === "TaskCompleted" || type === "TaskFailed" || type === "TaskCancelled";
 type Fact = { key: string; brief: string; toSay?: () => string | undefined };
@@ -47,21 +48,26 @@ async function mac() {
     judgeJob: async ({ said }) => ({ told: said.length > 0, stands: "done" }),
     jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
   });
-  const desk = await work.owner("mac");
-  const { ledger, runtime } = work;
+  let desk = await work.owner("mac");
+  const { ledger } = work;
   const events = () => ledger.replay("mac", 0).events;
   let calls = 0;
   return {
     ...work,
-    desk,
+    get desk() {
+      return desk;
+    },
+    async reconnect() {
+      desk = await work.owner("mac");
+    },
     realtime,
     async call() {
       realtime.current = `rtc_${++calls}`;
-      await openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
+      await openCall(work.runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
     },
     async hangUp() {
       const { epoch: connectionEpoch } = desk.socket;
-      const ended = await openAiCall(runtime, "DELETE", { sessionId: "mac", connectionEpoch });
+      const ended = await openAiCall(work.runtime, "DELETE", { sessionId: "mac", connectionEpoch });
       expect(ended.ok).toBe(true);
     },
     /**
@@ -77,7 +83,7 @@ async function mac() {
       if (!reads) release = work.keepBusy();
       work.follow(reads ? [reads, isBusy, ...steps] : steps);
       const asked = work.requests.length;
-      await runtime.handleOpenAiFunctionCall({
+      await work.runtime.handleOpenAiFunctionCall({
         voiceSessionId: "mac",
         providerSessionId: realtime.current,
         providerCallId: "job",
@@ -91,7 +97,7 @@ async function mac() {
       };
     },
     says: (text: string, role: "assistant" | "user" = "assistant") =>
-      runtime.recordVoiceTurn({
+      work.runtime.recordVoiceTurn({
         voiceSessionId: "mac",
         providerSessionId: realtime.current,
         role,
@@ -115,6 +121,21 @@ async function mac() {
   };
 }
 
+/** What the last call started with of the jobs. */
+const tasks = ({ realtime }: Awaited<ReturnType<typeof mac>>) =>
+  realtime.created.at(-1)!.contextSnapshot!.tasks;
+/** A job of a call failed after it. */
+async function failed(sources?: "kept-out") {
+  const at = await mac();
+  await at.call();
+  const ends = await at.delegate(["fails", "fails"]);
+  if (sources) recordTaskSources(at.ledger.database, "mac", at.taskId(), sources);
+  await at.hangUp();
+  await ends();
+  await at.settled();
+  return at;
+}
+
 describe("a job that ends without a result after its call", () => {
   test("is given to the voice with the reason, once, and alerts the owner", async () => {
     const at = await mac();
@@ -123,7 +144,7 @@ describe("a job that ends without a result after its call", () => {
     await at.hangUp();
     await ends();
     await at.settled();
-    expect(at.spoken()).toEqual([`The requested work could not be completed. Reason: ${BROKEN}`]);
+    expect(at.spoken()).toEqual([`${FAILED} Reason: ${BROKEN}`]);
     expect(at.alerts()).toMatchObject([{ summary: BROKEN, job: { status: "failed" } }]);
   });
 
@@ -152,7 +173,7 @@ describe("a job that ends without a result after its call", () => {
     await at.hangUp();
     await at.call();
     await ends();
-    expect(at.spoken()).toEqual(["The requested work could not be completed."]);
+    expect(at.spoken()).toEqual([FAILED]);
     at.says("The hotels did not work out.");
     await at.hangUp();
     await at.settled();
@@ -251,5 +272,55 @@ describe("a job of an earlier call that ends during this one", () => {
     await at.settled();
     expect(at.news()).toEqual([]);
     expect(at.alerts()).toEqual([]);
+  });
+});
+
+describe("after a job of an ended call that has no result", () => {
+  test("the next call starts with the reason", async () => {
+    const at = await failed();
+    await at.call();
+    // Read once more when the call is offered.
+    expect(at.realtime.created.at(-1)!.current!()!.contextSnapshot!.tasks).toEqual(tasks(at));
+    expect(tasks(at)).toMatchObject([
+      {
+        status: "failed",
+        title: "Compare three hotels",
+        summary: `${FAILED} Reason: ${BROKEN}`,
+      },
+    ]);
+  });
+
+  test("the next typed request brings it once, and names what was asked for", async () => {
+    const at = await failed();
+    const first = await at.desk.say("plan", "What about the hotels?", [], []);
+    const [told] = first.map(({ text }) => text);
+    expect(told).toContain('Compare three hotels\\", asked for on a call. The work ended before');
+    expect(told).toContain(BROKEN);
+    const [later] = await at.desk.say("later", "Thanks", [], []);
+    expect(later!.text.split(BROKEN)).toHaveLength(told!.split(BROKEN).length);
+  });
+
+  test("a job that drew on something that is kept out is told without its reason or name", async () => {
+    const at = await failed("kept-out");
+    const [request] = await at.desk.say("plan", "What about it?", [], []);
+    expect(request!.text).toContain(
+      "Something that a call asked for, which is not repeated here. The work ended before",
+    );
+    expect(request!.text).not.toContain(BROKEN);
+    await at.call();
+    const task = tasks(at).find(({ status }) => status === "failed");
+    expect(task).not.toHaveProperty("summary");
+  });
+
+  test("one that the daemon stopped never reads as cancelled", async () => {
+    const at = await mac();
+    await at.call();
+    await at.delegate([]);
+    await at.hangUp();
+    await at.restart();
+    await at.reconnect();
+    await at.call();
+    expect(tasks(at)[0]!.summary).toContain("The owner did not cancel it. Reason: ");
+    expect(tasks(at)[0]!.summary).toContain("Overseer restarted");
   });
 });

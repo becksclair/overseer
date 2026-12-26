@@ -598,7 +598,7 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("projects failed and cancelled tasks without their unsafe payload text", () => {
+  test("projects failed and cancelled tasks without their unsafe payload text, unless it is given", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
@@ -638,11 +638,24 @@ describe("SQLite ledger", () => {
       });
     }
     const snapshot = ledger.captureContextSnapshot(snapshotRequest(epoch)).snapshot;
+    const stopped =
+      "The requested work stopped before it was finished. The owner did not cancel it.";
     expect(snapshot.tasks).toEqual([
-      { sequence: 4, status: "cancelled", title: "task-cancelled" },
+      { sequence: 4, status: "cancelled", title: "task-cancelled", summary: stopped },
       { sequence: 2, status: "failed", title: "task-failed" },
     ]);
     expect(JSON.stringify(snapshot)).not.toContain("SECRET_");
+
+    // Only the daemon knows whether the call may hear a reason, and gives each one.
+    const told = ledger.captureContextSnapshot(
+      snapshotRequest(epoch, { snapshotId: "with-reasons" }),
+      undefined,
+      ({ type }) => (type === "TaskFailed" ? "No ferry" : undefined),
+    ).snapshot;
+    expect(told.tasks.map(({ summary }) => summary)).toEqual([
+      stopped,
+      "The requested work could not be completed. What was done by then stays done. Reason: No ferry",
+    ]);
     ledger.close();
   });
 
@@ -1793,7 +1806,7 @@ describe("SQLite ledger", () => {
           type: "TaskFailed",
           payload: { code: "failed", message: "SECRET_FAILURE", retryable: false },
         },
-        "The requested work could not be completed.",
+        "The requested work could not be completed. What was done by then stays done.",
       ],
       [
         "cancelled",
@@ -1847,7 +1860,7 @@ describe("SQLite ledger", () => {
         reason,
       ).candidate;
       expect(information).toStartWith(
-        `The requested work could not be completed. Reason: ${reason.slice(0, 20)}`,
+        `The requested work could not be completed. What was done by then stays done. Reason: ${reason.slice(0, 20)}`,
       );
       expect(information.includes(reason) || information.endsWith("in the conversation.")).toBe(
         true,

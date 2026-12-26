@@ -12,6 +12,7 @@ import { endedSince } from "./ended-work.ts";
 import { Ledger } from "./ledger.ts";
 import { LiveContextBriefingBuilder } from "./live-context-briefing.ts";
 import { linkWork } from "./main-conversation.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { append, pointerTools, startSession } from "./main-conversation-fixture.ts";
 
 const MAC = "mac";
@@ -102,6 +103,35 @@ test("work that ended after its call is known, with how it ended, and other work
   expect(endedSentence(since(episode, "es-ES"), "es-ES")).toBe(
     " Terminado después de esa llamada: Find a ferry (fallida); Book the kayak (completada); Air the tent (cancelada).",
   );
+});
+
+test("work that Overseer stopped is not called cancelled, and only its own reasons are told", () => {
+  const { brainFailures, sourceWithdrawn } = controlPrompts();
+  for (const id of ["hotel", "ferry", "secret", "map"]) accept(id, `Find a ${id}`);
+  const { episode } = recap([], ["hotel", "ferry", "secret", "map"]);
+  minutes(5);
+  const fail = (taskId: string, message: string) =>
+    append(ledger, MAC, {
+      type: "TaskFailed",
+      payload: { code: "operator_failed", message, retryable: false },
+      taskId,
+    });
+  append(ledger, MAC, {
+    type: "TaskCancelled",
+    payload: { reason: sourceWithdrawn },
+    taskId: "hotel",
+  });
+  fail("ferry", brainFailures.provider);
+  fail("secret", brainFailures.provider);
+  recordTaskSources(ledger.database, MAC, "secret", "kept-out");
+  fail("map", "Error 500 for map@example.com");
+  expect(since(episode)).toEqual([
+    { title: "Find a hotel", end: `stopped by Overseer: ${sourceWithdrawn}` },
+    { title: "Find a ferry", end: `failed: ${brainFailures.provider}` },
+    { title: "a task", end: "failed" },
+    { title: "Find a map", end: "failed" },
+  ]);
+  expect(since(episode, "es-ES")[0]!.end).toStartWith("detenida por Overseer");
 });
 
 test("a task that is kept out later gives no title, only how it ended", () => {

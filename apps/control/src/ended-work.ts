@@ -2,15 +2,29 @@ import type { Database } from "bun:sqlite";
 import type { VoiceLocale } from "@overseer/protocol";
 import { scrubOwnerPointerText, type ContextPointer } from "./context-pointers.ts";
 import { EVENT_TASK, tableExists } from "./main-conversation.ts";
+import { CONTROL_PROMPTS_BY_LOCALE } from "./prompts/index.ts";
+import { END_REASON, STOPPED } from "./said-elsewhere.ts";
 import { TITLE_ONLY, untitledTasks } from "./source-labels.ts";
 
-type EndType = "TaskCompleted" | "TaskFailed" | "TaskCancelled";
+/** Why work ended as cancelled although its owner did not cancel it. */
+export const STOPPED_BY_ITSELF =
+  "This stopped before it was finished, for example because Overseer restarted. Part of it may already be done, so check before you ask again.";
+/**
+ * The reasons that are texts of Overseer's own and repeat nothing that the work drew on. Any other can
+ * quote whatever a driver was sent, and those who read a recap get no sources for it.
+ */
+const OWN_REASONS = new Set<string | null>([STOPPED_BY_ITSELF]);
+for (const { brainFailures, sourceWithdrawn } of Object.values(CONTROL_PROMPTS_BY_LOCALE))
+  for (const reason of [sourceWithdrawn, ...Object.values(brainFailures)]) OWN_REASONS.add(reason);
+
+type EndType = "TaskCompleted" | "TaskFailed" | "TaskCancelled" | "stopped";
 
 const ENDS: Record<VoiceLocale, Record<EndType | "untitled" | "goesOn", string>> = {
   en: {
     TaskCompleted: "completed",
     TaskFailed: "failed",
     TaskCancelled: "cancelled",
+    stopped: "stopped by Overseer",
     untitled: "a task",
     goesOn: "background work still running",
   },
@@ -18,6 +32,7 @@ const ENDS: Record<VoiceLocale, Record<EndType | "untitled" | "goesOn", string>>
     TaskCompleted: "completada",
     TaskFailed: "fallida",
     TaskCancelled: "cancelada",
+    stopped: "detenida por Overseer",
     untitled: "una tarea",
     goesOn: "sigue trabajo en segundo plano",
   },
@@ -26,7 +41,7 @@ const ENDS: Record<VoiceLocale, Record<EndType | "untitled" | "goesOn", string>>
 export const RUNS_NOW = `s.status = 'running' AND r.seq =
   (SELECT MAX(seq) FROM brain_worker_runs WHERE agent_id = r.agent_id)`;
 
-/** What ended, and how, in the words of a locale. */
+/** What ended, and how, in the words of a locale. The end has the reason too, if it can be told. */
 export type EndedWork = { title: string; end: string };
 export type RecappedCall = { sessionId: string; episodeId: string; endedAt: string };
 
@@ -58,7 +73,13 @@ export function endedSince(
     : "0";
   const ended = database
     .query<
-      { taskId: string; type: EndType; title: string | null; isRunning: number },
+      {
+        taskId: string;
+        type: EndType;
+        title: string | null;
+        reason: string | null;
+        isRunning: number;
+      },
       [string, string, string]
     >(`
       WITH task AS (
@@ -66,7 +87,9 @@ export function endedSince(
           THEN substr(source, ${TITLE_ONLY.length + 1}) ELSE source END AS id
         FROM work_sources WHERE session_id = ?1 AND kind = 'episode' AND ref_id = ?2
       )
-      SELECT task.id AS taskId, e.event_type AS type, max(e.sequence),
+      SELECT task.id AS taskId, max(e.sequence),
+        CASE WHEN ${STOPPED("e")} THEN 'stopped' ELSE e.event_type END AS type,
+        ${END_REASON("e")} AS reason,
         (SELECT json_extract(accepted.envelope_json, '$.payload.title')
           FROM session_events accepted INDEXED BY session_events_task_projection
           WHERE accepted.session_id = ?1 AND accepted.event_type = 'TaskAccepted'
@@ -81,8 +104,12 @@ export function endedSince(
   if (ended.length === 0) return [];
   const isUntitled = untitledTasks(database, sessionId);
   const words = ENDS[locale];
-  return ended.map(({ taskId, type, title, isRunning }) => ({
-    title: (title && !isUntitled(taskId) && scrubOwnerPointerText(title)) || words.untitled,
-    end: isRunning ? `${words[type]}, ${words.goesOn}` : words[type],
-  }));
+  return ended.map(({ taskId, type, title, reason, isRunning }) => {
+    const isNamed = !isUntitled(taskId);
+    const end = isRunning ? `${words[type]}, ${words.goesOn}` : words[type];
+    return {
+      title: (title && isNamed && scrubOwnerPointerText(title)) || words.untitled,
+      end: isNamed && OWN_REASONS.has(reason) ? `${end}: ${reason}` : end,
+    };
+  });
 }

@@ -62,7 +62,7 @@ test("the request, the time and the reason, until a prompt that the thread still
   fails("Book the ferry");
   const first = read()!;
   expect(first.text.split("\n")).toEqual([
-    "Requests that the owner typed here and that ended without an answer, which you were not told of before. Something that was said elsewhere can have come after one of them, so compare the times, which are in UTC.",
+    "Requests that the owner typed here or made on a call, and that ended without an answer, which you were not told of before. Something that was said elsewhere can have come after one of them, so compare the times, which are in UTC.",
     '- Fri, 20 Nov 2026, 14:00:00: "Book the ferry". The work ended before you had finished it. What was done by then stays done. The chat gave the owner this reason: "No ferry"',
   ]);
   expect(first).toMatchObject({ sources: [], untrusted: [] });
@@ -206,11 +206,42 @@ test("one that was followed only by a lookup, whose prompt tells nothing", () =>
   expect(lines()).toEqual([expect.stringContaining("Book the ferry")]);
 });
 
-test("nothing of one that was asked for on a call, or that the owner cancelled", () => {
-  delegate(ledger, MAC, "call", fails("Book the ferry", { isTyped: false }));
+test("one that was asked for on a call says so, and is named if all that the call drew on is", () => {
+  const asks = (text: string, leg: string) => {
+    const taskId = fails(text, { isTyped: false });
+    sendRequest(ledger, MAC, taskId, text);
+    delegate(ledger, MAC, leg, taskId);
+  };
+  asks(`Book the ferry ${"at nine ".repeat(50)}`, "call");
+  asks("Water the plant on the screen", "watching");
+  append(ledger, MAC, {
+    eventId: "voice:watching:assistant:1",
+    type: "AssistantTurnFinal",
+    payload: { turnId: "voice:watching:assistant:1", text: "I see a plant." },
+  });
+  recordSources(ledger.database, MAC, "voice:watching:assistant:1", "kept-out");
+  const [ferry, plant] = lines()!;
+  expect(ferry).toMatch(
+    /"Book the ferry [^"]+" \(114 more characters\), asked for on a call\. The work/u,
+  );
+  expect(plant).toContain("Something that a call asked for, which is not repeated here. The work");
+  expect(read()!.requests).toEqual(new Set());
+});
+
+test("nothing of one that a caller asked for, or that the owner cancelled", () => {
+  const called = fails("Book the ferry", { isTyped: false });
+  sendRequest(ledger, MAC, called, "Book the ferry");
+  delegate(ledger, MAC, "call", called);
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO command_receipts (command_id, history_generation, session_id, protocol_version,
+       command_type, request_hash, envelope_json, state, outcome_json, received_at, completed_at)
+     VALUES (?, 1, ?, 1, 'TaskSteer', '',
+       '{"source":"openai","payload":{"includeTranscriptTail":false}}', 'succeeded', '{}', '', '')`,
+    [called, MAC],
+  );
   const cancelled = fails("Print the map");
   expect(lines()).toEqual([expect.stringContaining("Print the map")]);
-  ledger.database.exec("PRAGMA foreign_keys = OFF");
   ledger.database.run(
     `INSERT INTO operator_actions (command_id, session_id, task_id, kind, state, created_at, updated_at)
      VALUES ('cancel', ?, ?, 'abort', 'completed', '', '')`,
