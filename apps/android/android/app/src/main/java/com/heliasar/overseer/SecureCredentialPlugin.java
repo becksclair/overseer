@@ -107,11 +107,12 @@ public class SecureCredentialPlugin extends Plugin {
             .readTimeout(20, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).build();
     }
 
+    private static final String CALLS = "/v1/openai/calls";
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService callIo = Executors.newSingleThreadExecutor();
     private final ExecutorService phoneSettingsIo = Executors.newSingleThreadExecutor();
     // Call-latency telemetry never blocks voice signaling.
     private final ExecutorService telemetryIo = Executors.newSingleThreadExecutor();
-    // Reminder polls must never queue ahead of voice signaling on the io thread.
     private final ExecutorService reminderIo = Executors.newSingleThreadExecutor();
     // Plugin installs and marketplace refreshes can take up to a minute and must not block voice signaling.
     private final ExecutorService pluginIo = Executors.newSingleThreadExecutor();
@@ -391,7 +392,7 @@ public class SecureCredentialPlugin extends Plugin {
         JSONObject body = new JSONObject().put("sessionId", fence.sessionId()).put("connectionEpoch", fence.connectionEpoch());
         if (fence.voiceCallId() != null) body.put("voiceCallId", fence.voiceCallId());
         if (replacing) body.put("reason", "media-recovery");
-        return executeRequest(Clients.REQUEST, config, "/v1/openai/calls", "DELETE", body, null);
+        return executeRequest(Clients.REQUEST, config, CALLS, "DELETE", body, null);
     }
 
     private JSONObject deleteOwnedCall(DeviceConfig config, NativeCallbackState.Owner owner, boolean replacing) throws Exception {
@@ -513,15 +514,20 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void runHttp(PluginCall call, String path, String method, JSONObject body) {
-        runHttp(call, requestExecutor(path, io, phoneSettingsIo), () -> execute(config(), path, method, body));
+        runHttp(call, requestExecutor(path), () -> execute(config(), path, method, body));
     }
 
-    static Executor requestExecutor(String path, Executor signaling, Executor phoneSettings) {
-        return "/v1/settings/phone-line".equals(path) ? phoneSettings : signaling;
+    private Executor requestExecutor(String path) {
+        return requestExecutor(path, io, phoneSettingsIo, callIo);
+    }
+
+    static Executor requestExecutor(String path, Executor general, Executor phoneSettings, Executor calls) {
+        if (CALLS.equals(path)) return calls;
+        return "/v1/settings/phone-line".equals(path) ? phoneSettings : general;
     }
 
     private void readCatalog(PluginCall call, String path) {
-        runHttp(call, () -> {
+        runHttp(call, requestExecutor(path), () -> {
             // Call events refresh the library even while a permission sheet or lock screen covers the activity.
             if (!foreground && !CallAudioPlugin.protectsVoice())
                 throw new IllegalStateException("Catalog access requires the app or an active call");
@@ -1628,7 +1634,7 @@ public class SecureCredentialPlugin extends Plugin {
                 return;
             }
         }
-        io.execute(() -> {
+        requestExecutor(CALLS).execute(() -> {
             boolean posted = false;
             try {
                 JSONObject body = new JSONObject();
@@ -1644,7 +1650,7 @@ public class SecureCredentialPlugin extends Plugin {
                 if (!mayStartSignaling(owner, sessionId, epoch, voiceCallId, replacing))
                     throw new IllegalStateException("Voice call ended before provider signaling");
                 posted = true;
-                JSONObject response = executeRequest(Clients.REQUEST, value, "/v1/openai/calls", "POST", body, MAX_OPENAI_CALL_RESPONSE_BYTES);
+                JSONObject response = executeRequest(Clients.REQUEST, value, CALLS, "POST", body, MAX_OPENAI_CALL_RESPONSE_BYTES);
                 if (!mayFinishSignaling(owner, sessionId, epoch, voiceCallId))
                     throw new IllegalStateException("Voice call ended during provider signaling");
                 call.resolve(JSObject.fromJSONObject(response));
@@ -1757,7 +1763,7 @@ public class SecureCredentialPlugin extends Plugin {
             else call.resolve(new JSObject().put("closed", false));
             return;
         }
-        io.execute(() -> {
+        requestExecutor(CALLS).execute(() -> {
             try {
                 final ControlResume target;
                 synchronized (this) {
@@ -2263,7 +2269,7 @@ public class SecureCredentialPlugin extends Plugin {
     private void endActiveCallBestEffort() {
         NativeCallbackState.ActiveCall activeCall = callbackState.detachActiveCall();
         if (activeCall == null) return;
-        io.execute(() -> {
+        requestExecutor(CALLS).execute(() -> {
             try {
                 DeviceConfig value = config();
                 deleteCall(value, activeCall, false);
@@ -2277,7 +2283,8 @@ public class SecureCredentialPlugin extends Plugin {
         connectivity.unregisterNetworkCallback(networkChanges);
         endActiveCallBestEffort();
         closeControl();
-        io.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
+        io.shutdown();
+        callIo.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
         telemetryIo.shutdown(); // allow pending latency telemetry to finish
         phoneSettingsIo.shutdown(); // drain saves queued behind inbox eligibility reads
         reminderIo.shutdownNow();

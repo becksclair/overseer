@@ -117,6 +117,7 @@ public final class CallAudioPlugin extends Plugin {
                 return;
             }
             ((MainActivity) getActivity()).phoneActions.discardPlayback();
+            AssistantHangup.callStarted();
             callId = id;
             pendingStart = call;
             try {

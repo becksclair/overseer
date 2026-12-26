@@ -189,7 +189,8 @@ final class AssistantVoiceControl extends WebSocketListener {
         return answer;
     }
 
-    void hangup(AssistantVoice.Binding binding) throws Exception {
-        SecureCredentialPlugin.executeRequest(HTTP, device, CALLS, "DELETE", fence(binding), 1024 * 1024);
+    JSONObject hangup(AssistantVoice.Binding binding) throws Exception {
+        return SecureCredentialPlugin.executeRequest(HTTP, device, CALLS, "DELETE",
+            fence(binding).put("includeCallCostText", true), 1024 * 1024);
     }
 }

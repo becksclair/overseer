@@ -1,6 +1,7 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
+  formatCallCost,
   joinSources,
   type Sources,
   standingInstructionChangeSchema,
@@ -5760,7 +5761,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (logicalCallId) {
               try {
                 const rollup = callUsage(body.sessionId, logicalCallId);
-                if (rollup.voice.providerSessionCount) return json({ ...result, rollup });
+                if (rollup.voice.providerSessionCount) {
+                  const callCostText =
+                    voiceCallId && body.includeCallCostText === true
+                      ? formatCallCost(rollup).join("  ")
+                      : undefined;
+                  return json({ ...result, rollup, callCostText });
+                }
               } catch (error) {
                 options.onError?.(error);
               }
