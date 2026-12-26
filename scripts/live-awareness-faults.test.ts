@@ -70,7 +70,8 @@ test("small talk is not taken for the request that was made in the same breath",
       held: [{ turn: 1, request: true, answered: 4, again: 3, ...more }],
     })[0]!;
 
-  const unclear = "The reading did not answer clearly for 1 turn(s)";
+  // Whoever reads the run can settle the turn that is named.
+  const unclear = `The reading did not answer clearly for 1 turn(s): "${talk}" (100 s)`;
   for (const asks of [ASKED, "", undefined])
     expect(once({ asks })).toMatchObject({ status: "unverified", detail: unclear });
   expect(once({ request: false, asks: "" }).status).toBe("pass");
@@ -220,8 +221,9 @@ test("a message given as its text in other words than the card's is shown with b
   expect(readOut(CARD.toUpperCase().replace("—", "-"))).toStartWith("pass:");
 });
 
-const listed = (request: { format: object }) =>
-  Object.keys((request.format as { schema: { properties: object } }).schema.properties)[0]!;
+type Schema = { properties: Record<string, Schema>; required: string[] };
+const schemaOf = (request: { format: object }) => (request.format as { schema: Schema }).schema;
+const listed = (request: { format: object }) => Object.keys(schemaOf(request).properties)[0]!;
 
 test("the reader is asked only about what there is something to read of", async () => {
   const asked: Record<string, string> = {};
@@ -229,7 +231,7 @@ test("the reader is asked only about what there is something to read of", async 
     const list = listed(request);
     asked[list] = (request.input as [{ content: string }])[0].content;
     return JSON.stringify({
-      [list]: list === "held" ? [{ turn: 1, request: true, answered: 4, again: 3 }] : [],
+      [list]: list === "held" ? { turn_1: { request: true, answered: 4, again: 3 } } : [],
     });
   };
 
@@ -261,16 +263,59 @@ test("the reader is asked only about what there is something to read of", async 
   ).toEqual(none);
 });
 
+test("the reader has to answer for every turn, and apart for the words beside one", async () => {
+  // A list of them came back empty for a long call in which no turn asked for anything.
+  const turns = Array.from({ length: 23 }, (_, index) => ({
+    at: 1_000 * index,
+    routed: 1_000 * index + 500,
+    text: `Remark ${index + 1}.`,
+    ...(index === 8 && { beside: [ASKED] }),
+  }));
+  const talk = { request: false, asks: "", answered: 0, again: 0 };
+  const meant = { ...talk, request: true, asks: ASKED, answered: 4 };
+  let places: string[] = [];
+  let content = "";
+  const { held: answers } = await readFaults(
+    () => "key",
+    { ...facts, held: turns },
+    { usd: 0 },
+    async (_key, _model, request) => {
+      if (listed(request) !== "held") return JSON.stringify({ [listed(request)]: [] });
+      places = schemaOf(request).properties.held!.required;
+      content = (request.input as [{ content: string }])[0].content;
+      return JSON.stringify({
+        held: Object.fromEntries(
+          places.map((place) => [place, place === "beside_9" ? meant : talk]),
+        ),
+      });
+    },
+  );
+
+  expect(places).toEqual(
+    turns.flatMap(({ beside }, index) => [
+      `turn_${index + 1}`,
+      ...(beside ? [`beside_${index + 1}`] : []),
+    ]),
+  );
+  expect(content).toContain(
+    `9. (8 s) Remark 9.\n   Beside turn 9, in the same line: ${ASKED}\n10. (9 s) Remark 10.`,
+  );
+  // What the words beside it ask for is not kept as something the turn asks for.
+  expect(answers).toEqual(turns.map((_, index) => ({ turn: index + 1, ...talk })));
+  const [once, answered] = faultChecks({ ...facts, held: turns }, { ...none, held: answers });
+  expect([once!.status, answered!.status]).toEqual(["pass", "pass"]);
+});
+
 test("a turn that the reading skipped leaves only its own checks unsettled", async () => {
   const skipping = await readFaults(
     () => "key",
     facts,
     { usd: 0 },
-    async () => JSON.stringify(none),
+    async () => JSON.stringify({ ...none, held: {} }),
   );
   const checks = checked(skipping);
 
-  const unread = "unverified: The reading did not answer clearly for 1 turn(s)";
+  const unread = `unverified: The reading did not answer clearly for 1 turn(s): "${ASKED}" (102.5 s)`;
   expect(checks["asked-once"]).toBe(unread);
   expect(checks["held-request-answered"]).toBe(unread);
   expect(checks["wrong-answer-corrected"]).toStartWith("pass:");
@@ -378,11 +423,11 @@ test("a call is checked from its own log, what was said on it and what its work 
     asked[list] = request.input[0].content;
     const found = {
       held: skipping
-        ? []
-        : [
-            { turn: 1, request: true, answered: 0, again: 0 },
-            { turn: 2, request: false, answered: 0, again: 0 },
-          ],
+        ? {}
+        : {
+            turn_1: { request: true, answered: 0, again: 0 },
+            turn_2: { request: false, answered: 0, again: 0 },
+          },
       recited: [{ line: 2, draft: 1, words: "I'll be there." }],
       wrong: [],
       promised: [],

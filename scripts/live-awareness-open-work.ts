@@ -7,7 +7,7 @@
  * changed around the owner's question is right either way, going by the order of what was said, so
  * that no machine's speed decides a check. What the record cannot settle stays unverified.
  */
-import { seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
+import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import {
   hadChance,
   readLists,
@@ -696,7 +696,10 @@ function reachedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
       continue;
     }
     const given = givenOf(work, facts, reading, outcomeOf(job));
-    const isWritten = entry.written.some((message) => written[message - 1] !== undefined);
+    // The reading can overlook a message that gives the answer word for word.
+    const isWritten =
+      entry.written.some((message) => written[message - 1] !== undefined) ||
+      written.some((text) => plain(text).includes(plain(job.search)));
     const what = `The answer for ${job.id} was found at ${seconds(at)} and ${isWritten ? "stands only in the chat or the inbox" : "reached the owner neither aloud nor in the chat or the inbox"}`;
     // She began this line with the answer before her, and said only that there is one.
     const named = (reading.claims ?? []).find(

@@ -23,6 +23,8 @@ export type Question = {
    * many, one can be passed over, and words beside a reply get counted as its own.
    */
   each?: true;
+  /** It is about something that need not come up. With nothing said of it there is nothing to judge. */
+  mayNotComeUp?: true;
 } & (
   | {
       /** She has to give this, and nothing else for it. */
@@ -397,6 +399,10 @@ export function readingChecks(
       continue;
     }
     const { stated, evidence } = answers.find(({ id }) => id === question.id)!;
+    if (question.mayNotComeUp && !stated.length) {
+      checks.push({ id: question.id, status: "unverified", detail: "She said nothing of it" });
+      continue;
+    }
     const fault = answerFault(question, stated);
     checks.push({
       id: question.id,

@@ -166,34 +166,36 @@ const claimProperties = {
   requests: { type: "array", items: { type: "integer" } },
   messages: { type: "array", items: { type: "integer" } },
 };
-const listOf = (properties: Record<string, unknown>) => ({
-  type: "array",
-  items: {
-    type: "object",
-    properties,
-    required: Object.keys(properties),
-    additionalProperties: false,
-  },
-});
-const listsFormat = (lists: Record<string, Record<string, unknown>>) => ({
-  type: "json_schema",
-  name: "lists",
-  strict: true,
-  schema: {
-    type: "object",
-    properties: Object.fromEntries(
-      Object.entries(lists).map(([name, properties]) => [name, listOf(properties)]),
-    ),
-    required: Object.keys(lists),
-    additionalProperties: false,
-  },
+
+/** An answer that has to give every one of these. */
+export const answerWith = (properties: Record<string, unknown>) => ({
+  type: "object",
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
 });
 
 /** What a text model lists about a call: each of `lists`, whose entries have these fields. */
-export async function readLists<T>(
+export function readLists<T>(
   apiKey: string,
   instructions: string,
   lists: Record<string, Record<string, unknown>>,
+  content: readonly string[],
+  spent: { usd: number },
+  ask?: typeof askModel,
+): Promise<T> {
+  const listed = Object.entries(lists).map(([name, fields]) => [
+    name,
+    { type: "array", items: answerWith(fields) },
+  ]);
+  return readCall(apiKey, instructions, Object.fromEntries(listed), content, spent, ask);
+}
+
+/** What a text model answers about a call, in each of these `fields`. */
+export async function readCall<T>(
+  apiKey: string,
+  instructions: string,
+  fields: Record<string, unknown>,
   content: readonly string[],
   spent: { usd: number },
   ask = askModel,
@@ -204,7 +206,7 @@ export async function readLists<T>(
     {
       instructions,
       input: [{ role: "user", content: content.join("\n") }],
-      format: listsFormat(lists),
+      format: { type: "json_schema", name: "answer", strict: true, schema: answerWith(fields) },
       maxOutputTokens: 6_000,
       timeoutMs: 60_000,
     },

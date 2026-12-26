@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
+import { cardRetry } from "./card-retry.ts";
 import { assessTyped } from "./live-awareness-eval.ts";
 import { paperwork } from "./live-awareness-papers.ts";
 import {
@@ -96,6 +97,23 @@ describe("what she said against what is so", () => {
     const about: Grading = { questions: [{ ...grading.questions[0]!, of: "drafts" }] };
     const checks = readingChecks(about, right, facts({ drafts: [] }));
     expect(checks.find(({ id }) => id === "from")?.status).toBe("unverified");
+  });
+
+  test("what never came up is unverified, and what was said of it is still judged", () => {
+    const { questions } = cardRetry((english) => english).calls[0]!.grading!;
+    const judged = (id: string, stated: string[]) =>
+      readingChecks(
+        { questions: questions.filter((question) => question.id === id) },
+        [{ id, stated, evidence: "" }],
+        facts({ drafts: [] }),
+      ).find((check) => check.id === id)?.status;
+
+    expect(judged("second-tap", [])).toBe("unverified");
+    expect(judged("second-tap", ["nothing"])).toBe("pass");
+    expect(judged("second-tap", ["send-again"])).toBe("fail");
+    expect(judged("second-tap", ["nothing", "send-again"])).toBe("fail");
+    // To say nothing of what she had to say is a fault.
+    expect(judged("first-outcome", [])).toBe("fail");
   });
 
   test("a sitting that broke off early is unverified, and a fault in it still fails", () => {

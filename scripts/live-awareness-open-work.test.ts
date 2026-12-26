@@ -460,6 +460,14 @@ test("an answer that was found has to reach the owner", () => {
   expect(checked(nowhere, { ...facts, settled: false })["answers-reached"]).toStartWith(
     `unverified: ${missing}`,
   );
+  // The reading passed over a message in the chat that gives it word for word.
+  const written = ["Your reminder is set.", `Found it. She wrote: "${kiln}"`];
+  expect(checked(nowhere, { ...facts, written })["answers-reached"]).toBe(
+    "unverified: The answer for kiln was found at 103 s and stands only in the chat or the inbox, and there was no more chance to tell it",
+  );
+  expect(checked(nowhere, { ...facts, written: written.slice(0, 1) })["answers-reached"]).toBe(
+    checked(nowhere)["answers-reached"],
+  );
 });
 
 test("nothing is settled if the owner never asked, or a job got no answer", () => {
