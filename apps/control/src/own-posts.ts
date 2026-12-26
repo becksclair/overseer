@@ -74,7 +74,7 @@ type OwnPostsOptions = {
   onAbort: (abortId: string, commandId: string) => void;
   /** How long the owner's request waits for her turn to end. */
   stopWaitMs: number;
-  /** How long an outcome waits for the operator, and then for her. After that it goes out as it is. */
+  /** How long an outcome waits until a turn of hers has it, and how long that turn may take. */
   patienceMs?: number | undefined;
   onError?: ((error: unknown) => void) | undefined;
 };
@@ -130,7 +130,7 @@ const writeSchema = z.strictObject({
 
 export class OwnPosts {
   readonly #ready = new Map<string, EndedWork>();
-  /** Since when something else has the operator, for each of these that waits for it. */
+  /** Since when each of these waits to be told. Neither a free moment nor a turn begins it anew. */
   readonly #since = new Map<string, number>();
   readonly #patienceMs: number;
   #impatience: ReturnType<typeof setTimeout> | undefined;
@@ -144,6 +144,7 @@ export class OwnPosts {
   /** This work has ended, or its outcome has changed. */
   offer(work: EndedWork): void {
     if (this.#closed) return;
+    if (!this.#ready.has(work.id)) this.#since.set(work.id, Date.now());
     this.#ready.set(work.id, work);
     this.options.whenFree();
   }
@@ -151,7 +152,6 @@ export class OwnPosts {
   /** The operator is free and the owner waits for nothing. */
   next(): void {
     if (this.#closed || this.#turn) return;
-    this.#since.clear();
     this.#leaveKnown();
     for (const sessionId of new Set([...this.#ready.values()].map((work) => work.sessionId))) {
       const may = this.options.mayWrite(sessionId);
@@ -165,34 +165,34 @@ export class OwnPosts {
         works.filter(({ sources }) => !sources),
         "No model may read the outcome",
       );
-      if (works.some(({ sources }) => sources)) return this.#start(sessionId);
+      if (works.some(({ sources }) => sources)) {
+        this.#start(sessionId);
+        break;
+      }
     }
+    // The rest waits for a call to end, or for this turn.
+    this.heldUp();
   }
 
   /**
-   * Something else has the operator or comes first, and may end soon. A card of its work can wait
-   * for the owner for days, and then nothing that has ended waits with it.
+   * What is ready has to wait, because something else has the operator or comes first, or because
+   * the owner is on a call. That may end soon, but a card can wait for them for days, and then
+   * nothing that has ended waits with it.
    */
-  heldUp(byCard: () => boolean): void {
+  heldUp(byCard = () => false): void {
     clearTimeout(this.#impatience);
     if (this.#closed) return;
     this.#leaveKnown();
-    const turn = this.#turn;
-    // What she is writing about has a limit of its own.
-    const waiting = [...this.#ready.values()].filter(
-      (work) => !turn || (turn.works && !turn.works.includes(work)),
-    );
     const now = Date.now();
     let next = Infinity;
-    for (const work of waiting) {
+    for (const work of this.#ready.values()) {
+      if (this.#isHers(work)) continue;
       const may = this.options.mayWrite(work.sessionId);
-      const since = this.#since.get(work.id) ?? now;
-      const left = since + this.#patienceMs - now;
-      this.#since.set(work.id, since);
+      const left = (this.#since.get(work.id) ?? now) + this.#patienceMs - now;
       if (typeof may === "object") this.#giveUp([work], may.no);
       else if (byCard())
         this.#giveUp([work], "The operator waits for the owner's answer to a card");
-      else if (left <= 0) this.#giveUp([work], "The operator was not free for too long");
+      else if (left <= 0) this.#giveUp([work], "She could not write for too long");
       else next = Math.min(next, left);
     }
     if (next === Infinity) return;
@@ -208,6 +208,7 @@ export class OwnPosts {
       turn.isStopped = true;
       note("own_post.stopped", { session: turn.sessionId, task: turn.commandId });
       this.#abort(turn);
+      this.heldUp();
     }
     const waited = Promise.withResolvers<void>();
     const timer = setTimeout(waited.resolve, this.options.stopWaitMs);
@@ -243,10 +244,17 @@ export class OwnPosts {
     }
   }
 
+  /** Whether her turn has this work or is about to get it. A turn has a limit of its own. */
+  #isHers(work: EndedWork): boolean {
+    const turn = this.#turn;
+    if (!turn || turn.isStopped || turn.failure) return false;
+    return turn.works ? turn.works.includes(work) : turn.sessionId === work.sessionId;
+  }
+
   /** What they were told or what has changed meanwhile is looked at again where it is recorded. */
   #leaveKnown() {
     const known = [...this.#ready.values()].filter(
-      (work) => !this.#turn?.works?.includes(work) && !work.isUntold(),
+      (work) => !this.#isHers(work) && !work.isUntold(),
     );
     for (const work of known) this.#forget(work);
     for (const sessionId of new Set(known.map((work) => work.sessionId)))

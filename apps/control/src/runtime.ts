@@ -5448,7 +5448,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (ledger.operatorGeneration(sessionId)?.driver !== "brain")
       return { no: "The Brain does not hold this conversation" };
     if (!isPrivateConversation(sessionId)) return { no: "It is not the owner's own conversation" };
-    // They are told there, or once they have hung up.
+    // Many calls are short, and she writes once they have hung up. They do not wait longer for it.
     return isOwnerOnCall() ? "wait" : "yes";
   };
 
@@ -11715,7 +11715,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (closing) return;
     const head = slot.free ? queueLedgerAccess(currentQueueHead) : undefined;
     // A request on a call takes the operator in a moment and cannot wait for her to have written.
-    if (slot.free && !head) return requestsOnCalls ? undefined : ownPosts.next();
+    if (slot.free && !head && !requestsOnCalls) return ownPosts.next();
     ownPosts.heldUp(() => heldByApproval() !== undefined);
     if (!head || head.probing) return;
     head.probing = true;

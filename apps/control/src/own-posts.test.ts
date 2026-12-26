@@ -18,7 +18,7 @@ import { task } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
-import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
+import { type MayWrite, OwnPosts } from "./own-posts.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { helperSource, recordedSources, recordSources } from "./source-labels.ts";
 import {
@@ -717,6 +717,33 @@ describe("the owner comes first while she writes", () => {
     expect(items()).toHaveLength(1);
   });
 
+  test("an outcome reaches them as it is during a call elsewhere that lasts", async () => {
+    const { work, finish, leaves, posts, items, open, turns } = await asked({
+      ownPostPatienceMs: 100,
+    });
+    const pocket = await work.owner("pocket", "phone");
+    await openCall(work.runtime, "pocket", pocket.socket.epoch);
+    await leaves();
+    finish();
+    await until(() => open().length === 0);
+    expect(work.runtime.openCall("pocket")).toBeDefined();
+    expect([posts(), turns()]).toEqual([[], []]);
+    expect(items()).toMatchObject([
+      {
+        priority: "high",
+        state: "unread",
+        summary: expect.stringMatching(/^Done\n\n.*messenger/u),
+      },
+    ]);
+    // It is not told again once they have hung up.
+    await openAiCall(work.runtime, "DELETE", {
+      sessionId: "pocket",
+      connectionEpoch: pocket.socket.epoch,
+    });
+    await quiet();
+    expect([posts(), turns(), items().length]).toEqual([[], [], 1]);
+  });
+
   test("a call ends her turn, and she writes once they have hung up", async () => {
     const { work, pocket, goOn, posts, items, open } = await writing();
     await openCall(work.runtime, "pocket", pocket.socket.epoch);
@@ -864,7 +891,10 @@ describe("while something else has the operator", () => {
 });
 
 /** Her posts without a daemon. Something else has the operator while `isHeld`. */
-function alone(isHeld = false) {
+function alone(isHeld = false, opens = true) {
+  let turns = 0;
+  let isWriting = false;
+  const whenFree = () => (isHeld || isWriting ? posts.heldUp() : posts.next());
   const settled: string[] = [];
   const posted: string[] = [];
   let may: MayWrite = "yes";
@@ -884,8 +914,17 @@ function alone(isHeld = false) {
   } as unknown as OperatorContract;
   const posts: OwnPosts = new OwnPosts({
     mayWrite: () => may,
-    hold: () => () => {},
-    open: async () => operator,
+    hold() {
+      isWriting = true;
+      return () => {
+        isWriting = false;
+        whenFree();
+      };
+    },
+    open: async () => {
+      turns += 1;
+      return opens ? operator : new Promise(() => {});
+    },
     context: () => ({}),
     transaction: (work) => work(),
     post(_sessionId, text) {
@@ -893,32 +932,38 @@ function alone(isHeld = false) {
       return () => {};
     },
     recheck() {},
-    whenFree: () => (isHeld ? posts.heldUp(() => false) : posts.next()),
+    whenFree,
     onAbort() {},
     stopWaitMs: 0,
   });
-  const work: EndedWork = {
-    id: "job",
-    sessionId: "mac",
-    about: "When does the bakery open?",
-    status: "finished",
-    outcome: "At nine.",
-    sources: [],
-    isUntold: () => !settled.length,
-    settle: (as) => settled.push(as),
-  };
   return {
     posts,
     posted,
     settled,
     aborted,
-    ends: () => posts.offer(work),
+    turns: () => turns,
+    /** Work ends, by default on the Mac. Another session has its own outcome in `settled`. */
+    ends(sessionId = "mac") {
+      let isUntold = true;
+      posts.offer({
+        id: sessionId === "mac" ? "job" : sessionId,
+        sessionId,
+        about: "When does the bakery open?",
+        status: "finished",
+        outcome: "At nine.",
+        sources: [],
+        isUntold: () => isUntold,
+        settle(as) {
+          isUntold = false;
+          settled.push(sessionId === "mac" ? as : `${sessionId}: ${as}`);
+        },
+      });
+    },
     mayWrite: (now: MayWrite) => void (may = now),
     /** The operator is free now, or no longer. */
     hold: (now: boolean) => {
       isHeld = now;
-      if (now) posts.heldUp(() => false);
-      else posts.next();
+      whenFree();
     },
     turn: () => turn,
     writes: () =>
@@ -976,23 +1021,69 @@ describe("one turn, without a daemon", () => {
     expect(turn()).toBeUndefined();
   });
 
-  test("is begun by an operator that is free in time, whatever an earlier wait took", async () => {
+  test("is begun by an operator that is free in time", async () => {
     using clock = stoppedClock();
-    const { posts, ends, hold, mayWrite, settled, turn } = alone(true);
+    const { posts, ends, hold, settled, turn } = alone(true);
     ends();
     await clock.pass(TWO_MINUTES - 1);
-    // They are on a call elsewhere, which ends by itself.
-    mayWrite("wait");
-    hold(false);
-    await clock.pass(TWO_MINUTES);
-    hold(true);
-    await clock.pass(TWO_MINUTES - 1);
-    expect([settled, turn()]).toEqual([[], undefined]);
-    mayWrite("yes");
     hold(false);
     await clock.until(() => turn());
+    // Her turn has as long again.
+    await clock.pass(TWO_MINUTES - 1_000);
     expect(settled).toEqual([]);
     posts.close();
+  });
+
+  test("goes out as it is during a call that lasts, whether the operator is free or not", async () => {
+    using clock = stoppedClock();
+    const { ends, hold, mayWrite, settled, turn } = alone();
+    mayWrite("wait");
+    ends();
+    await clock.pass(TWO_MINUTES / 2);
+    hold(true);
+    hold(false);
+    await clock.pass(TWO_MINUTES / 2 - 1);
+    expect(settled).toEqual([]);
+    await clock.pass(1);
+    expect([settled, turn()]).toEqual([["alert"], undefined]);
+  });
+
+  test("goes out as it is if somebody interrupts her once a minute", async () => {
+    using clock = stoppedClock();
+    const { posts, ends, settled, turn, turns } = alone();
+    ends();
+    for (let minute = 0; minute < 5; minute++) {
+      await clock.pass(TWO_MINUTES / 2);
+      const stopped = posts.stop();
+      posts.takes(endOf(turn()!.commandId));
+      await clock.through(stopped);
+    }
+    expect([settled, turns()]).toEqual([["alert"], 2]);
+  });
+
+  test("goes out as it is if an interrupted turn never ends", async () => {
+    using clock = stoppedClock();
+    const { posts, posted, settled, writes: write } = await begunAlone();
+    await clock.pass(1_000);
+    await clock.through(posts.stop());
+    await clock.pass(TWO_MINUTES - 2_000);
+    expect(settled).toEqual([]);
+    await clock.pass(2_000);
+    expect(settled).toEqual(["alert"]);
+    expect(await write()).toMatchObject({ written: false });
+    expect(posted).toEqual([]);
+  });
+
+  test("does not wait for a turn in another conversation that never begins", async () => {
+    using clock = stoppedClock();
+    const { ends, settled, turns } = alone(false, false);
+    ends();
+    ends("tablet");
+    await clock.pass(TWO_MINUTES - 1);
+    expect(settled).toEqual([]);
+    await clock.pass(1);
+    expect(settled.toSorted()).toEqual(["alert", "tablet: alert"]);
+    expect(turns()).toBe(1);
   });
 
   test("ends after two minutes without a word, and posts nothing after that", async () => {
