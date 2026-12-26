@@ -86,6 +86,12 @@ export class OwnerClock {
     if (timeZone) this.#timeZone = timeZone;
   }
 
+  /** The day it is there, such as "Saturday, December 26, 2026". */
+  today(): string {
+    const timeZone = this.#timeZone;
+    return new Intl.DateTimeFormat("en-US", { dateStyle: "full", timeZone }).format(Date.now());
+  }
+
   /** For a model that reads mail, calendars and logs, whose times can lie across a clock change. */
   describe(timeZone = this.#timeZone, locale?: VoiceLocale): string {
     const clock = localClock(Date.now(), { timeZone, locale });
