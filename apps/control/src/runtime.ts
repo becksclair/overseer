@@ -276,6 +276,7 @@ import {
   type TaskSteerTranscriptTail,
   type OperatorModelChoice,
   type SessionModel,
+  OPENAI_OUT_OF_CREDITS,
 } from "@overseer/protocol";
 import type {
   LateBackground,
@@ -1026,7 +1027,7 @@ export type OperatorRuntimeOptions = Omit<
     recordCallsEnabled?: boolean;
     setCausalObserver?: (observer?: CausalObserver) => void;
     setCallClosedObserver?: (
-      observer?: (sessionId: string, providerSessionId: string) => void,
+      observer?: (sessionId: string, providerSessionId: string, code?: "out_of_credits") => void,
     ) => void;
     setMemoryObserver?: (observer?: MemoryObserver) => void;
     setLooksObserver?: (
@@ -2786,13 +2787,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     contextLedger?.clearSession(sessionId);
     analysisSelfDiagnostics?.clearSession(sessionId);
   };
-  options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
+  options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId, code) => {
     const connection = openAiConnections.get(sessionId);
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
     if (connection.isPhoneCall) connection.isLineDead = true;
-    // Keep the logical owner for recovery or final hangup, not a live media leg.
     if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
+      if (code === "out_of_credits") {
+        const intent = androidCallIntents.get(sessionId);
+        if (intent && intent.voiceCallId === connection.voiceCallId) intent.ended = true;
+        service.broadcastVoiceCallEnded(sessionId, {
+          connectionEpoch: connection.connectionEpoch,
+          code,
+          reason: OPENAI_OUT_OF_CREDITS,
+        });
+        closeOpenAiConnection(sessionId, connection, false);
+        return;
+      }
+      // Keep the logical owner for recovery or final hangup.
       connection.state = "provider-ended";
       callMediaLost(sessionId, connection);
       options.camera?.pauseProviderLeg?.(sessionId);

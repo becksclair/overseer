@@ -33,6 +33,7 @@ import {
   problemReportResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
+  OPENAI_OUT_OF_CREDITS,
   alertedCard,
   type CallConnectLatencySample,
   type CallConnectSurface,
@@ -123,6 +124,7 @@ import {
   LiveSpeakingState,
   liveAppendEvent,
   liveErrorText,
+  isOutOfCredits,
 } from "@overseer/provider-openai";
 import {
   AssistantScreenShare,
@@ -1965,6 +1967,7 @@ async function onControlMessage(raw: string) {
     )
       return;
     if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
+    if (parsed.code === "out_of_credits") return endForCredits();
     void finishConversation().catch(showError);
     return;
   }
@@ -2103,6 +2106,13 @@ async function startOpenAiMedia(
       event(value: Record<string, unknown>) {
         if (acceptance && typeof value.type === "string" && acceptanceProviderEvents.length < 256)
           acceptanceProviderEvents.push(value.type);
+        if (
+          (value.type === "error" || value.type === "session.closed") &&
+          isOutOfCredits(value.error)
+        ) {
+          if (openAiMedia === media) endForCredits();
+          return;
+        }
         if (value.type === "session.started") {
           interruptButton.disabled = false;
           setSessionConnection("Connected");
@@ -2586,6 +2596,13 @@ function stopVoice(signal = true, nativeBackgroundFence = false): Promise<void> 
 
 async function endCall() {
   if (voiceCall.phase === "active" || voiceCall.phase === "connecting") await stopVoice();
+}
+
+function endForCredits() {
+  if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
+  void stopVoice()
+    .finally(() => setResult(OPENAI_OUT_OF_CREDITS))
+    .catch(showError);
 }
 
 function finishConversation() {

@@ -105,13 +105,14 @@ import {
   LiveCreditsExhausted,
   LiveSessionRateLimit,
   liveSessionRefusal,
+  isOutOfCredits,
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { withMarkedCodes, withSpokenCodes };
 export type { HeardState, LookKind, StoredAnswer };
-export { LiveCreditsExhausted, LiveSessionRateLimit };
+export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {
   evaluateForkEligibility,
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
@@ -136,6 +137,7 @@ export {
   createCallEndJudge,
   type CallEndJudge,
   createReplyJudge,
+  createOpenTurnJudge,
   createScreenJudge,
   type ScreenJudge,
   createTandemPicker,
@@ -1341,6 +1343,8 @@ type ActiveCall = {
   }>;
   closed: boolean;
   providerEnded?: boolean;
+  /** A refusal can arrive on the socket before attach returns to createCall. */
+  startupRefusal?: LiveCreditsExhausted;
   inputClockOrigin?: number;
   outputPlayoutUntil?: number;
   lastAssistantTranscriptAt?: number;
@@ -2312,8 +2316,14 @@ export class OpenAiLiveGateway {
     DialogueTurn,
     { sink: CausalSink; attempt: number; routed: boolean }
   >();
-  private closedObserver?: (sessionId: string, providerSessionId: string) => void;
-  setCallClosedObserver(observer?: (sessionId: string, providerSessionId: string) => void) {
+  private closedObserver?: (
+    sessionId: string,
+    providerSessionId: string,
+    code?: "out_of_credits",
+  ) => void;
+  setCallClosedObserver(
+    observer?: (sessionId: string, providerSessionId: string, code?: "out_of_credits") => void,
+  ) {
     this.closedObserver = observer;
   }
   private memoryObserver?: MemoryObserver;
@@ -2936,6 +2946,7 @@ export class OpenAiLiveGateway {
         if (exitCapabilitiesNote) call.lastCapabilitiesNote = exitCapabilitiesNote;
       }
       await this.attach(call, signal);
+      if (call.startupRefusal) throw call.startupRefusal;
       signal.throwIfAborted();
       if (!call.connected) throw new Error("Live call closed during startup");
       // A Reset came while it connected.
@@ -3376,6 +3387,12 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  private endForCredits(call: ActiveCall) {
+    if (this.calls.get(call.voiceSessionId) === call)
+      this.closeCall(call.voiceSessionId, { code: "out_of_credits" });
+    else call.startupRefusal = new LiveCreditsExhausted();
+  }
+
   private handleMessage(call: ActiveCall, socket: Socket, raw: string): void {
     if (call.providerEnded || (call.closed && !this.closeDrains.has(socket))) return;
     let event: Record<string, any>;
@@ -3395,8 +3412,10 @@ export class OpenAiLiveGateway {
         return;
       if (typeof event.event_id === "string" && call.seen.has(event.event_id)) return;
       call.providerEnded = true;
-      const swapping = this.isPendingSwapActive(call);
+      const exhausted = isOutOfCredits(event.error);
+      const swapping = !exhausted && this.isPendingSwapActive(call);
       if (call.closed) this.finishCloseDrain(socket);
+      else if (exhausted) this.endForCredits(call);
       else if (swapping) this.parkSwappingOutgoingCall(call, socket);
       else this.closeCall(call.voiceSessionId);
       if (event.usage) this.usage(call, event);
@@ -3602,6 +3621,10 @@ export class OpenAiLiveGateway {
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
     else if (event.type === "error") {
+      if (isOutOfCredits(event.error)) {
+        if (socket === call.socket) this.endForCredits(call);
+        return;
+      }
       if (socket === call.socket) {
         const muteResult = call.muteController.handleServerEvent(event);
         if (muteResult.handled) {
@@ -11794,7 +11817,7 @@ export class OpenAiLiveGateway {
    */
   closeCall(
     voiceSessionId: string,
-    { hungUp = false }: { hungUp?: boolean } = {},
+    { hungUp = false, code }: { hungUp?: boolean; code?: "out_of_credits" } = {},
   ): Promise<void> | undefined {
     this.creating.get(voiceSessionId)?.abort(new Error("Live call creation was cancelled"));
     this.creating.delete(voiceSessionId);
@@ -11820,7 +11843,7 @@ export class OpenAiLiveGateway {
       replies: [],
     });
     this.clearPrivateExit(call);
-    this.closedObserver?.(voiceSessionId, call.providerSessionId);
+    this.closedObserver?.(voiceSessionId, call.providerSessionId, code);
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;

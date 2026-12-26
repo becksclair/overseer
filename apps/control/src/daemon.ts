@@ -23,6 +23,8 @@ import {
   createCodeJudge,
   createLastWordsJudge,
   createDecisionsClassifier,
+  createOpenTurnJudge,
+  createScreenJudge,
   createJobJudge,
   createNarrationJudge,
   createCallEndJudge,
@@ -104,6 +106,7 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
+import { openAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
@@ -1120,13 +1123,17 @@ async function startDaemon(
       console.error("Usage event could not be recorded", errorMessage(error));
     }
   };
-  const classifier = createDecisionsClassifier({ apiKey: openAiApiKey, onUsage: onAuxiliaryUsage });
+  const checks = openAiChecks((line) => console.error(line));
   const decisions = {
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
-    fetch: notedJudgeFetch(),
-    onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
+    fetch: checks.wrap(notedJudgeFetch()),
+    onError: checks.report((error) =>
+      console.error("Decisions request failed", errorMessage(error)),
+    ),
   };
+  const liveDecisions = { ...decisions, fetch: checks.wrap() };
+  const classifier = createDecisionsClassifier(liveDecisions);
   const judgeToolIntent =
     codingWorkers && process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1"
       ? createToolIntentJudge(decisions)
@@ -1204,7 +1211,9 @@ async function startDaemon(
     log: (message) => console.log(message),
   });
   const openAiRealtime = new OpenAiLiveGateway({
-    onDecisionUsage: onAuxiliaryUsage,
+    classify: classifier,
+    judgeScreen: createScreenJudge(liveDecisions),
+    judgeOpenTurn: createOpenTurnJudge(liveDecisions),
     apiKey: openAiApiKey,
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
     async onFunctionCall(call) {
@@ -1407,10 +1416,11 @@ async function startDaemon(
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
     model: process.env.OVERSEER_VISION_MODEL,
-    onError(error) {
+    fetch: checks.wrap(),
+    onError: checks.report((error) => {
       note("error", { source: "vision", error });
       console.error("Vision lane request failed", errorMessage(error));
-    },
+    }),
   });
   if (localDesktop)
     void sweepSkyCuaObservations().catch(() => {
