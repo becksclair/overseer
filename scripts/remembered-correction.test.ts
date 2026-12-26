@@ -190,6 +190,7 @@ async function played(how: Played) {
     },
     sideband: async () => ({ appended: [], received: {} }),
     leftForHer: () => ({ reminders: [], inbox: [], openJobs: [] }),
+    failedReminderSaves: () => 0,
     screenUse: () => ({ shared: 0, read: 0 }),
     callRead: async () => {},
     memorySettled: async (session: string) => {
