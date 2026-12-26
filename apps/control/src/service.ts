@@ -165,8 +165,10 @@ import {
   type AskedDoubt,
   type OwnerAsked,
   earlierToJudge,
+  sentToJudge,
   type EarlierSaid,
 } from "./owner-asked.ts";
+import { isKeptOutTask } from "./said-reads.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -8138,7 +8140,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             then.additions === additions ? [[key, then.times]] : [],
           ),
         );
-        return async (proposed, signal, after) => {
+        return async (proposed, signal, after, before = []) => {
           const isAction = "action" in proposed;
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
@@ -8146,6 +8148,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // On a call, what the owner said before is among the words that are judged.
           const dispatch = allowVoicePlugins ? undefined : judgedDispatch(ledger, expected);
           const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
+          const readSent = () =>
+            sentToJudge(
+              before,
+              ownerClock.timeZone,
+              ({ sessionId: from, taskId }) =>
+                !ledger.conversation.isWithheld(from) &&
+                !isKeptOutTask(ledger.database, from, taskId),
+            );
+          /** A typed request is not the one that led to a message of another request. A call goes on. */
+          const saidSince = (all: string) =>
+            dispatch && before.every(({ taskId }) => taskId !== expected.taskId)
+              ? all
+              : (wordsToJudge(before.at(-1)?.since)?.instruction ?? "");
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
@@ -8158,10 +8173,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const words = wordsToJudge(after);
             if (!words) return "Nobody could check that you asked for it.";
             let earlier: EarlierSaid[] | undefined;
+            const sentBefore = readSent();
             const stillCurrent = () => {
               if (speechPending()) return false;
               // What was said before can leave memory, and then nothing may rest on it.
               if (earlier && !isDeepStrictEqual(readEarlier(), earlier)) return false;
+              if (!isDeepStrictEqual(readSent(), sentBefore)) return false;
               const now = wordsToJudge(after);
               return now?.revision === words.revision && now.additions === words.additions;
             };
@@ -8170,6 +8187,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (
               isStated &&
               after === undefined &&
+              !before.length &&
               !attempt &&
               !hasAdded &&
               !namesInFull &&
@@ -8207,6 +8225,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ),
               sources: sourceLabels(readFrom),
               ...(earlier.length && { earlier: earlierToJudge(earlier, ownerClock.timeZone) }),
+              ...(sentBefore.length && {
+                sentBefore,
+                saidSince: saidSince(words.instruction),
+              }),
               signal,
             });
             if (!stillCurrent()) continue;
@@ -8215,6 +8237,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!isStated || after !== undefined)
               return "I couldn't confirm this message from your own words.";
             if (namesInFull) return "I couldn't confirm the full name from your request.";
+            if (before.length) return "I couldn't confirm that you want to send them this as well.";
             if (isAction && proposed.needsCheck)
               return "I couldn't confirm what was looked up for it from your own words.";
             return "Kate had read something before that is not from you.";

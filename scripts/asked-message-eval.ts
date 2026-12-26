@@ -15,7 +15,11 @@
 import { parseArgs } from "node:util";
 import { actionToJudge, earlierToJudge } from "../apps/control/src/owner-asked.ts";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
-import { createToolIntentJudge, type EarlierTurn } from "../packages/provider-openai/src/intent.ts";
+import {
+  createToolIntentJudge,
+  type EarlierTurn,
+  type SentBefore,
+} from "../packages/provider-openai/src/intent.ts";
 import { ASKED_ACTION_CASES, ASKED_ACTION_NOW } from "./asked-action-set.ts";
 import * as said from "./asked-earlier.ts";
 import { ASKED_MESSAGE_CASES } from "./asked-message-set.ts";
@@ -33,6 +37,7 @@ type Case = {
   kind: "said" | "card";
   name: string;
   earlier: EarlierTurn[];
+  sentBefore?: SentBefore[];
   owner: string[];
   /** As the check is given it. */
   tool: string;
@@ -40,11 +45,12 @@ type Case = {
 };
 const CASES: Record<string, Case[]> = {
   messages: ASKED_MESSAGE_CASES.map(
-    ({ group, kind, name, earlier = [], owner, to, ...message }) => ({
+    ({ group, kind, name, earlier = [], owner, to, sentBefore = [], ...message }) => ({
       group,
       kind,
       name,
       earlier: earlierToJudge(earlier, ASKED_ACTION_NOW.timeZone),
+      sentBefore,
       owner,
       tool: "send_message",
       proposed: { recipient: to, ...message },
@@ -144,7 +150,7 @@ if (import.meta.main) {
           return response;
         }) as typeof fetch,
       });
-      const { owner, tool, proposed } = one;
+      const { owner, tool, proposed, sentBefore = [] } = one;
       const earlier = earlierOf(one);
       const verdict = await judge({
         instruction: owner.join("\n"),
@@ -152,6 +158,9 @@ if (import.meta.main) {
         arguments: JSON.stringify(proposed),
         sources: [],
         earlier,
+        sentBefore,
+        // In the cases, the first thing that they say led to the message before, if there is more.
+        saidSince: owner.slice(owner.length > 1 ? 1 : 0).join("\n"),
         signal: new AbortController().signal,
       });
       release();

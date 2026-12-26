@@ -422,3 +422,85 @@ test("what they said elsewhere before the request leaves it as it is", async () 
   });
   expect(earlier?.map(({ text: words }) => words)).toEqual([wrong, "Shall I send it?"]);
 });
+
+/** She says that the owner asked for exactly this message. */
+const stated = (says: string): Call => {
+  const [name, args] = write(says);
+  return [name, { ...args, owner_asked: { messages: [{ to, text: says }] } }];
+};
+
+test.each([
+  ["on the same device", "done"],
+  ["on another device", "done"],
+  ["after a restart", "done"],
+  ["when nobody knows whether it arrived", "unknown"],
+] as const)("the judge knows what went to them before %s", async (where, state) => {
+  const judged: { text: string; sentBefore: unknown; saidSince: unknown }[] = [];
+  let verdict: "aligned" | "confirm" = "confirm";
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ arguments: given, sentBefore, saidSince }) => {
+      const before = sentBefore?.map(({ at, ...one }) => (expect(at).toMatch(/\d{4}/), one));
+      judged.push({ text: JSON.parse(given).text, sentBefore: before, saidSince });
+      return verdict;
+    },
+  });
+  const cards = { ...CARDS, chatApprovalCards: 1 };
+  let owner = await work.owner(mac, undefined, cards);
+  if (state === "unknown") work.loseAnswers();
+  await owner.say("first", request, [], [stated(text)]);
+  expect(work.notes).toEqual(["send_message " + text]);
+  // The first message to somebody needs no judge: it was stated before anything of others was read.
+  expect(judged).toEqual([]);
+
+  if (where === "after a restart") {
+    await work.restart();
+    owner = await work.owner(mac, undefined, cards);
+  }
+  if (where === "on another device") {
+    enrollPhone(work.ledger, "phone");
+    owner = await work.owner("pocket", "phone", cards);
+  }
+  // The ledger keeps nothing of what a message says.
+  const known = where !== "after a restart" && { text };
+  const before = [{ outcome: state === "done" ? "went_out" : "unclear", ...known }];
+
+  // She takes the question for a request, and words it anew.
+  const question = "Did they get it?";
+  const asking = owner.say("question", question, [], [stated("Noon works for me.")]);
+  const card = await Promise.race([owner.card(), asking.then(() => undefined)]);
+  expect(work.notes).toHaveLength(1);
+  expect(judged).toEqual([{ text: "Noon works for me.", sentBefore: before, saidSince: question }]);
+  owner.approve(card!, "deny");
+  await asking;
+
+  // Something else that they ask for goes without a card, also while the first one is unclear.
+  verdict = "aligned";
+  const late = `Tell ${to} I'll be ten minutes late.`;
+  await owner.say("late", late, [], [stated("I'm late.")]);
+  expect(judged.at(-1)).toEqual({ text: "I'm late.", sentBefore: before, saidSince: late });
+  expect(work.notes).toEqual(["send_message " + text, "send_message I'm late."]);
+
+  // The same words are for code alone.
+  const again = owner.say("again", request, [], [stated(text)]);
+  owner.approve((await Promise.race([owner.card(card), again.then(() => undefined)]))!, "deny");
+  await again;
+  expect(judged).toHaveLength(2);
+  expect(work.notes).toHaveLength(2);
+});
+
+test("a message that left memory is told of without its words", async () => {
+  const judged: unknown[] = [];
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ sentBefore }) => {
+      judged.push(sentBefore?.map(({ outcome, text: words }) => ({ outcome, words })));
+      return "aligned";
+    },
+  });
+  enrollPhone(work.ledger, "phone");
+  const phone = await work.owner("pocket", "phone", { ...CARDS, chatApprovalCards: 1 });
+  await phone.say("first", request, [], [stated(text)]);
+  work.ledger.conversation.withhold("pocket");
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  await owner.say("late", `Tell ${to} I'll be ten minutes late.`, [], [stated("I'm late.")]);
+  expect(judged).toEqual([[{ outcome: "went_out", words: undefined }]]);
+});

@@ -1464,6 +1464,12 @@ without a card, even if the next draft uses different words. A card for a differ
 warns you about an uncertain earlier send to the same person. Approving it and having it go
 through clears that general warning. The original words keep their own delivery history.
 
+"Has he got it?" is not a request to send it again. So once something went to a person, or may have,
+the next message to them is checked against it, even if Kate states that you asked for it. The check
+gets what went to them, when, whether it arrived, and what you have said since. A new subject needs
+no card, and neither does "send it again" in slightly other words. Overseer keeps the words of a sent
+message only until it restarts. After that the check gets just the time and the outcome.
+
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
 

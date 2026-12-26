@@ -354,6 +354,7 @@ export async function startTypedWork(
     /** The harmless plugin tools that a worker used. */
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    loseAnswers: messenger.loseAnswers,
     workers,
     /** Scripts what the workers that start from now on do with their tools. */
     helpWith: (does: typeof helper) => void (helper = does),

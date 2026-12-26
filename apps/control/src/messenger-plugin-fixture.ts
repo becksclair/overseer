@@ -14,6 +14,8 @@ function startMessenger() {
   const calls: string[] = [];
   /** What the answers to its messages and notes wait for. */
   let mayAnswer: Promise<void> | undefined;
+  /** Whether the answer to a message that arrived gets lost on its way back. */
+  let losesAnswers = false;
   const done = (name: string, text = "") => {
     calls.push(`${name} ${text}`.trim());
     return { content: [{ type: "text" as const, text: `${name} ${calls.length}` }] };
@@ -138,7 +140,11 @@ function startMessenger() {
       );
       const transport = new WebStandardStreamableHTTPServerTransport({});
       await server.connect(transport);
-      return transport.handleRequest(request);
+      const isSending = losesAnswers && (await request.clone().text()).includes('"send_message"');
+      const answer = await transport.handleRequest(request);
+      if (!isSending) return answer;
+      await answer.text();
+      return new Response("No reply from the plugin", { status: 502 });
     },
   });
   return {
@@ -154,6 +160,7 @@ function startMessenger() {
         resolve();
       };
     },
+    loseAnswers: () => void (losesAnswers = true),
     stop: () => http.stop(true),
   };
 }
@@ -202,6 +209,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    loseAnswers: messenger.loseAnswers,
     workers: workersOn(ledger),
     workersOn,
     async close() {

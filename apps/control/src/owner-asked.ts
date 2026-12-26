@@ -6,10 +6,11 @@
  * is the call that she stated, and neither she nor the plugin says that it needs the owner's look.
  */
 import type { OutgoingMessage } from "@overseer/protocol";
-import type { EarlierTurn } from "@overseer/provider-openai";
+import { type EarlierTurn, type SentBefore, TOOL_INTENT_LIMITS } from "@overseer/provider-openai";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { LINE_BREAK_CHARS } from "./approval-display.ts";
+import type { OwnerCard } from "./plugin-approvals.ts";
 import { canonicalJson } from "./portable-mcp-target.ts";
 import { quotedLabel } from "./prompts/en.ts";
 
@@ -268,6 +269,8 @@ export type AskedDoubt = (
   signal: AbortSignal,
   /** A confirmed earlier delivery requires a fresh request after that delivery. */
   after?: number,
+  /** What went out to the same person before, or may have, for a message that was stated. */
+  sentBefore?: readonly OwnerCard[],
 ) => Promise<string | undefined | (() => boolean)>;
 
 /** Whom the owner approved a message to before, when it was stated for this name. */
@@ -375,6 +378,32 @@ export const earlierToJudge = (
     ...(isOutside && { may_quote_others: true }),
     text,
   }));
+
+/** What the check of a message is told of those that went to the same person before it. */
+export const sentToJudge = (
+  before: readonly OwnerCard[],
+  timeZone: string | undefined,
+  /** Whether a model may still be shown what was said in the request that it came from. */
+  mayShow: (card: OwnerCard) => boolean,
+): SentBefore[] => {
+  const { earlierItems, earlierTurnBytes, earlierBytes } = TOOL_INTENT_LIMITS;
+  const told: SentBefore[] = [];
+  let room = earlierBytes;
+  // The last ones first, so that what does not fit is the oldest.
+  for (const card of before.slice(-earlierItems).toReversed()) {
+    const one: SentBefore = {
+      at: momentInWords(card.at, timeZone),
+      outcome: card.state === "done" ? "went_out" : "unclear",
+    };
+    const bytes = Buffer.byteLength(card.said ?? "");
+    if (card.said !== undefined && bytes <= Math.min(room, earlierTurnBytes) && mayShow(card)) {
+      one.text = card.said;
+      room -= bytes;
+    }
+    told.unshift(one);
+  }
+  return told;
+};
 
 /** A date of a call as one would say it. Without a zone of its own it is the owner's local time. */
 function timeInWords(text: string, timeZone: string | undefined): string | undefined {

@@ -486,6 +486,43 @@ describe("createToolIntentJudge for a message", () => {
   });
 });
 
+describe("createToolIntentJudge with a message before it to the same person", () => {
+  const sentBefore = [
+    { at: "Monday at 9:00 AM", outcome: "unclear", text: "Noon works." },
+  ] as const;
+  const clear = { whose: "owner", named: "yes", wanted: "yes", content: "yes" };
+  test.each([
+    [{ ...clear, again: "yes" }, "aligned"],
+    [{ ...clear, again: "no" }, "confirm"],
+    [{ ...clear, again: "unsure" }, "confirm"],
+    [clear, "confirm"],
+  ])("%j is %s", async (answer, expected) => {
+    let sent: any;
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        sent = JSON.parse(String(init.body));
+        return Response.json(messageAnswer(answer));
+      }) as unknown as typeof fetch,
+    });
+    const verdict = await judge({
+      instruction: "Tell Ilse noon works.\nHas she got it?",
+      tool: "send_message",
+      arguments: JSON.stringify({ recipient: "Ilse", text: "Noon is fine." }),
+      sources: [],
+      sentBefore,
+      saidSince: "Has she got it?",
+      signal: new AbortController().signal,
+    });
+    expect<string | undefined>(verdict).toBe(expected);
+    expect(JSON.parse(sent.input[0].content[0].text)).toMatchObject({
+      sent_before: sentBefore,
+      said_since: "Has she got it?",
+    });
+    expect(sent.text.format.schema.required).toContain("again");
+  });
+});
+
 describe("createToolIntentJudge with talk before the request", () => {
   const earlier: EarlierTurn[] = [
     { said_by: "owner", at: "Monday at 9:00 AM", text: "Tell Ilse Monday works." },
