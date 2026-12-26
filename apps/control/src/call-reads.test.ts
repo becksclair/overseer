@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
 import { growth, until } from "@overseer/test-support";
+import { task } from "./brain-driver-fixture.ts";
 import { legLimit, readCleared } from "./call-limits.ts";
 import {
   CallOffer,
@@ -158,6 +159,25 @@ test.each<[string, () => void]>([
       opened(recapOf(SOURCE));
       calls.end(CALLER, "earlier-call", new Date().toISOString(), true);
       complete("earlier");
+    },
+  ],
+  [
+    "was answered by one thread, while only that of the chat opened something",
+    () => {
+      ledger.commitCommand(
+        task(CALLER, epochOf(ledger, CALLER), "typed", "Where is the paddle?"),
+        () => [],
+        undefined,
+        undefined,
+        undefined,
+        { queued: true, lane: "chat" },
+      );
+      recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/2` }, [
+        recapOf(SOURCE),
+      ]);
+      tick();
+      delegate("first");
+      complete("first");
     },
   ],
   [

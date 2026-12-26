@@ -8233,7 +8233,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isUp = (telling: CardTelling) =>
       openAiConnections.get(voiceSessionId) === connection &&
       connection.cardTexts?.get(approvalId) === telling &&
-      ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration &&
+      ledger.isCurrentGeneration(sessionId, threadGeneration) &&
       service.isCardOpen(change) &&
       mayHear(change, voiceSessionId, connection);
     const tellUnseen = (isBegun?: boolean) =>
@@ -8251,8 +8251,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Tells the calls that are up of a card, and what came of it, or `ifMoved` where it is open now. */
   const noteApprovalCard = (change: PluginApprovalChange, ifMoved = false) => {
     // A Reset leaves the card behind, with what it was about. Another call still takes it to wait.
-    const isCleared =
-      change.threadGeneration !== ledger.operatorGeneration(change.sessionId)?.threadGeneration;
+    const isCleared = !ledger.isCurrentGeneration(change.sessionId, change.threadGeneration);
     const isWithheld = service.isWithheldTask(change.sessionId, change.taskId);
     for (const call of callsForCard(change, isCleared)) {
       const { voiceSessionId, connection } = call;
@@ -8325,7 +8324,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         options.excludeSessionFromHindsight &&
         ((sessionId, threadGeneration) => {
           callRecords.exclude(sessionId);
-          if (ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration)
+          if (ledger.isCurrentGeneration(sessionId, threadGeneration))
             ledger.conversation.withhold(sessionId);
           return options.excludeSessionFromHindsight!(sessionId, threadGeneration);
         }),

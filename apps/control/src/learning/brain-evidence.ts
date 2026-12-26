@@ -682,7 +682,7 @@ export function installBrainHistory(db: Database) {
       b.context_epoch AS contextEpoch, a.sequence AS accepted, c.history_generation AS historyGeneration,
       d.state
     FROM ledger.task_dispatches d
-    JOIN ledger.operator_thread_bindings b ON b.voice_session_id = d.session_id
+    JOIN ledger.operator_thread_bindings b ON b.voice_session_id = d.session_id AND b.lane = d.lane
     JOIN ledger.command_receipts c ON c.command_id = d.command_id AND c.session_id = d.session_id
     JOIN ledger.session_events a ON a.session_id = d.session_id AND a.command_id = d.command_id
     WHERE b.status = 'active' AND b.driver = 'brain' AND b.agent = 'brain'

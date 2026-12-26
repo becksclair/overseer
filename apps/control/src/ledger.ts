@@ -661,6 +661,7 @@ type TaskDispatchRow = {
   updated_at: string;
   completed_at: string | null;
   queued_at: string | null;
+  lane: OperatorLane;
 };
 
 export type OperatorActionState =
@@ -707,6 +708,8 @@ export type TaskDispatch = {
   taskId: string;
   connectionEpoch: number;
   instruction: string;
+  /** Which of her threads does it. */
+  lane: OperatorLane;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
   requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
@@ -2996,6 +2999,16 @@ export class Ledger {
     );
   }
 
+  /** The session of each lane that is settling. None is known for one from before schema 32. */
+  private settlingOwnersInside(): (string | null)[] {
+    return this.database
+      .query<{ owner: string | null }, []>(
+        "SELECT settling_session_id AS owner FROM operator_runtime_state WHERE settling = 1",
+      )
+      .all()
+      .map(({ owner }) => owner);
+  }
+
   assertCurrentConnection(
     sessionId: string,
     provider: VoiceProvider,
@@ -3268,7 +3281,7 @@ export class Ledger {
         SELECT b.voice_session_id, b.thread_generation, 'high'
         FROM operator_thread_bindings b
         JOIN operator_thread_bindings legacy ON legacy.voice_session_id = b.voice_session_id
-          AND legacy.thread_generation = b.thread_generation - 1
+          AND legacy.thread_generation = b.predecessor
           AND legacy.driver = 't3' AND legacy.status = 'superseded'
         WHERE b.driver = 'brain' AND b.status = 'active'
           AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions s
@@ -3279,15 +3292,15 @@ export class Ledger {
     });
   }
 
-  brainEffort(sessionId: string): string | undefined {
+  brainEffort(sessionId: string, lane: OperatorLane = "work"): string | undefined {
     return this.database
-      .query<{ effort: string }, [string]>(`
+      .query<{ effort: string }, [string, OperatorLane]>(`
         SELECT e.effort FROM brain_generation_efforts e
         JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
           AND b.thread_generation = e.thread_generation
-        WHERE e.session_id = ? AND b.status = 'active' AND b.driver = 'brain'
+        WHERE e.session_id = ? AND b.lane = ? AND b.status = 'active' AND b.driver = 'brain'
       `)
-      .get(sessionId)?.effort;
+      .get(sessionId, lane)?.effort;
   }
 
   setBrainEffort(sessionId: string, generation: number, effort: string): void {
@@ -3306,17 +3319,23 @@ export class Ledger {
     });
   }
 
-  /** The session's current generation, whether or not its thread exists yet. */
-  operatorGeneration(voiceSessionId: string): OperatorGeneration | undefined {
+  /**
+   * The current generation of a session in one of its lanes, whether or not its thread exists yet.
+   * The one for work is always there. Clients know the session by it.
+   */
+  operatorGeneration(
+    voiceSessionId: string,
+    lane: OperatorLane = "work",
+  ): OperatorGeneration | undefined {
     const row = this.database
       .query<
         { thread_generation: number; context_epoch: number; driver: OperatorDriverName },
-        [string]
+        [string, OperatorLane]
       >(`
         SELECT thread_generation, context_epoch, driver FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND lane = ? AND status = 'active'
       `)
-      .get(voiceSessionId);
+      .get(voiceSessionId, lane);
     if (row === null) return undefined;
     return {
       voiceSessionId,
@@ -3326,7 +3345,18 @@ export class Ledger {
     };
   }
 
-  /** The current generation's thread; undefined until its first use creates one. */
+  /** Whether a generation is still the one of its lane, so no Reset or model change has ended it. */
+  isCurrentGeneration(voiceSessionId: string, threadGeneration: number): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM operator_thread_bindings
+          WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'
+        `)
+        .get(voiceSessionId, threadGeneration) !== null
+    );
+  }
+
   /** The driver a generation was pinned to when it was created, if the generation exists. */
   operatorGenerationDriver(
     voiceSessionId: string,
@@ -3342,15 +3372,20 @@ export class Ledger {
     );
   }
 
-  operatorBinding(voiceSessionId: string): OperatorBinding | undefined {
+  /** The current generation's thread in a lane; undefined until its first use creates one. */
+  operatorBinding(
+    voiceSessionId: string,
+    lane: OperatorLane = "work",
+  ): OperatorBinding | undefined {
     const row = this.database
-      .query<OperatorBindingRow, [string]>(`
+      .query<OperatorBindingRow, [string, OperatorLane]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
                directory, agent, provider_id, model_id, variant, status, driver
         FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active' AND opencode_session_id IS NOT NULL
+        WHERE voice_session_id = ? AND lane = ? AND status = 'active'
+          AND opencode_session_id IS NOT NULL
     `)
-      .get(voiceSessionId);
+      .get(voiceSessionId, lane);
     if (row === null) return undefined;
     return this.mapOperatorBinding(row);
   }
@@ -3420,7 +3455,7 @@ export class Ledger {
           this.database
             .query("DELETE FROM legacy_operator_quarantine WHERE session_id = ?")
             .run(sessionId);
-          this.advanceOperatorGeneration(sessionId, row, "move");
+          this.startOverInside(sessionId, row.thread_generation, "move");
           continue;
         }
 
@@ -3463,35 +3498,35 @@ export class Ledger {
         >(
           `SELECT thread_generation, context_epoch, opencode_session_id
            FROM operator_thread_bindings
-           WHERE voice_session_id = ? AND status = 'active'`,
+           WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'`,
         )
         .get(voiceSessionId);
       if (!current || current.opencode_session_id === null) return false;
-      this.advanceOperatorGeneration(voiceSessionId, current, "unlock");
+      this.startOverInside(voiceSessionId, current.thread_generation, "unlock");
       return true;
     });
   }
 
-  private advanceOperatorGeneration(
-    voiceSessionId: string,
-    current: { thread_generation: number },
+  /** Ends the threads of a session in both lanes. The next one of the chat begins when it is used. */
+  private startOverInside(
+    sessionId: string,
+    predecessor: number,
     origin: ThreadOrigin,
-  ) {
-    const now = new Date().toISOString();
+    now = new Date().toISOString(),
+  ): OperatorGeneration {
     this.database
-      .query(
-        `UPDATE operator_thread_bindings
-           SET status = 'superseded', updated_at = ?
-           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
-      )
-      .run(now, voiceSessionId, current.thread_generation);
-    this.beginThreadInside(
+      .query(`
+        UPDATE operator_thread_bindings SET status = 'superseded', updated_at = ?
+        WHERE voice_session_id = ? AND status = 'active'
+      `)
+      .run(now, sessionId);
+    return this.beginThreadInside(
       {
-        sessionId: voiceSessionId,
+        sessionId,
         lane: "work",
         origin,
-        predecessor: current.thread_generation,
-        contextStartSequence: this.session(voiceSessionId).last_event_sequence,
+        predecessor,
+        contextStartSequence: this.session(sessionId).last_event_sequence,
       },
       now,
     );
@@ -3613,7 +3648,7 @@ export class Ledger {
                json_extract(p.snapshot_json, '$.language') AS persona_language
         FROM sessions s
         JOIN operator_thread_bindings b
-          ON b.voice_session_id = s.session_id AND b.status = 'active'
+          ON b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active'
         JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE ${scope}${afterClause}
         ORDER BY s.updated_at DESC, s.session_id DESC
@@ -3659,7 +3694,7 @@ export class Ledger {
                json_extract(p.snapshot_json, '$.language') AS persona_language
         FROM sessions s
         JOIN operator_thread_bindings b
-          ON b.voice_session_id = s.session_id AND b.status = 'active'
+          ON b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active'
         JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE ${scope} AND s.session_id = ?
         LIMIT 1
@@ -3679,7 +3714,7 @@ export class Ledger {
         SELECT s.session_id
         FROM sessions s
         JOIN operator_thread_bindings b
-          ON b.voice_session_id = s.session_id AND b.status = 'active'
+          ON b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active'
         JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE ${scope}
       )`;
@@ -3716,12 +3751,8 @@ export class Ledger {
           UNION SELECT session_id FROM legacy_operator_quarantine
         ) outstanding JOIN visible USING (session_id) LIMIT 1`)
         .get(...scopeParams) !== null;
-    if (this.operatorSettling()) {
-      const settlingSessionId = this.operatorSettlingSessionId();
-      hasOutstandingWork = settlingSessionId
-        ? hasOutstandingWork || this.sessionExists(androidDeviceId, settlingSessionId)
-        : hasOutstandingWork || hasSessions;
-    }
+    for (const settling of this.settlingOwnersInside())
+      hasOutstandingWork ||= settling ? this.sessionExists(androidDeviceId, settling) : hasSessions;
     const hasNonFinalizedDeletions =
       this.database
         .query<{ found: number }, Array<string>>(`${visibleCte}
@@ -3796,13 +3827,13 @@ export class Ledger {
       FROM operator_thread_bindings b
       LEFT JOIN operator_thread_bindings legacy ON b.driver = 'brain'
         AND legacy.voice_session_id = b.voice_session_id AND legacy.driver = 't3'
-        AND legacy.thread_generation = b.thread_generation - 1
+        AND legacy.thread_generation = b.predecessor
       LEFT JOIN session_events e ON e.session_id = b.voice_session_id AND e.sequence = (
         SELECT s.sequence FROM session_events s WHERE s.session_id = b.voice_session_id
           AND s.sequence > b.context_start_sequence AND s.event_type IN
           ('TaskAccepted','TaskProgress','TaskQuestion','TaskApprovalRequired','TaskCompleted','TaskFailed','TaskCancelled')
         ORDER BY s.sequence DESC LIMIT 1)
-      WHERE b.status = 'active'
+      WHERE b.lane = 'work' AND b.status = 'active'
         AND b.voice_session_id IN (${ids.map(() => "?").join(",")})
     `)
       .all(...ids);
@@ -3896,11 +3927,8 @@ export class Ledger {
         .all(...Array.from({ length: 8 }, () => ids).flat())
         .map((row) => row.session_id),
     );
-    if (this.operatorSettling()) {
-      const settlingSessionId = this.operatorSettlingSessionId();
-      if (settlingSessionId && ids.includes(settlingSessionId)) blocked.add(settlingSessionId);
-      else if (!settlingSessionId) for (const id of ids) blocked.add(id);
-    }
+    for (const settling of this.settlingOwnersInside())
+      for (const id of settling ? [settling] : ids) blocked.add(id);
     return rows.map((row) => {
       const deletion = deletions.get(row.session_id);
       const quarantineReason = !deletion && quarantines.get(row.session_id);
@@ -4367,7 +4395,7 @@ export class Ledger {
     return this.transaction(() => this.assertSessionResetAllowedInside(command, endedTaskId));
   }
 
-  /** Supersede the current generation. The next one's thread is created on its first use. */
+  /** Supersede what is current in both lanes. The next thread is created on its first use. */
   commitSessionReset(input: unknown): CommitResult {
     const command = parseCommandEnvelope(input);
     if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
@@ -4391,25 +4419,7 @@ export class Ledger {
 
       const current = this.assertSessionResetAllowedInside(command);
       const now = new Date().toISOString();
-      const superseded = this.database
-        .query(`
-          UPDATE operator_thread_bindings
-          SET status = 'superseded', updated_at = ?
-          WHERE voice_session_id = ? AND thread_generation = ?
-            AND context_epoch = ? AND status = 'active'
-        `)
-        .run(now, command.sessionId, current.threadGeneration, current.contextEpoch);
-      if (superseded.changes !== 1) throw new Error("Active Reset binding changed concurrently");
-      const begun = this.beginThreadInside(
-        {
-          sessionId: command.sessionId,
-          lane: "work",
-          origin: "reset",
-          predecessor: current.threadGeneration,
-          contextStartSequence: this.session(command.sessionId).last_event_sequence,
-        },
-        now,
-      );
+      const begun = this.startOverInside(command.sessionId, current.threadGeneration, "reset", now);
       limitCallsAtReset(this.database, command.sessionId);
       purgeApprovedCards(this.database, command.sessionId);
       this.conversation.clear(
@@ -4454,6 +4464,32 @@ export class Ledger {
         );
       return { duplicate: false, outcome, events: [] };
     });
+  }
+
+  /**
+   * The chat goes on from the history of the thread for work when its first request arrives, and
+   * after a Reset again. A request therefore always has a generation that will answer it.
+   */
+  private beginChatInside(sessionId: string, now: string): void {
+    if (this.operatorGeneration(sessionId, "chat")) return;
+    const work = this.database
+      .query<{ generation: number; start: number | null }, [string]>(`
+        SELECT thread_generation AS generation, context_start_sequence AS start
+        FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
+      `)
+      .get(sessionId);
+    if (!work) throw new Error(`Session ${sessionId} has no active operator binding`);
+    this.beginThreadInside(
+      {
+        sessionId,
+        lane: "chat",
+        origin: "chat",
+        predecessor: work.generation,
+        contextStartSequence: work.start,
+      },
+      now,
+    );
   }
 
   /**
@@ -4728,6 +4764,7 @@ export class Ledger {
       needsOwner = false,
       isElsewhere = false,
       afterHiddenQuestion,
+      lane = "work",
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -4737,6 +4774,8 @@ export class Ledger {
       /** An answer from another device, which was checked. This session may have reconnected since. */
       isElsewhere?: boolean;
       afterHiddenQuestion?: AfterHiddenQuestion;
+      /** Settled here for good, so neither a later call nor a restart changes who does it. */
+      lane?: OperatorLane;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4870,12 +4909,13 @@ export class Ledger {
       this.insertCommandReceipt(command, hash, outcome, completedAt, desktop, needsOwner);
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
+        if (lane === "chat") this.beginChatInside(command.sessionId, completedAt);
         this.database
           .query(`
           INSERT INTO task_dispatches
             (command_id, session_id, task_id, connection_epoch, instruction,
-             transcript_tail_json, state, created_at, updated_at, queued_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             transcript_tail_json, state, created_at, updated_at, queued_at, lane)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
           .run(
             command.commandId,
@@ -4894,6 +4934,7 @@ export class Ledger {
             completedAt,
             completedAt,
             queued ? completedAt : null,
+            lane,
           );
         if (finalDelegation) {
           if (
@@ -5124,12 +5165,13 @@ export class Ledger {
 
   recoverTaskDispatches(): TaskDispatch[] {
     // A generation's thread is bound before anything is sent to it, and Reset waits for the
-    // dispatch to end, so a claim whose generation still has no thread was never sent. One she
+    // dispatch to end, so a claim whose lane still has no thread was never sent. One she
     // chose to hold until T3 answers waits again; any other fails.
     const unsent = this.database
       .query<TaskDispatchRow, []>(`
         SELECT d.* FROM task_dispatches d
-        JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id AND b.status = 'active'
+        JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id
+          AND b.lane = d.lane AND b.status = 'active'
         WHERE d.state = 'dispatching' AND d.quarantined_session_id IS NULL AND b.opencode_session_id IS NULL
       `)
       .all();
@@ -5325,7 +5367,7 @@ export class Ledger {
     );
   }
 
-  /** A pending task, or a queued one while no other task holds the slot, becomes dispatching. */
+  /** A pending task, or a queued one while no other holds the slot of its lane, becomes dispatching. */
   claimTaskDispatch(commandId: string): TaskDispatch | null {
     const now = new Date().toISOString();
     return this.transaction(() => {
@@ -5336,7 +5378,7 @@ export class Ledger {
             state = 'pending' OR (
               state = 'queued' AND NOT EXISTS (
                 SELECT 1 FROM task_dispatches held
-                WHERE held.quarantined_session_id IS NULL
+                WHERE held.lane = task_dispatches.lane AND held.quarantined_session_id IS NULL
                   AND held.state IN ('pending','dispatching','active','indeterminate')
               )
             )
@@ -7842,11 +7884,8 @@ export class Ledger {
       `)
       .get(sessionId);
     if (pendingSettings !== null) return "by a pending settings update";
-    if (this.operatorSettling()) {
-      const settlingSessionId = this.operatorSettlingSessionId();
-      if (!settlingSessionId || settlingSessionId === sessionId)
-        return "while the operator is settling";
-    }
+    if (this.settlingOwnersInside().some((settling) => !settling || settling === sessionId))
+      return "while the operator is settling";
   }
 
   private assertSessionResetAllowedInside(
@@ -7952,6 +7991,7 @@ export class Ledger {
       taskId: row.task_id,
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
+      lane: row.lane,
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(transcriptTail ? { transcriptTail } : {}),
@@ -8073,7 +8113,7 @@ export class Ledger {
       .query<{ context_start_sequence: number | null }, [string]>(`
         SELECT context_start_sequence
         FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
       `)
       .get(sessionId);
     if (binding === null) throw new Error(`Session ${sessionId} has no active OpenCode binding`);
@@ -8512,7 +8552,7 @@ export class Ledger {
       >(`
         SELECT thread_generation, context_epoch, context_start_sequence
         FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
       `)
       .get(request.voiceSessionId);
     if (row === null)

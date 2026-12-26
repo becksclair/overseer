@@ -149,13 +149,14 @@ export class HindsightReceipts {
         SET sequence = MAX(sequence, excluded.sequence)
     `)
       .run(sessionId, threadGeneration);
-    const isActive = this.database
+    const hasSpeech = this.database
       .query(`
         SELECT 1 FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'
+        WHERE voice_session_id = ? AND thread_generation = ? AND lane = 'work'
+          AND status = 'active'
       `)
       .get(sessionId, threadGeneration);
-    if (isActive) skipSpeech(this.database, sessionId);
+    if (hasSpeech) skipSpeech(this.database, sessionId);
   }
 
   captureTime({ sessionId, threadGeneration }: HindsightScope, sequence: number) {

@@ -2026,7 +2026,7 @@ export class ContextPointerStore {
     const thread = this.#database
       .query<{ thread_generation: number }, [string]>(`
         SELECT thread_generation FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND lane = 'work' AND status = 'active'
       `)
       .get(sessionId);
     return thread ? brainThreadId(sessionId, thread.thread_generation) : undefined;

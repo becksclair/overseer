@@ -678,3 +678,17 @@ test("a call that ends while it is judged is told nothing, and that is reported"
   verdict.resolve("told");
   expect(await sent).toBe("voice session fencing failure");
 });
+
+test("a result that could not be sent to her after it was judged is not taken for told", async () => {
+  const verdict = Promise.withResolvers<HeardVerdict>();
+  const c = await asked({ heard: () => verdict.promise });
+  await handedOver();
+  const sent = c.answer({ summary: RESULT }).then(
+    () => "sent",
+    (error: Error) => error.message,
+  );
+  // The line drops, and the call has not been told of it yet.
+  c.socket.readyState = 3;
+  verdict.resolve("told");
+  expect(await sent).toBe("sideband send failed");
+});
