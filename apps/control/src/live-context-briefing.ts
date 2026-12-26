@@ -870,10 +870,13 @@ export function formatHindsightMemories(
     ];
     const read = kinds(false);
     const held = kinds(true).filter((kind) => !read.includes(kind));
+    const [writtenBy, partlyFrom] = isEs
+      ? ["escrito por", "en parte de"]
+      : ["written by", "partly from"];
     const tags = [
       domainTag,
       item.derived && (isEs ? "resumen" : "summary"),
-      author && `${isEs ? "escrito por" : "written by"} ${author}`,
+      author && `${item.othersWrotePart ? partlyFrom : writtenBy} ${author}`,
       item.heard &&
         (isEs ? "oído en una llamada, escrito como sonó" : "heard on a call, spelled by ear"),
       read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,

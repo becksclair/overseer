@@ -61,7 +61,9 @@ const recalled = z.object({
       mentioned_at: z.string().optional().catch(undefined),
       source_fact_ids: z.array(z.string()).catch([]),
       /** Who wrote each of its sources. */
-      provenance: z.array(z.object({ author: z.string().optional().catch(undefined) })).catch([]),
+      provenance: z
+        .array(z.object({ author: z.string().optional().catch(undefined) }).catch({}))
+        .catch([]),
     }),
   ),
 });
@@ -155,19 +157,14 @@ function displayClaim(found: Found, peer: string): Shown | undefined {
   const { text: whole, domain, owner } = found;
   if (whole === undefined) return;
   const item = { text: whole, domain, owner };
-  if (!item.text.startsWith("SOURCE PROVENANCE\n")) {
-    const others = found.provenance.flatMap(({ author }) =>
-      author && author !== "bex" && author !== peer ? author : [],
-    );
+  if (!item.text.startsWith("SOURCE PROVENANCE\n"))
     return {
       claim: {
         ...item,
-        ...(others.length > 0 && { sourceAuthor: [...new Set(others)].join(", ") }),
         ...(found.derivation === "consolidated_observation" && { derived: true }),
         ...(found.mentioned_at && { eventTime: found.mentioned_at }),
       },
     };
-  }
   const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
   if (!header) return;
   let record: Record<string, unknown>;
@@ -460,8 +457,22 @@ export class CollectiveMemory {
     const byId = new Map(shown.map(({ claim, found }) => [found.claim_id, claim]));
     // The service does not repeat the labels in what it writes from a memory.
     for (const { claim, found } of shown) {
-      const drawn = joinSources(found.source_fact_ids.map((id) => byId.get(id)?.sources ?? []));
+      const from = found.source_fact_ids.map((id) => byId.get(id));
+      const drawn = joinSources(from.map((source) => source?.sources ?? []));
       if (!claim.sources && areNamed(drawn) && drawn.length) claim.sources = drawn;
+
+      if (claim.sourceRole || claim.sourceAuthor) continue;
+      const listed = found.provenance.map(({ author }) =>
+        author === "bex" || author === peer ? undefined : author,
+      );
+      const authors = from.map((source) => source?.sourceAuthor);
+      const others = new Set([...listed, ...authors].filter((author) => author !== undefined));
+      if (!others.size) continue;
+      claim.sourceAuthor = [...others].join(", ");
+      // It is all theirs only if every source is known to be.
+      const areAll = (all: readonly unknown[]) =>
+        all.length > 0 && all.length >= from.length && all.every(Boolean);
+      if (!areAll(listed) && !areAll(authors)) claim.othersWrotePart = true;
     }
     return {
       source: "hindsight" as const,
