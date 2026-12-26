@@ -302,6 +302,11 @@ export class OwnPosts {
     await Promise.race([turn.done, waited.promise]).finally(() => clearTimeout(timer));
   }
 
+  /** Somebody else's phone call has this session. Her turn in another one goes on. */
+  async stopIn(sessionId: string): Promise<void> {
+    if (this.#turn?.sessionId === sessionId) await this.stop();
+  }
+
   /** Whether this event belongs to her own turn, which then takes it. */
   takes(event: OperatorEvent): boolean {
     const turn = this.#turn;
@@ -391,6 +396,11 @@ export class OwnPosts {
       this.#turn === turn && !turn.isStopped && !turn.failure && !this.#closed;
     turn.operator = await this.options.open(sessionId, commandId, isCurrent);
     if (!isCurrent()) return;
+    // Somebody else can have the session by now. What has ended waits, or goes where it then may.
+    if (this.options.mayWrite(sessionId) !== "yes") {
+      turn.isStopped = true;
+      return;
+    }
     note("own_post.started", { session: sessionId, task: commandId });
     const context = this.options.context(sessionId);
     const result = await turn.operator.dispatch(

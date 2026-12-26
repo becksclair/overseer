@@ -104,7 +104,7 @@ const stateOf = (finished: JobWorkers["finished"]) =>
 type JobAlertsOptions = {
   ledger: Ledger;
   judge?: (input: Parameters<JobJudge>[0], commandId: string) => ReturnType<JobJudge>;
-  /** Whether a call of this conversation is up, starting or reconnecting. */
+  /** Whether a call of this conversation is up, starting or reconnecting, or a caller has it. */
   callActive: (sessionId: string) => boolean;
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
   mayBeSeen: (sessionId: string) => boolean;
