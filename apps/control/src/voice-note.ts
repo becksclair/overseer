@@ -30,8 +30,24 @@ export type Reply = { text: string; forVoice?: string };
  * is missing or the rest waits for the owner. Its reply then stands, and they get no second one.
  */
 export const NOTHING_TO_ADD = "<nothing-to-add/>";
-/** Also as code or with a full stop, as a model may write it. */
-export const addsNothing = (reply: string) => /^[\s`]*<nothing-to-add\s*\/?>[\s`.]*$/.test(reply);
+/** As a model may write it: open, closed or as a pair. */
+const MARK = /<nothing-to-add\s*\/?>(?:\s*<\/nothing-to-add\s*>)?|<\/nothing-to-add\s*>/g;
+/** One layer of emphasis, code or quotes around nothing but the mark. */
+const LAYER = /([*_~`"'])\s*<nothing-to-add\/>\s*\1|[“„«‘]\s*<nothing-to-add\/>\s*[”“»’]/g;
+
+/** What the owner reads of a reply that holds the mark. Nothing if no words stand beside it. */
+export function withoutMark(reply: string): string {
+  let rest = reply.replace(MARK, NOTHING_TO_ADD);
+  if (!rest.includes(NOTHING_TO_ADD)) return reply;
+  let before;
+  do {
+    before = rest;
+    rest = rest.replace(LAYER, NOTHING_TO_ADD);
+  } while (rest !== before);
+  rest = rest.replaceAll(NOTHING_TO_ADD, "").trim();
+  return /[\p{L}\p{N}]/u.test(rest) ? rest : "";
+}
+export const addsNothing = (reply: string) => reply !== "" && !withoutMark(reply);
 
 /** All that it says: what the owner reads, then what was left for the voice. */
 export const wholeReply = (text: string | undefined, forVoice: string | undefined) =>

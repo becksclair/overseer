@@ -436,6 +436,7 @@ import {
   withoutVoiceTags,
   type Reply,
   noteTurnId,
+  withoutMark,
 } from "./voice-note.ts";
 
 const isEnding = (
@@ -717,18 +718,24 @@ function formatWhatsAppUnreadBrief(
  * No person wrote these, so they say so where it could be taken for an answer.
  */
 const ATTEMPT_ENDED = "Your last attempt at this ended before it finished.";
-const NOBODY_ANSWERED =
-  "Nobody has said anything to you since, so whatever you asked is still open: nobody has answered or approved it.";
+/** Only for a run in which it is so: they may have answered the reply before the attempt ended. */
+const nobodyAnswered = ({ isOwnerSilent }: Pick<ActiveTask, "isOwnerSilent">) =>
+  isOwnerSilent
+    ? "Nobody has said anything to you since, so whatever you asked is still open: nobody has answered or approved it. "
+    : "";
 const REST_PROMPT = `If something is missing, check what you have already done, then do or answer only that part. If it cannot be done, say which part and why. If nothing is missing, or what is left waits for an answer to you, your reply is right as it is: answer with only ${NOTHING_TO_ADD}. It then stands alone, and no second message is sent.`;
-const RETRY_REST_PROMPT = `${ATTEMPT_ENDED} It was to check whether your reply before it left something out. ${NOBODY_ANSWERED} ${REST_PROMPT}`;
 const SEND_BACK = {
   retry: {
-    prompt: `${ATTEMPT_ENDED} ${NOBODY_ANSWERED} Check what is already done so that nothing is done twice, then finish the request and reply with the answer to all of it. If it cannot be done, reply with the reason.`,
+    prompt: (task: ActiveTask) =>
+      task.askedForRest
+        ? `${ATTEMPT_ENDED} It was to check whether your reply before it left something out. ${nobodyAnswered(task)}${REST_PROMPT}`
+        : `${ATTEMPT_ENDED} ${nobodyAnswered(task)}Check what is already done so that nothing is done twice, then finish the request and reply with the answer to all of it. If it cannot be done, reply with the reason.`,
     progress: "The first attempt did not finish; trying again",
     voice: "retrying",
   },
   rest: {
-    prompt: `An automatic check of your reply thinks that part of what was asked may be missing from it. The check can be wrong. ${NOBODY_ANSWERED} ${REST_PROMPT}`,
+    prompt: (task: ActiveTask) =>
+      `An automatic check of your reply thinks that part of what was asked may be missing from it. The check can be wrong. ${nobodyAnswered(task)}${REST_PROMPT}`,
     progress: "Checking whether the reply left something out",
     voice: "finishing",
   },
@@ -9558,7 +9565,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       result = await dispatchFollowup(operator, task, {
         kind: "prompt",
         commandId,
-        text: kind === "retry" && task.askedForRest ? RETRY_REST_PROMPT : SEND_BACK[kind].prompt,
+        text: SEND_BACK[kind].prompt(task),
         isHostText: true,
         ...(sendBackOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
@@ -9593,7 +9600,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (task.replyText === undefined) return;
     const round = task.round ?? 0;
     let verdict: Awaited<ReturnType<ReplyJudge>> = "complete";
-    if (options.judgeReply && !task.askedForRest && canPromptAgain(task))
+    if (options.judgeReply && !task.askedForRest && canPromptAgain(task)) {
+      const judged = (outcome: string) =>
+        note("judge.reply", { session: task.sessionId, task: task.commandId, outcome });
       try {
         // A note is the voice's while a call can still be given it, or once it was. With neither,
         // it is part of what the owner reads, and nobody answers what it asks for.
@@ -9608,9 +9617,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           },
           taskUsageCall(task),
         );
+        judged(verdict);
       } catch (error) {
+        judged("failed");
         options.onError?.(error);
       }
+    }
     if (!isActive(task)) return;
     // More was sent while this reply was judged: the reply to that ends the task instead,
     // unless the operator refuses it (see dispatchSteer).
@@ -9924,7 +9936,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (isDone) {
           reply.text = "";
           task.replyText ??= postedReplies(task);
-        } else if (task.askedForRest) reply.text = reply.text.replaceAll(NOTHING_TO_ADD, "").trim();
+        } else if (task.askedForRest) reply.text = withoutMark(reply.text);
         if (!isDone || reply.forVoice) {
           takeReply(task, reply);
           append(task, {

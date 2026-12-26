@@ -16,7 +16,10 @@ export type CodingAction = {
   [K in CodingApproval["tool"]]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
 }[CodingApproval["tool"]];
 
-/** What the owner answered on its card, or that their own words already ask for exactly it. */
+/**
+ * What the owner answered on its card, or that their own words already ask for exactly it. Nothing
+ * if no card was shown.
+ */
 export type CodingConsent = (
   action: CodingAction,
   target: CodingWorkerTarget,
@@ -31,7 +34,7 @@ export type CodingConsent = (
     isOwnerSilent?: boolean;
     signal?: AbortSignal;
   },
-) => Promise<"approved" | "asked" | "declined" | undefined>;
+) => Promise<"approved" | "asked" | "declined" | "unanswered" | undefined>;
 
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
 const knownSources = new Set([
@@ -57,7 +60,7 @@ type Pending = {
   scopeKey: string;
   card: CodingApproval;
   current(): boolean;
-  finish(answer: "approved" | "declined" | undefined): void;
+  finish(answer: "approved" | "declined" | "unanswered"): void;
 };
 
 /**
@@ -180,7 +183,7 @@ export class CodingApprovals {
       };
       return new Promise((resolve) => {
         const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();
-        const cancel = () => finish(undefined);
+        const cancel = () => finish("unanswered");
         const timer = setInterval(() => {
           if (!currentCard()) cancel();
         }, 100);

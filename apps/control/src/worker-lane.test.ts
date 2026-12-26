@@ -388,7 +388,7 @@ test("coding work that the owner declined gets no other card until they say some
   using local = fixture();
   const progress = { run: 0, additions: 0 };
   const shown: boolean[] = [];
-  let answer: "declined" | "approved" = "declined";
+  let answer: "declined" | "approved" | undefined = "declined";
   const tools = (await local.lane()).bind(
     local.scope(),
     () => true,
@@ -414,6 +414,15 @@ test("coding work that the owner declined gets no other card until they say some
   expect(await ask("call-3")).toMatchObject({ kind: "result" });
   expect(shown).toEqual([false, true]);
   expect(local.names()).toContain("launch");
+
+  // No card could be shown for a second job, so nothing says that they refused it.
+  progress.run += 1;
+  answer = undefined;
+  expect(await ask("call-4")).toMatchObject({
+    reason: expect.stringMatching(
+      /second one needs the owner's approval, and they were not asked/u,
+    ),
+  });
 });
 
 test("only the stock job replays its unconfirmed send after a restart with the same binding", async () => {

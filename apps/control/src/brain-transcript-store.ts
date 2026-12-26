@@ -15,7 +15,7 @@ import {
   parseSources,
   recordSources,
 } from "./source-labels.ts";
-import { addsNothing, splitVoiceNote } from "./voice-note.ts";
+import { splitVoiceNote, withoutMark } from "./voice-note.ts";
 
 type Transaction = <T>(operation: () => T) => T;
 
@@ -240,7 +240,7 @@ export class BrainTranscriptStore {
       splitVoiceNote(record.capture.text, voiceSessionId).text;
     const said = record.capture && {
       ...record.capture,
-      text: reply === false ? record.capture.text : addsNothing(reply) ? "" : reply,
+      text: reply === false ? record.capture.text : withoutMark(reply),
     };
     // Without its label, memory would take what someone else said for the assistant's own knowledge.
     const capture =

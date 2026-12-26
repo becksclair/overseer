@@ -501,14 +501,19 @@ export function createCodingWorkerLane(options: {
                 signal: call.signal,
               });
               if (given === "declined") declined.add(action.data);
-              if (!given || given === "declined")
-                return denied(
-                  isSecondJob
-                    ? "This request already started a coding job, and the owner did not approve a second one"
-                    : isOwnerSilent
-                      ? "The owner has said nothing since the last reply, so this needs their approval, and they did not give it"
-                      : "Coding action was not authorized",
-                );
+              if (given !== "approved" && given !== "asked") {
+                const why = isSecondJob
+                  ? "This request already started a coding job, so a second one needs the owner's approval"
+                  : isOwnerSilent &&
+                    "The owner has said nothing since the last reply, so this needs their approval";
+                const answer =
+                  given === "declined"
+                    ? "they declined it"
+                    : given === "unanswered"
+                      ? "they did not answer the card"
+                      : "they were not asked, because no card could be shown";
+                return denied(why ? `${why}, and ${answer}` : "Coding action was not authorized");
+              }
               // Use the parsed snapshot that was shown, never a caller's mutable argument object.
               return await serial(() => run(name, action.data.args, call, given === "approved"));
             });

@@ -19,6 +19,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { NO_TOOLS } from "./source-facts.ts";
 import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
@@ -697,7 +698,9 @@ describe("while the owner has said nothing since the reply", () => {
     expect(JSON.stringify(card)).toContain("You have not said anything since.");
     at.screen.elsewhere(at.screen.approval(card, "deny"));
     const requests = await at.over();
-    expect(requests.at(-1)!.text).toContain("said nothing since the last reply");
+    expect(requests.at(-1)!.text).toContain(
+      "said nothing since the last reply, so this needs their approval, and they declined it",
+    );
     expect(at.jobs).toEqual([]);
   });
 
@@ -760,9 +763,11 @@ describe("while the owner has said nothing since the reply", () => {
 
   test("words beside that mark still reach them, without it", async () => {
     const at = await conversation();
-    await at.ask(ASKS, [], [{ says: `Her number is in the draft too. ${NOTHING_TO_ADD}` }]);
+    await at.ask(ASKS, [], [{ says: `Her number is in the draft too. **${NOTHING_TO_ADD}**` }]);
     await at.over();
     expect(at.replies()).toEqual([ASKS.says, "Her number is in the draft too."]);
+    const said = captured(at.ledger, "mac").filter(({ role }) => role === "assistant");
+    expect(said.at(-1)!.text).toBe("Her number is in the draft too.");
   });
 
   test("she hears that a check asks, and that nobody has answered her", async () => {
@@ -776,5 +781,29 @@ describe("while the owner has said nothing since the reply", () => {
       expect(told).not.toContain("left out part");
     }
     expect(check!.text).toContain("The check can be wrong");
+  });
+
+  test("once they have answered, another try does not say that nobody did", async () => {
+    const at = await conversation();
+    await at.startCall();
+    await at.ask(ASKS, [], [at.whileOwnerAdds("Yes, send it"), "fails", "answers"], "spoken");
+    const again = (await at.over()).at(-1)!.text;
+    const told = again.slice(again.lastIndexOf('"role":"user"'));
+    expect(told).toContain("Your last attempt at this ended before it finished");
+    expect(told).not.toContain("Nobody has said anything");
+  });
+
+  test("a verdict on a reply is noted without its words", async () => {
+    const noted: DiagnosticFields[] = [];
+    onCleanup(
+      addDiagnosticSink({
+        record: (type, fields) => void (type === "judge.reply" && noted.push(fields)),
+        protect() {},
+      }),
+    );
+    const at = await conversation();
+    await at.ask(ASKS, [], ["answers"]);
+    await at.over();
+    expect(noted).toEqual([{ session: "mac", task: expect.any(String), outcome: "partial" }]);
   });
 });
