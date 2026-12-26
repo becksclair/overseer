@@ -614,6 +614,11 @@ export class BrainSubagentCoordinator {
     return !isPhoneCallSession(context) && this.#options.allowResults?.(voiceSessionId) === true;
   }
 
+  /** Whether a general worker of the owner's private session is told where the notes are. */
+  readsNotes(voiceSessionId: string) {
+    return this.#options.notesFolder !== undefined && this.#filesResults(voiceSessionId, {});
+  }
+
   /** What a worker of the owner's private session is told on top of its own prompt. */
   #ownerRules(agentType: BrainSubagentType) {
     const reads = agentType === "general" ? [workerFilesRule(this.#options.notesFolder)] : [];

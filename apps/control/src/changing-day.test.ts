@@ -6,6 +6,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import { OpenAiLiveGateway, openAiPrompts } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
+import { enrollPhone } from "./brain-driver-daemon.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
 import { Ledger } from "./ledger.ts";
@@ -814,6 +815,44 @@ test("a check of today's plans rests on what they are when it is answered", asyn
     "session.instructions.append",
   );
   expect(await day.delegate("Is my class still on?")).toContain("stopped sharing its calendar");
+});
+
+test("work she hands over knows what it cannot look at and what the voice was given", async () => {
+  const day = await startDay({ calendarShared: false });
+  enrollPhone(day.ledger, "phone-a");
+  await day.call();
+  await day.told("Lunch with Nora");
+  const told = await day.delegate("Am I free this afternoon?");
+  expect(told).toContain(
+    "no tool, loaded or deferred, for the owner's calendar, mail, or notes. What is there is unknown here, not empty.",
+  );
+  expect(told).toContain(
+    "The voice assistant on this call was given some of the owner's calendar and notes.",
+  );
+  expect(told).toContain(
+    "A request typed in the Overseer desktop app gets tools for the calendar.",
+  );
+  expect(told).not.toContain("Lunch with Nora");
+});
+
+test("work she hands over leaves a calendar that the call shares to the voice", async () => {
+  const day = await startDay();
+  enrollPhone(day.ledger, "phone-a");
+  await day.call();
+  await day.told("Lunch with Nora");
+  const told = await day.delegate("Am I free this afternoon?");
+  expect(told).toContain("already has the calendar that this device shares");
+  // One of them says who has the answer. The other must not say that nobody here does.
+  expect(told).toContain("for the owner's mail or notes. What is there is unknown here");
+});
+
+test("work from a public persona is not told where the owner's things are", async () => {
+  const day = await startDay({ persona: "kate-public", calendarShared: false });
+  enrollPhone(day.ledger, "phone-a");
+  await day.call();
+  const told = await day.delegate("Is there anything on this afternoon?");
+  expect(told).toContain("Overseer conversation device: Android phone.");
+  expect(told).not.toContain("the owner's calendar");
 });
 
 test("work she hands over learns that the call has a calendar, not what is in it", async () => {

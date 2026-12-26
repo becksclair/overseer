@@ -7064,6 +7064,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         skipDeferredWrap?: boolean;
+        /** Told every tool the request got, also those that wait behind the tool search. */
+        onBound?: (tools: ReadonlySet<string>) => void;
         voiceSteer?: () => number;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
@@ -8076,6 +8078,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         },
       };
+      bindOptions?.onBound?.(new Set(registry.tools.map(({ name }) => name)));
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
       const finalBinding =
         procedures && !lookup

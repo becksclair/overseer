@@ -284,6 +284,7 @@ import {
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
+import { sourceFacts } from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -3589,6 +3590,36 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
+  /** What a turn of the owner's own conversation can look at with the tools it was given. */
+  const turnSourceFacts = (
+    sessionId: string,
+    tools: ReadonlySet<string>,
+    trigger: DaemonToolTrigger | undefined,
+  ) => {
+    if (!isPrivateConversation(sessionId)) return;
+    const slots = currentVoice(sessionId)?.ambient?.slots;
+    const { complete = [], partial = [] } = slots?.knowledge() ?? {};
+    const isDesktopChat =
+      trigger !== "read-only" && latestSessionOwner(ledger.database, sessionId) === "desktop";
+    const isAway = !service.currentDaemonToolContext(sessionId);
+    return sourceFacts({
+      tools,
+      connected: {
+        calendar: !!options.googleCalendarRead,
+        mail: !!options.fastmailRead,
+        notes: !!options.obsidianRead?.(),
+      },
+      workerReadsNotes: options.brainSubagents?.readsNotes(sessionId) === true,
+      listsInNotes: !!options.dashboardRead?.(),
+      enabledPlugins: ledger.plugins
+        .listInstallations()
+        .flatMap(({ plugin, enabled }) => (enabled ? [plugin] : [])),
+      voiceHas: [...complete, ...partial],
+      voiceAnswersCalendar: complete.includes("deviceCalendar"),
+      ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
+    });
+  };
+
   const assertOpenAiCall = (call: FunctionCall) => {
     const connection = openAiConnections.get(call.voiceSessionId);
     if (!connection || connection.providerSessionId !== call.providerSessionId)
@@ -5096,6 +5127,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.cancelledBy &&
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
+            let bound: ReadonlySet<string> = new Set();
             const tools =
               inline && driverOf(operator.target) === "brain"
                 ? undefined
@@ -5113,6 +5145,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     allowVoicePlugins,
                     currentPhoneTrust,
                     {
+                      onBound: (names) => (bound = names),
                       voiceSteer: () => claimed.additions?.length ?? 0,
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
@@ -5170,7 +5203,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               )
                 claimed.voiceTools = binding;
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
-              const sent = cued.kind === "prompt" ? cued : undefined;
+              const facts =
+                driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
+                  ? turnSourceFacts(claimed.sessionId, bound, effectiveTrigger)
+                  : undefined;
+              const action =
+                facts && cued.kind === "prompt"
+                  ? {
+                      ...cued,
+                      deviceContext: [cued.deviceContext, facts].filter(Boolean).join("\n\n"),
+                    }
+                  : cued;
+              const sent = action.kind === "prompt" ? action : undefined;
               recordTold(claimed, driverOf(operator.target), [
                 asked
                   ? askedSources(ledger.database, claimed.sessionId, asked.providerSessionId)
@@ -5180,7 +5224,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 currentTrustTier === "owner" ? (background?.sources ?? []) : [],
                 sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
-              result = await operator.dispatch(cued, {
+              result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
                 ...((readSaid || readNews) && {
                   background: (told) => joinLate(readSaid?.(told), readNews?.()),
