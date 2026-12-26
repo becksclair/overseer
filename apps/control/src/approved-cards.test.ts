@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { PluginMcpApproval } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
-import { command } from "./brain-driver-fixture.ts";
+import { command, task } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { Ledger } from "./ledger.ts";
 import { MAX_CARD_BYTES, PluginApprovals } from "./plugin-approvals.ts";
@@ -69,12 +69,15 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
           decision: "require_approval",
           ...how,
         });
-      /** Puts a card up, which the owner approves once `tap` is called. */
-      const ask = async (how: Parameters<typeof request>[0]) => {
+      /** Puts a card up, which the owner answers once `tap` is called. */
+      const ask = async (
+        how: Parameters<typeof request>[0],
+        decision: "approve" | "deny" = "approve",
+      ) => {
         const decided = request(how);
         const card = await until(() => approvals.currentCard(scope));
         const { approvalId } = card;
-        const payload = { approvalId, decision: "approve" as const };
+        const payload = { approvalId, decision };
         const tap = async () => {
           approvals.respond(
             {
@@ -86,7 +89,7 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
             scope,
             false,
           );
-          expect(await decided).toBe(true);
+          expect(await decided).toBe(decision === "approve");
         };
         return { card, tap };
       };
@@ -217,6 +220,32 @@ test.each<[string, Promise<OwnCallOutcome> | undefined, string]>([
   next.approvals.cutOff({ ...at.scope, since: 0, cause: "stop" });
   expect(next.news()?.text).toContain(told);
 });
+
+test.each(["approve", "deny"] as const)(
+  "what came of a card is still told after one of the session's other thread (%s)",
+  async (decision) => {
+    const at = conversation();
+    const work = at.start();
+    await work.send(Promise.resolve("refused"));
+    await until(() => work.approvals.cards(SESSION, 1)[0]?.state === "refused");
+    at.ledger.commitCommand(
+      task(SESSION, at.scope.connectionEpoch, "typed", "Hello"),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { lane: "chat" },
+    );
+    const [, chat] = at.ledger.currentGenerations(SESSION);
+    Object.assign(at.scope, { threadGeneration: chat, taskId: "task-typed", dispatchId: "typed" });
+    const { tap } = await at.start(work.approvals).ask(message(never, "See you."), decision);
+    const told = () => work.news()?.text;
+    expect(told()).toContain("The plugin answered it with an error.");
+    await tap();
+    expect(told()).toContain("The plugin answered it with an error.");
+    expect(work.approvals.cards(SESSION, chat!)).toHaveLength(decision === "approve" ? 1 : 0);
+  },
+);
 
 test("nothing is left of a conversation that was deleted", async () => {
   const at = conversation();

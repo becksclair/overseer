@@ -929,7 +929,6 @@ export class PluginApprovals {
         sendsMessage: withMessage,
         ...(to && { to }),
       };
-      const others = this.cards(session, threadGeneration);
       const since = Date.now();
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
       // What was done before the card went up, the owner knew when they asked for it again.
@@ -985,7 +984,11 @@ export class PluginApprovals {
             if (isOwn && !shown.cutOff) shown.told = { state: result, at: now };
             // Before the call can start, so that a stop from here on cannot lose it.
             this.#save(shown, "add");
-          } else this.#cards.set(session, [...others]);
+          } else
+            this.#cards.set(
+              session,
+              this.#cards.get(session)!.filter((card) => card !== shown),
+            );
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
           refresh();
@@ -1031,7 +1034,14 @@ export class PluginApprovals {
           finish,
         };
         this.#pending.set(session, pending);
-        this.#cards.set(session, [...others, shown]);
+        // Those of the other lane stay as well. What was before a Reset is let go of here.
+        const goesOn = this.ledger.currentGenerations(session);
+        this.#cards.set(session, [
+          ...(this.#cards.get(session) ?? []).filter((card) =>
+            goesOn.includes(card.threadGeneration),
+          ),
+          shown,
+        ]);
         signal.addEventListener("abort", withdraw, { once: true });
         refresh();
         report("waiting");
