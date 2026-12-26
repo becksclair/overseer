@@ -564,6 +564,28 @@ describe("a worker that finishes while the owner is away", () => {
   });
 });
 
+/** Hold her typed answer until the background result has arrived. */
+async function answering(
+  { work, desk, open, posts, items }: Awaited<ReturnType<typeof asked>>,
+  answer: string,
+) {
+  const goOn = work.keepBusy();
+  work.follow([{ says: answer }]);
+  desk.socket.send(task("mac", desk.socket.epoch, "next", "Any news?"));
+  await until(() => work.requests.at(-1)?.text.includes("Any news?"));
+  return async (message: string) => {
+    using clock = stoppedClock();
+    await clock.pass(1);
+    work.follow([writes(message)]);
+    goOn();
+    await clock.until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual([message]);
+    const post = items().find(({ dedupeKey }) => dedupeKey.startsWith("post:"));
+    expect(post).toMatchObject({ priority: "high", state: "unread" });
+    return post!.job!.status;
+  };
+}
+
 describe("an errand that ends while the owner is away", () => {
   const GOAL = "Ask when the glasses are ready";
   /** The shop promised to call back and has not. */
@@ -609,6 +631,34 @@ describe("an errand that ends while the owner is away", () => {
           .map(({ payload }) => (payload as { text: string }).text),
     };
   }
+
+  test.each(["needs_decision", "failed"] as const)(
+    "a typed answer about a missed call cannot settle an errand that is %s",
+    async (status) => {
+      const judged: string[] = [];
+      const job = await missed({
+        judgeJob: async ({ said }) => {
+          judged.push(...said);
+          return { told: true, stands: "done" };
+        },
+      });
+      const resume = await answering(job, "They didn't call back.");
+      await job.ends();
+      if (status === "failed") {
+        const store = job.work.ledger.phoneErrands;
+        store.updateErrand("errand-glasses", { state: "failed", pendingQuestion: null });
+        store.upsertInboxItem({
+          ...job.item()!,
+          summary: "The shop closed before I could try again.",
+        });
+      }
+      const posted = await resume(
+        status === "failed" ? "The shop closed before I could try again." : "Should I try again?",
+      );
+      expect(judged).toEqual([]);
+      expect(posted).toBe(status);
+    },
+  );
 
   test("every commit with a waiting errand also tracks it for restart", async () => {
     const { work, leaves, ends } = await missed();
@@ -1255,6 +1305,43 @@ describe("the owner comes first while she writes", () => {
         expect(lastBlock(turns()[1]!.text)).toContain("It opens at nine.");
         expect(posts()).toEqual(["The bakery opens at nine."]);
       }
+    },
+  );
+
+  test.each(["pending question", "failed worker"] as const)(
+    "a typed answer about a late result cannot settle a job with a %s",
+    async (kind) => {
+      const judged: string[] = [];
+      const question = "Shall I reserve a loaf?";
+      const decision = kind === "pending question";
+      const results: string[] = [];
+      const job = await asked(
+        {
+          judgeJob: async ({ said, result }) => {
+            judged.push(...said);
+            if (said.length) return { told: true, stands: "done" };
+            results.push(result);
+            return { told: false, stands: decision ? "needs_decision" : "done" };
+          },
+        },
+        [],
+      );
+      await job.desk.say(
+        "ask",
+        "Check the bakery",
+        [],
+        [looksUp(decision ? NOTE : "Break off"), { says: decision ? question : "Checking." }],
+      );
+      if (decision) fileReport(job.work.ledger);
+      const resume = await answering(job, decision ? "It opens at nine." : "No luck.");
+      job.finish();
+      await until(() => ended(job.work) === 1);
+      const posted = await resume(
+        decision ? question : "The lookup failed because the worker broke off.",
+      );
+      expect(judged).toEqual([]);
+      if (decision) expect(results).toContain(question + "\n\nThe bakery opens at nine.");
+      expect(posted).toBe(decision ? "needs_decision" : "finished");
     },
   );
 

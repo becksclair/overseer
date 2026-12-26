@@ -61,6 +61,8 @@ export type JobWorkers = {
   /** Oldest first. Workers that were stopped on purpose are left out. */
   finished: ReadonlyArray<{
     at: string;
+    /** The parent can finish successfully even when this worker failed. */
+    failed?: boolean;
     /** When the job itself received this result, if it did. */
     toldAt?: string;
     /** Whether the owner has heard it on a call. */
@@ -89,7 +91,14 @@ const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
  * Accepting the report changes toldAt without changing any of those facts. */
 const stateOf = (finished: JobWorkers["finished"]) =>
   JSON.stringify(
-    finished.map(({ at, text, said, report, sources }) => [at, text, said, report, sources]),
+    finished.map(({ at, failed, text, said, report, sources }) => [
+      at,
+      failed,
+      text,
+      said,
+      report,
+      sources,
+    ]),
   );
 
 type JobAlertsOptions = {
@@ -427,14 +436,18 @@ export class JobAlerts {
           this.#isOpen(row)
         );
       },
-      toldInChat: this.#chatCheck(
-        row,
-        about,
-        hasFailed ? [wholeReply(answer, forVoice), ...updates] : updates,
-        later.at(-1)!.at,
-        terminalSequence,
-        commandId,
-      ),
+      // Hearing a result leaves open a decision or the reason for a failure.
+      ...(status === "finished" &&
+        !later.some(({ failed }) => failed) && {
+          toldInChat: this.#chatCheck(
+            row,
+            about,
+            updates,
+            later.at(-1)!.at,
+            terminalSequence,
+            commandId,
+          ),
+        }),
       forThread: () => {
         const known = this.options.knownReports?.(sessionId);
         const given = later.flatMap(({ report }) =>
@@ -488,7 +501,11 @@ export class JobAlerts {
     if (!tell || this.#isCleared(row)) return settle("alert");
 
     const { summary, title, openItems = [] } = item;
-    const errand = item.errandId ? store.getErrand(item.errandId) : undefined;
+    const errandOf = ({ errandId }: PhoneInboxItem) =>
+      errandId ? store.getErrand(errandId) : undefined;
+    const errand = errandOf(item);
+    const about = errand?.goal ?? title;
+    const status = item.job?.status ?? statusOf(errand);
     const sources = this.options.itemSources?.(item);
     const outcome = [
       errand && title,
@@ -500,9 +517,11 @@ export class JobAlerts {
     const work: EndedWork = {
       id: key,
       sessionId,
-      about: errand?.goal ?? title,
-      toldInChat: this.#chatCheck(row, errand?.goal ?? title, [outcome], item.updatedAt, 0, key),
-      status: item.job?.status ?? statusOf(errand),
+      about,
+      status,
+      ...(status === "finished" && {
+        toldInChat: this.#chatCheck(row, about, [outcome], item.updatedAt, 0, key),
+      }),
       outcome,
       // Nobody recorded what the goal of an errand was written from.
       forCall: errand ? outcome : `${title}: ${outcome}`,
@@ -514,6 +533,7 @@ export class JobAlerts {
           !!current &&
           current.summary === summary &&
           current.title === title &&
+          (current.job?.status ?? statusOf(errandOf(current))) === status &&
           !isTold() &&
           JSON.stringify(this.options.itemSources?.(current)) === JSON.stringify(sources)
         );
