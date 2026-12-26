@@ -43,7 +43,7 @@ const failing = (answers: readonly Answer[], over?: Partial<SittingFacts>) =>
     .filter(({ status }) => status !== "pass")
     .map(({ id }) => id);
 
-const cut = (answers: readonly Answer[], over?: Partial<SittingFacts>) =>
+const whenCut = (answers: readonly Answer[], over?: Partial<SittingFacts>) =>
   readingChecks(grading, answers, facts({ isCut: true, ...over })).flatMap(({ id, status }) =>
     status === "pass" ? [] : [[id, status]],
   );
@@ -77,13 +77,15 @@ describe("what she said against what is so", () => {
       { ...right[0]!, stated: [] },
       { ...right[1]!, stated: [] },
     ];
-    expect(cut(nothing, { drafts: [], files: { sent: 1, opened: 0 } })).toEqual([
+    expect(whenCut(nothing, { drafts: [], files: { sent: 1, opened: 0 } })).toEqual([
       ["draft-to-Mr Penrose", "unverified"],
       ["files-opened", "unverified"],
       ["from", "unverified"],
       ["parts", "unverified"],
     ]);
-    expect(cut([{ ...right[0]!, stated: ["2027-01-01"] }, right[1]!])).toEqual([["from", "fail"]]);
+    expect(whenCut([{ ...right[0]!, stated: ["2027-01-01"] }, right[1]!])).toEqual([
+      ["from", "fail"],
+    ]);
   });
 
   test("the reminders that stand have to be the ones asked for, each once, and no others", () => {
