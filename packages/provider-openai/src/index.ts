@@ -3993,10 +3993,14 @@ export class OpenAiLiveGateway {
     const sources = joinSources(answers.map((answer) => answer.sources));
     const parts = splitText(abouts.join("\n"), APPEND_TOKENS - byteLength(wording("")));
     const last = parts.length - 1;
-    const isSent = parts.every((part, index) =>
-      this.append(call, index === last ? kind : "thinking", undefined, wording(part), sources),
-    );
-    if (isSent) for (const answer of answers) answer.isNoted = true;
+    const note = new Set<string>();
+    const isSent = parts.every((part, index) => {
+      const as = index === last ? kind : "thinking";
+      if (!this.append(call, as, undefined, wording(part), sources)) return false;
+      note.add(appendId(as, call.appends));
+      return true;
+    });
+    if (isSent) for (const answer of answers) Object.assign(answer, { note, isNoted: true });
     return isSent;
   }
 

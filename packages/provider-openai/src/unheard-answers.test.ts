@@ -478,7 +478,7 @@ test("a judge that is too late holds the last word back for one turn at most", a
 
 /** Of what she reads in several parts, all that is quoted. */
 const quoted = (notes: string[]) =>
-  notes.map((note) => /^They may not have heard this from you: “(.*)”$/su.exec(note)?.[1]).join("");
+  notes.map((note) => /heard this from you(?: yet)?: “(.*)”$/su.exec(note)?.[1]).join("");
 
 /** An answer of about 8,000 characters. */
 const manyWords = (name: string) => `${name} sells tulips. ${"They are red. ".repeat(600)}`.trim();
@@ -809,6 +809,38 @@ test("an answer of which Live refused an earlier part is given to her whole once
   expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
 });
 
+test("a note that Live refused in part is no note, and the next one holds all of it again", async () => {
+  const c = await call(() => "awaited");
+  await c.result(inParts, 1_000);
+  c.compact();
+  c.owner(2_000, 3_000, "So?");
+  await turnEnds();
+  expect(quoted(c.notes())).toBe(inParts);
+  const { length } = c.notes();
+  expect(length).toBeGreaterThan(1);
+  c.refuse(c.ids("thinking").at(-length));
+  c.owner(30_000, 31_000, "Well?");
+  await turnEnds();
+  expect(quoted(c.lastNotes())).toBe(inParts);
+  c.owner(40_000, 41_000, "And?");
+  await turnEnds();
+  expect(c.lastNotes()).toHaveLength(length);
+  expect(c.notes()).toHaveLength(length);
+});
+
+test("if only a reminder was refused, the next one is due all the same", async () => {
+  const c = await call(() => "awaited");
+  await c.result(TULIPS, 1_000);
+  for (let turn = 0; turn < 5; turn++) {
+    c.owner(2_000 + turn * 4_000, 3_000 + turn * 4_000, "So?");
+    await turnEnds();
+    if (turn === 0) c.refuse(c.ids("thinking").at(-1));
+  }
+  // Three that reached her, and the refused one.
+  expect(c.notes()).toHaveLength(4);
+  expect(c.lastNotes()).toEqual([]);
+});
+
 test("a part that is refused while the judge is asked still reaches her", async () => {
   const { promise, resolve } = Promise.withResolvers<HeardVerdict>();
   const c = await call(() => promise);
@@ -1083,8 +1115,10 @@ test("a call that reconnects keeps them, and has read nothing of them", async ()
   c.owner(91_000, 92_000, "So?");
   await turnEnds();
   expect(c.notes()).toHaveLength(1);
+  const note = c.ids("thinking").at(-1);
   await c.reconnect(snapshot("So?"));
-  // The clock of the new session starts again.
+  // The clock of the new session starts again, and so do the names of what it is sent.
+  c.refuse(note);
   c.owner(100, 900, "Can you hear me?");
   await turnEnds();
   expect(c.notes()).toEqual([expect.stringContaining(long)]);

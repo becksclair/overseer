@@ -344,6 +344,31 @@ for (const [what, output] of [
     expect(later).toHaveLength(1);
   });
 
+for (const which of ["first", "last"] as const)
+  test(`a long result that she reads silently is with her whole once if Live refuses its ${which} part`, async () => {
+    const long = `${RESULT} ${"He rings twice and waits by the gate. ".repeat(30)}`.trim();
+    const c = await asked();
+    await handedOver();
+    await c.answer({ summary: long });
+    const parts = c.socket.sent.filter(
+      ({ type, content }) =>
+        type === "session.thinking.append" && String(content).includes("already spoken about this"),
+    );
+    expect(parts.length).toBeGreaterThan(1);
+    c.socket.emit({
+      type: "error",
+      event_id: "refused",
+      error: { client_event_id: parts.at(which === "first" ? 0 : -1)!.event_id, message: "No" },
+    });
+    for (let turn = 0; turn < 3; turn++) {
+      c.owner(20_000 + turn * 4_000, 21_000 + turn * 4_000, "And so on.");
+      await turnEnds();
+    }
+    const again = c.silent().filter((text) => text.includes("may not have heard"));
+    expect(again.map((text) => /“([^]*)”/u.exec(text)![1]).join("")).toBe(long);
+    expect(c.spoken()).toEqual([]);
+  });
+
 test("what they talked over is brought back, though she had begun to answer", async () => {
   let now: HeardVerdict = "told";
   const c = await asked({ heard: () => now });

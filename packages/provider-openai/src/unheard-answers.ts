@@ -39,6 +39,8 @@ export type UnheardAnswer = {
   askedIn?: object;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
+  /** The appends of the last note about it. */
+  note?: ReadonlySet<string>;
   /** How often she was told that it is open. */
   notes?: number;
   /** It was brought up in a silence, which is done once. */
@@ -83,6 +85,15 @@ const isReminded = (answer: UnheardAnswer) =>
   Boolean(answer.notes || answer.isRaised || answer.isLeftToHer || answer.isPassing) ||
   isAnswered(answer);
 
+/** What the last note said of it did not reach her whole. */
+function forgetNote(answer: UnheardAnswer): void {
+  delete answer.note;
+  delete answer.isNoted;
+  delete answer.notes;
+  delete answer.isRaised;
+  delete answer.isLeftToHer;
+}
+
 /** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
 function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
   const hers = heard.filter(
@@ -119,11 +130,19 @@ export class UnheardAnswers {
     for (const { unread } of this.#answers.values()) unread?.delete(id);
   }
 
-  /** Live refused all or a part of it, which never reached her. She can still be given it once. */
+  /**
+   * Live refused all or a part of it, which never reached her. She can still be given it once. A
+   * refused note counts for nothing: if she has read the answer itself, only the reminder is due.
+   */
   refused(id: string): void {
     for (const [last, answer] of this.#answers) {
-      if (last !== id && !answer.unread?.has(id)) continue;
+      const isNote = answer.note?.has(id) === true;
+      if (last !== id && !answer.unread?.has(id) && !isNote) continue;
       if (answer.result) answer.result.isUnheard = true;
+      if (isNote) {
+        forgetNote(answer);
+        if (isRead(answer)) continue;
+      }
       answer.isRefused = true;
       this.#giveUp(last, answer);
     }
@@ -235,6 +254,7 @@ export class UnheardAnswers {
   forgetNotes(): void {
     for (const answer of this.#answers.values()) {
       delete answer.unread;
+      delete answer.note;
       delete answer.isNoted;
       delete answer.notes;
     }
