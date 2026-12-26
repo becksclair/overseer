@@ -18,7 +18,13 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { AskedMessages, type OwnerAsked } from "./owner-asked.ts";
+import {
+  actionToJudge,
+  AskedByOwner,
+  type OwnerAsked,
+  type StatedAction,
+  type StatedMessage,
+} from "./owner-asked.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -58,8 +64,14 @@ function chatPlugin() {
     sent: [] as string[],
     /** What the plugin does with a send that arrived. */
     answer: "sent" as "sent" | "error" | "none" | "lateError" | "lostReply",
+    /** What was put into the owner's calendar, or taken out of it. */
+    calendar: [] as string[],
     /** Changes what the draft says once someone looks at it. */
     onShown: undefined as undefined | (() => void),
+  };
+  const changes = (what: string, args: object) => {
+    state.calendar.push(`${what} ${JSON.stringify(args)}`);
+    return json("Done");
   };
   const proof = (id: number) => `${id}:${JSON.stringify(state.drafts[id])}`;
   const build = () => {
@@ -81,6 +93,33 @@ function chatPlugin() {
       "read_messages",
       { inputSchema: {}, annotations: { readOnlyHint: true } },
       async () => json({ messages: state.messages }),
+    );
+    // Like Fastmail's, it can invite guests, so it says that it reaches the outside world.
+    server.registerTool(
+      "create_event",
+      {
+        description: "Add an event to a calendar.",
+        inputSchema: {
+          calendar: z.string(),
+          title: z.string(),
+          start: z.string(),
+          guests: z.array(z.string()).nullish(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      async (args) => changes("add", args),
+    );
+    server.registerTool(
+      "delete_event",
+      {
+        inputSchema: { id: z.string() },
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      },
+      async (args) => changes("delete", args),
+    );
+    // Says nothing about itself.
+    server.registerTool("tag_event", { inputSchema: { id: z.string() } }, (args) =>
+      changes("tag", args),
     );
     server.registerTool(
       "create_draft",
@@ -122,7 +161,7 @@ function chatPlugin() {
       "send_draft",
       {
         inputSchema: { id: z.string(), proof: z.string() },
-        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
         _meta: { [REVIEW]: { tool: "show_draft", arguments: ["id", "proof"], digest: "proof" } },
       },
       async ({ id, proof: given }) => {
@@ -212,6 +251,8 @@ async function owner(
     workerSources: [{ kind: "whatsapp" }] as Sources,
     onPhoneLine: false,
     speechPending: () => false,
+    /** Hears each change of the workers, as what writes to the owner does. */
+    onWorkers: () => {},
     progress: { run: 1, additions: 0 } as RequestProgress,
   };
   const service = toolService((opened): ControlServiceOptions => {
@@ -231,6 +272,7 @@ async function owner(
       permissionTier: "allow_low_risk",
     });
     workers = new BrainSubagentCoordinator({
+      onChanged: () => state.onWorkers(),
       brain: makeFakeBrainFactory(async (_id, prompt, _turn, tools) => {
         state.jobs.push(prompt);
         const reply = await tools!.invoke(
@@ -358,6 +400,11 @@ async function owner(
     answer,
     bind,
     as: (from: From) => (tools = bind(from)),
+    /** What is known of the workers to whoever writes to the owner. */
+    workersNow: () => {
+      const { taskId } = service.scope("owner");
+      return workers.jobWorkers("owner", ledger.currentGenerations("owner"), taskId);
+    },
     shown: () =>
       client.messages.filter(
         ({ type, approval }) => type === "action.approval" && approval?.state === "pending",
@@ -371,6 +418,14 @@ async function owner(
       if (shown) throw new Error(`The job showed a card: ${shown.reason}`);
       return result;
     },
+    /** The next card of a job, which must not end without one. */
+    cardOf: (result: Promise<unknown>) =>
+      Promise.race([
+        card(),
+        result.then((): never => {
+          throw new Error("The job ended without a card");
+        }),
+      ]),
     /** Hands the job over, and declines the card that has to come of it. */
     async refusedOnCard(ownerAsked?: OwnerAsked, name?: string, args?: object) {
       const before = chat.state.sent.length;
@@ -1224,8 +1279,8 @@ const mail = (change: object = {}) =>
     ...change,
   }) as OutgoingMessage;
 
-const asks = (...messages: OwnerAsked["messages"]) =>
-  new AskedMessages(messages, async () => undefined, { of: () => [], add: () => {} });
+const asks = (...messages: StatedMessage[]) =>
+  new AskedByOwner({ messages }, async () => undefined, { of: () => [], add: () => {} });
 
 test.each<[string, object, string | undefined]>([
   ["as asked", {}, undefined],
@@ -1327,7 +1382,7 @@ test.each<[string, boolean]>([
       attachments: [],
     } as unknown as OutgoingMessage,
     "chat",
-  );
+  )!;
   expect(differs === undefined).toBe(isIt);
 });
 
@@ -1442,8 +1497,10 @@ test("withdrawing an unrelated card keeps an unknown send in the next task's his
 test.each(["ilse@example.com", ILSE.phone])(
   "an explicit address %s cannot be learned as a different address",
   (to) => {
-    const at = new AskedMessages(
-      [{ to, text: "Tuesday works.", ...(to.includes("@") && { subject: "Tuesday" }) }],
+    const at = new AskedByOwner(
+      {
+        messages: [{ to, text: "Tuesday works.", ...(to.includes("@") && { subject: "Tuesday" }) }],
+      },
       async () => undefined,
       {
         of: () => [],
@@ -1498,6 +1555,22 @@ test("the worker reports no card while the message is being checked", async () =
   }
   expect(at.shown()).toBe(0);
   expect(at.chat.sent).toHaveLength(1);
+});
+
+test("whoever writes to the owner hears of a card once it is there, and not of a check", async () => {
+  const at = await owner();
+  at.state.givenSources = [{ kind: "whatsapp" }];
+  const heard: boolean[] = [];
+  at.state.whileJudging = () => {
+    heard.push(at.workersNow().onCard);
+    at.state.onWorkers = () => heard.push(at.workersNow().onCard);
+  };
+  at.state.verdict = "confirm";
+  const sending = at.handOver(asked());
+  const { approvalId } = await at.cardOf(sending);
+  expect(heard).toEqual([false, true]);
+  at.answer(approvalId, "deny");
+  await sending;
 });
 
 test("an older device that cannot show the association approves only one send", async () => {
@@ -2172,4 +2245,343 @@ test("identical names in a listing cannot fall back to a number chosen by the wo
   expect(card.reason).toContain("More than one person");
   expect(card.args.message.recipient.number).toBe(ILSE.phone);
   expect(at.state.judged).toEqual([]);
+});
+
+const EVENT = { title: "Dentist", start: "2026-12-29T10:00:00" };
+const event = (change: Partial<StatedAction> = {}): OwnerAsked => ({
+  actions: [
+    {
+      plugin: "chat",
+      tool: "create_event",
+      arguments: EVENT,
+      worker_fills: ["calendar"],
+      destroys: false,
+      pays: false,
+      reaches_others: false,
+      ...change,
+    },
+  ],
+});
+const calls = (tool: string, args: object) => `await tools.chat.${tool}(${JSON.stringify(args)});`;
+const adds = (change: object = {}) =>
+  calls("create_event", { calendar: "own", ...EVENT, ...change });
+const ADDED = `add ${JSON.stringify({ calendar: "own", ...EVENT })}`;
+
+test("an entry in the owner's own calendar needs no card, but the same one again does", async () => {
+  const at = await owner("Put the dentist into my calendar, Tuesday at ten");
+  at.state.script = `${adds()} ${adds({ calendar: "work" })}`;
+  const result = await at.goes(event());
+  expect(at.chat.calendar).toEqual([ADDED, ADDED.replace("own", "work")]);
+  expect(at.state.jobs[0]).toContain('"you_fill_in":["calendar"]');
+  expect(at.state.replies[0].ownerApprovals).toMatchObject([
+    { tool: "create_event", answer: expect.stringContaining("exactly this action themselves") },
+    { tool: "create_event" },
+  ]);
+  expect(JSON.stringify(result)).toContain("so it needed no card");
+
+  expect(at.shown()).toBe(0);
+  // Thanks, or a worker that starts over, must not put it in twice.
+  at.state.script = adds();
+  expect((await at.refusedOnCard(event())).reason).toContain(
+    "Check whether you want this done again. The same has been done before.",
+  );
+  expect(at.chat.calendar).toHaveLength(2);
+});
+
+test("without the statement it asks each time, as before", async () => {
+  const at = await owner();
+  at.state.script = adds();
+  expect((await at.refusedOnCard()).reason).not.toContain("You asked for this");
+  expect((await at.refusedOnCard(asked())).reason).not.toContain("You asked for this");
+  expect(at.chat.calendar).toEqual([]);
+});
+
+test.each<[string, Partial<StatedAction>, object, string]>([
+  // A page or mail that the worker read can have asked for this one.
+  ["a guest whom nobody named", {}, { guests: ["oskar@example.com"] }, '"guests" is not what you'],
+  ["another title", {}, { title: "Dentist, call Oskar" }, '"title" is not what you'],
+  ["a missing argument", { arguments: { ...EVENT, guests: [] } }, {}, '"guests" is missing'],
+  ["one that Kate says reaches others", { reaches_others: true }, {}, "reach other people"],
+  ["one that Kate says costs money", { pays: true }, {}, "cost money"],
+  ["one that Kate says destroys something", { destroys: true }, {}, "take something away"],
+])("%s brings up the card", async (_case, stated, call, reason) => {
+  const at = await owner();
+  at.state.script = adds(call);
+  expect((await at.refusedOnCard(event(stated))).reason).toContain(reason);
+  expect(at.chat.calendar).toEqual([]);
+});
+
+test("an argument that is left empty is no difference", async () => {
+  const at = await owner();
+  at.state.script = adds({ guests: null });
+  await at.goes(event());
+  expect(at.chat.calendar).toHaveLength(1);
+});
+
+test("a tool that says it destroys something always asks, and one that says nothing goes by the statement", async () => {
+  const at = await owner();
+  const stated = { arguments: { id: "1" }, worker_fills: [] };
+  at.state.script = calls("delete_event", { id: "1" });
+  expect((await at.refusedOnCard(event({ tool: "delete_event", ...stated }))).reason).toContain(
+    "The plugin says that it can take something away for good.",
+  );
+  at.state.script = calls("tag_event", { id: "1" });
+  expect((await at.refusedOnCard(event(stated))).reason).not.toContain("You asked for this");
+
+  const tagged = await owner();
+  tagged.state.script = calls("tag_event", { id: "1" });
+  await tagged.goes(event({ tool: "tag_event", ...stated }));
+  expect(tagged.chat.calendar).toEqual(['tag {"id":"1"}']);
+});
+
+test("a message never goes as an action", async () => {
+  const at = await owner();
+  at.state.verdict = "confirm";
+  const fills = ["id", "proof"];
+  const { reason } = await at.refusedOnCard(
+    event({ tool: "send_draft", arguments: {}, worker_fills: fills }),
+  );
+  expect(reason).not.toContain("You asked for this");
+  expect(at.state.judged).toMatchObject([{ tool: "send_message" }]);
+});
+
+test("an action holds as it was stated before anything was read, and else asks", async () => {
+  const at = await owner("Put the date from Ilse's message into my calendar");
+  const later = { arguments: { title: "Dentist" }, worker_fills: ["calendar", "start"] };
+  at.state.script = `await tools.chat.read_messages({}); ${adds()}`;
+  await at.goes(event(later));
+  // The worker's result is there now, and it can have asked for another one.
+  at.state.script = adds({ title: "Call Oskar" });
+  const other = event({ ...later, arguments: { title: "Call Oskar" } });
+  at.state.verdict = "confirm";
+  expect((await at.refusedOnCard(other)).reason).toContain("something before that is not from you");
+  expect(at.state.judged).toHaveLength(1);
+  at.state.script = adds({ calendar: "work" });
+  await at.goes(event(later));
+  expect(at.chat.calendar).toHaveLength(2);
+  expect(at.state.judged).toHaveLength(1);
+});
+
+test("an action stated after something was read is checked as it would really be made", async () => {
+  const words = "Read Ilse's mail and put the dentist into my calendar, Tuesday at ten";
+  const mailRead = async () => {
+    const at = await owner(words);
+    at.state.givenSources = [{ kind: "mail" }];
+    at.state.script = adds();
+    return at;
+  };
+  const at = await mailRead();
+  await at.goes(event());
+  expect(at.chat.calendar).toEqual([ADDED]);
+  expect(at.state.judged).toMatchObject([
+    {
+      instruction: words,
+      tool: "plugin_action",
+      arguments: {
+        plugin: "chat",
+        tool: "create_event",
+        // What the worker filled in too, since that can be anything.
+        arguments: { calendar: "own", ...EVENT },
+        looked_up: ["calendar"],
+        times: { start: "Tuesday, December 29, 2026 at 10:00 AM" },
+      },
+    },
+  ]);
+
+  for (const verdict of ["confirm", undefined] as const) {
+    const inDoubt = await mailRead();
+    inDoubt.state.verdict = verdict;
+    await inDoubt.refusedOnCard(event());
+    expect(inDoubt.chat.calendar).toEqual([]);
+  }
+
+  // What asks anyway is nobody else's to see.
+  const destroys = await mailRead();
+  await destroys.refusedOnCard(event({ destroys: true }));
+  expect(destroys.state.judged).toEqual([]);
+});
+
+test("the check reads the dates of a call in the owner's own time", () => {
+  const at = { now: Date.parse("2026-12-26T23:30:00Z"), timeZone: "Europe/Madrid" };
+  const args = {
+    when: { dateTime: "2026-12-29T10:00:00" },
+    until: "2026-12-29T10:00:00Z",
+    day: "2026-12-29",
+    title: "2026",
+    code: "2026-13-45",
+  };
+  const stated = { plugin: "chat", tool: "create_event", worker_fills: ["day", "room"] };
+  expect(actionToJudge(stated, args, at)).toEqual({
+    plugin: "chat",
+    tool: "create_event",
+    arguments: args,
+    looked_up: ["day"],
+    now: "Sunday, December 27, 2026 at 12:30 AM",
+    times: {
+      "when.dateTime": "Tuesday, December 29, 2026 at 10:00 AM",
+      until: "Tuesday, December 29, 2026 at 11:00 AM",
+      day: "Tuesday, December 29, 2026",
+    },
+  });
+});
+
+test("an action stated for another plugin counts for nothing here", async () => {
+  const at = await owner();
+  at.state.script = adds();
+  const { reason } = await at.refusedOnCard(event({ plugin: "calendar" }));
+  expect(reason).not.toContain("You asked for this");
+});
+
+test("the owner's no to an action holds for the request, however it is stated then", async () => {
+  const at = await owner();
+  at.state.script = adds({ guests: ["oskar@example.com"] });
+  await at.refusedOnCard(event());
+  at.state.script = adds();
+  expect((await at.refusedOnCard(event())).reason).toContain("You said no to this before");
+
+  // The same call under another statement is still the one that they declined.
+  const again = await owner();
+  again.state.script = adds();
+  await again.refusedOnCard();
+  expect((await again.refusedOnCard(event())).reason).toContain("You said no to this before");
+  expect(again.chat.calendar).toEqual([]);
+});
+
+test.each<[string, "done" | "unknown" | "refused", string, number, boolean]>([
+  // One that failed can have got through all the same.
+  ["after an unknown outcome", "unknown", "later", 60, false],
+  ["after an error", "refused", "later", 60, false],
+  ["in the same request", "done", "same", 60, false],
+  ["shortly after it", "done", "later", 1, false],
+  ["much later", "done", "later", 60, true],
+])("the same action again %s", async (_case, cameTo, taskId, minutes, goes) => {
+  const at = await owner();
+  const approvals = new PluginApprovals(at.ledger);
+  cleanups.push(
+    () => approvals.close(),
+    () => void setSystemTime(),
+  );
+  const checked: (number | undefined)[] = [];
+  let cards = 0;
+  const scope = at.service.scope("owner");
+  const adding = (ofTask: string) =>
+    approvals.bind(
+      { ...scope, taskId: ofTask },
+      () => true,
+      () => (cards++, "no_screen"),
+      () => {},
+      {
+        ownerAsks: () => async (_asked, _signal, after) => {
+          checked.push(after);
+          return () => true;
+        },
+      },
+    ).forThisRun!(event())({
+      plugin: "chat",
+      server: "chat",
+      tool: { name: "create_event", inputSchema: {} },
+      arguments: { calendar: "own", ...EVENT },
+      permissionTier: "allow_low_risk",
+      decision: "require_approval",
+      outcome: Promise.resolve(cameTo),
+    });
+  const first = Date.now();
+  setSystemTime(first);
+  expect(await adding("same")).toBe(true);
+  await Promise.resolve();
+  setSystemTime(first + minutes * 60_000);
+  expect(await adding(taskId)).toBe(goes);
+  expect(cards).toBe(goes ? 0 : 1);
+  // What they said before it was done does not ask for it again.
+  expect(checked).toEqual(goes ? [undefined, first] : [undefined]);
+});
+
+test("an action of a plugin that the owner has set to ask every time does so", async () => {
+  const at = await owner();
+  at.ledger.plugins.setPermissionTier("chat", "ask");
+  at.state.script = adds();
+  expect((await at.refusedOnCard(event())).reason).not.toContain("You asked for this");
+});
+
+test("she can look up what asks on a card, with its arguments", async () => {
+  const at = await owner();
+  const list = async (args: object) =>
+    ((await at.bind().invoke("list_plugins", args, { toolCallId: "1" })) as any).data.actions;
+  expect(await list({})).toBeUndefined();
+  const [{ tools }] = await list({ actions_of: ["chat"] });
+  // One that destroys something asks whatever she says, and a message has a statement of its own.
+  expect(tools.map(({ name }: { name: string }) => name)).toEqual(["create_event", "tag_event"]);
+  expect(Object.keys(tools[0].inputSchema.properties)).toContain("guests");
+  expect(await list({ actions_of: ["nothing"] })).toEqual([]);
+
+  at.ledger.plugins.setPermissionTier("chat", "ask");
+  expect(await list({ actions_of: ["chat"] })).toMatchObject([
+    { note: expect.stringContaining("asks every time") },
+  ]);
+});
+
+test("what the owner says on the call after an action was stated is checked with it", async () => {
+  const words = "Put the dentist into my calendar, Tuesday at ten";
+  const change = "No, leave it, I'll call them first.";
+  const at = await onCall(words);
+  at.state.script = adds();
+  at.say(change);
+  await at.goes(event());
+  expect(at.state.judged).toMatchObject([
+    { instruction: `${words}\n${change}`, tool: "plugin_action" },
+  ]);
+
+  const stopped = await onCall(words);
+  stopped.state.givenSources = [{ kind: "mail" }];
+  stopped.state.script = adds();
+  stopped.state.whileJudging = () => {
+    if (stopped.state.judged.length > 1) return;
+    stopped.say(change);
+    stopped.state.verdict = "confirm";
+  };
+  expect((await stopped.refusedOnCard(event())).reason).toContain("added something since");
+  expect(stopped.state.judged).toHaveLength(2);
+  expect(stopped.chat.calendar).toEqual([]);
+});
+
+test.each(["approve", "deny"] as const)(
+  "a stop right before the call puts an action on one card, and %s decides",
+  async (decision) => {
+    const at = await owner("Put the dentist into my calendar, Tuesday at ten");
+    at.state.script = adds();
+    let isStopped = false;
+    at.state.speechPending = () => {
+      if (
+        !isStopped &&
+        at.ledger.database.query("SELECT 1 FROM approved_cards WHERE is_asked = 1").get()
+      ) {
+        isStopped = true;
+        typeAgain(at.ledger, "No, wait", true);
+      }
+      return false;
+    };
+    const adding = at.handOver(event());
+    const card = await at.cardOf(adding);
+    expect(card.reason).toContain("added something since");
+    expect(at.chat.calendar).toEqual([]);
+    at.answer(card.approvalId, decision);
+    await adding;
+    expect(at.chat.calendar).toEqual(decision === "approve" ? [ADDED] : []);
+    expect(at.shown()).toBe(1);
+  },
+);
+
+test("the same action does not go beside its open card", async () => {
+  const at = await owner();
+  at.state.script = adds();
+  const first = at.handOver();
+  const card = await at.card();
+  try {
+    await at.handOver(event());
+    expect(at.chat.calendar).toEqual([]);
+  } finally {
+    at.answer(card.approvalId, "deny");
+    await first;
+  }
+  expect(at.chat.calendar).toEqual([]);
 });

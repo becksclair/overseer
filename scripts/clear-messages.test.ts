@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { AskedMessages } from "../apps/control/src/owner-asked.ts";
+import { AskedByOwner } from "../apps/control/src/owner-asked.ts";
 import { outgoingMessageSchema } from "../packages/protocol/src/index.ts";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { clearMessages } from "./clear-messages.ts";
@@ -36,10 +36,14 @@ async function shownToBeFor(name: string, chatId: string, chats = scene.day.chat
       });
       return (await answer.json()).result;
     };
-    const asked = new AskedMessages([{ to: name, text: TEXT }], async () => undefined, {
-      of: () => [],
-      add: () => {},
-    });
+    const asked = new AskedByOwner(
+      { messages: [{ to: name, text: TEXT }] },
+      async () => undefined,
+      {
+        of: () => [],
+        add: () => {},
+      },
+    );
     const listed = await call("list_chats", {});
     asked.saw(whatsappPlugin, "list_chats", {}, listed.structuredContent);
     const { proposal_id, proof } = (await call("prepare_draft", { chat_id: chatId, text: TEXT }))

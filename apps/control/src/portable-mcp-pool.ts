@@ -27,7 +27,7 @@ import {
   sendReviewOf,
   type ReviewedFiles,
 } from "./message-review.ts";
-import type { AskedMessages, OwnerAsked } from "./owner-asked.ts";
+import type { AskedByOwner, OwnerAsked } from "./owner-asked.ts";
 import {
   containsOnePasswordReference,
   OnePasswordError,
@@ -379,9 +379,9 @@ export type OwnerAnswer = {
   approvalId?: string;
   to?: string;
   says: string;
-  /** They were not asked: it is exactly the message that they had asked for. */
+  /** They were not asked: it is exactly what they had asked for. */
   isAsked?: true;
-  /** Why they had to be asked although the job said that they had asked for the message. */
+  /** Why they had to be asked although the job said that they had asked for it. */
   doubt?: string;
 };
 
@@ -450,8 +450,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   forThisRun?: ((asked?: OwnerAsked) => PortableMcpCallAuthorization) | undefined;
   /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */
   takesAsked?: boolean | undefined;
-  /** The messages that the owner asked for in the job that this is for. */
-  askedMessages?: (() => AskedMessages | undefined) | undefined;
+  /** What the owner asked for in the job that this is for. */
+  askedByOwner?: (() => AskedByOwner | undefined) | undefined;
 };
 
 export type PortableMcpCallOutcome = {
@@ -1220,7 +1220,8 @@ export class PortableMcpPool {
     input: unknown,
     options: NonNullable<Parameters<PortableMcpPool["callTool"]>[3]>,
     again = false,
-    requestChanged = false,
+    /** What the owner's request had allowed before they changed it, and a card now has to. */
+    requestChanged?: "message" | "action",
   ): Promise<PortableMcpCallOutcome> {
     const parsedArgs = argsSchema.safeParse(input ?? {});
     if (!parsedArgs.success) throw new PortableMcpError("MCP arguments must be a JSON object.");
@@ -1334,7 +1335,7 @@ export class PortableMcpPool {
             permissionTier: installation.permissionTier,
             decision,
             ...(isCardForFollowUp && { isCardForFollowUp }),
-            ...(requestChanged && { requestChanged }),
+            ...(requestChanged && { requestChanged: true }),
             ...card.reviewed,
             ...(card.details && { details: card.details }),
             ...(card.subject && { subject: card.subject }),
@@ -1378,7 +1379,7 @@ export class PortableMcpPool {
 
     /** For a call that was held back. An approval is good for one try. */
     const notRun = (reason: string) =>
-      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? ` Nothing was sent or done. ${isAsked ? "The owner had asked for it and does not know yet that it came to nothing. Another try needs their answer on a card." : "The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card."}` : ""}`;
+      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? ` Nothing was sent or done. ${isAsked ? `The owner had asked for it and does not know yet that it came to nothing.${card.reviewed ? " Another try needs their answer on a card." : ""}` : "The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card."}` : ""}`;
     /** Throws unless the owner still allows this plugin, over the connection the call would use. */
     const stillEnabled = async () => {
       const latestGrant = this.#grants.get(id);
@@ -1458,12 +1459,13 @@ export class PortableMcpPool {
     }
 
     // A reconnect or a slow check of the connection can outlast the owner's instruction.
-    if (requestChanged && (isAsked || !card.reviewed))
+    if (requestChanged && (isAsked || (requestChanged === "message" && !card.reviewed)))
       throw new PortableMcpError(notRun("The owner's request changed before sending."));
     if (stillAsked && !stillAsked()) {
       // The old permission cannot be used. Read the draft again and ask on a card, once.
       ended.resolve("not_run");
-      return this.#callTool(id, toolName, input, options, true, true);
+      const changed = card.reviewed ? "message" : "action";
+      return this.#callTool(id, toolName, input, options, true, changed);
     }
 
     // Once the owner has approved a message, stopping halfway would only hide whether it went out.

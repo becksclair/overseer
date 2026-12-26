@@ -23,7 +23,7 @@ import { quotedLabel } from "./prompts/en.ts";
 import { type MessageOnCard, messageOnCard } from "./message-on-card.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import {
-  AskedMessages,
+  AskedByOwner,
   contentKey,
   deliveredText,
   recipientKeys,
@@ -46,6 +46,8 @@ import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 export const pluginApprovalPrefix = "daemon:plugin:";
 
 const APPROVAL_TTL_MS = 2 * 60_000;
+/** The same action again within this time is more likely done twice than asked for twice. */
+const REPEAT_MS = 10 * 60_000;
 /** A message, or a long action, takes longer to read. */
 const LONG_APPROVAL_TTL_MS = 10 * 60_000;
 /** A phone closes its connection on a frame over 256 KiB, and a card is most of one. */
@@ -109,7 +111,7 @@ export type PluginApprovalChange = {
   sendsMessage: boolean;
   /** Whom the message is for, in the plugin's words. */
   to?: string;
-  /** No card was shown, because the owner had asked for exactly this message. */
+  /** No card was shown, because the owner had asked for exactly this. */
   isAsked?: true;
   /** Only while the card waits. It is not kept with what became of the card. */
   message?: MessageOnCard;
@@ -280,7 +282,7 @@ export function ownerCardBrief(card: OwnerCard): string {
   if (isAsked) {
     const became =
       state === "not_run"
-        ? "It came to nothing before it reached the plugin. Another try needs their answer on a card."
+        ? `It came to nothing before it reached the plugin.${card.sendsMessage ? " Another try needs their answer on a card." : ""}`
         : state === "done" && cutOff
           ? ANSWERED
           : BECAME[state];
@@ -359,6 +361,8 @@ type Acted = {
   tool: string;
   matches: readonly string[];
   state: "approved" | "declined" | AllowedCallOutcome;
+  /** The action that she had stated for it, if she had. */
+  asked?: string;
 };
 
 /**
@@ -837,20 +841,20 @@ export class PluginApprovals {
     /** The calls of this request that may have done something, or that the owner declined. */
     acted = new RequestRecord<Acted>(options.progress),
     /** What the owner asked for in the job of the worker that this is for. */
-    asked?: AskedMessages,
+    asked?: AskedByOwner,
   ): PortableMcpCallAuthorization {
-    const madeEarlier = ({ plugin, server, tool }: ToolOfServer) =>
-      tool.annotations?.readOnlyHint === true
+    const isOf =
+      ({ plugin, server, tool }: ToolOfServer) =>
+      (what: Acted) =>
+        what.plugin === plugin && what.server === server && what.tool === tool.name;
+    const madeEarlier = (call: ToolOfServer) =>
+      call.tool.annotations?.readOnlyHint === true
         ? []
         : acted
             .earlier()
             .filter(
               ({ what }) =>
-                what.plugin === plugin &&
-                what.server === server &&
-                what.tool === tool.name &&
-                what.state !== "not_run" &&
-                what.state !== "refused",
+                isOf(call)(what) && what.state !== "not_run" && what.state !== "refused",
             );
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
@@ -888,9 +892,14 @@ export class PluginApprovals {
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const to = message && recipients(message);
       const matches = matchesOf(subject, message, toolArgs);
+      const asksFor = {
+        plugin: shownLine(plugin, "plugin"),
+        tool: shownLine(tool.name, "tool"),
+        matches,
+      };
       // A new task, a renamed contact or another send tool does not undo a delivery.
       // A saved draft ID alone is insufficient: the owner may have changed the text.
-      const deliveries = message ? matches.slice(subject ? 1 : 0) : [];
+      const deliveries = message && subject ? matches.slice(1) : matches;
       const addresses = message ? recipientKeys(message).map(fingerprint) : [];
       type Delivery = OwnerCard | "possible" | undefined;
       const earlierDelivery = (cards: readonly OwnerCard[]): Delivery => {
@@ -899,7 +908,8 @@ export class PluginApprovals {
         // Approval order matters. Only a later retry that the owner approved and that
         // succeeded settles an error or unknown outcome for the same address and text.
         for (const card of cards) {
-          if (!card.sendsMessage || !shareOne(card.matches, deliveries)) continue;
+          const isAlike = message ? card.sendsMessage : isSame(card, asksFor);
+          if (!isAlike || !shareOne(card.matches, deliveries)) continue;
           if (card.state === "approved") return "possible";
           if (isUnclear(card) || card.state === "refused") {
             // The final fingerprint includes the display name. Rely on it only on an
@@ -935,8 +945,14 @@ export class PluginApprovals {
       // Without a statement, check different words only against a fresh request
       // since the last delivery to this person.
       const beforeRequest = (cards: readonly OwnerCard[]): OwnerCard | "card" | undefined => {
-        if (earlierDelivery(cards)) return "card";
-        if (!asked?.fromDraft) return;
+        const earlier = earlierDelivery(cards);
+        if (earlier === "possible" || (message && earlier)) return "card";
+        // An action can be asked for anew, but not by the words that it was already done for.
+        if (earlier) {
+          const isRecent = Date.now() - earlier.since < REPEAT_MS;
+          return isRecent || earlier.taskId === scope.taskId ? "card" : earlier;
+        }
+        if (!message || !asked?.fromDraft) return;
         if (uncertainAddress(cards)) return "card";
         let latest: OwnerCard | undefined;
         for (const card of cards) {
@@ -949,11 +965,13 @@ export class PluginApprovals {
       const record = (state: "approved" | "declined") => {
         if (tool.annotations?.readOnlyHint === true) return;
         const call: Acted = { plugin, server, tool: tool.name, matches: own, state };
+        if (action) call.asked = statementKey(action.asked);
         acted.add(call);
         if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
       let doubt: string | undefined;
       const stated = message && asked?.match(message, plugin);
+      const action = message ? undefined : asked?.matchAction(plugin, tool.name, toolArgs);
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
       let settlesRecipient = false;
       const settle = (outcome: PluginApprovalOutcome, approvalId?: string, isAsked?: true) => {
@@ -969,7 +987,7 @@ export class PluginApprovals {
             ...(isAsked && { isAsked }),
             ...(doubt && { doubt }),
             says: isAsked
-              ? `The owner had asked for exactly this message${to ? ` to ${quotedLabel(to)}` : ""} themselves, so they were shown no card.`
+              ? `The owner had asked for exactly this ${withMessage ? `message${to ? ` to ${quotedLabel(to)}` : ""}` : "action"} themselves, so they were shown no card.`
               : outcome !== "approved"
                 ? refusals[outcome]
                 : withMessage
@@ -999,11 +1017,6 @@ export class PluginApprovals {
         );
         return false;
       }
-      const asksFor = {
-        plugin: shownLine(plugin, "plugin"),
-        tool: shownLine(tool.name, "tool"),
-        matches,
-      };
       if (decision === "allow") {
         if (tool.annotations?.readOnlyHint !== true && this.#waiting(session, asksFor, message))
           return settle("busy");
@@ -1028,26 +1041,28 @@ export class PluginApprovals {
       if (requestChanged) doubt = "You have added something since.";
       else if (
         permissionTier !== "ask" &&
-        message &&
         asked &&
-        stated &&
+        (stated || action) &&
         !same &&
         !acted.isOwnerSilent
       ) {
         let stillCurrent: (() => boolean) | undefined;
-        doubt = stated.differs;
+        doubt = stated ? stated.differs : action!.differs;
+        if (action && tool.annotations?.destructiveHint === true)
+          doubt ??= "The plugin says that it can take something away for good.";
         const previous = beforeRequest(this.#everywhere(session));
         const confirmed = previous === "card" ? undefined : previous;
-        if (asked.fromDraft && author?.sources === "kept-out")
+        if (stated && asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
-        if (stated.asked && (!doubt || stated.unproven) && previous !== "card") {
+        const proposed = stated ? stated.asked : { action: action!.asked, args: toolArgs };
+        if (proposed && (!doubt || stated?.unproven) && previous !== "card") {
           const other = await asked
-            .doubt(stated.asked, signal, confirmed?.since)
+            .doubt(proposed, signal, confirmed?.since)
             .catch(() => "Nobody could check that you asked for it.");
           if (typeof other === "function") stillCurrent = other;
           if (typeof other === "string") doubt ??= other;
           else if (stillCurrent && !stillCurrent()) doubt = "You have added something since.";
-          else settlesRecipient = !!stated.unproven;
+          else settlesRecipient = !!stated?.unproven;
         }
         // The owner's words do not outlast the request that they started.
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
@@ -1061,22 +1076,40 @@ export class PluginApprovals {
               (earlier !== confirmed || !stillCurrent || confirmed?.taskId === scope.taskId)) ||
             mayBeDone(asksFor, tries)
           )
-            doubt = options.spanish
-              ? "Comprueba si quieres volver a enviarlo."
-              : "Check whether you want to send this again.";
+            doubt = action
+              ? "Check whether you want this done again."
+              : options.spanish
+                ? "Comprueba si quieres volver a enviarlo."
+                : "Check whether you want to send this again.";
         }
-        if (!doubt)
-          doubt = this.#claim(scope, message, stated.asked, true, callOutcome, asked.fromDraft);
+        // Their no holds for the call and for what was stated, whatever changes about the other.
+        const isDeclined = (what: Acted) =>
+          what.state === "declined" &&
+          isOf({ plugin, server, tool })(what) &&
+          (what.asked === statementKey(action!.asked) || shareOne(what.matches, own));
+        if (!doubt && action && acted.some(isDeclined))
+          doubt = "You said no to this before, in the same request.";
+        if (!doubt && message)
+          doubt = this.#claim(scope, message, stated!.asked, true, callOutcome, asked.fromDraft);
         if (!doubt) {
           const now = Date.now();
           this.#approvedAt = Math.max(now, this.#approvedAt + 1);
           const change = { ...about, isAsked: true } as const;
           const times = { at: this.#approvedAt, since: now };
-          const sent: OwnerCard = { ...change, matches, addresses, ...times, state: "approved" };
+          const sent: OwnerCard = {
+            ...change,
+            matches,
+            ...(message && { addresses }),
+            ...times,
+            state: "approved",
+          };
           this.#addCard(sent);
           this.#save(sent, "add");
           this.#reviewWaiting();
-          this.#follow(sent, callOutcome, (state) => this.#report({ ...change, state }));
+          this.#follow(sent, callOutcome, (state) => {
+            // The worker reports an action that was done.
+            if (message || cameToNothing(state)) this.#report({ ...change, state });
+          });
           goesAsAsked?.(stillCurrent);
           return settle("approved", approvalId, true);
         }
@@ -1137,7 +1170,10 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
-      if (doubt) candidate.reason = doubt;
+      if (doubt)
+        candidate.reason = message
+          ? doubt
+          : `${candidate.reason} You asked for this, but it needs your look: ${doubt}`;
       if (settlesRecipient && stated?.asked) {
         const name = quotedLabel(stated.asked.to);
         if (options.spanish) {
@@ -1154,11 +1190,13 @@ export class PluginApprovals {
           ? options.spanish
             ? `${candidate.reason} ${done ? "Este mensaje ya se envió." : "Puede que este mensaje ya se haya enviado."}`
             : `${candidate.reason} This message ${done ? "has already been sent" : "may already have been sent"} to this person.`
-          : same
-            ? candidate.reason
-            : message && options.spanish
-              ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
-              : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
+          : action
+            ? `${candidate.reason} The same ${done ? "has been done" : "may have been done"} before.`
+            : same
+              ? candidate.reason
+              : message && options.spanish
+                ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
+                : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
       });
       // A different message needs a warning in the reason alone. The repeat flag tells
       // the app to say that this very message may already have been sent.
@@ -1199,7 +1237,7 @@ export class PluginApprovals {
       const says = { ...shown, matches: matches.slice(-1) };
       const version = () => {
         const tries = this.#before(shown);
-        const sameText = stated && earlierDelivery(tries);
+        const sameText = (stated || action) && earlierDelivery(tries);
         if (sameText === "possible") return repeat;
         const otherInDoubt = message && uncertainAddress(tries);
         const isDoneSince = tries.some(
@@ -1318,7 +1356,7 @@ export class PluginApprovals {
     };
     return Object.assign(authorize, {
       takesAsked: options.ownerAsks !== undefined,
-      askedMessages: () => asked,
+      askedByOwner: () => asked,
       forThisRun: (stated?: OwnerAsked) =>
         this.bind(
           scope,
@@ -1328,9 +1366,9 @@ export class PluginApprovals {
           options,
           acted.forThisRun(),
           options.ownerAsks &&
-            new AskedMessages(
-              stated?.messages ?? [],
-              options.ownerAsks(stated ?? { messages: [] }),
+            new AskedByOwner(
+              stated ?? {},
+              options.ownerAsks(stated ?? {}),
               this.ledger.plugins.knownRecipients,
             ),
         ),

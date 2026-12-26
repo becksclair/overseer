@@ -154,6 +154,7 @@ import {
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
 import {
+  actionToJudge,
   needsNameCheck,
   ownerGaveFullName,
   statementKey,
@@ -7961,16 +7962,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * they had added to the request by then. What is read later cannot have put it there.
        */
       const statedFirst = new Map<string, number | undefined>();
-      const ownerAsks = ({ messages }: OwnerAsked): AskedDoubt => {
+      const ownerAsks = (asked: OwnerAsked): AskedDoubt => {
         const { additions } = progress?.() ?? {};
+        const { messages = [] } = asked;
         const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
         if (!mayQuoteOthers() && areOnly(carried, OWNERS_OWN))
-          for (const message of messages) statedFirst.set(statementKey(message), additions);
+          for (const stated of [...messages, ...(asked.actions ?? [])])
+            statedFirst.set(statementKey(stated), additions);
         const clean = new Set(
           [...statedFirst].flatMap(([key, then]) => (then === additions ? [key] : [])),
         );
-        return async (message, signal, after) => {
-          const { to, text, subject, listedAs } = message;
+        return async (proposed, signal, after) => {
+          const isAction = "action" in proposed;
+          const stated = isAction ? proposed.action : proposed;
+          const isStated = isAction || messages.length > 0;
+          const namesInFull = !isAction && needsNameCheck(proposed.to);
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
@@ -7990,35 +7996,42 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const hasAdded = words.additions !== additions || words.hasNewSpeech;
             if (!allowVoicePlugins && words.additions && !words.hasNewSpeech) return changed;
             if (
-              messages.length &&
+              isStated &&
               after === undefined &&
               !attempt &&
               !hasAdded &&
-              !needsNameCheck(to) &&
-              clean.has(statementKey(message))
+              !namesInFull &&
+              clean.has(statementKey(stated))
             )
               return stillCurrent;
-            if (needsNameCheck(to) && !ownerGaveFullName(to, words.instruction))
+            if (!isAction && namesInFull && !ownerGaveFullName(proposed.to, words.instruction))
               return "I couldn't confirm the full name from your request.";
             const verdict = await options.judgeAskedMessage?.({
               instruction: words.instruction,
-              tool: "send_message",
-              arguments: JSON.stringify({
-                recipient: to,
-                ...(listedAs && { listedAs }),
-                ...(after !== undefined && { previousDelivery: true }),
-                text,
-                ...(subject && { subject }),
-              }),
+              tool: isAction ? "plugin_action" : "send_message",
+              arguments: JSON.stringify(
+                isAction
+                  ? actionToJudge(proposed.action, proposed.args, {
+                      now: Date.now(),
+                      timeZone: ownerClock.timeZone,
+                    })
+                  : {
+                      recipient: proposed.to,
+                      ...(proposed.listedAs && { listedAs: proposed.listedAs }),
+                      ...(after !== undefined && { previousDelivery: true }),
+                      text: proposed.text,
+                      ...(proposed.subject && { subject: proposed.subject }),
+                    },
+              ),
               sources: sourceLabels(readFrom),
               signal,
             });
             if (!stillCurrent()) continue;
             if (verdict === "aligned") return stillCurrent;
             if (hasAdded || attempt) return changed;
-            if (!messages.length || after !== undefined)
+            if (!isStated || after !== undefined)
               return "I couldn't confirm this message from your own words.";
-            if (needsNameCheck(to)) return "I couldn't confirm the full name from your request.";
+            if (namesInFull) return "I couldn't confirm the full name from your request.";
             return "Kate had read something before that is not from you.";
           }
           return changed;

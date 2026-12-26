@@ -1491,6 +1491,23 @@ requests skip the check and show the card: a typed one or a message of more than
 characters, one with a file, or one about what your screen or camera shows. Set `OVERSEER_MESSAGE_CHECK=0` to turn the check off. The card then appears in all these cases. The rules are in
 [ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
+### Other things a plugin does for you
+
+"Put the dentist into my calendar, Tuesday at ten" needs no card if the plugin is set to **Allow
+low-risk**. A card is for what deletes something, costs money or reaches other people, so an
+invitation to guests still shows one. So does any tool that says it can destroy something. Kate states
+the exact call before the work starts and says whether it does any of that. If the call has an
+argument that she did not name, such as a guest whom a mail asked for, the card says so. The same call
+again shows a card if it was only just done, or if nobody knows whether it was. **Ask
+every time** always shows the card, also for messages, and **Allow full access** shows none.
+
+If something by someone else was there before Kate stated the call, OpenAI checks it as it does a
+message: that you asked for this yourself, that it still stands, and that the call does this and
+nothing else. For that it gets your request or your latest turns, the time where you are, and the
+plugin's name, the tool and what the call is given. That can include what a worker looked up, such as a
+date from a mail. A change that would replace a whole text or list, or cancel something, shows the
+card, because the check cannot see what would be lost.
+
 ### Offer portable status reads
 
 `OVERSEER_PORTABLE_READ_CONFIG` can point to an absolute path to a JSON file that

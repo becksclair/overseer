@@ -898,7 +898,7 @@ export async function createPluginSubagentRuntime(
                   return approved;
                 }
               : undefined;
-            const asked = options.authorize?.askedMessages?.();
+            const asked = options.authorize?.askedByOwner?.();
             const wrappedAuthorize =
               authorize &&
               Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });

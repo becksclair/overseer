@@ -114,11 +114,11 @@ export function authorizeSceneTools(
     }
     return approve(call);
   };
-  const { followUpLimit, forThisRun, takesAsked, askedMessages } = approve;
+  const { followUpLimit, forThisRun, takesAsked, askedByOwner } = approve;
   return Object.assign(authorize, {
     followUpLimit,
     takesAsked,
-    askedMessages,
+    askedByOwner,
     forThisRun:
       forThisRun &&
       ((asked?: OwnerAsked) =>

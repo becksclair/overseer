@@ -48,6 +48,11 @@ export class RequestRecord<T> {
     this.done.push({ what, at: this.now() });
   }
 
+  /** What was done for the request so far, by any run of it. */
+  some(is: (what: T) => boolean): boolean {
+    return this.done.some(({ what }) => is(what));
+  }
+
   /** What an earlier run did, oldest first. */
   earlier() {
     const now = this.now();
