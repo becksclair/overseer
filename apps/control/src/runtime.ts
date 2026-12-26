@@ -4029,7 +4029,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const commandId = ledger.delegationForTask(voiceSessionId, ended)?.commandId;
     const binding = ledger.operatorGeneration(voiceSessionId);
     if (
-      !takesNews(connection) ||
+      // One that waits for its media may never go on, and gets this when it does.
+      connection?.state !== "ready" ||
       candidate?.state !== "hidden" ||
       candidate.expectedThreadGeneration !== binding?.threadGeneration ||
       candidate.expectedContextEpoch !== binding.contextEpoch ||
