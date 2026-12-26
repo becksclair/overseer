@@ -34,6 +34,7 @@ import {
   workerReportSchema,
   workerResultState,
   withoutWords,
+  workerResultItem,
   workerResultText,
   type WorkerReport,
   type WorkerResult,
@@ -1081,11 +1082,15 @@ test("a worker that finishes and is told by a tool call while news is on its way
 });
 
 /** A worker that filed what a camera or a screen may have shown. */
-const keptOut = async () => {
-  const made = session(async (_id, _prompt, _turn, tools) => {
-    await report(tools, answered, "kept-out");
-    return "filed";
-  });
+const keptOut = async (path = ledgerPath()) => {
+  const files: Partial<WorkerReport>[] = [];
+  const made = session(
+    async (_id, _prompt, _turn, tools) => {
+      await report(tools, files.shift() ?? answered, "kept-out");
+      return "filed";
+    },
+    { path },
+  );
   made.ledger.subagents.sourcesOf = () => "kept-out";
   const { coordinator, call } = made;
   const args = { task_name: "Oak hire", message: "Reconcile Oak", wait: false };
@@ -1100,12 +1105,48 @@ const keptOut = async () => {
     );
   return {
     ...made,
+    path,
+    files,
     storedAsTold,
     target: data.agentId as string,
     next: () => coordinator.nextResults(SESSION, 1),
     toldAt: () => job().finished[0]!.toldAt,
   };
 };
+
+/** Notes a kept-out result as the release before did, and starts this one twice on that. */
+async function noted(
+  as: (whole: ReturnType<typeof workerResultItem>) => object,
+  change?: Partial<WorkerReport>,
+) {
+  const { ledger, path, call, files, results, target } = await keptOut();
+  const item = as(workerResultItem(results()![0]!));
+  if (change) {
+    files.push(change);
+    await call("send_input", { target, message: "Recheck" });
+  }
+  const toldAt = "2100-08-01T10:01:00.000Z";
+  ledger.database.run(
+    `UPDATE brain_worker_runs SET told_json = ?, told_at = ?
+     WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs)`,
+    [JSON.stringify({ ...item, sources: undefined }), toldAt],
+  );
+  const start = () => {
+    const next = workers(() => "", { path });
+    const news = next.coordinator.nextResults(SESSION, 1);
+    const stored = next.ledger.database
+      .query<{ told_json: string; told_at: string | null }, []>(
+        "SELECT told_json, told_at FROM brain_worker_runs WHERE told_json IS NOT NULL",
+      )
+      .get()!;
+    const [job] = next.coordinator.jobWorkers(SESSION, 1, "oak").finished;
+    return { news, stored, isTold: job!.toldAt === toldAt };
+  };
+  const first = start();
+  expect(first.stored.told_json).not.toContain("€342.60");
+  expect(start().stored).toEqual(first.stored);
+  return first;
+}
 
 describe("a result whose words are kept out of memory", () => {
   test("is no news after a tool call returned it, however often", async () => {
@@ -1131,6 +1172,87 @@ describe("a result whose words are kept out of memory", () => {
     await call("wait_agent", { targets: [target] }, 1, "oak");
     expect(toldAt()).toBeString();
     expect(next()).toBeUndefined();
+  });
+
+  test("is not told to its job by a compaction after the line without the words", async () => {
+    const { coordinator, next, toldAt } = await keptOut();
+    next()!.accepted();
+    coordinator.forgetTold(`${SESSION}/1`);
+    expect(toldAt()).toBeUndefined();
+    next()!.accepted();
+    expect(toldAt()).toBeUndefined();
+  });
+
+  test("stays told to its job when the thread is compacted and gets the line again", async () => {
+    const { coordinator, call, next, toldAt } = await keptOut();
+    await call("list_agents", {});
+    const first = toldAt();
+    coordinator.forgetTold(`${SESSION}/1`);
+    expect(toldAt()).toBe(first);
+    next()!.accepted();
+    expect(toldAt()).toBe(first);
+  });
+
+  test("stays told to its job by a tool call that came while the line was on its way", async () => {
+    const { call, next, toldAt } = await keptOut();
+    const news = next()!;
+    await call("list_agents", {});
+    const first = toldAt();
+    news.accepted();
+    expect(toldAt()).toBe(first);
+    expect(next()).toBeUndefined();
+  });
+
+  test("is not told to its job once its worker has filed another answer", async () => {
+    const { ledger, call, files, next, target, toldAt } = await keptOut();
+    await call("list_agents", {});
+    files.push({ ...answered, decision: "Pay €349.60" });
+    const again = { target, message: "Recheck", wait: false };
+    await call("send_input", again, 1, "oak");
+    await until(() => ledger.subagents.get(target)?.status !== "running");
+    expect(toldAt()).toBeUndefined();
+    next()?.accepted();
+    expect(toldAt()).toBeUndefined();
+  });
+
+  describe("noted by an earlier release with its words", () => {
+    test("is no news, and stays told to its job", async () => {
+      const { news, isTold } = await noted((whole) => whole);
+      expect(news).toBeUndefined();
+      expect(isTold).toBeTrue();
+    });
+
+    test("is judged by its text if no facts were kept", async () => {
+      const { news, isTold } = await noted((whole) => ({
+        ...whole,
+        version: undefined,
+        number: undefined,
+      }));
+      expect(news).toBeUndefined();
+      expect(isTold).toBeTrue();
+    });
+
+    test("is news if it has changed since", async () => {
+      const { news, isTold } = await noted((whole) => whole, {
+        outcome: "empty",
+        decision: "Nothing is there",
+      });
+      expect(news!.text).toContain("Changed to");
+      expect(news!.text).not.toContain("€342.60");
+      expect(isTold).toBeFalse();
+    });
+  });
+
+  test("is not told to its job by a line that an earlier release counted", async () => {
+    const { ledger, path, next, toldAt } = await keptOut();
+    next()!.accepted();
+    ledger.database.run(
+      `UPDATE brain_worker_runs SET told_json = json_remove(told_json, '$.isHidden'),
+         told_at = '2100-08-01T10:01:00.000Z'`,
+    );
+    const { coordinator } = workers(() => "", { path });
+    coordinator.forgetTold(`${SESSION}/1`);
+    expect(toldAt()).toBeUndefined();
   });
 });
 
