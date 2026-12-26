@@ -543,9 +543,10 @@ export class FakeOpenAiRealtime {
     responseInstructions?: string;
     beforeTold?: () => void;
     onHeard?: Heard;
+    onTold?: () => void;
   }): Promise<void> {
     if (!this.connected) throw new Error("unavailable before send");
-    const { beforeTold, onHeard, ...output } = input;
+    const { beforeTold, onHeard, onTold: _, ...output } = input;
     beforeTold?.();
     this.outputs.push(output);
     // The gateway follows whatever has words, from the moment she was given it.

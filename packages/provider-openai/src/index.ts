@@ -37,6 +37,7 @@ import {
   ContextSources,
   contextSnapshotSchema,
   formatOpenAiLiveVoice,
+  holdsOutsideText,
   joinSources,
   resolveVoiceLocale,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
@@ -71,10 +72,12 @@ import {
   forJudge,
   type HeardState,
   byResult,
+  inShort,
   noteDue,
   isRead,
   isRest,
   type KeptResult,
+  roomFor,
   type StoredAnswer,
   type UnheardAnswer,
   UnheardAnswers,
@@ -221,6 +224,8 @@ const MAX_WATCH_FACTS = 16;
  * header and work line, so each is clipped. Updates go in one of their own.
  */
 const MAX_RESULTS_KEPT = 2;
+/** What a result may take of it, and what it keeps before the rest has to give way. */
+const MAX_KEPT_RESULT_CHARS = 1_200;
 const KEPT_RESULT_CHARS = 300;
 
 type Socket = {
@@ -3514,13 +3519,7 @@ export class OpenAiLiveGateway {
       ([part]) => !call.results.some((kept) => kept === (part!.whole ?? part!).result),
     ).length;
     const results = call.results.filter(({ isPending }) => isPending?.() !== false);
-    /** Shows some of every one, so that none is missing without a word. */
-    const listed = (abouts: readonly string[], room: number) => {
-      const all = abouts.join("\n\n");
-      if (all.length <= room) return all;
-      const share = Math.floor(room / abouts.length);
-      return abouts.map((about) => clip(about, share, prompts.cutShort)).join("\n\n");
-    };
+    const cut = (text: string, room: number) => inShort(text, room, ` ${prompts.cutShort}`);
     const state = (worded: (result: string) => string, requestRoom: number, resultRoom: number) =>
       prompts.compactionState([
         desktop && this.currentDesktopOwner(call, desktop)
@@ -3537,14 +3536,19 @@ export class OpenAiLiveGateway {
               ),
         ...results.flatMap(({ text, isPartial, isUnheard, whole }, index) => {
           const marker = isPartial ? `${prompts.partialResultMarker} ` : "";
-          const all = () => worded(`${marker}${clip(text, resultRoom, prompts.cutShort)}`);
+          const all = () => worded(`${marker}${cut(text, resultRoom)}`);
           if (!isUnheard) return prompts.compactionResultTold(index, all());
           if (!whole) return prompts.compactionResultUnheard(index, all());
-          const half = (isTold: boolean) => {
-            const parts = whole.parts.filter((part) => whole.told.has(part) === isTold);
-            const abouts = parts.map(({ about }) => about);
-            return `${marker}${worded(listed(abouts, resultRoom / 2))}`;
-          };
+          // Shows some of every part, so that none is missing without a word.
+          const abouts = whole.parts.map(({ about }) => about);
+          const rooms = roomFor(abouts, resultRoom);
+          const half = (isTold: boolean) =>
+            `${marker}${worded(
+              abouts
+                .map((about, part) => cut(about, rooms[part]!))
+                .filter((_, part) => whole.told.has(whole.parts[part]!) === isTold)
+                .join("\n\n"),
+            )}`;
           const { request } = whole;
           const asked = request
             ? prompts.functionOutput.forRequest(clip(request, Math.min(requestRoom, 150), ""))
@@ -3556,11 +3560,13 @@ export class OpenAiLiveGateway {
         }),
         ...(others ? [prompts.compactionOthersUnheard(others)] : []),
       ]);
-    // It has to fit with its end marker. The requests give way first, then how codes are read out,
-    // and only then the results.
+    // It has to fit with its end marker. What is long of the results gives way first, then the
+    // requests, then how codes are read out, and only then the rest of the results.
     const spoken = (result: string) => withSpokenCodes(result, call.locale);
-    let content = state(spoken, 250, KEPT_RESULT_CHARS);
+    let content = state(spoken, 250, MAX_KEPT_RESULT_CHARS);
     const isTooLong = () => byteLength(content) > MAX_APPEND_CHARS;
+    for (let room = MAX_KEPT_RESULT_CHARS; isTooLong() && room > KEPT_RESULT_CHARS;)
+      content = state(spoken, 250, (room -= 60));
     if (isTooLong()) content = state(spoken, 60, KEPT_RESULT_CHARS);
     for (let room = KEPT_RESULT_CHARS; isTooLong() && room > 0; room -= 20)
       content = state((result) => result, 60, room);
@@ -4462,9 +4468,9 @@ export class OpenAiLiveGateway {
 
   /**
    * Gives her answers again, with what there is to know about them: in full the first time, and then
-   * no more than the start of a long one. Of a result that they have heard in part she gets the rest,
-   * with what was asked for. Every append says what it is, because a silent text without that reads
-   * like background.
+   * a long one in short. Of a result that they have heard in part she gets the rest, with what was
+   * asked for. Every append says what it is, because a silent text without that reads like
+   * background, and marks what can hold the words of others.
    */
   private noteAnswers(
     call: ActiveCall,
@@ -4473,22 +4479,33 @@ export class OpenAiLiveGateway {
     wording: (about: string) => string,
     hasRead = ({ isNoted }: UnheardAnswer) => isNoted === true,
   ): boolean {
-    const { startOfResult, forRequest } = openAiPrompts(call.locale).functionOutput;
+    const { shortened, forRequest, forTask, fromOutside } = openAiPrompts(
+      call.locale,
+    ).functionOutput;
     const isShort = (part: UnheardAnswer) => hasRead(part) && part.about.length > REMINDER_CHARS;
     const abouts = byResult(answers).map((parts) => {
-      const request = isRest(parts) || parts.some(isShort) ? parts[0]!.request : undefined;
+      const { task, request } = parts[0]!;
+      const asked = request && clip(request, 150, "");
+      let of = "";
+      if (task) of = forTask(clip(task, 150, ""), asked);
+      else if (asked && (isRest(parts) || parts.some(isShort))) of = forRequest(asked);
       const texts = parts.map((part) =>
-        isShort(part) ? startOfResult(part.about.slice(0, REMINDER_CHARS).trimEnd()) : part.about,
+        isShort(part) ? shortened(inShort(part.about, REMINDER_CHARS)) : part.about,
       );
-      return `${request ? forRequest(clip(request, 150, "")) : ""}${texts.join("\n\n")}`;
+      return `${of}${texts.join("\n\n")}`;
     });
     const sources = joinSources(answers.map((answer) => answer.sources));
-    const parts = splitText(abouts.join("\n"), APPEND_TOKENS - byteLength(wording("")));
+    // What a worker found is always marked, as it is where she has it first.
+    const isMarked = holdsOutsideText(sources) || answers.some(({ id }) => id !== undefined);
+    const worded = (about: string) =>
+      isMarked ? fromOutside(wording(`<<<facts\n${about}\nfacts>>>`)) : wording(about);
+    const text = isMarked ? abouts.join("\n").replace(/>{3,}/gu, ">") : abouts.join("\n");
+    const parts = splitText(text, APPEND_TOKENS - byteLength(worded("")));
     const last = parts.length - 1;
     const note = new Set<string>();
     const isSent = parts.every((part, index) => {
       const as = index === last ? kind : "thinking";
-      if (!this.append(call, as, undefined, wording(part), sources)) return false;
+      if (!this.append(call, as, undefined, worded(part), sources)) return false;
       note.add(appendId(as, call.appends));
       return true;
     });
@@ -4642,6 +4659,17 @@ export class OpenAiLiveGateway {
     if (!this.noteAnswers(call, "thinking", ready, maybeNotHeard, isRead)) return;
     for (const answer of ready) call.unheard.notedLast(answer, turn.startMs);
     call.unheard.report();
+  }
+
+  /** Nobody speaks after her last words, so whether she told something there is read as it ends. */
+  private judgeLastWords(call: ActiveCall): void {
+    const said = judgedTurns(call).findLast(({ role }) => role === "assistant")?.endMs;
+    if (said === undefined || !this.isOwnersCall(call)) return;
+    const answers = this.openAnswers(call, Infinity, "turn").filter(
+      ({ whole, onTold, atMs = 0, readToMs = atMs }) =>
+        (whole ? whole.onTold : onTold) && said > readToMs,
+    );
+    if (answers.length) void this.judgeUnheard(call, answers, "last");
   }
 
   /** Those from before `ms` of which the judge can still read whether they were told. */
@@ -8009,7 +8037,7 @@ export class OpenAiLiveGateway {
   ): void {
     const call = this.calls.get(identity.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
-    if (!this.opts.judgeHeard || !this.isOwnersCall(call)) return;
+    if (!this.opts.judgeHeard || call.analysis || this.isExternalPhone(call)) return;
     const { inputClockOrigin } = call;
     const atMs = inputClockOrigin === undefined ? -Infinity : Date.now() - inputClockOrigin;
     call.unheard.follow({ ...result, turns: 0 }, atMs);
@@ -10306,6 +10334,8 @@ export class OpenAiLiveGateway {
      * followed, such as word of a cancel.
      */
     onHeard?: (states: readonly HeardState[]) => void;
+    /** Learns that they have heard all of it or want no word of it, also once the call has ended. */
+    onTold?: () => void;
   }): Promise<"held_back" | "dropped" | void> {
     const call = this.reportedCall(input);
     const resets = this.resets.get(call.voiceSessionId);
@@ -10369,6 +10399,7 @@ export class OpenAiLiveGateway {
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
         onHeard: input.onHeard,
+        onTold: input.onTold,
       };
       call.unheard.sent(last, answer);
     };
@@ -10430,8 +10461,8 @@ export class OpenAiLiveGateway {
       // Hers to add to what she said. It does not make her speak. They can have talked over what
       // she said, so it is followed like any other, from the question on and as noted once.
       const turns = call.dialogue.length - 1 - call.dialogue.indexOf(asked);
-      const { onHeard } = input;
-      answer = { about, sources, request, atMs: asked.startMs, turns, notes: 1, onHeard };
+      const { onHeard, onTold } = input;
+      answer = { about, sources, request, atMs: asked.startMs, turns, notes: 1, onHeard, onTold };
       if (!this.noteAnswers(call, "thinking", [answer], outputPrompts.answeredMeanwhile))
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
       call.unheard.sent(appendId("thinking", call.appends), answer);
@@ -10871,6 +10902,8 @@ export class OpenAiLiveGateway {
         break;
       }
     }
+    // The phone may have been unlocked, and what came until then is still open.
+    this.awaitSilence(call);
     return sentAll;
   }
 
@@ -11063,6 +11096,7 @@ export class OpenAiLiveGateway {
     if (context && last && last !== previous)
       unrouted.push({ turn: last, context, handedOff: open.delegationId !== undefined });
     this.finishTurn(call, "assistant", "interrupted");
+    this.judgeLastWords(call);
     // Also what the end of the connection cut off.
     this.leftOver.get(voiceSessionId)!.replies = this.repliesLeft(call);
     const routable =

@@ -88,6 +88,19 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **Not behind a slow call.** An approval card or a phone errand can take minutes. Once any other
   tool call of the request has taken three seconds, the call gets the result without its line. Kate
   may then hear of it twice, which is better than saying "not yet" about something that is done.
+- **More than one worker.** The request says with `about` what each worker is to find or do, and gives
+  those the same words that look for the same thing in different places. A worker that found nothing
+  is interim while another may still find it. One for something else, or one that waits for the owner's
+  answer on a card, does not count. An answer is never interim for the sake of another worker: its
+  line only names what is still open beside it.
+- **After the answer to its request.** What comes in later is followed until the owner has heard it,
+  like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
+  `about`, and between markers as text from outside. It is not followed if the owner called the
+  request off, or if a worker failed at what another one of the request has answered.
+- **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,
+  `partly` or `no` for what a worker says now, from the ledger. That Kate has it among what she knows
+  is a `no`, and so is a correction of what they have heard. The verdict on her last words can come
+  after the hang-up. The job alerts of that conversation are looked at again then.
 - **Other words are no news.** A result counts as told by the facts it states, not by its text, so
   an update that words it differently neither tells the thread again nor alerts the owner. Every
   field of `WorkerResult` that the text states is a fact, a new one too. A result that was told

@@ -27,7 +27,7 @@ export type HeardState = "settled" | "likely" | "unclear" | "noted" | "unsure";
 /** An answer that this gateway did not send, or of which it has nothing in memory any more. */
 export type StoredAnswer = Pick<
   UnheardAnswer,
-  "id" | "about" | "sources" | "request" | "isPending"
+  "id" | "about" | "sources" | "request" | "task" | "isPending" | "onTold"
 > & {
   turns: number;
   states: readonly HeardState[];
@@ -74,6 +74,8 @@ export type UnheardAnswer = {
   sources: Sources;
   /** What the owner asked for. It names an answer whose own words no judge may read. */
   request?: string | undefined;
+  /** What a worker was to find or do for that, if this is what it brought by itself. */
+  task?: string | undefined;
   /**
    * Whether it still stands: a question that waits for its answer, which can be given on a card as
    * well, or an early result that nobody has taken back.
@@ -136,7 +138,7 @@ export type UnheardAnswer = {
   onHeard?: ((states: readonly HeardState[]) => void) | undefined;
   /** What it learned last. */
   reported?: string;
-  /** Learns that a judge found it told. */
+  /** Learns that a judge found all of it told, or that they want no word of it. */
   onTold?: (() => void) | undefined;
 };
 type SplitAnswer = UnheardAnswer & {
@@ -153,15 +155,13 @@ const MAX_PARTS = 4;
 const FENCE = /^\s*(?:```[^`]*|~~~.*)$/u;
 const isNumbered = (text = "") => /^\p{N}+[.)]\s/u.test(text);
 /**
- * Says by its form that it is about what comes after it: a heading, a line that ends in a colon, a
- * question that something follows, or a numbered title that is no item of a list.
+ * Says by its form that it is about what comes after it: a heading, a line that ends in a colon, or
+ * a numbered title that is no item of a list. A question can be one to them, so it stands alone.
  */
 const isLeadIn = (text: string, next?: string) =>
   /^(?:#{1,6}\s[^\n]*|\*\*[^\n*]+\*\*)$/u.test(text) ||
   /:\**$/u.test(text) ||
-  (next !== undefined &&
-    (/\?\**$/u.test(text) ||
-      (isNumbered(text) && !isNumbered(next) && !/[.!…]\W*$|\n/u.test(text))));
+  (next !== undefined && isNumbered(text) && !isNumbered(next) && !/[.!?…]\W*$|\n/u.test(text));
 const isRule = (text: string) => !/[\p{L}\p{N}]/u.test(text);
 /** Says by its form that it is about what comes before it: a rule, code, or a remark in brackets. */
 const isAside = (text: string) =>
@@ -210,6 +210,36 @@ export function partsOf(text: string): string[] {
   return parts;
 }
 
+/**
+ * How much of each text there is room for. A short one stays whole, and the others share what it
+ * leaves.
+ */
+export function roomFor(texts: readonly string[], room: number): number[] {
+  const rooms = texts.map(({ length }) => length);
+  let left = room;
+  let others = texts.length;
+  for (const index of [...texts.keys()].toSorted((one, other) => rooms[one]! - rooms[other]!)) {
+    rooms[index] = Math.min(rooms[index]!, Math.floor(left / others));
+    left -= rooms[index];
+    others -= 1;
+  }
+  return rooms;
+}
+
+/** Some of each paragraph, so that a short point behind a long one is not lost. */
+export function inShort(text: string, room: number, mark = ""): string {
+  if (text.length <= room) return text;
+  const paragraphs = paragraphsOf(text);
+  const rooms = roomFor(paragraphs, room);
+  return paragraphs
+    .map((paragraph, index) =>
+      paragraph.length > rooms[index]!
+        ? `${paragraph.slice(0, rooms[index]).trimEnd()}…${mark}`
+        : paragraph,
+    )
+    .join("\n\n");
+}
+
 /** Whether these parts of a result are not all of it. */
 export const isRest = (parts: readonly UnheardAnswer[]) =>
   parts.length < (parts[0]?.whole?.parts.length ?? 1);
@@ -236,19 +266,23 @@ const shortened = (text: string) =>
 /**
  * What the judge reads of an answer to recognise it. The words of one that is kept out, such as an
  * opened password, stay out of it. Without a request to name it by it cannot be judged. A part of a
- * result can be understood only with what was asked for.
+ * result, or what one worker found, can be understood only with what was asked for.
  */
 export function forJudge({
   about,
   sources,
   request,
+  task,
   whole,
-}: Pick<UnheardAnswer, "about" | "sources" | "request" | "whole">): HeardResult | undefined {
+}: Pick<UnheardAnswer, "about" | "sources" | "request" | "task" | "whole">):
+  | HeardResult
+  | undefined {
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)" } : undefined;
   return {
     text: shortened(about),
-    ...(whole && request && { partOfAnswerTo: shortened(request) }),
+    ...((whole || task) && request && { partOfAnswerTo: shortened(request) }),
+    ...(task && { helperTask: shortened(task) }),
   };
 }
 

@@ -173,6 +173,15 @@ const spawnAgentArgsSchema = z.strictObject({
     .enum(SPAWN_PROFILE_IDS)
     .optional()
     .describe("Which worker suits this job. It applies to plugin and general workers alike."),
+  about: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe(
+      "What this job is to find or do for the owner, in a few words that they would recognize. Give jobs that look for the same thing in different places the same words, and every other job its own. A result that comes after your answer is told under these words.",
+    ),
   source: workerSourceSchema
     .optional()
     .describe(
@@ -212,6 +221,9 @@ const readAgentArgsSchema = z.strictObject({
 const closeAgentArgsSchema = z.strictObject({
   target: z.string().trim().min(1).max(128),
 });
+
+/** Both labels come from the request that started the workers, which was told to repeat it. */
+const isSameJob = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
 
 /** A tool cut off because its request ended must not read as a failure of the plugin. */
 export const REQUEST_OVER = {
@@ -734,11 +746,14 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * What still goes on for the request that this result is for, if anything does. `isWorkedOn` says
-   * whether a request does, and `nameSources` what the name of a worker draws on, if it may be told.
+   * What still goes on for the request that this result is for, if anything does. Next to an answer
+   * all of it counts. For one that found nothing only what may still find the same does: neither a
+   * worker for something else nor one that waits for the owner's answer on a card. `isWorkedOn` says
+   * whether a request goes on, and `nameSources` what the name of a worker draws on, if it may be
+   * told.
    */
   interimOf(
-    { handle }: WorkerResult,
+    { handle, outcome, about }: WorkerResult,
     voiceSessionId: string,
     threadGeneration: number,
     {
@@ -753,20 +768,48 @@ export class BrainSubagentCoordinator {
     if (taskId === undefined) return;
     const others = this.results
       .forJob(voiceSessionId, threadGeneration, taskId)
-      .filter(({ agentId, running }) => running && agentId !== handle);
+      .filter(({ agentId, running }) => running && agentId !== handle)
+      .map((other) => Object.assign(other, { isOnCard: this.isAwaitingApproval(other.agentId) }))
+      .filter(
+        (other) =>
+          outcome === "answered" ||
+          (!other.isOnCard && (!about || !other.about || isSameJob(about, other.about))),
+      );
     if (!others.length && !isWorkedOn(taskId)) return;
-    const named = others.flatMap(({ agentId }) => {
+    const named = others.flatMap(({ agentId, isOnCard }) => {
       const worker = this.#options.store.get(agentId);
       const sources =
         worker && this.#mayTellOf(agentId, worker.plugins) ? nameSources(agentId) : undefined;
-      return worker && sources ? { name: scrubOwnerPointerText(worker.taskName), sources } : [];
+      return worker && sources
+        ? { name: scrubOwnerPointerText(worker.taskName), sources, isOnCard }
+        : [];
     });
     return {
       isWorkedOn: isWorkedOn(taskId),
-      running: named.map(({ name }) => name),
+      running: named.flatMap(({ name, isOnCard }) => (isOnCard ? [] : name)),
+      onCard: named.flatMap(({ name, isOnCard }) => (isOnCard ? name : [])),
       unnamed: others.length - named.length,
       sources: joinSources(named.map(({ sources }) => sources)),
     };
+  }
+
+  /**
+   * Whether another worker of the same request has answered what this one was started for, so that
+   * its own failure to is no news.
+   */
+  isAnsweredElsewhere(
+    { handle, outcome, about }: WorkerResult,
+    results: readonly WorkerResult[],
+  ): boolean {
+    if (outcome === "answered" || !about) return false;
+    const taskId = this.results.requestOf(handle);
+    return results.some(
+      (other) =>
+        other.outcome === "answered" &&
+        other.about !== undefined &&
+        isSameJob(about, other.about) &&
+        this.results.requestOf(other.handle) === taskId,
+    );
   }
 
   /** What the workers of one job have done, for the owner to read. */
@@ -1867,6 +1910,7 @@ export class BrainSubagentCoordinator {
         profile: chosen?.profile,
         requestedTier: chosen?.requestedTier,
         taskId,
+        about: input.about,
       });
       const photoCopies = handed
         .filter(({ photo, noPhoto }) => photo ?? noPhoto)

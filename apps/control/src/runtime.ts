@@ -251,6 +251,7 @@ import {
   areNamed,
   asCarried,
   ContextSources,
+  holdsOutsideText,
   joinSources,
   type SourceKind,
   type SourceLabel,
@@ -326,7 +327,6 @@ import {
 import {
   callOf,
   ambientSources,
-  holdsOutsideText,
   lentSources,
   clearTurn,
   recordedSources,
@@ -354,6 +354,8 @@ import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
 import {
   type ResultItem,
+  answerId,
+  isYetToCome,
   workerAnswer,
   type WorkerResult,
   workerResultState,
@@ -1047,6 +1049,7 @@ export type OperatorRuntimeOptions = Omit<
       isPending?: () => boolean;
       beforeTold?: () => void;
       onHeard?: (states: readonly HeardState[]) => void;
+      onTold?: () => void;
     }): Promise<"held_back" | "dropped" | void>;
     /** Returns a promise while the last words may still turn out to belong in the conversation. */
     closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
@@ -1701,13 +1704,26 @@ async function delivered(status: AcknowledgementFailed["status"], tell: () => Pr
   }
 }
 
+const isPerhapsHeard = (states: readonly HeardState[]) =>
+  states.includes("likely") || states.includes("unclear");
+/** What a worker found that no answer to its request held. */
+type LateResult = {
+  /** Its `answerId`. */
+  id: string;
+  result: WorkerResult;
+  /** What the owner had asked for, unless they have their answer on that and this is another one. */
+  request: string | undefined;
+};
+
 /** What a private call knows and what it takes to read it again. */
 type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
   results?: readonly ResultItem[];
-  /** Those that no answer held, by worker and number. That stays so once a later request has them. */
+  /** Those that no answer held, by `answerId`. That stays so once a later request has them. */
   leftOut?: Set<string>;
+  /** Those that the owner still has to hear of by themselves. */
+  openResults?: ReadonlySet<string>;
   /** When she was last told the time. */
   clockAtMs: number;
   /** When the sources that cannot announce every change were last asked. */
@@ -4244,8 +4260,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             isPending: isPartOnly
               ? () => !callRecords.unheard(sessionId, callId)?.parts[id]?.includes("settled")
               : undefined,
-            onHeard: (next: readonly HeardState[]) =>
-              keepStates({ sessionId, providerSessionId: callId }, kind, [id], next),
+            onHeard: (next: readonly HeardState[]) => {
+              keepStates({ sessionId, providerSessionId: callId }, kind, [id], next);
+              if (!isPartOnly) noteAnswerHeard(sessionId, task, next);
+            },
+            onTold: isPartOnly ? undefined : () => noteAnswerSaid(sessionId, task, "yes"),
           };
         },
       );
@@ -4541,6 +4560,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isFollowed = true;
       keepStates(claimed, "answers", [claimed.delegationId], states);
       keepStates(claimed, "parts", finished, states);
+      noteAnswerHeard(claimed.sessionId, claimed.taskId, states);
     };
     try {
       const kept = await realtime.sendFunctionOutput({
@@ -4549,6 +4569,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: claimed.providerCallId,
         beforeTold: noteOlderThanCard,
         onHeard,
+        onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId, "yes"),
         output,
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
@@ -12496,33 +12517,49 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const endOf = (asked: string) => {
       const latest = ledger.taskOutcome(sessionId, asked);
       if (!latest || latest.terminalEventSequence === null) return;
-      const { state, instruction } = ledger.taskDispatchForCommand(latest.commandId) ?? {};
-      return { state, instruction, at: ledger.eventTime(sessionId, latest.terminalEventSequence) };
+      const { instruction } = ledger.taskDispatchForCommand(latest.commandId) ?? {};
+      const { type, payload, createdAt } =
+        ledger.eventAt(sessionId, latest.terminalEventSequence) ?? {};
+      return {
+        isCompleted: type === "TaskCompleted",
+        // Work that stopped by itself says why.
+        isCalledOff: type === "TaskCancelled" && !(payload as { reason?: string }).reason,
+        instruction,
+        at: createdAt,
+      };
     };
-    const unanswered: { result: WorkerResult; request: string | undefined }[] = [];
+    const open: LateResult[] = [];
     const leftOut = (ambient.leftOut ??= new Set());
     const known = {
       isWorkedOn: (asked: string) => slot.task?.taskId === asked || owedTasks.includes(asked),
       nameSources: (agentId: string) => helperNameSources({ ledger, service }, sessionId, agentId),
     };
-    const results = workers
-      .workerResults(sessionId, generation, { callId: call && callIdForUsage(call) })
-      ?.map((result) => {
-        const interim = workers.interimOf(result, sessionId, generation, known);
-        if (interim) return Object.assign({}, result, { interim });
-        const id = `${result.handle}/${result.number}`;
-        // The Brain had it while it wrote an answer, or else nobody has told what it says.
-        const asked = workers.results.requestOf(result.handle);
-        const end = asked === undefined ? undefined : endOf(asked);
-        const toldAt = workers.results.toldAt(result);
-        const isAnswered = end?.state === "completed" && end.at && toldAt && toldAt <= end.at;
-        const wasInterim = ambient.results?.some(
-          ({ key, isInterim }) => key === result.handle && isInterim,
-        );
-        if (wasInterim && !isAnswered) leftOut.add(id);
-        if (end && !isAnswered) unanswered.push({ result, request: end.instruction });
-        return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
-      });
+    const found = workers.workerResults(sessionId, generation, {
+      callId: call && callIdForUsage(call),
+    });
+    const results = found?.map((each) => {
+      const interim = workers.interimOf(each, sessionId, generation, known);
+      const result: WorkerResult = interim ? Object.assign({}, each, { interim }) : each;
+      if (isYetToCome(result)) return result;
+      const id = answerId(result);
+      // The Brain had it while it wrote an answer, or else nobody has told what it says.
+      const asked = workers.results.requestOf(result.handle);
+      const end = asked === undefined ? undefined : endOf(asked);
+      const toldAt = workers.results.toldAt(result);
+      const isAnswered = end?.isCompleted && end.at && toldAt && toldAt <= end.at;
+      const wasInterim = ambient.results?.some(
+        ({ key, isInterim }) => key === result.handle && isInterim,
+      );
+      if (wasInterim && !isAnswered) leftOut.add(id);
+      // What the owner called off, or somebody else has found for them, is no news.
+      if (end && !isAnswered && !end.isCalledOff && !workers.isAnsweredElsewhere(result, found))
+        open.push({
+          id,
+          result,
+          request: end.isCompleted && result.sources === "kept-out" ? undefined : end.instruction,
+        });
+      return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
+    });
     const onTheirWay = new Set<string>();
     for (const owed of owedTasks)
       if (slot.task?.taskId !== owed || !slot.task.slowToolCalls)
@@ -12534,12 +12571,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
     ambient.results = state.items;
+    ambient.openResults = new Set(open.map(({ id }) => id));
     slots.update(state);
     if (call)
       followResults(
         ambient,
         call,
-        unanswered.filter(({ result }) => !onTheirWay.has(result.handle)),
+        open.filter(({ result }) => !onTheirWay.has(result.handle)),
       );
   }
 
@@ -12547,7 +12585,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function followResults(
     { sessionId, locale }: CallAmbient,
     connection: OpenAiConnection,
-    unanswered: readonly { result: WorkerResult; request: string | undefined }[],
+    open: readonly LateResult[],
   ) {
     if (!canPeekContext(sessionId)) return;
     const callId = callIdForUsage(connection);
@@ -12555,29 +12593,64 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       const known = callRecords.unheard(sessionId, callId);
       if (!known) return;
-      for (const { result, request } of unanswered) {
-        const { handle, number, sources } = result;
+      for (const { id, result, request } of open) {
+        const { handle } = result;
         const about = workerAnswer(result, locale);
-        const id = `${handle}/${number}`;
         const states = known.results?.[id] ?? [];
         if (!about || states.includes("settled")) continue;
         // One that was asked for before this call is not awaited on it.
         if (!isHelperOfCall(ledger.database, sessionId, handle, callId)) continue;
         // A correction takes its place, and nothing is told of it once access has ended.
         const isPending = () =>
-          openAiConnections
-            .get(sessionId)
-            ?.ambient?.results?.some((now) => now.key === handle && now.number === number) ?? true;
-        const onHeard = (next: readonly HeardState[]) =>
+          openAiConnections.get(sessionId)?.ambient?.openResults?.has(id) ?? true;
+        const onHeard = (next: readonly HeardState[]) => {
           keepUnheard(sessionId, providerSessionId, { results: { [id]: next } });
+          if (isPerhapsHeard(next)) noteSaid(sessionId, handle, id, "partly");
+        };
+        const onTold = () => noteSaid(sessionId, handle, id, "yes");
+        // What it was to find is worded by the request that started it, like its name.
+        const named = helperNameSources({ ledger, service }, sessionId, handle);
+        const task = named && (result.about ?? result.taskName);
+        const sources = named ? joinSources([result.sources, named]) : result.sources;
         options.openAiRealtime?.followResult?.(
           { voiceSessionId: sessionId, providerSessionId },
-          { id, about, sources, request, states, isPending, onHeard },
+          { id, about, sources, request, task, states, isPending, onHeard, onTold },
         );
       }
     } catch (error) {
       options.onError?.(error);
     }
+  }
+
+  /** Kept in the ledger, for whoever tells the owner later what no call has told them. */
+  function noteSaid(sessionId: string, handle: string, id: string, said: "yes" | "partly") {
+    if (hasClosed) return;
+    try {
+      if (!options.brainSubagents?.results.noteSaid(sessionId, handle, id, said)) return;
+      // The verdict on her last words comes once the call is over.
+      if (!isCallUp(sessionId)) jobAlerts.changed(sessionId);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  }
+
+  /** The owner has heard the answer to this request, and with it what its workers had found by then. */
+  function noteAnswerSaid(sessionId: string, task: string, said: "yes" | "partly") {
+    const results = options.brainSubagents?.results;
+    if (hasClosed || !results) return;
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    const sequence = ledger.taskOutcome(sessionId, task)?.terminalEventSequence;
+    const end = sequence ? ledger.eventAt(sessionId, sequence) : undefined;
+    if (!generation || end?.type !== "TaskCompleted") return;
+    for (const result of results.list(sessionId, generation)) {
+      const toldAt = results.toldAt(result);
+      if (results.requestOf(result.handle) === task && toldAt && toldAt <= end.createdAt)
+        noteSaid(sessionId, result.handle, answerId(result), said);
+    }
+  }
+
+  function noteAnswerHeard(sessionId: string, task: string, states: readonly HeardState[]) {
+    if (isPerhapsHeard(states)) noteAnswerSaid(sessionId, task, "partly");
   }
 
   /** What this request waited for is no longer about to be said, so the call may know it. */

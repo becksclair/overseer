@@ -2,7 +2,9 @@ import type { Database } from "bun:sqlite";
 import {
   areNamed,
   fromStored,
+  holdsOutsideText,
   joinSources,
+  OWN_KINDS,
   sourcesSchema,
   voiceTurnLeg,
   type ContextSnapshot,
@@ -69,13 +71,6 @@ export const lentSources = (sources: Sources): Sources =>
       ])
     : sources;
 
-const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
-/**
- * Whether its labels say that it can hold the words of someone other than the owner. Their memory
- * and their other sessions are the owner's own. What someone else wrote there has `outside` too.
- */
-export const holdsOutsideText = (sources: Sources): boolean =>
-  areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
 /**
  * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
  * these, so they say it too.

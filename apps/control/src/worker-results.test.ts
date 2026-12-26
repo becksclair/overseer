@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
@@ -37,6 +37,7 @@ import {
   withoutWords,
   workerResultItem,
   workerResultText,
+  WorkerResultStore,
   type WorkerReport,
   type WorkerResult,
 } from "./worker-results.ts";
@@ -1476,7 +1477,12 @@ describe("a Brain thread", () => {
     expect(interim).toMatchObject({ isWorkedOn: false, running: ["Bank"], unnamed: 1 });
     const sources: Sources = [{ kind: "notes", ref: "Oak.md" }];
     const item = workerResultItem({ ...result!, sources, interim });
-    expect(item.text).toContain("still running for it: Bank, 1 more.");
+    expect(item.text).toContain(
+      "Also still open for the same request: still running: Bank; 1 more.",
+    );
+    // Next to one that found nothing they may still find it.
+    const nothing = workerResultItem({ ...result!, sources, interim, outcome: "empty" });
+    expect(nothing.text).toContain("still running for it: Bank, 1 more.");
     expect(item.sources).toEqual([...sources, { kind: "whatsapp", ref: "Bank" }]);
   });
 
@@ -2155,19 +2161,19 @@ async function delegated(
     isSentBack?: boolean;
     slowToolCallMs?: number;
     outcome?: "answered" | "empty";
+    runtime?: Partial<NonNullable<Parameters<typeof voiceTask>[1]>>;
   } = {},
 ) {
   let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
-  const files: ((decision: string) => void)[] = [];
+  type Outcome = "answered" | "empty" | "fails";
+  const files: ((decision: string, outcome?: Outcome) => void)[] = [];
   const { ledger, coordinator } = workers(
     async (_id, _prompt, _turn, tools) => {
-      const { promise, resolve } = Promise.withResolvers<string>();
-      files.push(resolve);
-      await report(tools, {
-        outcome: options.outcome ?? "answered",
-        decision: await promise,
-        reference: "Notes, under Waiting",
-      });
+      const { promise, resolve } = Promise.withResolvers<[string, Outcome?]>();
+      files.push((...came) => resolve(came));
+      const [decision, outcome = options.outcome ?? "answered"] = await promise;
+      if (outcome === "fails") throw new Error(decision);
+      await report(tools, { outcome, decision, reference: "Notes, under Waiting" });
       return "Filed.";
     },
     {
@@ -2208,6 +2214,7 @@ async function delegated(
     ...(options.isSentBack && {
       judgeReply: async () => (isJudged ? "complete" : ((isJudged = true), "partial")),
     }),
+    ...options.runtime,
     // Only a test that asks for it waits until a call counts as slow.
     slowToolCallMs: options.slowToolCallMs ?? NEVER_SLOW_MS,
     ownerWeb: () => ({
@@ -2221,6 +2228,8 @@ async function delegated(
   return {
     call,
     heard,
+    ledger,
+    coordinator,
     /** What the call was told to follow until the owner has heard it. */
     followed,
     realtime,
@@ -2234,7 +2243,15 @@ async function delegated(
     /** Ends the request with these words. */
     answer(text: string) {
       const run = operator.actions.length;
-      operatorReply(operator, `reply-${run}`, text);
+      operator.emit({
+        kind: "assistant-text",
+        eventId: `reply-${run}`,
+        threadId: operator.target.threadId,
+        messageID: `reply-${run}`,
+        text,
+        finalized: true,
+        sources: [],
+      });
       operatorFinish(operator, `done-${run}`);
     },
     /** Where each message that holds these words came. */
@@ -2388,7 +2405,8 @@ describe("a result that the call is about to be given to say", () => {
         const { followed, call } = at;
         const late = followed.find(({ about }) => about.includes(SHED))!;
         expect(late).toMatchObject({
-          about: `Looked and found nothing: ${SHED}.`,
+          about: `Nothing was found: ${SHED}.`,
+          task: "Key in the chats",
           request: "Count the files and name the branch",
           states: [],
         });
@@ -2443,6 +2461,212 @@ describe("a result that the call is about to be given to say", () => {
       await until(() => places(NOTHING).length === 1);
       expect(last(NOTHING)).toContain("still running for it: Key in the chats, 1 more");
       expect(last(NOTHING)).not.toContain("clinic");
+    });
+  });
+
+  describe("that comes after the answer to its request", () => {
+    const NORA = "the message to Nora";
+    const KILN = "when the kiln is free";
+    const FREE = "The kiln is free on Thursday from two to six";
+
+    /** Nora's message waits on a card, and the search runs on as the request ends. */
+    async function afterAnswer(
+      about: { search?: string; other?: string } = {},
+      options: Parameters<typeof delegated>[0] = {},
+    ) {
+      const { search = KILN, other = NORA } = about;
+      const at = await delegated(options);
+      const start = (task_name: string, of: string) =>
+        at.use("spawn_agent", { task_name, message: "Do it.", about: of, wait: false });
+      const nora = (await start("Message to Nora", other)).data.agentId;
+      const kiln = (await start("Search the chats", search)).data.agentId;
+      await until(() => at.files.length === 2);
+      const isOnCard = spyOn(at.coordinator, "isAwaitingApproval");
+      isOnCard.mockImplementation((id) => id === nora);
+      at.answer("The message to Nora is on your screen. The search still runs.");
+      await until(() => at.line() >= 0);
+      return {
+        ...at,
+        nora,
+        kiln,
+        isOnCard,
+        /** What the call was last told to follow of this worker. */
+        late: (agentId: string) => at.followed.findLast(({ id }) => id?.startsWith(agentId)),
+        said: () => at.coordinator.results.saidOnCall(SESSION, kiln),
+        hangUp: () =>
+          openAiCall(at.call.runtime, "DELETE", {
+            connectionEpoch: at.call.session.connectionEpoch,
+          }),
+      };
+    }
+
+    test("is told while a card of the same request waits, and stays untold if she never says it", async () => {
+      const { files, places, last, kiln, late, said, hangUp, coordinator } = await afterAnswer();
+      files[1]!(FREE);
+      await until(() => places(FREE).length === 1);
+      expect(last(FREE)).not.toContain("Interim");
+      expect(last(FREE)).toContain("waiting for the owner's answer on a card: Message to Nora.");
+      expect(late(kiln)).toMatchObject({
+        about: `${FREE}.`,
+        task: KILN,
+        request: "Count the files and name the branch",
+        states: [],
+      });
+      expect(late(kiln)!.isPending!()).toBe(true);
+
+      await hangUp();
+      expect(said()).toBe("no");
+      // Her last words are judged once the call is over.
+      const isLooked = spyOn(coordinator, "jobWorkers");
+      late(kiln)!.onTold!();
+      expect(said()).toBe("yes");
+      expect(isLooked).toHaveBeenCalled();
+    });
+
+    test("is told while another worker looks for the same", async () => {
+      const at = await afterAnswer({ other: KILN });
+      at.isOnCard.mockReturnValue(false);
+      at.files[1]!(FREE);
+      await until(() => at.late(at.kiln) !== undefined);
+      expect(at.last(FREE)).not.toContain("Interim");
+      expect(at.last(FREE)).toContain("still running: Message to Nora");
+    });
+
+    test.each([
+      ["looks for the same", KILN, false, true],
+      ["looks for something else", NORA, false, false],
+      ["only waits on its card", KILN, true, false],
+    ] as const)(
+      "is interim if it found nothing only while the other %s",
+      async (what, other, isOnCard, isInterim) => {
+        const at = await afterAnswer({ other });
+        if (!isOnCard) at.isOnCard.mockReturnValue(false);
+        at.files[1]!("No chat names the kiln", "empty");
+        await until(() => at.places("No chat names").length === 1);
+        expect(at.last("No chat names")!.includes("Interim")).toBe(isInterim);
+        expect(at.late(at.kiln) === undefined).toBe(isInterim);
+        if (what !== "looks for the same") return;
+        // Nobody finds it any more.
+        at.files[0]!("No note does either", "empty");
+        await until(() => at.late(at.kiln) !== undefined);
+        expect(at.late(at.kiln)!.about).toBe("Nothing was found: No chat names the kiln.");
+      },
+    );
+
+    test.each([
+      ["another worker has answered the same", KILN, false],
+      ["nobody has answered what it was for", NORA, true],
+    ])("is told that its worker failed only if %s", async (_, other, isTold) => {
+      const at = await afterAnswer({ other });
+      at.isOnCard.mockReturnValue(false);
+      at.files[0]!(FREE);
+      await until(() => at.late(at.nora) !== undefined);
+      at.files[1]!("Timed out after 600 seconds", "fails");
+      await until(() => at.places("Timed out").length === 1);
+      expect(at.late(at.kiln)?.about).toBe(
+        isTold ? "This could not be finished: Timed out after 600 seconds." : undefined,
+      );
+    });
+
+    test("is no news any more once another worker has answered what it did not find", async () => {
+      const at = await afterAnswer({ other: KILN });
+      at.files[1]!("Timed out", "fails");
+      await until(() => at.late(at.kiln) !== undefined);
+      const failure = at.late(at.kiln)!;
+      expect(failure.isPending!()).toBe(true);
+      at.files[0]!(FREE);
+      await until(() => at.late(at.nora) !== undefined);
+      expect(failure.isPending!()).toBe(false);
+    });
+
+    test("counts as heard by what the call shows, until its worker corrects it", async () => {
+      const at = await afterAnswer();
+      at.files[1]!(FREE);
+      await until(() => at.late(at.kiln) !== undefined);
+      const first = at.late(at.kiln)!;
+      first.onHeard(["noted"]);
+      expect(at.said()).toBe("no");
+      first.onHeard(["unclear", "noted"]);
+      expect(at.said()).toBe("partly");
+      first.onTold!();
+      first.onHeard(["unclear"]);
+      expect(at.said()).toBe("yes");
+      // It is kept in the ledger, and another conversation has nothing of it.
+      const again = new WorkerResultStore(at.ledger.database);
+      expect(again.saidOnCall(SESSION, at.kiln)).toBe("yes");
+      expect(again.saidOnCall("another", at.kiln)).toBe("no");
+
+      at.followed.length = 0;
+      const more = { target: at.kiln, message: "Look again.", wait: false };
+      const { coordinator } = at;
+      await coordinator
+        .bind({
+          sessionId: SESSION,
+          threadGeneration: 1,
+          taskId: coordinator.results.requestOf(at.kiln),
+          isCurrent: () => true,
+        })
+        .invoke("send_input", more, { toolCallId: "again" });
+      await until(() => at.files.length === 3);
+      at.files[2]!("The kiln is free on Friday");
+      await until(() => at.said() === "no" && at.places("on Friday").length === 1);
+      first.onTold!();
+      expect(at.said()).toBe("no");
+      // A late verdict on the old answer takes nothing from the new one.
+      await until(() => at.late(at.kiln)?.about.includes("on Friday") === true);
+      at.late(at.kiln)!.onHeard(["unclear"]);
+      first.onTold!();
+      expect(at.said()).toBe("partly");
+    });
+
+    test("counts as heard with the answer that holds it", async () => {
+      const onTold: (() => void)[] = [];
+      const at = await delegated();
+      const send = at.realtime.sendFunctionOutput.bind(at.realtime);
+      at.realtime.sendFunctionOutput = async (input) => {
+        if (input.onTold) onTold.push(input.onTold);
+        return send(input);
+      };
+      const waited = at.use("spawn_agent", { ...spawn, about: KILN });
+      await until(() => at.files.length === 1);
+      at.files[0]!(FREE);
+      const { agentId } = (await waited).data;
+      at.answer(FREE);
+      await until(() => at.line() >= 0);
+      const said = () => at.coordinator.results.saidOnCall(SESSION, agentId);
+      expect(said()).toBe("no");
+      onTold.at(-1)!();
+      expect(said()).toBe("yes");
+      expect(at.followed).toEqual([]);
+    });
+
+    test.each([
+      ["is no news if the owner called its request off", false],
+      ["is told if its request stopped by itself", true],
+    ])("%s", async (_, isTold) => {
+      const at = await delegated();
+      for (const [task_name, about] of [
+        ["Search the chats", KILN],
+        ["Search the notes", NORA],
+      ])
+        await at.use("spawn_agent", { task_name, message: "Look.", about, wait: false });
+      await until(() => at.files.length === 2);
+      at.files[0]!(FREE);
+      await until(() => at.places(FREE).length === 1);
+      const { runtime, voiceCall } = at.call;
+      if (!isTold)
+        await runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "cancel",
+          name: "cancel_operator_task",
+        });
+      const { threadId } = at.operator.target;
+      at.operator.emit({ kind: "cancelled", eventId: "stopped", threadId });
+      await until(() =>
+        at.ledger.replay(SESSION, 0).events.some(({ type }) => type === "TaskCancelled"),
+      );
+      at.call.runtime.workerResultsChanged(SESSION);
+      expect(at.followed.some(({ about }) => about.includes(FREE))).toBe(isTold);
     });
   });
 

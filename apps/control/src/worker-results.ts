@@ -120,9 +120,11 @@ export type WorkerResult = {
   cards?: readonly WorkerCard[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
+  /** What the job was to find or do, in the words of the request that started it. */
+  about?: string;
   /** Its words are kept from this reader. What was asked and how it ended stay. */
   isHidden?: true;
-  /** The request that it is for is not over. Only a call is told, which may take it for the answer. */
+  /** The request that it is for is not over. Only a call is told what is still open. */
   interim?: Interim;
   /** It was told as interim, and the request has ended without an answer that could hold it. */
   isLeftOut?: true;
@@ -133,6 +135,8 @@ export type Interim = {
   /** The names of its other workers that still run, and how many more there are without theirs. */
   running: readonly string[];
   unnamed: number;
+  /** The names of those that only wait until the owner answers a card. */
+  onCard: readonly string[];
   /** What the names draw on. */
   sources: Sources;
 };
@@ -151,6 +155,7 @@ type RunRow = {
   sources: string | null;
   used: string | null;
   profile: string | null;
+  about: string | null;
   task_name: string;
   plugins_json: string;
   status: BrainSubagentStatus;
@@ -236,6 +241,24 @@ const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
 const filed = (outcome: string) =>
   outcome === "answered" || outcome === "empty" || outcome === "unknown";
 
+/** Whether the owner has heard a result on a call, all of it or some. */
+export type SaidOnCall = "yes" | "partly" | "no";
+/** Names what a worker says by its content, so that a correction is not taken for what it corrects. */
+export const answerId = ({
+  handle,
+  number,
+  outcome,
+  decision,
+  uncertain,
+  error,
+}: Pick<
+  WorkerResult,
+  "handle" | "number" | "outcome" | "decision" | "uncertain" | "error"
+>): string => {
+  const words = JSON.stringify([outcome, decision ?? "", uncertain ?? "", error ?? ""]);
+  return `${handle}/${number}/${createHash("sha256").update(words).digest("hex").slice(0, 16)}`;
+};
+
 /** The session and generation of a Brain thread ID, as `brainThreadId` writes them. */
 function threadParts(thread: string): [string, number] {
   const at = thread.lastIndexOf("/");
@@ -287,6 +310,10 @@ export class WorkerResultStore {
           -- When the Brain thread was told that, and the owner's job this turn is part of.
           told_at TEXT,
           task_id TEXT,
+          -- What the job was to find or do. Workers of one request share it that look for the same.
+          about TEXT,
+          -- What the owner heard on a call, as JSON: which answer by its ID, and "yes" or "partly".
+          said TEXT,
           started_at TEXT NOT NULL,
           finished_at TEXT
         ) STRICT;
@@ -302,7 +329,7 @@ export class WorkerResultStore {
           .all()
           .map(({ name }) => name),
       );
-      for (const column of ["told_at", "task_id", "sources", "used"])
+      for (const column of ["told_at", "task_id", "sources", "used", "about", "said"])
         if (!columns.has(column))
           this.database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
       this.#ready = true;
@@ -388,10 +415,12 @@ export class WorkerResultStore {
       profile?: string;
       requestedTier?: string;
       taskId?: string;
+      /** A follow-up without it goes on with what the worker was started for. */
+      about?: string;
     } = {},
   ): number {
     const { agentId, voiceSessionId, threadGeneration } = worker;
-    const { source, profile, requestedTier, taskId } = options;
+    const { source, profile, requestedTier, taskId, about } = options;
     if (profile)
       this.#db().run("INSERT OR IGNORE INTO brain_profile_workers (thread_id) VALUES (?)", [
         `subagent:${agentId}`,
@@ -399,8 +428,9 @@ export class WorkerResultStore {
     const { lastInsertRowid } = this.#db().run(
       `INSERT INTO brain_worker_runs
        (agent_id, voice_session_id, thread_generation, state, project, profile, requested_tier,
-        task_id, started_at)
-       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
+        task_id, about, started_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, COALESCE(?, (SELECT about FROM brain_worker_runs
+         WHERE agent_id = ? ORDER BY seq DESC LIMIT 1)), ?)`,
       [
         agentId,
         voiceSessionId,
@@ -409,6 +439,8 @@ export class WorkerResultStore {
         profile ?? null,
         requestedTier ?? null,
         taskId ?? null,
+        clean(about),
+        agentId,
         new Date().toISOString(),
       ],
     );
@@ -578,12 +610,59 @@ export class WorkerResultStore {
       .get({ ...toldAs(workerResultItem(result)), $agent: result.handle })?.told_at;
   }
 
+  /**
+   * The owner has heard this answer on a call, or some of it. What was heard once stays heard. Says
+   * whether that is news: a verdict can come once the worker has corrected its answer.
+   */
+  noteSaid(
+    voiceSessionId: string,
+    agentId: string,
+    answer: string,
+    said: Exclude<SaidOnCall, "no">,
+  ): boolean {
+    const known = this.#saidOf(voiceSessionId, agentId);
+    if (known?.current !== answer || known.said === "yes" || known.said === said) return false;
+    this.#db().run(
+      `UPDATE brain_worker_runs SET said = ?
+       WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?)`,
+      [JSON.stringify({ answer, said }), agentId],
+    );
+    return true;
+  }
+
+  /**
+   * Whether the owner has heard on a call what a worker says now. That she had it among what she
+   * knows is not enough, and one that was corrected since is another answer. "yes" also covers one
+   * that they want no word of, and "partly" one that they may have heard.
+   */
+  saidOnCall(voiceSessionId: string, agentId: string): SaidOnCall {
+    return this.#saidOf(voiceSessionId, agentId)?.said ?? "no";
+  }
+
+  #saidOf(voiceSessionId: string, agentId: string) {
+    const row = this.#db()
+      .query<{ generation: number; said: string | null }, [string, string]>(
+        `SELECT thread_generation AS generation, said FROM brain_worker_runs
+         WHERE agent_id = ? AND voice_session_id = ? ORDER BY seq LIMIT 1`,
+      )
+      .get(agentId, voiceSessionId);
+    const result =
+      row && this.list(voiceSessionId, row.generation).find(({ handle }) => handle === agentId);
+    if (!result) return;
+    const current = answerId(result);
+    const known = row.said
+      ? (JSON.parse(row.said) as { answer: string; said: "yes" | "partly" })
+      : undefined;
+    return { current, said: known?.answer === current ? known.said : undefined };
+  }
+
   /** The workers that took a turn for this job, and whether that turn is still going. */
   forJob(voiceSessionId: string, threadGeneration: number, taskId: string) {
     // A result can be filed before the turn that filed it is over.
     return this.#db()
-      .query<{ agentId: string; running: number }, [string, number, string]>(
-        `SELECT r.agent_id AS agentId, MAX(${RUNS_NOW}) AS running
+      .query<{ agentId: string; running: number; about: string | null }, [string, number, string]>(
+        // With one maximum, the other columns come from the row that has it.
+        `SELECT r.agent_id AS agentId, MAX(${RUNS_NOW}) AS running, r.about
          FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
          WHERE r.voice_session_id = ? AND r.thread_generation = ? AND r.task_id = ?
          GROUP BY r.agent_id`,
@@ -706,6 +785,7 @@ export class WorkerResultStore {
         ...(run.uncertain && { uncertain: run.uncertain }),
         ...(outcome === "failed" && error && { error }),
         ...(run.profile && { profile: run.profile }),
+        ...(run.about && { about: run.about }),
         ...(run.project && {
           source: {
             project: run.project,
@@ -800,6 +880,16 @@ const words = {
     },
     result: "result",
     profile: "Worker profile: ",
+    // Named, because the owner may ask what is left. It takes nothing from this answer.
+    stillOpen: ({ isWorkedOn, running, unnamed, onCard }: Interim) =>
+      `Also still open for the same request: ${[
+        isWorkedOn && "the request itself is still being worked on",
+        running.length > 0 && `still running: ${running.join(", ")}`,
+        onCard.length > 0 && `waiting for the owner's answer on a card: ${onCard.join(", ")}`,
+        unnamed > 0 && `${unnamed} ${running.length + onCard.length ? "more" : "other"}`,
+      ]
+        .filter(Boolean)
+        .join("; ")}.`,
     interim: ({ isWorkedOn, running, unnamed }: Interim) =>
       `Interim, not yet the answer to the request it is for: ${[
         isWorkedOn && "that request is still being worked on",
@@ -873,6 +963,16 @@ const words = {
     },
     result: "resultado",
     profile: "Perfil: ",
+    stillOpen: ({ isWorkedOn, running, unnamed, onCard }: Interim) =>
+      `También queda abierto para la misma petición: ${[
+        isWorkedOn && "se sigue trabajando en la petición",
+        running.length > 0 && `en marcha: ${running.join(", ")}`,
+        onCard.length > 0 && `a la espera de la respuesta en una tarjeta: ${onCard.join(", ")}`,
+        unnamed > 0 &&
+          `${unnamed} ${running.length + onCard.length ? "más" : unnamed > 1 ? "otros" : "otro"}`,
+      ]
+        .filter(Boolean)
+        .join("; ")}.`,
     interim: ({ isWorkedOn, running, unnamed }: Interim) =>
       `Provisional, todavía no es la respuesta a la petición para la que se hizo: ${[
         isWorkedOn && "se sigue trabajando en esa petición",
@@ -900,7 +1000,8 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   const { outcome, decision, reference, uncertain, source, supersededBy } = result;
   // Ahead of the worker's account, which can only infer what the owner saw.
   const body = (result.cards ?? []).map(w.card);
-  if (result.interim) body.push(w.interim(result.interim));
+  if (result.interim)
+    body.push(outcome === "answered" ? w.stillOpen(result.interim) : w.interim(result.interim));
   if (result.isHidden) body.push(`${w[outcome].trim()} ${REPLY_NOT_SHOWN}`);
   else if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
   else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
@@ -932,16 +1033,38 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
 
+/** What a result comes to for the owner. The other words are for whoever started the worker. */
+const forOwner = {
+  en: {
+    answered: "",
+    empty: "Nothing was found: ",
+    unknown: "Not certain: ",
+    failed: "This could not be finished",
+    uncertain: "Still open: ",
+    superseded: (revision: string) =>
+      `The project has moved on to ${revision} since, so this may no longer be right.`,
+  },
+  "es-ES": {
+    answered: "",
+    empty: "No se ha encontrado nada: ",
+    unknown: "No es seguro: ",
+    failed: "Esto no se ha podido terminar",
+    uncertain: "Queda abierto: ",
+    superseded: (revision: string) =>
+      `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
+  },
+} satisfies Record<VoiceLocale, unknown>;
+
 /** What a result says to the owner, without how it came about. Nothing if it has no answer. */
 export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): string | undefined {
-  const w = words[locale];
+  const w = forOwner[locale];
   const { outcome, decision = "", uncertain, supersededBy, error, isHidden } = result;
   if (isHidden || outcome === "unfiled" || outcome === "cancelled") return;
-  if (outcome === "failed") return `${w.failed}${error ? sentence(error) : ""}`.trim();
+  if (outcome === "failed") return sentence(error ? `${w.failed}: ${error}` : w.failed);
   return [
-    supersededBy && w.superseded(supersededBy),
     w[outcome] + sentence(decision),
     uncertain && w.uncertain + sentence(uncertain),
+    supersededBy && w.superseded(supersededBy),
   ]
     .filter(Boolean)
     .join(" ");
@@ -984,6 +1107,7 @@ function factsOf(result: WorkerResult): string {
     number: _n,
     // The answer to the request brings what came of it. Only one that was left out is news.
     interim: _i,
+    about: _a,
     used,
     cards,
     error,
@@ -1005,6 +1129,10 @@ function factsOf(result: WorkerResult): string {
   return createHash("sha256").update(ordered).digest("hex");
 }
 
+/** Whether what is still open for its request may bring another answer than this one. */
+export const isYetToCome = ({ outcome, interim }: WorkerResult): boolean =>
+  interim !== undefined && (outcome !== "answered" || interim.isWorkedOn);
+
 export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en"): ResultItem {
   const { handle, number, interim } = result;
   const sources = interim ? joinSources([result.sources, interim.sources]) : result.sources;
@@ -1017,7 +1145,7 @@ export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en
     label: `[${handle}] ${result.taskName}${number ? `, ${words[locale].result} ${number}` : ""}`,
     sources,
     ...(result.isHidden && { isHidden: true }),
-    ...(interim && { isInterim: true }),
+    ...(interim && isYetToCome(result) && { isInterim: true }),
   };
 }
 

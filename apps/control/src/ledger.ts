@@ -5248,6 +5248,15 @@ export class Ledger {
       .get(sessionId, sequence)?.at;
   }
 
+  eventAt(sessionId: string, sequence: number): EventEnvelope | undefined {
+    const row = this.database
+      .query<{ envelope_json: string }, [string, number]>(
+        "SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?",
+      )
+      .get(sessionId, sequence);
+    return row ? parseEventEnvelope(JSON.parse(row.envelope_json)) : undefined;
+  }
+
   /** Whether the owner asked to cancel this task. */
   taskCancelRequested(sessionId: string, taskId: string): boolean {
     return (
