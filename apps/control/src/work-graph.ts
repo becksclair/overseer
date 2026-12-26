@@ -454,11 +454,9 @@ export class WorkGraphProjector {
 
     const foregroundInputs = sources.listForegroundTasks?.(sessionId) ?? [];
     const activeInputs = foregroundInputs.filter(({ state }) => ACTIVE_STATES.has(state));
-    /** What a node belongs under: the request of its own thread, or else the first one. */
+    /** What a node belongs under: the request of its thread, or the first one if none is known. */
     const requestNode = (thread?: number) => {
-      const request =
-        activeInputs.find((input) => thread !== undefined && input.thread === thread) ??
-        activeInputs[0];
+      const request = activeInputs.find((input) => thread === undefined || input.thread === thread);
       return request ? `task:${request.taskId}` : rootId;
     };
 

@@ -221,6 +221,25 @@ test("snapshot builds the deterministic parent-child work tree and summary", () 
   projector.close();
 });
 
+test("a helper of a thread with no request at work belongs under the session", () => {
+  const { state, sources } = createFixture();
+  Object.assign(state.foreground!, { thread: 4 });
+  state.subagents = [
+    { ...state.subagents[0]!, agentId: "of-the-call", threadGeneration: 4, thread: 4 },
+    { ...state.subagents[0]!, agentId: "of-the-chat", threadGeneration: 4, thread: 5 },
+  ];
+  const projector = new WorkGraphProjector(sources);
+  const parents = projector
+    .snapshot("session-1")
+    .nodes.filter(({ kind }) => kind === "subagent")
+    .map(({ id, parentId }) => [id, parentId]);
+  expect(Object.fromEntries(parents)).toEqual({
+    "subagent:of-the-call": "task:task-1",
+    "subagent:of-the-chat": "session:session-1",
+  });
+  projector.close();
+});
+
 test("coalesces rapid markDirty bursts into one snapshot and skips duplicate digests", async () => {
   const { state, sources } = createFixture();
   const projector = new WorkGraphProjector(sources, { coalesceMs: 25, now: fixedNow });
