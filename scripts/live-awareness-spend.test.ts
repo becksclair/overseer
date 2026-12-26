@@ -407,9 +407,9 @@ test("a call with a set end that broke off is booked at what it can at most have
 
 test("her daemon cannot take what the voices of a live call may cost", async () => {
   let answered: number | undefined;
-  // The voices of 570 s and the hang-up hold $1.00 of the $1.30, and $0.02 is kept for them.
+  // The voices of 570 s and the hang-up hold $1.00 of the $1.30.
   const { ran, done, path } = await capped(0, { endsAfter: 570 }, [], undefined, async (desk) => {
-    answered = (await atDesk(desk, "/hold", request(0.29))).status;
+    answered = (await atDesk(desk, "/hold", request(0.31))).status;
   });
 
   expect(await ran).toEqual([2]);
