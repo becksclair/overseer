@@ -710,6 +710,21 @@ describe("the workers of one job", () => {
     expect(job("hotels").finished.map(({ text }) => text)).toEqual(["Hotel Sol"]);
   });
 
+  test("finished when they filed it, whatever becomes of them later", async () => {
+    const made = background();
+    const { data } = await hand(made, "hotels", "Compare hotels");
+    await until(() => made.turns.length === 1);
+    await made.turns[0]!(answered);
+    const found = () => made.coordinator.jobWorkers(SESSION, 1, "hotels");
+    await until(() => !found().running);
+    const { finished } = found();
+    const { updatedAt } = made.ledger.subagents.get(data.agentId)!;
+    await until(() => new Date().toISOString() > updatedAt);
+    await made.call("close_agent", { target: data.agentId }, 1, "hotels");
+    expect(made.ledger.subagents.get(data.agentId)!.updatedAt > updatedAt).toBeTrue();
+    expect(found().finished).toEqual(finished);
+  });
+
   test("say when the job itself was given what they found, not only when they finished", async () => {
     const made = background();
     const { data } = await hand(made, "hotels", "Compare hotels");

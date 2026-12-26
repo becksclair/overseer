@@ -765,7 +765,8 @@ export class BrainSubagentCoordinator {
           ];
           return [
             {
-              at: updatedAt,
+              // Closing a worker changes its record, but not what it had found.
+              at: this.results.finishedAt(agentId) ?? updatedAt,
               toldAt: this.results.toldAt(result),
               text: text.filter(Boolean).join("\n"),
             },
